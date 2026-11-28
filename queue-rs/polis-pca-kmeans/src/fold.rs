@@ -27,6 +27,7 @@
 //! the reader fixed (the caller's, not this function's). Because every vote
 //! is folded again, a vote can never be lost between two folds.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Pid, Tid, VoteChoice};
@@ -116,8 +117,8 @@ pub fn fold(previous: &Order, votes: &[Vote], moderated_out: &BTreeSet<Tid>) -> 
     let mut row_of: BTreeMap<Pid, usize> = BTreeMap::new();
     let mut col_of: BTreeMap<Tid, usize> = BTreeMap::new();
     let mut add_row = |pid: Pid, order: &mut Order| {
-        if !row_of.contains_key(&pid) {
-            row_of.insert(pid, order.rows.len());
+        if let Entry::Vacant(slot) = row_of.entry(pid) {
+            slot.insert(order.rows.len());
             order.rows.push(pid);
         }
     };
@@ -128,8 +129,8 @@ pub fn fold(previous: &Order, votes: &[Vote], moderated_out: &BTreeSet<Tid>) -> 
         add_row(vote.pid, &mut order);
     }
     let mut add_col = |tid: Tid, order: &mut Order| {
-        if !col_of.contains_key(&tid) {
-            col_of.insert(tid, order.cols.len());
+        if let Entry::Vacant(slot) = col_of.entry(tid) {
+            slot.insert(order.cols.len());
             order.cols.push(tid);
         }
     };

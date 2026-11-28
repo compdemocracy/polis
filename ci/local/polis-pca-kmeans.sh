@@ -28,7 +28,7 @@ forbidden = [r"std::fs", r"std::net", r"std::time", r"std::env", r"std::thread",
              r"\bpostgres\b", r"\brayon\b", r"\bHashMap\b", r"\bHashSet\b", r"\bmul_add\b"]
 # The one allowed use: order.rs's test showing what a fused step would give.
 allowed = {("order.rs", "assert_eq!(a.mul_add(a, -rounded), 2.0_f64.powi(-54));"),
-           ("order.rs", 'for banned in ["mul_add", ".sum(", ".sum::", ".fold(", ".reduce(", "rayon", "thread"] {')}
+           ("order.rs", '"mul_add", ".sum(", ".sum::", ".fold(", ".reduce(", "rayon", "thread",')}
 found = 0
 for path in sorted(pathlib.Path(sys.argv[1]).rglob("*.rs")):
     for number, line in enumerate(path.read_text().splitlines(), 1):
