@@ -1,0 +1,27 @@
+[package]
+name = "polis-pca-kmeans"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The main math's vote matrix, PCA and k-means as a pure library with one fixed order of arithmetic (dormant; nothing calls it)."
+
+[lib]
+name = "polis_pca_kmeans"
+path = "src/lib.rs"
+
+# No features: a feature would be a way to switch something on.
+
+[dependencies]
+# Only for the typed vote choice and its one conversion into the matrix's
+# number (polis-contracts/src/votes.rs): this crate never reads a stored or
+# wire vote number. The test crate_dependencies_are_the_allowed_list holds
+# this list.
+polis-contracts = { path = "../polis-contracts" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
