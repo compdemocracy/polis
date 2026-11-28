@@ -144,7 +144,9 @@ impl FloatReport {
         if diff > self.max_abs {
             self.max_abs = diff;
         }
-        if !(diff <= 1e-6 + 1e-4 * python.abs()) {
+        // NaN is never within.
+        let within = diff <= 1e-6 + 1e-4 * python.abs();
+        if !within {
             self.over_tolerance
                 .push(format!("{place}: rust {rust:e} python {python:e}"));
         }
