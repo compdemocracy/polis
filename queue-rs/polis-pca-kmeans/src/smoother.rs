@@ -49,11 +49,7 @@ pub fn advance(
 ) -> Option<(SmootherState, usize)> {
     let this_k = best_k(silhouettes)?;
     let same = previous.last_k == Some(this_k);
-    let count = if same {
-        previous.last_k_count + 1
-    } else {
-        1
-    };
+    let count = if same { previous.last_k_count + 1 } else { 1 };
     let mut smoothed = if count >= GROUP_K_BUFFER {
         this_k
     } else {
@@ -93,7 +89,11 @@ mod tests {
             state = s;
         }
         let (s, k) = advance(&state, &three).unwrap_or_default();
-        assert_eq!((k, s.last_k_count), (3, 4), "the fourth agreeing update switches");
+        assert_eq!(
+            (k, s.last_k_count),
+            (3, 4),
+            "the fourth agreeing update switches"
+        );
         // A different best resets the count without switching.
         let (s, k) = advance(&s, &two).unwrap_or_default();
         assert_eq!((k, s.last_k, s.last_k_count), (3, Some(2), 1));

@@ -785,7 +785,10 @@ mod tests {
         counts.extend((10..20).map(|p| (Pid(p), if p == 18 { 3 } else { 2 })));
         let got = in_conversation(&counts, 10, &pid_set(&[15, 30]));
         assert!(got.contains(&Pid(15)), "the carried participant stays in");
-        assert!(!got.contains(&Pid(30)), "a carried pid with no count is not in");
+        assert!(
+            !got.contains(&Pid(30)),
+            "a carried pid with no count is not in"
+        );
         assert!(got.contains(&Pid(18)), "the next highest count goes first");
         assert_eq!(got.len(), IN_CONV_GREEDY_N);
         let keys: Vec<i64> = counts.iter().map(|(p, _)| i64::from(p.0)).collect();

@@ -170,7 +170,11 @@ fn ids_members<N: Clone>(cs: &[Cluster<N>]) -> Vec<(ClusterId, Vec<N>)> {
 fn centers<N>(rust: &[Cluster<N>], python: &[Cluster<N>], report: &mut FloatReport, place: &str) {
     for (r, p) in rust.iter().zip(python.iter()) {
         for i in 0..2 {
-            report.add(r.center[i], p.center[i], &format!("{place} cluster {} [{i}]", p.id));
+            report.add(
+                r.center[i],
+                p.center[i],
+                &format!("{place} cluster {} [{i}]", p.id),
+            );
         }
     }
 }
@@ -193,7 +197,12 @@ fn base_kmeans_matches_python_discrete_on_recorded_projections() {
                 .map(|(p, _)| *p)
                 .filter(|p| tick.in_conv.contains(p))
                 .collect();
-            assert_eq!(filtered, tick.feed, "{name} update {}: the feed order", t + 1);
+            assert_eq!(
+                filtered,
+                tick.feed,
+                "{name} update {}: the feed order",
+                t + 1
+            );
             let points: Vec<(Pid, Point)> = tick
                 .proj
                 .iter()
@@ -207,7 +216,12 @@ fn base_kmeans_matches_python_discrete_on_recorded_projections() {
                 "{name} update {}: base ids and members",
                 t + 1
             );
-            centers(&got, &tick.base, &mut report, &format!("{name} update {}", t + 1));
+            centers(
+                &got,
+                &tick.base,
+                &mut report,
+                &format!("{name} update {}", t + 1),
+            );
             previous = tick.base.clone();
         }
         report.finish(&format!("{name}: base centres against Python"));
@@ -231,7 +245,12 @@ fn group_kmeans_matches_python_discrete_on_recorded_base_clusters() {
                     "{name} update {} k {k}: group ids and members",
                     t + 1
                 );
-                centers(&got, python, &mut report, &format!("{name} update {} k {k}", t + 1));
+                centers(
+                    &got,
+                    python,
+                    &mut report,
+                    &format!("{name} update {} k {k}", t + 1),
+                );
             }
             previous = tick.groups.clone();
         }
@@ -246,7 +265,12 @@ fn in_conv_carry_unions_previous_set_on_the_witness() {
     for (name, doc) in witnesses() {
         for (t, tick) in ticks(&doc).iter().enumerate() {
             let got = in_conversation(&tick.vote_counts, tick.n_comments, &tick.carried);
-            assert_eq!(got, tick.in_conv, "{name} update {}: in-conversation set", t + 1);
+            assert_eq!(
+                got,
+                tick.in_conv,
+                "{name} update {}: in-conversation set",
+                t + 1
+            );
             assert!(tick.carried.is_subset(&got), "{name}: the carry is kept");
         }
     }
@@ -261,14 +285,22 @@ fn clj_hash_order_matches_python_above_eight_clusters() {
         let vectors = &doc["clj_hash"];
         for pair in arr(&vectors["long_hash"]) {
             let v = int(&pair[0]);
-            assert_eq!(i64::from(clojure_long_hash(v)), int(&pair[1]), "{name}: hash of {v}");
+            assert_eq!(
+                i64::from(clojure_long_hash(v)),
+                int(&pair[1]),
+                "{name}: hash of {v}"
+            );
         }
         let orders = arr(&vectors["key_order"]);
         assert!(orders.iter().any(|o| arr(&o[0]).len() > 8));
         for pair in orders {
             let keys: Vec<i64> = arr(&pair[0]).iter().map(int).collect();
             let want: Vec<i64> = arr(&pair[1]).iter().map(int).collect();
-            assert_eq!(clojure_hash_map_key_order(&keys), want, "{name}: order of {keys:?}");
+            assert_eq!(
+                clojure_hash_map_key_order(&keys),
+                want,
+                "{name}: order of {keys:?}"
+            );
         }
     }
 }
@@ -285,7 +317,11 @@ fn silhouette_matches_python_within_tolerance() {
             let pts: Vec<Point> = tick.base.iter().map(|c| c.center).collect();
             for (k, gc) in &tick.groups {
                 let got = silhouette(&pts, &labels_from_clusters(&ids, gc));
-                report.add(got, tick.silhouettes[k], &format!("{name} update {} k {k}", t + 1));
+                report.add(
+                    got,
+                    tick.silhouettes[k],
+                    &format!("{name} update {} k {k}", t + 1),
+                );
             }
         }
         report.finish(&format!("{name}: silhouettes against scikit-learn"));
@@ -355,11 +391,19 @@ fn base_kmeans_keeps_lineage_ids_across_updates() {
                     ids_members(gc),
                     "{at} k {k}"
                 );
-                sil.add(out.silhouettes[k], tick.silhouettes[k], &format!("{at} k {k}"));
+                sil.add(
+                    out.silhouettes[k],
+                    tick.silhouettes[k],
+                    &format!("{at} k {k}"),
+                );
             }
             assert_eq!(out.state.smoother, tick.smoother, "{at}: smoother");
             assert_eq!(out.chosen_k, tick.smoother.smoothed_k, "{at}: chosen k");
-            assert_eq!(ids_members(&out.group_clusters), ids_members(&tick.chosen), "{at}");
+            assert_eq!(
+                ids_members(&out.group_clusters),
+                ids_members(&tick.chosen),
+                "{at}"
+            );
             centers(&out.state.base_clusters, &tick.base, &mut base, &at);
         }
         base.finish(&format!("{name}: chained base centres against Python"));
