@@ -20,7 +20,7 @@ const VOTES_CSV: &str = include_str!("fixtures/vw/votes.csv");
 
 macro_rules! fixture {
     ($name:literal) => {
-        include_bytes!(concat!("fixtures/vw-pca/", $name, ".npy"))
+        &include_bytes!(concat!("fixtures/vw-pca/", $name, ".npy"))[..]
     };
 }
 
