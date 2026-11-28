@@ -103,3 +103,57 @@ Python engine.
   2,341 votes (update 1, from nothing) and then with the remaining 2,342
   (update 2), with no moderation, and saved `Conversation._get_clean_matrix()`
   after each, with numpy 1.26.4 and pandas 2.3.3.
+
+## k-means, the silhouette and the smoother
+
+`src/kmeans.rs` is the Python engine's k-means with lineage
+(`delphi/polismath/pca_kmeans_rep/legacy_kmeans.py` and its caller,
+`Conversation._compute_clusters`): the in-conversation set (at least
+`min(7, comments)` votes, the carried set, the floor of 15 with ties in
+Clojure hash-map key order), the base clusters (k = min(100, n), cold from
+the first k distinct points, warm from the previous base clusters by
+participant), and the group clusters for each k from 2 to at most 5 (over
+the base centres weighted by member count, warm from the previous
+clustering for the same k). `src/silhouette.rs` scores each group
+clustering; `src/smoother.rs` chooses k (the highest silhouette, a tie to the
+higher k, switching only after four updates agree). `kmeans_update` takes
+the previous `KmeansState` (the in-conversation set, the base clusters, every
+group clustering and the smoother's integers) as an argument and returns the
+next one; nothing is kept anywhere else.
+
+The rules are Python's; the arithmetic is one written order. The assignment
+distance keeps Python's expanded form `(‖x‖² + ‖c‖²) − 2·(x·c)` (its
+cancellation to exactly 0.0 decides ties) with each two-element dot product
+written out and unfused. The silhouette is computed with distances
+coordinate by coordinate and a sequential mean, where Python calls
+scikit-learn (BLAS distances and a pairwise mean); on the fixtures below the
+two silhouettes differ by at most 1.7e-16, and every id, member list,
+in-conversation set, k and smoother state is equal to Python's.
+
+Tests: `base_kmeans_matches_python_discrete_on_recorded_projections`,
+`group_kmeans_matches_python_discrete_on_recorded_base_clusters`,
+`base_kmeans_keeps_lineage_ids_across_updates`,
+`in_conv_carry_unions_previous_set_on_the_witness`,
+`clj_hash_order_matches_python_above_eight_clusters`,
+`silhouette_matches_python_within_tolerance`,
+`smoother_matches_python_on_the_witness` and
+`kmeans_bits_equal_on_aarch64_and_x86_64` (`tests/kmeans_witness.rs`), and
+in the modules `kmeans_dot_is_unfused`, `in_conv_carry_unions_previous_set`,
+`group_kmeans_weights_by_member_counts`, `silhouette_order_is_the_written_order`,
+`smoother_switches_after_four_agreeing_updates` and
+`smoother_higher_k_wins_ties`.
+
+`tests/fixtures/kmeans/` holds public data only; `SHA256SUMS` lists each
+file. `vw.json` and `biodiversity.json` were made on 2026-11-28 by running
+the Python engine's own functions (`delphi/polismath` at commit c8ebd865e,
+Python 3.12, numpy 1.26.4, pandas 2.3.3, scikit-learn 1.7.2, scipy 1.16.3, as
+`delphi/requirements.lock` pins them, one BLAS thread) on the public exports
+`delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv`
+(two updates, split as above) and
+`delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv`
+(six updates of equal size in time order, each warm from the one before),
+read with `polismath.replay.real_data.read_export_vote_rows`, no moderation.
+For each update they hold, every float as its IEEE-754 bits: the projections,
+the vote counts, the carried and new in-conversation sets, the base
+clusters, every group clustering, the silhouettes, the smoother's state and
+the chosen groups; and test values of `polismath/utils/clj_hash.py`.
