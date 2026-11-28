@@ -54,10 +54,9 @@ fn npy(bytes: &[u8]) -> Npy {
         .map(|s| s.parse().unwrap())
         .collect();
     let data = &bytes[start + len..];
-    let words = data
-        .chunks_exact(8)
-        .map(|w| <[u8; 8]>::try_from(w).unwrap())
-        .collect::<Vec<_>>();
+    let (words, rest) = data.as_chunks::<8>();
+    assert!(rest.is_empty(), "a partial value at the end");
+    let words = words.to_vec();
     assert_eq!(words.len(), shape.iter().product::<usize>());
     Npy {
         shape,
