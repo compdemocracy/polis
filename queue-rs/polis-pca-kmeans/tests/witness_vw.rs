@@ -85,12 +85,21 @@ fn export_votes() -> Vec<Vote> {
     let mut lines = VOTES_CSV.lines();
     let header: Vec<&str> = lines.next().unwrap().split(',').collect();
     let at = |name: &str| header.iter().position(|h| *h == name).unwrap();
-    let (time, pid, tid, choice) = (at("timestamp"), at("voter-id"), at("comment-id"), at("vote"));
+    let (time, pid, tid, choice) = (
+        at("timestamp"),
+        at("voter-id"),
+        at("comment-id"),
+        at("vote"),
+    );
     let mut votes: Vec<Vote> = lines
         .filter(|l| !l.is_empty())
         .map(|line| {
             let cells: Vec<&str> = line.split(',').collect();
-            assert_eq!(cells.len(), header.len(), "a row with a comma inside: {line}");
+            assert_eq!(
+                cells.len(),
+                header.len(),
+                "a row with a comma inside: {line}"
+            );
             let raw: i32 = cells[choice].parse().unwrap();
             Vote {
                 pid: Pid(cells[pid].parse().unwrap()),
@@ -115,7 +124,11 @@ fn assert_same(m: &Matrix, matrix: &[u8], pids: &[u8], tids: &[u8], update: &str
     let mut differ = 0;
     for r in 0..m.n_rows() {
         for c in 0..m.n_cols() {
-            let i = if a.fortran { r + c * m.n_rows() } else { r * m.n_cols() + c };
+            let i = if a.fortran {
+                r + c * m.n_rows()
+            } else {
+                r * m.n_cols() + c
+            };
             let python = f64::from_le_bytes(a.words[i]);
             let rust = m.get(r, c).unwrap();
             let same = if python.is_nan() {

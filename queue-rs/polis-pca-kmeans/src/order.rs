@@ -106,7 +106,9 @@ mod tests {
             .take_while(|line| !line.contains("#[cfg(test)]"))
             .collect::<Vec<_>>()
             .join("\n");
-        for banned in ["mul_add", ".sum(", ".sum::", ".fold(", ".reduce(", "rayon", "thread"] {
+        for banned in [
+            "mul_add", ".sum(", ".sum::", ".fold(", ".reduce(", "rayon", "thread",
+        ] {
             assert!(!code.contains(banned), "order.rs uses {banned}");
         }
     }

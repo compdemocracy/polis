@@ -163,7 +163,11 @@ fn fold_keeps_the_previous_order_and_appends_new_columns() {
     let again = fold(m.order(), &votes, &none());
     assert_eq!(again.order(), m.order());
     assert_eq!(
-        again.values().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        again
+            .values()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
         m.values().iter().map(|x| x.to_bits()).collect::<Vec<_>>()
     );
 }
