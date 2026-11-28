@@ -14,11 +14,14 @@ path = "src/lib.rs"
 # No features: a feature would be a way to switch something on.
 
 [dependencies]
-# Only for the typed vote choice and its one conversion into the matrix's
-# number (polis-contracts/src/votes.rs): this crate never reads a stored or
-# wire vote number. The test crate_dependencies_are_the_allowed_list holds
-# this list.
-polis-contracts = { path = "../polis-contracts" }
+# For the typed vote choice and its one conversion into the matrix's number
+# only. The crate compiles polis-contracts' vote module in by path
+# (src/lib.rs, `votes`), as polis-api does: polis-contracts belongs to the
+# polis-cli workspace and Cargo refuses it as a path dependency here. That
+# module needs these two. The test crate_dependencies_are_the_allowed_list
+# holds this list.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -5,8 +5,10 @@
 //!
 //! No database, no async runtime, no network, no files, no clock, no
 //! threads, no randomness from the operating system. Votes enter as the
-//! typed choice of `polis_contracts::votes::VoteChoice`; the one conversion
-//! into the matrix's number is `VoteChoice::semantic_value` in that crate.
+//! typed choice `VoteChoice` of polis-contracts' vote module
+//! (`queue-rs/polis-contracts/src/votes.rs`, compiled in here unchanged as
+//! `votes`); the one conversion into the matrix's number is
+//! `VoteChoice::semantic_value` in that file.
 //!
 //! Nothing calls this crate yet.
 
@@ -17,8 +19,15 @@ pub mod pca;
 pub mod silhouette;
 pub mod smoother;
 
+/// polis-contracts' vote module, the one place the vote signs are stated,
+/// compiled in by path as polis-api does (polis-contracts is a member of the
+/// polis-cli workspace, so it cannot be a path dependency here).
+#[rustfmt::skip]
+#[path = "../../polis-contracts/src/votes.rs"]
+pub mod votes;
+
 pub use fold::{Matrix, Order, Vote, fold};
-pub use polis_contracts::votes::VoteChoice;
+pub use votes::VoteChoice;
 
 /// A participant's number in one conversation (`participants.pid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

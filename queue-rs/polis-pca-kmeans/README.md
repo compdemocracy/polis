@@ -33,8 +33,9 @@ Adding it changes nothing that any service does.
 
 Polis stores agree as -1 in its database, while exports and people use
 agree = +1. This crate never sees a stored or wire number: votes come in as a
-typed choice (agree, disagree or pass, `polis_contracts::votes::VoteChoice`),
-and the one conversion into the matrix's number is
+typed choice (agree, disagree or pass, `VoteChoice` of polis-contracts' vote
+module, which the crate compiles in by path as `polis_pca_kmeans::votes`, the
+way polis-api does), and the one conversion into the matrix's number is
 `VoteChoice::semantic_value` in `queue-rs/polis-contracts/src/votes.rs`,
 beside the other vote conversions. That file is where the sign is stated;
 this crate states none. Inside the matrix agree is +1, as in the Python
@@ -79,7 +80,8 @@ Python engine.
   `fold_keeps_the_previous_order_and_appends_new_rows`,
   `fold_keeps_the_previous_order_and_appends_new_columns`,
   `ordered_sum_is_one_fixed_order`, `crate_dependencies_are_the_allowed_list`
-  (reads this crate's `Cargo.toml`: polis-contracts is the only dependency),
+  (reads this crate's `Cargo.toml`: serde and serde_json, which the vote
+  module needs, are the only dependencies),
   and `witness_vw_cold_then_warm_folds_reproduce_the_python_matrices`.
 - `make check-polis-pca-kmeans` runs the format check, clippy, the tests, the
   source scan and the fixture checksums (`ci/local/polis-pca-kmeans.sh`).

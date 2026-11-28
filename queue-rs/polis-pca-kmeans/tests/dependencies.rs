@@ -34,8 +34,11 @@ fn crate_dependencies_are_the_allowed_list() {
     let found = dependencies(MANIFEST);
     assert_eq!(
         found,
-        vec![("dependencies".to_owned(), "polis-contracts".to_owned())],
-        "the crate may depend on polis-contracts only (no dev, build or target dependencies)"
+        vec![
+            ("dependencies".to_owned(), "serde".to_owned()),
+            ("dependencies".to_owned(), "serde_json".to_owned()),
+        ],
+        "the crate may depend on serde and serde_json only, which polis-contracts' vote module needs (no dev, build or target dependencies)"
     );
     for table in MANIFEST.lines().filter(|l| l.trim_start().starts_with('[')) {
         assert!(!table.contains("target."), "target-specific table: {table}");
@@ -45,7 +48,7 @@ fn crate_dependencies_are_the_allowed_list() {
 
 #[test]
 fn the_dependency_reader_sees_what_it_must_refuse() {
-    let bad = "[package]\nname = \"x\"\n[dependencies]\npolis-contracts = { path = \"../polis-contracts\" }\npostgres = \"0.19\"\n[dev-dependencies]\ntokio = \"1\"\n[target.'cfg(unix)'.dependencies]\nrayon = \"1\"\n[build-dependencies.hyper]\nversion = \"1\"\n";
+    let bad = "[package]\nname = \"x\"\n[dependencies]\nserde = \"1\"\npostgres = \"0.19\"\n[dev-dependencies]\ntokio = \"1\"\n[target.'cfg(unix)'.dependencies]\nrayon = \"1\"\n[build-dependencies.hyper]\nversion = \"1\"\n";
     let names: Vec<String> = dependencies(bad).into_iter().map(|(_, n)| n).collect();
     for name in ["postgres", "tokio", "rayon", "hyper"] {
         assert!(names.iter().any(|n| n == name), "{name} was not seen");

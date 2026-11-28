@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use polis_contracts::votes::{SOURCE_AGREE_EXPORT, StorageConvention};
+use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, StorageConvention};
 use polis_pca_kmeans::{Matrix, Order, Pid, Tid, Vote, fold};
 
 const VOTES_CSV: &str = include_str!("fixtures/vw/votes.csv");
