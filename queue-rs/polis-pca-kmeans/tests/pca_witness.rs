@@ -319,4 +319,4 @@ fn pca_bits_equal_on_aarch64_and_x86_64() {
     assert_eq!(hash, EXPECTED_DIGEST);
 }
 
-const EXPECTED_DIGEST: u64 = 0;
+const EXPECTED_DIGEST: u64 = 0x4c92_5aad_3efe_b0b6;
