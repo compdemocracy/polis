@@ -92,7 +92,7 @@ pub fn pca(matrix: &Matrix, start_vectors: &[Vec<f64>]) -> Pca {
             *value -= *c;
         }
     }
-    let n_comps = n.min(m).min(N_COMPS).max(1);
+    let n_comps = n.min(m).clamp(1, N_COMPS);
     let mut draws = Pcg64::numpy_default_rng(COLD_SEED);
     let mut comps: Vec<Vec<f64>> = Vec::with_capacity(n_comps);
     for k in 0..n_comps {

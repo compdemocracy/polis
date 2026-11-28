@@ -51,8 +51,14 @@ fn pca_projection_ratio_is_sixteen_digit_half_even() {
     assert_ne!(sixteen_digit_ratio(5, 3), 5.0 / 3.0);
     // Exact ties at the 17th digit: 65537/65536 = 1.0000152587890625 keeps
     // the even 2; 65539/65536 = 1.0000457763671875 rounds the odd 7 up.
-    assert_eq!(sixteen_digit_ratio(65537, 65536), parse("1.000015258789062"));
-    assert_eq!(sixteen_digit_ratio(65539, 65536), parse("1.000045776367188"));
+    assert_eq!(
+        sixteen_digit_ratio(65537, 65536),
+        parse("1.000015258789062")
+    );
+    assert_eq!(
+        sixteen_digit_ratio(65539, 65536),
+        parse("1.000045776367188")
+    );
     // Both ties are exact f64s, so the decimal rounding is what moved them.
     assert_ne!(sixteen_digit_ratio(65537, 65536), 65537.0 / 65536.0);
     assert_eq!(sixteen_digit_ratio(102, 102), 1.0);

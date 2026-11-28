@@ -164,7 +164,10 @@ fn pca_matches_ordered_reference_on_the_witness() {
     ];
     // The second update's start vectors are the first's components.
     let start = npy(fixture!("ordered_t2_start_vectors"));
-    assert_eq!(bit_differences(&flat_comps(&c.updates[0].1), &start.values), 0);
+    assert_eq!(
+        bit_differences(&flat_comps(&c.updates[0].1), &start.values),
+        0
+    );
     for (update, ((m, p, proj), (center, comps, projections))) in
         c.updates.iter().zip(names).enumerate()
     {
