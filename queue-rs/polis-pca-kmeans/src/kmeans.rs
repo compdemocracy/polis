@@ -227,7 +227,7 @@ pub fn in_conversation(
             }
         }
         // Stable: equal counts keep the hash-map order.
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
         let room = IN_CONV_GREEDY_N - in_conv.len();
         in_conv.extend(candidates.iter().take(room).map(|(pid, _)| *pid));
     }
@@ -328,7 +328,7 @@ pub fn clojure_hash_map_key_order(keys: &[i64]) -> Vec<i64> {
         .iter()
         .map(|&k| (hamt_path(clojure_long_hash(k)), k))
         .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.sort_by_key(|k| k.0);
     keyed.into_iter().map(|(_, k)| k).collect()
 }
 

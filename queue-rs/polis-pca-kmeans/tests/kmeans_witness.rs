@@ -373,7 +373,7 @@ fn base_kmeans_keeps_lineage_ids_across_updates() {
 /// multiply-add, so the bits cannot depend on the machine).
 #[test]
 fn kmeans_bits_equal_on_aarch64_and_x86_64() {
-    const RECORDED: u64 = 0;
+    const RECORDED: u64 = 0xa2ad_6777_eeb9_721b;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |x: u64| {
         for byte in x.to_le_bytes() {

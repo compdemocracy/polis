@@ -133,8 +133,8 @@ mod tests {
         for i in 0..4 {
             let own = labels[i];
             let (mut s_own, mut s_other) = (0.0_f64, 0.0_f64);
-            for j in 0..4 {
-                if labels[j] == own {
+            for (j, &label) in labels.iter().enumerate() {
+                if label == own {
                     s_own += d(i, j);
                 } else {
                     s_other += d(i, j);
