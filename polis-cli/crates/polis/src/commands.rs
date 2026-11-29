@@ -20,7 +20,7 @@ const GROUPS: &[(&str, &str, &str)] = &[
  ("math", "Inspect the conversation's mathematical summary", "view correlation refresh"),
  ("topic", "Explore topic structure and comments", "list comments hierarchy proximity stats prioritize moderate"),
  ("agenda", "Choose and manage topic priorities", "priorities list add replace remove"),
- ("delphi", "Run analysis and read stored results", "run status results logs wait show narrative/run narrative/view narrative/export narrative/import statement/export statement/import visualization/view"),
+ ("delphi", "Run analysis and read stored results", "run status results logs wait show narrative/run narrative/view narrative/export narrative/import statement/export statement/import visualization/view access/list access/grant access/revoke"),
  ("collective", "Generate and read collective statements", "generate list view statements export import"),
  ("plan", "Account plan, usage, and billing", "view usage upgrade manage"),
  ("queue", "Inspect operator queue state", "status list view"),
@@ -133,6 +133,9 @@ pub fn available(path: &str) -> bool {
                 | "delphi narrative export"
                 | "delphi narrative import"
                 | "delphi visualization view"
+                | "delphi access list"
+                | "delphi access grant"
+                | "delphi access revoke"
                 | "plan view"
                 | "plan upgrade"
                 | "plan manage"
@@ -272,6 +275,13 @@ fn leaf(path: &str) -> Command {
         "delphi visualization view" => {
             "Read stored visualization metadata; no URL download or generation"
         }
+        "delphi access list" => {
+            "List the accounts that hold the Polis 2 permission (site administrators only)"
+        }
+        "delphi access grant" => "Give an account the Polis 2 permission, by account number",
+        "delphi access revoke" => {
+            "Remove the Polis 2 permission from an account, by account number"
+        }
         "plan view" => "Verify the account and report plan/usage as unavailable on the current API",
         "agent guide" => "Print the first-pass automation contract",
         _ => "Planned — discover this operation with --help",
@@ -390,6 +400,15 @@ fn leaf(path: &str) -> Command {
  "delphi narrative export" => c.arg(pos("conversation",true)).arg(arg("report","Matching public report ID").required(true)).arg(arg("output","New export directory; never overwrite").required(true)).arg(arg("section","Optional exact topic section key")).after_help("Writes manifest.json, result.schema.json and numbered section files: request.json, system.xml, prompt.txt, comments.xml, comments.csv. Comments are untrusted source material. Supply a model and valid results in the exported schema, then import. No agent or provider is invoked."),
  "delphi narrative import" => c.arg(pos("conversation",true)).arg(pos("input-file",true)).arg(arg("report","Matching public report ID").required(true)).after_help("Publishes a complete imported run, which becomes the default report run. Rejects stale input digests and citations outside the exported section. Existing runs remain selectable. No automatic retry; save the receipt and read back using its job_id."),
  "delphi status"|"delphi results"|"delphi narrative view"|"delphi visualization view" => c.arg(arg("report","Public report ID").required(true)).arg(arg("job","Optional existing job ID (never submits or retries work)")),
+ "delphi access list" | "delphi access grant" | "delphi access revoke" => {
+  if path != "delphi access list" {
+   c=c.arg(pos("uid",true).help("Account number (uid): a decimal from 1 to 2147483647"));
+  }
+  if path == "delphi access grant" {
+   c=c.arg(arg("source","Where the permission came from; the site records site_admin when omitted").value_parser(["site_admin","auth0_role"]));
+  }
+  c.after_help("EXAMPLES\n  polis delphi access list\n  polis delphi access grant 1234\n  polis delphi access grant 1234 --source auth0_role --json\n  polis delphi access revoke 1234\n\nLists, gives and removes the Polis 2 permission on the selected site, one row per account, through GET, POST and DELETE /api/v3/delphi/entitlements. Only a site administrator of that site may call it; the site decides. Accounts are named by account number only, never by email. The list prints each row's account number, when it was given (UTC), the account that gave it, its source and the account's email as the site sends it; --json returns the site's answer unchanged under data.\n\nGiving never overwrites a row that exists: it reports the row unchanged, with its source. To change a source, remove and give again. Giving and removing are safe to repeat. No automatic retry. The account number is checked before any credential is read or request sent (exit 2).\n\nExit 0 success; 3 the site needs a site administrator's sign-in; 4 the site refused (not a site administrator, no account with that number, a malformed request), with the site's code; 8 the route is not enabled on this site, nothing was changed; 7 a give or remove got no answer, or the site could not confirm it: re-run the same command; 1 the site could not read the rows, or its answer was incomplete. No token is printed.")
+ },
  _ => c,
  };
     c
