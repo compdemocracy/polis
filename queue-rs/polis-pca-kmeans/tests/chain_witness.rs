@@ -15,6 +15,8 @@
 //! silhouettes) must be within `1e-6 + 1e-4 * max(|rust|, |python|)`; the
 //! largest difference of each kind is printed.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use polis_pca_kmeans::kmeans::{
@@ -154,7 +156,8 @@ impl Floats {
             self.max_at = place.to_owned();
         }
         // NaN is never within.
-        if !(diff <= 1e-6 + 1e-4 * rust.abs().max(python.abs())) {
+        let within = diff <= 1e-6 + 1e-4 * rust.abs().max(python.abs());
+        if !within {
             self.over
                 .push(format!("{place}: rust {rust:e}, python {python:e}"));
         }
