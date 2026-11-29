@@ -3,9 +3,10 @@
 //!
 //! This is the main math's PCA in one written order of arithmetic, so the
 //! same matrix and start vectors give the same bits on every machine. Each
-//! step follows the Python engine's arithmetic-ordered PCA
-//! (`delphi/polismath/pca_kmeans_rep/pca.py` at commit 2e834d024) operation
-//! for operation:
+//! step follows the Python engine's arithmetic-ordered PCA (the order that
+//! commit 7699a207a introduced into `delphi/polismath/pca_kmeans_rep/pca.py`;
+//! commit 89268496c later put BLAS back into its power step) operation for
+//! operation:
 //!
 //! 1. **Imputation.** A missing vote (NaN) is replaced by its column's mean
 //!    over the observed cells, `sum / count`, one IEEE division; a column
