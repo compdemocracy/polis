@@ -53,9 +53,10 @@ sys.exit(1 if found else 0)
 PY
 echo 'source scan: nothing forbidden under src/'
 
-# The fixture checksums: every fixture is listed, and every listed file has
-# its SHA-256.
-python3 -I - "$CHECK_ROOT/$CRATE/tests/fixtures/vw" <<'PY2' || fail 'the fixture checksums do not hold'
+# The fixture checksums: in every fixture folder, every fixture is listed,
+# and every listed file has its SHA-256.
+for fixtures in "$CHECK_ROOT/$CRATE"/tests/fixtures/*/; do
+python3 -I - "$fixtures" <<'PY2' || fail 'the fixture checksums do not hold'
 import hashlib, os, sys
 root = sys.argv[1]
 listed = {}
@@ -68,8 +69,9 @@ assert on_disk == set(listed), f"files and SHA256SUMS differ: {sorted(on_disk ^ 
 for name, digest in listed.items():
     with open(os.path.join(root, name), "rb") as f:
         assert hashlib.sha256(f.read()).hexdigest() == digest, f"{name}: SHA-256 differs"
-print(f"fixture checksums: {len(listed)} files match")
+print(f"fixture checksums: {len(listed)} files match in {os.path.basename(root.rstrip('/'))}")
 PY2
+done
 
 # The PCA's fixture checksums (tests/fixtures/vw-pca), the same way.
 python3 -I - "$CHECK_ROOT/$CRATE/tests/fixtures/vw-pca" <<'PY3' || fail 'the PCA fixture checksums do not hold'
