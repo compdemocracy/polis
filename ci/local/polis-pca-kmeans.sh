@@ -73,16 +73,16 @@ print(f"fixture checksums: {len(listed)} files match in {os.path.basename(root.r
 PY2
 done
 
-# The PCA's fixture checksums (tests/fixtures/vw-pca), the same way.
-python3 -I - "$CHECK_ROOT/$CRATE/tests/fixtures/vw-pca" <<'PY3' || fail 'the PCA fixture checksums do not hold'
-import hashlib, os, sys
+# The chain witness folds the public biodiversity export where the repository
+# keeps it (delphi/real_data); its SHA-256 must be the one the Python
+# recording it is compared with names.
+python3 -I - "$CHECK_ROOT" <<'PY3' || fail 'the biodiversity export is not the one the recording was made from'
+import hashlib, json, os, sys
 root = sys.argv[1]
-with open(os.path.join(root, "SHA256SUMS")) as f:
-    listed = dict(reversed(line.rstrip("\n").split("  ", 1)) for line in f)
-on_disk = {n for n in os.listdir(root) if n != "SHA256SUMS"}
-assert on_disk == set(listed), f"files and SHA256SUMS differ: {sorted(on_disk ^ set(listed))}"
-for name, digest in listed.items():
-    with open(os.path.join(root, name), "rb") as f:
-        assert hashlib.sha256(f.read()).hexdigest() == digest, f"{name}: SHA-256 differs"
-print(f"PCA fixture checksums: {len(listed)} files match")
+csv = os.path.join(root, "delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv")
+with open(os.path.join(root, "queue-rs/polis-pca-kmeans/tests/fixtures/kmeans/biodiversity.json")) as f:
+    recorded = json.load(f)["votes_csv_sha256"]
+with open(csv, "rb") as f:
+    assert hashlib.sha256(f.read()).hexdigest() == recorded, "SHA-256 differs"
+print("biodiversity export: the SHA-256 the recording names")
 PY3
