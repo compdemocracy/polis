@@ -9,6 +9,7 @@ import { mockAuth } from '../../../test-utils'
 import { UserProvider } from '../../../util/auth'
 import * as actions from '../../../actions'
 import PolisNet from '../../../util/net'
+import { Polis2AccessProvider, POLIS2_UNKNOWN_TEXT } from '../../../util/polis2Access'
 import ReportsList from './ReportsList'
 import theme from '../../../theme'
 
@@ -370,5 +371,101 @@ describe('ReportsList', () => {
     // ReportsList doesn't check permissions itself - that's handled by the parent ConversationAdmin
     // So it will show loading state even with is_mod: false
     expect(screen.getByText('Loading Reports...')).toBeInTheDocument()
+  })
+})
+
+describe('ReportsList: the Polis 2 controls follow the server answer', () => {
+  let originalFetch
+  let pending
+
+  const SELECTOR = /Select which comments will be visible in this report/
+  const LABEL = 'Showing all comments, including those moderated out'
+  const TOPIC_LINKS = ['Topic:', 'Topics Viz:', 'Topic Stats:', 'Topic Map Narrative:']
+  const UPSELL = 'Analysis & Insights:'
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    mockAuth.isAuthenticated = true
+    mockAuth.isLoading = false
+    originalFetch = global.fetch
+    pending = []
+    global.fetch = jest.fn(
+      () => new Promise((resolve, reject) => pending.push({ resolve, reject }))
+    )
+    PolisNet.getAccessTokenSilentlySPA = jest.fn().mockResolvedValue('made-up-access-token')
+    PolisNet.polisGet = jest
+      .fn()
+      .mockResolvedValue([{ report_id: 'r-made-up', modified: String(Date.now()), mod_level: -2 }])
+  })
+
+  afterEach(() => {
+    global.fetch = originalFetch
+  })
+
+  const renderExpanded = async () => {
+    const store = createMockStore({
+      conversationData: { conversation_id: 'test123', is_mod: true, loading: false }
+    })
+    renderWithProviders(
+      <Polis2AccessProvider>
+        <ReportsList />
+      </Polis2AccessProvider>,
+      { store }
+    )
+    const card = await screen.findByTestId('report-list-item')
+    fireEvent.click(card)
+    expect(screen.getByText('Report URLs')).toBeInTheDocument()
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1))
+  }
+
+  const answer = (entitled) =>
+    act(async () =>
+      pending[0].resolve({ status: 200, json: () => Promise.resolve({ delphi_entitled: entitled }) })
+    )
+
+  const expectNoTopicLinks = () => {
+    for (const title of TOPIC_LINKS) expect(screen.queryByText(title)).not.toBeInTheDocument()
+  }
+
+  it('shows no control and no upsell while the answer loads', async () => {
+    await renderExpanded()
+    expect(screen.queryByText(SELECTOR)).not.toBeInTheDocument()
+    expect(screen.queryByText(LABEL)).not.toBeInTheDocument()
+    expectNoTopicLinks()
+    expect(screen.queryByText(UPSELL)).not.toBeInTheDocument()
+    expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
+    expect(screen.getByText('Standard Report:')).toBeInTheDocument()
+  })
+
+  it("shows the selector, the label and the topic links on 'yes'", async () => {
+    await renderExpanded()
+    await answer(true)
+    expect(screen.getByText(SELECTOR)).toBeInTheDocument()
+    expect(screen.getByText(LABEL)).toBeInTheDocument()
+    for (const title of TOPIC_LINKS) expect(screen.getByText(title)).toBeInTheDocument()
+    expect(screen.queryByText(UPSELL)).not.toBeInTheDocument()
+    expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
+  })
+
+  it("shows the upsell link, unchanged, on 'no'", async () => {
+    await renderExpanded()
+    await answer(false)
+    expect(screen.getByText(UPSELL)).toBeInTheDocument()
+    const upsell = screen.getByText('Discover more with Delphi - advanced data analysis and AI')
+    expect(upsell).toHaveAttribute('href', 'https://pro.pol.is/')
+    expect(screen.queryByText(SELECTOR)).not.toBeInTheDocument()
+    expect(screen.queryByText(LABEL)).not.toBeInTheDocument()
+    expectNoTopicLinks()
+    expect(screen.queryByText(POLIS2_UNKNOWN_TEXT)).not.toBeInTheDocument()
+  })
+
+  it("shows the one line in place of the upsell on 'unknown'", async () => {
+    await renderExpanded()
+    await act(async () => pending[0].reject(new TypeError('Failed to fetch')))
+    expect(screen.getByText(POLIS2_UNKNOWN_TEXT)).toBeInTheDocument()
+    expect(screen.queryByText(UPSELL)).not.toBeInTheDocument()
+    expect(screen.queryByText(SELECTOR)).not.toBeInTheDocument()
+    expect(screen.queryByText(LABEL)).not.toBeInTheDocument()
+    expectNoTopicLinks()
   })
 })
