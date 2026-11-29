@@ -1525,6 +1525,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-pca-kmeans"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "polis-queue-adapter"
 version = "0.1.0"
 dependencies = [

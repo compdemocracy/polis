@@ -71,6 +71,35 @@ impl VoteChoice {
             Self::Pass => "pass",
         }
     }
+    /// The number the math's vote matrix holds for this choice: agree
+    /// +1.0, disagree -1.0, pass 0.0. It is the Python engine's semantic
+    /// vote (`delphi/polismath/utils/vote_convention.py`, `semantic_vote`;
+    /// `AGREE = 1` in `delphi/polismath/utils/general.py`), which the PCA and
+    /// k-means read. It is neither the wire nor the storage number.
+    pub fn semantic_value(self) -> f64 {
+        match self {
+            Self::Agree => SEMANTIC_AGREE,
+            Self::Disagree => -SEMANTIC_AGREE,
+            Self::Pass => 0.0,
+        }
+    }
+}
+
+/// Agree inside the math's vote matrix (`VoteChoice::semantic_value`).
+pub const SEMANTIC_AGREE: f64 = 1.0;
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+    #[test]
+    fn semantic_value_is_agree_plus_one_and_opposite_to_the_wire() {
+        assert_eq!(VoteChoice::Agree.semantic_value(), 1.0);
+        assert_eq!(VoteChoice::Disagree.semantic_value(), -1.0);
+        let pass = VoteChoice::Pass.semantic_value();
+        assert_eq!(pass.to_bits(), 0.0f64.to_bits());
+        for choice in [VoteChoice::Agree, VoteChoice::Disagree] {
+            assert_eq!(choice.semantic_value(), -f64::from(choice.wire()));
+        }
+    }
 }
 
 /// Matches the server's CONSTANT_CONVENTION_SOURCE. A new storage convention
