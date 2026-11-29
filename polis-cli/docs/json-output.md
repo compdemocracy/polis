@@ -194,3 +194,50 @@ participant IDs, not a distinct-voter count. The envelope adds `size_scope` as
 adds PARTICIPANTS, STATEMENTS and VOTES columns. Other commands and the default
 list do not perform these additional reads. Cursor/date-sort/min-participants
 mode is separate and cannot be combined with size options.
+
+### The Polis 2 permission: `delphi access`
+
+    polis delphi access list --json
+    polis delphi access grant 1234 --json
+    polis delphi access grant 1234 --source auth0_role --json
+    polis delphi access revoke 1234 --json
+
+These list, give and remove the Polis 2 permission on the selected site, one row
+per account, through `GET`, `POST` and `DELETE /api/v3/delphi/entitlements`. Only
+a site administrator of that site may call the route; the site decides, and the
+route exists only where its operator has turned it on. Accounts are named by
+account number (uid, a decimal from 1 to 2147483647) and never by email; an
+invalid number is refused with exit 2 before any credential is read or request
+sent.
+
+`data` is the site's answer, checked against its shape and returned unchanged:
+
+- `list`: `{"rows":[{"uid","granted_at","granted_by","source","email"}],"truncated"}`.
+  `granted_at` is milliseconds since the epoch; `granted_by` is the account that
+  gave it, or `null`; `source` is `site_admin` or `auth0_role`; `email` is the
+  account's email as the site sends it, or `null`. Rows are in account-number
+  order; `truncated` is true when only the first 10000 were sent. Normal output
+  prints one line per account (the time in UTC) and then the count.
+- `grant` and `revoke`: `{"uid","changed","row"}`. A grant returns the row now
+  held; when the account already had it, `changed` is false and the row, with its
+  source, is unchanged (to change a source, remove and give again). A removal
+  returns the row removed, or `changed: false` and `row: null` when there was
+  none.
+
+A missing or extra field, or an answer about another account, is
+`invalid_response` (exit 1); nothing is filled in. Giving and removing are safe
+to repeat, and nothing is retried automatically.
+
+| Exit | When |
+|---|---|
+| 0 | Success, including a give or remove that changed nothing |
+| 2 | The account number or `--source` is invalid; nothing was sent |
+| 3 | The site needs a site administrator's sign-in (HTTP 401) |
+| 4 | The site refused: not a site administrator (403), no account with that number (404), a malformed request (400) |
+| 8 | `capability_unavailable`: the site answered 404 without the route's own code, so the route is not enabled there; nothing was changed |
+| 7 | A give or remove got no answer, or the site could not confirm it (500 with the write code, 503 busy): re-run the same command |
+| 1 | The site could not read the rows (500 with the read code, or any 5xx on `list`), or its answer was incomplete |
+
+Each refusal keeps the site's code in `error.upstream.code` (for example
+`polis_err_delphi_entitlements_not_site_admin`) beside a plain sentence; normal
+output prints it as `Server code:`. No token is printed.
