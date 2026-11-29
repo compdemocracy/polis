@@ -94,7 +94,8 @@ mod semantic_tests {
     fn semantic_value_is_agree_plus_one_and_opposite_to_the_wire() {
         assert_eq!(VoteChoice::Agree.semantic_value(), 1.0);
         assert_eq!(VoteChoice::Disagree.semantic_value(), -1.0);
-        assert_eq!(VoteChoice::Pass.semantic_value().to_bits(), 0.0f64.to_bits());
+        let pass = VoteChoice::Pass.semantic_value();
+        assert_eq!(pass.to_bits(), 0.0f64.to_bits());
         for choice in [VoteChoice::Agree, VoteChoice::Disagree] {
             assert_eq!(choice.semantic_value(), -f64::from(choice.wire()));
         }
