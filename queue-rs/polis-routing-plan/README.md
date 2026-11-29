@@ -698,3 +698,28 @@ dropped reference is never the last, and only reclamation destroys a plan.
 reading of the budget's size are the server's. A pre-build bound on a plan
 build's own memory is not computed here: `admit_build` takes it as the
 caller's allowance.
+
+## 13. The neighbour lists (built; nothing calls them)
+
+`src/neighbours.rs` builds, from the stored embedding vectors of a
+conversation's comments, each comment's exact nearest neighbours by cosine
+similarity (k at most `MAX_NEIGHBOUR_K`), with an edge weight from the rank
+(`RANK_KERNEL_K10`, exp(-rank / 10) as a 32-bit float). A comment whose
+vector is all zeros is left out of every list and counted, not guessed.
+Equal similarities are ordered by comment id, and an update for newly
+added comments gives the same lists as a full build. The lists
+are handed out as four plain vectors (ids, offsets, targets, weights), the
+form the equation crate's nearby-importance term reads. Nothing here reads
+a database or a model: the caller hands in the vectors, and the lists are
+built over exactly the comments it passes. The intended caller passes the
+comments participants can be shown, so a moderated-out comment is in no
+list; that is the caller's choice, not built in. For k below 10 the weights
+are the first k entries of the k = 10 table, a choice made here (a kernel
+for another k would be its own table). k, and which run's vectors are used,
+are parameters with no default, set by the platform. The working-set figure
+`neighbour_build_bytes` is an upper bound on what one build or update
+allocates, and every allocation is fallible (a typed refusal, never an
+abort). Its fixtures
+(`tests/fixtures/neighbours-1/`, from an independent Python generator) are
+listed with their SHA-256 in `tests/fixtures/SHA256SUMS`, and a digest test
+pins a seeded build of 500 comments.

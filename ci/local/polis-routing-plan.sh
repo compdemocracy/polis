@@ -5,7 +5,8 @@
 # environment, threads, processes, output or global state; the same list as
 # the routing equation crate's; build.rs, which runs at build time only and
 # reads the compiler's release, is outside it) and the dependency rule (it depends on
-# polis-routing-equation, serde, serde_json and sha2, and nothing else). They
+# polis-routing-equation, serde, serde_json and sha2, and nothing else);
+# the fixture checksums are checked last. They
 # are review aids, not a proof: someone editing this script defeats them.
 . "$(dirname "$0")/runtime.sh"
 
@@ -106,3 +107,27 @@ for edge in nodes[0]["deps"]:
         sys.exit(f"{name} is not the locked crates.io dependency")
 print("dependency rule: polis-routing-plan depends on " + ", ".join(sorted(deps)))
 PY3
+
+# The fixture checksums, as the routing equation crate's: every file under
+# tests/fixtures is listed in tests/fixtures/SHA256SUMS, and every listed file
+# has its SHA-256.
+python3 -I - "$CHECK_ROOT/$CRATE/tests/fixtures" <<'PY4' || fail 'the fixture checksums do not hold'
+import hashlib, os, sys
+root = sys.argv[1]
+listed = {}
+with open(os.path.join(root, "SHA256SUMS")) as f:
+    for line in f:
+        digest, name = line.rstrip("\n").split("  ", 1)
+        listed[name] = digest
+on_disk = set()
+for d, _, files in os.walk(root):
+    for n in files:
+        rel = os.path.relpath(os.path.join(d, n), root)
+        if rel != "SHA256SUMS" and "__pycache__" not in rel:
+            on_disk.add(rel)
+assert on_disk == set(listed), f"files and SHA256SUMS differ: {sorted(on_disk ^ set(listed))}"
+for name, digest in listed.items():
+    with open(os.path.join(root, name), "rb") as f:
+        assert hashlib.sha256(f.read()).hexdigest() == digest, f"{name}: SHA-256 differs"
+print(f"fixture checksums: {len(listed)} files match")
+PY4

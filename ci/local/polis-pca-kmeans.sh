@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # The vote matrix, PCA and k-means crate's checks (queue-rs/polis-pca-kmeans):
-# format, clippy, its tests, the source scan (nothing under src/ reaches
-# files, network, clock, environment, threads, processes, output, global
-# state, an unordered hash map or a fused multiply-add), and the fixture
-# checksums. The crate's own test crate_dependencies_are_the_allowed_list
+# format, clippy, its tests, the source scan (nothing in the library, that is
+# src/ outside src/bin/, reaches files, network, clock, environment, threads,
+# processes, output, global state, an unordered hash map or a fused
+# multiply-add; a binary under src/bin/ may in addition use standard input,
+# standard output, standard error and the process exit code, and nothing
+# else of that list), and the fixture checksums. The crate's own test crate_dependencies_are_the_allowed_list
 # holds its dependency list. These are review aids, not a proof: someone
 # editing this script defeats them.
 . "$(dirname "$0")/runtime.sh"
@@ -19,39 +21,81 @@ fail() { printf 'check-polis-pca-kmeans: %s\n' "$*" >&2; exit 1; }
   cargo test --locked -p polis-pca-kmeans
 )
 
-# The source scan. A line that is only a comment is not code.
+# The source scan. A line that is only a comment is not code. The library
+# (every file under src/ except src/bin/) is held to the whole list. A binary
+# under src/bin/ is a harness around the library, not the library: it may read
+# standard input, write standard output and standard error, and end with a
+# process exit code, and is held to everything else on the list (no files, no
+# network, no clock, no environment or arguments, no threads, no other part
+# of std::process, no dbg!).
 python3 -I - "$CHECK_ROOT/$CRATE/src" <<'PY' || fail 'the source scan found a forbidden item under src/'
 import pathlib, re, sys
 forbidden = [r"std::fs", r"std::net", r"std::time", r"std::env", r"std::thread", r"std::process",
              r"std::io::stdout", r"std::io::stderr", r"\b(?:e?print(?:ln)?|dbg)!",
+             # Standard input, and the standard streams reached through io:: or a
+             # grouped import of std::io.
+             r"std::io::stdin", r"\bio::std(?:in|out|err)\b", r"std::io::\{[^}]*\bstd(?:in|out|err)\b",
              r"\bstatic\s+mut\b", r"\bthread_local!", r"\bunsafe\b", r"\brand\b", r"\btokio\b",
              r"\bpostgres\b", r"\brayon\b", r"\bHashMap\b", r"\bHashSet\b", r"\bmul_add\b",
              # A grouped import, use std::{fs, ...}, names no std::fs.
-             r"std::\{.*\b(?:fs|net|time|env|thread|process)\b"]
+             r"std::\{.*\b(?:fs|net|time|env|thread|process|io)\b"]
 # The one allowed use: order.rs's test showing what a fused step would give.
 allowed = {("order.rs", "assert_eq!(a.mul_add(a, -rounded), 2.0_f64.powi(-54));"),
            ("order.rs", '"mul_add", ".sum(", ".sum::", ".fold(", ".reduce(", "rayon", "thread",')}
 # The scan checks itself first: each line on the left must be refused, each on
 # the right must pass.
-refused = ["use std::{fs::File, io};", "use std::{env};", "use std::{collections::BTreeMap, net::TcpStream};"]
+refused = ["use std::{fs::File, io};", "use std::{env};", "use std::{collections::BTreeMap, net::TcpStream};",
+           "use std::{io};", "use std::io::{stdout, Write};", "let s = io::stdout();",
+           "std::io::stdin().read_line(&mut s)", "use std::{io::Write};"]
 passed = ["use std::collections::{BTreeMap, BTreeSet};", "use std::{collections::BTreeMap};"]
 for code in refused:
     assert any(re.search(p, code) for p in forbidden), f"the scan would let through: {code}"
 for code in passed:
     assert not any(re.search(p, code) for p in forbidden), f"the scan would refuse: {code}"
+# The rule for src/bin/: the same list, less standard input, output, error
+# and the print macros, and with std::process narrowed to std::process::exit.
+# dbg! stays refused.
+let_through = {r"std::process", r"std::io::stdout", r"std::io::stderr", r"\b(?:e?print(?:ln)?|dbg)!",
+               r"std::io::stdin", r"\bio::std(?:in|out|err)\b", r"std::io::\{[^}]*\bstd(?:in|out|err)\b"}
+assert let_through <= set(forbidden), "the src/bin/ rule names a pattern the library list does not have"
+forbidden_bin = [p for p in forbidden if p not in let_through] + [
+    r"std::process(?!::exit\()", r"\bdbg!"]
+# The src/bin/ rule checks itself the same way. What a binary may do must still
+# be refused in the library.
+bin_refused = ["std::process::Command::new(\"sh\")", "use std::process::Command;", "use std::process;",
+               "std::process::abort()", "let a = std::env::args();", "std::fs::read(\"x\")",
+               "std::fs::write(\"x\", b)", "std::net::TcpStream::connect(a)", "std::thread::spawn(f)",
+               "std::time::Instant::now()", "dbg!(x);", "use std::{fs, io};", "let m = HashMap::new();",
+               "x.mul_add(y, z)", "unsafe { f() }"]
+bin_passed = ["std::process::exit(2)", "std::io::stdin().read_to_string(&mut text)",
+              "let mut stdout = std::io::stdout().lock();", "let e = std::io::stderr();",
+              'eprintln!("math-chain: refused: {reason}");', 'println!("{out}");', "use std::io::{Read, Write};"]
+for code in bin_refused:
+    assert any(re.search(p, code) for p in forbidden_bin), f"the src/bin/ rule would let through: {code}"
+    assert any(re.search(p, code) for p in forbidden), f"the library scan would let through: {code}"
+for code in bin_passed:
+    assert not any(re.search(p, code) for p in forbidden_bin), f"the src/bin/ rule would refuse: {code}"
+for code in bin_passed[:-1]:
+    assert any(re.search(p, code) for p in forbidden), f"the library scan would let through: {code}"
+root = pathlib.Path(sys.argv[1])
 found = 0
-for path in sorted(pathlib.Path(sys.argv[1]).rglob("*.rs")):
+binaries = 0
+for path in sorted(root.rglob("*.rs")):
+    in_bin = path.relative_to(root).parts[0] == "bin"
+    binaries += in_bin
+    patterns = forbidden_bin if in_bin else forbidden
     for number, line in enumerate(path.read_text().splitlines(), 1):
         code = line.strip()
-        if code.startswith("//") or (path.name, code) in allowed:
+        if code.startswith("//") or (not in_bin and (path.name, code) in allowed):
             continue
-        for pattern in forbidden:
+        for pattern in patterns:
             if re.search(pattern, code):
                 print(f"{path}:{number}: {pattern}: {code}")
                 found += 1
+print(f"source scan: {binaries} file(s) under src/bin/ held to the binary rule")
 sys.exit(1 if found else 0)
 PY
-echo 'source scan: nothing forbidden under src/'
+echo 'source scan: nothing forbidden in the library; nothing beyond standard input, output, error and the exit code under src/bin/'
 
 # The fixture checksums: in every fixture folder, every fixture is listed,
 # and every listed file has its SHA-256.
