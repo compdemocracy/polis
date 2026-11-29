@@ -36,3 +36,6 @@ pub struct Pid(pub i32);
 /// A comment's number in one conversation (`comments.tid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tid(pub i32);
+
+/// The PCA (`pca`), its result (`Pca`) and the participants' projections (`project`).
+pub use pca::{Pca, pca, project};

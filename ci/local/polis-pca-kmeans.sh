@@ -70,3 +70,17 @@ for name, digest in listed.items():
         assert hashlib.sha256(f.read()).hexdigest() == digest, f"{name}: SHA-256 differs"
 print(f"fixture checksums: {len(listed)} files match")
 PY2
+
+# The PCA's fixture checksums (tests/fixtures/vw-pca), the same way.
+python3 -I - "$CHECK_ROOT/$CRATE/tests/fixtures/vw-pca" <<'PY3' || fail 'the PCA fixture checksums do not hold'
+import hashlib, os, sys
+root = sys.argv[1]
+with open(os.path.join(root, "SHA256SUMS")) as f:
+    listed = dict(reversed(line.rstrip("\n").split("  ", 1)) for line in f)
+on_disk = {n for n in os.listdir(root) if n != "SHA256SUMS"}
+assert on_disk == set(listed), f"files and SHA256SUMS differ: {sorted(on_disk ^ set(listed))}"
+for name, digest in listed.items():
+    with open(os.path.join(root, name), "rb") as f:
+        assert hashlib.sha256(f.read()).hexdigest() == digest, f"{name}: SHA-256 differs"
+print(f"PCA fixture checksums: {len(listed)} files match")
+PY3

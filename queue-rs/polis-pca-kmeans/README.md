@@ -102,3 +102,62 @@ Python engine.
   2,341 votes (update 1, from nothing) and then with the remaining 2,342
   (update 2), with no moderation, and saved `Conversation._get_clean_matrix()`
   after each, with numpy 1.26.4 and pandas 2.3.3.
+
+## The PCA (`src/pca.rs`)
+
+`pca(matrix, start_vectors) -> Pca` takes the fold's matrix (agree +1.0,
+NaN for no vote) and the previous update's components (empty for a cold
+start) and returns the column means (`center`) and up to two unit
+components (`comps`), one value per column in the matrix's column order.
+`project(matrix, &pca)` gives each participant's two coordinates, in row
+order. Nothing is kept between calls: the warm start is an argument.
+
+Every operation follows the arithmetic-ordered Python PCA
+(`delphi/polismath/pca_kmeans_rep/pca.py` at commit 2e834d024): missing
+votes imputed by the column's mean (a sum then one division); the centre
+from row 0, then times `1.0 / n`; the power iteration `Xᵀ(X·v)` with each
+chain sequential from +0.0, at most 101 products, an early exit only on an
+eigenvalue exactly equal to the previous one, and the product itself
+returned when the eigenvalue is 0.0; deflation before the second component;
+a start vector padded with 1.0 for new columns; and a cold start from
+numpy's `default_rng(42)` (`SeedSequence` and `PCG64` ported in integer
+arithmetic, `random()` as `(next_u64 >> 11) * 2^-53`). A projection is the
+dot of the observed centred cells with each component, times
+`sqrt(m / seen)`, where `m / seen` is rounded to 16 significant digits, half
+to even, before it becomes an f64. No fused multiply-add, no BLAS, no
+threads; the one call outside the crate's own arithmetic is `f64::sqrt`,
+which is correctly rounded.
+
+Its tests (`tests/pca_witness.rs`, and the unit tests in `src/pca/tests.rs`):
+
+- `pca_matches_ordered_reference_on_the_witness`: on the public vw votes,
+  update 1 cold and update 2 warm from update 1's components, the centre,
+  components and projections are the same bits as the arithmetic-ordered
+  Python engine's.
+- `pca_cold_draws_equal_numpy_pcg64`: the first 204 draws equal numpy's.
+- `pca_against_served_engine_within_g12`: against the engine as served
+  today (its power step is BLAS), every value is within
+  `1e-6 + 1e-4 * max(|a|, |b|)`; the number of values that differ and the
+  largest difference are printed for each array (`--nocapture`).
+- `pca_bits_equal_on_aarch64_and_x86_64`: a digest of every output on the
+  witness and on a larger generated conversation (with moderated-out
+  columns) is a fixed constant. Run natively on aarch64, and on x86_64 in a
+  container, for example
+  `docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src/queue-rs rust:1.98.1-slim cargo test --locked -p polis-pca-kmeans`.
+- `pca_warm_start_pads_new_columns_with_one`,
+  `pca_cold_components_take_consecutive_draws`,
+  `pca_projection_ratio_is_sixteen_digit_half_even`, and the empty, one-row
+  and no-variance cases.
+
+### The PCA's fixtures
+
+`tests/fixtures/vw-pca/` holds float64 arrays the Python engine computed
+from the public vw export above (`tests/fixtures/vw/votes.csv`), in the same
+two updates as the matrix fixtures, on 2026-11-28, with numpy 1.26.4 and one
+BLAS thread; `SHA256SUMS` lists each file. `ordered_*` come from
+`delphi/polismath` at commit 2e834d024 (the arithmetic-ordered PCA),
+`edge_*` from commit c8ebd865e (the PCA as served, with a BLAS power step).
+`t1_*` is update 1 and `t2_*` update 2: `center`, `comps` (components as
+rows), `proj` (participants in matrix row order, two columns), and, from
+the ordered run only, `t1_cold_draws` (the 2 x 102 draws of the cold start)
+and `t2_start_vectors` (update 1's components, as fed to update 2).
