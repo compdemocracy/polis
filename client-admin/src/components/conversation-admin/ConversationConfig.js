@@ -3,12 +3,11 @@
 import { Heading, Box, Text } from 'theme-ui'
 import { useCallback, useRef } from 'react'
 import { useDispatch } from 'react-redux'
-import { useAuth } from 'react-oidc-context'
 import emoji from '../../util/emoji'
 
 import { CheckboxField } from './CheckboxField'
 import { useConversationData } from '../../util/conversation_data'
-import { hasDelphiEnabled } from '../../util/auth'
+import { POLIS2_YES, usePolis2Access } from '../../util/polis2Access'
 import ModerateCommentsSeed from './ModerateCommentSeed'
 import Spinner from '../framework/Spinner'
 import {
@@ -20,7 +19,7 @@ const ConversationConfig = () => {
   const dispatch = useDispatch()
   const conversationData = useConversationData()
   const { loading, error } = conversationData
-  const { user: authUser } = useAuth()
+  const polis2Access = usePolis2Access()
   const topicRef = useRef(null)
   const descriptionRef = useRef(null)
 
@@ -170,7 +169,7 @@ const ConversationConfig = () => {
         always collected.
       </Text>
 
-      {hasDelphiEnabled(authUser) && (
+      {polis2Access === POLIS2_YES && (
         <CheckboxField field="topics_enabled" label="Topics Enabled">
           [EXPERIMENTAL FEATURE] Participants can select priority topics. (Requires advanced
           reporting).
