@@ -28,9 +28,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::Pid;
+use crate::fold::Vote;
 use crate::silhouette::{labels_from_clusters, silhouette};
 use crate::smoother::{SmootherState, advance};
+use crate::{Pid, Tid};
 
 /// A cluster's id. Ids are the lineage: stable across updates, a new id is
 /// one more than the largest, a merge keeps the larger side's id.
@@ -75,9 +76,13 @@ pub const SAME_CLUSTERING_THRESHOLD: f64 = 0.01;
 pub struct KmeansState {
     /// The in-conversation participants (carried: once in, always in).
     pub in_conv: BTreeSet<Pid>,
-    /// The base clusters, sorted by id.
+    /// The base clusters, sorted by id. Each cluster's members are in the
+    /// order this crate gave them (the row order of the update that made
+    /// them); the warm start sums the members' rows in that order, so a
+    /// store that keeps this state must keep both orders as they are.
     pub base_clusters: Vec<BaseCluster>,
-    /// The group clustering for every k tried, each sorted by id.
+    /// The group clustering for every k tried, each sorted by id, members
+    /// in the order given (as for the base clusters).
     pub group_clusterings: BTreeMap<usize, Vec<GroupCluster>>,
     /// The smoother's integers.
     pub smoother: SmootherState,
@@ -88,19 +93,43 @@ pub struct KmeansState {
 pub struct KmeansInput<'a> {
     /// This update's projections, in the PCA's row order.
     pub proj: &'a [(Pid, Point)],
-    /// Each participant's vote count, in the matrix's row order, counted on
-    /// the matrix before moderation (a vote on a moderated-out comment
-    /// counts; a moderated-out cell with no vote does not).
-    ///
-    /// It is an input on purpose and is never recomputed from the fold's
-    /// matrix: the fold writes 0.0 into a moderated-out column in every row,
-    /// voted or not, so counting the non-NaN cells there would count cells
-    /// nobody voted in. Count on a fold with no comment moderated out (or
-    /// from the votes themselves), as the Python engine counts on its matrix
-    /// before moderation.
-    pub vote_counts: &'a [(Pid, u64)],
-    /// The number of comments (columns) in that matrix.
+    /// Each participant's vote count before moderation, in the matrix's row
+    /// order (see [`VoteCounts`], which only the votes themselves can make).
+    pub vote_counts: &'a VoteCounts,
+    /// The number of comments (columns) in the matrix before moderation.
+    /// The fold keeps a moderated-out comment's column, so the fold's
+    /// `n_cols()` is this number; a fold that ever dropped such columns
+    /// would make it wrong without any error.
     pub n_comments: usize,
+}
+
+/// Each participant's vote count before moderation, in the matrix's row
+/// order: a vote on a moderated-out comment counts; a moderated-out cell
+/// with no vote does not.
+///
+/// It is its own type so that the wrong count cannot be passed by mistake.
+/// The fold writes 0.0 into a moderated-out column in every row, voted or
+/// not, so counting the non-NaN cells of the matrix the PCA read would count
+/// cells nobody voted in, and admit participants the Python engine (which
+/// counts on its matrix before moderation) leaves out. There is no way to
+/// make one from a [`crate::Matrix`]: [`vote_counts_before_moderation`]
+/// counts them from the votes, and [`VoteCounts::from_engine_recording`]
+/// wraps counts the Python engine recorded, for replaying its witness.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoteCounts(Vec<(Pid, u64)>);
+
+impl VoteCounts {
+    /// Counts the Python engine recorded (its own count before moderation),
+    /// for tests that replay its recordings. A caller with votes uses
+    /// [`vote_counts_before_moderation`].
+    pub fn from_engine_recording(counts: Vec<(Pid, u64)>) -> Self {
+        Self(counts)
+    }
+
+    /// The counts, in row order.
+    pub fn as_slice(&self) -> &[(Pid, u64)] {
+        &self.0
+    }
 }
 
 /// One update's result.
@@ -127,6 +156,17 @@ pub struct KmeansOutput {
 /// them cold); with projections but nobody in, the same except that the
 /// in-conversation set is updated.
 pub fn kmeans_update(input: &KmeansInput<'_>, previous: &KmeansState) -> KmeansOutput {
+    debug_assert!(
+        previous.base_clusters.windows(2).all(|w| w[0].id < w[1].id),
+        "the carried base clusters must be sorted by id"
+    );
+    debug_assert!(
+        previous
+            .group_clusterings
+            .values()
+            .all(|gc| gc.windows(2).all(|w| w[0].id < w[1].id)),
+        "each carried group clustering must be sorted by id"
+    );
     let carried = |in_conv: BTreeSet<Pid>| KmeansOutput {
         state: KmeansState {
             in_conv,
@@ -141,7 +181,11 @@ pub fn kmeans_update(input: &KmeansInput<'_>, previous: &KmeansState) -> KmeansO
     if input.proj.is_empty() {
         return carried(previous.in_conv.clone());
     }
-    let in_conv = in_conversation(input.vote_counts, input.n_comments, &previous.in_conv);
+    let in_conv = in_conversation(
+        input.vote_counts.as_slice(),
+        input.n_comments,
+        &previous.in_conv,
+    );
     let feed: Vec<(Pid, Point)> = input
         .proj
         .iter()
@@ -186,6 +230,30 @@ pub fn kmeans_update(input: &KmeansInput<'_>, previous: &KmeansState) -> KmeansO
         chosen_k: chosen,
         group_clusters,
     }
+}
+
+/// Each participant's vote count before moderation, in the given row order:
+/// the number of distinct comments the participant has a vote on among
+/// `votes`, whether or not the comment is moderated out. This is the count
+/// [`KmeansInput::vote_counts`] needs (the engine's non-NaN cells of its
+/// matrix before moderation); pass the matrix's rows (`matrix.rows()`) and
+/// the same votes the fold read. Never count cells of a fold that had
+/// comments moderated out: it holds 0.0 in those columns for every row,
+/// voted or not.
+pub fn vote_counts_before_moderation(rows: &[Pid], votes: &[Vote]) -> VoteCounts {
+    let mut cells: BTreeSet<(Pid, Tid)> = BTreeSet::new();
+    for v in votes {
+        cells.insert((v.pid, v.tid));
+    }
+    let mut per: BTreeMap<Pid, u64> = BTreeMap::new();
+    for (pid, _) in &cells {
+        *per.entry(*pid).or_insert(0) += 1;
+    }
+    VoteCounts(
+        rows.iter()
+            .map(|pid| (*pid, per.get(pid).copied().unwrap_or(0)))
+            .collect(),
+    )
 }
 
 /// The largest k tried at the group level:
@@ -919,6 +987,87 @@ mod tests {
         ];
         let step = cluster_step(&data, &clusters, None);
         assert_eq!(step[1].members, vec![Pid(2), Pid(3)]);
+    }
+
+    /// Rust (unfused) and Python on a machine whose BLAS fuses a multiply and
+    /// an add can assign this participant to different clusters. The test
+    /// pins the case and Rust's answer; it does not claim Python's.
+    ///
+    /// Sixteen participants with the same coordinates x form one cluster,
+    /// whose centre (their sequential mean) is x moved by one or two units
+    /// in the last place; a cluster carried from the previous update holds
+    /// one participant whose coordinates are now exactly x. This crate
+    /// rounds each product before adding it, so the distance from x to the
+    /// mean centre is 8.43e-8 and x joins the singleton (index 0). Where the
+    /// Python engine's BLAS fuses the second product into the sum (as it did
+    /// on the ARM machine where it was measured), that distance cancels to
+    /// 0.0, ties the singleton's 0.0, and the later centre (the mean, index
+    /// 1) wins.
+    ///
+    /// When a comparison with Python meets a case like this, the
+    /// certification names it as a tie tipped by the last bit (which update,
+    /// which participant, which two clusters, both distances in bits) after
+    /// recomputing the distances in the fused form shows that is what tipped
+    /// it. It never loosens a tolerance to make the difference pass.
+    #[test]
+    fn unfused_rust_and_fused_blas_python_can_assign_this_last_bit_tie_differently() {
+        let x = [
+            f64::from_bits(0xc007_a6e9_2c32_c062),
+            f64::from_bits(0x4007_43b0_0a9e_a744),
+        ];
+        let mut s = [0.0_f64, 0.0_f64];
+        for _ in 0..16 {
+            s[0] += x[0];
+            s[1] += x[1];
+        }
+        let mean = [s[0] / 16.0, s[1] / 16.0];
+        assert_eq!(mean[0].to_bits(), 0xc007_a6e9_2c32_c061);
+        assert_eq!(mean[1].to_bits(), 0x4007_43b0_0a9e_a742);
+        assert_eq!(expanded_distance(&x, &x), 0.0);
+        assert_eq!(expanded_distance(&x, &mean), 8.429369702178807e-8);
+        let names = [Pid(1)];
+        let rows = [x];
+        let data = Named::new(&names, &rows, false);
+        let clusters = vec![
+            Cluster {
+                id: 0,
+                members: vec![],
+                center: x,
+            },
+            Cluster {
+                id: 1,
+                members: vec![],
+                center: mean,
+            },
+        ];
+        let step = cluster_step(&data, &clusters, None);
+        assert_eq!(step.len(), 1);
+        assert_eq!(step[0].id, 0, "unfused: the singleton's exact 0.0 wins");
+    }
+
+    #[test]
+    fn vote_counts_before_moderation_count_distinct_comments() {
+        use crate::VoteChoice;
+        let vote = |pid, tid, created| Vote {
+            pid: Pid(pid),
+            tid: Tid(tid),
+            choice: VoteChoice::Pass,
+            created,
+        };
+        // Participant 1 votes on comments 0 and 1, and votes again on 0;
+        // participant 3 has a row but no vote here.
+        let votes = [vote(1, 0, 1), vote(1, 1, 2), vote(1, 0, 3), vote(2, 5, 4)];
+        let got = vote_counts_before_moderation(&[Pid(2), Pid(1), Pid(3)], &votes);
+        assert_eq!(got.as_slice(), &[(Pid(2), 1), (Pid(1), 2), (Pid(3), 0)][..]);
+        // The mistake the type is there to stop: counting the cells of a
+        // fold with comment 5 moderated out gives participant 1 three (the
+        // moderated-out column holds 0.0), not two.
+        let moderated = crate::fold(&crate::Order::default(), &votes, &BTreeSet::from([Tid(5)]));
+        let row = moderated.rows().iter().position(|p| *p == Pid(1));
+        let cells = row
+            .and_then(|r| moderated.row(r))
+            .map(|r| r.iter().filter(|x| !x.is_nan()).count());
+        assert_eq!(cells, Some(3));
     }
 
     #[test]

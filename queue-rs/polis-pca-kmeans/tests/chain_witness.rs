@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use polis_pca_kmeans::kmeans::{
     BaseCluster, Cluster, ClusterId, GroupCluster, KmeansInput, KmeansState, Point, kmeans_update,
+    vote_counts_before_moderation,
 };
 use polis_pca_kmeans::smoother::SmootherState;
 use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, StorageConvention};
@@ -70,11 +71,11 @@ fn export_votes(csv: &str) -> Vec<Vote> {
     votes
 }
 
-/// Each participant's vote count, in row order: the cells with a vote. It
-/// must be counted on a matrix folded with no comment moderated out, because
-/// the fold writes 0.0 into a moderated-out column in every row, voted or
-/// not; the engine counts before moderation too.
-fn vote_counts(before_moderation: &Matrix) -> Vec<(Pid, u64)> {
+/// Each participant's cells with a vote, in row order. Only a cross-check of
+/// the counts made from the votes: on a matrix with a comment moderated out
+/// it would be wrong, because the fold writes 0.0 into that column in every
+/// row, voted or not.
+fn cells_with_a_vote(before_moderation: &Matrix) -> Vec<(Pid, u64)> {
     before_moderation
         .rows()
         .iter()
@@ -225,7 +226,10 @@ fn chain_of_fold_pca_kmeans_matches_python_over_every_update() {
                 .copied()
                 .zip(project(&matrix, &this_pca))
                 .collect();
-            let counts = vote_counts(&matrix);
+            let counts = vote_counts_before_moderation(matrix.rows(), prefix);
+            // The same counts as the matrix's cells, here only because no
+            // comment is moderated out in either export.
+            assert_eq!(counts.as_slice(), &cells_with_a_vote(&matrix)[..], "{at}");
             let input = KmeansInput {
                 proj: &proj,
                 vote_counts: &counts,
@@ -248,7 +252,7 @@ fn chain_of_fold_pca_kmeans_matches_python_over_every_update() {
             discrete(
                 &mut differ,
                 &format!("{at}: vote counts"),
-                &counts,
+                &counts.as_slice().to_vec(),
                 &py_counts,
             );
             discrete(

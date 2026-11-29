@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use polis_pca_kmeans::Pid;
 use polis_pca_kmeans::kmeans::{
-    BaseCluster, Cluster, ClusterId, GroupCluster, KmeansInput, KmeansState, Point, base_kmeans,
-    clojure_hash_map_key_order, clojure_long_hash, group_kmeans, in_conversation, kmeans_update,
+    BaseCluster, Cluster, ClusterId, GroupCluster, KmeansInput, KmeansState, Point, VoteCounts,
+    base_kmeans, clojure_hash_map_key_order, clojure_long_hash, group_kmeans, in_conversation,
+    kmeans_update,
 };
 use polis_pca_kmeans::silhouette::{labels_from_clusters, silhouette};
 use polis_pca_kmeans::smoother::{SmootherState, advance};
@@ -353,9 +354,10 @@ fn run_chain(doc: &Value) -> Vec<polis_pca_kmeans::kmeans::KmeansOutput> {
     let mut state = KmeansState::default();
     let mut outs = Vec::new();
     for tick in ticks(doc) {
+        let counts = VoteCounts::from_engine_recording(tick.vote_counts.clone());
         let input = KmeansInput {
             proj: &tick.proj,
-            vote_counts: &tick.vote_counts,
+            vote_counts: &counts,
             n_comments: tick.n_comments,
         };
         let out = kmeans_update(&input, &state);

@@ -165,9 +165,25 @@ it applies in the code.
 
 - **The vote counts are counted before moderation.** `KmeansInput` takes
   each participant's vote count as an input. The fold writes 0 into a
-  moderated-out comment's column in every row, voted or not, so the counts
-  must never be recomputed from the fold's matrix: count on a fold with no
-  comment moderated out, or from the votes, as the engine does.
+  moderated-out comment's column in every row, voted or not, so counting
+  the fold's matrix would count cells nobody voted in. The counts therefore
+  have their own type, `VoteCounts`, which only
+  `vote_counts_before_moderation(matrix.rows(), votes)` makes from votes
+  (as the engine counts, before moderation); nothing makes one from a
+  matrix. The number of comments is the fold's column count, which is right
+  because the fold keeps a moderated-out comment's column.
+- **The carried k-means state keeps its orders.** The base clusters and
+  each grouping are sorted by id, and each cluster's members are in the
+  order this crate gave them; both orders change the arithmetic. A store
+  that keeps the state between updates must give it back exactly as it
+  was, numbers to the bit (a debug build checks the id order).
+- **A tie can be decided by the last bit of a distance.** This crate rounds
+  each product before adding it; the Python engine's BLAS can fuse a
+  multiply and an add into one rounding. On nearly identical points that
+  can send a participant to a different cluster. A unit test pins one such
+  case. A comparison with Python that meets one names it as a tie (which
+  update, participant and clusters, both distances in bits), after showing
+  that the fused arithmetic is what tipped it; it never loosens a tolerance.
 - **A stored vote that is not agree, disagree or pass must be refused** by
   whoever reads storage (the job fails, saying how many such rows there
   are), never skipped. The type the fold takes cannot hold one, and skipping
