@@ -1,7 +1,9 @@
-//! The main math's vote matrix, and (to come) its PCA and k-means, as a pure
-//! library: every result is a function of the arguments alone, computed in
-//! one fixed order of arithmetic, so the same inputs give the same bits on
-//! every machine.
+//! The main math's vote matrix, its PCA, and its k-means with the silhouette
+//! and the k-smoother, as a pure library: every result is a function of the
+//! arguments alone, computed in one fixed order of arithmetic, so the same
+//! inputs give the same bits on every machine. What one update hands the
+//! next (the fold's order, the PCA's components, the k-means state) is an
+//! argument and part of the result, never kept here.
 //!
 //! No database, no async runtime, no network, no files, no clock, no
 //! threads, no randomness from the operating system. Votes enter as the
