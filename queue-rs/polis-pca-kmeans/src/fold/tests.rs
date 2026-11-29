@@ -186,7 +186,11 @@ fn matrix_get_and_row_are_none_outside_the_matrix() {
     assert_eq!(m.row(usize::MAX), None);
     assert_eq!(m.get(0, 0), None);
 
-    let m = fold(&Order::default(), &[v(1, 1, Agree, 0), v(2, 1, Pass, 0)], &none());
+    let m = fold(
+        &Order::default(),
+        &[v(1, 1, Agree, 0), v(2, 1, Pass, 0)],
+        &none(),
+    );
     assert_eq!(m.get(1, 0), Some(0.0));
     assert_eq!(m.get(2, 0), None);
     assert_eq!(m.get(usize::MAX, 0), None);
