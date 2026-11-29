@@ -152,7 +152,9 @@ fn pca_cold_draws_equal_numpy_pcg64() {
 /// first 256 for four other seeds, the smallest and largest among them.
 #[test]
 fn pca_generator_equals_numpy_over_thousands_of_draws() {
-    let long = npy(include_bytes!("fixtures/numpy-pcg64/seed42_random_4096.npy"));
+    let long = npy(include_bytes!(
+        "fixtures/numpy-pcg64/seed42_random_4096.npy"
+    ));
     assert_eq!(long.shape, vec![4096]);
     let ours = Pcg64::numpy_default_rng(COLD_SEED).random(4096);
     assert_eq!(bit_differences(&ours, &long.values), 0);
