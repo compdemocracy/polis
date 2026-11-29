@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Recorded witnesses for the Rust math crate's own tests.
+
+Runs the Python engine's OWN functions (Conversation.update_votes,
+update_moderation, _compute_pca, _compute_user_vote_counts, _compute_clusters,
+calculate_silhouette_sklearn) on ONE public export from delphi/real_data,
+split in time order into --ticks equal batches (floor cuts, as
+make_kmeans_witness.py), each update warm from the one before, in the service's
+order: update_votes(recompute=False), then update_moderation(poll result,
+recompute=False), then the computations.
+
+Per-step state is recorded WITHOUT changing the engine: the module attribute
+legacy_kmeans.cluster_step (looked up by legacy_kmeans.kmeans at each call) and
+conversation.legacy_kmeans (the name _compute_clusters calls) are wrapped by
+functions that call the originals unchanged and copy what goes in and out.
+For each k-means call: level (base or group), k and the row names (the rows
+themselves are the projections of those participants at the base level and the
+base clusters' centres at the group level, both already in the update's
+record); for each Lloyd step: the clusters going in (id, centre), the
+assignment coming out (cluster id per row; the next step's clusters going in,
+or the call's result, give the centres coming out), and the two rows whose two nearest
+centres are closest together, with both distances as the engine computed them
+(_euclidean_col, its own BLAS arithmetic).
+
+Every float is its IEEE-754 bit pattern (an unsigned 64-bit integer).
+
+Moderation (--moderation "2:5,12;3:5;4:"): before the computations of update
+2 the poll returns mod_out_tids [5, 12]; update 3 [5]; update 4 [] (and every
+other update []). This is what the service passes to update_moderation. The
+set the engine then actually holds is recorded as mod_out_effective.
+
+Votes are read by the replay package's sign-aware reader (export: agree = +1,
+taken verbatim); no vote is written anywhere. Public fixture data only.
+
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+      --delphi <tree>/delphi --votes-csv <votes.csv> --ticks N \
+      [--moderation SPEC] [--steps] --out <file.json>
+  ... --scan 2,3,...  : print the smoother per update for each tick count; no file.
+  ... --pca-only --out <file.json> : per update only the PCA (center, comps,
+      components in full, digests of the centre and projections, start vectors,
+      row and column order), for the ordered-arithmetic comparison (run on the
+      ordered engine tree, delphi/polismath at 2e834d024).
+"""
+import argparse
+import hashlib
+import json
+import struct
+import sys
+
+
+def bits(x):
+    return struct.unpack('<Q', struct.pack('<d', float(x)))[0]
+
+
+def fnv(values):
+    h = 0xcbf29ce484222325
+    for v in values:
+        for byte in struct.pack('<Q', v):
+            h = ((h ^ byte) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def clusters(cs):
+    return [{'id': int(c['id']), 'members': [int(m) for m in c['members']],
+             'center': [bits(v) for v in c['center']]} for c in cs]
+
+
+def parse_moderation(spec):
+    out = {}
+    if not spec:
+        return out
+    for part in spec.split(';'):
+        tick, tids = part.split(':')
+        out[int(tick)] = [int(t) for t in tids.split(',') if t != '']
+    return out
+
+
+class StepRecorder:
+    """Wraps the engine's k-means and Lloyd step; calls them unchanged."""
+
+    def __init__(self, lk, conv_mod, np):
+        self.calls = []
+        self.np = np
+        self.lk = lk
+        orig_step = lk.cluster_step
+        orig_kmeans = conv_mod.legacy_kmeans
+
+        def kmeans_wrapper(data, k, last_clusters=None, weights=None, max_iters=lk.DEFAULT_MAX_ITERS):
+            self.calls.append({'level': 'base' if weights is None else 'group', 'k': int(k),
+                               'names': [int(n) for n in data.row_names],
+                               'steps': []})
+            return orig_kmeans(data, k, last_clusters=last_clusters, weights=weights, max_iters=max_iters)
+
+        def step_wrapper(data, cs, weights=None):
+            out = orig_step(data, cs, weights)
+            if self.calls:
+                self.calls[-1]['steps'].append(self.describe(data, cs, out))
+            return out
+
+        lk.cluster_step = step_wrapper
+        conv_mod.legacy_kmeans = kmeans_wrapper
+
+    def describe(self, data, cs, out):
+        np, lk = self.np, self.lk
+        m = data.matrix
+        where = {}
+        for c in out:
+            for name in c['members']:
+                where[name] = int(c['id'])
+        step = {'in': [[int(c['id'])] + [bits(v) for v in c['center']] for c in cs],
+                'assign': [where.get(n) for n in data.row_names],
+                'closest': []}
+        if len(cs) >= 2 and m.shape[0] > 0:
+            norms = lk._row_norms(m)
+            d = np.stack([lk._euclidean_col(m, np.asarray(c['center'], dtype=float), norms) for c in cs])
+            gaps = []
+            for r in range(m.shape[0]):
+                order = np.argsort(d[:, r], kind='stable')
+                i, j = int(order[0]), int(order[1])
+                gaps.append((float(d[j, r] - d[i, r]), r, i, j))
+            gaps.sort()
+            for gap, r, i, j in gaps[:2]:
+                step['closest'].append({'row': r, 'ids': [int(cs[i]['id']), int(cs[j]['id'])],
+                                        'dist': [bits(d[i, r]), bits(d[j, r])]})
+        return step
+
+
+def run(a):
+    sys.path.insert(0, a.delphi)
+    import numpy as np
+    import sklearn
+    from polismath.replay.real_data import read_export_vote_rows
+    import polismath.conversation.conversation as conv_mod
+    import polismath.pca_kmeans_rep.legacy_kmeans as lk
+    from polismath.conversation.conversation import Conversation, _labels_from_id_clusters
+    from polismath.pca_kmeans_rep.clusters import calculate_silhouette_sklearn
+
+    with open(a.votes_csv, 'rb') as fh:
+        csv_sha = hashlib.sha256(fh.read()).hexdigest()
+    rows = read_export_vote_rows(a.votes_csv)
+    rows.sort(key=lambda r: r[0])
+    votes = [{'pid': p, 'tid': t, 'vote': s, 'created': ts} for ts, p, t, s in rows]
+    n = len(votes)
+    tick_counts = [int(x) for x in a.scan.split(',')] if a.scan else [a.ticks]
+    moderation = parse_moderation(a.moderation)
+    recorder = StepRecorder(lk, conv_mod, np) if a.steps else None
+    for ticks_n in tick_counts:
+        cuts = [i * n // ticks_n for i in range(ticks_n + 1)]
+        conv = Conversation('witness', last_updated=1)
+        ticks = []
+        chosen = []
+        for i in range(ticks_n):
+            batch = votes[cuts[i]:cuts[i + 1]]
+            conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': batch[-1]['created']},
+                                     recompute=False)
+            given = moderation.get(i + 1, [])
+            conv = conv.update_moderation({'mod_out_tids': given}, recompute=False)
+            prev_pca = conv.pca
+            start = None
+            if prev_pca is not None and prev_pca.get('comps') is not None:
+                start = [[bits(v) for v in c] for c in np.asarray(prev_pca['comps'])]
+            prev_base = getattr(conv, 'base_clusters', []) or []
+            prev_gc = getattr(conv, 'group_clusterings', {}) or {}
+            prev_sm = getattr(conv, 'group_k_smoother', {}) or {}
+            carried = sorted(int(p) for p in (getattr(conv, 'in_conv', None) or set()))
+            conv._compute_pca(prev_pca=prev_pca)
+            tick = {'tick': i + 1, 'n_votes_so_far': cuts[i + 1],
+                    'moderation_given': given,
+                    'mod_out_effective': sorted(int(t) for t in conv.mod_out_tids),
+                    'proj_pids': [int(p) for p in conv.proj.keys()],
+                    'proj': [[bits(v) for v in conv.proj[p]] for p in conv.proj.keys()]}
+            if a.pca_only:
+                # Components in full (they are what is carried); the centre
+                # and the projections by an FNV-1a 64 digest of their bit
+                # patterns (little-endian u64s, in order), to keep it small.
+                tick['cols'] = [int(c) for c in conv.rating_mat.columns]
+                tick['comps'] = [[bits(v) for v in c] for c in np.asarray(conv.pca['comps'])]
+                tick['center_fnv'] = fnv([bits(v) for v in np.asarray(conv.pca['center'])])
+                tick['proj_fnv'] = fnv([bits(v) for p in conv.proj.keys() for v in conv.proj[p]])
+                del tick['proj']
+                ticks.append(tick)
+                print(f"tick {i+1}: {conv.rating_mat.shape}", file=sys.stderr)
+                continue
+            vote_counts = conv._compute_user_vote_counts()
+            if recorder:
+                recorder.calls = []
+            conv._compute_clusters(prev_base_clusters=prev_base,
+                                   prev_group_clusterings=prev_gc,
+                                   prev_group_k_smoother=prev_sm)
+            base = conv.base_clusters
+            base_ids = [c['id'] for c in base]
+            centers = np.array([c['center'] for c in base], dtype=float)
+            sil = {str(k): bits(calculate_silhouette_sklearn(centers, _labels_from_id_clusters(base_ids, gc)))
+                   for k, gc in sorted(conv.group_clusterings.items())}
+            sm = {k: (None if v is None else int(v)) for k, v in conv.group_k_smoother.items()}
+            chosen.append(sm.get('smoothed_k'))
+            tick.update({
+                'vote_counts': [[int(p), int(c)] for p, c in vote_counts.items()],
+                'n_comments': int(len(conv.raw_rating_mat.columns)),
+                'carried_in_conv': carried,
+                'in_conv': sorted(int(p) for p in conv.in_conv),
+                'base_clusters': clusters(base),
+                'group_clusterings': {str(k): clusters(v) for k, v in sorted(conv.group_clusterings.items())},
+                'silhouettes': sil,
+                'smoother': sm,
+                'group_clusters': clusters(conv.group_clusters),
+            })
+            if recorder:
+                tick['kmeans_calls'] = recorder.calls
+            ticks.append(tick)
+            print(f"ticks {ticks_n} update {i+1}: votes {cuts[i+1]} proj {len(conv.proj)} "
+                  f"base {len(base)} mod_out {tick['mod_out_effective']} smoother {sm}", file=sys.stderr)
+        if a.scan:
+            print(f"ticks {ticks_n}: chosen k per update {chosen}")
+            continue
+        doc = {'votes_csv_sha256': csv_sha, 'n_votes': n, 'ticks_requested': ticks_n,
+               'moderation_spec': a.moderation or '', 'numpy': np.__version__,
+               'sklearn': sklearn.__version__, 'ticks': ticks}
+        with open(a.out, 'w') as fh:
+            json.dump(doc, fh, separators=(',', ':'), sort_keys=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--delphi', required=True)
+    ap.add_argument('--votes-csv', required=True)
+    ap.add_argument('--ticks', type=int)
+    ap.add_argument('--scan')
+    ap.add_argument('--moderation')
+    ap.add_argument('--steps', action='store_true')
+    ap.add_argument('--pca-only', action='store_true')
+    ap.add_argument('--out')
+    run(ap.parse_args())
+
+
+if __name__ == '__main__':
+    main()

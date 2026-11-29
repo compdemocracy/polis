@@ -294,6 +294,61 @@ them.
 - `make check-polis-pca-kmeans` runs the format check, clippy, the tests,
   the source scan and the fixture checksums (`ci/local/polis-pca-kmeans.sh`).
 
+## The one-update binary, `math-chain` (nothing in production runs it)
+
+`src/bin/math-chain.rs` runs one update of this crate's chain (the fold,
+the PCA and projections, the in-conversation set, the base and group
+clusters, the silhouette and the k-smoother) on one JSON document read
+from standard input, and writes one to standard output. It opens no
+database, network or file. The certification harness under `delphi/`
+(`polismath/replay/rust_producer.py`) calls it once per recorded update of
+the public battery, hands each call the state the call before it wrote, and
+compares what it computes with the Python engine's recording. Every vote
+crosses in with its source's declared convention (the public exports:
+agree = +1) and is decoded by the contracts file's own conversion; a vote
+it cannot read fails the update, never skipped. It does not compute the
+comment projections or comment extremity.
+
+The source scan holds the library (everything under `src/` except
+`src/bin/`) to its whole list. A binary under `src/bin/` is a harness, not
+the library, and has its own, narrower rule in the same script: it may use
+standard input, standard output, standard error and the process exit code
+(`std::process::exit`), and nothing else the library may not (no files,
+network, clock, environment or arguments, threads, other process calls or
+`dbg!`). `math-chain` uses exactly those four.
+
+## Recorded witnesses and the tie namer
+
+`tests/fixtures/recorded/` holds the Python engine's recordings, from the
+public vw export, through a change in the chosen number of groups (ten
+updates, k = 2 then 3) and through comments moderated out and back in (five
+updates), and the ordered engine's PCA on vw (ten updates), vw with
+moderation (five) and biodiversity (six); `PROVENANCE.txt` says how each
+was made and `make_recorded_witness.py` makes them. `tests/recorded_*.rs`
+compare the chain with them, and `tests/tie_namer.rs` (with
+`tests/support/tie_namer.rs`) says whether a different k-means assignment
+is a tie decided by the last bit of a distance (fused against unfused
+arithmetic) or a real difference.
+
+The tie namer's limits: it checks the assignment rule's arithmetic on
+Python's own recorded centres and rows, so it can never excuse a wrong Rust
+centre, and it is wired into the k-switch and moderation witnesses only, on
+Python's recorded Lloyd steps, not into the battery producer. A difference
+in the chain's own end state is located only to the update and the field.
+Ties it names are collected and printed, not asserted; if one occurred, the
+chain test's exact comparison would still fail, so nothing passes silently.
+
+The moderation witness records a KNOWN DEFECT of the Python engine, not an
+open question: when the last moderated-out comment is moderated back in,
+the engine keeps its old set (it replaces the set only when the poll's list
+is not empty), so that comment's column stays zeroed. The intended rule is
+the poll's list, and the Rust job uses it. The tests named `known_defect_*`
+pin today's engine behaviour. When the engine's fix lands: make the
+recording again; the test on the true set must then fail, and is inverted to
+"no difference at any update" with the prefix dropped; the test given the
+engine's kept set becomes the same test and is removed; and the test of the
+engine's set asserts the set it held equals the polled set.
+
 ## What is not here
 
 - No database: nothing here reads votes or moderation from Postgres or
@@ -301,13 +356,18 @@ them.
   the chain, and where its carried state is stored are still to be built.
 - No job and no service: nothing calls this crate, and no build of any
   service changes because of it.
-- No comparison yet on a conversation with moderated-out comments, on one
-  whose chosen number of groups changes (both public conversations choose 2
-  at every update), or on real x86 hardware (the x86_64 runs so far were
-  emulated; the hosted check is the first on real hardware).
+- The comparisons with moderated-out comments and with a change in the
+  chosen number of groups are on one conversation (vw) only, and none has
+  run on real x86 hardware (the x86_64 runs so far were emulated; the
+  hosted check is the first on real hardware). Given the moderated-out set
+  the engine held, the chain equals it; given the set the moderation poll
+  reported, it differs from the fourth update on, because the engine keeps
+  its last non-empty set when the poll reports none. That is a known defect
+  of the engine, to be fixed there; the poll's list is the intended rule.
 - No comparison with Python on a tie decided by the last bit of a distance
   (see "For whoever uses it next"); one such case is pinned as a unit test.
-- The PCA is compared bit for bit on one conversation (vw) only: the public
-  battery's 87 checkpoints have no recording from the ordered engine yet.
+- The PCA is compared bit for bit with the ordered engine on 21 updates of
+  two conversations (vw and biodiversity): the public battery's 87
+  checkpoints have no recording from the ordered engine yet.
 - The other parts of the main math (representative comments, consensus
   across groups, vote statistics) are not ported.

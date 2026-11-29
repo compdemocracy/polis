@@ -1,0 +1,63 @@
+Recorded witnesses: the Python engine (delphi/polismath) run on public
+fixtures from delphi/real_data, for the tests recorded_kswitch.rs and
+recorded_moderation.rs.
+
+Source export: delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/
+2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv (the same bytes as
+tests/fixtures/vw/votes.csv; each recording names its SHA-256). Public
+export convention: agree = +1. The engine reads it with its replay
+package's sign-aware reader; nothing is written anywhere.
+
+Engine: delphi/polismath at 6ca946b36 (the served engine: BLAS power
+step), Python 3.12.15, numpy 1.26.4, pandas 2.3.3, scipy 1.16.3,
+scikit-learn 1.7.2 (the versions delphi/requirements.lock pins), one BLAS
+thread (OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1), on an Apple M4 (arm64).
+
+How the updates are cut: the votes in time order (stable), cut into N
+equal batches at floor(i * n / N); each update warm from the one before.
+Per update, in the service's order: Conversation.update_votes
+(recompute=False), then Conversation.update_moderation with the
+moderation poll's moderated-out list (recompute=False), then
+_compute_pca, _compute_user_vote_counts and _compute_clusters.
+
+vw-kswitch.json: N = 10, no moderation. The smoother chooses k = 2 at
+updates 1 to 5 and k = 3 from update 6.
+
+vw-moderation.json: N = 5. Moderated-out list given at each update:
+[], [5, 19], [19], [], []. The set the engine then held:
+[], [5, 19], [19], [19], [19] (update_moderation replaces its set only
+when the list is not empty).
+
+Every float is its IEEE-754 bit pattern as an unsigned 64-bit integer.
+Per update: the projections and their participants, the vote counts,
+the comment count, the in-conversation set before and after, base
+clusters, every k's group clusters, silhouettes, the smoother, the chosen
+groups; and every k-means call (base or group, k, row names) with each
+Lloyd step: the clusters going in (id, centre bits), the cluster each row
+was assigned, and the two rows whose two nearest centres were closest
+together, with both distances as the engine computed them. The engine's
+functions were wrapped to copy these, never changed.
+
+Regenerate (from a checkout, with a venv of the pinned versions):
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+    --delphi delphi --votes-csv <the vw votes.csv> --ticks 10 --steps \
+    --out vw-kswitch.json
+  ... --ticks 5 --steps --moderation "2:19,5;3:19;4:" --out vw-moderation.json
+The script is make_recorded_witness.py in this folder. It wraps
+legacy_kmeans.cluster_step and the conversation module's legacy_kmeans name
+to record the steps, then runs the functions above.
+
+The ordered-arithmetic PCA (for recorded_pca.rs): the same script with
+--pca-only, run on delphi/polismath at 2e834d024 (its pca.py is
+byte-identical to the one 7699a207a introduced; extracted with
+git archive), the same Python and packages, one BLAS thread:
+  ordered-vw-10.json: vw, N = 10 (the cut of vw-kswitch.json);
+  ordered-vw-moderation-5.json: vw, N = 5, --moderation "2:19,5;3:19;4:"
+    (the cut and moderation of vw-moderation.json);
+  ordered-biodiversity-6.json: the biodiversity export
+    (delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/
+    2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv), N = 6 (the cut of
+    ../kmeans/biodiversity.json).
+Per update: the row and column orders, the moderated-out set held, the two
+components in full (bits), and the centre and the projections each as an
+FNV-1a 64 digest of their bit patterns (little-endian u64s, in order).
