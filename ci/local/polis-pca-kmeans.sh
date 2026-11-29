@@ -25,10 +25,20 @@ import pathlib, re, sys
 forbidden = [r"std::fs", r"std::net", r"std::time", r"std::env", r"std::thread", r"std::process",
              r"std::io::stdout", r"std::io::stderr", r"\b(?:e?print(?:ln)?|dbg)!",
              r"\bstatic\s+mut\b", r"\bthread_local!", r"\bunsafe\b", r"\brand\b", r"\btokio\b",
-             r"\bpostgres\b", r"\brayon\b", r"\bHashMap\b", r"\bHashSet\b", r"\bmul_add\b"]
+             r"\bpostgres\b", r"\brayon\b", r"\bHashMap\b", r"\bHashSet\b", r"\bmul_add\b",
+             # A grouped import, use std::{fs, ...}, names no std::fs.
+             r"std::\{.*\b(?:fs|net|time|env|thread|process)\b"]
 # The one allowed use: order.rs's test showing what a fused step would give.
 allowed = {("order.rs", "assert_eq!(a.mul_add(a, -rounded), 2.0_f64.powi(-54));"),
            ("order.rs", '"mul_add", ".sum(", ".sum::", ".fold(", ".reduce(", "rayon", "thread",')}
+# The scan checks itself first: each line on the left must be refused, each on
+# the right must pass.
+refused = ["use std::{fs::File, io};", "use std::{env};", "use std::{collections::BTreeMap, net::TcpStream};"]
+passed = ["use std::collections::{BTreeMap, BTreeSet};", "use std::{collections::BTreeMap};"]
+for code in refused:
+    assert any(re.search(p, code) for p in forbidden), f"the scan would let through: {code}"
+for code in passed:
+    assert not any(re.search(p, code) for p in forbidden), f"the scan would refuse: {code}"
 found = 0
 for path in sorted(pathlib.Path(sys.argv[1]).rglob("*.rs")):
     for number, line in enumerate(path.read_text().splitlines(), 1):

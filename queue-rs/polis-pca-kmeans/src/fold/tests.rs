@@ -171,3 +171,25 @@ fn fold_keeps_the_previous_order_and_appends_new_columns() {
         m.values().iter().map(|x| x.to_bits()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn matrix_get_and_row_are_none_outside_the_matrix() {
+    // Three participants carried with no comments: every row is empty, and a
+    // row past the last is None, not an empty slice.
+    let previous = Order {
+        rows: vec![Pid(1), Pid(2), Pid(3)],
+        cols: Vec::new(),
+    };
+    let m = fold(&previous, &[], &none());
+    assert_eq!(m.row(2), Some(&[][..]));
+    assert_eq!(m.row(3), None);
+    assert_eq!(m.row(usize::MAX), None);
+    assert_eq!(m.get(0, 0), None);
+
+    let m = fold(&Order::default(), &[v(1, 1, Agree, 0), v(2, 1, Pass, 0)], &none());
+    assert_eq!(m.get(1, 0), Some(0.0));
+    assert_eq!(m.get(2, 0), None);
+    assert_eq!(m.get(usize::MAX, 0), None);
+    assert_eq!(m.get(0, 1), None);
+    assert_eq!(m.row(2), None);
+}

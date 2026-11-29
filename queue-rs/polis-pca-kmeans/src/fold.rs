@@ -86,7 +86,7 @@ impl Matrix {
 
     /// The cell at `row`, `col`; None outside the matrix.
     pub fn get(&self, row: usize, col: usize) -> Option<f64> {
-        if col >= self.n_cols() {
+        if row >= self.n_rows() || col >= self.n_cols() {
             return None;
         }
         self.values.get(row * self.n_cols() + col).copied()
@@ -94,6 +94,9 @@ impl Matrix {
 
     /// One row, a slice of `n_cols` values; None outside the matrix.
     pub fn row(&self, row: usize) -> Option<&[f64]> {
+        if row >= self.n_rows() {
+            return None;
+        }
         let n = self.n_cols();
         self.values.get(row * n..(row + 1) * n)
     }

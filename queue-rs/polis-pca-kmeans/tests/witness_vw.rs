@@ -160,7 +160,9 @@ fn witness_vw_cold_then_warm_folds_reproduce_the_python_matrices() {
 #[test]
 fn witness_vw_agree_count_matches_the_export() {
     // The sign check the witness run made: comment 47's agrees in the matrix
-    // equal its agrees in the export.
+    // equal its agrees in the export. The 39 is from the public comments
+    // export of the same conversation (`agrees` 39, `disagrees` 13 for comment
+    // 47), not from the votes file this test folds.
     let votes = export_votes();
     let m = fold(&Order::default(), &votes, &BTreeSet::new());
     let col = m.cols().iter().position(|t| *t == Tid(47)).unwrap();
@@ -168,4 +170,54 @@ fn witness_vw_agree_count_matches_the_export() {
         .filter(|&r| m.get(r, col) == Some(polis_pca_kmeans::VoteChoice::Agree.semantic_value()))
         .count();
     assert_eq!(agrees, 39);
+}
+
+#[test]
+fn witness_vw_warm_fold_in_the_poll_order_carries_the_first_order() {
+    // The engine's database poll orders votes by comment, participant and
+    // time, not by time. Folded in that order from the first update's order,
+    // the first update's rows and columns keep their places, and every cell,
+    // found by participant and comment, is the second update's. A fold that
+    // ignored the order it was given would fail the first two assertions.
+    let votes = export_votes();
+    let half = votes.len() / 2;
+    let none = BTreeSet::new();
+    let cold = fold(&Order::default(), &votes[..half], &none);
+    let mut by_comment = votes.clone();
+    by_comment.sort_by_key(|v| (v.tid, v.pid, v.created));
+    let warm = fold(cold.order(), &by_comment, &none);
+    assert_eq!(&warm.rows()[..cold.n_rows()], cold.rows());
+    assert_eq!(&warm.cols()[..cold.n_cols()], cold.cols());
+    let fresh = fold(&Order::default(), &by_comment, &none);
+    assert_ne!(
+        fresh.rows(),
+        warm.rows(),
+        "the input order alone would give other rows"
+    );
+
+    let t2 = npy(T2_MATRIX);
+    let (t2_rows, t2_cols) = (ints(T2_PIDS), ints(T2_TIDS));
+    assert_eq!(
+        (warm.n_rows(), warm.n_cols()),
+        (t2_rows.len(), t2_cols.len())
+    );
+    for (r, pid) in warm.rows().iter().enumerate() {
+        let pr = t2_rows.iter().position(|p| *p == i64::from(pid.0)).unwrap();
+        for (c, tid) in warm.cols().iter().enumerate() {
+            let pc = t2_cols.iter().position(|t| *t == i64::from(tid.0)).unwrap();
+            let i = if t2.fortran {
+                pr + pc * t2_rows.len()
+            } else {
+                pr * t2_cols.len() + pc
+            };
+            let python = f64::from_le_bytes(t2.words[i]);
+            let rust = warm.get(r, c).unwrap();
+            let same = if python.is_nan() {
+                rust.is_nan()
+            } else {
+                rust.to_bits() == python.to_bits()
+            };
+            assert!(same, "participant {} comment {}", pid.0, tid.0);
+        }
+    }
 }

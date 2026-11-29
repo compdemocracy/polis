@@ -96,8 +96,7 @@ Python engine.
 - `t1_*.npy` and `t2_*.npy` are the vote matrix (`*_matrix`, float64, NaN for
   no vote), its row participants (`*_pids`) and its column comments
   (`*_tids`) as the Python engine built them from that file, on 2026-11-28,
-  from `delphi/polismath` at commit c8ebd865e (the arithmetic-ordered PCA
-  commit 2e834d024 builds the same bytes). The run read the export with
+  from `delphi/polismath` at commit c8ebd865e. The run read the export with
   `polismath.replay.real_data.read_export_vote_rows`, sorted the votes by
   time (a stable sort), called `Conversation.update_votes` with the first
   2,341 votes (update 1, from nothing) and then with the remaining 2,342
