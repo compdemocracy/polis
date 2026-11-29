@@ -166,7 +166,10 @@ pub(crate) fn parse(req: &Request) -> Result<Input, Refused> {
         return Err(Refused::BadRequest);
     }
     if method == "GET" {
-        let declared = req.headers.get("content-length").is_some_and(|v| v.trim() != "0");
+        let declared = req
+            .headers
+            .get("content-length")
+            .is_some_and(|v| v.trim() != "0");
         if !req.body.is_empty() || declared {
             return Err(Refused::BadRequest);
         }
@@ -176,7 +179,12 @@ pub(crate) fn parse(req: &Request) -> Result<Input, Refused> {
         .headers
         .get("content-type")
         .map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| matches!(v.as_str(), "application/json" | "application/json; charset=utf-8"));
+        .is_some_and(|v| {
+            matches!(
+                v.as_str(),
+                "application/json" | "application/json; charset=utf-8"
+            )
+        });
     if !json || req.body.is_empty() || req.body.len() > contract::MAX_BODY_BYTES {
         return Err(Refused::BadRequest);
     }
@@ -240,22 +248,24 @@ async fn decide(e: &Entitlements, app: &App, req: &Request) -> Answer {
         return Answer::Fail(503, code::BUSY);
     };
     // Only a Bearer credential is considered; cookies are never read.
-    let Some(raw) = req
-        .headers
-        .get("authorization")
-        .filter(|v| {
-            v.len() > 7 && v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-        })
-    else {
+    let Some(raw) = req.headers.get("authorization").filter(|v| {
+        v.len() > 7
+            && v.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+    }) else {
         return Answer::Fail(401, code::AUTH_REQUIRED);
     };
     let writing = std::sync::atomic::AtomicBool::new(false);
     let work = async {
         // No participant verifier: a participant token is never an
         // administrator's. A database failure is not a refusal.
-        let identity =
-            crate::hybrid_read::resolve_or_unavailable(Some(raw), None, app.read_oidc.as_deref(), &e.identity)
-                .await;
+        let identity = crate::hybrid_read::resolve_or_unavailable(
+            Some(raw),
+            None,
+            app.read_oidc.as_deref(),
+            &e.identity,
+        )
+        .await;
         let by = match identity {
             Err(()) => return Answer::Fail(500, code::READ),
             Ok(Some(crate::hybrid_read::Identity::User(uid))) => uid.0,
@@ -328,11 +338,7 @@ pub(crate) fn list(c: &mut postgres::Client, max: usize) -> Result<ListResponse>
         &[&limit],
     )?;
     let truncated = rows.len() > max;
-    let rows = rows
-        .iter()
-        .take(max)
-        .map(row)
-        .collect::<Result<Vec<_>>>()?;
+    let rows = rows.iter().take(max).map(row).collect::<Result<Vec<_>>>()?;
     Ok(ListResponse { rows, truncated })
 }
 
@@ -519,7 +525,12 @@ mod tests {
         for method in ["POST", "DELETE"] {
             // No JSON content type.
             bad(method, PATH, &[], r#"{"uid":1}"#);
-            bad(method, PATH, &[("content-type", "text/plain")], r#"{"uid":1}"#);
+            bad(
+                method,
+                PATH,
+                &[("content-type", "text/plain")],
+                r#"{"uid":1}"#,
+            );
             bad(
                 method,
                 PATH,
@@ -527,7 +538,12 @@ mod tests {
                 "uid=1",
             );
             // Encoded bodies are not read.
-            bad(method, PATH, &[JSON, ("content-encoding", "gzip")], r#"{"uid":1}"#);
+            bad(
+                method,
+                PATH,
+                &[JSON, ("content-encoding", "gzip")],
+                r#"{"uid":1}"#,
+            );
             // Not the request shape.
             for body in [
                 "",
@@ -556,9 +572,19 @@ mod tests {
         }
         // An unknown source, and a source on a removal.
         for source in [r#""admin""#, r#""SITE_ADMIN""#, "1", "{}"] {
-            bad("POST", PATH, &[JSON], &format!(r#"{{"uid":1,"source":{source}}}"#));
+            bad(
+                "POST",
+                PATH,
+                &[JSON],
+                &format!(r#"{{"uid":1,"source":{source}}}"#),
+            );
         }
-        bad("DELETE", PATH, &[JSON], r#"{"uid":1,"source":"site_admin"}"#);
+        bad(
+            "DELETE",
+            PATH,
+            &[JSON],
+            r#"{"uid":1,"source":"site_admin"}"#,
+        );
     }
 
     #[test]
@@ -651,7 +677,10 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<ListResponse>(&text).unwrap(), list);
         // The wire is what Node's res.json would send for the same object.
-        assert_eq!(crate::js::stringify(&crate::js::parse(&text).unwrap()), text);
+        assert_eq!(
+            crate::js::stringify(&crate::js::parse(&text).unwrap()),
+            text
+        );
         for change in [
             ChangeResponse {
                 uid: 900001,
@@ -665,8 +694,14 @@ mod tests {
             },
         ] {
             let text = serde_json::to_string(&change).unwrap();
-            assert_eq!(serde_json::from_str::<ChangeResponse>(&text).unwrap(), change);
-            assert_eq!(crate::js::stringify(&crate::js::parse(&text).unwrap()), text);
+            assert_eq!(
+                serde_json::from_str::<ChangeResponse>(&text).unwrap(),
+                change
+            );
+            assert_eq!(
+                crate::js::stringify(&crate::js::parse(&text).unwrap()),
+                text
+            );
         }
         assert_eq!(
             serde_json::to_string(&ChangeResponse {
@@ -681,7 +716,14 @@ mod tests {
 
     #[test]
     fn the_record_line_names_the_change_and_nothing_private() {
-        let line = record_line("grant", 900001, 900002, Some(Source::SiteAdmin), Some(true), "ok");
+        let line = record_line(
+            "grant",
+            900001,
+            900002,
+            Some(Source::SiteAdmin),
+            Some(true),
+            "ok",
+        );
         assert_eq!(
             line,
             r#"{"event":"delphi_entitlement","action":"grant","uid":900001,"by":900002,"source":"site_admin","changed":true,"outcome":"ok"}"#

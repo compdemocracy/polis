@@ -145,8 +145,10 @@ impl Signer {
     }
     fn bearer(&self, sub: &str) -> String {
         let now = (crate::clock::now_ms() / 1000.0) as u64;
-        self.sign(json!({"sub":sub,"iss":"issuer","aud":"audience","exp":now+300,
-            "email":"fixture@example.invalid"}))
+        self.sign(
+            json!({"sub":sub,"iss":"issuer","aud":"audience","exp":now+300,
+            "email":"fixture@example.invalid"}),
+        )
     }
 }
 
@@ -239,7 +241,10 @@ fn give_twice_list_remove_twice() {
     assert_eq!(removed.row, Some(row));
     let (status, again) = call(&e, &app, &revoke());
     assert_eq!(status, 200);
-    assert_eq!(again, json!({"uid": GRANTEE, "changed": false, "row": null}));
+    assert_eq!(
+        again,
+        json!({"uid": GRANTEE, "changed": false, "row": null})
+    );
     assert!(db.rows().is_empty());
 
     // A row given with the other source says so, and an account with no
@@ -296,16 +301,22 @@ fn who_is_refused_and_with_which_code() {
         Some("Bearer".to_owned()),
         Some("Bearer not-a-token".to_owned()),
         // Signed by the right key, but expired.
-        Some(signer.sign(json!({"sub":"fixture|admin","iss":"issuer","aud":"audience",
-            "exp":now-600,"email":"fixture@example.invalid"}))),
+        Some(signer.sign(
+            json!({"sub":"fixture|admin","iss":"issuer","aud":"audience",
+            "exp":now-600,"email":"fixture@example.invalid"}),
+        )),
         // Signed, for another audience.
-        Some(signer.sign(json!({"sub":"fixture|admin","iss":"issuer","aud":"elsewhere",
-            "exp":now+300,"email":"fixture@example.invalid"}))),
+        Some(signer.sign(
+            json!({"sub":"fixture|admin","iss":"issuer","aud":"elsewhere",
+            "exp":now+300,"email":"fixture@example.invalid"}),
+        )),
         // Verified, but the subject has no account.
         Some(signer.bearer("fixture|nobody")),
         // A participant's token, however well signed, is never an administrator's.
-        Some(signer.sign(json!({"anonymous_participant":true,"conversation_id":"2fixture",
-            "uid":ADMIN,"pid":1,"iss":"issuer","aud":"audience","exp":now+300}))),
+        Some(signer.sign(
+            json!({"anonymous_participant":true,"conversation_id":"2fixture",
+            "uid":ADMIN,"pid":1,"iss":"issuer","aud":"audience","exp":now+300}),
+        )),
     ];
     let member = signer.bearer("fixture|member");
     for method in ["GET", "POST", "DELETE"] {
@@ -329,7 +340,11 @@ fn who_is_refused_and_with_which_code() {
 
     // Shape is refused before identity: no credential is needed to learn it.
     refused(
-        &call(&e, &app, &request("PUT", None, Some(json!({"uid": GRANTEE})))),
+        &call(
+            &e,
+            &app,
+            &request("PUT", None, Some(json!({"uid": GRANTEE}))),
+        ),
         405,
         code::METHOD,
     );
@@ -463,7 +478,11 @@ fn a_locked_table_fails_the_route_within_its_bounds_and_the_participation_path_a
     });
     ready_rx.recv().unwrap();
 
-    for (method, failed) in [("POST", code::WRITE), ("DELETE", code::WRITE), ("GET", code::READ)] {
+    for (method, failed) in [
+        ("POST", code::WRITE),
+        ("DELETE", code::WRITE),
+        ("GET", code::READ),
+    ] {
         let body = (method != "GET").then(|| json!({"uid": GRANTEE}));
         let started = std::time::Instant::now();
         refused(
