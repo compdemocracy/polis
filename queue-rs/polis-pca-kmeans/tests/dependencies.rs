@@ -46,6 +46,22 @@ fn crate_dependencies_are_the_allowed_list() {
     }
 }
 
+/// serde_json is declared with `float_roundtrip`, so that numbers read back
+/// from JSON (a warm start's start vectors) are the same bits that were
+/// written.
+#[test]
+fn serde_json_reads_numbers_back_exactly() {
+    let declared: Vec<&str> = MANIFEST
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("serde_json"))
+        .collect();
+    assert_eq!(
+        declared,
+        vec![r#"serde_json = { version = "1", features = ["float_roundtrip"] }"#]
+    );
+}
+
 #[test]
 fn the_dependency_reader_sees_what_it_must_refuse() {
     let bad = "[package]\nname = \"x\"\n[dependencies]\nserde = \"1\"\npostgres = \"0.19\"\n[dev-dependencies]\ntokio = \"1\"\n[target.'cfg(unix)'.dependencies]\nrayon = \"1\"\n[build-dependencies.hyper]\nversion = \"1\"\n";

@@ -147,6 +147,67 @@ fn pca_cold_draws_equal_numpy_pcg64() {
     assert_eq!(bit_differences(&ours, &saved.values), 0);
 }
 
+/// A longer run of numpy's own draws (tests/fixtures/numpy-pcg64; README,
+/// "Test fixtures"): the first 4,096 of `default_rng(42).random()`, and the
+/// first 256 for four other seeds, the smallest and largest among them.
+#[test]
+fn pca_generator_equals_numpy_over_thousands_of_draws() {
+    let long = npy(include_bytes!("fixtures/numpy-pcg64/seed42_random_4096.npy"));
+    assert_eq!(long.shape, vec![4096]);
+    let ours = Pcg64::numpy_default_rng(COLD_SEED).random(4096);
+    assert_eq!(bit_differences(&ours, &long.values), 0);
+
+    let seeds = npy(include_bytes!("fixtures/numpy-pcg64/seeds_random_256.npy"));
+    assert_eq!(seeds.shape, vec![4, 256]);
+    for (i, seed) in [0_u32, 1, 7, u32::MAX].into_iter().enumerate() {
+        let ours = Pcg64::numpy_default_rng(seed).random(256);
+        let theirs = &seeds.values[i * 256..(i + 1) * 256];
+        assert_eq!(bit_differences(&ours, theirs), 0, "seed {seed}");
+    }
+}
+
+/// Components written to JSON and read back are the same bits: the real
+/// components of the witness, awkward values (the smallest and largest
+/// normal and subnormal numbers, numbers one bit apart, -0.0, values that
+/// need all 17 digits) and 20,000 finite bit patterns from the generator.
+#[test]
+fn pca_components_round_trip_through_json_to_the_bit() {
+    let mut values = npy(fixture!("ordered_t1_comps")).values;
+    values.extend([
+        0.0,
+        -0.0,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        f64::MAX,
+        f64::MIN,
+        f64::EPSILON,
+        1.0 + f64::EPSILON,
+        1.0 - f64::EPSILON / 2.0,
+        0.1 + 0.2,
+        2.225_073_858_507_201e-308,
+        9_007_199_254_740_993.0,
+        -0.099_009_900_990_099_01,
+        std::f64::consts::FRAC_1_SQRT_2,
+    ]);
+    let mut rng = Pcg64::numpy_default_rng(7);
+    while values.len() < 20_000 {
+        let v = f64::from_bits(rng.next_u64());
+        if v.is_finite() {
+            values.push(v);
+        }
+    }
+    let text = serde_json::to_string(&values).unwrap();
+    let back: Vec<f64> = serde_json::from_str(&text).unwrap();
+    assert_eq!(values.len(), back.len());
+    let differ = values
+        .iter()
+        .zip(&back)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(differ, 0, "values whose bits changed through JSON");
+}
+
 #[test]
 fn pca_matches_ordered_reference_on_the_witness() {
     let c = chain();

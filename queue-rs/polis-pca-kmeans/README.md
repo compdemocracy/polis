@@ -106,9 +106,11 @@ same inputs give the same bits on any machine. What keeps it that way:
 - the check script, which scans the source for the same things;
 - two digest tests, `pca_bits_equal_on_aarch64_and_x86_64` and
   `kmeans_bits_equal_on_aarch64_and_x86_64`, which reduce every output bit
-  to one number recorded on an ARM machine; the same tests pass on x86_64
-  (run in an x86_64 container), so both kinds of processor give the same
-  bits.
+  to one number recorded on an ARM machine. An x86_64 build of the same
+  tests gives the same two numbers; so far that build has run only under
+  emulation on an ARM machine. The hosted check `polis-pca-kmeans` runs
+  the same tests on real x86_64 hardware whenever a pull request changes
+  `queue-rs`.
 
 One detail: a sum here starts from +0.0. Starting from +0.0 or from the
 first term gives a different answer only when every term is -0.0 (then +0.0
@@ -178,9 +180,23 @@ it applies in the code.
   engine only when it reads in that order and at the same update
   boundaries.
 - **The PCA result is the centre and the components only.** Which comment
-  each value belongs to stays with the matrix (`matrix.cols()`), and the
-  served map flips the axes' sign; that flip belongs to whoever writes the
-  result out, through polis-contracts' vote module, not here.
+  each value belongs to stays with the matrix (`matrix.cols()`). When the
+  Python engine writes its document, it flips the sign of the centre, the
+  comment projections, the base clusters' `x` and `y` and the group
+  centres, and writes the components unchanged (reading a document back,
+  it flips the centre back and nothing else). Doing the same flip belongs
+  to whoever writes the result out, through polis-contracts' vote module,
+  not here.
+- **The next update starts from this update's components, exactly.** Never
+  flip their sign: a flipped start gives flipped components and mirrored
+  projections, bit for bit, and the clusters carried from the last update
+  end up on the wrong side. And never let them drift by even one bit: the
+  calculation stops when one of its estimates repeats exactly, so one bit
+  of difference in the start can make it stop one step earlier or later,
+  and the result then differs in about the eighth digit. Reading them back
+  from JSON is exact here, because the crate's JSON reader is set to give
+  back every number exactly (serde_json's `float_roundtrip`), and a test
+  holds that.
 - **Which comments count as moderated out is the caller's rule.** The fold
   takes the set as given.
 
@@ -204,15 +220,24 @@ them.
   1.26.4, pandas 2.3.3.
 - `vw-pca/`: the engine's PCA results for the same two updates, on
   2026-11-28, numpy 1.26.4, one BLAS thread. `edge_*` from the engine as
-  served (`delphi/polismath` at commit c8ebd865e). `ordered_*` from a build
-  of the engine's PCA with every operation in one fixed order: the order
-  that commit 7699a207a introduced into `delphi/polismath/pca_kmeans_rep/pca.py`
-  (commit 89268496c put BLAS back into the power step). That build is not
-  in the public history, so these files cannot be regenerated from it
-  here. `t1_*` is update 1 and `t2_*` update 2: `center`, `comps`
+  served (`delphi/polismath` at commit c8ebd865e). `ordered_*` from
+  `delphi/polismath` at commit 2e834d024 (the commit's own change is a CI
+  helper; what matters is the engine in its tree). Its
+  `pca_kmeans_rep/pca.py` is byte-identical to the one commit 7699a207a
+  introduced, with every operation in one fixed order; commit 89268496c
+  later put BLAS back into the power step. So anyone can regenerate these
+  files from the public history by running the engine at 2e834d024 on the
+  same two updates. `t1_*` is update 1 and `t2_*` update 2: `center`, `comps`
   (components as rows), `proj` (two columns, in the matrix's row order),
   and, from the ordered run only, `t1_cold_draws` (the cold start's draws)
   and `t2_start_vectors` (update 1's components as fed to update 2).
+- `numpy-pcg64/`: numpy's own random draws, made on 2026-11-28 with
+  Python 3.12 and numpy 1.26.4 (the version `delphi/requirements.lock`
+  pins): `seed42_random_4096.npy` is
+  `np.random.default_rng(42).random(4096)`, and `seeds_random_256.npy` is
+  `np.stack([np.random.default_rng(s).random(256) for s in (0, 1, 7, 4294967295)])`,
+  each saved with `np.save`. Anyone can regenerate them with those two
+  lines.
 - `kmeans/vw.json`, `kmeans/biodiversity.json`: made on 2026-11-28 by
   running the engine's own functions (`delphi/polismath` at commit
   c8ebd865e; Python 3.12, numpy 1.26.4, pandas 2.3.3, scikit-learn 1.7.2,
@@ -237,13 +262,14 @@ them.
 - `tests/witness_vw.rs`: the fold against the engine's matrices (time
   order, and the poll's order from a carried order).
 - `tests/pca_witness.rs`: the PCA against the ordered build (bits), the
-  engine as served (within the tolerance), numpy's first draws, and the
-  digest test.
+  engine as served (within the tolerance), numpy's draws (the cold start's
+  204, then 4,096 more and four other seeds), components through JSON and
+  back (bits), and the digest test.
 - `tests/kmeans_witness.rs`: k-means, the silhouette and the smoother fed
   the engine's recorded coordinates and states, and the digest test.
 - `tests/chain_witness.rs`: the whole chain, as above.
 - `tests/dependencies.rs`: the crate depends on serde and serde_json only
-  (the vote module needs them).
+  (the vote module needs them), and serde_json reads numbers back exactly.
 - Unit tests beside each module: the fold's rules one by one, the bounds of
   `Matrix::get` and `Matrix::row`, the fixed order of sums and dot products
   and where the start of a sum matters, the PCA's warm and cold starts and
@@ -261,7 +287,11 @@ them.
   service changes because of it.
 - No comparison yet on a conversation with moderated-out comments, on one
   whose chosen number of groups changes (both public conversations choose 2
-  at every update), or on real x86 hardware (the x86_64 runs were in an
-  emulated container).
+  at every update), or on real x86 hardware (the x86_64 runs so far were
+  emulated; the hosted check is the first on real hardware).
+- No comparison with Python on a tie decided by the last bit of a distance
+  (see "For whoever uses it next"); one such case is pinned as a unit test.
+- The PCA is compared bit for bit on one conversation (vw) only: the public
+  battery's 87 checkpoints have no recording from the ordered engine yet.
 - The other parts of the main math (representative comments, consensus
   across groups, vote statistics) are not ported.

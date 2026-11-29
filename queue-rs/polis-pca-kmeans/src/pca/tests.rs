@@ -84,6 +84,34 @@ fn pca_projection_ratio_is_sixteen_digit_half_even() {
 }
 
 #[test]
+fn pca_projection_ratio_digits_are_the_nearest_sixteen() {
+    // The decimal step by its definition, apart from how it is computed:
+    // 16 significant digits, |m * 10^k - digits * s| <= s / 2, and on an
+    // exact tie the even neighbour.
+    for m in 1..=600_u64 {
+        for s in 1..=m {
+            let (digits, pow10) = sixteen_digits(m, s);
+            assert!(
+                (1_000_000_000_000_000..=10_000_000_000_000_000).contains(&digits),
+                "{m}/{s}"
+            );
+            let (exact, ours) = (u128::from(m) * pow10, digits * u128::from(s));
+            let twice_error = 2 * exact.abs_diff(ours);
+            assert!(twice_error <= u128::from(s), "{m}/{s}");
+            if twice_error == u128::from(s) {
+                assert_eq!(digits % 2, 0, "{m}/{s}");
+            }
+        }
+    }
+    // A tie from a denominator with more twos than fives, at the 17th digit:
+    // 2000000000000001 / 2000000000000000 = 1.0000000000000005 exactly. Half
+    // to even keeps 1.0; the plain quotient is 1 + 2^-51.
+    let (m, s) = (2_000_000_000_000_001_usize, 2_000_000_000_000_000_usize);
+    assert_eq!(sixteen_digit_ratio(m, s), 1.0);
+    assert_eq!(2_000_000_000_000_001.0_f64 / 2e15, 1.0 + 2.0_f64.powi(-51));
+}
+
+#[test]
 fn pca_warm_start_pads_new_columns_with_one() {
     assert_eq!(fit_start(&[0.5, -0.25], 4), vec![0.5, -0.25, 1.0, 1.0]);
     assert_eq!(fit_start(&[0.5, -0.25, 0.125], 2), vec![0.5, -0.25]);

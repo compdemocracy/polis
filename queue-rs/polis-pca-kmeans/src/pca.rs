@@ -67,9 +67,28 @@ pub const COLD_SEED: u32 = 42;
 /// comment each value belongs to) stays with the [`Matrix`] they were
 /// computed from (`matrix.cols()`, and `matrix.order()` for the next fold);
 /// whoever stores or serves a result takes the two together. The axis is
-/// the semantic one, agree = +1, with no sign normalised: the served
-/// geometry negates it, and that negation is left to whoever serialises the
-/// result, through polis-contracts' vote module, never here.
+/// the semantic one, agree = +1, with no sign normalised. When the Python
+/// engine writes its document (`delphi/polismath/conversation/conversation.py`,
+/// through `emit_axis`) it negates the centre, the comment projections, the
+/// base clusters' `x` and `y` and the group clusters' centres, and it writes
+/// the components unchanged; reading a document back, it restores the
+/// centre's sign only. Whoever serialises this result does the same, through
+/// polis-contracts' vote module, never here.
+///
+/// The next update's start vectors are these components exactly as
+/// returned. Never negate them, and never seed a warm start from negated
+/// components: the power iteration is odd in its start vector and negation
+/// is exact, so negated start vectors give negated components bit for bit,
+/// mirrored projections, and carried clusters on the wrong side.
+///
+/// They must also be carried exactly to the bit. The power iteration stops
+/// when its eigenvalue estimate repeats exactly (`==`), and the estimate
+/// settles in its last bit while the vector is still about 1e-8 from its
+/// limit; so one bit changed in a start vector can change the step at which
+/// it stops, and the components then differ in about the eighth digit, not
+/// only the last. Components that pass through JSON must be read back
+/// correctly rounded (serde_json's `float_roundtrip`, which this crate
+/// enables).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pca {
     /// The column means of the imputed matrix.
