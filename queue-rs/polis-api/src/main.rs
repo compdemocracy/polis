@@ -108,6 +108,9 @@ mod report_export;
 mod reports_read;
 mod robots;
 mod route;
+// Dormant: nothing calls the routing plan cache until its switch is built.
+#[allow(dead_code)]
+mod routing_plan;
 mod shadow;
 mod shutdown;
 mod startup_routes;
@@ -1184,6 +1187,11 @@ async fn startup() -> Result<Startup> {
         // naming no source when the served env has nothing stored). Never a
         // served env.
         state.delphi_topic_map_shadow_env = envs.shadow;
+        // Off unless named: a run without its own map is served the map a
+        // derived job made from its stored results, found by the run's key
+        // in the job address table (which this login must read; without the
+        // read, a derived map is simply not found). Off, no derived lookup.
+        state.delphi_topic_map_derived = delphi_topic_map::derived_reads_from_env();
         // Who is a moderator (sent the full map; everyone else is sent
         // moderated-out comments as bare points) reads Node's tables with
         // Node's read login unless a dedicated one is given.
