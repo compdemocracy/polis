@@ -1,3 +1,4 @@
+/* global __dirname */
 /**
  * The report page asks the server whether the signed-in account may start
  * Polis 2 work, and follows one of four states. Tokens here are made-up

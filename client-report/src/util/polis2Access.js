@@ -8,7 +8,7 @@
 // One request per signed-in token per page load: the answer is kept in memory
 // for that token and asked again only when the token changes (sign-out, sign-in,
 // a renewed token). Never retried on a timer and never written to
-// localStorage or sessionStorage.
+// browser storage.
 
 import { useEffect, useState } from "react";
 import URLs from "./url";
