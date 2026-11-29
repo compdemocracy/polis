@@ -64,7 +64,15 @@
 //! numerator counts the group's marks on every comment, moderated out or
 //! not and in the frame or not, while the denominator counts votes seen on
 //! the frame's comments only; a caller that wants both over one set gives
-//! the rates.
+//! the rates. Under `own-only` that difference matters: marks on a comment
+//! later moderated out still raise the group's recomputed rate (50 rare
+//! marks on one spam comment take a rate of 22/1,000 to 72/1,000), which
+//! takes tier 2 to almost nothing for every visible comment of that group.
+//!
+//! One mark must stay felt. `own_scale` accepts values up to 1e6, where one
+//! undiluted click fills about a millionth of tier 1; whoever sets the
+//! parameters checks that one rare click still moves its comment by a
+//! visible amount under the chosen `combine` and group count.
 //!
 //! `Lifted` can carry every multiplier exactly 1 (marks in reach, but no
 //! tier above zero); a caller composing the term treats that as neutral.
@@ -602,10 +610,21 @@ pub enum Neutral {
     NoMarkedScored,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)] // Debug by hand: never a per-comment factor
 pub enum NearbyOutcome {
     Neutral(Neutral),
     Lifted(Vec<(CommentId, f64)>), /* scored ids ascending, each >= 1 */
+}
+
+/// Prints the reason, or how many comments were lifted, never a
+/// multiplier: an outcome that reaches a log must not carry the factors.
+impl fmt::Debug for NearbyOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NearbyOutcome::Neutral(n) => f.debug_tuple("Neutral").field(n).finish(),
+            NearbyOutcome::Lifted(v) => write!(f, "Lifted({} comments)", v.len()),
+        }
+    }
 }
 
 /// The closed list of refusals: lengths, order, ranges, overflow.

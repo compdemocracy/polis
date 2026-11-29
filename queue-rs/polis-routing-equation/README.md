@@ -667,8 +667,9 @@ and the caller does not compose it: the rule's weights and receipt are the
 base rule's, byte for byte. The neighbour lists come from
 `polis-routing-plan` as plain vectors. It is not registered as a rule and
 not yet written into any receipt; until it is, no draw can use it.
-Every parameter has no default anywhere in the code and is set by the
-platform, never by a conversation's owner: the combination and the form,
+Every parameter has no default anywhere in the code; each is supplied by
+whatever composes the term, as part of a deployment's configuration and not
+per conversation: the combination and the form,
 `votes_per_mark`, `own_scale`, `prior_strength`, `excess_scale`,
 `count_scale`, `bump`, `lift`, `strength`, the group bounds, and whether a
 moderated-out comment's marks still lift its neighbours. Three choices of
@@ -689,7 +690,13 @@ comment's neighbours; the clicked comment itself never falls. Recomputed,
 the rate's numerator counts the group's marks on every comment (moderated
 out or not, in the frame or not) and its denominator the votes seen on the
 frame's comments only; a caller that wants one set for both gives the
-rates. A comment's exact multiplier must never appear per comment in any
+rates. Under `own-only` that matters: marks on a comment later moderated
+out still raise the recomputed rate (50 rare marks on one spam comment
+take a rate of 22/1,000 to 72/1,000), and tier 2 then falls to almost
+nothing for every visible comment of that group. One mark must stay
+felt: `own_scale` accepts values up to 1e6, where one undiluted click
+fills about a millionth of tier 1, so whoever sets the parameters checks
+that one rare click still visibly moves its comment. A comment's exact multiplier must never appear per comment in any
 receipt, log or response outside the job that computes it: it can be
 inverted to recover one participant's marking habit, so a receipt names the
 term and its parameters, never a per-comment factor. A `Lifted` outcome can
