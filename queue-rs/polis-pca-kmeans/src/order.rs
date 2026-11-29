@@ -17,6 +17,18 @@
 //! no SIMD and no threads. Rust never fuses or reorders floating-point
 //! operations on its own. The tests `ordered_sum_is_one_fixed_order` and
 //! `ordered_dot_is_one_fixed_order` fail if this order changes.
+//!
+//! **Starting from +0.0 and starting from the first term.** The two differ
+//! in one case only: when every term is -0.0 (a single -0.0 included), the
+//! chain from +0.0 gives +0.0 and a chain seeded with the first term gives
+//! -0.0. With any other term present they give the same bits. The Python
+//! engine's ordered PCA starts its dot products from +0.0, as here, and
+//! seeds the column means with the first row; the PCA does the same
+//! (`pca.rs`, step 2), so it matches the engine either way. The fold never
+//! writes -0.0 (a pass and a moderated-out cell are +0.0), so the matrix
+//! cannot reach the one case where the start matters. The test
+//! `ordered_sum_from_plus_zero_differs_only_when_every_term_is_minus_zero`
+//! shows it.
 
 /// The sum of `values`, added one at a time in index order from +0.0.
 pub fn sum(values: &[f64]) -> f64 {
@@ -111,5 +123,32 @@ mod tests {
         ] {
             assert!(!code.contains(banned), "order.rs uses {banned}");
         }
+    }
+
+    #[test]
+    fn ordered_sum_from_plus_zero_differs_only_when_every_term_is_minus_zero() {
+        let from_first_term = |values: &[f64]| {
+            let mut total = values[0];
+            for value in &values[1..] {
+                total += *value;
+            }
+            total
+        };
+        let (plus, minus) = (0.0_f64.to_bits(), (-0.0_f64).to_bits());
+        for all_minus in [&[-0.0][..], &[-0.0, -0.0], &[-0.0, -0.0, -0.0]] {
+            assert_eq!(sum(all_minus).to_bits(), plus);
+            assert_eq!(from_first_term(all_minus).to_bits(), minus);
+        }
+        for mixed in [
+            &[-0.0, 0.0][..],
+            &[0.0, -0.0],
+            &[-0.0, 1.0],
+            &[-0.0, -1e-300, 1e-300],
+            &[-0.0, -0.0, -2.5],
+        ] {
+            assert_eq!(sum(mixed).to_bits(), from_first_term(mixed).to_bits());
+        }
+        // A dot product whose only product is -0.0 is +0.0.
+        assert_eq!(dot(&[-1.0], &[0.0]).to_bits(), plus);
     }
 }

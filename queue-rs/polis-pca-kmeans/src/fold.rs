@@ -33,6 +33,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{Pid, Tid, VoteChoice};
 
 /// One vote, already decoded from storage into the typed choice.
+///
+/// The type cannot hold anything but agree, disagree or pass. A stored vote
+/// outside those three (the column has no check, so 2 or -2 can exist) must
+/// be refused by whoever reads storage, failing the whole read with the
+/// count of such rows, never skipped: skipping one can drop a participant's
+/// only vote, and with it their row, which moves every later row and so
+/// every result after it. (The Python engine reads such a value by its sign,
+/// so stored 2 counts there as a disagree.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vote {
     pub pid: Pid,

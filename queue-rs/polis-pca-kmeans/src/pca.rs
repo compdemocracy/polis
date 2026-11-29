@@ -61,6 +61,14 @@ pub const COLD_SEED: u32 = 42;
 
 /// A PCA result: the column means and the unit components, each one value
 /// per column of the matrix, in the matrix's column order.
+///
+/// It carries only the centre and the components. The column order (which
+/// comment each value belongs to) stays with the [`Matrix`] they were
+/// computed from (`matrix.cols()`, and `matrix.order()` for the next fold);
+/// whoever stores or serves a result takes the two together. The axis is
+/// the semantic one, agree = +1, with no sign normalised: the served
+/// geometry negates it, and that negation is left to whoever serialises the
+/// result, through polis-contracts' vote module, never here.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pca {
     /// The column means of the imputed matrix.

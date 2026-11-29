@@ -91,6 +91,13 @@ pub struct KmeansInput<'a> {
     /// Each participant's vote count, in the matrix's row order, counted on
     /// the matrix before moderation (a vote on a moderated-out comment
     /// counts; a moderated-out cell with no vote does not).
+    ///
+    /// It is an input on purpose and is never recomputed from the fold's
+    /// matrix: the fold writes 0.0 into a moderated-out column in every row,
+    /// voted or not, so counting the non-NaN cells there would count cells
+    /// nobody voted in. Count on a fold with no comment moderated out (or
+    /// from the votes themselves), as the Python engine counts on its matrix
+    /// before moderation.
     pub vote_counts: &'a [(Pid, u64)],
     /// The number of comments (columns) in that matrix.
     pub n_comments: usize,
