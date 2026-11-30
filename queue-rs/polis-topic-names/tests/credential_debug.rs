@@ -36,6 +36,7 @@ fn auth_debug_redacts_keys_and_aws_credentials() {
         "{:?}",
         Auth::Bedrock {
             region: "us-east-1",
+            model_id: "us.anthropic.claude-sonnet-5-5",
             credentials: &credentials
         }
     ));

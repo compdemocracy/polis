@@ -25,6 +25,7 @@ check. No command reduces the test selection or changes an assertion.
 | Topic map generator | `make check-polis-topic-map` | pinned Rust |
 | Topic namer | `make check-polis-topic-names` | pinned Rust |
 | Routing equation crate | `make check-polis-routing-equation` | pinned Rust, Python 3, the base branch fetched |
+| Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
 | CLI | `make check-polis-cli` | Python 3.12, pinned Rust |
 | CLI differential | `make check-polis-cli-differential` | pinned Rust, Python 3, Docker |

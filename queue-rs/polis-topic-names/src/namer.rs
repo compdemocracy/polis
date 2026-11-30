@@ -89,8 +89,9 @@ impl Model {
 pub enum Provider {
     /// The Claude API (`api.anthropic.com`), with an API key. The default.
     Anthropic,
-    /// Claude in Amazon Bedrock: the Messages API on the `bedrock-mantle`
-    /// endpoint of one region, signed with AWS Signature Version 4.
+    /// Claude in Amazon Bedrock: the Bedrock Runtime `InvokeModel` operation
+    /// in one region, addressed by the US cross-region inference profile of
+    /// the model, signed with AWS Signature Version 4.
     Bedrock,
 }
 
@@ -102,7 +103,10 @@ impl Provider {
         }
     }
 
-    /// The model id this provider takes in the request body.
+    /// The provider's id for the model: the Claude API's model id, or
+    /// Bedrock's foundation-model id (`anthropic.claude-sonnet-5-5`), which
+    /// the inference profile id is made from (see
+    /// [`Namer::bedrock_profile_id`]).
     pub fn model_id(self, model: Model) -> &'static str {
         match (self, model) {
             (Self::Anthropic, m) => m.id(),
@@ -368,9 +372,24 @@ impl Namer {
         }
     }
 
-    /// The model id sent in the request body.
+    /// The provider's id for the model: the Claude API's `model` in the
+    /// body, or Bedrock's foundation-model id.
     pub fn request_model_id(&self) -> &'static str {
         self.provider.model_id(self.model)
+    }
+
+    /// Through Bedrock, the inference profile the call is addressed to: the
+    /// US cross-region profile of the namer's model,
+    /// `us.<foundation-model id>` (`us.anthropic.claude-sonnet-5-5`), when
+    /// `region` is a US commercial region (`us-east-1`, `us-west-2`, ...).
+    /// `None` for any other region (GovCloud's `us-gov-*` included) and for
+    /// the Claude API: the program knows no other profile, so it makes no call.
+    pub fn bedrock_profile_id(&self, region: &str) -> Option<String> {
+        if self.provider != Provider::Bedrock {
+            return None;
+        }
+        let us = region.starts_with("us-") && !region.starts_with("us-gov-");
+        us.then(|| format!("us.{}", self.request_model_id()))
     }
 
     /// The row this call is checked and recorded at: the Claude API's own

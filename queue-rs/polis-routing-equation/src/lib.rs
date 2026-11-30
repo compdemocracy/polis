@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod basic_math;
 pub mod corrected;
 pub mod draw;
 mod dupkeys;
@@ -20,6 +21,7 @@ pub mod floor;
 pub mod frames;
 pub mod historical;
 pub mod importance;
+pub mod importance_nearby;
 pub mod latest;
 mod receipt;
 pub mod registry;
@@ -48,6 +50,11 @@ pub use historical::{
 pub use importance::{
     ISSUE217_SCALING, Issue217Voter, LiftParams, NormalizedLiftParams, TermInputs, TermParams,
     importance_multipliers, issue217_voter_weight, with_importance,
+};
+pub use importance_nearby::{
+    Marker, ModeratedMarks, NearbyCombine, NearbyForm, NearbyInputs, NearbyLimits, NearbyMarks,
+    NearbyOutcome, NearbyParams, NearbyRefusal, NeighbourLists, Neutral, UsualRates,
+    nearby_multipliers,
 };
 pub use latest::{CountPolicy, LatestCountFrame};
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};

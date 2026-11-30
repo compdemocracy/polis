@@ -1612,6 +1612,14 @@ class ExpectedEntry:
         } for engine in ("clj", "py")]
 
 
+#: The producers the battery knows. ``clj`` and ``py`` are the pair
+#: :func:`run_battery` certifies, and the inventory above names only them.
+#: ``rust`` (the Rust math crate's ``math-chain`` binary) is selected only by
+#: running :mod:`polismath.replay.rust_producer`, which compares the keys the
+#: Rust chain computes with the ``py`` recording and changes nothing here.
+PRODUCERS: tuple[str, ...] = ("clj", "py", "rust")
+
+
 def legacy_empty_defects(expected: ExpectedEntry) -> list[dict[str, Any]]:
     """Named schedule allowance, bound in the pre-execution inventory."""
     zero = [c["index"] for c in expected.checkpoints if c["cut_slot"] == 0]

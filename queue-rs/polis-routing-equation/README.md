@@ -648,6 +648,73 @@ rule is better for participants; that a caller will feed the right tick's
 counts in the right fields; anything about meta comments outside the
 constructed cases. Nothing here is chosen, and nothing calls the crate.
 
+**Nearby importance, `importance-nearby/1` (built; nothing calls it).**
+`src/importance_nearby.rs`. A participant's mark of "important" lifts the
+comment they marked and, more gently, the comments whose text is nearest to
+it, so that a mark counts before a comment has been seen many times. For
+each opinion group it computes two tiers: the comment's own marks (tier 1,
+which saturates: one mark already gives most of it) and the marks in its
+neighbourhood against how often that group marks anything at all (tier 2,
+so a group that marks everything lifts little). A participant who marks far
+more than one comment in every `votes_per_mark` votes is diluted. The
+groups' factors are combined either as a geometric mean (the same
+exp-of-mean-ln form as `gic-geomean/1`) or as a noisy-or, so a comment
+marked by several groups is lifted more than one marked by one group, and
+a group that marked nothing never lowers it. Every multiplier is at least
+1 and at most 1 + strength x (bump + lift). With strength 0, fewer than two
+groups, no marks, or no marked comment within reach, it says so (neutral)
+and the caller does not compose it: the rule's weights and receipt are the
+base rule's, byte for byte. The neighbour lists come from
+`polis-routing-plan` as plain vectors. It is not registered as a rule and
+not yet written into any receipt; until it is, no draw can use it.
+Every parameter has no default anywhere in the code; each is supplied by
+whatever composes the term, as part of a deployment's configuration and not
+per conversation: the combination and the form,
+`votes_per_mark`, `own_scale`, `prior_strength`, `excess_scale`,
+`count_scale`, `bump`, `lift`, `strength`, the group bounds, and whether a
+moderated-out comment's marks still lift its neighbours. Three choices of
+form are carried both ways so they can be compared on the reference
+conversations, none of them chosen (each tested at two settings on one
+input in `tests/importance_nearby.rs`):
+
+| What is open | Where it is set | The two settings tested, and what one click gives |
+|---|---|---|
+| Whether later clicks on an already-marked comment keep counting for it | `own_scale` (tier 1's e1) | 0.5: one click 1.062873, two 1.071099, ten 1.072381; 5: one 1.013504, two 1.024428, ten 1.062873 (two groups, tier 2 off) |
+| How the groups' lifts combine | `combine`: `geomean` or `noisy-or` | one group's click, tier 2 off: geomean 1.062873 with two groups and 1.030957 with four; noisy-or 1.129700 with either |
+| The group's usual rate | the input `usual_rates`: `FromMarks` (recomputed at every call) or `Given` (held by the caller, for example once per run) | one click at 5 votes: recomputed 1.180866, held from before the click 1.187736 |
+
+Opinion groups count equally whatever their size. Recomputed, a click
+raises its group's usual rate, so it can lower that group's other comments
+that stood above the usual, in a small conversation even the clicked
+comment's neighbours; the clicked comment itself never falls. Recomputed,
+the rate's numerator counts the group's marks on every comment (moderated
+out or not, in the frame or not) and its denominator the votes seen on the
+frame's comments only; a caller that wants one set for both gives the
+rates. Under `own-only` that matters: marks on a comment later moderated
+out still raise the recomputed rate (50 rare marks on one spam comment
+take a rate of 22/1,000 to 72/1,000), and tier 2 then falls to almost
+nothing for every visible comment of that group. One mark must stay
+felt: `own_scale` accepts values up to 1e6, where one undiluted click
+fills about a millionth of tier 1, so whoever sets the parameters checks
+that one rare click still visibly moves its comment. A comment's exact multiplier must never appear per comment in any
+receipt, log or response outside the job that computes it: it can be
+inverted to recover one participant's marking habit, so a receipt names the
+term and its parameters, never a per-comment factor. A `Lifted` outcome can
+carry every multiplier exactly 1; a caller composing the term treats that
+as neutral. The geometric mean
+and the saturations use the crate's own `exp` and `ln` (`src/basic_math.rs`),
+built from addition, multiplication, division and `sqrt` alone in one
+written order, never the platform's math library, so the term gives the same
+bits on every platform; the geometric mean of two groups is `sqrt` of the
+product of their factors. Their accuracy against a 60-digit decimal
+reference is tested (`tests/basic_math.rs`: within 4 units in the last
+place; the geometric mean of more than 30 groups within 8). Neither is exactly
+non-decreasing: `1 - e^(-x)` can fall by one unit in the last place between
+some adjacent doubles below about 0.347, and the geometric mean by one unit
+as one factor rises by one unit. Any step a mark makes is thousands of
+units, far above that, and over it both rise; every multiplier is at least
+1 for every input.
+
 ## 6. The parameters
 
 Every constant of a rule is a named, typed parameter with a range. The

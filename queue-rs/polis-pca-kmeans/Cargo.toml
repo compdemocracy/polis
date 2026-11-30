@@ -1,0 +1,32 @@
+[package]
+name = "polis-pca-kmeans"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The main math's vote matrix, PCA and k-means as a pure library with one fixed order of arithmetic (dormant; nothing calls it)."
+
+[lib]
+name = "polis_pca_kmeans"
+path = "src/lib.rs"
+
+# No features: a feature would be a way to switch something on.
+
+[dependencies]
+# For the typed vote choice and its one conversion into the matrix's number
+# only. The crate compiles polis-contracts' vote module in by path
+# (src/lib.rs, `votes`), as polis-api does: polis-contracts belongs to the
+# polis-cli workspace and Cargo refuses it as a path dependency here. That
+# module needs these two. The test crate_dependencies_are_the_allowed_list
+# holds this list. serde_json reads every number back exactly
+# (`float_roundtrip`), as the sibling crates declare it: a warm start must
+# get its start vectors back to the bit.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
