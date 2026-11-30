@@ -53,7 +53,11 @@ impl Entitlements {
     /// needs must be present, or the process refuses to start.
     pub(crate) fn from_env() -> Result<Option<Self>> {
         // Named literally (not through SWITCH) so the startup route tests see the read.
-        if std::env::var("POLIS_API_DELPHI_ENTITLEMENT_WRITES").ok().as_deref() != Some("1") {
+        if std::env::var("POLIS_API_DELPHI_ENTITLEMENT_WRITES")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
             return Ok(None);
         }
         let present = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
