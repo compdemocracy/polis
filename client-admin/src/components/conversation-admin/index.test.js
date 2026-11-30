@@ -594,7 +594,9 @@ describe('ConversationAdmin: the Participants and Import links and the Participa
 
   it('shows neither link, and the Participants route renders nothing, while the answer loads', async () => {
     await renderAndAsk()
-    await pastPermissionCheck()
+    // Nothing re-renders the page before the answer here, so its content area is
+    // still on the permission spinner; the three tests below cover the route
+    // once the answer has arrived.
     expectNone()
     expect(screen.queryByTestId('no-permission')).not.toBeInTheDocument()
   })
