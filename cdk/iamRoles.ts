@@ -1,9 +1,12 @@
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
 import * as cdk from 'aws-cdk-lib';
+import { bedrockNamingStatements } from './delphiRole';
 
 export default (self: Construct) => {
-  const instanceRole = new iam.Role(self, 'InstanceRole', {
+  // The boxes' role. The Delphi box has its own (DelphiInstanceRole, below) with
+  // the same permissions plus the topic namer's Bedrock grant (cdk/delphiRole.ts).
+  const boxRole = (id: string) => new iam.Role(self, id, {
     assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
     managedPolicies: [
       iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore'),
@@ -14,7 +17,10 @@ export default (self: Construct) => {
       iam.ManagedPolicy.fromAwsManagedPolicyName('CloudWatchAgentServerPolicy'),
     ],
   });
-  instanceRole.addToPolicy(new iam.PolicyStatement({
+  const instanceRole = boxRole('InstanceRole');
+  const delphiRole = boxRole('DelphiInstanceRole');
+  const boxRoles = [instanceRole, delphiRole];
+  for (const role of boxRoles) role.addToPolicy(new iam.PolicyStatement({
     actions: ['s3:PutObject', 's3:PutObjectAcl', 's3:AbortMultipartUpload', 's3:ListBucket', 's3:GetObject', 's3:DeleteObject'],
     resources: ['arn:aws:s3:::*', 'arn:aws:s3:::*/*'],
   }));
@@ -43,7 +49,7 @@ export default (self: Construct) => {
 
   const delphiJobQueueTableIndexesArn = `${delphiJobQueueTableArn}/index/*`;
 
-  instanceRole.addToPolicy(new iam.PolicyStatement({
+  for (const role of boxRoles) role.addToPolicy(new iam.PolicyStatement({
     effect: iam.Effect.ALLOW,
     actions: [
       "dynamodb:PutItem",
@@ -59,5 +65,7 @@ export default (self: Construct) => {
     ],
   }));
 
-  return { instanceRole, codeDeployRole, dbBackupLambdaRole }
+  for (const statement of bedrockNamingStatements(self)) delphiRole.addToPolicy(statement);
+
+  return { instanceRole, delphiRole, codeDeployRole, dbBackupLambdaRole }
 }
