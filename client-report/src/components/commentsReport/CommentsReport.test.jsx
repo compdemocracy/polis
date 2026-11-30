@@ -26,6 +26,10 @@ jest.mock('../../util/net', () => ({
   __esModule: true,
   default: { polisGet: jest.fn(), polisPost: jest.fn() },
 }));
+// The Polis 2 access helper reports a malformed answer through the client error
+// module, which installs the reporter (and its fetch wrapper) when loaded. Mocked
+// here as in the helper's own test, so `fetch` stays the test's fetch mock.
+jest.mock('../../util/clientErrors', () => ({ reportClientFetch: jest.fn() }));
 
 // `mock`-prefixed so the jest.mock factory may close over it.
 const mockReport = { id: 'r-test' };
