@@ -42,8 +42,15 @@ written. On 1 or 2 nothing is written.
 
 ## Through Amazon Bedrock
 
-With `"provider": "bedrock"` the call goes to the Messages API of Claude in
-Amazon Bedrock, `https://bedrock-mantle.<region>.api.aws/anthropic/v1/messages`.
+With `"provider": "bedrock"` the call is the Bedrock Runtime `InvokeModel`
+operation, addressed by the US cross-region inference profile of the namer's
+model: `POST https://bedrock-runtime.<region>.amazonaws.com/model/us.anthropic.claude-sonnet-5-5/invoke`
+for `"model": "claude-sonnet-5-5"` (`us.anthropic.claude-haiku-5-5` for Haiku).
+The profile id is made from the namer's `model`; no account id and no ARN is
+in the program. `InvokeModel` was chosen over `Converse` because it takes the
+Anthropic Messages body and returns the Messages reply, so the body stays the
+study's (one key changed, below) and the reply is read and checked by the same
+code as the Claude API's; `Converse` has its own request and reply shapes.
 
 **The program will not spend money on Bedrock unless someone has told it the
 price.** It has no price of its own for Bedrock; it is given one, with a note of
@@ -51,7 +58,9 @@ where it was read, and it checks every call against that price before sending
 anything.
 
 - **Settings it reads** (names only): `AWS_REGION` (the region, for example
-  `us-east-1`; unset, or not a region name, is the outcome `no_region`), the
+  `us-east-1`; unset, not a region name, or not a US commercial region (the
+  US profile is the only one the program knows; GovCloud's `us-gov-*` is not
+  one) is the outcome `no_region`), the
   three price settings below, the per-run cap `DELPHI_NAMING_RUN_MAX_USD`, and
   whatever the default AWS credential chain reads. No key:
   `DELPHI_NAMING_ANTHROPIC_API_KEY` is not read.
@@ -84,13 +93,17 @@ anything.
   On a production box that is the instance role. They are held in memory for
   the call's attempts and never written, printed or logged. Single sign-on and
   credential processes are not compiled in.
-- **The request** is the Claude API's request byte for byte, with one
-  difference: the body's `model` is Bedrock's id for the same model
-  (`anthropic.claude-sonnet-5-5`, `anthropic.claude-haiku-5-5`). The headers
-  are `content-type`, `anthropic-version` and the AWS Signature Version 4
-  headers (`authorization`, `x-amz-date`, and `x-amz-security-token` with
-  temporary credentials), signed for the service `bedrock-mantle` in the
-  region; `x-api-key` is never sent.
+- **The request** body is the Claude API's body byte for byte, with one
+  difference: in place of the `model` pair it starts with
+  `"anthropic_version": "bedrock-2023-05-31"` (InvokeModel takes the model in
+  the path). The headers are `content-type` and `accept` (both
+  `application/json`) and the AWS Signature Version 4 headers
+  (`authorization`, `x-amz-date`, and `x-amz-security-token` with temporary
+  credentials), signed for the service `bedrock` in the region; neither
+  `x-api-key` nor `anthropic-version` is sent. Whether `InvokeModel` accepts
+  the body's `output_config` (the reply's JSON schema) for this model is
+  answered only by the first real call: a refusal is `http_400`, and the run
+  keeps its keyword names.
 - **Where the text goes.** The comment text of the sample comments (the
   comments participants are shown) leaves the box to Amazon Bedrock in that
   region, over TLS. Nothing goes to the Claude API.
@@ -100,8 +113,9 @@ anything.
   reason says only that Bedrock answered 403 and, when the response names one,
   its error type (the `x-amzn-ErrorType` header or the body's `error.type`, as
   a bare identifier). The response's message is never kept. A 403 can mean
-  model access not granted, a role that may not call
-  `bedrock-mantle:CreateInference`, expired credentials or a clock out of step;
+  model access not granted, a role that may not call `bedrock:InvokeModel`
+  on the inference profile and the models it routes to, expired credentials
+  or a clock out of step;
   the program does not guess which. 429, the timeout, a refusal and every reply
   check end as they do for the Claude API.
 - **One request at most**, as for the Claude API (below, "At most one
@@ -276,10 +290,14 @@ fixtures are described in `tests/fixtures/README.md`.
   ten other scripts; Bowling Green's recorded input tokens are under it.
 - `review_boundaries`: overflowing usage, an unknown stop reason and the byte
   count on vTaiwan's Chinese text.
-- `bedrock`: through Bedrock, with made-up credentials: the body is the saved
-  body with only the model id changed; the signature is recomputed in the test
-  (credential scope `<date>/<region>/bedrock-mantle/aws4_request`, signed
-  headers, the body's hash) and equals the one sent; no `x-api-key`; 403, 429
+- `bedrock`: through Bedrock, with made-up credentials: the request line is
+  `POST /model/us.anthropic.claude-<model>-5-5/invoke`; the body is the saved
+  body with `anthropic_version` in place of `model`; the signature is
+  recomputed in the test (credential scope `<date>/<region>/bedrock/aws4_request`,
+  signed headers, the body's hash) and equals the one sent; no `x-api-key` and
+  no `anthropic-version` header; a region outside the US profile (Europe, Asia,
+  Canada, GovCloud) is `no_region` with no call; only a plain profile id (no
+  ARN, no slash) goes into the path; 403, 429
   sent once, the timeout, a refusal, a bad cover, no region,
   credentials that cannot sign, and the cap at the given price; the 403
   reason with and without an error type (the message never kept); no price

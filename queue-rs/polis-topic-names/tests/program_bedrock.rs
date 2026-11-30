@@ -97,7 +97,7 @@ fn credentials_from_the_environment_sign_the_call_and_no_key_is_sent() {
     let stub = Stub::start(vec![Reply::ok(fixture(
         "replies/vtaiwan/sonnet-default-r1.json",
     ))]);
-    let base = stub.url.replace("/v1", "/anthropic/v1");
+    let base = stub.url.trim_end_matches("/v1").to_string();
     let status = program(&dir, &fixture_path("hierarchies/vtaiwan.json"), &out, &base)
         .env("AWS_REGION", "us-east-1")
         .env("AWS_ACCESS_KEY_ID", "AKIDEXAMPLENOTREAL02")
@@ -118,7 +118,10 @@ fn credentials_from_the_environment_sign_the_call_and_no_key_is_sent() {
     assert!(v["record"]["worst_case_usd"].as_f64().unwrap() > 0.0);
     assert_eq!(got.len(), 1);
     let r = &got[0];
-    assert_eq!(r.request_line, "POST /anthropic/v1/messages HTTP/1.1");
+    assert_eq!(
+        r.request_line,
+        "POST /model/us.anthropic.claude-sonnet-5-5/invoke HTTP/1.1"
+    );
     let header = |k: &str| {
         r.headers
             .iter()
@@ -126,21 +129,20 @@ fn credentials_from_the_environment_sign_the_call_and_no_key_is_sent() {
             .map(|(_, v)| v.clone())
     };
     assert_eq!(header("x-api-key"), None);
+    assert_eq!(header("anthropic-version"), None);
     let auth = header("authorization").unwrap();
     assert!(
         auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLENOTREAL02/"),
         "{auth}"
     );
-    assert!(
-        auth.contains("/us-east-1/bedrock-mantle/aws4_request,"),
-        "{auth}"
-    );
+    assert!(auth.contains("/us-east-1/bedrock/aws4_request,"), "{auth}");
     assert_eq!(
         header("x-amz-security-token").as_deref(),
         Some("made-up-token")
     );
     let body = String::from_utf8(r.body.clone()).unwrap();
-    assert!(body.starts_with(r#"{"model": "anthropic.claude-sonnet-5-5", "max_tokens": 32000"#));
+    assert!(body.starts_with(r#"{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 32000"#));
+    assert!(!body.contains(r#""model""#));
     // Nothing secret reaches the file.
     let text = std::fs::read_to_string(&out).unwrap();
     for secret in [
@@ -157,7 +159,7 @@ fn with_no_credentials_in_the_chain_it_writes_no_credentials_and_exits_zero() {
     let dir = scratch("no-creds");
     let out = dir.join("names.json");
     let stub = Stub::start(vec![]);
-    let base = stub.url.replace("/v1", "/anthropic/v1");
+    let base = stub.url.trim_end_matches("/v1").to_string();
     let status = program(&dir, &fixture_path("hierarchies/vtaiwan.json"), &out, &base)
         .env("AWS_REGION", "us-east-1")
         .status()
@@ -176,7 +178,7 @@ fn with_no_region_it_writes_no_region_and_exits_zero() {
     let dir = scratch("no-region");
     let out = dir.join("names.json");
     let stub = Stub::start(vec![]);
-    let base = stub.url.replace("/v1", "/anthropic/v1");
+    let base = stub.url.trim_end_matches("/v1").to_string();
     let status = program(&dir, &fixture_path("hierarchies/vtaiwan.json"), &out, &base)
         .env("AWS_ACCESS_KEY_ID", "AKIDEXAMPLENOTREAL03")
         .env("AWS_SECRET_ACCESS_KEY", "made-up-secret")
@@ -214,7 +216,7 @@ fn priced_run(name: &str, price: [Option<&str>; 3], cap: Option<&str>) -> serde_
     // The stub serves nothing: a request would end `connect_error` with an
     // attempt counted, so zero attempts and the outcome prove none was sent.
     let stub = Stub::start(vec![]);
-    let base = stub.url.replace("/v1", "/anthropic/v1");
+    let base = stub.url.trim_end_matches("/v1").to_string();
     let mut c = program(&dir, &fixture_path("hierarchies/vtaiwan.json"), &out, &base);
     c.env("AWS_REGION", "us-east-1")
         .env("AWS_ACCESS_KEY_ID", "AKIDEXAMPLENOTREAL04")

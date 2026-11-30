@@ -1,9 +1,12 @@
 //! The Amazon Bedrock provider, offline: every call goes to the local stub on
-//! 127.0.0.1, signed with made-up credentials. The request is the saved
-//! study body with only the model id changed; it carries a Signature Version 4
-//! signature for `bedrock-mantle` in the given region, checked here
-//! independently of the signer; it never carries `x-api-key`; and every way the
-//! call can fail is an outcome that keeps the keyword names.
+//! 127.0.0.1, signed with made-up credentials. The request is Bedrock
+//! Runtime's InvokeModel on the US cross-region inference profile
+//! (`POST /model/us.anthropic.claude-sonnet-5-5/invoke`); its body is the saved
+//! study body with `anthropic_version` in place of `model`; it carries a
+//! Signature Version 4 signature for the service `bedrock` in the given
+//! region, checked here independently of the signer; it never carries
+//! `x-api-key` or `anthropic-version`; and every way the call can fail is an
+//! outcome that keeps the keyword names.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -52,11 +55,20 @@ fn test_price(n: &Namer) -> PriceSetting {
     GivenPrice::from_settings(Some(input), Some(output), Some(TEST_SOURCE))
 }
 
-/// Settings pointing at the stub, at the Bedrock path.
+/// Settings pointing at the stub's root, where InvokeModel's path starts.
 fn stub_settings(stub: &Stub) -> Settings {
     let mut s = support::settings(&stub.url);
-    s.api_base = stub.url.replace("/v1", "/anthropic/v1");
+    s.api_base = stub.url.trim_end_matches("/v1").to_string();
     s
+}
+
+/// The saved Claude API body as Bedrock's InvokeModel takes it: the same
+/// bytes with `"anthropic_version": "bedrock-2023-05-31"` in place of the
+/// `model` pair.
+fn as_invoke_body(saved: &str, model: &str) -> String {
+    let pair = format!(r#""model": "{model}""#);
+    assert_eq!(saved.matches(&pair).count(), 1);
+    saved.replacen(&pair, r#""anthropic_version": "bedrock-2023-05-31""#, 1)
 }
 
 fn run(
@@ -135,12 +147,12 @@ fn assert_signed(r: &Received, region: &str) {
     );
     let amz_date = header(r, "x-amz-date").expect("x-amz-date");
     let date = &amz_date[..8];
-    let scope = format!("{date}/{region}/bedrock-mantle/aws4_request");
+    let scope = format!("{date}/{region}/bedrock/aws4_request");
     assert_eq!(credential, format!("{AKID}/{scope}"));
     assert_eq!(signature.len(), 64);
     let names: Vec<&str> = signed_headers.split(';').collect();
     for required in [
-        "anthropic-version",
+        "accept",
         "content-type",
         "host",
         "x-amz-date",
@@ -167,23 +179,29 @@ fn assert_signed(r: &Received, region: &str) {
     );
     let k = hmac(format!("AWS4{SECRET}").as_bytes(), date);
     let k = hmac(&k, region);
-    let k = hmac(&k, "bedrock-mantle");
+    let k = hmac(&k, "bedrock");
     let k = hmac(&k, "aws4_request");
     assert_eq!(hex::encode(hmac(&k, &to_sign)), signature);
 }
 
+const SONNET_INVOKE: &str = "POST /model/us.anthropic.claude-sonnet-5-5/invoke HTTP/1.1";
+
 fn assert_bedrock_headers(r: &Received) {
-    assert_eq!(r.request_line, "POST /anthropic/v1/messages HTTP/1.1");
+    assert_eq!(r.request_line, SONNET_INVOKE);
     assert_eq!(header(r, "x-api-key"), None, "no x-api-key to Bedrock");
-    assert_eq!(header(r, "anthropic-version"), Some("2026-10-21"));
+    assert_eq!(
+        header(r, "anthropic-version"),
+        None,
+        "the version is in the body"
+    );
     assert_eq!(header(r, "content-type"), Some("application/json"));
+    assert_eq!(header(r, "accept"), Some("application/json"));
     assert_eq!(header(r, "x-amz-security-token"), Some(TOKEN));
     for (k, v) in &r.headers {
         assert!(
             [
                 "host",
                 "content-type",
-                "anthropic-version",
                 "content-length",
                 "accept",
                 "authorization",
@@ -198,26 +216,21 @@ fn assert_bedrock_headers(r: &Received) {
 }
 
 #[test]
-fn the_body_is_the_saved_study_body_with_only_the_model_id_mapped() {
+fn the_body_is_the_saved_study_body_with_the_version_in_place_of_the_model() {
     let h = hierarchy("bg2050");
     let saved = fixture("requests/bg2050-sonnet-off.json");
     let anchor = "No two topics may share a name.";
     let v1 = saved.replacen(anchor, &format!("{anchor} {LANGUAGE_SENTENCE}"), 1);
-    assert_eq!(v1.matches(r#""model": "claude-sonnet-5-5""#).count(), 1);
-    let expected = v1.replacen(
-        r#""model": "claude-sonnet-5-5""#,
-        r#""model": "anthropic.claude-sonnet-5-5""#,
-        1,
+    let expected = as_invoke_body(&v1, "claude-sonnet-5-5");
+    assert!(
+        expected.starts_with(r#"{"anthropic_version": "bedrock-2023-05-31", "max_tokens": 32000"#)
     );
+    assert!(!expected.contains(r#""model""#));
     let n = bedrock("sonnet", "off");
-    // The measured instruction gives the saved body, model id aside.
+    // The measured instruction gives the saved body, the model pair aside.
     assert_eq!(
         prompt::body_with_instruction(&h, &n, &prompt::instruction_measured()),
-        saved.replacen(
-            r#""model": "claude-sonnet-5-5""#,
-            r#""model": "anthropic.claude-sonnet-5-5""#,
-            1
-        )
+        as_invoke_body(&saved, "claude-sonnet-5-5")
     );
     assert_eq!(prompt::body_v1(&h, &n), expected);
 
@@ -240,18 +253,25 @@ fn the_body_is_the_saved_study_body_with_only_the_model_id_mapped() {
 fn haiku_through_bedrock_is_mapped_by_the_same_table() {
     let h = hierarchy("bg2050");
     let saved = fixture("requests/bg2050-haiku-default.json");
-    let body = prompt::body_with_instruction(
-        &h,
-        &bedrock("haiku", "default"),
-        &prompt::instruction_measured(),
-    );
+    let n = bedrock("haiku", "default");
+    let body = prompt::body_with_instruction(&h, &n, &prompt::instruction_measured());
+    assert_eq!(body, as_invoke_body(&saved, "claude-haiku-5-5"));
     assert_eq!(
-        body,
-        saved.replacen(
-            r#""model": "claude-haiku-5-5""#,
-            r#""model": "anthropic.claude-haiku-5-5""#,
-            1
-        )
+        n.bedrock_profile_id("us-east-1").as_deref(),
+        Some("us.anthropic.claude-haiku-5-5")
+    );
+    let (file, got) = run(
+        &hierarchy("vtaiwan"),
+        &n,
+        Some(REGION),
+        &given(),
+        vec![Reply::status(429, Some("0"))],
+        0.5,
+    );
+    assert_eq!(file.outcome, "http_429");
+    assert_eq!(
+        got[0].request_line,
+        "POST /model/us.anthropic.claude-haiku-5-5/invoke HTTP/1.1"
     );
 }
 
@@ -262,13 +282,62 @@ fn the_signature_names_the_region_it_was_given() {
     let (file, got) = run(
         &h,
         &bedrock("sonnet", "default"),
-        Some("eu-west-1"),
+        Some("us-west-2"),
         &given(),
         vec![Reply::ok(reply)],
         0.5,
     );
     assert_eq!(file.outcome, "named", "{:?}", file.reason);
-    assert_signed(&got[0], "eu-west-1");
+    assert_signed(&got[0], "us-west-2");
+    // The same US profile from any US commercial region.
+    assert_eq!(got[0].request_line, SONNET_INVOKE);
+}
+
+#[test]
+fn a_region_outside_the_us_profile_is_no_region_with_no_call() {
+    let h = hierarchy("vtaiwan");
+    for region in [
+        "eu-west-1",
+        "ap-northeast-1",
+        "us-gov-west-1",
+        "ca-central-1",
+    ] {
+        let (file, got) = run(
+            &h,
+            &bedrock("sonnet", "default"),
+            Some(region),
+            &given(),
+            vec![],
+            0.5,
+        );
+        assert_eq!(
+            (file.outcome.as_str(), got.len(), file.record.attempts),
+            ("no_region", 0, 0),
+            "{region}"
+        );
+        assert!(
+            file.reason
+                .unwrap()
+                .contains("US cross-region inference profile")
+        );
+    }
+}
+
+#[test]
+fn only_a_plain_profile_id_goes_into_the_path() {
+    use polis_topic_names::client::valid_model_id;
+    assert!(valid_model_id("us.anthropic.claude-sonnet-5-5"));
+    for bad in [
+        "",
+        "arn:aws:bedrock:us-east-1:000000000000:inference-profile/us.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-sonnet-5-5/../x",
+        "US.anthropic.claude-sonnet-5-5",
+        ".us",
+        "us..anthropic",
+        "us anthropic",
+    ] {
+        assert!(!valid_model_id(bad), "{bad}");
+    }
 }
 
 #[test]
