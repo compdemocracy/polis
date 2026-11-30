@@ -8,7 +8,7 @@
 //! below), so a test can compare it with a saved body.
 
 use crate::hierarchy::{Hierarchy, MAX_KEYWORDS, MAX_SAMPLES};
-use crate::namer::{Namer, Thinking};
+use crate::namer::{Namer, Provider, Thinking};
 use std::fmt::Write as _;
 
 /// The instruction up to and including the sentence the language sentence
@@ -73,11 +73,21 @@ pub fn hierarchy_text(h: &Hierarchy) -> String {
 pub fn body_with_instruction(h: &Hierarchy, namer: &Namer, instruction: &str) -> String {
     let mut content = String::from(instruction);
     content.push_str(&hierarchy_text(h));
-    let mut body = String::from("{\"model\": ");
-    // The provider's id for the model: `claude-sonnet-5-5` on the Claude API,
-    // `anthropic.claude-sonnet-5-5` on Bedrock. Nothing else in the body
-    // depends on the provider.
-    push_json_string(&mut body, namer.request_model_id());
+    // The Claude API takes the model in the body. Bedrock's InvokeModel takes
+    // it in the path and wants `anthropic_version` in its place, first.
+    // Nothing else in the body depends on the provider.
+    let mut body = match namer.provider {
+        Provider::Anthropic => {
+            let mut b = String::from("{\"model\": ");
+            push_json_string(&mut b, namer.request_model_id());
+            b
+        }
+        Provider::Bedrock => {
+            let mut b = String::from("{\"anthropic_version\": ");
+            push_json_string(&mut b, crate::client::BEDROCK_ANTHROPIC_VERSION);
+            b
+        }
+    };
     let _ = write!(
         body,
         ", \"max_tokens\": {MAX_TOKENS}, \"messages\": [{{\"role\": \"user\", \"content\": "

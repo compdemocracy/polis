@@ -77,6 +77,325 @@ exports[`flag off snapshot of every IAM policy and the web launch template 1`] =
     },
     "Type": "AWS::IAM::Policy",
   },
+  "DelphiInstanceRoleDefaultPolicy20C29A18": {
+    "Properties": {
+      "PolicyDocument": {
+        "Statement": [
+          {
+            "Action": [
+              "s3:PutObject",
+              "s3:PutObjectAcl",
+              "s3:AbortMultipartUpload",
+              "s3:ListBucket",
+              "s3:GetObject",
+              "s3:DeleteObject",
+            ],
+            "Effect": "Allow",
+            "Resource": [
+              "arn:aws:s3:::*",
+              "arn:aws:s3:::*/*",
+            ],
+          },
+          {
+            "Action": [
+              "dynamodb:PutItem",
+              "dynamodb:GetItem",
+              "dynamodb:UpdateItem",
+              "dynamodb:DeleteItem",
+              "dynamodb:Query",
+              "dynamodb:Scan",
+            ],
+            "Effect": "Allow",
+            "Resource": [
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":dynamodb:us-east-1:123456789012:table/Delphi_*",
+                  ],
+                ],
+              },
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":dynamodb:us-east-1:123456789012:table/Delphi_*/index/*",
+                  ],
+                ],
+              },
+            ],
+          },
+          {
+            "Action": "bedrock:InvokeModel",
+            "Effect": "Allow",
+            "Resource": {
+              "Fn::Join": [
+                "",
+                [
+                  "arn:",
+                  {
+                    "Ref": "AWS::Partition",
+                  },
+                  ":bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5",
+                ],
+              ],
+            },
+            "Sid": "DelphiTopicNamesInvokeProfile",
+          },
+          {
+            "Action": "bedrock:InvokeModel",
+            "Condition": {
+              "StringEquals": {
+                "bedrock:InferenceProfileArn": {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition",
+                      },
+                      ":bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5",
+                    ],
+                  ],
+                },
+              },
+            },
+            "Effect": "Allow",
+            "Resource": [
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5-5",
+                  ],
+                ],
+              },
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":bedrock:us-east-2::foundation-model/anthropic.claude-sonnet-5-5",
+                  ],
+                ],
+              },
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-5-5",
+                  ],
+                ],
+              },
+            ],
+            "Sid": "DelphiTopicNamesInvokeModelThroughProfile",
+          },
+          {
+            "Action": [
+              "ecr:BatchCheckLayerAvailability",
+              "ecr:GetDownloadUrlForLayer",
+              "ecr:BatchGetImage",
+            ],
+            "Effect": "Allow",
+            "Resource": {
+              "Fn::GetAtt": [
+                "PolisRepositoryServerDC34C99F",
+                "Arn",
+              ],
+            },
+          },
+          {
+            "Action": "ecr:GetAuthorizationToken",
+            "Effect": "Allow",
+            "Resource": "*",
+          },
+          {
+            "Action": [
+              "ecr:BatchCheckLayerAvailability",
+              "ecr:GetDownloadUrlForLayer",
+              "ecr:BatchGetImage",
+            ],
+            "Effect": "Allow",
+            "Resource": {
+              "Fn::GetAtt": [
+                "PolisRepositoryMath7E4D6E7E",
+                "Arn",
+              ],
+            },
+          },
+          {
+            "Action": [
+              "ecr:BatchCheckLayerAvailability",
+              "ecr:GetDownloadUrlForLayer",
+              "ecr:BatchGetImage",
+            ],
+            "Effect": "Allow",
+            "Resource": {
+              "Fn::GetAtt": [
+                "PolisRepositoryDelphi6D3F2A32",
+                "Arn",
+              ],
+            },
+          },
+          {
+            "Action": [
+              "s3:GetObject*",
+              "s3:GetBucket*",
+              "s3:List*",
+            ],
+            "Effect": "Allow",
+            "Resource": [
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":s3:::cdk-hnb659fds-assets-123456789012-us-east-1",
+                  ],
+                ],
+              },
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":s3:::cdk-hnb659fds-assets-123456789012-us-east-1/*",
+                  ],
+                ],
+              },
+            ],
+          },
+          {
+            "Action": [
+              "s3:GetObject*",
+              "s3:GetBucket*",
+              "s3:List*",
+            ],
+            "Effect": "Allow",
+            "Resource": [
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":s3:::aws-codedeploy-us-east-1",
+                  ],
+                ],
+              },
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":s3:::aws-codedeploy-us-east-1/latest/*",
+                  ],
+                ],
+              },
+            ],
+          },
+          {
+            "Action": [
+              "s3:GetObject*",
+              "s3:GetBucket*",
+              "s3:List*",
+            ],
+            "Effect": "Allow",
+            "Resource": [
+              {
+                "Fn::GetAtt": [
+                  "DeploymentPackageBucket9264F134",
+                  "Arn",
+                ],
+              },
+              {
+                "Fn::Join": [
+                  "",
+                  [
+                    {
+                      "Fn::GetAtt": [
+                        "DeploymentPackageBucket9264F134",
+                        "Arn",
+                      ],
+                    },
+                    "/*",
+                  ],
+                ],
+              },
+            ],
+          },
+          {
+            "Action": [
+              "secretsmanager:GetSecretValue",
+              "secretsmanager:DescribeSecret",
+            ],
+            "Effect": "Allow",
+            "Resource": {
+              "Ref": "WebAppEnvVarsSecret7E5CDB10",
+            },
+          },
+          {
+            "Action": [
+              "secretsmanager:GetSecretValue",
+              "secretsmanager:DescribeSecret",
+            ],
+            "Effect": "Allow",
+            "Resource": {
+              "Ref": "ClientAdminEnvVarsSecret3BE245F1",
+            },
+          },
+          {
+            "Action": [
+              "secretsmanager:GetSecretValue",
+              "secretsmanager:DescribeSecret",
+            ],
+            "Effect": "Allow",
+            "Resource": {
+              "Ref": "ClientReportEnvVarsSecretC29628E7",
+            },
+          },
+        ],
+        "Version": "2012-10-17",
+      },
+      "PolicyName": "DelphiInstanceRoleDefaultPolicy20C29A18",
+      "Roles": [
+        {
+          "Ref": "DelphiInstanceRole64C80492",
+        },
+      ],
+    },
+    "Type": "AWS::IAM::Policy",
+  },
   "ImportWorkerImportWorkerTaskExecutionRoleDefaultPolicy71105A46": {
     "Properties": {
       "PolicyDocument": {
