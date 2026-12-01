@@ -1440,11 +1440,12 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
 /// connections (`post_votes::first_contact_connector`) bound. A COMMIT
 /// whose acknowledgement was lost gets the vote writer's second look
 /// (`txid_status`), asked again until the reply window ends: committed, it
-/// is answered 200 with the comment's number and the person's token; aborted,
-/// or still unresolved at the end of the window, Node's answer to a comment
-/// it failed to write (`failed_write`), logged and counted. Once the worker
-/// has claimed its COMMIT the write has begun, and it is never handed to Node:
-/// Node could store the person a second time.
+/// is answered 200 with the comment's number and the person's token;
+/// aborted, nothing was stored, and it is handed back marked
+/// (`first_contact_refused`), for Node to store once while Node exists;
+/// still unresolved at the end of the window, Node's answer to a comment it
+/// failed to write (`failed_write`), logged and counted, and never handed to
+/// Node, which could store the person a second time.
 #[allow(clippy::too_many_arguments)]
 async fn serve_first_contact(
     req: &Request,
@@ -1530,10 +1531,11 @@ async fn serve_first_contact(
             }
         }
         // Claimed, and the database reports the COMMIT aborted: nothing was
-        // written, and the write had begun, so Node's error, never Node.
+        // stored, so it is handed back, marked, and Node stores it once
+        // while Node exists.
         FirstWritten::Back(FIRST_CONTACT_COMMIT_ABORTED) => {
             writer.count(FIRST_CONTACT_COMMIT_ABORTED);
-            failed_write(req, res)
+            first_contact_refused()
         }
         FirstWritten::Back(reason) => {
             writer.count(reason);
@@ -1559,8 +1561,8 @@ const FIRST_CONTACT_COMMIT_ABORTED: &str = "first_contact_commit_aborted";
 
 /// Node's answer to a comment it failed to write (`handle_POST_comments`:
 /// the generic 500 `polis_err_post_comment`), unmarked. A first contact
-/// whose worker claimed its COMMIT gets it when the COMMIT aborted or cannot
-/// be told: the write has begun, so it is never handed to Node.
+/// whose worker claimed its COMMIT gets it when the COMMIT cannot be told:
+/// the write has begun, so it is never handed to Node.
 fn failed_write(req: &Request, res: Res) -> Outgoing {
     route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into()))
 }
@@ -2162,10 +2164,12 @@ pub(crate) fn health(app: &App) -> Js {
 /// The header every hand-back of this handler carries, so that a later
 /// gateway can tell it from its own transport 502. `not-started` (nothing was
 /// dispatched) and `refused` (the write was dispatched and PostgreSQL refused
-/// it, see `refusal`, or a first contact was abandoned before its COMMIT)
-/// mean the comment is not stored and Node may be asked. A first contact
-/// whose worker claimed its COMMIT is never handed back, whatever became of
-/// it (`failed_write`). A 502 without it promises nothing.
+/// it, see `refusal`, a first contact was abandoned before its COMMIT, or
+/// its claimed COMMIT was reported aborted) mean the comment is not stored
+/// and Node may be asked. A first contact whose worker claimed its COMMIT is
+/// handed back only when the database reports that COMMIT aborted; one it
+/// cannot tell about is answered (`failed_write`). A 502 without it
+/// promises nothing.
 const DISPATCH: &str = "X-Polis-Comment-Dispatch";
 
 pub(crate) fn mark_handback(out: &mut Outgoing) {

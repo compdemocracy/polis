@@ -482,17 +482,16 @@ fn a_lost_acknowledgement_of_a_commit_is_looked_up_and_answered_with_the_token()
 }
 
 #[test]
-fn a_lost_acknowledgement_of_a_rollback_answers_nodes_error_with_nothing_written() {
+fn a_lost_acknowledgement_of_a_rollback_is_handed_to_node_with_nothing_written() {
     let stage = stage("comment_first_contact_aborted");
     let rt = runtime();
     let app = app(&stage, &rt, true, true);
     let before = rows(&stage);
     let text = "A generated first comment that rolled back unacknowledged";
     let (status, body, mark) = faulted(&rt, &app, text, None, "lose_ack_aborted");
-    // The write had begun: Node's error, unmarked, never Node.
-    assert_eq!(status, 500, "{body}");
-    assert!(body.contains("polis_err_post_comment"), "{body}");
-    assert_eq!(mark, None);
+    // Nothing was stored: handed back, marked, for Node to store once.
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(mark.as_deref(), Some("refused"), "{body}");
     assert_eq!(rows(&stage), before);
 }
 
