@@ -15,8 +15,10 @@
 #   participants, users, every other column of conversations, delphi_jobs and
 #   delphi_entitlements, any write to them, and the queue's own functions; it
 #   reads a seeded served prompt pack through pd_result_page (exactly that
-#   row, not the batch's other family, nothing under another scope), and what
-#   else that grant reads today is asserted and marked PENDING RULING; a
+#   row, not the batch's other family, nothing under another scope), and that
+#   the same grant reads every stored Delphi result family of every
+#   conversation, as intended (those results are readable by anyone holding
+#   a report's link); a
 #   derived writer may put
 #   any catalog family today (no family list in the put); no function
 #   definition changes; the down (refused while a result batch holds the
@@ -181,9 +183,10 @@ INSERT INTO public.t_out SELECT 'pack other scope', count(*)::text
  FROM pd_result_page('t',ARRAY[:z1],'derived:k2','Delphi_NarrativePromptPack',NULL,NULL,NULL,NULL,false,10);
 INSERT INTO public.t_out SELECT 'pack no narrative', count(*)::text
  FROM pd_result_page('t',ARRAY[:z1],'derived:k1','Delphi_NarrativeReports',NULL,NULL,NULL,NULL,false,10);
--- PENDING RULING (pd_result_page read grant): what the same grant also reads
--- today, another family of the same batch, and every conversation's pack with
--- no conversation and no scope given.
+-- The same grant reads every stored Delphi result family: another family of
+-- the same batch, and every conversation's pack with no conversation and no
+-- scope given. Intended: those results are readable by anyone holding a
+-- report's link.
 INSERT INTO public.t_out SELECT 'wide family', COALESCE(string_agg(zid||' '||scope_key||' '||(item->'pca'->>'S'),';'),'none')
  FROM pd_result_page('t',ARRAY[:z1],'derived:k1','Delphi_PCAResults',NULL,NULL,NULL,NULL,false,10);
 INSERT INTO public.t_out SELECT 'wide all', COALESCE(string_agg(zid||' '||scope_key||' '||(item->'pack'->>'S'),';' ORDER BY zid),'none')
@@ -243,10 +246,11 @@ Z1="$(scalar t "SELECT min(zid) FROM conversations")"; Z2="$(scalar t "SELECT ma
 [ "$(out pack)" = "$Z1 derived:k1 intro pack of $Z1" ] || fail "the served pack read: $(out pack)"
 [ "$(out 'pack other scope')/$(out 'pack no narrative')" = "0/0" ] || fail "a read returned rows it should not: $(out 'pack other scope')/$(out 'pack no narrative')"
 echo "PASS the role reads a seeded served prompt pack through pd_result_page: exactly its row for (conversation, derived:k1), not the batch's other family, nothing under another scope or for an absent family"
-# PENDING RULING (pd_result_page read grant): these two assert today's breadth.
+# The role may read every stored Delphi result family through pd_result_page,
+# because those results are readable by anyone holding a report's link.
 [ "$(out 'wide family')" = "$Z1 derived:k1 pca of $Z1" ] || fail "the wide read of another family: $(out 'wide family')"
 [ "$(out 'wide all')" = "$Z1 derived:k1 pack of $Z1;$Z2 derived:k2 pack of $Z2" ] || fail "the wide read of every conversation: $(out 'wide all')"
-echo "PASS (pending ruling) the same grant today also reads another family of the batch (Delphi_PCAResults) and, with no conversation and no scope, every conversation's prompt pack"
+echo "PASS the same grant reads every stored Delphi result family, by design: another family of the batch (Delphi_PCAResults) and, with no conversation and no scope, every conversation's prompt pack; those results are readable by anyone holding a report's link"
 [ "$(out lookup)/$(out admit)/$(out again)" = "none/enqueued/existing" ] || fail "pd_derived_admit as the role: $(out lookup)/$(out admit)/$(out again)"
 [ "$(scalar t "SELECT kind||' '||status FROM delphi_jobs WHERE env='t' AND kind='derived'")" = "derived queued" ] || fail "the admitted derived job"
 echo "PASS the role calls pd_derived_admit: look-up none, admission enqueued, the same admission existing; one queued derived job"

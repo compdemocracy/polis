@@ -32,15 +32,13 @@
 --                        EXECUTE pd_result_page (000031): the existing paged
 --                          read of served results, through which the routes
 --                          read a pack and a narrative by its job's scope.
---                          PENDING RULING (pd_result_page read grant): the
---                          function takes the family, the conversations and
---                          the scope as arguments, so this grant reads every
---                          served family of every conversation, not only the
---                          narrative and prompt pack families. Whether it is
---                          kept, replaced by a wrapper limited to those two
---                          families, or dropped until the routes need it, is
---                          not decided; test_000052.sh marks the checks that
---                          change with the same words.
+--                          The function takes the family, the conversations
+--                          and the scope as arguments, so the role may read
+--                          every stored Delphi result family of every
+--                          conversation through it, not only the narrative
+--                          and prompt pack families. That is intended: those
+--                          results are readable by anyone holding a report's
+--                          link.
 --                      No grant on votes, comments, participants, users or
 --                      any other table; no write except through
 --                      pd_derived_admit. The login that uses the role (its
@@ -106,7 +104,6 @@ SET LOCAL ROLE polis_queue_owner;
 SET LOCAL search_path=pg_catalog,pg_temp;
 INSERT INTO public.delphi_result_catalog VALUES('Delphi_NarrativePromptPack','[["conversation_id", "S"], ["section", "S"]]'::jsonb);
 GRANT EXECUTE ON FUNCTION public.pd_derived_admit(text,text,uuid,integer,jsonb,text) TO polis_narrative_api;
--- PENDING RULING (pd_result_page read grant): see the header.
 GRANT EXECUTE ON FUNCTION public.pd_result_page(text,integer[],text,text,jsonb,jsonb,text,jsonb,boolean,integer) TO polis_narrative_api;
 GRANT SELECT(env,job_id,zid,status,output_manifest_digest) ON public.delphi_jobs TO polis_narrative_api;
 -- The tables below belong to the migrating login, not to the queue's owner.

@@ -13636,7 +13636,7 @@
     },
     {
       "path": "server/postgres/migrations/000052_add_narrative_api_role_and_prompt_pack_family.sql",
-      "sha256": "a63db96873e5b6620d473690f1e18caabda3664e79378972c35147bbfb9b9ea9"
+      "sha256": "d8745268e1af95838039abdcebe74cff2738d1043c8105e7e06d3ae4726943c4"
     }
   ]
 }

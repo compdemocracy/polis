@@ -46,7 +46,6 @@ DO $$ DECLARE n integer; BEGIN
  IF n<>1 THEN RAISE EXCEPTION 'Delphi_NarrativePromptPack is not the row 000052 inserted'; END IF;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.pd_derived_admit(text,text,uuid,integer,jsonb,text) FROM polis_narrative_api;
--- PENDING RULING (pd_result_page read grant): this line follows the up's grant.
 REVOKE EXECUTE ON FUNCTION public.pd_result_page(text,integer[],text,text,jsonb,jsonb,text,jsonb,boolean,integer) FROM polis_narrative_api;
 REVOKE SELECT(env,job_id,zid,status,output_manifest_digest) ON public.delphi_jobs FROM polis_narrative_api;
 RESET ROLE;
