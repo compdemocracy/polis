@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchNextComment } from '../api/comments'
+import { nextCommentDegraded } from '../api/followOn'
 import { submitVote, type Vote } from '../api/votes'
 import { getConversationToken } from '../lib/auth'
 import type { Translations } from '../strings/types'
@@ -44,6 +45,20 @@ const submitVoteAndGetNextCommentAPI = async (
 
 // Server sentinel for an absent conversation identity.
 const ANONYMOUS_PID = -1
+
+// The vote was stored but its reply came without the next comment because the
+// server could not pick one in time (a degraded follow-on), not because none
+// is left: ask once. Nothing back, or a failed request, is the end screen, as
+// the reply alone would have been.
+const fetchNextAfterDegradedVote = async (conversation_id: string) => {
+  try {
+    const resp = await fetchNextComment(conversation_id)
+    return resp && typeof resp.tid !== 'undefined' ? resp : undefined
+  } catch (e) {
+    console.warn('Next comment fetch after a degraded vote reply failed', e)
+    return undefined
+  }
+}
 
 // A conversation change must not briefly render the previous conversation's text,
 // or let one of its pending requests own this survey's state.
@@ -161,10 +176,15 @@ function ParticipantSurvey({
       )
 
       if (!mounted.current) return
-      setVoteError(null)
       acceptedVote.current = true
-      displayed.current = result?.nextComment
-      setStatement(result?.nextComment)
+      let nextStatement: StatementData | undefined = result?.nextComment
+      if (!nextStatement && nextCommentDegraded(result)) {
+        nextStatement = await fetchNextAfterDegradedVote(conversation_id)
+        if (!mounted.current) return
+      }
+      setVoteError(null)
+      displayed.current = nextStatement
+      setStatement(nextStatement)
       setFirstLoad('ready')
       setIsStatmentImportant(false)
     } catch (err: unknown) {
