@@ -3876,7 +3876,7 @@
     },
     {
       "table": "delphi_narrative_imports",
-      "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:67",
+      "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:82",
       "columns": [
         {
           "table": "delphi_narrative_imports",
@@ -3887,7 +3887,7 @@
           "default": null,
           "ordinal": 1,
           "definition_type": "text",
-          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:68"
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:83"
         },
         {
           "table": "delphi_narrative_imports",
@@ -3898,7 +3898,7 @@
           "default": null,
           "ordinal": 2,
           "definition_type": "uuid",
-          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:69"
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:84"
         },
         {
           "table": "delphi_narrative_imports",
@@ -3909,7 +3909,7 @@
           "default": null,
           "ordinal": 3,
           "definition_type": "text",
-          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:70"
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:85"
         },
         {
           "table": "delphi_narrative_imports",
@@ -3920,7 +3920,7 @@
           "default": null,
           "ordinal": 4,
           "definition_type": "integer",
-          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:71"
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:86"
         },
         {
           "table": "delphi_narrative_imports",
@@ -3931,7 +3931,7 @@
           "default": null,
           "ordinal": 5,
           "definition_type": "text",
-          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:72"
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:87"
         },
         {
           "table": "delphi_narrative_imports",
@@ -3942,7 +3942,7 @@
           "default": "clock_timestamp()",
           "ordinal": 6,
           "definition_type": "timestamp with time zone",
-          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:73"
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:88"
         }
       ],
       "indexes": [
@@ -3971,7 +3971,7 @@
         {
           "table": "delphi_narrative_imports",
           "name": "delphi_narrative_imports_env_job_id_fkey",
-          "definition": "FOREIGN KEY (env, job_id) REFERENCES delphi_jobs(env, job_id) ON DELETE CASCADE"
+          "definition": "FOREIGN KEY (env, job_id) REFERENCES delphi_jobs(env, job_id)"
         },
         {
           "table": "delphi_narrative_imports",
@@ -13761,7 +13761,7 @@
     },
     {
       "path": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql",
-      "sha256": "16036980ce57d2a047643da6cee46ea75d9a714bef3513c863cd37ffde966e04"
+      "sha256": "4231110d517fef181f44a82f603a683425268eee6d65366e04bb0e8e75d562de"
     }
   ]
 }

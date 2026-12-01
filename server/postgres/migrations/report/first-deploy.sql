@@ -67,7 +67,7 @@
 -- sha256 928d74e15c3f6ff48296b5bc0afd2d6581eab381691d8a71447dd74b2ec5f9e5 000050_add_derived_jobs.sql
 -- sha256 a2dfc9208c10e1799098c8237c4760f606c9bc672937cf3bcca5c28603ec9c48 000051_add_computed_jobs.sql
 -- sha256 d8745268e1af95838039abdcebe74cff2738d1043c8105e7e06d3ae4726943c4 000052_add_narrative_api_role_and_prompt_pack_family.sql
--- sha256 16036980ce57d2a047643da6cee46ea75d9a714bef3513c863cd37ffde966e04 000053_create_delphi_narrative_imports.sql
+-- sha256 4231110d517fef181f44a82f603a683425268eee6d65366e04bb0e8e75d562de 000053_create_delphi_narrative_imports.sql
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path=pg_catalog,public;
 SET LOCAL statement_timeout='30s';

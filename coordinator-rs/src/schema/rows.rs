@@ -357,13 +357,13 @@ row! {
 }
 
 row! {
-    DelphiNarrativeImportsRow, "delphi_narrative_imports", "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:67";
-    env: String => ("env", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:68"),
-    job_id: PgUuid => ("job_id", "uuid", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:69"),
-    import_key: String => ("import_key", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:70"),
-    uid: i32 => ("uid", "int4", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:71"),
-    document: String => ("document", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:72"),
-    imported_at: PgTimestamp => ("imported_at", "timestamptz", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:73"),
+    DelphiNarrativeImportsRow, "delphi_narrative_imports", "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:82";
+    env: String => ("env", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:83"),
+    job_id: PgUuid => ("job_id", "uuid", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:84"),
+    import_key: String => ("import_key", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:85"),
+    uid: i32 => ("uid", "int4", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:86"),
+    document: String => ("document", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:87"),
+    imported_at: PgTimestamp => ("imported_at", "timestamptz", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:88"),
 }
 
 row! {

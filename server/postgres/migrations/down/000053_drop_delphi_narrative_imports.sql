@@ -11,12 +11,15 @@
 --
 --   psql -v ON_ERROR_STOP=1 "$MIGRATING_LOGIN_DATABASE_URL" -f server/postgres/migrations/down/000053_drop_delphi_narrative_imports.sql
 --
--- Locks. Dropping the table removes its foreign key to public.delphi_jobs,
--- which locks delphi_jobs until COMMIT (as dropping 000048's foreign keys
--- locks users); Delphi queue admissions and job status reads and writes wait
--- for those milliseconds. votes, comments, participants, conversations and
--- users are not touched. lock_timeout 200 ms, as in the up: on a conflicting
--- lock it fails with nothing changed and is run again.
+-- Locks, until COMMIT, milliseconds: ACCESS EXCLUSIVE on
+-- delphi_narrative_imports (the LOCK TABLE below, then the drop), and,
+-- briefly, ACCESS EXCLUSIVE on public.delphi_jobs: dropping the table removes
+-- its foreign key's referential triggers on delphi_jobs, which takes that
+-- mode (as dropping 000048's foreign keys locks users). For those
+-- milliseconds every read and write of delphi_jobs waits (Delphi queue
+-- admissions, job status reads and writes). votes, comments, participants,
+-- conversations and users are not touched. lock_timeout 200 ms, as in the
+-- up: on a conflicting lock it fails with nothing changed and is run again.
 --
 -- Runner history is not edited here; the operator removes the 000053 history
 -- row in the same sitting, after this succeeds.

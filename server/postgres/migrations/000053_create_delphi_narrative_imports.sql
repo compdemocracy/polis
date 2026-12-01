@@ -9,7 +9,10 @@
 --     env, job_id      the derived job the import admitted (pd_derived_admit,
 --                      000050): unique, and a foreign key to that job in
 --                      delphi_jobs, so a row always names a real job of the
---                      same env. Deleting the job deletes its row.
+--                      same env. The key does not cascade (NO ACTION, the
+--                      default): a job with an import row cannot be deleted,
+--                      so the record of who imported is never erased
+--                      silently.
 --     import_key       the import's key: the SHA-256 (64 lowercase hex) of
 --                      the import specification's canonical identity (the
 --                      pack, env, section, model and document). Unique: one
@@ -25,15 +28,27 @@
 --                      when the job seals.
 --     imported_at      when, set by the database (clock_timestamp()).
 --
+-- Retention: the table keeps each submitted document, refused imports
+-- included, until a retention rule is decided. Nothing here deletes a row (no
+-- DELETE grant, the job cannot be deleted while its row exists, and the down
+-- refuses while any row is stored). Retention is a later decision, out of
+-- scope here.
+--
 -- Grants: polis_narrative_api (000052) may SELECT every column and INSERT
 -- every column but imported_at; no UPDATE, DELETE or TRUNCATE. No other role
--- and not PUBLIC. No Delphi worker role may read it yet.
+-- is granted anything, and not PUBLIC. No Delphi worker role may read it yet.
+-- As with every delphi_ table, a role that inherits polis_queue_owner (the
+-- migrating login is granted it, 000019) and a member of pg_read_all_data can
+-- read it too; test_000053.sh prints every role that can.
 --
--- uid is not a foreign key to users: that key would take SHARE ROW EXCLUSIVE
--- on users at this deploy, so a new anonymous participant's account would
--- wait for it, and the queue's owner holds no REFERENCES grant on users (one
--- would be a new grant on that table). The route takes uid from the caller's
--- verified sign-in.
+-- uid is not a foreign key to users, for two reasons. The queue's owner
+-- holds no REFERENCES grant on users, so the key would need a new grant on
+-- that table, a ruling of its own. And the key would force an account-
+-- deletion rule that nobody has ruled on: cascading would erase the record
+-- of who imported, restricting would block deleting the account. (The key
+-- would also take SHARE ROW EXCLUSIVE on users at this deploy, for
+-- milliseconds; that alone would not be a reason.) The route takes uid from
+-- the caller's verified sign-in.
 --
 -- This file creates no function, trigger, rule or view of its own (the
 -- foreign key adds PostgreSQL's internal referential triggers) and changes no
@@ -71,7 +86,7 @@ CREATE TABLE public.delphi_narrative_imports(
  uid integer NOT NULL CHECK(uid>0),
  document text NOT NULL CHECK(octet_length(document) BETWEEN 1 AND 1048576),
  imported_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- FOREIGN KEY(env,job_id) REFERENCES public.delphi_jobs(env,job_id) ON DELETE CASCADE
+ FOREIGN KEY(env,job_id) REFERENCES public.delphi_jobs(env,job_id)
 );
 REVOKE ALL ON public.delphi_narrative_imports FROM PUBLIC;
 GRANT SELECT,INSERT(env,job_id,import_key,uid,document) ON public.delphi_narrative_imports TO polis_narrative_api;

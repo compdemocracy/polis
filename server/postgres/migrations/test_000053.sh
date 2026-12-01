@@ -19,7 +19,9 @@
 #   or a key, a job that does not exist or is of another env, a document over
 #   1 MiB or empty, a key that is not 64 lowercase hex, uid 0, a chosen
 #   imported_at, UPDATE, DELETE, TRUNCATE); a role with no grant, and the
-#   queue executor, refused; deleting the job deletes its row; the down
+#   queue executor, refused; a job with an import row cannot be deleted (the
+#   foreign key does not cascade); every role that can SELECT the table,
+#   through a grant or membership, printed (a report, not a check); the down
 #   (refused while a row is stored, changing nothing; afterwards every public
 #   function definition and the whole schema dump, grants included, equal a
 #   database migrated to 000052); the locks at deploy: while the migration's
@@ -115,6 +117,18 @@ privs m52 > "$WORK/privs-m52.txt"
 added() { privs "$1" > "$WORK/privs-$1.txt"; LC_ALL=C comm -13 "$WORK/privs-m52.txt" "$WORK/privs-$1.txt"; }
 removed() { privs "$1" > "$WORK/privs-$1.txt"; LC_ALL=C comm -23 "$WORK/privs-m52.txt" "$WORK/privs-$1.txt"; }
 psql_su -d postgres -c "CREATE ROLE t_none NOLOGIN" >/dev/null
+# Every role that can SELECT the table, however it can (a superuser, the
+# owner, a role that inherits the owner, a grant, a member of a granted role,
+# pg_read_all_data), with how; reported, never failed, so a reader can see
+# which logins inherit the owner's rights.
+readers() { scalar "$1" "SELECT COALESCE(string_agg(r.rolname||' ('||COALESCE(NULLIF(concat_ws(', ',
+   CASE WHEN r.rolcanlogin THEN 'login' END,
+   CASE WHEN r.rolsuper THEN 'superuser' END,
+   CASE WHEN r.rolname='polis_queue_owner' THEN 'owner' WHEN pg_has_role(r.oid,'polis_queue_owner','USAGE') THEN 'inherits polis_queue_owner' END,
+   CASE WHEN EXISTS(SELECT 1 FROM pg_class c, aclexplode(c.relacl) x WHERE c.oid='public.delphi_narrative_imports'::regclass AND x.grantee=r.oid AND x.privilege_type='SELECT') THEN 'granted' END,
+   CASE WHEN r.rolname<>'polis_narrative_api' AND pg_has_role(r.oid,'polis_narrative_api','USAGE') THEN 'inherits polis_narrative_api' END,
+   CASE WHEN NOT r.rolsuper AND pg_has_role(r.oid,'pg_read_all_data','USAGE') THEN 'pg_read_all_data' END),''),'other')||')',', ' ORDER BY r.rolname),'none')
+  FROM pg_roles r WHERE r.rolname NOT LIKE 'pg\_%' AND has_table_privilege(r.oid,'public.delphi_narrative_imports','SELECT')"; }
 
 # ---------------------------------------------------------------- the table
 newdb t; up t
@@ -126,7 +140,7 @@ echo "PASS the table: env, job_id, import_key, uid, document (text) and imported
 
 EXPECTED_CONSTRAINTS="delphi_narrative_imports_document_check CHECK (((octet_length(document) >= 1) AND (octet_length(document) <= 1048576)))
 delphi_narrative_imports_env_check CHECK ((env <> ''::text))
-delphi_narrative_imports_env_job_id_fkey FOREIGN KEY (env, job_id) REFERENCES delphi_jobs(env, job_id) ON DELETE CASCADE
+delphi_narrative_imports_env_job_id_fkey FOREIGN KEY (env, job_id) REFERENCES delphi_jobs(env, job_id)
 delphi_narrative_imports_import_key_check CHECK ((import_key ~ '^[0-9a-f]{64}$'::text))
 delphi_narrative_imports_import_key_key UNIQUE (import_key)
 delphi_narrative_imports_pkey PRIMARY KEY (job_id)
@@ -136,7 +150,7 @@ GOT_CONSTRAINTS="$(scalar t "SELECT conname||' '||pg_get_constraintdef(oid) FROM
 [ "$(scalar t "SELECT count(*) FROM pg_trigger WHERE tgrelid='public.delphi_narrative_imports'::regclass AND NOT tgisinternal")" = 0 ] || fail "a trigger of its own"
 [ "$(scalar t "SELECT count(*) FROM pg_rules WHERE tablename='delphi_narrative_imports'")" = 0 ] || fail "a rule"
 [ "$(defs t)" = "$(defs m52)" ] || fail "a function was added or changed"
-echo "PASS its constraints, exactly: the job (primary key) and the key (unique), the 64-hex key, uid above 0, a document of 1 to 1048576 bytes, env not empty, and the foreign key (env, job_id) to delphi_jobs on delete cascade; no trigger, rule or function of its own; no function definition changes"
+echo "PASS its constraints, exactly: the job (primary key) and the key (unique), the 64-hex key, uid above 0, a document of 1 to 1048576 bytes, env not empty, and the foreign key (env, job_id) to delphi_jobs, which does not cascade; no trigger, rule or function of its own; no function definition changes"
 
 # --------------------------------------------------------------- the grants
 GOT_ADDED="$(added t)"
@@ -158,7 +172,8 @@ echo "owner-equivalent roles (inherit polis_queue_owner): $(scalar t "SELECT COA
 # The rule server/__tests__/integration/delphi-job-table.test.ts holds for
 # every Delphi and queue table.
 [ "$(scalar t "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) x WHERE c.relnamespace='public'::regnamespace AND c.relkind='r' AND (c.relname LIKE 'delphi\_%' OR c.relname LIKE 'polis\_queue\_%') AND x.grantee=0")" = 0 ] || fail "a delphi_ or polis_queue_ table granted to PUBLIC"
-echo "PASS no other role (but the owner and superusers) holds any privilege on the table or a column, and PUBLIC holds none; no delphi_ or polis_queue_ table is granted to PUBLIC"
+echo "PASS no other role (but the owner, roles that inherit it, and superusers) holds any privilege on the table or a column, and PUBLIC holds none; no delphi_ or polis_queue_ table is granted to PUBLIC"
+echo "roles that can SELECT the table: $(readers t)"
 
 # ------------------------------------------------------------- behaviour
 psql_su -d t -f - > "$WORK/behaviour.txt" 2>&1 <<'SQL' || { tail -25 "$WORK/behaviour.txt"; fail behaviour; }
@@ -258,23 +273,25 @@ check_refused truncate 42501
 echo "PASS refused, as the narrative role: a second row for a job or a key (unique), a job that does not exist or is of another env (foreign key), a document over 1 MiB in bytes or empty, a key that is not 64 lowercase hex, uid 0 (checks), a chosen imported_at, UPDATE, DELETE and TRUNCATE (no privilege); 15 statements, nothing written"
 [ "$(out 'none select')/$(out 'none insert')/$(out 'executor select')" = "42501/42501/42501" ] || fail "other roles: $(out 'none select')/$(out 'none insert')/$(out 'executor select')"
 echo "PASS a role with no grant may neither read nor insert, and the queue executor may not read"
-# Deleting the job deletes its row (the foreign key's cascade): a job that
-# nothing else names, with a row of its own, is deleted.
+# A job with an import row cannot be deleted (the foreign key does not
+# cascade, so the record of who imported is never erased silently): a job
+# that nothing else names, with a row of its own, is refused deletion.
 psql_su -d t >/dev/null <<SQL
 INSERT INTO delphi_jobs(job_id,env,zid,kind,origin,status,output_manifest_digest)
  SELECT '00000000-0000-0000-0000-0000000000a2','t',max(zid),'full_pipeline','legacy_import','succeeded',sha256('other'::bytea) FROM conversations;
 INSERT INTO delphi_narrative_imports(env,job_id,import_key,uid,document) VALUES('t','00000000-0000-0000-0000-0000000000a2',repeat('12',32),$U,'d');
 SQL
-[ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports")" = 3 ] || fail "the cascade fixture's row"
-scalar t "DELETE FROM delphi_jobs WHERE job_id='00000000-0000-0000-0000-0000000000a2'" >/dev/null
-[ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports")" = 2 ] && [ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports WHERE job_id='00000000-0000-0000-0000-0000000000a2'")" = 0 ] || fail "the job's row after its job was deleted"
-echo "PASS deleting a job deletes its row, and only its row"
+[ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports")" = 3 ] || fail "the delete fixture's row"
+GOT_DELETE="$(scalar t "SELECT public.t_state('DELETE FROM delphi_jobs WHERE job_id=''00000000-0000-0000-0000-0000000000a2''')")"
+[ "$GOT_DELETE" = 23503 ] || fail "deleting a job with an import row: got $GOT_DELETE, expected 23503"
+[ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports")" = 3 ] && [ "$(scalar t "SELECT count(*) FROM delphi_jobs WHERE job_id='00000000-0000-0000-0000-0000000000a2'")" = 1 ] || fail "the job or its row after the refused delete"
+echo "PASS a job with an import row cannot be deleted (23503, the foreign key does not cascade); the job and its row stay"
 
 # ---------------------------------------------------------------------- down
 # Refused while a row is stored, changing nothing.
 if down t >/dev/null 2>"$WORK/down.err"; then fail "down ran while a row is stored"; fi
 grep -q "delphi_narrative_imports has rows" "$WORK/down.err" || { cat "$WORK/down.err"; fail "down refusal reason"; }
-[ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports")" = 2 ] || fail "the refused down changed the rows"
+[ "$(scalar t "SELECT count(*) FROM delphi_narrative_imports")" = 3 ] || fail "the refused down changed the rows"
 echo "PASS the down refuses while a row is stored, and changes nothing"
 psql_su -d postgres -c "DROP DATABASE t" >/dev/null
 newdb f; up f; down f >/dev/null
@@ -400,6 +417,7 @@ privs n > "$WORK/privs-n-before.txt"; DEFS_N="$(defs n)"
 psql_mig -d n -f - < "$HERE/$UP" >/dev/null 2>"$WORK/up-mig.err" || { cat "$WORK/up-mig.err"; fail "the up as the migrating login"; }
 if grep -q WARNING "$WORK/up-mig.err"; then cat "$WORK/up-mig.err"; fail "the up warned as the migrating login (a GRANT that grants nothing)"; fi
 echo "owner: $(scalar n "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='public.delphi_narrative_imports'::regclass")"
+echo "roles that can SELECT the table (applied as the migrating login): $(readers n)"
 privs n > "$WORK/privs-n-after.txt"
 GOT_ADDED="$(LC_ALL=C comm -13 "$WORK/privs-n-before.txt" "$WORK/privs-n-after.txt")"
 [ "$GOT_ADDED" = "$EXPECTED_ADDED" ] || { echo "$GOT_ADDED"; fail "the narrative role's added privileges after the up as the migrating login"; }
