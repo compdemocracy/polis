@@ -2563,7 +2563,7 @@ async fn create(
             let mut staged = None;
             #[cfg(all(test, feature = "db-tests"))]
             let mut lost = None;
-            let outcome = join::admit_then(
+            let outcome = join::admit_then_claimed(
                 c,
                 &join::Request {
                     zid: Zid(zid),
@@ -2605,14 +2605,20 @@ async fn create(
                         vote: vote.clone(),
                         auth: None,
                     });
-                    // The last thing before COMMIT: the worker claims it, or
-                    // rolls back because the request abandoned the vote.
+                    Ok(vote)
+                },
+                |_| {
+                    // The last thing before COMMIT, after the transaction id
+                    // is read: the worker claims it, or rolls back because the
+                    // request abandoned the vote. Once claimed, COMMIT is the
+                    // only statement left, so the request's wait from here is
+                    // one round trip and the second look.
                     if !settler.claim() {
                         return Err(InTransaction::Abandoned);
                     }
                     #[cfg(all(test, feature = "db-tests"))]
                     tests::hold(&observation, tests::Hold::AfterClaim);
-                    Ok(vote)
+                    Ok(())
                 },
             );
             #[cfg(all(test, feature = "db-tests"))]
@@ -3594,7 +3600,11 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
 }
 
 /// A future gateway can distinguish explicit pre-dispatch hand-back from its
-/// own transport 502. Never emit this marker after dispatch begins.
+/// own transport 502. Never emit this marker after dispatch begins, with one
+/// exception that is known and not yet decided: a first vote whose claimed
+/// COMMIT's outcome cannot be told (`Settled::Unresolved`, `worker_ended`)
+/// answers this marked 502 too, and Node may then store the person and the
+/// vote a second time (see `answer_first_vote`).
 pub(crate) fn mark_handback(out: &mut Outgoing) {
     out.headers
         .push(("X-Polis-Vote-Dispatch".into(), "not-started".into()));
