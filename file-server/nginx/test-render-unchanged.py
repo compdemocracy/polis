@@ -34,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # The names this change adds. A selection that names none of them must render
 # what it rendered before.
-NEW_NAMES = ('delphiTopicMap',)
+NEW_NAMES = ('postComments',)
 # Names that share a path or a location with each other or with the
 # participation routes: every subset of them is rendered.
 CROSSED = ('pca2', 'votesRead', 'postVotes', 'votesShadow', 'comments', 'commentsShadow', 'nextComment',
@@ -45,7 +45,7 @@ SPELLED = ('', ' ', ',', ' , ,', 'pca2', 'pca2,votesShadow', 'pca2,votesShadow,c
            'votesShadow,votesShadow', 'commentsShadow,commentsShadow', 'votesRead,votesShadow',
            'votesShadow,votesRead', 'comments,commentsShadow', 'commentsShadow,comments',
            'votesRead,comments,votesShadow,commentsShadow', 'postVotes,votesShadow', 'votesShadow postVotes',
-           'commentsShadow,postVotes,votesShadow', 'commentsShadow,postComments', 'pca2,commentsShadow,postComments',
+           'commentsShadow,postVotes,votesShadow',
            'commentsShadow,postVotes', 'pca2,conversationPage,robots,adminPage',
            'pca2,conversationPage,votesRead,comments,nextComment', 'votesRead,postVotes,ptptois',
            'bogus', 'pca2,bogus', 'votesreadshadow', 'VotesReadShadow', 'readShadow', 'votesShadows')
