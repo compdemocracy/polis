@@ -1,5 +1,31 @@
 #!/usr/bin/env bash
 . "$(dirname "$0")/runtime.sh"
+
+# polis-api draws from stored weights and never computes them: no crate that
+# evaluates a routing rule (polis-routing-equation, polis-routing-plan) may be
+# in its dependency tree, normal, build or dev, and no .rs or Cargo.toml file
+# under queue-rs/polis-api may name one (its README is left out: it names the
+# crates in prose). tests/no_rule_evaluation_crate.rs makes the first check
+# again from Cargo.lock. Nor may a polis-api .rs file call the draw crate's
+# three hidden constructors, which only the equation crate may use: they
+# make a map or a provenance that says a rule made the weights.
+(
+  cd "$CHECK_ROOT/queue-rs"
+  TREE="$(cargo tree --locked -p polis-api -e normal,build,dev --prefix none)"
+  if grep -Eq '^polis-routing-(equation|plan) ' <<<"$TREE"; then
+    echo 'check-polis-api: polis-api depends on a crate that computes routing weights' >&2
+    exit 1
+  fi
+  if grep -rlE 'polis[-_]routing[-_](equation|plan)' polis-api --include='*.rs' --include=Cargo.toml; then
+    echo 'check-polis-api: a polis-api source or manifest names a crate that computes routing weights' >&2
+    exit 1
+  fi
+  if grep -rnE 'StoredWeights[[:space:]]*::[[:space:]]*computed|CorrectedProvenance[[:space:]]*::[[:space:]]*from_parts|HistoricalProvenance[[:space:]]*::[[:space:]]*new' polis-api --include='*.rs'; then
+    echo 'check-polis-api: a polis-api source calls a hidden constructor that only the equation crate may call' >&2
+    exit 1
+  fi
+  echo 'dependency rule: polis-api reaches no crate that computes routing weights'
+)
 python3 "$CHECK_ROOT/ci/vendor_postgres.py"
 python3 -m unittest discover -s "$CHECK_ROOT/ci" -p test_vendor_postgres.py -v
 python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT

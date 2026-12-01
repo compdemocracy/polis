@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+use polis_routing_equation::StoredWeightsFrom;
 use polis_routing_equation::*;
 fn src(s: &str) -> SourceId {
     SourceId::new(s).unwrap()

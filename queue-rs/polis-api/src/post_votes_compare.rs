@@ -14,7 +14,7 @@
 //! leaves the draw is an outcome, a bool and a coarse likelihood band: never
 //! a comment id, the candidates, the unit, a weight or the library's receipt.
 use super::*;
-use polis_routing_plan::{
+use polis_routing_draw::{
     Candidates, CommentId, DrawRefusal, Drawn, ParamSet, SourceId, StoredWeight, StoredWeights,
     Unit, stored_weights_1,
 };

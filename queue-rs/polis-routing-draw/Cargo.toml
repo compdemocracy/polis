@@ -1,0 +1,29 @@
+[package]
+name = "polis-routing-draw"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "Comment routing's draw over given weights and its receipt, with the parameter types a receipt names; it evaluates no rule."
+
+[lib]
+name = "polis_routing_draw"
+path = "src/lib.rs"
+
+# No features: a feature would be a way to switch something on.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: every number is read correctly rounded (stored weights and
+# receipts are compared bit for bit).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
