@@ -468,8 +468,14 @@ pub(super) struct DispatchState {
     /// The held places the test has let go on.
     pub(super) let_go: Vec<Hold>,
     /// What this caller's first-vote outcome was counted as, each time it was
-    /// counted: `handed_back`, `confirmed`, `unresolved` or `unknown`.
+    /// counted: `handed_back`, `aborted`, `confirmed`, `unresolved` or
+    /// `unknown`.
     pub(super) counted: Vec<&'static str>,
+    /// How long this caller's second look asks (`look_until`); 300 ms when
+    /// unset.
+    pub(super) look_window: Option<Duration>,
+    /// The second look's reads that `StatusInProgressThenReal` answered.
+    pub(super) status_reads: u32,
 }
 
 /// A place a first vote can be held, for a test that orders its worker, its
@@ -582,6 +588,10 @@ pub(super) enum Fault {
     /// on a database that has stopped answering, until the test lets it go
     /// on.
     StatusReadStalls,
+    /// `AckLostAfterCommit`, and the second look's first five reads find
+    /// the transaction still in progress; the reads after them ask the
+    /// database.
+    StatusInProgressThenReal,
 }
 
 #[cfg(feature = "db-tests")]
@@ -616,6 +626,7 @@ pub(super) fn loses_acknowledgement(observation: &Option<DispatchObservation>) -
                 | Fault::StatusReadFails
                 | Fault::StatusInProgress
                 | Fault::StatusReadStalls
+                | Fault::StatusInProgressThenReal
         )
     )
 }
@@ -652,8 +663,29 @@ pub(super) fn second_look_fault(
             pause(observation.as_ref().unwrap());
             None
         }
+        Fault::StatusInProgressThenReal => {
+            let mut state = observation.as_ref().unwrap().lock().unwrap();
+            state.status_reads += 1;
+            (state.status_reads <= 5).then(|| Ok(Some("in progress".into())))
+        }
         _ => None,
     }
+}
+
+/// When this caller's second look stops asking: its `look_window`, or
+/// 300 ms, from now. Production asks until the reply window ends
+/// (`look_until`), which a test that cannot tell would wait out.
+#[cfg(feature = "db-tests")]
+pub(super) fn look_until(
+    observation: &Option<DispatchObservation>,
+) -> Option<tokio::time::Instant> {
+    let window = observation
+        .as_ref()?
+        .lock()
+        .unwrap()
+        .look_window
+        .unwrap_or(Duration::from_millis(300));
+    Some(tokio::time::Instant::now() + window)
 }
 
 /// Panics when this caller asked for a fault at `at`. The observation's lock
