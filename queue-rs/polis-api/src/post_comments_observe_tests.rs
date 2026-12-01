@@ -575,6 +575,89 @@ fn the_authors_stored_vote_is_classified_through_the_convention() {
     }
 }
 
+/// A moderator's seed copy against what the live insert would store for it:
+/// `mod` 1 (approved on arrival), active, a seed, `velocity` 1, not
+/// anonymous. Node's seed row agrees; a row that differs is named by its
+/// first column, and a seed rejected after its insert is `moderated`.
+#[test]
+fn a_stored_row_is_compared_with_the_row_live_would_store_for_a_seed() {
+    let seed_row = (Some(1), Some(true), Some(true), Some(1.0_f32), Some(false));
+    let class = |(moderation, active, is_seed, velocity, anon), later| {
+        row_class_for(true, moderation, active, is_seed, velocity, anon, later)
+    };
+    assert_eq!(class(seed_row, false), "as_expected");
+    assert_eq!(class(seed_row, true), "as_expected");
+    for (row, later, word) in [
+        // Stored as an ordinary comment: the first column that differs.
+        (
+            (Some(0), Some(true), Some(false), Some(1.0), Some(false)),
+            false,
+            "mod",
+        ),
+        (
+            (Some(0), seed_row.1, seed_row.2, seed_row.3, seed_row.4),
+            false,
+            "mod",
+        ),
+        (
+            (None, seed_row.1, seed_row.2, seed_row.3, seed_row.4),
+            false,
+            "mod",
+        ),
+        (
+            (seed_row.0, seed_row.1, Some(false), seed_row.3, seed_row.4),
+            false,
+            "is_seed",
+        ),
+        (
+            (seed_row.0, seed_row.1, None, seed_row.3, seed_row.4),
+            false,
+            "is_seed",
+        ),
+        (
+            (seed_row.0, Some(false), seed_row.2, seed_row.3, seed_row.4),
+            false,
+            "active",
+        ),
+        (
+            (seed_row.0, seed_row.1, seed_row.2, Some(0.0), seed_row.4),
+            false,
+            "velocity",
+        ),
+        (
+            (seed_row.0, seed_row.1, seed_row.2, seed_row.3, Some(true)),
+            false,
+            "anon",
+        ),
+        // Rejected or set inactive by a moderator after the insert.
+        (
+            (Some(-1), seed_row.1, seed_row.2, seed_row.3, seed_row.4),
+            true,
+            "moderated",
+        ),
+        (
+            (seed_row.0, Some(false), seed_row.2, seed_row.3, seed_row.4),
+            true,
+            "moderated",
+        ),
+        // Changed later, but not stored as a seed: the insert's difference.
+        (
+            (Some(-1), seed_row.1, Some(false), seed_row.3, seed_row.4),
+            true,
+            "mod",
+        ),
+    ] {
+        assert_eq!(class(row, later), word, "{row:?} {later}");
+    }
+    // A copy that is no seed still expects the ordinary row: Node's seed row
+    // against it names `mod`.
+    let (moderation, active, is_seed, velocity, anon) = seed_row;
+    assert_eq!(
+        row_class(moderation, active, is_seed, velocity, anon, false),
+        "mod"
+    );
+}
+
 /// The stored row's columns against what the live insert would store: `mod`
 /// 0, active, not a seed, `velocity` 1, not anonymous. The first column that
 /// differs is named.

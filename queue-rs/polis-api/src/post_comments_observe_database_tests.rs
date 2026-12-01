@@ -706,6 +706,79 @@ fn a_comment_moderated_before_the_read_back_is_moderated_not_a_difference() {
     assert_eq!(line["node_row"], "mod", "{line}");
 }
 
+/// Node's own row for a moderator's seed, written by Node's insert (`mod` 1,
+/// active, `is_seed` true), against the owner's copy carrying the flag: it
+/// is the row a seed expects. A row stored otherwise is named by its column,
+/// a seed rejected after its insert is `moderated`, and a member's ignored
+/// flag is compared with Node's ordinary row.
+#[test]
+fn a_seed_node_stored_is_compared_with_the_row_a_seed_expects() {
+    let stage = stage("observe_seed_row");
+    let mut c = stage.db.connect();
+    let owner = claims(1, 0, CID);
+    let flag = || json!({"is_seed": true});
+    // Node's insert (`handle_POST_comments`) for the owner's comment, with
+    // the values it binds for a moderator's seed: `velocity` 1, active,
+    // `mod` ok, not anonymous, `is_seed` true, and no language without
+    // translation. `moderation` and `is_seed` vary for the rows stored
+    // otherwise.
+    let node_inserts = |c: &mut Client, text: &str, moderation: i32, is_seed: bool| {
+        c.execute(
+            "INSERT INTO COMMENTS
+             (pid, zid, txt, velocity, active, mod, uid, anon, is_seed, created, tid, lang, lang_confidence)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, default, null, null, null)",
+            &[&0_i32, &1_i32, &text, &1.0_f32, &true, &moderation, &1_i32, &false, &is_seed],
+        )
+        .unwrap();
+    };
+    let seed = "Generated seed Node stored as a seed";
+    node_inserts(&mut c, seed, 1, true);
+    let before = live::snapshot(&mut c);
+    let line = stage.observe(Some(&owner), &body(CID, seed, flag()));
+    assert_eq!(line["outcome"], "would_serve", "{line}");
+    assert!(line["reason"].is_null(), "{line}");
+    assert_eq!(line["seed"], "seed", "{line}");
+    assert_eq!(line["text_row"], "own", "{line}");
+    assert_eq!(line["node_comment"], "own", "{line}");
+    assert_eq!(line["node_txt"], "same", "{line}");
+    assert_eq!(line["node_author"], "same", "{line}");
+    assert_eq!(line["node_row"], "as_expected", "{line}");
+    assert_eq!(line["node_lang"], "unset", "{line}");
+    assert_eq!(line["node_vote"], "not_sent", "{line}");
+    assert_eq!(live::snapshot(&mut c), before, "observe mode wrote");
+    // Node's seed row stored otherwise: the column that differs is named.
+    for (text, moderation, is_seed, column) in [
+        ("Generated seed Node stored unmoderated", 0, true, "mod"),
+        ("Generated seed Node stored as no seed", 1, false, "is_seed"),
+    ] {
+        node_inserts(&mut c, text, moderation, is_seed);
+        let line = stage.observe(Some(&owner), &body(CID, text, flag()));
+        assert_eq!(line["seed"], "seed", "{line}");
+        assert_eq!(line["node_comment"], "own", "{line}");
+        assert_eq!(line["node_row"], column, "{line}");
+    }
+    // The seed rejected by a moderator before the read-back (Node's
+    // moderation statement stamps `modified`): not a difference.
+    c.execute(
+        "UPDATE comments SET active = true, mod = -1, is_meta = false,
+         modified = greatest(now_as_millis(), created + 1)
+         WHERE zid = 1 AND txt = $1",
+        &[&seed],
+    )
+    .unwrap();
+    let line = stage.observe(Some(&owner), &body(CID, seed, flag()));
+    assert_eq!(line["node_row"], "moderated", "{line}");
+    // A member's flag is ignored by Node: its ordinary row is as expected,
+    // and the line says the flag was ignored.
+    let ignored = "Generated member's flag Node ignored";
+    stage.node_stores(&member(), &body(CID, ignored, json!({})));
+    let line = stage.observe(Some(&member()), &body(CID, ignored, flag()));
+    assert_eq!(line["outcome"], "would_serve", "{line}");
+    assert_eq!(line["seed"], "ignored", "{line}");
+    assert_eq!(line["node_comment"], "own", "{line}");
+    assert_eq!(line["node_row"], "as_expected", "{line}");
+}
+
 fn subject(text: &str, vote: Option<VoteChoice>) -> Subject {
     Subject {
         zid: 1,
