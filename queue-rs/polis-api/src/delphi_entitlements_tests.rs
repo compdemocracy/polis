@@ -68,11 +68,12 @@ impl Db {
     fn connector(&self) -> Connector {
         Connector::Plain(Box::new(self.config.clone()))
     }
+    /// The route's three pools, each with its connection already open.
     fn entitlements(&self) -> Entitlements {
         Entitlements::with_pools(
-            db::Pool::new(self.connector(), read_limits()),
-            db::Pool::new(self.connector(), read_limits()),
-            db::Pool::writer(self.connector(), write_limits()),
+            warm(db::Pool::new(self.connector(), read_limits())),
+            warm(db::Pool::new(self.connector(), read_limits())),
+            warm(db::Pool::writer(self.connector(), write_limits())),
         )
     }
     fn rows(&self) -> Vec<(i32, Option<i32>, String)> {
@@ -95,6 +96,15 @@ impl Drop for Db {
             self.name
         ));
     }
+}
+
+/// The pool with its one connection opened, outside any request. A test of
+/// what the route answers then does not also time a cold connect against the
+/// request's deadline and statement bounds: on a loaded machine that connect
+/// can take most of the deadline.
+fn warm(pool: Arc<db::Pool>) -> Arc<db::Pool> {
+    runtime().block_on(pool.with(|_| Ok(()))).unwrap();
+    pool
 }
 
 /// A pool on a closed loopback port: every read fails at once.
@@ -367,29 +377,34 @@ fn the_list_is_ordered_and_says_when_it_was_cut() {
     let admin = signer.as_ref().unwrap().bearer("fixture|admin");
     let full = db.entitlements();
     for uid in [NO_EMAIL, GRANTEE, MEMBER] {
-        let (status, _) = call(
+        let (status, body) = call(
             &full,
             &app,
             &request("POST", Some(&admin), Some(json!({"uid": uid}))),
         );
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "grant {uid}: {body}");
     }
-    let listed = |e: &Entitlements| {
+    let listed = |label: &str, e: &Entitlements| {
+        let started = std::time::Instant::now();
         let (status, body) = call(e, &app, &request("GET", Some(&admin), None));
-        assert_eq!(status, 200);
+        let took = started.elapsed();
+        assert_eq!(status, 200, "{label}: {body} after {took:?}");
         let list: ListResponse = serde_json::from_value(body).unwrap();
         (
             list.rows.iter().map(|r| r.uid).collect::<Vec<_>>(),
             list.truncated,
         )
     };
-    assert_eq!(listed(&full), (vec![GRANTEE, MEMBER, NO_EMAIL], false));
     assert_eq!(
-        listed(&db.entitlements().with_max_rows(3)),
+        listed("the pools that made the grants", &full),
         (vec![GRANTEE, MEMBER, NO_EMAIL], false)
     );
     assert_eq!(
-        listed(&db.entitlements().with_max_rows(2)),
+        listed("new pools, limit 3", &db.entitlements().with_max_rows(3)),
+        (vec![GRANTEE, MEMBER, NO_EMAIL], false)
+    );
+    assert_eq!(
+        listed("new pools, limit 2", &db.entitlements().with_max_rows(2)),
         (vec![GRANTEE, MEMBER], true)
     );
 }
@@ -401,8 +416,8 @@ fn a_failed_database_read_or_write_is_500_with_its_code() {
     let app = app(&mut signer);
     let admin = signer.as_ref().unwrap().bearer("fixture|admin");
     let grant = || request("POST", Some(&admin), Some(json!({"uid": GRANTEE})));
-    let up = || db::Pool::new(db.connector(), read_limits());
-    let writer = || db::Pool::writer(db.connector(), write_limits());
+    let up = || warm(db::Pool::new(db.connector(), read_limits()));
+    let writer = || warm(db::Pool::writer(db.connector(), write_limits()));
 
     // The identity read cannot be made: never a refusal, never a write.
     let e = Entitlements::with_pools(down(read_limits(), false), up(), writer());
