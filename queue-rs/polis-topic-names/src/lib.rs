@@ -136,6 +136,11 @@ pub struct Record {
     /// the file it wrote before.
     #[serde(skip_serializing_if = "is_zero")]
     pub long_names: usize,
+    /// [`check::LONG_NAMES_WARNING`] when `long_names` is above 0; absent
+    /// otherwise, so a run whose names are all short writes the file it
+    /// wrote before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn: Option<&'static str>,
     /// Tries to reach the provider: 0 when no call was made, 2 only when the
     /// first try failed before anything was sent.
     pub attempts: u32,
@@ -295,6 +300,7 @@ pub fn name_topics_with(
             outcome,
             reason: run.reason,
             long_names,
+            warn: (long_names > 0).then_some(check::LONG_NAMES_WARNING),
             attempts: run.attempts,
             request_sent: run.request_sent,
             http_status: run.http_status,

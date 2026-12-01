@@ -230,6 +230,11 @@ fn a_name_over_fifty_characters_is_named_and_kept_whole() {
     assert_eq!(file.names[&id], long);
     assert_eq!(file.record.long_names, 1);
     assert!(file.to_json().contains("\"long_names\": 1"));
+    assert_eq!(file.record.warn, Some("contains_long_topic_names"));
+    assert!(
+        file.to_json()
+            .contains("\"warn\": \"contains_long_topic_names\"")
+    );
     // At the bound: named; one past it: bad_length (the test above).
     let text = vtaiwan_text_with(|items| items[0].1 = "計".repeat(200));
     let (file, _) = run(&h, vec![Reply::ok(message(&text, "end_turn"))]);
@@ -247,6 +252,8 @@ fn short_names_are_not_counted() {
     assert_eq!(file.outcome, "named", "{:?}", file.reason);
     assert_eq!(file.record.long_names, 0);
     assert!(!file.to_json().contains("long_names"));
+    assert_eq!(file.record.warn, None);
+    assert!(!file.to_json().contains("\"warn\""));
 }
 
 #[test]

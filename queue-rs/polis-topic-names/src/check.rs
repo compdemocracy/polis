@@ -15,6 +15,10 @@ pub const MAX_NAME_CHARS: usize = 200;
 /// and counted in the record ([`long_names`]).
 pub const LONG_NAME_CHARS: usize = 50;
 
+/// The warning a named run carries beside its count when any name is longer
+/// than [`LONG_NAME_CHARS`] (`record.warn`; absent otherwise).
+pub const LONG_NAMES_WARNING: &str = "contains_long_topic_names";
+
 /// The share of names that may be in the wrong script or language before the
 /// whole reply falls back: more than one in five fails.
 pub fn over_limit(bad: usize, total: usize) -> bool {

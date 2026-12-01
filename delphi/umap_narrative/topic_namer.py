@@ -120,6 +120,8 @@ SAMPLES = 3
 # MAX_NAME_CHARS); a name longer than LONG_NAME is kept and counted.
 NAME_MAX = 200
 LONG_NAME = 50
+# The warning a named run carries beside long_names (check.rs LONG_NAMES_WARNING).
+LONG_NAMES_WARNING = "contains_long_topic_names"
 REASON_MAX = 200
 
 # The step's two scratch files, in its directory.
@@ -264,6 +266,7 @@ def _result(namer, outcome, reason=None, names=None, record=None) -> Dict[str, A
     long_names = sum(1 for n in result["names"].values() if len(n) > LONG_NAME)
     if long_names:
         result["long_names"] = long_names
+        result["warn"] = LONG_NAMES_WARNING
     return result
 
 
@@ -404,6 +407,7 @@ def step_facts(result: Dict[str, Any]) -> Dict[str, Any]:
     # whose names are all short records exactly today's facts.
     if result.get("long_names"):
         facts["long_names"] = result["long_names"]
+        facts["warn"] = LONG_NAMES_WARNING
     return facts
 
 

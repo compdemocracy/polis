@@ -248,6 +248,9 @@ def test_a_name_over_fifty_characters_is_kept_whole_and_counted(stub, monkeypatc
     assert result["names"]["1_0"] == "z" * 200 and result["names"]["0_1"] == "b"
     assert topic_namer.step_facts(result)["long_names"] == 2
     assert topic_namer.record_of(result)["long_names"] == 2
+    assert result["warn"] == "contains_long_topic_names"
+    assert topic_namer.step_facts(result)["warn"] == "contains_long_topic_names"
+    assert topic_namer.record_of(result)["warn"] == "contains_long_topic_names"
 
 
 def test_short_names_add_no_count(stub, monkeypatch):
@@ -257,6 +260,8 @@ def test_short_names_add_no_count(stub, monkeypatch):
     result = topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))
     assert result["outcome"] == "named" and "long_names" not in result
     assert "long_names" not in topic_namer.step_facts(result)
+    assert "warn" not in result and "warn" not in topic_namer.step_facts(result)
+    assert "warn" not in topic_namer.record_of(result)
 
 
 def test_a_program_that_does_not_finish_is_stopped(stub, monkeypatch):

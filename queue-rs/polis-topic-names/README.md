@@ -196,8 +196,8 @@ with keyword names).
 
 A name longer than 50 characters (the prompt asks for 3 to 5 words) is not a
 failure: it is kept as the model wrote it, after cleaning, never cut, and
-`record.long_names` counts such names (the field is absent when there is
-none). The bound of 200 is set by what carries a name on: the map document is
+`record.long_names` counts such names and `record.warn` reads
+`contains_long_topic_names` (both fields are absent when there is none). The bound of 200 is set by what carries a name on: the map document is
 one stored row of at most 1 MiB holding up to 400 names, and the map draws
 every name on its canvas, wrapped, in full. The pipeline's reader of
 `names.json` (`delphi/umap_narrative/topic_namer.py`, `NAME_MAX`) holds the
