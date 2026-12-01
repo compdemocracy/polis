@@ -1,7 +1,7 @@
 //! Descriptive storage types only. No runtime caller adopts these rows.
 //!
 //! Source inventory: server/postgres/migrations/000000_initial.sql through
-//! 000052_add_narrative_api_role_and_prompt_pack_family.sql. The adjacent
+//! 000053_create_delphi_narrative_imports.sql. The adjacent
 //! catalog was measured on PostgreSQL 17.11; tests bind it to every
 //! migration's bytes. A changed or new
 //! migration requires a fresh isolated census and review, even for a change

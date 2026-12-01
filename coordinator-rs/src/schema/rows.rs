@@ -357,6 +357,16 @@ row! {
 }
 
 row! {
+    DelphiNarrativeImportsRow, "delphi_narrative_imports", "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:67";
+    env: String => ("env", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:68"),
+    job_id: PgUuid => ("job_id", "uuid", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:69"),
+    import_key: String => ("import_key", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:70"),
+    uid: i32 => ("uid", "int4", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:71"),
+    document: String => ("document", "text", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:72"),
+    imported_at: PgTimestamp => ("imported_at", "timestamptz", false, "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:73"),
+}
+
+row! {
     DelphiProviderRequestsRow, "delphi_provider_requests", "server/postgres/migrations/000023_create_delphi_foundation.sql:280";
     request_id: PgUuid => ("request_id", "uuid", false, "server/postgres/migrations/000023_create_delphi_foundation.sql:281"),
     env: String => ("env", "text", false, "server/postgres/migrations/000023_create_delphi_foundation.sql:281"),
@@ -1425,6 +1435,12 @@ pub const TABLES: &[Table] = &[
         columns: DelphiJobsRow::COLUMNS,
         roundtrip: roundtrip::<DelphiJobsRow>,
         decode: decode::<DelphiJobsRow>,
+    },
+    Table {
+        name: "delphi_narrative_imports",
+        columns: DelphiNarrativeImportsRow::COLUMNS,
+        roundtrip: roundtrip::<DelphiNarrativeImportsRow>,
+        decode: decode::<DelphiNarrativeImportsRow>,
     },
     Table {
         name: "delphi_provider_requests",

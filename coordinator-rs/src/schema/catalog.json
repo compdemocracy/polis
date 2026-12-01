@@ -3875,6 +3875,127 @@
       ]
     },
     {
+      "table": "delphi_narrative_imports",
+      "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:67",
+      "columns": [
+        {
+          "table": "delphi_narrative_imports",
+          "name": "env",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:68"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:69"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "import_key",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:70"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "uid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:71"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "document",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 5,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:72"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "imported_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 6,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql:73"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_import_key_key",
+          "definition": "CREATE UNIQUE INDEX delphi_narrative_imports_import_key_key ON public.delphi_narrative_imports USING btree (import_key)"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_pkey",
+          "definition": "CREATE UNIQUE INDEX delphi_narrative_imports_pkey ON public.delphi_narrative_imports USING btree (job_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_document_check",
+          "definition": "CHECK (((octet_length(document) >= 1) AND (octet_length(document) <= 1048576)))"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_env_check",
+          "definition": "CHECK ((env <> ''::text))"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_env_job_id_fkey",
+          "definition": "FOREIGN KEY (env, job_id) REFERENCES delphi_jobs(env, job_id) ON DELETE CASCADE"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_import_key_check",
+          "definition": "CHECK ((import_key ~ '^[0-9a-f]{64}$'::text))"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_import_key_key",
+          "definition": "UNIQUE (import_key)"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_pkey",
+          "definition": "PRIMARY KEY (job_id)"
+        },
+        {
+          "table": "delphi_narrative_imports",
+          "name": "delphi_narrative_imports_uid_check",
+          "definition": "CHECK ((uid > 0))"
+        }
+      ]
+    },
+    {
       "table": "delphi_provider_requests",
       "introduced": "server/postgres/migrations/000023_create_delphi_foundation.sql:280",
       "columns": [
@@ -13637,6 +13758,10 @@
     {
       "path": "server/postgres/migrations/000052_add_narrative_api_role_and_prompt_pack_family.sql",
       "sha256": "d8745268e1af95838039abdcebe74cff2738d1043c8105e7e06d3ae4726943c4"
+    },
+    {
+      "path": "server/postgres/migrations/000053_create_delphi_narrative_imports.sql",
+      "sha256": "16036980ce57d2a047643da6cee46ea75d9a714bef3513c863cd37ffde966e04"
     }
   ]
 }
