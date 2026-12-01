@@ -927,6 +927,11 @@ services:
     networks:
       - "polis-net"
     restart: unless-stopped
+    # SIGKILL 16 s after SIGTERM (Compose's default is 10 s): the process's
+    # drain waits up to 14.5 s for a dispatched vote to resolve on its writer,
+    # then 0.5 s for blocking work (queue-rs/polis-api/src/shutdown.rs). The
+    # web deploy's teardown (`--profile rust-api down`, no `-t`) uses it.
+    stop_grace_period: 16s
 
   # The vote writer's shadow (queue-rs/polis-api/README.md, "Vote writer: the
   # shadow role and observe mode"): the polis-api image in its shadow role, in
