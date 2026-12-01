@@ -372,6 +372,8 @@ fn decide_and_call(
         }
         RunCap::Usd(_) => {}
     }
+    // Through Bedrock, the inference profile the call is addressed to.
+    let profile: String;
     let auth = match (provider, access) {
         (Provider::Anthropic, Access::Key(key)) => {
             let Some(key) = key.filter(|k| !k.is_empty()) else {
@@ -402,8 +404,18 @@ fn decide_and_call(
                     format!("{REGION_ENV} is not a region name"),
                 );
             }
+            let Some(id) = namer.bedrock_profile_id(region) else {
+                return Run::failed(
+                    Outcome::NoRegion,
+                    format!(
+                        "{REGION_ENV} is not a US commercial region; the namer calls the US cross-region inference profile only"
+                    ),
+                );
+            };
+            profile = id;
             client::Auth::Bedrock {
                 region,
+                model_id: &profile,
                 credentials,
             }
         }

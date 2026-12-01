@@ -9,12 +9,17 @@
 //! (`accept`, `host`, `content-length`). No user agent and nothing that names
 //! a project or a conversation.
 //!
-//! Through Amazon Bedrock ([`Auth::Bedrock`]) the same body and the same two
-//! content headers go to the region's `bedrock-mantle` endpoint, with no
-//! `x-api-key`: the request is signed with AWS Signature Version 4 (signing
-//! name `bedrock-mantle`), which adds `authorization`, `x-amz-date` and, with
-//! temporary credentials, `x-amz-security-token` (the last two marked
-//! sensitive with the first). The credentials are read from the default AWS
+//! Through Amazon Bedrock ([`Auth::Bedrock`]) the call is the Bedrock Runtime
+//! `InvokeModel` operation: `POST /model/<id>/invoke` on the region's
+//! `bedrock-runtime` endpoint, where `<id>` is the inference profile the
+//! caller names. The body is the Messages body with `anthropic_version` in
+//! place of `model` (see [`crate::prompt`]), and the reply is the Messages
+//! reply, so it is read and checked exactly as the Claude API's is. The headers
+//! are `content-type` and `accept` (both `application/json`), with no
+//! `x-api-key` and no `anthropic-version`: the request is signed with AWS
+//! Signature Version 4 (signing name `bedrock`), which adds `authorization`,
+//! `x-amz-date` and, with temporary credentials, `x-amz-security-token` (all
+//! three marked sensitive). The credentials are read from the default AWS
 //! credential chain when the call is made, held only in memory for its
 //! attempts, and never written anywhere.
 
@@ -31,13 +36,36 @@ pub const DEFAULT_API_BASE: &str = "https://api.anthropic.com/v1";
 /// output tokens is far smaller; a longer body is not read to its end.
 pub const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
-/// The Signature Version 4 signing name of Claude in Amazon Bedrock.
-pub const BEDROCK_SIGNING_NAME: &str = "bedrock-mantle";
+/// The Signature Version 4 signing name of the Bedrock Runtime API.
+pub const BEDROCK_SIGNING_NAME: &str = "bedrock";
 
-/// The API base of Claude in Amazon Bedrock in one region; the call is made to
-/// `<base>/messages`, that is `https://bedrock-mantle.<region>.api.aws/anthropic/v1/messages`.
+/// The `anthropic_version` the Bedrock Runtime API takes in the body of an
+/// Anthropic Messages request.
+pub const BEDROCK_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
+
+/// The Bedrock Runtime endpoint of one region; the call is made to
+/// `<base>/model/<id>/invoke` (see [`bedrock_invoke_path`]).
 pub fn bedrock_api_base(region: &str) -> String {
-    format!("https://bedrock-mantle.{region}.api.aws/anthropic/v1")
+    format!("https://bedrock-runtime.{region}.amazonaws.com")
+}
+
+/// The path of `InvokeModel` for a model or inference profile id.
+pub fn bedrock_invoke_path(model_id: &str) -> String {
+    format!("/model/{model_id}/invoke")
+}
+
+/// Whether a model or inference profile id can go into the request path as it
+/// is, with no percent-encoding: lowercase letters, digits, dots and hyphens,
+/// such as `us.anthropic.claude-sonnet-5-5`. A full ARN is not accepted.
+pub fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !id.starts_with(['.', '-'])
+        && !id.ends_with(['.', '-'])
+        && !id.contains("..")
 }
 
 /// Whether a region name can go into the endpoint's host name: lowercase
@@ -83,9 +111,11 @@ impl std::fmt::Debug for AwsCredentials {
 pub enum Auth<'a> {
     /// The Claude API: the key goes in `x-api-key`.
     ApiKey(&'a str),
-    /// Amazon Bedrock: a Signature Version 4 signature for `region`.
+    /// Amazon Bedrock: `InvokeModel` on `model_id` (an inference profile id),
+    /// with a Signature Version 4 signature for `region`.
     Bedrock {
         region: &'a str,
+        model_id: &'a str,
         credentials: &'a AwsCredentials,
     },
 }
@@ -269,7 +299,11 @@ pub(crate) fn call_with_auth(settings: &Settings, auth: Auth<'_>, body: &str) ->
 /// What signs each attempt.
 enum Signer {
     Key(reqwest::header::HeaderValue),
-    Bedrock { region: String, creds: Credentials },
+    Bedrock {
+        region: String,
+        model_id: String,
+        creds: Credentials,
+    },
 }
 
 /// Reads credentials from the default chain, bounded by `limit`.
@@ -294,9 +328,10 @@ async fn signer(settings: &Settings, auth: Auth<'_>) -> Result<Signer, NotSent> 
         }
         Auth::Bedrock {
             region,
+            model_id,
             credentials,
         } => {
-            if !valid_region(region) {
+            if !valid_region(region) || !valid_model_id(model_id) {
                 return Err(NotSent::CannotSign);
             }
             let creds = match credentials {
@@ -317,6 +352,7 @@ async fn signer(settings: &Settings, auth: Auth<'_>) -> Result<Signer, NotSent> 
             };
             Ok(Signer::Bedrock {
                 region: region.to_string(),
+                model_id: model_id.to_string(),
                 creds,
             })
         }
@@ -325,7 +361,7 @@ async fn signer(settings: &Settings, auth: Auth<'_>) -> Result<Signer, NotSent> 
 
 /// The SigV4 headers for one attempt: `authorization`, `x-amz-date` and, with
 /// a session token, `x-amz-security-token`. The signature covers the method,
-/// the path, the host, the two content headers and the body's SHA-256.
+/// the path, the host, `content-type`, `accept` and the body's SHA-256.
 pub(crate) fn sigv4_headers(
     creds: &Credentials,
     region: &str,
@@ -346,7 +382,7 @@ pub(crate) fn sigv4_headers(
         .into();
     let signed = [
         ("content-type", "application/json"),
-        ("anthropic-version", ANTHROPIC_VERSION),
+        ("accept", "application/json"),
     ];
     let request = SignableRequest::new(
         "POST",
@@ -371,15 +407,16 @@ impl Signer {
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
         let mut h = HeaderMap::new();
         h.insert("content-type", HeaderValue::from_static("application/json"));
-        h.insert(
-            "anthropic-version",
-            HeaderValue::from_static(ANTHROPIC_VERSION),
-        );
         match self {
             Self::Key(key) => {
+                h.insert(
+                    "anthropic-version",
+                    HeaderValue::from_static(ANTHROPIC_VERSION),
+                );
                 h.insert("x-api-key", key.clone());
             }
-            Self::Bedrock { region, creds } => {
+            Self::Bedrock { region, creds, .. } => {
+                h.insert("accept", HeaderValue::from_static("application/json"));
                 for (k, v) in sigv4_headers(creds, region, url, body, SystemTime::now())? {
                     let name = HeaderName::from_bytes(k.as_bytes()).ok()?;
                     let mut value = HeaderValue::from_str(&v).ok()?;
@@ -414,7 +451,13 @@ async fn call_async(settings: &Settings, auth: Auth<'_>, body: &str) -> Call {
     let Ok(client) = builder.build() else {
         return Call::not_sent(NotSent::Connect, 0);
     };
-    let url = format!("{}/messages", settings.api_base.trim_end_matches('/'));
+    // The Claude API's Messages path, or Bedrock's InvokeModel path for the
+    // inference profile.
+    let path = match &signer {
+        Signer::Key(_) => "/messages".to_string(),
+        Signer::Bedrock { model_id, .. } => bedrock_invoke_path(model_id),
+    };
+    let url = format!("{}{path}", settings.api_base.trim_end_matches('/'));
     let Some(headers) = signer.headers(&url, body) else {
         return Call::not_sent(NotSent::CannotSign, 0);
     };
