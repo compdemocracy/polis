@@ -66,7 +66,7 @@
 -- sha256 20c67720c765ba93b24d6b0e980e75db3d8d34b280b3c670d5386a3a9e6d7dc4 000049_add_topic_map_document_family.sql
 -- sha256 928d74e15c3f6ff48296b5bc0afd2d6581eab381691d8a71447dd74b2ec5f9e5 000050_add_derived_jobs.sql
 -- sha256 a2dfc9208c10e1799098c8237c4760f606c9bc672937cf3bcca5c28603ec9c48 000051_add_computed_jobs.sql
--- sha256 93b9d2ad87eea38766a25cceb36141d986cf1fc8795eab4abdaa005194ba66cf 000052_add_narrative_api_role_and_prompt_pack_family.sql
+-- sha256 a63db96873e5b6620d473690f1e18caabda3664e79378972c35147bbfb9b9ea9 000052_add_narrative_api_role_and_prompt_pack_family.sql
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path=pg_catalog,public;
 SET LOCAL statement_timeout='30s';

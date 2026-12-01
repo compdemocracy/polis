@@ -12,17 +12,27 @@
 #   table, view, column, function and the schema); the role calls
 #   pd_derived_admit (look-up, admission, the same admission again) and reads
 #   exactly the granted columns, and is refused on votes, comments,
-#   participants, users, every other column of conversations and delphi_jobs,
-#   any write to them, and the queue's own functions; a derived writer may put
+#   participants, users, every other column of conversations, delphi_jobs and
+#   delphi_entitlements, any write to them, and the queue's own functions; it
+#   reads a seeded served prompt pack through pd_result_page (exactly that
+#   row, not the batch's other family, nothing under another scope), and what
+#   else that grant reads today is asserted and marked PENDING RULING; a
+#   derived writer may put
 #   any catalog family today (no family list in the put); no function
 #   definition changes; the down (refused while a result batch holds the
 #   family; afterwards every public function definition, the whole schema dump
 #   and the catalog equal a database migrated to 000051; a role that existed
-#   before is kept, with the grants revoked); and the locks at deploy: while
-#   the migration's transaction is held open, the locks a vote, a comment, a
-#   participant and a conversation write take (NOWAIT; no vote or comment is
-#   written), an UPDATE of a conversation row, and the next-comment reads all
-#   answer, and the locks the migration holds are printed.
+#   before is kept, with the grants revoked); the locks at deploy: while
+#   the migration's transaction is held open (it waits at its end until the
+#   test releases it, and is asserted still open, its lock held and its role
+#   not yet visible, after the last participation statement), the locks a
+#   vote, a comment, a participant and a conversation write take (NOWAIT; no
+#   vote or comment is written), an UPDATE of a conversation row, and the
+#   next-comment reads all answer, and the locks the migration holds are
+#   printed; and, as production applies migrations, the chain, the up and the
+#   down applied by a login that is not a superuser, with no warning (a GRANT
+#   or REVOKE that changes nothing only warns) and exactly the expected
+#   privileges.
 #
 # Shell rather than jest or pytest because the checks need concurrent
 # sessions against one isolated cluster, as test_000051.sh. Needs only docker.
@@ -87,9 +97,6 @@ SELECT x FROM pg_temp.privs('polis_narrative_api') x EXCEPT SELECT x FROM pg_tem
 SQL
 EXPECTED_PRIVS="column conversations.owner SELECT
 column conversations.zid SELECT
-column delphi_entitlements.granted_at SELECT
-column delphi_entitlements.granted_by SELECT
-column delphi_entitlements.source SELECT
 column delphi_entitlements.uid SELECT
 column delphi_jobs.env SELECT
 column delphi_jobs.job_id SELECT
@@ -97,8 +104,7 @@ column delphi_jobs.output_manifest_digest SELECT
 column delphi_jobs.status SELECT
 column delphi_jobs.zid SELECT
 function pd_derived_admit(text,text,uuid,integer,jsonb,text) EXECUTE
-function pd_result_page(text,integer[],text,text,jsonb,jsonb,text,jsonb,boolean,integer) EXECUTE
-table delphi_entitlements SELECT"
+function pd_result_page(text,integer[],text,text,jsonb,jsonb,text,jsonb,boolean,integer) EXECUTE"
 privs() { psql_su -d "$1" -At -f - < "$WORK/privs.sql"; }
 psql_su -d postgres -c "CREATE ROLE t_none NOLOGIN" >/dev/null
 
@@ -120,7 +126,7 @@ echo "PASS one catalog row: Delphi_NarrativePromptPack keyed (conversation_id S,
 
 GOT_PRIVS="$(privs t)"
 [ "$GOT_PRIVS" = "$EXPECTED_PRIVS" ] || { echo "$GOT_PRIVS"; fail "the role's privileges beyond a role with none"; }
-echo "PASS the role's privileges are exactly: EXECUTE pd_derived_admit and pd_result_page; SELECT (env, job_id, zid, status, output_manifest_digest) of delphi_jobs; SELECT (zid, owner) of conversations; SELECT on delphi_entitlements; nothing else"
+echo "PASS the role's privileges are exactly: EXECUTE pd_derived_admit and pd_result_page; SELECT (env, job_id, zid, status, output_manifest_digest) of delphi_jobs; SELECT (zid, owner) of conversations; SELECT (uid) of delphi_entitlements; nothing else"
 
 # ------------------------------------------------------------- behaviour
 psql_su -d t -f - > "$WORK/behaviour.txt" 2>&1 <<'SQL' || { tail -25 "$WORK/behaviour.txt"; fail behaviour; }
@@ -131,6 +137,30 @@ INSERT INTO delphi_entitlements(uid,source) SELECT max(uid),'site_admin' FROM us
 -- A finished source job (a legacy import: succeeded, sealed digest, no run).
 INSERT INTO delphi_jobs(job_id,env,zid,kind,origin,status,output_manifest_digest)
  SELECT '00000000-0000-0000-0000-0000000000a1','t',max(zid),'full_pipeline','legacy_import','succeeded',sha256('source'::bytea) FROM conversations;
+-- A second conversation; z1 is the source job's.
+INSERT INTO conversations(owner) SELECT max(uid) FROM users;
+SELECT min(zid) AS z1, max(zid) AS z2 FROM conversations \gset
+-- Served results (written directly, the queue's triggers and keys set aside
+-- for this fixture, as the down's fixture below): z1 serves, under scope
+-- derived:k1, one batch holding a prompt pack row and a Delphi_PCAResults
+-- row; z2 serves its own prompt pack under derived:k2.
+SET session_replication_role=replica;
+CREATE TEMP TABLE t_seed(zid integer,scope text,a uuid,b uuid);
+INSERT INTO t_seed VALUES(:z1,'derived:k1',gen_random_uuid(),gen_random_uuid()),(:z2,'derived:k2',gen_random_uuid(),gen_random_uuid());
+INSERT INTO delphi_artifacts(env,artifact_id,job_id,run_id,attempt_id,output_role,schema_version,payload,content_sha,byte_count)
+ SELECT 't',a,gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'result','t','{}',encode(sha256(convert_to('{}','UTF8')),'hex'),2 FROM t_seed;
+INSERT INTO delphi_graph_served(env,zid,scope_key,generation,artifact_id) SELECT 't',zid,scope,1,a FROM t_seed;
+INSERT INTO delphi_result_batches(env,batch_id,job_id,run_id,artifact_id) SELECT 't',b,gen_random_uuid(),gen_random_uuid(),a FROM t_seed;
+INSERT INTO delphi_result_families(env,batch_id,family,codec_wire,content_sha,row_count)
+ SELECT 't',b,f,'w',encode(sha256(convert_to('w','UTF8')),'hex'),1
+ FROM t_seed, unnest(ARRAY['Delphi_NarrativePromptPack','Delphi_PCAResults']) f WHERE f='Delphi_NarrativePromptPack' OR zid=:z1;
+INSERT INTO delphi_result_rows(env,batch_id,family,item_key,ordinal,item)
+ SELECT 't',b,'Delphi_NarrativePromptPack',jsonb_build_array(jsonb_build_object('S',zid::text),jsonb_build_object('S','intro')),1,
+  jsonb_build_object('pack',jsonb_build_object('S','pack of '||zid)) FROM t_seed;
+INSERT INTO delphi_result_rows(env,batch_id,family,item_key,ordinal,item)
+ SELECT 't',b,'Delphi_PCAResults',jsonb_build_array(jsonb_build_object('S',zid::text),jsonb_build_object('N','1')),1,
+  jsonb_build_object('pca',jsonb_build_object('S','pca of '||zid)) FROM t_seed WHERE zid=:z1;
+SET session_replication_role=origin;
 -- Refused: an error of insufficient privilege, and nothing else.
 CREATE FUNCTION public.t_refused(q text) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN EXECUTE q; RETURN false; EXCEPTION WHEN insufficient_privilege THEN RETURN true; END $$;
@@ -141,8 +171,22 @@ SET ROLE polis_narrative_api;
 INSERT INTO public.t_out SELECT 'owner', owner::text FROM conversations WHERE zid=(SELECT max(zid) FROM delphi_jobs WHERE env='t');
 INSERT INTO public.t_out SELECT 'source', status||' '||encode(output_manifest_digest,'hex') FROM delphi_jobs
  WHERE env='t' AND job_id='00000000-0000-0000-0000-0000000000a1' AND zid IS NOT NULL;
-INSERT INTO public.t_out SELECT 'entitled', count(*)::text FROM delphi_entitlements;
-INSERT INTO public.t_out SELECT 'page', count(*)::text
+INSERT INTO public.t_out SELECT 'entitled', count(uid)::text FROM delphi_entitlements
+ WHERE uid=(SELECT owner FROM conversations WHERE zid=:z1);
+-- Served results through pd_result_page, each read printed as
+-- "zid scope range-key value" rows in key order.
+INSERT INTO public.t_out SELECT 'pack', COALESCE(string_agg(zid||' '||scope_key||' '||(item_key->-1->>'S')||' '||(item->'pack'->>'S'),';'),'none')
+ FROM pd_result_page('t',ARRAY[:z1],'derived:k1','Delphi_NarrativePromptPack',NULL,NULL,NULL,NULL,false,10);
+INSERT INTO public.t_out SELECT 'pack other scope', count(*)::text
+ FROM pd_result_page('t',ARRAY[:z1],'derived:k2','Delphi_NarrativePromptPack',NULL,NULL,NULL,NULL,false,10);
+INSERT INTO public.t_out SELECT 'pack no narrative', count(*)::text
+ FROM pd_result_page('t',ARRAY[:z1],'derived:k1','Delphi_NarrativeReports',NULL,NULL,NULL,NULL,false,10);
+-- PENDING RULING (pd_result_page read grant): what the same grant also reads
+-- today, another family of the same batch, and every conversation's pack with
+-- no conversation and no scope given.
+INSERT INTO public.t_out SELECT 'wide family', COALESCE(string_agg(zid||' '||scope_key||' '||(item->'pca'->>'S'),';'),'none')
+ FROM pd_result_page('t',ARRAY[:z1],'derived:k1','Delphi_PCAResults',NULL,NULL,NULL,NULL,false,10);
+INSERT INTO public.t_out SELECT 'wide all', COALESCE(string_agg(zid||' '||scope_key||' '||(item->'pack'->>'S'),';' ORDER BY zid),'none')
  FROM pd_result_page('t',NULL,NULL,'Delphi_NarrativePromptPack',NULL,NULL,NULL,NULL,false,10);
 -- pd_derived_admit: look up (nothing yet), admit, the same admission again.
 INSERT INTO public.t_out SELECT 'lookup', pd_derived_admit('t',repeat('ab',32),'00000000-0000-0000-0000-0000000000a1',
@@ -154,7 +198,7 @@ INSERT INTO public.t_out SELECT 'again', pd_derived_admit('t',repeat('ab',32),'0
  (SELECT zid FROM delphi_jobs WHERE env='t' AND job_id='00000000-0000-0000-0000-0000000000a1'),
  jsonb_build_object('key',repeat('ab',32),'source',jsonb_build_object('job_id','00000000-0000-0000-0000-0000000000a1')),repeat('c',40))->>'outcome';
 -- Refused: votes, comments, participants and users, read or written; every
--- other column of conversations and delphi_jobs; writes to the granted
+-- other column of conversations, delphi_jobs and delphi_entitlements; writes to the granted
 -- tables; the queue's own functions. LOCK ... ROW EXCLUSIVE needs a write
 -- privilege, so it proves none is held without writing any vote or comment.
 INSERT INTO public.t_out SELECT 'refused '||q, public.t_refused(q)::text FROM unnest(ARRAY[
@@ -169,6 +213,8 @@ INSERT INTO public.t_out SELECT 'refused '||q, public.t_refused(q)::text FROM un
  'SELECT * FROM conversations LIMIT 1',
  'SELECT config_effective FROM delphi_jobs LIMIT 1',
  'SELECT * FROM delphi_jobs LIMIT 1',
+ 'SELECT granted_by FROM delphi_entitlements LIMIT 1',
+ 'SELECT * FROM delphi_entitlements LIMIT 1',
  'SELECT 1 FROM delphi_result_rows LIMIT 1',
  'SELECT 1 FROM delphi_job_aliases LIMIT 1',
  'SELECT 1 FROM polis_queue_jobs LIMIT 1',
@@ -191,15 +237,23 @@ out() { scalar t "SELECT v FROM t_out WHERE k='$1'"; }
 [ "$(out owner)" = "$(scalar t "SELECT max(uid) FROM users")" ] || fail "the role did not read conversations.owner"
 [ "$(out source)" = "succeeded $(scalar t "SELECT encode(sha256('source'::bytea),'hex')")" ] || fail "the role did not read the job's status and digest"
 [ "$(out entitled)" = 1 ] || fail "the role did not read the permission row"
-[ "$(out page)" = 0 ] || fail "the role did not read through pd_result_page"
-echo "PASS the role reads conversations (zid, owner), delphi_jobs (env, job_id, zid, status, output_manifest_digest), the permission row and served results through pd_result_page"
+echo "PASS the role reads conversations (zid, owner), delphi_jobs (env, job_id, zid, status, output_manifest_digest) and whether the owner has a permission row (uid)"
+Z1="$(scalar t "SELECT min(zid) FROM conversations")"; Z2="$(scalar t "SELECT max(zid) FROM conversations")"
+[ "$Z1" != "$Z2" ] || fail "two conversations"
+[ "$(out pack)" = "$Z1 derived:k1 intro pack of $Z1" ] || fail "the served pack read: $(out pack)"
+[ "$(out 'pack other scope')/$(out 'pack no narrative')" = "0/0" ] || fail "a read returned rows it should not: $(out 'pack other scope')/$(out 'pack no narrative')"
+echo "PASS the role reads a seeded served prompt pack through pd_result_page: exactly its row for (conversation, derived:k1), not the batch's other family, nothing under another scope or for an absent family"
+# PENDING RULING (pd_result_page read grant): these two assert today's breadth.
+[ "$(out 'wide family')" = "$Z1 derived:k1 pca of $Z1" ] || fail "the wide read of another family: $(out 'wide family')"
+[ "$(out 'wide all')" = "$Z1 derived:k1 pack of $Z1;$Z2 derived:k2 pack of $Z2" ] || fail "the wide read of every conversation: $(out 'wide all')"
+echo "PASS (pending ruling) the same grant today also reads another family of the batch (Delphi_PCAResults) and, with no conversation and no scope, every conversation's prompt pack"
 [ "$(out lookup)/$(out admit)/$(out again)" = "none/enqueued/existing" ] || fail "pd_derived_admit as the role: $(out lookup)/$(out admit)/$(out again)"
 [ "$(scalar t "SELECT kind||' '||status FROM delphi_jobs WHERE env='t' AND kind='derived'")" = "derived queued" ] || fail "the admitted derived job"
 echo "PASS the role calls pd_derived_admit: look-up none, admission enqueued, the same admission existing; one queued derived job"
 NOT_REFUSED="$(scalar t "SELECT string_agg(k,E'\n') FROM t_out WHERE k LIKE 'refused %' AND v<>'true'")"
 [ -z "$NOT_REFUSED" ] || { echo "$NOT_REFUSED"; fail "the role was not refused"; }
-[ "$(scalar t "SELECT count(*) FROM t_out WHERE k LIKE 'refused %'")" = 26 ] || fail "refusal count"
-echo "PASS the role is refused on votes, comments, participants, users, every other column of conversations and delphi_jobs, writes to the granted tables, and the queue's functions (26 statements)"
+[ "$(scalar t "SELECT count(*) FROM t_out WHERE k LIKE 'refused %'")" = 28 ] || fail "refusal count"
+echo "PASS the role is refused on votes, comments, participants, users, every other column of conversations, delphi_jobs and delphi_entitlements, writes to the granted tables, and the queue's functions (28 statements)"
 
 # The derived writer and the narrative family (no change needed): the put is
 # granted to the queue executor and accepts any family the catalog holds; no
@@ -263,20 +317,34 @@ INSERT INTO users DEFAULT VALUES;
 INSERT INTO conversations(owner) SELECT max(uid) FROM users;
 INSERT INTO math_main(zid,math_env,data,last_vote_timestamp) SELECT min(zid),'test','{"comment-priorities":{}}',0 FROM conversations;
 SQL
-# The migration's transaction held open after its last statement (COMMIT
-# replaced by a 4 s sleep, then COMMIT), while another session takes the
-# locks a vote, a comment, a participant and a conversation write take
-# (NOWAIT: any conflict is an error, nothing is written), updates the
-# conversation row as a vote does (modified), and runs the next-comment
-# reads, each with a 1 s lock_timeout.
-sed 's/^COMMIT;$/SELECT pg_sleep(4); COMMIT;/' "$HERE/$UP" > "$WORK/held.sql"
-[ "$(grep -c 'pg_sleep(4)' "$WORK/held.sql")" = 1 ] || fail "held copy"
+# The migration's transaction held open after its last statement: its COMMIT
+# waits until a session named mig52-release connects (at most 60 s, then it
+# fails and nothing commits), while another session takes the locks a vote, a
+# comment, a participant and a conversation write take (NOWAIT: any conflict
+# is an error, nothing is written), updates the conversation row as a vote
+# does (modified), and runs the next-comment reads, each with a 1 s
+# lock_timeout; that session ends by asserting the migration is still in its
+# transaction, holding its lock on the catalog, with its role not yet visible,
+# so the statements before it ran while the migration was open.
+[ "$(grep -c '^COMMIT;$' "$HERE/$UP")" = 1 ] && [ "$(tail -1 "$HERE/$UP")" = "COMMIT;" ] || fail "the up does not end with its only COMMIT"
+sed '$d' "$HERE/$UP" > "$WORK/held.sql"
+cat >> "$WORK/held.sql" <<'SQL'
+DO $$ BEGIN
+ FOR i IN 1..1200 LOOP
+  PERFORM pg_stat_clear_snapshot();
+  IF EXISTS(SELECT FROM pg_stat_activity WHERE application_name='mig52-release') THEN RETURN; END IF;
+  PERFORM pg_sleep(0.05);
+ END LOOP;
+ RAISE EXCEPTION 'the held migration was never released';
+END $$;
+COMMIT;
+SQL
 docker cp "$WORK/held.sql" "$CONTAINER":/tmp/held.sql
 docker exec -e PGAPPNAME=mig52 "$CONTAINER" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d l -f /tmp/held.sql >/dev/null &
 MIG=$!
-for _ in $(seq 1 100); do
-  [ "$(scalar l "SELECT count(*) FROM pg_stat_activity WHERE application_name='mig52' AND query LIKE '%pg_sleep(4)%'")" = 1 ] && break; sleep 0.1; done
-[ "$(scalar l "SELECT count(*) FROM pg_stat_activity WHERE application_name='mig52' AND query LIKE '%pg_sleep(4)%'")" = 1 ] || fail "the held migration did not reach its last statement"
+held() { scalar l "SELECT count(*) FROM pg_stat_activity WHERE application_name='mig52' AND state='active' AND query LIKE '%mig52-release%'"; }
+for _ in $(seq 1 100); do [ "$(held)" = 1 ] && break; sleep 0.1; done
+[ "$(held)" = 1 ] || fail "the held migration did not reach its last statement"
 psql_su -d l -At <<'SQL' | tee "$WORK/held-locks.txt"
 SELECT 'migration holds: '||COALESCE(string_agg(c.relname||' '||l.mode,', ' ORDER BY c.relname,l.mode),'nothing on these tables')
  FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_stat_activity a ON a.pid=l.pid
@@ -294,10 +362,55 @@ SELECT count(*) FROM comments WHERE zid=(SELECT min(zid) FROM conversations) AND
 SELECT count(*) FROM votes WHERE zid=(SELECT min(zid) FROM conversations);
 SELECT count(*) FROM delphi_jobs;
 SELECT count(*) FROM delphi_result_catalog;
-SELECT 'participation path answered while the migration was open';
+SELECT 'participation path answered';
+SELECT 'migration still open: '||count(*) FROM pg_stat_activity a
+ JOIN pg_locks k ON k.pid=a.pid AND k.granted AND k.relation='public.delphi_result_catalog'::regclass AND k.mode='RowExclusiveLock'
+ WHERE a.application_name='mig52' AND a.state='active' AND a.xact_start IS NOT NULL AND a.query LIKE '%mig52-release%';
+SELECT 'role visible: '||count(*) FROM pg_roles WHERE rolname='polis_narrative_api';
 SQL
-grep -q "participation path answered" "$WORK/participation.txt" || fail "a participation statement waited"
-wait $MIG
+grep -qx "participation path answered" "$WORK/participation.txt" || fail "a participation statement waited"
+grep -qx "migration still open: 1" "$WORK/participation.txt" || fail "the migration's transaction was not open after the participation statements"
+grep -qx "role visible: 0" "$WORK/participation.txt" || fail "the migration's role was visible before it committed"
+docker exec -e PGAPPNAME=mig52-release "$CONTAINER" psql -X -q -U postgres -d l -c "SELECT pg_sleep(1)" >/dev/null
+wait $MIG || fail "the held migration failed"
 [ "$(scalar l "SELECT count(*) FROM pg_roles WHERE rolname='polis_narrative_api'")" = 1 ] || fail "the held migration did not commit"
-echo "PASS while the migration is open, vote, comment, participant and conversation writes take their locks NOWAIT, a conversation row updates, and the next-comment reads answer"
+echo "PASS while the migration is open (asserted after the last statement: in its transaction, holding its catalog lock, its role not yet visible), vote, comment, participant and conversation writes take their locks NOWAIT, a conversation row updates, and the next-comment reads answer"
+
+# ------------------------------------ as a migrating login without superuser
+# Production applies migrations as a login that is not a superuser. A GRANT
+# by a login that may not give the privilege only warns and grants nothing (a
+# REVOKE likewise), so here the chain through 000051, the up and the down are
+# applied by such a login (CREATEROLE, owner of its database, as the Rust
+# API's migrated-database tests apply the release), any warning fails, and
+# the role's privileges are compared with the expected list.
+psql_su -d postgres -c "DROP DATABASE l" >/dev/null
+psql_su -d postgres -c "DROP ROLE polis_narrative_api" >/dev/null
+psql_su -d postgres -c "CREATE ROLE t_migrator LOGIN CREATEROLE" >/dev/null
+psql_su -d postgres -c "CREATE DATABASE n OWNER t_migrator" >/dev/null
+# The chain's cluster roles exist from the apply above; a creator holds ADMIN
+# on what it creates, neither inheriting nor SET (PostgreSQL 16 and later), so
+# the login is given exactly that on each, and the chain's own grants decide
+# the rest, as on a first apply.
+for r in $(scalar postgres "SELECT rolname FROM pg_roles WHERE NOT rolcanlogin AND rolname NOT LIKE 'pg\_%' AND rolname<>'t_none' ORDER BY 1"); do
+  psql_su -d postgres -c "GRANT $r TO t_migrator WITH ADMIN TRUE, INHERIT FALSE, SET FALSE" >/dev/null
+done
+psql_mig() { docker exec -i "$CONTAINER" psql -X -q -v ON_ERROR_STOP=1 -U t_migrator "$@"; }
+while read -r f; do
+  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000052_*) continue;; esac
+  psql_mig -d n -f - < "$HERE/$f" >/dev/null 2>&1 || { psql_mig -d n -f - < "$HERE/$f" 2>&1 | tail -5; fail "chain file $f as the migrating login"; }
+done < "$HERE/release.txt"
+[ "$(scalar n "SELECT rolsuper::text||rolcreaterole::text FROM pg_roles WHERE rolname='t_migrator'")" = falsetrue ] || fail "the migrating login is a superuser or lacks CREATEROLE"
+echo "owners: $(scalar n "SELECT string_agg(c.relname||'='||pg_get_userbyid(c.relowner),', ' ORDER BY c.relname) FROM pg_class c WHERE c.oid IN ('public.conversations'::regclass,'public.delphi_entitlements'::regclass,'public.delphi_jobs'::regclass)")"
+DEFS_N="$(defs n)"; CATALOG_N="$(catalog n)"
+psql_mig -d n -f - < "$HERE/$UP" >/dev/null 2>"$WORK/up-mig.err" || { cat "$WORK/up-mig.err"; fail "the up as the migrating login"; }
+if grep -q WARNING "$WORK/up-mig.err"; then cat "$WORK/up-mig.err"; fail "the up warned as the migrating login (a GRANT that grants nothing)"; fi
+[ "$(scalar n "SELECT count(*) FROM pg_auth_members WHERE roleid='polis_narrative_api'::regrole AND member='t_migrator'::regrole AND admin_option")" = 1 ] || fail "the migrating login does not hold ADMIN on the role it created"
+GOT_PRIVS="$(privs n)"
+[ "$GOT_PRIVS" = "$EXPECTED_PRIVS" ] || { echo "$GOT_PRIVS"; fail "the role's privileges after the up as the migrating login"; }
+echo "PASS as a migrating login that is not a superuser (CREATEROLE, owner of its database): the up applies with no warning and the role holds exactly the expected privileges"
+psql_mig -d n -f - < "$HERE/$DOWN" >/dev/null 2>"$WORK/down-mig.err" || { cat "$WORK/down-mig.err"; fail "the down as the migrating login"; }
+if grep -q WARNING "$WORK/down-mig.err"; then cat "$WORK/down-mig.err"; fail "the down warned as the migrating login (a REVOKE that revokes nothing)"; fi
+[ "$(scalar n "SELECT count(*) FROM pg_roles WHERE rolname='polis_narrative_api'")" = 0 ] || fail "the down as the migrating login left the role"
+[ "$(defs n)" = "$DEFS_N" ] && [ "$(catalog n)" = "$CATALOG_N" ] || fail "the down as the migrating login: function definitions or catalog"
+echo "PASS the down, as the same login, applies with no warning, drops the role and restores the catalog and every function definition"
 echo "ALL CHECKS DONE"

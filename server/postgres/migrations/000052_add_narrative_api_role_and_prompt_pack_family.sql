@@ -20,14 +20,27 @@
 --                          job's status and the digest of its sealed output,
 --                          addressed by job id and checked against its
 --                          conversation. Not its configuration, cost, error
---                          or any other column.
+--                          or any other column. The grant spans every job of
+--                          every conversation (their ids, conversations and
+--                          statuses can be listed); the digest is a SHA-256
+--                          of a sealed manifest line and shows no content.
 --                        SELECT (zid, owner) of conversations: who owns the
 --                          conversation, by its primary key. No other column.
---                        SELECT on delphi_entitlements (000048): the Polis 2
---                          permission row of the caller.
+--                        SELECT (uid) of delphi_entitlements (000048):
+--                          whether the caller has a Polis 2 permission row.
+--                          Not who granted it, when, or its source.
 --                        EXECUTE pd_result_page (000031): the existing paged
 --                          read of served results, through which the routes
 --                          read a pack and a narrative by its job's scope.
+--                          PENDING RULING (pd_result_page read grant): the
+--                          function takes the family, the conversations and
+--                          the scope as arguments, so this grant reads every
+--                          served family of every conversation, not only the
+--                          narrative and prompt pack families. Whether it is
+--                          kept, replaced by a wrapper limited to those two
+--                          families, or dropped until the routes need it, is
+--                          not decided; test_000052.sh marks the checks that
+--                          change with the same words.
 --                      No grant on votes, comments, participants, users or
 --                      any other table; no write except through
 --                      pd_derived_admit. The login that uses the role (its
@@ -93,11 +106,12 @@ SET LOCAL ROLE polis_queue_owner;
 SET LOCAL search_path=pg_catalog,pg_temp;
 INSERT INTO public.delphi_result_catalog VALUES('Delphi_NarrativePromptPack','[["conversation_id", "S"], ["section", "S"]]'::jsonb);
 GRANT EXECUTE ON FUNCTION public.pd_derived_admit(text,text,uuid,integer,jsonb,text) TO polis_narrative_api;
+-- PENDING RULING (pd_result_page read grant): see the header.
 GRANT EXECUTE ON FUNCTION public.pd_result_page(text,integer[],text,text,jsonb,jsonb,text,jsonb,boolean,integer) TO polis_narrative_api;
 GRANT SELECT(env,job_id,zid,status,output_manifest_digest) ON public.delphi_jobs TO polis_narrative_api;
 -- The tables below belong to the migrating login, not to the queue's owner.
 RESET ROLE;
 GRANT USAGE ON SCHEMA public TO polis_narrative_api;
 GRANT SELECT(zid,owner) ON public.conversations TO polis_narrative_api;
-GRANT SELECT ON public.delphi_entitlements TO polis_narrative_api;
+GRANT SELECT(uid) ON public.delphi_entitlements TO polis_narrative_api;
 COMMIT;
