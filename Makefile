@@ -388,6 +388,10 @@ check-polis-routing-equation: ## Run the routing equation crate's checks
 check-polis-pca-kmeans: ## Run the vote matrix, PCA and k-means crate's checks
 	@bash ci/local/polis-pca-kmeans.sh
 
+.PHONY: check-polis-routing-draw
+check-polis-routing-draw: ## Run the routing draw crate's checks (the draw over given weights)
+	@bash ci/local/polis-routing-draw.sh
+
 .PHONY: check-polis-routing-plan
 check-polis-routing-plan: ## Run the routing plan crate's checks (the frames adapter)
 	@bash ci/local/polis-routing-plan.sh
