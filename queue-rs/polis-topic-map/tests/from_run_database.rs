@@ -56,8 +56,8 @@ impl Db {
     fn new() -> Self {
         Self::build(None)
     }
-    /// A database migrated by the release less every migration whose name
-    /// starts with `prefix` (the state just before it).
+    /// A database migrated by the release less the migration whose name
+    /// starts with `prefix` and every one after it (the state just before it).
     fn new_without(prefix: &str) -> Self {
         Self::build(Some(prefix))
     }
@@ -75,7 +75,7 @@ impl Db {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server/postgres/migrations");
         let mut release = polis_migrate::load(&root).unwrap();
         if let Some(prefix) = without {
-            release.migrations.retain(|m| !m.name.starts_with(prefix));
+            release.migrations.retain(|m| m.name.as_str() < prefix);
         }
         let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
         polis_migrate::apply(&mut runner, &release).unwrap();
@@ -459,6 +459,7 @@ fn two_namers_of_one_keyword_run_are_two_jobs_reading_its_stored_families() {
             ENV,
             job,
             zid,
+            names_of::SELECTION,
         )
     };
     let read_source = read(&source.job_id, 1424).unwrap();
@@ -831,7 +832,7 @@ mod derived_jobs {
     #[test]
     fn the_down_file_reverses_000050_only_while_no_derived_job_exists() {
         let down = file("down/000050_remove_derived_jobs.sql");
-        let with_job = Db::new();
+        let with_job = Db::new_without("000051");
         let src = source(&with_job);
         let mut ex = with_job.executor();
         job_of(&derived::admit(&mut ex, on, &request(&src.job_id, "t"), CODE).unwrap());
@@ -839,7 +840,7 @@ mod derived_jobs {
         assert!(format!("{err:?}").contains("derived jobs exist"), "{err:?}");
         assert_eq!(count(&with_job), 1);
 
-        let db = Db::new();
+        let db = Db::new_without("000051");
         db.admin().batch_execute(&down).unwrap();
         let gone: Option<String> = db
             .admin()
@@ -1588,7 +1589,7 @@ mod derived_worker {
                 .collect()
         };
         let before = defs(&Db::new_without("000050"));
-        let after = Db::new();
+        let after = Db::new_without("000051");
         let forward = defs(&after);
         after
             .admin()

@@ -168,12 +168,22 @@ def test_a_namer_is_exactly_model_prompt_and_thinking():
             topic_namer.parse_namer(bad)
 
 
-@pytest.mark.parametrize("selection", [None, "all_comments/1", "all_but_moderated_out/1"])
-def test_a_namer_under_any_other_comment_rule_is_refused(selection):
+@pytest.mark.parametrize("selection", ["participant_visible/1", "all_comments/1", "all_but_moderated_out/1"])
+def test_a_namer_is_accepted_under_each_of_the_three_comment_rules(selection):
+    topic_namer.check_selection(HAIKU, selection)
+    topic_namer.check_selection(None, selection)
+
+
+def test_the_namers_rules_are_the_selections_a_conversation_runs_under():
+    from polismath.selection import SELECTIONS
+    assert topic_namer.NAMER_SELECTIONS == tuple(SELECTIONS)
+
+
+@pytest.mark.parametrize("selection", [None, "all_comments/2", "participant_visible", "all", ""])
+def test_a_namer_under_an_unknown_comment_rule_or_none_is_refused(selection):
     with pytest.raises(topic_namer.NamerRefused):
         topic_namer.check_selection(HAIKU, selection)
     topic_namer.check_selection(None, selection)
-    topic_namer.check_selection(HAIKU, "participant_visible/1")
 
 
 # --- running the program ----------------------------------------------------
@@ -232,10 +242,36 @@ def test_a_program_that_fails_or_breaks_its_contract_is_namer_failed(stub, monke
 
 
 def test_a_name_too_long_is_namer_failed(stub, monkeypatch):
-    names = {"0_0": "x" * 51, "0_1": "b", "1_0": "c"}
+    names = {"0_0": "x" * 201, "0_1": "b", "1_0": "c"}
     (stub / "names.json").write_text(json.dumps(names))
     monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
     assert topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))["outcome"] == "namer_failed"
+
+
+def test_a_name_over_fifty_characters_is_kept_whole_and_counted(stub, monkeypatch):
+    long = "y" * 51
+    names = {"0_0": long, "0_1": "b", "1_0": "z" * 200}
+    (stub / "names.json").write_text(json.dumps(names))
+    monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
+    result = topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))
+    assert (result["outcome"], result["names"]["0_0"], result["long_names"]) == ("named", long, 2)
+    assert result["names"]["1_0"] == "z" * 200 and result["names"]["0_1"] == "b"
+    assert topic_namer.step_facts(result)["long_names"] == 2
+    assert topic_namer.record_of(result)["long_names"] == 2
+    assert result["warn"] == "contains_long_topic_names"
+    assert topic_namer.step_facts(result)["warn"] == "contains_long_topic_names"
+    assert topic_namer.record_of(result)["warn"] == "contains_long_topic_names"
+
+
+def test_short_names_add_no_count(stub, monkeypatch):
+    names = {"0_0": "y" * 50, "0_1": "b", "1_0": "c"}
+    (stub / "names.json").write_text(json.dumps(names))
+    monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
+    result = topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))
+    assert result["outcome"] == "named" and "long_names" not in result
+    assert "long_names" not in topic_namer.step_facts(result)
+    assert "warn" not in result and "warn" not in topic_namer.step_facts(result)
+    assert "warn" not in topic_namer.record_of(result)
 
 
 def test_a_program_that_does_not_finish_is_stopped(stub, monkeypatch):
@@ -576,9 +612,15 @@ def test_with_a_namer_the_pipeline_is_told_and_its_directory_is_removed(delphi_a
     assert not os.path.exists(namer_dir)
 
 
+@pytest.mark.parametrize("rule", ["all_comments/1", "all_but_moderated_out/1"])
+def test_a_namer_under_the_other_two_comment_rules_reaches_the_pipeline(delphi_app, tmp_path, rule):
+    done = run_delphi_with(delphi_app, f"--selection={rule}", f"--namer={HAIKU_ARG}")
+    assert done.returncode == 0, done.stdout + done.stderr
+    [argv] = [json.loads(line) for line in (tmp_path / "argv.log").read_text().splitlines()]
+    assert argv[3:6] == ["--name-topics", f"--selection={rule}", f"--namer={HAIKU_ARG}"]
+
+
 @pytest.mark.parametrize("extra", [
-    ("--selection=all_comments/1", f"--namer={HAIKU_ARG}"),
-    ("--selection=all_but_moderated_out/1", f"--namer={HAIKU_ARG}"),
     (f"--namer={HAIKU_ARG.replace('haiku', 'opus')}",),
 ])
 def test_a_namer_this_version_does_not_name_runs_nothing(delphi_app, tmp_path, extra):

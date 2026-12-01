@@ -516,6 +516,7 @@ pub fn run(ctx: Arc<Ctx>, claim: Claim, reply: Value) {
                 &claim.env,
                 &job,
                 admission.zid,
+                admission.config["selection"].as_str().unwrap_or_default(),
             )
             .map(Some),
         });

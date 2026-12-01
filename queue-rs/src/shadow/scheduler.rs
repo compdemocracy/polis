@@ -891,7 +891,11 @@ impl<'a> Scheduler<'a> {
     }
 
     /// Admit the next named run of the named list, or say why not, as
-    /// `admit_rules` answers. Every decision is read from Postgres in one
+    /// `admit_rules` answers. A named conversation's keyword runs under each
+    /// of the rules it runs under (`plan::naming_targets`: the comments
+    /// participants are shown, and each rule a list adds for it) are named,
+    /// each by its own named run in its rule's scope; the participant-shown
+    /// maps of every named conversation come first. Every decision is read from Postgres in one
     /// read-only transaction (`db::naming`), never from the state file or
     /// memory: a named run of the env not yet ended is taken up and watched
     /// (so at most one is in flight, whatever was lost); a conversation whose
@@ -912,10 +916,15 @@ impl<'a> Scheduler<'a> {
         let Some(zids) = self.named_zids(now) else {
             return Ok(None);
         };
+        // The rules each named conversation runs under: the lists' rules,
+        // as resolved for this cycle (none until resolved, so only the
+        // participant-shown runs are named until then).
+        let rules = self.rules(now).unwrap_or_default();
+        let targets = plan::naming_targets(&zids, &rules);
         let naming = plan::shadow_naming();
         let namer = plan::namer_word(&naming).map_err(anyhow::Error::msg)?;
         let bound = self.cfg.naming_run_max_micro_usd;
-        let (state, sources) = match self.db.naming(&zids, &namer, bound) {
+        let (state, sources) = match self.db.naming(&targets, &namer, bound) {
             Ok(read) => read,
             Err(_) => {
                 // Errors can contain SQL input: a closed reason only. Nothing
@@ -927,7 +936,7 @@ impl<'a> Scheduler<'a> {
         if let Some((zid, run)) = state.in_flight {
             log(
                 "taken_up",
-                json!({"job_id": run.job_id, "selection": plan::SELECTION, "set": Value::Null,
+                json!({"job_id": run.job_id, "selection": state.in_flight_selection, "set": Value::Null,
                        "comments": run.comments, "namer": namer}),
             );
             self.state.in_flight = Some(InFlight {
@@ -944,10 +953,12 @@ impl<'a> Scheduler<'a> {
         }
         for NamingSource {
             zid,
+            selection,
             source,
             named,
             asked,
             asks,
+            names_from,
         } in sources
         {
             let Some((source_job, source_config)) = source else {
@@ -957,7 +968,18 @@ impl<'a> Scheduler<'a> {
                 if self.named_passed.insert(source_job.clone()) {
                     log(
                         "already_named",
-                        json!({"job_id": source_job, "namer": namer}),
+                        json!({"job_id": source_job, "namer": namer, "selection": selection}),
+                    );
+                }
+                continue;
+            }
+            // The same comments are named under another rule: not paid twice.
+            if let Some((from, from_selection)) = names_from {
+                if self.named_passed.insert(source_job.clone()) {
+                    log(
+                        "names_shared",
+                        json!({"job_id": source_job, "namer": namer, "selection": selection,
+                               "names_from": from, "names_from_selection": from_selection}),
                     );
                 }
                 continue;
@@ -1032,7 +1054,7 @@ impl<'a> Scheduler<'a> {
                 "refused",
                 json!({"outcome": reply.get("outcome"), "comments": comments,
                        "set": Set::Benchmark, "twin_of": Value::Null,
-                       "selection": plan::SELECTION, "names_of": source_job}),
+                       "selection": request.config["selection"], "names_of": source_job}),
             );
             // Not asked again in this process.
             self.named_refused.insert(source_job);
@@ -1044,7 +1066,7 @@ impl<'a> Scheduler<'a> {
         log(
             "admitted",
             json!({"job_id": job_id, "outcome": outcome, "comments": comments,
-                   "selection": plan::SELECTION, "selected": shadow["selected"].as_i64(),
+                   "selection": request.config["selection"], "selected": shadow["selected"].as_i64(),
                    "size_class": plan::size_class(comments), "digest": digest,
                    "twin_of": Value::Null, "set": Set::Benchmark, "names_of": source_job,
                    "namer": shadow["namer"],

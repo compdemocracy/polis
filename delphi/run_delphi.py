@@ -198,7 +198,7 @@ def main():
     from polismath.selection import SELECTIONS
     parser.add_argument('--selection', choices=SELECTIONS, default=None, help='Embed every comment and lay out, cluster and name only those this selection keeps (the Delphi shadow passes participant_visible/1). Absent, the run is what it was.')
 
-    parser.add_argument('--namer', default=None, help='Name the topics with a model (umap_narrative/topic_namer.py): a JSON object of model, prompt and thinking. Only with --selection=participant_visible/1. Absent, the run is what it was.')
+    parser.add_argument('--namer', default=None, help='Name the topics with a model (umap_narrative/topic_namer.py): a JSON object of model, prompt and thinking. Only with a --selection (participant_visible/1, all_comments/1 or all_but_moderated_out/1). Absent, the run is what it was.')
 
     args = parser.parse_args()
 

@@ -51,6 +51,8 @@ const EXECUTOR_RPCS = [
   "pq_reap(text,uuid,integer,text)",
   // 000024: the class depth read the capacity line is made of.
   "pq_class_depth(text,text)",
+  // 000051: the claim by a list of computed job kinds.
+  "pq_claim(text,smallint,uuid,uuid,integer,text,text[])",
 ];
 
 let pool: Pool;
@@ -68,7 +70,7 @@ async function one<T>(text: string, values?: unknown[]): Promise<T> {
   return Object.values(result.rows[0] ?? {})[0] as T;
 }
 
-describe("the Delphi job table (000023) with large class (000024), graph stages (000027) and the derived stage (000050)", () => {
+describe("the Delphi job table (000023) with large class (000024), graph stages (000027), the derived stage (000050) and the computed stage (000051)", () => {
   it("records contract polis-queue/5 in the queue's install row", async () => {
     expect(
       await one<string>(
@@ -103,14 +105,14 @@ describe("the Delphi job table (000023) with large class (000024), graph stages 
     },
   );
 
-  it("admits exactly noop, both daemon stages, rebuild, the graph stages and the derived stage, and holds no job of any", async () => {
+  it("admits exactly noop, both daemon stages, rebuild, the graph stages, the derived stage and the computed stage, and holds no job of any", async () => {
     expect(
       await one<string>(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint " +
           "WHERE conrelid = 'public.polis_queue_jobs'::regclass AND conname = 'polis_queue_jobs_stage_check'",
       ),
     ).toBe(
-      "CHECK ((stage = ANY (ARRAY['noop'::text, 'delphi_full_pipeline'::text, 'delphi_narrative'::text, 'math_rebuild'::text, 'graph_embed'::text, 'graph_cluster'::text, 'graph_topics'::text, 'graph_narrative'::text, 'delphi_derived'::text]))) NOT VALID",
+      "CHECK ((stage = ANY (ARRAY['noop'::text, 'delphi_full_pipeline'::text, 'delphi_narrative'::text, 'math_rebuild'::text, 'graph_embed'::text, 'graph_cluster'::text, 'graph_topics'::text, 'graph_narrative'::text, 'delphi_derived'::text, 'math_compute'::text]))) NOT VALID",
     );
     expect(
       await one<number>(
@@ -119,14 +121,14 @@ describe("the Delphi job table (000023) with large class (000024), graph stages 
     ).toBe(0);
   });
 
-  it("admits exactly noop, delphi, large and derived, with large required for rebuild and optional for graph clustering, and derived exactly for the derived stage", async () => {
+  it("admits exactly noop, delphi, large, derived and math_compute, with large required for rebuild and optional for graph clustering, derived exactly for the derived stage and math_compute exactly for the computed stage", async () => {
     expect(
       await one<string>(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint " +
           "WHERE conrelid = 'public.polis_queue_jobs'::regclass AND conname = 'polis_queue_jobs_worker_class_check'",
       ),
     ).toBe(
-      "CHECK ((worker_class = ANY (ARRAY['noop'::text, 'delphi'::text, 'large'::text, 'derived'::text]))) NOT VALID",
+      "CHECK ((worker_class = ANY (ARRAY['noop'::text, 'delphi'::text, 'large'::text, 'derived'::text, 'math_compute'::text]))) NOT VALID",
     );
     expect(
       await one<string>(
@@ -143,6 +145,14 @@ describe("the Delphi job table (000023) with large class (000024), graph stages 
       ),
     ).toBe(
       "CHECK (((stage = 'delphi_derived'::text) = (worker_class = 'derived'::text))) NOT VALID",
+    );
+    expect(
+      await one<string>(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint " +
+          "WHERE conrelid = 'public.polis_queue_jobs'::regclass AND conname = 'pq_stage_math_compute'",
+      ),
+    ).toBe(
+      "CHECK (((stage = 'math_compute'::text) = (worker_class = 'math_compute'::text))) NOT VALID",
     );
   });
 

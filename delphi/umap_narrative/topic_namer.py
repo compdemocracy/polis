@@ -27,9 +27,14 @@ With it, the naming step does not use the older per-topic provider path
    and is never retried here. A failure to create, write, read or remove the
    step's own files is such a failure (``scratch_unavailable``).
 
-Only the participants' comment rule (``participant_visible/1``) is named in
-this version: a namer with any other selection is refused before the run
-starts, so no comment a moderator removed is ever sent.
+A namer is named under the three comment rules a conversation runs under
+(``participant_visible/1``, ``all_comments/1``, ``all_but_moderated_out/1``,
+``polismath.selection.SELECTIONS``): the comments whose text is sent are the
+ones the run's rule lays out and clusters, so under ``all_comments/1`` that
+includes comments a moderator removed. A namer with any other selection, or
+none, is refused before the run starts. The job child passes a namer under
+the two rules other than ``participant_visible/1`` only for a run that names
+another run's topics under the same rule.
 
 The program, its file shapes and its exit status are described in
 ``queue-rs/polis-topic-names``. This module holds no state between runs:
@@ -90,8 +95,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-# The one comment rule version 1 names.
-NAMER_SELECTION = "participant_visible/1"
+# The comment rules a namer is named under: the three a conversation runs
+# under, as polismath.selection.SELECTIONS lists them.
+NAMER_SELECTIONS = ("participant_visible/1", "all_comments/1", "all_but_moderated_out/1")
 MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5")
 PROMPTS = ("polis-topic-names/1",)
 THINKING = ("default", "off")
@@ -116,7 +122,12 @@ WAIT_SECONDS = 900
 
 KEYWORDS = 5
 SAMPLES = 3
-NAME_MAX = 50
+# The program's own bound on a name (polis-topic-names, check.rs
+# MAX_NAME_CHARS); a name longer than LONG_NAME is kept and counted.
+NAME_MAX = 200
+LONG_NAME = 50
+# The warning a named run carries beside long_names (check.rs LONG_NAMES_WARNING).
+LONG_NAMES_WARNING = "contains_long_topic_names"
 REASON_MAX = 200
 
 # The step's two scratch files, in its directory.
@@ -193,9 +204,9 @@ def exit_on_sigterm() -> None:
 
 
 def check_selection(namer: Optional[Dict[str, str]], selection: Optional[str]) -> None:
-    """Refuse a namer under any comment rule but the participants' own."""
-    if namer is not None and selection != NAMER_SELECTION:
-        raise NamerRefused(f"a namer is named only for the selection {NAMER_SELECTION}, not {selection!r}")
+    """Refuse a namer under a comment rule outside the three, or under none."""
+    if namer is not None and selection not in NAMER_SELECTIONS:
+        raise NamerRefused(f"a namer is named only for the selections {', '.join(NAMER_SELECTIONS)}, not {selection!r}")
 
 
 def build_hierarchy(layer_data, cluster_layers, comment_texts: Sequence[str], document_map) -> Dict[str, Any]:
@@ -246,7 +257,7 @@ def _short(text: Any) -> str:
 def _result(namer, outcome, reason=None, names=None, record=None) -> Dict[str, Any]:
     record = record or {}
     tokens_in, tokens_out, dollars = (record.get(k) for k in ("tokens_in", "tokens_out", "dollars"))
-    return {
+    result = {
         "schema": RECORD_SCHEMA,
         "namer": dict(namer),
         "outcome": outcome,
@@ -256,6 +267,13 @@ def _result(namer, outcome, reason=None, names=None, record=None) -> Dict[str, A
         "tokens_out": tokens_out if isinstance(tokens_out, int) and not isinstance(tokens_out, bool) else None,
         "dollars": dollars if isinstance(dollars, (int, float)) and not isinstance(dollars, bool) else None,
     }
+    # Named only, and only when there is one: names over LONG_NAME characters,
+    # counted here from the names themselves (never taken from the file).
+    long_names = sum(1 for n in result["names"].values() if len(n) > LONG_NAME)
+    if long_names:
+        result["long_names"] = long_names
+        result["warn"] = LONG_NAMES_WARNING
+    return result
 
 
 def _outcome_word(word: Any) -> bool:
@@ -266,7 +284,8 @@ def _outcome_word(word: Any) -> bool:
 def read_names(path: str, hierarchy: Dict[str, Any], namer: Dict[str, str]) -> Dict[str, Any]:
     """The program's ``names.json``, believed only as far as its contract:
     the schema, a known outcome word, and when named, a name for exactly the
-    hierarchy's ids, each a non-empty string of at most 50 characters."""
+    hierarchy's ids, each a non-empty string of at most NAME_MAX (200)
+    characters. A name over LONG_NAME (50) is kept and counted (``long_names``)."""
     try:
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
@@ -390,6 +409,11 @@ def step_facts(result: Dict[str, Any]) -> Dict[str, Any]:
     # exactly today's facts. ``provider`` above is the program, as before.
     if namer.get("provider", DEFAULT_PROVIDER) != DEFAULT_PROVIDER:
         facts["namer_provider"] = namer["provider"]
+    # Names kept over LONG_NAME characters, only when there is one: a run
+    # whose names are all short records exactly today's facts.
+    if result.get("long_names"):
+        facts["long_names"] = result["long_names"]
+        facts["warn"] = LONG_NAMES_WARNING
     return facts
 
 

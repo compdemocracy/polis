@@ -286,9 +286,14 @@ pub fn selection(adm: &Admission) -> Result<Option<&'static str>> {
     }
 }
 
-/// The one comment rule a namer is named for in this version: its layout
-/// holds only comments participants are shown, so no moderated-out comment's
-/// text is ever sent to a model.
+/// The comment rule any namer may be named for: its layout holds only
+/// comments participants are shown. A namer under either other rule a
+/// conversation runs under (`names_of::SELECTIONS`: every comment, every
+/// comment but the moderated-out ones) is accepted only for a run that names
+/// another run's topics (`config.names_of`), whose source `names_of::plan`
+/// requires to be under the same rule; so the text a model is sent under
+/// those rules is the text of a run the shadow already laid out and
+/// clustered for that rule, and of no other.
 pub const NAMER_SELECTION: &str = "participant_visible/1";
 /// The namers this version knows (`polis-topic-names`'s price table and
 /// prompt versions).
@@ -327,7 +332,8 @@ pub fn namer_provider(
 /// with no `provider`, or `anthropic`, is today's argument. A namer is
 /// refused before a child starts when its provider, model, prompt or
 /// thinking is unknown, when it carries any other key, or when the run's
-/// selection is not `participant_visible/1`.
+/// selection is not `participant_visible/1` and the run is not a named run
+/// of a source (`config.names_of`) under one of `names_of::SELECTIONS`.
 pub fn namer(adm: &Admission) -> Result<Option<String>> {
     let naming = match adm.config.get("naming") {
         None | Some(Value::Null) => return Ok(None),
@@ -359,7 +365,14 @@ pub fn namer(adm: &Admission) -> Result<Option<String>> {
     let model = field("model", &NAMER_MODELS, "naming_unknown_model")?;
     let prompt = field("prompt", &NAMER_PROMPTS, "naming_unknown_prompt")?;
     let thinking = field("thinking", &NAMER_THINKING, "naming_unknown_thinking")?;
-    if selection(adm)? != Some(NAMER_SELECTION) {
+    let named_for = match selection(adm)? {
+        Some(rule) if rule == NAMER_SELECTION => true,
+        Some(rule) if super::names_of::SELECTIONS.contains(&rule) => {
+            matches!(super::names_of::source(&adm.config), Ok(Some(_)))
+        }
+        _ => false,
+    };
+    if !named_for {
         bail!("naming_selection_not_named");
     }
     // Every value is one of the closed words above: no escaping is needed.
@@ -1042,8 +1055,9 @@ mod tests {
     }
 
     /// An unknown model, prompt, thinking or key, a namer that is not an
-    /// object, and a namer under any comment rule but the participants' own
-    /// start no child.
+    /// object, a namer under no comment rule, and a namer under every comment
+    /// or every comment but the moderated-out ones that is not a named run of
+    /// a source start no child.
     #[test]
     fn a_namer_this_version_does_not_name_starts_no_child() {
         let app = Path::new("/app");
@@ -1128,6 +1142,54 @@ mod tests {
             assert_eq!(err.as_deref(), Some(word));
             assert!(command_args(app, &claim("delphi_full_pipeline"), &adm, "run").is_err());
         }
+    }
+
+    /// A named run of a source (`config.names_of`) under any of the three
+    /// comment rules is given its namer; under a rule outside the three, or
+    /// with a `names_of` that is not a job, it starts no child.
+    #[test]
+    fn a_named_run_of_a_source_is_named_under_each_of_the_three_rules() -> Result<()> {
+        let app = Path::new("/app");
+        let sonnet = json!({"by": "model", "provider": "bedrock", "model": "claude-sonnet-5-5",
+            "prompt": "polis-topic-names/1", "thinking": "default"});
+        let with_source = |selection: Value, names_of: Value| {
+            let mut adm = shadow_with(selection, Some(sonnet.clone()));
+            adm.config["names_of"] = names_of;
+            adm
+        };
+        let job = json!("0e8a7c1e-1111-4222-8333-444455557777");
+        for rule in super::super::names_of::SELECTIONS {
+            let adm = with_source(json!(rule), job.clone());
+            let (_, args) = command_args(app, &claim("delphi_full_pipeline"), &adm, "run")?;
+            assert_eq!(
+                args[3..],
+                [
+                    format!("--selection={rule}"),
+                    r#"--namer={"provider":"bedrock","model":"claude-sonnet-5-5","prompt":"polis-topic-names/1","thinking":"default"}"#
+                        .to_owned(),
+                ]
+            );
+        }
+        for (selection, names_of, word) in [
+            (json!("all_comments/2"), job.clone(), "selection_unknown"),
+            (Value::Null, job.clone(), "naming_selection_not_named"),
+            (
+                json!("all_comments/1"),
+                json!("not-a-job"),
+                "naming_selection_not_named",
+            ),
+            (
+                json!("all_but_moderated_out/1"),
+                Value::Null,
+                "naming_selection_not_named",
+            ),
+        ] {
+            let adm = with_source(selection, names_of);
+            let err = namer(&adm).err().map(|e| e.to_string());
+            assert_eq!(err.as_deref(), Some(word));
+            assert!(command_args(app, &claim("delphi_full_pipeline"), &adm, "run").is_err());
+        }
+        Ok(())
     }
 
     fn math_config() -> Value {

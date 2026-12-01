@@ -197,13 +197,63 @@ fn two_names_alike_in_one_layer_are_repeated_names() {
 }
 
 #[test]
-fn a_name_over_fifty_characters_or_empty_is_bad_length() {
+fn a_name_over_two_hundred_characters_or_empty_is_bad_length() {
     let h = hierarchy("vtaiwan");
-    for long in ["計".repeat(51), "**".to_string()] {
+    for long in ["計".repeat(201), "**".to_string()] {
         let text = vtaiwan_text_with(|items| items[0].1 = long.clone());
         let (file, _) = run(&h, vec![Reply::ok(message(&text, "end_turn"))]);
         assert_eq!(file.outcome, "bad_length", "{:?}", file.reason);
     }
+}
+
+/// One name longer than 50 characters, every other name fine: the reply is
+/// named, and the long name is kept as the model wrote it (after cleaning,
+/// here the asterisks), whole, and counted in the record.
+#[test]
+fn a_name_over_fifty_characters_is_named_and_kept_whole() {
+    let h = hierarchy("vtaiwan");
+    let mut id = String::new();
+    let mut long = String::new();
+    let text = vtaiwan_text_with(|items| {
+        id = items[0].0.clone();
+        long = format!("{}{}", items[0].1, "計".repeat(60));
+        items[0].1 = format!("**{long}**");
+    });
+    assert!(long.chars().count() > 60);
+    let (file, calls) = run(&h, vec![Reply::ok(message(&text, "end_turn"))]);
+    assert_eq!(
+        (file.outcome.as_str(), calls),
+        ("named", 1),
+        "{:?}",
+        file.reason
+    );
+    assert_eq!(file.names[&id], long);
+    assert_eq!(file.record.long_names, 1);
+    assert!(file.to_json().contains("\"long_names\": 1"));
+    assert_eq!(file.record.warn, Some("contains_long_topic_names"));
+    assert!(
+        file.to_json()
+            .contains("\"warn\": \"contains_long_topic_names\"")
+    );
+    // At the bound: named; one past it: bad_length (the test above).
+    let text = vtaiwan_text_with(|items| items[0].1 = "計".repeat(200));
+    let (file, _) = run(&h, vec![Reply::ok(message(&text, "end_turn"))]);
+    assert_eq!(file.outcome, "named", "{:?}", file.reason);
+    assert_eq!(file.record.long_names, 1);
+}
+
+/// Names of 50 characters or fewer are not counted, and the file does not
+/// name the count.
+#[test]
+fn short_names_are_not_counted() {
+    let h = hierarchy("vtaiwan");
+    let text = vtaiwan_text_with(|items| items[0].1 = "計".repeat(50));
+    let (file, _) = run(&h, vec![Reply::ok(message(&text, "end_turn"))]);
+    assert_eq!(file.outcome, "named", "{:?}", file.reason);
+    assert_eq!(file.record.long_names, 0);
+    assert!(!file.to_json().contains("long_names"));
+    assert_eq!(file.record.warn, None);
+    assert!(!file.to_json().contains("\"warn\""));
 }
 
 #[test]
