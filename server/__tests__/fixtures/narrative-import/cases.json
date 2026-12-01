@@ -1,0 +1,1860 @@
+{
+  "about": "External agent narrative import v1: bodies that Node's validator (server/src/routes/delphi/narrativeContract.ts) and the Rust contract (queue-rs/polis-contracts/src/delphi_narrative_exchange.rs) must both accept or both refuse. A case is the base body with `set` ([path, value] pairs) and `delete` (a path) applied, a whole `body`, or `raw` JSON text. In values, {\"$repeat\": s, \"times\": n} is s repeated n times and {\"$fill\": v, \"times\": n} is an array of n copies of v. `rust_stricter`: accepted by Node, refused by Rust. `results_checks`: a body against the exported sections. `digest_cases`: the SHA-256 of a value's canonical JSON.",
+  "base": {
+    "schema_version": 1,
+    "conversation_id": "demo",
+    "report_id": "rdemo",
+    "export_id": "external_00000000-0000-4000-8000-000000000000",
+    "input_digest": "abababababababababababababababababababababababababababababababab",
+    "section": "group_informed_consensus",
+    "model": "example-model 1.0",
+    "results": [
+      {
+        "section": "group_informed_consensus",
+        "report_data": {
+          "id": "gic",
+          "title": "What holds",
+          "paragraphs": [
+            {
+              "id": "p1",
+              "title": "Common ground",
+              "sentences": [
+                {
+                  "clauses": [
+                    {
+                      "text": "Most people agree.",
+                      "citations": [
+                        1,
+                        2
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "accepted": [
+    {
+      "name": "the base body"
+    },
+    {
+      "name": "section null (a whole-report import)",
+      "set": [
+        [
+          [
+            "section"
+          ],
+          null
+        ]
+      ]
+    },
+    {
+      "name": "every character the model rule allows",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          "Vendor/model_name-2 1.5:beta.x"
+        ]
+      ]
+    },
+    {
+      "name": "model at 100 characters",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          {
+            "$repeat": "m",
+            "times": 100
+          }
+        ]
+      ]
+    },
+    {
+      "name": "conversation_id at 100 characters",
+      "set": [
+        [
+          [
+            "conversation_id"
+          ],
+          {
+            "$repeat": "A1",
+            "times": 50
+          }
+        ]
+      ]
+    },
+    {
+      "name": "report_id at 100 characters",
+      "set": [
+        [
+          [
+            "report_id"
+          ],
+          {
+            "$repeat": "r",
+            "times": 100
+          }
+        ]
+      ]
+    },
+    {
+      "name": "section at 300 characters",
+      "set": [
+        [
+          [
+            "section"
+          ],
+          {
+            "$repeat": "a_-",
+            "times": 100
+          }
+        ],
+        [
+          [
+            "results",
+            0,
+            "section"
+          ],
+          {
+            "$repeat": "Z",
+            "times": 300
+          }
+        ]
+      ]
+    },
+    {
+      "name": "99 results",
+      "set": [
+        [
+          [
+            "results"
+          ],
+          {
+            "$fill": {
+              "section": "s",
+              "report_data": {
+                "id": "d",
+                "title": "t",
+                "paragraphs": [
+                  {
+                    "id": "p",
+                    "title": "t",
+                    "sentences": [
+                      {
+                        "clauses": [
+                          {
+                            "text": "a",
+                            "citations": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "times": 99
+          }
+        ]
+      ]
+    },
+    {
+      "name": "20 paragraphs",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs"
+          ],
+          {
+            "$fill": {
+              "id": "p",
+              "title": "t",
+              "sentences": [
+                {
+                  "clauses": [
+                    {
+                      "text": "a",
+                      "citations": []
+                    }
+                  ]
+                }
+              ]
+            },
+            "times": 20
+          }
+        ]
+      ]
+    },
+    {
+      "name": "30 sentences",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences"
+          ],
+          {
+            "$fill": {
+              "clauses": [
+                {
+                  "text": "a",
+                  "citations": []
+                }
+              ]
+            },
+            "times": 30
+          }
+        ]
+      ]
+    },
+    {
+      "name": "30 clauses",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses"
+          ],
+          {
+            "$fill": {
+              "text": "a",
+              "citations": []
+            },
+            "times": 30
+          }
+        ]
+      ]
+    },
+    {
+      "name": "100 citations",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          {
+            "$fill": 7,
+            "times": 100
+          }
+        ]
+      ]
+    },
+    {
+      "name": "no citations",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          []
+        ]
+      ]
+    },
+    {
+      "name": "citations at 0 and 2147483647",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          [
+            0,
+            2147483647
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "clause text at 4000 characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "text"
+          ],
+          {
+            "$repeat": "x",
+            "times": 4000
+          }
+        ]
+      ]
+    },
+    {
+      "name": "document title at 500 characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "title"
+          ],
+          {
+            "$repeat": "t",
+            "times": 500
+          }
+        ]
+      ]
+    },
+    {
+      "name": "document id at 100 characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "id"
+          ],
+          {
+            "$repeat": "i",
+            "times": 100
+          }
+        ]
+      ]
+    },
+    {
+      "name": "paragraph title of 250 astral characters (500 UTF-16 units)",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "title"
+          ],
+          {
+            "$repeat": "😀",
+            "times": 250
+          }
+        ]
+      ]
+    },
+    {
+      "name": "clause text with any characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "text"
+          ],
+          "Ünïcode — “quotes” \n\ttab \u0001 😀 </comment>"
+        ]
+      ]
+    },
+    {
+      "name": "99 results of two 4000-character clauses (under 1 MiB)",
+      "set": [
+        [
+          [
+            "results"
+          ],
+          {
+            "$fill": {
+              "section": "s",
+              "report_data": {
+                "id": "d",
+                "title": "t",
+                "paragraphs": [
+                  {
+                    "id": "p",
+                    "title": "t",
+                    "sentences": [
+                      {
+                        "clauses": {
+                          "$fill": {
+                            "text": {
+                              "$repeat": "y",
+                              "times": 4000
+                            },
+                            "citations": []
+                          },
+                          "times": 2
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "times": 99
+          }
+        ]
+      ]
+    },
+    {
+      "name": "schema_version written 1.0",
+      "raw": "{\"schema_version\":1.0,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1,2]}]}]}]}}]}"
+    },
+    {
+      "name": "a citation written 1e0",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1e0,2]}]}]}]}}]}"
+    },
+    {
+      "name": "a citation written 2.0",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1,2.0]}]}]}]}}]}"
+    },
+    {
+      "name": "a citation written -0",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[-0,2]}]}]}]}}]}"
+    }
+  ],
+  "refused": [
+    {
+      "name": "missing schema_version",
+      "delete": [
+        "schema_version"
+      ]
+    },
+    {
+      "name": "missing conversation_id",
+      "delete": [
+        "conversation_id"
+      ]
+    },
+    {
+      "name": "missing report_id",
+      "delete": [
+        "report_id"
+      ]
+    },
+    {
+      "name": "missing export_id",
+      "delete": [
+        "export_id"
+      ]
+    },
+    {
+      "name": "missing input_digest",
+      "delete": [
+        "input_digest"
+      ]
+    },
+    {
+      "name": "missing section",
+      "delete": [
+        "section"
+      ]
+    },
+    {
+      "name": "missing model",
+      "delete": [
+        "model"
+      ]
+    },
+    {
+      "name": "missing results",
+      "delete": [
+        "results"
+      ]
+    },
+    {
+      "name": "missing results[].section",
+      "delete": [
+        "results",
+        0,
+        "section"
+      ]
+    },
+    {
+      "name": "missing report_data",
+      "delete": [
+        "results",
+        0,
+        "report_data"
+      ]
+    },
+    {
+      "name": "missing document id",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "id"
+      ]
+    },
+    {
+      "name": "missing document title",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "title"
+      ]
+    },
+    {
+      "name": "missing paragraphs",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs"
+      ]
+    },
+    {
+      "name": "missing paragraph id",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs",
+        0,
+        "id"
+      ]
+    },
+    {
+      "name": "missing paragraph title",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs",
+        0,
+        "title"
+      ]
+    },
+    {
+      "name": "missing sentences",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs",
+        0,
+        "sentences"
+      ]
+    },
+    {
+      "name": "missing clauses",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs",
+        0,
+        "sentences",
+        0,
+        "clauses"
+      ]
+    },
+    {
+      "name": "missing clause text",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs",
+        0,
+        "sentences",
+        0,
+        "clauses",
+        0,
+        "text"
+      ]
+    },
+    {
+      "name": "missing citations",
+      "delete": [
+        "results",
+        0,
+        "report_data",
+        "paragraphs",
+        0,
+        "sentences",
+        0,
+        "clauses",
+        0,
+        "citations"
+      ]
+    },
+    {
+      "name": "unknown top-level field",
+      "set": [
+        [
+          [
+            "runner"
+          ],
+          "me"
+        ]
+      ]
+    },
+    {
+      "name": "unknown result field",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "extra"
+          ],
+          1
+        ]
+      ]
+    },
+    {
+      "name": "unknown document field",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "extra"
+          ],
+          1
+        ]
+      ]
+    },
+    {
+      "name": "unknown paragraph field",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "extra"
+          ],
+          1
+        ]
+      ]
+    },
+    {
+      "name": "unknown sentence field",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "extra"
+          ],
+          1
+        ]
+      ]
+    },
+    {
+      "name": "unknown clause field",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "extra"
+          ],
+          1
+        ]
+      ]
+    },
+    {
+      "name": "a __proto__ key",
+      "raw": "{\"__proto__\":{},\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1,2]}]}]}]}}]}"
+    },
+    {
+      "name": "schema_version 2",
+      "set": [
+        [
+          [
+            "schema_version"
+          ],
+          2
+        ]
+      ]
+    },
+    {
+      "name": "schema_version 0",
+      "set": [
+        [
+          [
+            "schema_version"
+          ],
+          0
+        ]
+      ]
+    },
+    {
+      "name": "schema_version as text",
+      "set": [
+        [
+          [
+            "schema_version"
+          ],
+          "1"
+        ]
+      ]
+    },
+    {
+      "name": "empty conversation_id",
+      "set": [
+        [
+          [
+            "conversation_id"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "conversation_id at 101 characters",
+      "set": [
+        [
+          [
+            "conversation_id"
+          ],
+          {
+            "$repeat": "a",
+            "times": 101
+          }
+        ]
+      ]
+    },
+    {
+      "name": "conversation_id with a hyphen",
+      "set": [
+        [
+          [
+            "conversation_id"
+          ],
+          "abc-1"
+        ]
+      ]
+    },
+    {
+      "name": "report_id with a space",
+      "set": [
+        [
+          [
+            "report_id"
+          ],
+          "r demo"
+        ]
+      ]
+    },
+    {
+      "name": "report_id a number",
+      "set": [
+        [
+          [
+            "report_id"
+          ],
+          12
+        ]
+      ]
+    },
+    {
+      "name": "export_id without its prefix",
+      "set": [
+        [
+          [
+            "export_id"
+          ],
+          "00000000-0000-4000-8000-000000000000"
+        ]
+      ]
+    },
+    {
+      "name": "export_id in upper case",
+      "set": [
+        [
+          [
+            "export_id"
+          ],
+          "external_00000000-0000-4000-8000-00000000000A"
+        ]
+      ]
+    },
+    {
+      "name": "export_id not a version 4 uuid",
+      "set": [
+        [
+          [
+            "export_id"
+          ],
+          "external_00000000-0000-1000-8000-000000000000"
+        ]
+      ]
+    },
+    {
+      "name": "export_id of another variant",
+      "set": [
+        [
+          [
+            "export_id"
+          ],
+          "external_00000000-0000-4000-c000-000000000000"
+        ]
+      ]
+    },
+    {
+      "name": "export_id one character long",
+      "set": [
+        [
+          [
+            "export_id"
+          ],
+          "external_00000000-0000-4000-8000-0000000000000"
+        ]
+      ]
+    },
+    {
+      "name": "input_digest in upper case",
+      "set": [
+        [
+          [
+            "input_digest"
+          ],
+          "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
+        ]
+      ]
+    },
+    {
+      "name": "input_digest at 63 characters",
+      "set": [
+        [
+          [
+            "input_digest"
+          ],
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      ]
+    },
+    {
+      "name": "empty section",
+      "set": [
+        [
+          [
+            "section"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "section with a hash (a topic key)",
+      "set": [
+        [
+          [
+            "section"
+          ],
+          "job#0#1"
+        ]
+      ]
+    },
+    {
+      "name": "section at 301 characters",
+      "set": [
+        [
+          [
+            "section"
+          ],
+          {
+            "$repeat": "a",
+            "times": 301
+          }
+        ]
+      ]
+    },
+    {
+      "name": "section a number",
+      "set": [
+        [
+          [
+            "section"
+          ],
+          5
+        ]
+      ]
+    },
+    {
+      "name": "result section empty",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "section"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "result section null",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "section"
+          ],
+          null
+        ]
+      ]
+    },
+    {
+      "name": "empty model",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "model starting with a space",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          " model"
+        ]
+      ]
+    },
+    {
+      "name": "model starting with a hyphen",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          "-model"
+        ]
+      ]
+    },
+    {
+      "name": "model at 101 characters",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          {
+            "$repeat": "m",
+            "times": 101
+          }
+        ]
+      ]
+    },
+    {
+      "name": "model with an exclamation mark",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          "model!"
+        ]
+      ]
+    },
+    {
+      "name": "model with a newline",
+      "set": [
+        [
+          [
+            "model"
+          ],
+          "model\n"
+        ]
+      ]
+    },
+    {
+      "name": "no results",
+      "set": [
+        [
+          [
+            "results"
+          ],
+          []
+        ]
+      ]
+    },
+    {
+      "name": "100 results",
+      "set": [
+        [
+          [
+            "results"
+          ],
+          {
+            "$fill": {
+              "section": "s",
+              "report_data": {
+                "id": "d",
+                "title": "t",
+                "paragraphs": [
+                  {
+                    "id": "p",
+                    "title": "t",
+                    "sentences": [
+                      {
+                        "clauses": [
+                          {
+                            "text": "a",
+                            "citations": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "times": 100
+          }
+        ]
+      ]
+    },
+    {
+      "name": "results an object",
+      "set": [
+        [
+          [
+            "results"
+          ],
+          {}
+        ]
+      ]
+    },
+    {
+      "name": "no paragraphs",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs"
+          ],
+          []
+        ]
+      ]
+    },
+    {
+      "name": "21 paragraphs",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs"
+          ],
+          {
+            "$fill": {
+              "id": "p",
+              "title": "t",
+              "sentences": [
+                {
+                  "clauses": [
+                    {
+                      "text": "a",
+                      "citations": []
+                    }
+                  ]
+                }
+              ]
+            },
+            "times": 21
+          }
+        ]
+      ]
+    },
+    {
+      "name": "no sentences",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences"
+          ],
+          []
+        ]
+      ]
+    },
+    {
+      "name": "31 sentences",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences"
+          ],
+          {
+            "$fill": {
+              "clauses": [
+                {
+                  "text": "a",
+                  "citations": []
+                }
+              ]
+            },
+            "times": 31
+          }
+        ]
+      ]
+    },
+    {
+      "name": "no clauses",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses"
+          ],
+          []
+        ]
+      ]
+    },
+    {
+      "name": "31 clauses",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses"
+          ],
+          {
+            "$fill": {
+              "text": "a",
+              "citations": []
+            },
+            "times": 31
+          }
+        ]
+      ]
+    },
+    {
+      "name": "101 citations",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          {
+            "$fill": 7,
+            "times": 101
+          }
+        ]
+      ]
+    },
+    {
+      "name": "empty clause text",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "text"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "clause text at 4001 characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "text"
+          ],
+          {
+            "$repeat": "x",
+            "times": 4001
+          }
+        ]
+      ]
+    },
+    {
+      "name": "empty document title",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "title"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "document title at 501 characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "title"
+          ],
+          {
+            "$repeat": "t",
+            "times": 501
+          }
+        ]
+      ]
+    },
+    {
+      "name": "paragraph title of 251 astral characters (502 UTF-16 units)",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "title"
+          ],
+          {
+            "$repeat": "😀",
+            "times": 251
+          }
+        ]
+      ]
+    },
+    {
+      "name": "empty document id",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "id"
+          ],
+          ""
+        ]
+      ]
+    },
+    {
+      "name": "paragraph id at 101 characters",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "id"
+          ],
+          {
+            "$repeat": "i",
+            "times": 101
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a negative citation",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          [
+            -1
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a citation past 2147483647",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          [
+            2147483648
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a citation as text",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          [
+            "1"
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a null citation",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0,
+            "citations"
+          ],
+          [
+            null
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a fractional citation",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1.5,2]}]}]}]}}]}"
+    },
+    {
+      "name": "a citation too large for a double",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1e400,2]}]}]}]}}]}"
+    },
+    {
+      "name": "99 results of three 4000-character clauses (over 1 MiB)",
+      "set": [
+        [
+          [
+            "results"
+          ],
+          {
+            "$fill": {
+              "section": "s",
+              "report_data": {
+                "id": "d",
+                "title": "t",
+                "paragraphs": [
+                  {
+                    "id": "p",
+                    "title": "t",
+                    "sentences": [
+                      {
+                        "clauses": {
+                          "$fill": {
+                            "text": {
+                              "$repeat": "y",
+                              "times": 4000
+                            },
+                            "citations": []
+                          },
+                          "times": 3
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "times": 99
+          }
+        ]
+      ]
+    },
+    {
+      "name": "the body null",
+      "body": null
+    },
+    {
+      "name": "the body an array",
+      "body": []
+    },
+    {
+      "name": "the body a string",
+      "body": "narrative"
+    }
+  ],
+  "rust_stricter": [
+    {
+      "name": "a duplicated key (JavaScript keeps the last)",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"x\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people agree.\",\"citations\":[1,2]}]}]}]}}]}"
+    },
+    {
+      "name": "a lone surrogate in clause text",
+      "raw": "{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":\"group_informed_consensus\",\"model\":\"example-model 1.0\",\"results\":[{\"section\":\"group_informed_consensus\",\"report_data\":{\"id\":\"gic\",\"title\":\"What holds\",\"paragraphs\":[{\"id\":\"p1\",\"title\":\"Common ground\",\"sentences\":[{\"clauses\":[{\"text\":\"Most people \\ud800 agree.\",\"citations\":[1,2]}]}]}]}}]}"
+    }
+  ],
+  "results_checks": [
+    {
+      "name": "the base body covers its one section",
+      "exported": [
+        {
+          "section": "group_informed_consensus",
+          "citation_ids": [
+            1,
+            2,
+            3
+          ]
+        }
+      ],
+      "verdict": "accepted"
+    },
+    {
+      "name": "a citation outside the section",
+      "exported": [
+        {
+          "section": "group_informed_consensus",
+          "citation_ids": [
+            1
+          ]
+        }
+      ],
+      "verdict": "refused"
+    },
+    {
+      "name": "a section that was not exported",
+      "exported": [
+        {
+          "section": "other",
+          "citation_ids": [
+            1,
+            2
+          ]
+        }
+      ],
+      "verdict": "refused"
+    },
+    {
+      "name": "fewer results than exported sections",
+      "exported": [
+        {
+          "section": "group_informed_consensus",
+          "citation_ids": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "section": "other",
+          "citation_ids": []
+        }
+      ],
+      "verdict": "refused"
+    },
+    {
+      "name": "the same section twice",
+      "exported": [
+        {
+          "section": "group_informed_consensus",
+          "citation_ids": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "section": "other",
+          "citation_ids": []
+        }
+      ],
+      "set": [
+        [
+          [
+            "results",
+            1
+          ],
+          {
+            "section": "group_informed_consensus",
+            "report_data": {
+              "id": "gic",
+              "title": "What holds",
+              "paragraphs": [
+                {
+                  "id": "p1",
+                  "title": "Common ground",
+                  "sentences": [
+                    {
+                      "clauses": [
+                        {
+                          "text": "Most people agree.",
+                          "citations": [
+                            1,
+                            2
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      ],
+      "verdict": "refused"
+    },
+    {
+      "name": "two sections, both covered",
+      "exported": [
+        {
+          "section": "group_informed_consensus",
+          "citation_ids": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "section": "other",
+          "citation_ids": [
+            9
+          ]
+        }
+      ],
+      "set": [
+        [
+          [
+            "results",
+            1
+          ],
+          {
+            "section": "other",
+            "report_data": {
+              "id": "d",
+              "title": "t",
+              "paragraphs": [
+                {
+                  "id": "p",
+                  "title": "t",
+                  "sentences": [
+                    {
+                      "clauses": [
+                        {
+                          "text": "b",
+                          "citations": [
+                            9
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      ],
+      "verdict": "accepted"
+    },
+    {
+      "name": "a result of 60 clauses of 4000 characters (240 kB)",
+      "exported": [
+        {
+          "section": "s",
+          "citation_ids": []
+        }
+      ],
+      "set": [
+        [
+          [
+            "results"
+          ],
+          [
+            {
+              "section": "s",
+              "report_data": {
+                "id": "d",
+                "title": "t",
+                "paragraphs": [
+                  {
+                    "id": "p",
+                    "title": "t",
+                    "sentences": {
+                      "$fill": {
+                        "clauses": {
+                          "$fill": {
+                            "text": {
+                              "$repeat": "z",
+                              "times": 4000
+                            },
+                            "citations": []
+                          },
+                          "times": 30
+                        }
+                      },
+                      "times": 2
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        ]
+      ],
+      "verdict": "accepted"
+    },
+    {
+      "name": "a result of 90 clauses of 4000 characters (over 250000 bytes)",
+      "exported": [
+        {
+          "section": "s",
+          "citation_ids": []
+        }
+      ],
+      "set": [
+        [
+          [
+            "results"
+          ],
+          [
+            {
+              "section": "s",
+              "report_data": {
+                "id": "d",
+                "title": "t",
+                "paragraphs": [
+                  {
+                    "id": "p",
+                    "title": "t",
+                    "sentences": {
+                      "$fill": {
+                        "clauses": {
+                          "$fill": {
+                            "text": {
+                              "$repeat": "z",
+                              "times": 4000
+                            },
+                            "citations": []
+                          },
+                          "times": 30
+                        }
+                      },
+                      "times": 3
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        ]
+      ],
+      "verdict": "refused"
+    }
+  ],
+  "digest_cases": [
+    {
+      "name": "the base body's results",
+      "value": [
+        {
+          "section": "group_informed_consensus",
+          "report_data": {
+            "id": "gic",
+            "title": "What holds",
+            "paragraphs": [
+              {
+                "id": "p1",
+                "title": "Common ground",
+                "sentences": [
+                  {
+                    "clauses": [
+                      {
+                        "text": "Most people agree.",
+                        "citations": [
+                          1,
+                          2
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "sha256": "586e8839bd221777a4beca7390da383d6b63f3ebbcbf887990f5485b20172be4"
+    },
+    {
+      "name": "results with any characters",
+      "value": [
+        {
+          "section": "s",
+          "report_data": {
+            "id": "d",
+            "title": "Ünïcode 😀",
+            "paragraphs": [
+              {
+                "id": "p",
+                "title": "t",
+                "sentences": [
+                  {
+                    "clauses": [
+                      {
+                        "text": "Ünïcode — “quotes” \n\ttab \u0001 😀 </comment> \\",
+                        "citations": [
+                          0,
+                          2147483647
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "sha256": "bd7de95a6ed25907ec0612f633f566fdcf230621d0252aef73eb8a0e8dfbd99e"
+    }
+  ]
+}
