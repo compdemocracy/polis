@@ -223,7 +223,7 @@ fn identity_no_write_switch() -> Result<bool> {
 /// the reply. With it, a member token whose participant row is gone gets a
 /// new participant for its user and a new token (`rejoin_turn`), and a token
 /// for another conversation into a closed conversation is refused first, with
-/// nothing written and no token (Colin's rulings of 2026-12-01). Read only by
+/// nothing written and no token (the maintainers' rulings). Read only by
 /// the main role, and accepted only beside
 /// `POLIS_API_POST_VOTES=1` and `POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1`;
 /// the participant signing key is then required. Another value is a startup
@@ -905,8 +905,8 @@ pub(crate) fn first_contact_turn(
 }
 
 /// A participant token, valid and for this conversation, whose participant row
-/// is gone. Colin's ruling of 2026-12-01: "New row and token (Recommended)",
-/// as Node's comment route does (it creates a participant when the token's
+/// is gone. The rule: a new participant row and a new token, as Node's
+/// comment route does (it creates a participant when the token's
 /// user has none here). Node's vote route instead stores the vote under the
 /// token's number, which, numbers being the highest plus one, may by then be
 /// another person's. So: a new participant for the token's user, and a new
@@ -2638,7 +2638,7 @@ const SECOND_LOOK_PAUSE: Duration = Duration::from_millis(20);
 
 /// What the second look found of a transaction whose COMMIT acknowledgement
 /// was lost.
-enum SecondLook {
+pub(crate) enum SecondLook {
     Committed,
     Aborted,
     /// It cannot tell: still in progress after its reads, an id too old to
@@ -2693,6 +2693,19 @@ async fn second_look(
     tokio::time::timeout(SECOND_LOOK_BOUND, look)
         .await
         .unwrap_or(SecondLook::Unresolved("bound"))
+}
+
+/// The second look for another writer's first contact (the comment
+/// writer's): the same reads, bounds and pool rule as a first vote's, with no
+/// test observation.
+pub(crate) async fn look_at_commit(pool: Option<&Arc<db::Pool>>, transaction: i64) -> SecondLook {
+    second_look(
+        pool,
+        transaction,
+        #[cfg(all(test, feature = "db-tests"))]
+        None,
+    )
+    .await
 }
 
 /// A lost acknowledgement the second look found committed: answered with the

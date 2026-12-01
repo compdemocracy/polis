@@ -18,6 +18,7 @@
 //! The comment's text is held in `CommentText`, which cannot be printed.
 //! Database errors are never formatted here either: PostgreSQL's detail for a
 //! unique violation on (zid, txt) contains the text.
+use crate::first_contact_claim::Claim;
 use crate::post_comments_contract as contract;
 use crate::post_comments_decision::{Admitted, Decision, Existing, Live, Row, Writable, decide};
 use crate::post_comments_text::CommentText;
@@ -763,7 +764,7 @@ fn admit(
 }
 
 /// An anonymous member token whose participant row is gone, with the
-/// first-contact switch: Colin's ruling of 2026-12-01, "New row and token",
+/// first-contact switch: a new participant row and a new token,
 /// through the vote writer's own reads (`post_votes::rejoin_turn`), which also
 /// refuse a closed conversation first. None where the rule does not reach
 /// (the switch off, a signed-in member's token, a row that is not simply
@@ -1419,11 +1420,20 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     }
 }
 
-/// A first contact's reply. Nothing is written before its dispatch; after
-/// it, the request is handed back only when the transaction is known to have
-/// stored nothing (rolled back before COMMIT, or never begun), and a COMMIT
-/// whose outcome cannot be told is answered 500, never handed back: Node must
-/// never be asked to repeat a comment that may already be stored.
+/// A first contact's reply. Nothing is written before its dispatch. The
+/// worker claims its COMMIT as the last step inside the transaction
+/// (`first_contact_claim::Claim`). Until `post_votes::FIRST_CONTACT_WAIT`
+/// the request answers from the worker's outcome. Past it, the request hands
+/// the comment back only if it abandons it before the worker's claim, and the
+/// worker then rolls back whenever it gets there; otherwise it waits for the
+/// worker's outcome, which the transaction's bounds and the first contact's
+/// connections (`post_votes::first_contact_connector`) bound. A COMMIT
+/// whose acknowledgement was lost gets the vote writer's second look
+/// (`txid_status`): committed, it is answered 200 with the comment's number and
+/// the person's token; aborted, handed back; unresolved, handed back, logged
+/// and counted. It is never answered 500: a 500 would throw away the token of
+/// a person who may exist, and that person's next action would create a
+/// second one.
 #[allow(clippy::too_many_arguments)]
 async fn serve_first_contact(
     req: &Request,
@@ -1435,24 +1445,61 @@ async fn serve_first_contact(
     strict: bool,
     active: ActiveDispatch,
 ) -> Outgoing {
-    // Where a new person came from, as Node's participant middleware
-    // records it when it creates one; not for a rejoined member.
-    let info = match person {
-        NewPerson::Anonymous => post_votes::ExtendedInfo::of(req),
-        NewPerson::Rejoin(_) => None,
-    };
-    let task = tokio::spawn(dispatch_first_contact(
+    // Where the person came from, as Node's participant middleware records
+    // it for every participant it creates: a new person and a stale token's
+    // new participant alike.
+    let info = post_votes::ExtendedInfo::of(req);
+    let zid = writable.row().zid;
+    let claim = Arc::new(Claim::default());
+    #[cfg(all(test, feature = "db-tests"))]
+    let fault = first_contact_fault(req);
+    #[cfg(all(test, feature = "db-tests"))]
+    let wait = fault.wait();
+    #[cfg(not(all(test, feature = "db-tests")))]
+    let wait = post_votes::FIRST_CONTACT_WAIT;
+    let mut task = tokio::spawn(dispatch_first_contact(
         first,
         writer.admins.clone(),
         writer.background.clone(),
+        writer.reads.clone(),
         writer.email.clone().filter(|_| strict),
         writable,
         person,
         info,
+        claim.clone(),
         active,
+        #[cfg(all(test, feature = "db-tests"))]
+        fault,
     ));
-    match tokio::time::timeout(post_votes::FIRST_CONTACT_WAIT, task).await {
-        Ok(Ok(FirstWritten::Stored { tid, pid, auth })) => {
+    let joined = match tokio::time::timeout(wait, &mut task).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            if claim.abandon() {
+                // Nothing of this comment can commit any more: Node may
+                // write it.
+                FIRST_CONTACT_ABANDONED.fetch_add(1, Ordering::Relaxed);
+                writer.count(FIRST_CONTACT_ABANDONED_REASON);
+                return first_contact_refused();
+            }
+            // The worker claimed its COMMIT: only its outcome answers,
+            // however long the worker takes to write it.
+            task.await
+        }
+    };
+    // A worker that ended without reporting: nothing written if it never
+    // claimed its COMMIT, unresolved if it did.
+    let written = joined.unwrap_or_else(|_| {
+        if claim.abandon() {
+            FirstWritten::Back("first_contact_unavailable")
+        } else {
+            FirstWritten::Unresolved {
+                transaction: None,
+                status: "worker_ended",
+            }
+        }
+    });
+    match written {
+        FirstWritten::Stored { tid, pid, auth } => {
             match serde_json::to_string(&contract::Success {
                 tid,
                 current_pid: pid,
@@ -1462,21 +1509,32 @@ async fn serve_first_contact(
                 Err(_) => route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into())),
             }
         }
-        Ok(Ok(FirstWritten::Back(reason))) => {
+        FirstWritten::Back(reason) => {
             writer.count(reason);
-            let mut out = route::bad_gateway();
-            out.headers.push((DISPATCH.into(), "refused".into()));
-            out
+            first_contact_refused()
         }
-        Ok(Ok(FirstWritten::NotStarted)) => {
+        FirstWritten::NotStarted => {
             writer.count("first_contact_unavailable");
             route::bad_gateway()
         }
-        _ => {
-            UNKNOWN.fetch_add(1, Ordering::Relaxed);
-            route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into()))
+        FirstWritten::Unresolved {
+            transaction,
+            status,
+        } => {
+            first_contact_commit_unresolved(zid, transaction, status);
+            writer.count("first_contact_commit_unresolved");
+            let mut out = route::bad_gateway();
+            out.headers.push((DISPATCH.into(), "unresolved".into()));
+            out
         }
     }
+}
+
+/// A first contact handed back with nothing written, marked so.
+fn first_contact_refused() -> Outgoing {
+    let mut out = route::bad_gateway();
+    out.headers.push((DISPATCH.into(), "refused".into()));
+    out
 }
 
 /// What a first contact's dispatch did.
@@ -1486,12 +1544,19 @@ enum FirstWritten {
         pid: i32,
         auth: Option<contract::Auth>,
     },
-    /// Nothing is stored: the transaction rolled back before COMMIT.
+    /// Nothing is stored: the transaction rolled back before COMMIT, or the
+    /// second look found it aborted.
     Back(&'static str),
     /// No connection was obtained and no statement was sent.
     NotStarted,
-    /// A COMMIT whose outcome cannot be told, or work that did not report.
-    Unknown,
+    /// A COMMIT whose outcome cannot be told: the second look could not
+    /// decide, or the worker ended after it claimed its COMMIT. Handed back:
+    /// a comment already stored is refused by Node as a duplicate, so it is
+    /// never stored twice, but its author may be created twice.
+    Unresolved {
+        transaction: Option<i64>,
+        status: &'static str,
+    },
 }
 
 /// What a first contact's transaction did.
@@ -1503,36 +1568,62 @@ enum Created {
         code: String,
     },
     Back(&'static str),
-    Unknown,
+    /// The COMMIT's acknowledgement was lost. `staged` is what the
+    /// transaction would have stored: the comment's number and its author.
+    CommitUnknown {
+        transaction: i64,
+        staged: Option<(i32, Uid, polis_auth::Pid)>,
+        code: String,
+    },
 }
 
 /// A first contact, on the first contact's own pool (never the comment
 /// insert's or the vote writer's), then what follows a stored comment, where
 /// the person came from, and the person's token, signed after the COMMIT
-/// with the vote writer's signer (`post_votes::issue`).
+/// with the vote writer's signer (`post_votes::issue`). A lost COMMIT
+/// acknowledgement is asked about with the vote writer's second look
+/// (`post_votes::look_at_commit`) on the comment writer's read pool (never the
+/// first contact's, whose connection failed): at most three reads inside
+/// 250 ms, and only after a lost acknowledgement.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_first_contact(
     first: FirstContact,
     admins: Vec<i32>,
     background: Arc<Background>,
+    status_reads: Arc<db::Pool>,
     email: Option<Arc<email::Mailer>>,
     writable: Writable,
     person: NewPerson,
     info: Option<post_votes::ExtendedInfo>,
+    claim: Arc<Claim>,
     _active: ActiveDispatch,
+    #[cfg(all(test, feature = "db-tests"))] fault: FirstContactFault,
 ) -> FirstWritten {
     let account = match person {
         NewPerson::Anonymous => None,
         NewPerson::Rejoin(uid) => Some(uid),
     };
     let zid = writable.row().zid;
+    #[cfg(all(test, feature = "db-tests"))]
+    if fault == FirstContactFault::HoldBeforeStart {
+        tokio::time::sleep(FAULT_HOLD).await;
+    }
     let started = Arc::new(AtomicBool::new(false));
     let entered = started.clone();
+    let worker_claim = claim.clone();
     let result = first
         .pool
         .with(move |c| {
             entered.store(true, Ordering::SeqCst);
-            Ok(create(c, &admins, &writable, account))
+            Ok(create(
+                c,
+                &admins,
+                &writable,
+                account,
+                &worker_claim,
+                #[cfg(all(test, feature = "db-tests"))]
+                fault,
+            ))
         })
         .await;
     let (tid, uid, pid, code) = match result {
@@ -1543,9 +1634,55 @@ async fn dispatch_first_contact(
             code,
         }) => (tid, uid, pid, code),
         Ok(Created::Back(reason)) => return FirstWritten::Back(reason),
-        Ok(Created::Unknown) => return FirstWritten::Unknown,
-        Err(_) if !started.load(Ordering::SeqCst) => return FirstWritten::NotStarted,
-        Err(_) => return FirstWritten::Unknown,
+        Ok(Created::CommitUnknown {
+            transaction,
+            staged,
+            code,
+        }) => match post_votes::look_at_commit(Some(&status_reads), transaction).await {
+            post_votes::SecondLook::Committed => match staged {
+                Some((tid, uid, pid)) => {
+                    first_contact_commit_confirmed(zid, transaction);
+                    (tid, uid, pid, code)
+                }
+                None => {
+                    return FirstWritten::Unresolved {
+                        transaction: Some(transaction),
+                        status: "unstaged",
+                    };
+                }
+            },
+            post_votes::SecondLook::Aborted => {
+                return FirstWritten::Back("first_contact_commit_aborted");
+            }
+            post_votes::SecondLook::Unresolved(status) => {
+                return FirstWritten::Unresolved {
+                    transaction: Some(transaction),
+                    status,
+                };
+            }
+        },
+        // The pool's wait ended with no connection: the closure never ran,
+        // and abandoning the claim makes sure it never commits if it does.
+        Err(_) if !started.load(Ordering::SeqCst) => {
+            return if claim.abandon() {
+                FirstWritten::NotStarted
+            } else {
+                FirstWritten::Unresolved {
+                    transaction: None,
+                    status: "worker_ended",
+                }
+            };
+        }
+        Err(_) => {
+            return if claim.abandon() {
+                FirstWritten::Back("first_contact_unavailable")
+            } else {
+                FirstWritten::Unresolved {
+                    transaction: None,
+                    status: "worker_ended",
+                }
+            };
+        }
     };
     after_stored(&background, email, zid, uid.0);
     if let Some(info) = info {
@@ -1578,10 +1715,17 @@ async fn dispatch_first_contact(
 /// The first contact's one transaction (`polis_auth::admission::admit_then`): the
 /// user (for a request with no token), the participant's extended row and the
 /// participant under the participant-number lock, then the comment and its
-/// author's vote, then COMMIT. All are committed or none is. The code the
-/// token names is the one Node signs with, read first, as the vote writer
-/// reads it.
-fn create(c: &mut Client, admins: &[i32], writable: &Writable, account: Option<Uid>) -> Created {
+/// author's vote, then the claim (`Claim::commit`), then COMMIT. All are
+/// committed or none is. The code the token names is the one Node signs with,
+/// read first, as the vote writer reads it.
+fn create(
+    c: &mut Client,
+    admins: &[i32],
+    writable: &Writable,
+    account: Option<Uid>,
+    claim: &Claim,
+    #[cfg(all(test, feature = "db-tests"))] fault: FirstContactFault,
+) -> Created {
     let zid = writable.row().zid;
     let code = match c.query("select * from zinvites where zid = ($1);", &[&zid]) {
         Ok(rows) => match rows
@@ -1596,6 +1740,9 @@ fn create(c: &mut Client, admins: &[i32], writable: &Writable, account: Option<U
         Err(_) => return Created::Back("first_contact_unavailable"),
     };
     let admin_uids: Vec<Uid> = admins.iter().copied().map(Uid).collect();
+    let mut staged = None;
+    #[cfg(all(test, feature = "db-tests"))]
+    let mut lost: Option<i64> = None;
     let outcome = join::admit_then(
         c,
         &join::Request {
@@ -1625,9 +1772,39 @@ fn create(c: &mut Client, admins: &[i32], writable: &Writable, account: Option<U
                     }
                 })?;
             }
+            staged = Some((tid, person.uid, person.pid));
+            // The last thing before COMMIT: the worker claims it, or rolls
+            // back because the request abandoned the comment.
+            if !claim.commit() {
+                return Err(FIRST_CONTACT_ABANDONED_REASON);
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            if fault.loses_acknowledgement() {
+                lost = tx
+                    .query_one("select txid_current()", &[])
+                    .ok()
+                    .map(|row| row.get::<_, i64>(0));
+                if fault.rolls_back() {
+                    return Err("first_contact_test_rollback");
+                }
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            if fault == FirstContactFault::HoldAfterClaim {
+                std::thread::sleep(FAULT_HOLD);
+            }
             Ok(tid)
         },
     );
+    // A test loses the acknowledgement of what really happened.
+    #[cfg(all(test, feature = "db-tests"))]
+    let outcome = match (lost, outcome) {
+        (Some(transaction), Ok(_) | Err(join::ThenError::Callback(_))) => {
+            Err(join::ThenError::CommitUnknown {
+                transaction: fault.reported(transaction),
+            })
+        }
+        (_, outcome) => outcome,
+    };
     match outcome {
         Ok(join::Then::Created {
             admitted,
@@ -1644,16 +1821,133 @@ fn create(c: &mut Client, admins: &[i32], writable: &Writable, account: Option<U
         // A lock wait, a statement or the transaction past its bound, or a
         // dropped connection: rolled back.
         Err(join::ThenError::Unavailable) => Created::Back("first_contact_unavailable"),
-        // The comment's or the vote's statements failed: the person rolled
-        // back with them.
+        // The comment's or the vote's statements failed, or the request
+        // abandoned the comment before the claim: the person rolled back
+        // with them.
         Err(join::ThenError::Callback(reason)) => Created::Back(reason),
         Err(join::ThenError::CommitUnknown { transaction }) => {
             let count = FIRST_CONTACT_UNKNOWN.fetch_add(1, Ordering::Relaxed) + 1;
             eprintln!(
                 "{{\"event\":\"post_comments_first_contact_commit_unknown\",\"zid\":{zid},\"transaction\":{transaction},\"count\":{count}}}"
             );
-            Created::Unknown
+            Created::CommitUnknown {
+                transaction,
+                staged,
+                code,
+            }
         }
+    }
+}
+
+/// The request's wait ran out before the worker claimed its COMMIT: the
+/// request abandoned the comment, and the worker rolls back whenever it gets
+/// there. Nothing was written, or ever will be.
+const FIRST_CONTACT_ABANDONED_REASON: &str = "first_contact_abandoned";
+static FIRST_CONTACT_ABANDONED: AtomicU64 = AtomicU64::new(0);
+static FIRST_CONTACT_CONFIRMED: AtomicU64 = AtomicU64::new(0);
+static FIRST_CONTACT_UNRESOLVED: AtomicU64 = AtomicU64::new(0);
+
+/// A lost acknowledgement the second look found committed: answered with the
+/// comment's number and the person's token. A line and a count (`/health`),
+/// with the conversation and the transaction's id only.
+fn first_contact_commit_confirmed(zid: i32, transaction: i64) {
+    let count = FIRST_CONTACT_CONFIRMED.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "{{\"event\":\"post_comments_first_contact_commit_confirmed\",\"zid\":{zid},\"transaction\":{transaction},\"count\":{count}}}"
+    );
+}
+
+/// A COMMIT whose outcome cannot be told, handed back: a line and a count
+/// (`/health`), with the conversation, the transaction's id when there is one
+/// and what was found.
+fn first_contact_commit_unresolved(zid: i32, transaction: Option<i64>, status: &'static str) {
+    let count = FIRST_CONTACT_UNRESOLVED.fetch_add(1, Ordering::Relaxed) + 1;
+    let transaction = transaction.map_or("null".to_owned(), |t| t.to_string());
+    eprintln!(
+        "{{\"event\":\"post_comments_first_contact_commit_unresolved\",\"zid\":{zid},\"transaction\":{transaction},\"status\":\"{status}\",\"count\":{count}}}"
+    );
+}
+
+/// The first contact's counters, as `/health` reports them: abandoned, lost
+/// acknowledgements, confirmed, unresolved.
+#[cfg(all(test, feature = "db-tests"))]
+pub(crate) fn first_contact_counts() -> [u64; 4] {
+    [
+        &FIRST_CONTACT_ABANDONED,
+        &FIRST_CONTACT_UNKNOWN,
+        &FIRST_CONTACT_CONFIRMED,
+        &FIRST_CONTACT_UNRESOLVED,
+    ]
+    .map(|counter| counter.load(Ordering::Relaxed))
+}
+
+/// A fault a test asks for on one request, by a header only test builds read.
+#[cfg(all(test, feature = "db-tests"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirstContactFault {
+    None,
+    /// The worker starts after the request's (shortened) wait.
+    HoldBeforeStart,
+    /// The worker holds after its claim, past the request's (shortened) wait.
+    HoldAfterClaim,
+    /// The COMMIT happens; its acknowledgement is lost.
+    LoseAckCommitted,
+    /// The transaction rolls back; the acknowledgement of its COMMIT is lost.
+    LoseAckAborted,
+    /// The transaction rolls back; the second look is asked about an id it
+    /// cannot answer for.
+    LoseAckUnresolved,
+}
+
+#[cfg(all(test, feature = "db-tests"))]
+pub(crate) const FIRST_CONTACT_FAULT_HEADER: &str = "x-test-first-contact-fault";
+#[cfg(all(test, feature = "db-tests"))]
+const FAULT_WAIT: Duration = Duration::from_millis(300);
+#[cfg(all(test, feature = "db-tests"))]
+const FAULT_HOLD: Duration = Duration::from_millis(700);
+
+#[cfg(all(test, feature = "db-tests"))]
+impl FirstContactFault {
+    fn wait(self) -> Duration {
+        match self {
+            Self::HoldBeforeStart | Self::HoldAfterClaim => FAULT_WAIT,
+            _ => post_votes::FIRST_CONTACT_WAIT,
+        }
+    }
+
+    fn loses_acknowledgement(self) -> bool {
+        matches!(
+            self,
+            Self::LoseAckCommitted | Self::LoseAckAborted | Self::LoseAckUnresolved
+        )
+    }
+
+    fn rolls_back(self) -> bool {
+        matches!(self, Self::LoseAckAborted | Self::LoseAckUnresolved)
+    }
+
+    fn reported(self, transaction: i64) -> i64 {
+        if self == Self::LoseAckUnresolved {
+            transaction + 1_000_000_000
+        } else {
+            transaction
+        }
+    }
+}
+
+#[cfg(all(test, feature = "db-tests"))]
+fn first_contact_fault(req: &Request) -> FirstContactFault {
+    let value = req
+        .headers
+        .get(FIRST_CONTACT_FAULT_HEADER)
+        .map(|value| value.to_string());
+    match value.as_deref() {
+        Some("hold_before_start") => FirstContactFault::HoldBeforeStart,
+        Some("hold_after_claim") => FirstContactFault::HoldAfterClaim,
+        Some("lose_ack_committed") => FirstContactFault::LoseAckCommitted,
+        Some("lose_ack_aborted") => FirstContactFault::LoseAckAborted,
+        Some("lose_ack_unresolved") => FirstContactFault::LoseAckUnresolved,
+        _ => FirstContactFault::None,
     }
 }
 
@@ -1776,6 +2070,10 @@ pub(crate) fn health(app: &App) -> Js {
         ("handedBack", &HANDED_BACK),
         ("unknown", &UNKNOWN),
         ("inFlight", &IN_FLIGHT),
+        ("firstContactAbandoned", &FIRST_CONTACT_ABANDONED),
+        ("firstContactCommitUnknown", &FIRST_CONTACT_UNKNOWN),
+        ("firstContactCommitConfirmed", &FIRST_CONTACT_CONFIRMED),
+        ("firstContactCommitUnresolved", &FIRST_CONTACT_UNRESOLVED),
     ] {
         body.set(key, Js::Num(value.load(Ordering::Relaxed) as f64));
     }
@@ -1808,10 +2106,14 @@ pub(crate) fn health(app: &App) -> Js {
 }
 
 /// The header every hand-back of this handler carries, so that a later
-/// gateway can tell it from its own transport 502. Either value means the
-/// comment is not stored and Node may be asked: `not-started` (nothing was
-/// dispatched) or `refused` (the write was dispatched and PostgreSQL refused
-/// it, see `refusal`). A 502 without it promises nothing.
+/// gateway can tell it from its own transport 502. `not-started` (nothing was
+/// dispatched) and `refused` (the write was dispatched and PostgreSQL refused
+/// it, see `refusal`, or a first contact was abandoned before its COMMIT, or
+/// found aborted) mean the comment is not stored and Node may be asked.
+/// `unresolved` (a first contact's COMMIT whose outcome the second look
+/// could not tell) means it may be stored: Node may still be asked, because
+/// it refuses a stored comment as a duplicate, but the comment's author may
+/// then be created twice. A 502 without it promises nothing.
 const DISPATCH: &str = "X-Polis-Comment-Dispatch";
 
 pub(crate) fn mark_handback(out: &mut Outgoing) {

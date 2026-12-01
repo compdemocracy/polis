@@ -3,7 +3,7 @@
 //! vote writer's first contact underneath: a comment with no token creates
 //! its author and returns a token, or is refused first with nothing written
 //! in a closed conversation; an anonymous member token whose row is gone gets
-//! a new participant and a new token (Colin's rulings of 2026-12-01); a
+//! a new participant and a new token (the maintainers' rulings); a
 //! Treevite member whose row is the token's is admitted. With each switch
 //! off, the request is handed back exactly as before.
 use super::{database::Database, *};
@@ -110,6 +110,19 @@ fn comment(
     body: Value,
     token: Option<&str>,
 ) -> (u16, String) {
+    let (status, body, _) = comment_with(rt, app, body, token, &[]);
+    (status, body)
+}
+
+/// A comment with headers of its own: its status, its body and the
+/// hand-back's dispatch mark.
+fn comment_with(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    body: Value,
+    token: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (u16, String, Option<String>) {
     let mut r = post_comments::tests::req(&body.to_string());
     let bearer = token.map(|token| format!("Bearer {token}"));
     let mut headers = vec![
@@ -120,10 +133,20 @@ fn comment(
     if let Some(bearer) = &bearer {
         headers.push(("authorization", bearer.as_str()));
     }
+    headers.extend_from_slice(extra);
     r.headers = Headers::from_raw(headers);
     let out = rt.block_on(route::handle(app.clone(), r));
     post_comments::tests::database::settle(rt, app);
-    (out.status, post_comments::tests::database::body_of(&out))
+    let mark = out
+        .headers
+        .iter()
+        .find(|(name, _)| name == "X-Polis-Comment-Dispatch")
+        .map(|(_, value)| value.to_string());
+    (
+        out.status,
+        post_comments::tests::database::body_of(&out),
+        mark,
+    )
 }
 
 fn now() -> u64 {
@@ -375,4 +398,159 @@ fn a_treevite_member_whose_row_is_the_tokens_comments_with_the_identity_switch()
         Some((1, 3))
     );
     assert!(!body.contains(r#""auth""#), "{body}");
+}
+
+/// A first comment with a fault: its status, its body and its dispatch mark.
+fn faulted(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    text: &str,
+    token: Option<&str>,
+    fault: &str,
+) -> (u16, String, Option<String>) {
+    comment_with(
+        rt,
+        app,
+        json!({"conversation_id":"2plain","txt":text}),
+        token,
+        &[(post_comments::FIRST_CONTACT_FAULT_HEADER, fault)],
+    )
+}
+
+/// The reply's token names the comment's author, who is new.
+fn answered_with_its_author(stage: &Stage, before: [i64; 4], text: &str, body: &str) {
+    assert_eq!(
+        rows(stage),
+        [before[0] + 1, before[1] + 1, before[2] + 1, before[3] + 1]
+    );
+    let value: Value = serde_json::from_str(body).unwrap();
+    let pid = value["currentPid"].as_i64().unwrap() as i32;
+    let (kind, uid) = holder(stage, value["auth"]["token"].as_str().unwrap());
+    assert_eq!(kind, participant::Kind::Anonymous);
+    assert_eq!(author_of(stage, text), Some((pid, uid)));
+    assert!(value["tid"].as_i64().is_some(), "{body}");
+}
+
+#[test]
+fn past_its_wait_a_first_comment_not_yet_claimed_is_handed_back_and_never_written() {
+    let stage = stage("comment_first_contact_abandoned");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let before = rows(&stage);
+    let abandoned = post_comments::first_contact_counts()[0];
+    let text = "A generated first comment whose worker starts late";
+    // The worker starts after the request's wait: the request abandons the
+    // comment and hands it back, marked as not stored.
+    let (status, body, mark) = faulted(&rt, &app, text, None, "hold_before_start");
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(mark.as_deref(), Some("refused"));
+    assert!(post_comments::first_contact_counts()[0] > abandoned);
+    // The worker then runs its transaction and rolls back at its claim:
+    // nobody and nothing, then or later.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(rows(&stage), before);
+    assert_eq!(author_of(&stage, text), None);
+}
+
+#[test]
+fn past_its_wait_a_first_comment_already_claimed_is_answered_from_its_commit() {
+    let stage = stage("comment_first_contact_claimed");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let before = rows(&stage);
+    let text = "A generated first comment whose commit is slow";
+    // The worker claims its COMMIT and holds past the request's wait: the
+    // request may not hand it back, and waits for the commit.
+    let (status, body, _) = faulted(&rt, &app, text, None, "hold_after_claim");
+    assert_eq!(status, 200, "{body}");
+    answered_with_its_author(&stage, before, text, &body);
+}
+
+#[test]
+fn a_lost_acknowledgement_of_a_commit_is_looked_up_and_answered_with_the_token() {
+    let stage = stage("comment_first_contact_confirmed");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let before = rows(&stage);
+    let confirmed = post_comments::first_contact_counts()[2];
+    let text = "A generated first comment whose commit was not acknowledged";
+    let (status, body, _) = faulted(&rt, &app, text, None, "lose_ack_committed");
+    assert_eq!(status, 200, "{body}");
+    answered_with_its_author(&stage, before, text, &body);
+    assert!(post_comments::first_contact_counts()[2] > confirmed);
+}
+
+#[test]
+fn a_lost_acknowledgement_of_a_rollback_is_handed_back_with_nothing_written() {
+    let stage = stage("comment_first_contact_aborted");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let before = rows(&stage);
+    let text = "A generated first comment that rolled back unacknowledged";
+    let (status, body, mark) = faulted(&rt, &app, text, None, "lose_ack_aborted");
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(mark.as_deref(), Some("refused"));
+    assert_eq!(rows(&stage), before);
+}
+
+#[test]
+fn a_lost_acknowledgement_the_second_look_cannot_resolve_is_handed_back_and_counted() {
+    let stage = stage("comment_first_contact_unresolved");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let before = rows(&stage);
+    let [_, unknown, _, unresolved] = post_comments::first_contact_counts();
+    let text = "A generated first comment nobody can tell about";
+    // Never a 500: handed back, marked as possibly stored, and counted.
+    let (status, body, mark) = faulted(&rt, &app, text, None, "lose_ack_unresolved");
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(mark.as_deref(), Some("unresolved"));
+    let [_, unknown_after, _, unresolved_after] = post_comments::first_contact_counts();
+    assert!(unknown_after > unknown);
+    assert!(unresolved_after > unresolved);
+    // The test's transaction really rolled back.
+    assert_eq!(rows(&stage), before);
+}
+
+#[test]
+fn a_stale_tokens_new_participant_records_where_it_came_from() {
+    let stage = stage_with_row_gone("comment_rejoin_origin");
+    // The column Node's extended row carries the origin in.
+    stage
+        .db
+        .connect()
+        .batch_execute(include_str!(
+            "../../../server/postgres/migrations/000003_add_origin_permanent_cookie_columns.sql"
+        ))
+        .unwrap();
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let stale = member_token(&stage, 3, 1);
+    let (status, body, _) = comment_with(
+        &rt,
+        &app,
+        json!({"conversation_id":"2plain","txt":"A generated comment with a referrer"}),
+        Some(&stale),
+        &[
+            ("referer", "https://example.org/a-page"),
+            ("origin", "https://example.org"),
+        ],
+    );
+    assert_eq!(status, 200, "{body}");
+    let row = stage
+        .db
+        .connect()
+        .query_one(
+            "select referrer, origin from participants_extended where zid=1 and uid=3",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        row.get::<_, Option<String>>(0).as_deref(),
+        Some("https://example.org/a-page")
+    );
+    assert_eq!(
+        row.get::<_, Option<String>>(1).as_deref(),
+        Some("https://example.org")
+    );
 }
