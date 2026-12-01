@@ -2147,12 +2147,10 @@ pub(crate) fn health(app: &App) -> Js {
 /// The header every hand-back of this handler carries, so that a later
 /// gateway can tell it from its own transport 502. `not-started` (nothing was
 /// dispatched) and `refused` (the write was dispatched and PostgreSQL refused
-/// it, see `refusal`, or a first contact was abandoned before its COMMIT, or
-/// found aborted) mean the comment is not stored and Node may be asked.
-/// `unresolved` (a first contact's COMMIT whose outcome the second look
-/// could not tell) means it may be stored: Node may still be asked, because
-/// it refuses a stored comment as a duplicate, but the comment's author may
-/// then be created twice. A 502 without it promises nothing.
+/// it, see `refusal`, or a first contact was abandoned before its COMMIT)
+/// mean the comment is not stored and Node may be asked. A first contact
+/// whose worker claimed its COMMIT is never handed back, whatever became of
+/// it (`failed_write`). A 502 without it promises nothing.
 const DISPATCH: &str = "X-Polis-Comment-Dispatch";
 
 pub(crate) fn mark_handback(out: &mut Outgoing) {
