@@ -34,6 +34,7 @@ pub const PATH: &str = "/api/v3/math/pca2";
 
 pub struct App {
     pub(crate) topic_selection_writer: Option<crate::topic_selection_writes::Writer>,
+    pub(crate) delphi_entitlements: Option<crate::delphi_entitlements::Entitlements>,
     pub math_env: String,
     pub dev_mode: bool,
     pub use_network_host: bool,
@@ -575,6 +576,7 @@ impl App {
             use_network_host: cfg.use_network_host,
             production: cfg.production,
             topic_selection_writer: None,
+            delphi_entitlements: None,
             cors: Cors::from_env(),
             pca: Pca::with_budget(
                 db.clone(),
@@ -1848,6 +1850,14 @@ pub(crate) async fn serve(app: &App, req: &Request) -> Outgoing {
         .await;
     }
 
+    if req.path() == crate::delphi_entitlements::PATH {
+        return crate::delphi_entitlements::handle(
+            app,
+            req,
+            default_head(app.cors.applies(&req.headers)),
+        )
+        .await;
+    }
     if crate::integrate_page::matches(req.path())
         && crate::integrate_page::parse(app, req).is_none()
     {

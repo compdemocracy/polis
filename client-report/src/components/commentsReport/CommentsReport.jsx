@@ -3,20 +3,14 @@ import { jsonrepair } from "jsonrepair";
 import net from "../../util/net";
 import { useReportId } from "../framework/useReportId";
 import CommentList from "../lists/commentList.jsx";
-import { jwtDecode } from "jwt-decode"
+import {
+  POLIS2_LOADING,
+  POLIS2_NO,
+  POLIS2_UNKNOWN_TEXT,
+  POLIS2_YES,
+  usePolis2Access,
+} from "../../util/polis2Access";
 import "./CommentsReport.css";
-
-const decodedJwt = (token) => {
-  if (token) {
-    return jwtDecode(token)
-  }
-  return null
-}
-
-const hasDelphiEnabled = (token) => {
-  const decoded = decodedJwt(token);
-  return decoded && decoded[`${process.env.AUTH_NAMESPACE}delphi_enabled`]
-}
 
 // Durable Delphi job states in which work is still outstanding.
 //
@@ -245,6 +239,8 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
   // captured in its own closure: after a report change, an old render's
   // callback still sees old === old and would happily install stale state.
   const trackedReportRef = useRef(report_id);
+  // Whether this account may run Polis 2 work, as the server answers it.
+  const polis2Access = usePolis2Access(authToken);
 
   const DelphiModal = () => {
     return confirmDelphiRunModalVisible ? (
@@ -263,15 +259,20 @@ const CommentsReport = ({ math, comments, conversation, ptptCount, formatTid, vo
       }}>
         <div style={{ backgroundColor: "#fff", padding: "1em", borderRadius: "8px", maxWidth: "400px", flexDirection: "column", alignItems: "center", }}>
           <div style={{ display: "flex", justifyContent: "space-between", flexDirection: "column" }}>
-            {hasDelphiEnabled(authToken) ? (
+            {polis2Access === POLIS2_YES ? (
               <>
                 <h4>Are you sure you want to run a new Delphi analysis? This will erase previous results, and may take several minutes.</h4>
                 <button style={{ marginBottom: "1em", color: "#fff", backgroundColor: "#f44336", padding: "8px 16px", cursor: "pointer", border: "0", borderRadius: "4px", fontWeight: "bold" }} onClick={() => setConfirmDelphiRunModalVisible(false)}>Cancel</button>
                 <button className="batch-report-button" onClick={confirmDelphiRunModalVisible === "batch" ? handleGenerateNarrativeReport : handleJobFormSubmit}>Run Analysis</button> {/* eslint-disable-line quotes */}
               </>
-              ) : (
+              ) : polis2Access === POLIS2_NO ? (
               <p>
                 Discover more with Delphi - advanced data analysis and AI - Upgrade at <a target="_blank" rel="noreferrer" href="https://pro.pol.is">pro.pol.is</a> to run a new analysis.
+                <button style={{ marginTop: "1em", color: "#fff", backgroundColor: "#4caf50", padding: "8px 16px", cursor: "pointer", border: "0", borderRadius: "4px", fontWeight: "bold" }} onClick={() => setConfirmDelphiRunModalVisible(false)}>Close</button>
+              </p>
+              ) : (
+              <p>
+                {polis2Access === POLIS2_LOADING ? "Checking Polis 2 access…" : POLIS2_UNKNOWN_TEXT}
                 <button style={{ marginTop: "1em", color: "#fff", backgroundColor: "#4caf50", padding: "8px 16px", cursor: "pointer", border: "0", borderRadius: "4px", fontWeight: "bold" }} onClick={() => setConfirmDelphiRunModalVisible(false)}>Close</button>
               </p>
             )}

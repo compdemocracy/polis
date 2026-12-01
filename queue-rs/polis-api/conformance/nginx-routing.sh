@@ -1259,6 +1259,69 @@ sleep 6
 expect /api/v3/delphi/logs node "Logs handoff"
 echo "ok 62 Logs off/on/deduplicated; method/body guards; 502 hands back to Node"
 
+# The Polis 2 permission route (delphiEntitlements). Node has no handler for
+# this path, so with the route off every method gets Node's own 404, and with
+# the route selected but its handler not built (polis-api answers 502) the
+# caller gets that same 404 from Node: the off state cannot be told apart from
+# the route not existing. Selected, every method goes to polis-api and the
+# route's own refusals and its 503 reach the caller.
+# start() waits for nginx to answer / with a success, and / goes to Node, so
+# Node's stub answers 200 whenever start() runs; its 404 is swapped in (and
+# nginx given time to re-resolve) only where Node's 404 is what is checked.
+docker rm -f "$p-rust" >/dev/null
+stub "$p-rust" polis-api 5100 200 rust
+start ""
+for m in GET POST DELETE; do expect_upstream server "$m" /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'; done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
+sleep 6
+off=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+[[ $off == "HTTP/1.1 404" ]] || fail "Permission route off answered '$off', expected Node's 404"
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
+start delphiRead,delphiReports,delphiTopicMap,delphiRun
+! included | grep -q 'delphi/entitlements' || fail "permission route: rendered without its selector"
+expect_upstream server GET /api/v3/delphi/entitlements
+start delphiEntitlements,delphiEntitlements
+[[ $(included | grep -c 'location = /api/v3/delphi/entitlements {') == 1 ]] || fail "Permission route duplicated"
+entitlements=$(docker exec "$p-proxy" sed -n '/^location = \/api\/v3\/delphi\/entitlements {$/,/^}$/p' /etc/nginx/rust-api-templates/delphiEntitlements.location.conf.template)
+[[ -n $entitlements && $(included | sed -n '/^location = \/api\/v3\/delphi\/entitlements {$/,/^}$/p') == "$entitlements" ]] || fail "permission route: rendered location differs from its template"
+expect_upstream polis-api GET /api/v3/delphi/entitlements
+expect_upstream polis-api POST /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
+expect_upstream polis-api DELETE /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
+expect_upstream server GET /api/v3/delphi/entitlementsx
+expect_upstream server GET /api/v3/delphi/me
+expect_upstream server GET /api/v3/delphi
+expect_upstream server POST /api/v3/votes $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
+expect_upstream server POST /api/v3/comments $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
+expect_upstream server GET /api/v3/nextComment
+# Selected, but polis-api's handler is not built: its 502 falls to Node's 404,
+# for a write too (the buffered body is handed over).
+docker rm -f "$p-rust" "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
+stub "$p-rust" polis-api 5100 502 "handoff"
+sleep 6
+expect_upstream server GET /api/v3/delphi/entitlements
+expect_upstream server POST /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
+handback=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+[[ $handback == "HTTP/1.1 404" ]] || fail "Permission route with no handler answered '$handback', expected Node's 404"
+# polis-api gone: Node's 404 again.
+docker rm -f "$p-rust" >/dev/null
+sleep 6
+expect_upstream server GET /api/v3/delphi/entitlements
+# The route's own refusal and its 503 reach the caller, not Node.
+for code in 403 503; do
+  stub "$p-rust" polis-api 5100 "$code" "route"
+  sleep 6
+  own=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+  [[ $own == "HTTP/1.1 $code" ]] || fail "Permission route's own $code answered '$own'"
+  docker rm -f "$p-rust" >/dev/null
+done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
+stub "$p-rust" polis-api 5100 200 rust
+echo "ok 63 Polis 2 permission route: off gives Node's 404 on every method; on/deduplicated, its template to the byte; GET, POST and DELETE reach polis-api; votes, comments, next comment and /delphi/me stay on Node; its 502 and an absent polis-api give Node's 404; its own 403 and 503 reach the caller"
+
 # Both vote read paths share a selector; POST remains entirely on Node.
 docker rm -f "$p-rust" >/dev/null
 stub "$p-rust" polis-api 5100 200 rust
