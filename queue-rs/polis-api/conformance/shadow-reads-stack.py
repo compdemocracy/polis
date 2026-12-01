@@ -357,7 +357,10 @@ def main():
         assert not any(part in json.dumps(line) for part in (token, 'not-printed', CONVERSATION + '&', 'lang=')), line
     by_label = dict(zip([entry[0] for entry in shadowed[per_group:2 * per_group]], [observed[i] for i in sent]))
     assert by_label['the comment list, with a cookie (observing)']['reason'] == 'cookie', by_label
-    assert by_label['the next comment, with the language (observing)']['reason'] == 'lang', by_label
+    # With translation off (the stack sets SHOULD_USE_TRANSLATION_API=false), a
+    # request naming a language is served as Node serves it: stored translations.
+    assert by_label['the next comment, with the language (observing)']['outcome'] == 'would_serve', by_label
+    assert by_label['the next comment, with the language (observing)']['reason'] is None, by_label
     assert by_label['the next comment, anonymous (observing)']['outcome'] == 'would_serve', by_label
     assert by_label['the comment list (observing)']['outcome'] == 'would_serve', by_label
     write_lines = stack.logged('polis-api-shadow', '{"message":"shadow_observation"')
