@@ -1,6 +1,7 @@
 //! Stopping. `docker stop`, `docker compose down` and the web deploy send
-//! SIGTERM and, 10 s later (Compose's default `stop_grace_period`, which no
-//! polis-api service changes), SIGKILL. SIGTERM and SIGINT are handled alike.
+//! SIGTERM and, after the service's `stop_grace_period`, SIGKILL: 16 s for
+//! polis-api (`STOP_WINDOW`), Compose's default 10 s for the two shadow
+//! services (docker-compose.yml). SIGTERM and SIGINT are handled alike.
 //!
 //! The process is PID 1 in its container, where a signal with no handler is
 //! ignored, so the handlers are installed before any startup work.
@@ -16,7 +17,7 @@
 //! lines (`shadow::stop`).
 //!
 //! Either way, blocking work still running when the process returns is waited
-//! for at most [`RUNTIME_BOUND`], so a stop ends inside the 10 s window. The
+//! for at most [`RUNTIME_BOUND`], so a stop ends inside its window. The
 //! wait holds no database connection: it reads counters.
 use anyhow::Result;
 use std::{
@@ -25,15 +26,27 @@ use std::{
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-/// The longest the main role waits for work in flight. Above the writers' own
-/// bounds on an answer (a vote is answered within 1.25 s of its arrival) and
-/// on waiting for a connection (5 s), well inside the 10 s window.
-pub(crate) const DRAIN_BOUND: Duration = Duration::from_secs(5);
+/// The longest the main role waits for work in flight: a dispatched vote's
+/// worst case on its writer, and half a second more. A vote dispatched just
+/// before the stop resolves (commits or rolls back) within 14 s: up to 5 s
+/// waiting for a writer connection (the pool's dispatched acquisition), up to
+/// 5 s setting one up or checking an idle one, then the vote transaction's
+/// statements that can wait (the provisional latest row, its row lock, the
+/// history row, COMMIT), each at most the writer pool's statement timeout,
+/// 1 s (`post_votes::writer_limits`). So the stop never cuts a dispatched
+/// vote before its COMMIT: a vote answered 202 (outcome unknown) at its 1 s
+/// deadline is stored, or not, before the process exits. Nothing waits this
+/// long unless a dispatch is still running; an idle process exits at once.
+pub(crate) const DRAIN_BOUND: Duration = Duration::from_millis(14_500);
 /// The longest the process waits for blocking work still running once its
 /// tasks are dropped.
 pub(crate) const RUNTIME_BOUND: Duration = Duration::from_millis(500);
 /// How often the drain reads the counters.
 const POLL: Duration = Duration::from_millis(10);
+/// What the container runtime allows polis-api between SIGTERM and SIGKILL:
+/// its `stop_grace_period` in docker-compose.yml.
+#[cfg(test)]
+pub(crate) const STOP_WINDOW: Duration = Duration::from_secs(16);
 
 /// SIGTERM and SIGINT, installed together.
 pub(crate) struct Signals {
@@ -228,9 +241,51 @@ mod tests {
     // dispatch writes, and a stop would hand theirs back. A test that stops
     // holds a stop of its own (`Stop::for_test`, `scoped`, `race_tests`).
 
+    /// The drain bound and the runtime's half second leave a second of
+    /// polis-api's window before SIGKILL.
     #[test]
     fn the_stop_window_has_margin() {
-        assert!(DRAIN_BOUND + RUNTIME_BOUND + Duration::from_secs(1) < Duration::from_secs(10));
+        assert!(DRAIN_BOUND + RUNTIME_BOUND + Duration::from_secs(1) <= STOP_WINDOW);
+    }
+
+    /// A vote dispatched just before the stop resolves on its writer inside
+    /// the drain bound, by the writer's own limits: the dispatched
+    /// acquisition, the longer of a new connection's setup and an idle
+    /// connection's check (a failed check is not followed by a setup), and
+    /// each statement of the vote transaction that can wait, at the writer
+    /// pool's statement timeout.
+    #[test]
+    fn the_drain_bound_covers_a_dispatched_votes_worst_case() {
+        let limits = crate::post_votes::writer_limits();
+        let bounds = limits.connection_bounds();
+        // `post_votes::append`: the provisional latest row, the latest row
+        // FOR UPDATE, the history row, and COMMIT. BEGIN and the SET LOCAL
+        // batch wait on no lock.
+        let waits = 4;
+        let worst = bounds.dispatched_acquire
+            + bounds.setup.max(bounds.io)
+            + limits.statement_timeout * waits;
+        assert_eq!(worst, Duration::from_secs(14));
+        assert!(worst < DRAIN_BOUND, "{worst:?} {DRAIN_BOUND:?}");
+    }
+
+    /// docker-compose.yml gives polis-api `STOP_WINDOW` before SIGKILL. The
+    /// web deploy's teardown (`--profile rust-api down`, no `-t`) and its
+    /// `--force-recreate` both use it.
+    #[test]
+    fn compose_gives_polis_api_its_stop_window() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docker-compose.yml");
+        let compose = std::fs::read_to_string(path).unwrap();
+        let periods: Vec<&str> = compose
+            .lines()
+            .skip_while(|l| *l != "  polis-api:")
+            .skip(1)
+            .take_while(|l| l.is_empty() || l.starts_with("    "))
+            .map(str::trim)
+            .filter(|l| l.starts_with("stop_grace_period:"))
+            .collect();
+        let want = format!("stop_grace_period: {}s", STOP_WINDOW.as_secs());
+        assert_eq!(periods, [want.as_str()], "polis-api in {path}");
     }
 
     #[tokio::test]

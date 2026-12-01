@@ -1,5 +1,6 @@
 //! What the process does when it is told to stop. `docker stop`, `docker
-//! compose down` and the web deploy send SIGTERM and, 10 s later, SIGKILL.
+//! compose down` and the web deploy send SIGTERM and, after the service's
+//! `stop_grace_period` (16 s for polis-api, 10 s for the shadow), SIGKILL.
 //! Each test here starts the real binary against its own database, puts work
 //! in flight, and sends the signal the way the container runtime sends it.
 #![cfg(feature = "db-tests")]
@@ -12,11 +13,12 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// What the container runtime allows between SIGTERM and SIGKILL: Compose's
-/// default `stop_grace_period`, which the polis-api services do not change.
-const STOP_WINDOW: Duration = Duration::from_secs(10);
-/// The most a stop may take, so that it ends inside that window with margin.
-const STOP_MOST: Duration = Duration::from_secs(7);
+/// What the container runtime allows polis-api between SIGTERM and SIGKILL:
+/// its `stop_grace_period` in docker-compose.yml.
+const STOP_WINDOW: Duration = Duration::from_secs(16);
+/// The most a stop may take, so that it ends inside that window with margin:
+/// the drain bound (14.5 s), the runtime's half second, and scheduling.
+const STOP_MOST: Duration = Duration::from_millis(15_800);
 /// A watchdog for events that take milliseconds; never a measure of order.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
@@ -682,6 +684,9 @@ fn sigterm_answers_every_connection_queued_in_the_backlog() {
 /// second for blocking work, and the lines it prints, inside the window with
 /// margin.
 const SHADOW_STOP_MOST: Duration = Duration::from_millis(8500);
+/// What the container runtime allows the shadow between SIGTERM and SIGKILL:
+/// Compose's default `stop_grace_period`, which polis-api-shadow keeps.
+const SHADOW_STOP_WINDOW: Duration = Duration::from_secs(10);
 
 /// The shadow role as production runs `polis-api-shadow` (docker-compose.yml):
 /// the vote observer and the comment observer, each with its own cap.
@@ -924,7 +929,7 @@ fn sigterm_the_shadow_prints_a_stopped_line_for_each_copy_still_waiting_at_its_b
     let bound = Duration::from_millis(stopped["boundMs"].as_u64().unwrap());
     assert!(took >= bound, "it waited its bound: {took:?}");
     assert!(took < SHADOW_STOP_MOST, "{took:?}\n{}", api.everything());
-    assert!(SHADOW_STOP_MOST < STOP_WINDOW);
+    assert!(SHADOW_STOP_MOST < SHADOW_STOP_WINDOW);
     assert_eq!(stopped["drained"], false, "{stopped}");
     assert_eq!(stopped["kept"], 2, "{stopped}");
     assert_eq!(stopped["stopped"], 3, "{stopped}");
