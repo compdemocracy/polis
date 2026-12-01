@@ -2834,8 +2834,10 @@ fn first_contact_commit_unresolved(zid: i32, transaction: i64, status: &'static 
 }
 
 /// A claimed COMMIT the database reports aborted (refused at its end, or its
-/// session ended): nothing was written, and the answer is Node's error for a
-/// failed vote write, never a hand-back. A line and a count (`/health`).
+/// session ended): nothing was written, neither the person nor the vote, so
+/// the request is handed back to Node (the 502 marked
+/// `X-Polis-Vote-Dispatch: not-started`), which stores it once. A line and a
+/// count (`/health`); the route counts the answer as `handedBack`.
 fn first_contact_commit_aborted(zid: i32) {
     let count = FIRST_CONTACT_ABORTED.fetch_add(1, Ordering::Relaxed) + 1;
     eprintln!(
