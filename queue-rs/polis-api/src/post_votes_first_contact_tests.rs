@@ -102,6 +102,7 @@ fn app_with_lane_lifetime(
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: first_contact.then(|| FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
+            looks: db::Pool::new(connector(), commit_look_limits()),
             keys: Arc::new(keys(stage)),
             issuer: "fixture".into(),
             audience: "fixture".into(),
@@ -2065,6 +2066,71 @@ fn a_second_look_keeps_asking_while_the_transaction_is_in_progress() {
     assert_eq!(person_and_vote(&stage), after(before, true));
 }
 
+/// A first vote whose COMMIT's acknowledgement is lost and whose second
+/// look's read stalls inside a connection of the look pool, as on a database
+/// that has stopped answering, asking for `window`; and the route's task.
+fn stalled_look_first_vote(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    window: Duration,
+) -> (DispatchObservation, tokio::task::JoinHandle<Outgoing>) {
+    let observation = DispatchObservation::default();
+    {
+        let mut state = observation.lock().unwrap();
+        state.fault = Some(Fault::StatusReadStalls);
+        state.look_window = Some(window);
+    }
+    let watched = observation.clone();
+    let held = app.clone();
+    let task = rt.spawn(async move {
+        let mut route = Box::pin(crate::route::handle(held, first_request()));
+        std::future::poll_fn(|cx| {
+            observing_dispatch(&watched, || std::future::Future::poll(route.as_mut(), cx))
+        })
+        .await
+    });
+    assert!(
+        eventually(|| observation.lock().unwrap().worker_paused),
+        "the second look reached its stalled read"
+    );
+    (observation, task)
+}
+
+/// Two lost acknowledgements at once, each second look stalled inside a read
+/// that holds a connection of the look pool (both of its connections): first
+/// votes are still admitted and served by Rust, never handed to Node, because
+/// the look reads on a pool of its own and no admission waits in its queue.
+/// (When the look read on the identity read pool, both of its connections
+/// were the looks', and every first vote shed to Node before dispatch.) Let
+/// go, each look finds its COMMIT and answers with the person's token.
+#[test]
+fn two_lost_acknowledgements_at_once_leave_first_votes_admitted() {
+    let stage = stage("first_contact_two_looks");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let looks: Vec<_> = (0..commit_look_limits().size)
+        .map(|_| stalled_look_first_vote(&rt, &app, Duration::from_secs(5)))
+        .collect();
+    for _ in 0..3 {
+        let before = person_and_vote(&stage);
+        let (out, reply, _) = first_vote_with(&rt, &app, ballot("2plain"), None);
+        assert_eq!(answer_of(&out, &reply), Answer::Served, "{reply}");
+        assert!(!marked_for_node(&out), "admitted while two looks ask");
+        assert_eq!(person_and_vote(&stage), after(before, true));
+    }
+    for (observation, _) in &looks {
+        observation.lock().unwrap().worker_released = true;
+    }
+    for (_, task) in looks {
+        let out = rt.block_on(task).unwrap();
+        let reply = reply_of(&out);
+        assert_eq!(answer_of(&out, &reply), Answer::Degraded, "{reply}");
+        assert!(!marked_for_node(&out));
+        let pid = i32::try_from(claims(&stage, reply_token(&reply)).2).unwrap();
+        assert_eq!(stored_votes(&stage, pid, 7), vec![agree()]);
+    }
+}
+
 /// Whether this caller's first vote has reached `place`.
 fn reached(observation: &DispatchObservation, place: Hold) -> bool {
     observation.lock().unwrap().reached.contains(&place)
@@ -2425,8 +2491,9 @@ fn a_first_vote_through_a_second_code_gets_the_code_node_signs() {
 }
 
 /// The writer's pools' evidence: the members' admission (reads) pool, the
-/// append pool, the first contact's pool and the identity read pool.
-fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 4] {
+/// append pool, the first contact's pool, the identity read pool and the
+/// second look's pool.
+fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 5] {
     let writer = app.post_votes.as_ref().unwrap();
     [
         writer.reads.evidence.snapshot(),
@@ -2439,15 +2506,22 @@ fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 4] {
             .evidence
             .snapshot(),
         writer.identity_reads.as_ref().unwrap().evidence.snapshot(),
+        writer
+            .first_contact
+            .as_ref()
+            .unwrap()
+            .looks
+            .evidence
+            .snapshot(),
     ]
 }
 
 /// A COMMIT whose acknowledgement is lost, with its transaction id, is looked
-/// at again on the identity read pool. Landed: the degraded 200, with a token
-/// that verifies for the one person and vote the transaction wrote, counted
-/// as confirmed and never handed back; the look takes one identity read
-/// connection and none of the members' admission pool, the append pool or the
-/// first contact's pool. Not landed (refused at COMMIT, or the session ended
+/// at again on the second look's own pool. Landed: the degraded 200, with a
+/// token that verifies for the one person and vote the transaction wrote,
+/// counted as confirmed and never handed back; the look takes one connection
+/// of its own pool and none of the members' admission pool, the append pool,
+/// the first contact's pool or the identity read pool (admission's only). Not landed (refused at COMMIT, or the session ended
 /// during it): Node's error for a failed write (500 `polis_err_vote`),
 /// unmarked, with nothing written and no token, counted as aborted.
 #[test]
@@ -2496,9 +2570,15 @@ fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() 
     let after_pools = second_look_pools(&app);
     let acquired = |i: usize| after_pools[i][0] - pools[i][0];
     assert_eq!(
-        [acquired(0), acquired(1), acquired(2), acquired(3)],
-        [0, 0, 1, 2],
-        "members' reads, append, first contact, identity reads (admission and the second look)"
+        [
+            acquired(0),
+            acquired(1),
+            acquired(2),
+            acquired(3),
+            acquired(4)
+        ],
+        [0, 0, 1, 1, 1],
+        "members' reads, append, first contact, identity reads (admission), the second look's pool"
     );
 
     // Not landed: refused at COMMIT, and the session ended during COMMIT.
