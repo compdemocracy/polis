@@ -748,6 +748,7 @@ pub(crate) mod database {
     ) -> Writer {
         let connector = || Connector::Plain(Box::new(config.clone()));
         Writer {
+            wait: false,
             budget: insert_limits.statement_timeout,
             pool: db::Pool::writer(connector(), insert_limits),
             reads: db::Pool::new(connector(), read_limits()),
@@ -1785,6 +1786,82 @@ pub(crate) mod database {
             .status,
             200
         );
+        drop(fixture);
+        drop(rt);
+    }
+
+    /// With the wait switch, a comment whose admission pool and insert pool
+    /// are both full waits for its connections, past the bounds that hand it
+    /// back without the switch, and is stored and answered: nothing is
+    /// handed back.
+    #[test]
+    fn with_the_wait_switch_full_pools_wait_and_the_comment_is_stored() {
+        let db = Database::new("wait_full");
+        let mut c = db.connect();
+        let rt = runtime();
+        let (mut waiting, key) = writer(&db, vec![]);
+        let connector = || Connector::Plain(Box::new(db.config.clone()));
+        waiting.wait = true;
+        waiting.pool = db::Pool::writer(
+            connector(),
+            crate::post_votes::wait::comment_insert(writer_limits()),
+        );
+        waiting.reads = db::Pool::new(
+            connector(),
+            crate::post_votes::wait::admission_reads(read_limits()),
+        );
+        let fixture = fixture_of(&db, waiting, key);
+        let writer = fixture.app.post_comments.as_ref().unwrap();
+        let pools: Vec<Arc<db::Pool>> = (0..writer_limits().size)
+            .map(|_| writer.pool.clone())
+            .chain((0..read_limits().size).map(|_| writer.reads.clone()))
+            .collect();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let mut releases = Vec::new();
+        let mut held = Vec::new();
+        for pool in &pools {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release_tx);
+            let entered_tx = entered_tx.clone();
+            let pool = pool.clone();
+            held.push(rt.spawn(async move {
+                pool.with(move |_| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for _ in &pools {
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let before = count(&mut c, "select count(*) from comments");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(releases);
+        });
+        let started = Instant::now();
+        let out = send(
+            &rt,
+            &fixture,
+            &member(),
+            &comment(json!({"txt": "Generated waited for a slot"})),
+        );
+        assert_eq!(out.status, 200);
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        for reason in [
+            "writer_unavailable",
+            "admission_unavailable",
+            "admission_timeout",
+        ] {
+            assert_eq!(writer.counted(reason), 0, "{reason}");
+        }
+        assert_eq!(count(&mut c, "select count(*) from comments"), before + 1);
+        release.join().unwrap();
+        for task in held {
+            rt.block_on(task).unwrap().unwrap();
+        }
         drop(fixture);
         drop(rt);
     }

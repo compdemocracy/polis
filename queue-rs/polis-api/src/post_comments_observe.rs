@@ -193,6 +193,7 @@ impl Observer {
             verifier: &self.verifier,
             reads: &self.reads,
             admins: &self.admins,
+            deadline: super::ADMISSION_DEADLINE,
         }
     }
 

@@ -1712,6 +1712,7 @@ mod database_tests {
         assert!(refused.starts_with("err "), "{refused}");
         let db = fixture("observe_never_live");
         let live = || Writer {
+            wait: false,
             pool: db::Pool::writer(connector(&db)(), read_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(&db)(), read_limits())),
             verifier: participant::Verifier::new(&keys.public, "fixture", "fixture").unwrap(),
@@ -2012,6 +2013,7 @@ mod database_tests {
         let mut app = App::new(&cfg(true), common.clone());
         app.version_reads = true;
         app.post_votes = Some(Writer {
+            wait: false,
             pool: db::Pool::writer(connector(&db)(), read_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(&db)(), read_limits())),
             verifier: participant::Verifier::new(&keys.public, "fixture", "fixture").unwrap(),

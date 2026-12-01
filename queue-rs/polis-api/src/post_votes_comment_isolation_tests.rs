@@ -71,6 +71,7 @@ fn stalled_comment_inserts_do_not_delay_votes() {
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     // The vote writer with its production bounds.
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(connector(), read_limits()),
         background: NotificationPool::new(db::Pool::writer(

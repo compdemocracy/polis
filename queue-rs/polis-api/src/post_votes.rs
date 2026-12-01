@@ -24,6 +24,9 @@ use std::{
 #[path = "writer_priorities.rs"]
 mod writer_priorities;
 
+#[path = "writer_wait.rs"]
+pub(crate) mod wait;
+
 #[path = "post_votes_observe.rs"]
 pub(crate) mod observe;
 pub(crate) use observe::Observer;
@@ -38,7 +41,7 @@ pub const PATH: &str = contract::PATH;
 pub(crate) use contract::{InvalidField, boolean, integer, string};
 pub(crate) const MAX_BODY_BYTES: usize = 65536;
 const REJECTED_COMMENT_MOD: i32 = -1;
-const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
 const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
 // Accepted work may outlive the HTTP response. Report writer contention while
 // preserving queue position until the pool's dispatched-acquisition cutoff.
@@ -66,6 +69,11 @@ pub(crate) struct Writer {
     /// no external id (`FIRST_CONTACT_SWITCH`). None, the request is handed
     /// back exactly as before the switch existed.
     pub(crate) first_contact: Option<FirstContact>,
+    /// `POLIS_API_POST_VOTES_WAIT=1` (`WAIT_SWITCH`): admission waits for its
+    /// connection and the reply waits for the vote, within `wait`'s bounds,
+    /// instead of handing the request back at 100 ms, 250 ms and 1 s. Off,
+    /// every bound is what it was before the switch existed.
+    pub(crate) wait: bool,
 }
 
 /// What a first contact writes with: a pool of its own on the primary, and the
@@ -130,6 +138,7 @@ impl Writer {
             // never set; its own tests count it.
             identity_reads: _,
             first_contact: _,
+            wait: _,
         } = self;
         let NotificationPool {
             pool: background_pool,
@@ -173,6 +182,20 @@ impl Writer {
             identity: self.identity_no_write,
             identity_reads: self.identity_reads.as_ref(),
             first_contact: self.first_contact.is_some(),
+            deadline: if self.wait {
+                wait::ADMISSION
+            } else {
+                ADMISSION_DEADLINE
+            },
+        }
+    }
+
+    /// How long a dispatched vote's reply waits for it.
+    fn reply_deadline(&self) -> Duration {
+        if self.wait {
+            wait::VOTE_REPLY
+        } else {
+            DISPATCH_DEADLINE
         }
     }
 }
@@ -229,6 +252,13 @@ fn identity_no_write_switch() -> Result<bool> {
 /// the participant signing key is then required. Another value is a startup
 /// error.
 pub(crate) const FIRST_CONTACT_SWITCH: &str = "POLIS_API_POST_VOTES_FIRST_CONTACT";
+
+/// The live writer's wait switch (`wait`). Unset, empty or `0` is off:
+/// admission and the reply keep the bounds they had before the switch
+/// existed. `1` waits, on the writer's own pools, within `wait`'s bounds.
+/// Read only by the main role, and accepted only beside
+/// `POLIS_API_POST_VOTES=1`; another value is a startup error.
+pub(crate) const WAIT_SWITCH: &str = "POLIS_API_POST_VOTES_WAIT";
 
 fn first_contact_switch() -> Result<bool> {
     match std::env::var(FIRST_CONTACT_SWITCH).ok().as_deref() {
@@ -312,6 +342,19 @@ pub(crate) fn configure(
         !first_contact || identity_no_write,
         "{FIRST_CONTACT_SWITCH}=1 requires {IDENTITY_NO_WRITE_SWITCH}=1 and POLIS_API_POST_VOTES=1"
     );
+    // The wait switch: never read by the shadow role.
+    let waiting = role == crate::shadow::Role::Main && wait::switch(WAIT_SWITCH)?;
+    anyhow::ensure!(
+        !waiting || switch == Switch::Live,
+        "{WAIT_SWITCH}=1 requires POLIS_API_POST_VOTES=1"
+    );
+    let admission_limits = |limits: db::Limits| {
+        if waiting {
+            wait::admission_reads(limits)
+        } else {
+            limits
+        }
+    };
     match (role, switch) {
         (_, Switch::Off) => return Ok(Configured::Off),
         (crate::shadow::Role::Main, Switch::Observe) => anyhow::bail!(
@@ -428,7 +471,7 @@ pub(crate) fn configure(
         verifier,
         reads: db::Pool::new(
             config::connector_for_dsn(&dsn, "polis-api-vote-reads/1")?,
-            read_limits(),
+            admission_limits(read_limits()),
         ),
         admins,
         priorities,
@@ -437,12 +480,13 @@ pub(crate) fn configure(
         identity_reads: if identity_no_write {
             Some(db::Pool::new(
                 config::connector_for_dsn(&dsn, "polis-api-vote-identity-reads/1")?,
-                identity_read_limits(),
+                admission_limits(identity_read_limits()),
             ))
         } else {
             None
         },
         first_contact,
+        wait: waiting,
     }))
 }
 
@@ -459,6 +503,9 @@ struct Admission<'a> {
     identity_reads: Option<&'a Arc<db::Pool>>,
     /// The live writer's first-contact switch; always false in observe mode.
     first_contact: bool,
+    /// How long admission may take: `ADMISSION_DEADLINE`, or with the wait
+    /// switch `wait::ADMISSION`.
+    deadline: Duration,
 }
 
 fn request(req: &Request) -> Option<(String, contract::Request)> {
@@ -1530,7 +1577,7 @@ async fn prepare(
     };
     let env = app.math_env.clone();
     let started = tokio::time::Instant::now();
-    let admission = tokio::time::timeout(ADMISSION_DEADLINE, async {
+    let admission = tokio::time::timeout(writer.deadline, async {
         let cache = writer.priorities.clone();
         let follow_on = writer.follow_on.clone();
         let identity_on = writer.identity;
@@ -1718,7 +1765,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     // deadline without a receipt is explicitly unknown (202), never a failure
     // that nginx may replay.
     let fallback_pid = admitted.pid;
-    let reply_deadline = tokio::time::Instant::now() + DISPATCH_DEADLINE;
+    let reply_deadline = tokio::time::Instant::now() + writer.reply_deadline();
     let task = tokio::spawn(lane.run(admitted, fields, reply_deadline));
     match tokio::time::timeout_at(reply_deadline, task).await {
         Ok(Ok(Ok(Outcome::Success(body)))) => accepted(req, res, body),
