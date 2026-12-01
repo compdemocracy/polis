@@ -787,6 +787,47 @@ pub fn names_admission(
     })
 }
 
+/// Whether `named`, the `config_effective` of a named run of the same
+/// conversation under another of [`NAMED_RULES`], names exactly the comments
+/// `source`, a keyword run's `config_effective`, laid out: then its names
+/// are these comments' names, and the model is not asked again for them
+/// (`db::naming_sources`, `names_from`). The caller has already matched the
+/// namer and that the named run succeeded.
+///
+/// Exact, from two census values every run carries (a named run carries its
+/// source's, [`names_admission`]): `shadow.comment_set_sha256` is over every
+/// comment of the conversation (tid, moderation, active, a digest of the
+/// text), so equal digests mean the same comments in the same states; and
+/// the three rules are nested over one set of comments (what participants
+/// are shown, then every comment but the moderated-out ones, then every
+/// comment), whatever the velocities and the strict moderation, so two
+/// rules that keep the same number of comments with text
+/// (`shadow.selected`) keep the same comments with text, which are the
+/// comments a run lays out, clusters and names. The selection digests
+/// cannot be compared: each begins with its rule's name, so they differ
+/// across rules even for the same comments. Under the same rule this is
+/// never true (the selection digest decides that, `NamingSource::named`),
+/// nor for a run that does not carry both values.
+pub fn same_comments_under_another_rule(source: &Value, named: &Value) -> bool {
+    let rule = |c: &Value| {
+        c["selection"]
+            .as_str()
+            .filter(|s| NAMED_RULES.contains(s))
+            .map(str::to_owned)
+    };
+    let (Some(a), Some(b)) = (rule(source), rule(named)) else {
+        return false;
+    };
+    let (s, n) = (&source["shadow"], &named["shadow"]);
+    a != b
+        && s["comment_set_sha256"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty() && n["comment_set_sha256"].as_str() == Some(d))
+        && s["selected"]
+            .as_i64()
+            .is_some_and(|k| n["selected"].as_i64() == Some(k))
+}
+
 /// Rest after a run: d·(1−duty)/duty.
 pub fn rest_ms(duty: f64, run_ms: i64) -> i64 {
     ((run_ms.max(0) as f64) * (1.0 - duty) / duty).round() as i64
@@ -1871,6 +1912,137 @@ mod tests {
                 "{rule}: {args:?}"
             );
         }
+    }
+
+    /// One conversation's comments, each active, shown (velocity 1) and
+    /// unmoderated, tids 1 to `n`.
+    fn shown_comments(n: i64) -> Vec<crate::jobs::inputs::contract::Comment> {
+        (1..=n)
+            .map(|tid| crate::jobs::inputs::contract::Comment {
+                tid,
+                zid: 7,
+                pid: tid,
+                txt: format!("comment {tid}"),
+                created: Some(tid),
+                r#mod: 0,
+                active: true,
+                velocity: Some(1.0),
+            })
+            .collect()
+    }
+
+    /// The keyword run of conversation 7 under `rule` of `comments`, as the
+    /// scheduler admits it (the census by `db::comment_set_of`, the
+    /// computation it reads Postgres for).
+    #[allow(clippy::unwrap_used)]
+    fn keyword_run_of(
+        rule: &'static str,
+        comments: &[crate::jobs::inputs::contract::Comment],
+    ) -> Value {
+        let census = crate::shadow::db::comment_set_of(comments, rule, false).unwrap();
+        if rule == SELECTION {
+            admission(7, &census, Some(Set::Benchmark), None).config
+        } else {
+            rule_admission(7, &census, None, None).config
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn identical_comment_sets_under_two_rules_are_named_once_and_differing_ones_each() {
+        let named_under = |rule, comments: &[_]| {
+            names_admission(7, SOURCE, &keyword_run_of(rule, comments), &haiku())
+                .unwrap()
+                .config
+        };
+        // Nothing moderated, nothing muted: the three rules keep the same
+        // comments. A named run of any rule names every other rule's source.
+        let same = shown_comments(4);
+        for named in NAMED_RULES {
+            for other in NAMED_RULES {
+                let source = keyword_run_of(other, &same);
+                assert_eq!(
+                    same_comments_under_another_rule(&source, &named_under(named, &same)),
+                    named != other,
+                    "{other} by a named run under {named}"
+                );
+            }
+        }
+        // The selection digests differ across rules for the same comments, so
+        // they cannot decide it.
+        assert_ne!(
+            keyword_run_of(SELECTION, &same)["shadow"]["selection_sha256"],
+            keyword_run_of(ALL_COMMENTS, &same)["shadow"]["selection_sha256"]
+        );
+
+        // One comment moderated out: shown and all-but-moderated-out keep the
+        // same three, every-comment keeps four. Named for every comment and for
+        // what is shown, each; all-but-moderated-out takes the shown names.
+        let mut one_out = shown_comments(4);
+        one_out[3].r#mod = -1;
+        let shown = named_under(SELECTION, &one_out);
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &one_out),
+            &shown
+        ));
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(SELECTION, &one_out),
+            &named_under(ALL_COMMENTS, &one_out)
+        ));
+        assert!(same_comments_under_another_rule(
+            &keyword_run_of(ALL_BUT_MODERATED_OUT, &one_out),
+            &shown
+        ));
+
+        // One comment muted (velocity 0): not shown, kept by the other two.
+        let mut muted = shown_comments(4);
+        muted[0].velocity = Some(0.0);
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_BUT_MODERATED_OUT, &muted),
+            &named_under(SELECTION, &muted)
+        ));
+        assert!(same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &muted),
+            &named_under(ALL_BUT_MODERATED_OUT, &muted)
+        ));
+
+        // A moderated-out comment with no text is laid out by no rule: the
+        // comments laid out are the same, so named once.
+        let mut blank = shown_comments(4);
+        blank.push(crate::jobs::inputs::contract::Comment {
+            txt: "  ".into(),
+            r#mod: -1,
+            ..blank[0].clone()
+        });
+        blank[4].tid = 5;
+        assert!(same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &blank),
+            &named_under(SELECTION, &blank)
+        ));
+
+        // A comment's text changed between the two runs: another comment set.
+        let mut edited = shown_comments(4);
+        edited[2].txt = "comment three, edited".into();
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &edited),
+            &named_under(SELECTION, &same)
+        ));
+        // One comment more: another comment set.
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &shown_comments(5)),
+            &named_under(SELECTION, &same)
+        ));
+
+        // A run that does not carry both census values is never alike.
+        let source = keyword_run_of(ALL_COMMENTS, &same);
+        for field in ["comment_set_sha256", "selected"] {
+            let mut bare = named_under(SELECTION, &same);
+            bare["shadow"][field] = Value::Null;
+            assert!(!same_comments_under_another_rule(&source, &bare), "{field}");
+        }
+        let mut other_rule = named_under(SELECTION, &same);
+        other_rule["selection"] = json!("all_comments/2");
+        assert!(!same_comments_under_another_rule(&source, &other_rule));
     }
 
     #[test]

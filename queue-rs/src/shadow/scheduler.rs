@@ -958,6 +958,7 @@ impl<'a> Scheduler<'a> {
             named,
             asked,
             asks,
+            names_from,
         } in sources
         {
             let Some((source_job, source_config)) = source else {
@@ -968,6 +969,17 @@ impl<'a> Scheduler<'a> {
                     log(
                         "already_named",
                         json!({"job_id": source_job, "namer": namer, "selection": selection}),
+                    );
+                }
+                continue;
+            }
+            // The same comments are named under another rule: not paid twice.
+            if let Some((from, from_selection)) = names_from {
+                if self.named_passed.insert(source_job.clone()) {
+                    log(
+                        "names_shared",
+                        json!({"job_id": source_job, "namer": namer, "selection": selection,
+                               "names_from": from, "names_from_selection": from_selection}),
                     );
                 }
                 continue;
