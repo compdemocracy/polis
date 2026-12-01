@@ -6,7 +6,8 @@ import { useAuth } from 'react-oidc-context'
 import { useEffect, useState } from 'react'
 import { useSelector, useDispatch } from 'react-redux'
 
-import { checkConvoPermissions, useUser, hasDelphiEnabled } from '../../util/auth'
+import { checkConvoPermissions, useUser } from '../../util/auth'
+import { POLIS2_YES, usePolis2Access } from '../../util/polis2Access'
 import { populateConversationDataStore, resetMetadataStore } from '../../actions'
 import { ConversationDataProvider, useConversationData } from '../../util/conversation_data'
 import ConversationConfig from './ConversationConfig'
@@ -27,7 +28,7 @@ const ConversationAdmin = () => {
   const location = useLocation()
   const conversationData = useConversationData()
   const userContext = useUser()
-  const { user: authUser } = useAuth()
+  const polis2Access = usePolis2Access()
 
   const [permissionState, setPermissionState] = useState('CHECKING') // CHECKING, PERMITTED, DENIED
 
@@ -84,7 +85,7 @@ const ConversationAdmin = () => {
             />
             <Route path="invite-tree" element={<InviteTree />} />
             <Route path="invite-codes" element={<InviteCodes />} />
-            {hasDelphiEnabled(authUser) && (
+            {polis2Access === POLIS2_YES && (
               <Route path="participants" element={<ParticipantManagement />} />
             )}
           </Routes>
@@ -197,7 +198,7 @@ const ConversationAdmin = () => {
             </Link>
           </Box>
         )}
-        {hasDelphiEnabled(authUser) && (
+        {polis2Access === POLIS2_YES && (
           <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
             <Link
               sx={{
@@ -208,7 +209,7 @@ const ConversationAdmin = () => {
             </Link>
           </Box>
         )}
-        {hasDelphiEnabled(authUser) && (
+        {polis2Access === POLIS2_YES && (
           <Box sx={{ mb: [0, 0, 3], whiteSpace: 'nowrap' }}>
             <Link
               sx={{

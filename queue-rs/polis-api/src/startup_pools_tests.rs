@@ -144,6 +144,7 @@ impl App {
                 post_treevite_waves,
                 treevite_write,
                 treevite_codes,
+                delphi_entitlements,
                 revocations,
             ],
             other: [

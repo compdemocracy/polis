@@ -48,7 +48,7 @@ pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
 /// for a writer connection plus the insert's statement bound, so that an
 /// insert PostgreSQL refuses at either of the pool's bounds is reported, and
 /// handed back to Node, before the deadline answers "unknown".
-const DISPATCH_DEADLINE: Duration = Duration::from_millis(1500);
+pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_millis(1500);
 const BACKGROUND_MAX_PENDING: usize = 64;
 
 pub(crate) struct Writer {
@@ -57,6 +57,9 @@ pub(crate) struct Writer {
     background: Arc<Background>,
     verifier: participant::Verifier,
     admins: Vec<i32>,
+    /// `POLIS_API_POST_COMMENTS_SEEDS`: a moderator's seed comment is
+    /// written here, not handed back.
+    seeds: bool,
     /// The time the transaction's statements may take in all: the insert
     /// pool's statement bound.
     budget: Duration,
@@ -103,6 +106,7 @@ impl Writer {
         verifier: participant::Verifier,
         admins: Vec<i32>,
         waiting: bool,
+        seeds: bool,
     ) -> Result<Self> {
         let (insert, admission) = if waiting {
             (
@@ -121,6 +125,7 @@ impl Writer {
             )),
             verifier,
             admins,
+            seeds,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
             wait: waiting,
@@ -138,6 +143,7 @@ impl Writer {
             background,
             verifier: _,
             admins: _,
+            seeds: _,
             budget: _,
             reasons: _,
             wait: _,
@@ -168,6 +174,7 @@ impl Writer {
             } else {
                 ADMISSION_DEADLINE
             },
+            seeds: self.seeds,
         }
     }
 
@@ -216,6 +223,30 @@ fn parse_switch(value: Option<&str>) -> Result<Switch> {
         Some("1") => Ok(Switch::Live),
         Some("observe") => Ok(Switch::Observe),
         Some(_) => anyhow::bail!("POLIS_API_POST_COMMENTS must be unset, 0, 1 or observe"),
+    }
+}
+
+/// What `POLIS_API_POST_COMMENTS_SEEDS` asks of the live handler: unset,
+/// empty or `0` hands every request carrying the seed flag back to Node;
+/// `1` writes a moderator's seed as Node does. Another value is a startup
+/// error, never a silent off.
+fn parse_seeds(value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => anyhow::bail!("POLIS_API_POST_COMMENTS_SEEDS must be unset, 0 or 1"),
+    }
+}
+
+/// What a role does with the seed switch. Only the live handler reads it:
+/// the shadow role observes seed comments whatever it says, so `1` there
+/// is refused rather than ignored.
+fn seeds_mode(switch: Switch, seeds: bool) -> Result<bool> {
+    match (switch, seeds) {
+        (Switch::Observe, true) => anyhow::bail!(
+            "POLIS_API_POST_COMMENTS_SEEDS is the live handler's switch: the shadow role observes seed comments without it"
+        ),
+        (_, seeds) => Ok(seeds),
     }
 }
 
@@ -280,6 +311,14 @@ pub(crate) fn configure(
     if switch == Switch::Off {
         return Ok(Configured::Off);
     }
+    let seeds = seeds_mode(
+        switch,
+        parse_seeds(
+            std::env::var("POLIS_API_POST_COMMENTS_SEEDS")
+                .ok()
+                .as_deref(),
+        )?,
+    )?;
     // Node detects a comment's language when its translation setting is on.
     // That provider stays Node's: an absent setting does not mean off.
     anyhow::ensure!(
@@ -315,6 +354,7 @@ pub(crate) fn configure(
         verifier,
         admins,
         waiting,
+        seeds,
     )?)))
 }
 
@@ -323,6 +363,9 @@ pub(crate) fn configure(
 struct Comment {
     text: CommentText,
     vote: Option<VoteChoice>,
+    /// The request carried the seed flag. Whose seed it is, and so whether
+    /// Node honours it, is admission's to say.
+    seed: bool,
 }
 
 /// The request's shape, with the reason a request is handed back. Nothing
@@ -334,7 +377,15 @@ struct Comment {
 /// reads them, and neither does this. `xid` is a parameter of the route and
 /// selects another identity; `x_name`, `x_profile_image_url` and `x_email`
 /// travel with it. Any other key is one no client of this repository sends.
+#[cfg(test)]
 fn request_reasoned(req: &Request) -> Result<(String, Comment), &'static str> {
+    request_reasoned_with(req, false)
+}
+
+/// `request_reasoned`, and with `seeds` a request carrying the seed flag is
+/// admitted to the next step instead of handed back: the live handler with
+/// `POLIS_API_POST_COMMENTS_SEEDS` on, and observe mode.
+fn request_reasoned_with(req: &Request, seeds: bool) -> Result<(String, Comment), &'static str> {
     if req.method != "POST" {
         return Err("shape_method");
     }
@@ -407,10 +458,18 @@ fn request_reasoned(req: &Request) -> Result<(String, Comment), &'static str> {
         return Err("txt_nul");
     }
     // Node honours the flag for a moderator and ignores it for anyone else.
-    if is_seed == Some(true) {
+    // Without `seeds` every request carrying it is handed back.
+    let seed = is_seed == Some(true);
+    if seed && !seeds {
         return Err("is_seed");
     }
-    Ok((cid, Comment { text, vote }))
+    Ok((cid, Comment { text, vote, seed }))
+}
+
+/// Whether this process takes a request carrying the seed flag past its
+/// shape: observe mode always, the live handler only with its seed switch.
+fn seeds_accepted(app: &App) -> bool {
+    app.post_comments_observe.is_some() || app.post_comments.as_ref().is_some_and(|w| w.seeds)
 }
 
 /// Why the route prelude answers a comment without reaching `handle`. Pure:
@@ -422,7 +481,7 @@ fn ineligible(app: &App, req: &Request) -> Option<&'static str> {
     if !app.production {
         return Some("not_production");
     }
-    if let Err(reason) = request_reasoned(req) {
+    if let Err(reason) = request_reasoned_with(req, seeds_accepted(app)) {
         return Some(reason);
     }
     if !(app.dev_mode
@@ -456,6 +515,8 @@ struct Admission<'a> {
     /// How long admission may take: `ADMISSION_DEADLINE`, or with the wait
     /// switch `wait::ADMISSION`.
     deadline: Duration,
+    /// Requests carrying the seed flag reach admission.
+    seeds: bool,
 }
 
 /// A database error with nothing of the statement, its parameters or the
@@ -503,6 +564,7 @@ fn admit(
     cid: &str,
     identity: &participant::Verified,
     text: &CommentText,
+    seed: bool,
 ) -> Result<Result<Admitted, Refusal>> {
     let Some(zid) = db::zid_for_conversation_id(c, cid)? else {
         return Ok(Err(("unknown_conversation", None)));
@@ -527,8 +589,11 @@ fn admit(
     let flag = |index: usize| -> Result<bool> {
         Ok(row.try_get::<_, Option<bool>>(index)?.unwrap_or(false))
     };
-    // A moderator's comment starts approved, and may be a seed.
-    if flag(4)? {
+    // A moderator's comment starts approved, and may be a seed. Only a
+    // moderator's seed is modelled; a moderator's other comments stay
+    // Node's. A seed flag from anyone else is ignored, as Node ignores it.
+    let moderator = flag(4)?;
+    if moderator && !seed {
         return Ok(Err(("moderator", Some(zid))));
     }
     if flag(2)? {
@@ -552,6 +617,7 @@ fn admit(
         active: flag(0)?,
         strict: flag(1)?,
         existing,
+        seed: moderator && seed,
     }))
 }
 
@@ -613,6 +679,9 @@ struct Checked {
     admitted: Admitted,
     text: CommentText,
     vote: Option<VoteChoice>,
+    /// The request carried the seed flag (`admitted.seed` says whether it
+    /// is a moderator's seed).
+    seed: bool,
     admission: Duration,
 }
 
@@ -623,6 +692,7 @@ async fn prepare(writer: Admission<'_>, req: &Request) -> Result<Prepared, Refus
         admitted,
         text,
         vote,
+        seed: _,
         admission,
     } = check(writer, req).await?;
     Ok(Prepared {
@@ -635,7 +705,8 @@ async fn prepare(writer: Admission<'_>, req: &Request) -> Result<Prepared, Refus
 /// alike: the same shape check, token verification, admin refusal and
 /// admission statement, under the same deadline.
 async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused> {
-    let (cid, comment) = request_reasoned(req).map_err(Refused::before_admission)?;
+    let (cid, comment) =
+        request_reasoned_with(req, writer.seeds).map_err(Refused::before_admission)?;
     let Some(auth) = req.headers.get("authorization") else {
         return Err(Refused::before_admission("no_token"));
     };
@@ -649,14 +720,14 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
     if writer.admins.contains(&identity.uid().0) {
         return Err(Refused::before_admission("admin"));
     }
-    let Comment { text, vote } = comment;
+    let Comment { text, vote, seed } = comment;
     let started = tokio::time::Instant::now();
     let lookup = text.clone();
     let admission = tokio::time::timeout(
         writer.deadline,
         writer
             .reads
-            .with(move |c| admit(c, &cid, &identity, &lookup).map_err(scrub)),
+            .with(move |c| admit(c, &cid, &identity, &lookup, seed).map_err(scrub)),
     )
     .await;
     let admission_time = started.elapsed();
@@ -675,6 +746,7 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
         admitted,
         text,
         vote,
+        seed,
         admission: admission_time,
     })
 }
@@ -683,11 +755,14 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
 /// trigger, which assigns the number under the conversation's comment-number
 /// lock and holds that lock until the transaction ends. Only a
 /// `Writable` can be inserted, and no strict conversation's row is one.
+/// `mod` and `is_seed` are the row's: a moderator's seed is approved on
+/// arrival and marked a seed.
 fn insert(
     c: &mut impl postgres::GenericClient,
     writable: &Writable,
 ) -> Result<i32, postgres::Error> {
     let row = writable.row();
+    let (moderation, is_seed) = (row.moderation(), row.is_seed());
     c.query_one(
         "insert into comments
          (pid, zid, txt, velocity, active, mod, uid, anon, is_seed, created, tid, lang, lang_confidence)
@@ -699,10 +774,10 @@ fn insert(
             &row.text,
             &crate::post_comments_decision::VELOCITY,
             &Row::ACTIVE,
-            &crate::post_comments_decision::UNMODERATED,
+            &moderation,
             &row.uid,
             &Row::ANON,
-            &Row::IS_SEED,
+            &is_seed,
         ],
     )?
     .try_get(0)

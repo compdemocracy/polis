@@ -24,8 +24,12 @@ export API_SERVER_PORT=${API_SERVER_PORT:-5000}
 # comments, and its copies have a rate of their own: at most
 # COMMENTS_SHADOW_RATE a second on this box and COMMENTS_SHADOW_BURST more at
 # once. A copy over that is dropped in the copy's own location; the request
-# is never limited. Both shadows may be selected together. No route here
-# writes comments yet: the selector that does must be refused together with
+# is never limited. Both shadows may be selected together. postComments
+# sends POST /api/v3/comments to polis-api's comment handler as postVotes
+# sends the vote, and hands a comment back to Node only when nothing can have
+# been stored. It shares /api/v3/comments with comments as postVotes shares
+# /api/v3/votes with votesRead: with both selected, the postComments location
+# answers that path for every method. It is refused together with
 # commentsShadow, as postVotes is with votesShadow.
 # The read shadows (votesReadShadow, commentsReadShadow, nextCommentShadow)
 # do the same for GET /api/v3/votes, GET /api/v3/comments and GET
@@ -161,6 +165,10 @@ for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
       RUST_API_VOTE_MAP_ENTRIES="    /api/v3/votes ${RUST_API_UPSTREAM};
 "
       rust_api_locations="${rust_api_locations} postVotes"
+      ;;
+    postComments)
+      case " $rust_api_locations " in *" postComments "*) continue ;; esac
+      rust_api_locations="${rust_api_locations} postComments"
       ;;
     votesShadow)
       case " $rust_api_shadows " in *" votesShadow "*) continue ;; esac
@@ -344,6 +352,12 @@ for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
 "
       rust_api_locations="${rust_api_locations} treeviteMe"
       ;;
+    delphiEntitlements)
+      case " $rust_api_locations " in *" delphiEntitlements "*) continue ;; esac
+      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/delphi/entitlements ${RUST_API_UPSTREAM};
+"
+      rust_api_locations="${rust_api_locations} delphiEntitlements"
+      ;;
     recentStarted)
       case " $rust_api_locations " in *" recentStarted "*) continue ;; esac
       RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/conversations/recently_started ${RUST_API_UPSTREAM};
@@ -444,6 +458,10 @@ rust_api_conflict=""
 case "$rust_api_shadows:$rust_api_locations " in
   *" votesShadow"*:*" postVotes "*) rust_api_conflict="votesShadow and postVotes" ;;
 esac
+rust_api_comment_conflict=""
+case "$rust_api_shadows:$rust_api_locations " in
+  *" commentsShadow"*:*" postComments "*) rust_api_comment_conflict="commentsShadow and postComments" ;;
+esac
 # A read shadow observes the reads Node answers, so it is refused together
 # with the read route that would have Rust answer them.
 rust_api_read_conflict=""
@@ -458,10 +476,13 @@ for shadow in $rust_api_read_shadows; do
   esac
 done
 if [ -n "$rust_api_unknown" ]; then
-  echo "ERROR RUST_API_ROUTES: unknown route(s):${rust_api_unknown} (known: pca2 owner-conversations comments reportComments nextComment reportExportPg metadataQuery testConnection perfStats testDatabase contexts domainWhitelist metadataQuestions metadataAnswers conversationPage locations bid myInvitesCsv participantsRead ptptois votesRead votesFamous postVotes votesShadow commentsShadow votesReadShadow commentsReadShadow nextCommentShadow metadataRead metadataChoices recentStarted recentActivity treeviteWaves treeviteInvites treeviteCsv conversationPreload participationRead allConversations reportsRead bidToPid conversationStats statementImportance topicSelections treeviteMyInvites treeviteMe topicPrioritize xidReport opsCatchall opsPage opsWhoami collectiveStatement topicStats delphiLogs delphiRun delphiResult delphiTopicMap delphiVisualizations delphiReports delphiRead integratePage adminPage einvitesRead legacyConversations robots). Selection rejected." >&2
+  echo "ERROR RUST_API_ROUTES: unknown route(s):${rust_api_unknown} (known: pca2 owner-conversations comments reportComments nextComment reportExportPg metadataQuery testConnection perfStats testDatabase contexts domainWhitelist metadataQuestions metadataAnswers conversationPage locations bid myInvitesCsv participantsRead ptptois votesRead votesFamous postVotes postComments votesShadow commentsShadow votesReadShadow commentsReadShadow nextCommentShadow metadataRead metadataChoices recentStarted recentActivity treeviteWaves treeviteInvites treeviteCsv conversationPreload participationRead allConversations reportsRead bidToPid conversationStats statementImportance topicSelections treeviteMyInvites treeviteMe topicPrioritize xidReport opsCatchall opsPage opsWhoami collectiveStatement topicStats delphiLogs delphiRun delphiResult delphiTopicMap delphiVisualizations delphiReports delphiRead integratePage adminPage einvitesRead legacyConversations robots delphiEntitlements). Selection rejected." >&2
   exit 1
 elif [ -n "$rust_api_conflict" ]; then
   echo "ERROR RUST_API_ROUTES: ${rust_api_conflict} cannot be selected together (the shadow observes the votes Node answers). Selection rejected." >&2
+  exit 1
+elif [ -n "$rust_api_comment_conflict" ]; then
+  echo "ERROR RUST_API_ROUTES: ${rust_api_comment_conflict} cannot be selected together (the shadow observes the comments Node answers). Selection rejected." >&2
   exit 1
 elif [ -n "$rust_api_read_conflict" ]; then
   echo "ERROR RUST_API_ROUTES: ${rust_api_read_conflict} cannot be selected together (a read shadow observes the reads Node answers). Selection rejected." >&2
@@ -489,6 +510,12 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
     *" delphiTopicMap "*)
       cat /etc/nginx/rust-api-templates/delphiTopicMap-rate.conf.template >>${1}/upstreams.conf ;;
   esac
+  # Where a comment write goes, used by the postComments location alone.
+  case " $rust_api_locations " in
+    *" postComments "*)
+      envsubst '${RUST_API_UPSTREAM}' \
+        </etc/nginx/rust-api-templates/postComments-target.conf.template >>${1}/upstreams.conf ;;
+  esac
   # A read route's own location, with its shadow's diversion first (a POST
   # the shadow is sent a copy of, and no other request): name, path, template.
   shadow_diverted() {
@@ -515,6 +542,7 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   for route in $rust_api_locations; do
     case "$route:$rust_api_locations :$rust_api_shadows " in
       votesRead:*" postVotes "*) ;;
+      comments:*" postComments "*) ;;
       votesRead:*:*" votesShadow "*)
         shadow_diverted votesShadow /api/v3/votes \
           /etc/nginx/rust-api-templates/votesRead.location.conf.template >>${1}/locations.conf ;;
@@ -524,6 +552,9 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
       postVotes:*)
         read_shadow_first /api/v3/votes \
           </etc/nginx/rust-api-templates/postVotes.location.conf.template >>${1}/locations.conf ;;
+      postComments:*)
+        read_shadow_first /api/v3/comments \
+          </etc/nginx/rust-api-templates/postComments.location.conf.template >>${1}/locations.conf ;;
       *) cat /etc/nginx/rust-api-templates/${route}.location.conf.template >>${1}/locations.conf ;;
     esac
     if [ "$route" = votesRead ]; then
@@ -567,7 +598,7 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
     # renders the path's location itself.
     case "$shadow" in
       votesReadShadow) SHADOW_PATH=/api/v3/votes shadow_hosts="postVotes votesShadow" ;;
-      commentsReadShadow) SHADOW_PATH=/api/v3/comments shadow_hosts="commentsShadow" ;;
+      commentsReadShadow) SHADOW_PATH=/api/v3/comments shadow_hosts="commentsShadow postComments" ;;
       nextCommentShadow) SHADOW_PATH=/api/v3/nextComment shadow_hosts="" ;;
     esac
     SHADOW_NAME=$shadow SHADOW_RATE=$READ_SHADOW_RATE

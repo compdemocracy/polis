@@ -246,6 +246,155 @@ fn migrated_postgres_first_repeat_conflict_race_rollback_and_node_recordings() {
         .unwrap();
     replay_committed_node(&mut f);
     replay_profile_recordings(&mut f);
+    confirmed_email_decides_existing_accounts(&mut f);
+}
+
+/// A sign-in with no mapping is given an existing account by email only when
+/// its token says the address is confirmed; otherwise it is refused and
+/// nothing is written. A mapped subject is untouched whatever its claims say,
+/// and an email no account has gets a new account as before.
+fn confirmed_email_decides_existing_accounts(f: &mut Db) {
+    let counters = Counters::new();
+    let claims = |sub: &str, email: &str, confirmation: Value| {
+        let mut c = json!({"sub":sub,"email":email,"name":"Newcomer","nickname":"newcomer"});
+        for (k, v) in confirmation.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        Profile::from_verified_claims(&c, "ns/").unwrap()
+    };
+    fn state(f: &mut Db, uid: Uid) -> (String, String, Vec<String>) {
+        let r =
+            f.db.query_one("SELECT hname,username FROM users WHERE uid=$1", &[&uid.0])
+                .unwrap();
+        let subs =
+            f.db.query(
+                "SELECT oidc_sub FROM oidc_user_mappings WHERE uid=$1 ORDER BY oidc_sub",
+                &[&uid.0],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        (r.get(0), r.get(1), subs)
+    }
+    let unconfirmed = [
+        json!({}),
+        json!({"email_verified": false}),
+        json!({"ns/email_verified": false}),
+        json!({"ns/email_verified": false, "email_verified": true}),
+        json!({"ns/email_verified": null}),
+        json!({"email_verified": "true"}),
+    ];
+
+    f.reset();
+    let owner = oidc::provision(
+        &mut f.db,
+        &profile("owner-sub", "owner@example.invalid", "Owner"),
+        &counters,
+    )
+    .unwrap();
+    let before = state(f, owner);
+    // A mapped subject: its account, unchanged, whatever its claims say.
+    for confirmation in &unconfirmed {
+        assert_eq!(
+            oidc::provision(
+                &mut f.db,
+                &claims("owner-sub", "owner@example.invalid", confirmation.clone()),
+                &counters
+            ),
+            Ok(owner)
+        );
+    }
+    assert_eq!(state(f, owner), before);
+    // A new email: a new account, confirmed or not.
+    let fresh = oidc::provision(
+        &mut f.db,
+        &claims(
+            "fresh-sub",
+            "fresh@example.invalid",
+            json!({"email_verified": false}),
+        ),
+        &counters,
+    )
+    .unwrap();
+    assert_ne!(fresh, owner);
+    assert_eq!(state(f, fresh).2, vec!["fresh-sub".to_owned()]);
+    // An existing email, unconfirmed: refused, and nothing written.
+    let counts = f.counts();
+    for confirmation in &unconfirmed {
+        assert_eq!(
+            oidc::provision(
+                &mut f.db,
+                &claims(
+                    "stranger-sub",
+                    "owner@example.invalid",
+                    confirmation.clone()
+                ),
+                &counters
+            ),
+            Err(Error::EmailUnconfirmed),
+            "{confirmation}"
+        );
+        assert_eq!(state(f, owner), before);
+        assert_eq!(f.counts(), counts);
+    }
+    // An account with no mapping yet is refused to an unconfirmed sign-in too.
+    let unmapped = Uid(
+        f.db.query_one(
+            "INSERT INTO users(email,hname,username) VALUES('unmapped@example.invalid','Unmapped','unmapped') RETURNING uid",
+            &[],
+        )
+        .unwrap()
+        .get(0),
+    );
+    assert_eq!(
+        oidc::provision(
+            &mut f.db,
+            &claims("stranger-sub", "unmapped@example.invalid", json!({})),
+            &counters
+        ),
+        Err(Error::EmailUnconfirmed)
+    );
+    assert_eq!(
+        state(f, unmapped),
+        ("Unmapped".into(), "unmapped".into(), vec![])
+    );
+    // Confirmed (namespaced claim): the account and its names move to the
+    // new sign-in, and the old mapping is replaced, as before.
+    assert_eq!(
+        oidc::provision(
+            &mut f.db,
+            &claims(
+                "second-sub",
+                "owner@example.invalid",
+                json!({"ns/email_verified": true})
+            ),
+            &counters
+        ),
+        Ok(owner)
+    );
+    assert_eq!(
+        state(f, owner),
+        (
+            "Newcomer".into(),
+            "newcomer".into(),
+            vec!["second-sub".to_owned()]
+        )
+    );
+    // Confirmed (standard claim), an account with no mapping: mapped.
+    assert_eq!(
+        oidc::provision(
+            &mut f.db,
+            &claims(
+                "unmapped-sub",
+                "unmapped@example.invalid",
+                json!({"email_verified": true})
+            ),
+            &counters
+        ),
+        Ok(unmapped)
+    );
+    assert_eq!(state(f, unmapped).2, vec!["unmapped-sub".to_owned()]);
 }
 
 fn replay_committed_node(f: &mut Db) {
@@ -392,6 +541,7 @@ fn replay_profile_recordings(f: &mut Db) {
             let (uid, error) = match result {
                 Ok(uid) => (Some(uid.0), None),
                 Err(Error::InvalidUserData) => (None, Some("invalid_user_data")),
+                Err(Error::EmailUnconfirmed) => (None, Some("email_unconfirmed")),
                 Err(e) => panic!("unexpected {e:?}"),
             };
             let actual = json!({"uid":uid,"error":error,"after":snapshot(&mut f.db)});
@@ -404,5 +554,5 @@ fn replay_profile_recordings(f: &mut Db) {
             compared += 1;
         }
     }
-    assert_eq!(compared, 13);
+    assert_eq!(compared, 18);
 }

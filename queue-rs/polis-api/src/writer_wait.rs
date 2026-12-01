@@ -13,14 +13,17 @@
 //!
 //! nginx sends a vote to the writer from `location @polis_api_vote_write`
 //! (`file-server/nginx/rust-api/postVotes.location.conf.template`), whose
-//! `proxy_read_timeout` is 5 s. A reply that has not begun by then is nginx's
+//! `proxy_read_timeout` is 9 s. A reply that has not begun by then is nginx's
 //! own 504: the request reached polis-api, so nginx does not give it to Node
 //! (it could have been stored), and the participant is told the vote failed
 //! while the writer usually goes on to store it. So admission and the reply
 //! together stay under that timeout, with `OUTSIDE_BOUNDS` left for the work
 //! neither bound covers (verifying the token, parsing, scheduling the task,
-//! writing the answer): 1.5 s + 2.5 s + 1 s = 5 s. The client's own 10 s
-//! (`CLIENT_TIMEOUT`) is further out and never reached. The constants
+//! writing the answer): 1.5 s + 2.5 s + 1 s = 5 s, well inside it. The 9 s is
+//! set by a first vote, whose request waits for a claimed COMMIT
+//! (`writer_reply_bounds_tests` checks every path, with the switch on and
+//! off). The client's own 10 s (`CLIENT_TIMEOUT`) is further out and never
+//! reached. The constants
 //! `NGINX_VOTE_READ_TIMEOUT` and `NGINX_COMMENT_READ_TIMEOUT` copy the
 //! templates' values, and a test here reads each template so the two cannot
 //! drift.
@@ -53,11 +56,10 @@ use std::time::Duration;
 pub(crate) const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `proxy_read_timeout` of `location @polis_api_vote_write` in
 /// `file-server/nginx/rust-api/postVotes.location.conf.template`.
-pub(crate) const NGINX_VOTE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const NGINX_VOTE_READ_TIMEOUT: Duration = Duration::from_secs(9);
 /// `proxy_read_timeout` of `location @polis_api_comment_write` in
-/// `file-server/nginx/rust-api/postComments.location.conf.template`, once that
-/// location exists.
-pub(crate) const NGINX_COMMENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// `file-server/nginx/rust-api/postComments.location.conf.template`.
+pub(crate) const NGINX_COMMENT_READ_TIMEOUT: Duration = Duration::from_secs(9);
 /// What a request spends outside admission and the reply deadline.
 pub(crate) const OUTSIDE_BOUNDS: Duration = Duration::from_secs(1);
 /// How long admission may take, its wait for a read connection included.

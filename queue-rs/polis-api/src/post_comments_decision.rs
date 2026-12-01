@@ -35,13 +35,19 @@ use crate::votes::VoteChoice;
 pub(crate) const VELOCITY: f32 = 1.0;
 /// Node's `polisTypes.mod.unmoderated`: where a participant's comment starts.
 pub(crate) const UNMODERATED: i32 = 0;
+/// Node's `polisTypes.mod.ok`: where a moderator's comment starts, and so a
+/// seed comment, which only a moderator can contribute.
+pub(crate) const MOD_OK: i32 = 1;
 
 /// The comment row Node would insert for an admitted request, and the
-/// author's vote it would store after it. The columns the request does not
-/// decide are constants for every request this handler admits (a member who
-/// is not a moderator, no seed flag, no language detection): `velocity` 1,
-/// `active` true, `mod` 0, `anon` false, `is_seed` false, `lang` and
+/// author's vote it would store after it. Most columns the request does not
+/// decide are constants for every request this handler admits (no language
+/// detection): `velocity` 1, `active` true, `anon` false, `lang` and
 /// `lang_confidence` null, `tid` and `created` assigned by the database.
+/// Two follow `seed`: a member's comment, or a seed flag sent by someone
+/// who does not moderate the conversation (Node ignores it), is `mod` 0
+/// and `is_seed` false; a moderator's seed is `mod` 1 (`MOD_OK`) and
+/// `is_seed` true, as Node's handler stores it.
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
     pub(crate) zid: i32,
@@ -50,12 +56,27 @@ pub(crate) struct Row {
     pub(crate) text: CommentText,
     /// The author's vote, only when the request carries one.
     pub(crate) vote: Option<VoteChoice>,
+    /// A moderator's seed comment: the request carried the seed flag and its
+    /// author moderates the conversation (Node's `is_seed && is_moderator`).
+    pub(crate) seed: bool,
 }
 
 impl Row {
     pub(crate) const ACTIVE: bool = true;
     pub(crate) const ANON: bool = false;
+    /// `is_seed` on an ordinary comment's row.
     pub(crate) const IS_SEED: bool = false;
+
+    /// The `is_seed` column.
+    pub(crate) fn is_seed(&self) -> bool {
+        self.seed
+    }
+
+    /// The `mod` column: a seed is approved on arrival, as every moderator's
+    /// comment is in Node; anything else starts unmoderated.
+    pub(crate) fn moderation(&self) -> i32 {
+        if self.seed { MOD_OK } else { UNMODERATED }
+    }
 }
 
 /// The existing comment with the same text in the conversation. The unique
@@ -76,6 +97,10 @@ pub(crate) struct Admitted {
     pub(crate) active: bool,
     pub(crate) strict: bool,
     pub(crate) existing: Option<Existing>,
+    /// A moderator's seed: the request carried the seed flag and admission
+    /// found its author moderates the conversation. False for a seed flag
+    /// from anyone else, which Node ignores.
+    pub(crate) seed: bool,
 }
 
 /// A row the live handler may insert. Private field, no public constructor.
@@ -247,6 +272,7 @@ pub(crate) fn decide(admitted: &Admitted, text: CommentText, vote: Option<VoteCh
             uid: admitted.uid,
             text,
             vote,
+            seed: admitted.seed,
         };
         Outcome::Store(if admitted.strict {
             Store::Strict(Modelled(row))
@@ -277,6 +303,7 @@ mod tests {
                 pid: 5,
                 created: Some(6),
             }),
+            seed: false,
         }
     }
 
@@ -405,5 +432,69 @@ mod tests {
         }
         assert_eq!(AfterInsert::NotificationTask.as_str(), "notification_task");
         assert_eq!(AfterInsert::ModeratorEmail.as_str(), "moderator_email");
+    }
+
+    /// A moderator's seed is the row Node stores for it: approved on arrival
+    /// and marked a seed, with the same author, text and vote; it is decided
+    /// in Node's order like any other comment, and in a strict conversation
+    /// live still hands it back (the moderators' email follows the insert).
+    #[test]
+    fn a_seed_is_approved_and_marked_and_decided_like_any_comment() {
+        for strict in [true, false] {
+            let seeded = decide(
+                &Admitted {
+                    seed: true,
+                    ..admitted(true, strict, false)
+                },
+                CommentText::new("generated".into()),
+                Some(VoteChoice::Pass),
+            );
+            let Outcome::Store(store) = &seeded.outcome else {
+                panic!("Node stores a seed");
+            };
+            let row = store.row();
+            assert!(row.is_seed());
+            assert_eq!(row.moderation(), MOD_OK);
+            assert_eq!(
+                (row.zid, row.pid, row.uid, row.vote),
+                (1, 2, 3, Some(VoteChoice::Pass))
+            );
+            assert_eq!(
+                store.after_insert(),
+                if strict {
+                    AfterInsert::ModeratorEmail
+                } else {
+                    AfterInsert::NotificationTask
+                }
+            );
+            match seeded.live() {
+                Live::Write(writable) => {
+                    assert!(!strict);
+                    assert!(writable.row().is_seed());
+                }
+                Live::HandBack(reason) => {
+                    assert!(strict);
+                    assert_eq!(reason, "strict_moderation");
+                }
+                Live::Answer(..) => panic!("a seed is stored"),
+            }
+        }
+        let ordinary = decided(true, false, false, None);
+        let Outcome::Store(store) = &ordinary.outcome else {
+            panic!("Node stores it");
+        };
+        assert!(!store.row().is_seed());
+        assert_eq!(store.row().moderation(), UNMODERATED);
+        for (active, duplicate, status) in [(true, true, 409), (false, false, 403)] {
+            let seeded = decide(
+                &Admitted {
+                    seed: true,
+                    ..admitted(active, false, duplicate)
+                },
+                CommentText::new("generated".into()),
+                None,
+            );
+            assert_eq!(seeded.status(), status);
+        }
     }
 }

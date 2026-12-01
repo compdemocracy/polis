@@ -1,0 +1,13 @@
+# Test-only opt-in for the Polis 2 permission route; product defaults stay off
+# (the switch is 0 in Compose and absent from RUST_API_ROUTES).
+services:
+  polis-api:
+    environment:
+      POLIS_API_DELPHI_ENTITLEMENT_WRITES: "1"
+      POLIS_API_DELPHI_ENTITLEMENT_DATABASE_URL: postgres://postgres@postgres:5432/p027
+      # The fixture administrator only; every other fixture account is refused.
+      ADMIN_UIDS: "[2]"
+      POLIS_API_READ_JWKS_FILE: /artifacts/read-jwks.json
+      AUTH_ISSUER: https://oidc-simulator:3000/
+      AUTH_AUDIENCE: users
+      AUTH_NAMESPACE: https://pol.is/

@@ -299,6 +299,14 @@ module.exports = function (params) {
       );
     }
 
+    function withBestTranslation(response) {
+      var c = response.nextComment;
+      if (c && c.translations && c.translations.length) {
+        c.translations = Utils.getBestTranslation(c.translations, Utils.uiLanguage());
+      }
+      return response;
+    }
+
     var promise = polisPost(
       votesPath,
       $.extend({}, params, {
@@ -319,14 +327,36 @@ module.exports = function (params) {
       if (!_.isUndefined(response.currentPid)) {
         processPidResponse(response.currentPid);
       }
-      var c = response.nextComment;
-      if (c && c.translations && c.translations.length) {
-        c.translations = Utils.getBestTranslation(c.translations, Utils.uiLanguage());
+      if (nextCommentDegraded(response)) {
+        // A degraded reply is not the end of the conversation: ask for the
+        // next comment once. Nothing back, or a failed request, leaves the
+        // reply as it came, and the view shows the end screen as before.
+        return getNextComment({
+          notTid: params.tid // Also don't show the comment that was just voted on.
+        }).then(
+          function (c) {
+            if (c && c.created) {
+              response.nextComment = c;
+            }
+            return withBestTranslation(response);
+          },
+          function () {
+            return $.Deferred().resolve(response).promise();
+          }
+        );
       }
-      return response;
+      return withBestTranslation(response);
     });
 
     return promise;
+  }
+
+  // The Rust vote writer's reply says what became of the work after a stored
+  // vote in followOn. followOn.nextComment is "degraded" when the vote was
+  // stored but the next comment could not be picked in time; "absent" means
+  // none is left. The Node server never sends followOn.
+  function nextCommentDegraded(response) {
+    return !!(response && !response.nextComment && response.followOn && response.followOn.nextComment === "degraded");
   }
 
   function agree(commentId, starred, high_priority) {
