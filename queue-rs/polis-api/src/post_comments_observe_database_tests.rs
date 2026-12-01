@@ -339,16 +339,30 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
                 "not_checked",
             ),
         ),
+        // A seed flag is admitted: a member's is ignored, as Node ignores
+        // it, and the owner's is a seed. Node stores both.
         (
             (CID, 3, 2, new, json!({"is_seed": true})),
             (
-                "would_hand_back",
-                502,
-                Some("is_seed"),
-                0,
+                "would_serve",
+                200,
                 None,
+                1,
+                Some(false),
+                Some("none"),
+                "absent",
+            ),
+        ),
+        (
+            (CID, 1, 0, new, json!({"is_seed": true})),
+            (
+                "would_serve",
+                200,
                 None,
-                "not_checked",
+                1,
+                Some(false),
+                Some("none"),
+                "absent",
             ),
         ),
     ];
@@ -386,6 +400,13 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
         assert_eq!(line["text_row"], json!(text_row), "{line}");
         assert_eq!(line["node_comment"], node_comment, "{line}");
         assert_eq!(line["vote_present"], carried_vote, "{line}");
+        // Whose seed it is, on an admitted copy carrying the flag only.
+        let seed = match (extra.get("is_seed").is_some(), admitted, uid) {
+            (true, 1, 1 | 100004) => json!("seed"),
+            (true, 1, _) => json!("ignored"),
+            _ => Value::Null,
+        };
+        assert_eq!(line["seed"], seed, "{line}");
         // Nothing of Node's is there to compare with.
         assert!(line["node_txt"].is_null(), "{line}");
         assert_eq!(line["node_vote"], "not_checked", "{line}");
@@ -400,7 +421,7 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
         }
         served += usize::from(outcome == "would_serve");
     }
-    assert_eq!(served, 3);
+    assert_eq!(served, 5);
     let no_token = stage.observe(None, &body(CID, new, agree()));
     assert_eq!(no_token["reason"], "no_token");
     // A listed admin is handed back before admission.
@@ -419,13 +440,13 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
     let health = stage.health();
     assert_eq!(health["status"], "ok");
     let comments = &health["postComments"];
-    assert_eq!(comments["observed"], 16);
-    assert_eq!(comments["wouldServe"], 3);
+    assert_eq!(comments["observed"], 17);
+    assert_eq!(comments["wouldServe"], 5);
     assert_eq!(comments["wouldAnswer"], 4);
-    assert_eq!(comments["wouldHandBack"], 9);
+    assert_eq!(comments["wouldHandBack"], 8);
     assert_eq!(comments["wouldFail"], 0);
     assert_eq!(comments["unknown"], 0);
-    assert_eq!(comments["readbackAbsent"], 4);
+    assert_eq!(comments["readbackAbsent"], 6);
     assert_eq!(comments["readbackOther"], 3);
     assert_eq!(comments["readbackOwn"], 0);
     drop(admin);

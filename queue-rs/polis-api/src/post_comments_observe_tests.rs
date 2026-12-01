@@ -51,6 +51,7 @@ pub(crate) const LINE_KEYS: &[&str] = &[
     "after_insert",
     "vote_present",
     "seed_present",
+    "seed",
     "body_class",
     "write",
     "text_row",
@@ -442,6 +443,11 @@ pub(crate) fn assert_line_shape(printed: &str) {
         &["notification_task", "moderator_email"],
         true,
     );
+    // Whose seed a copy carrying the flag is: on an admitted copy only.
+    one_of(&line, "seed", &["seed", "ignored"], true);
+    if !line["seed"].is_null() {
+        assert_eq!(line["admitted"], 1, "seed: {printed}");
+    }
     // What follows the insert is on exactly the lines of a comment Node
     // stores, and is the moderators' email exactly where the conversation
     // has strict moderation: a strict comment is a would-be write, never a
@@ -760,6 +766,8 @@ async fn the_line_carries_only_allowed_keys_and_words_from_closed_sets() {
             "would_hand_back",
             "txt_nul",
         ),
+        // The seed flag is not refused at the shape in observe mode: the
+        // copy goes on to admission, which has no database here.
         (
             copy(
                 &body(CID, MARKER, json!({"is_seed": true})),
@@ -767,7 +775,7 @@ async fn the_line_carries_only_allowed_keys_and_words_from_closed_sets() {
                 &request_id(),
             ),
             "would_hand_back",
-            "is_seed",
+            "admission_unavailable",
         ),
         (
             copy(
@@ -1456,6 +1464,7 @@ fn a_copy_stopped_in_flight_gets_the_line_with_nothing_the_observation_found() {
             "zid",
             "strict",
             "after_insert",
+            "seed",
             "text_row",
             "node_txt",
             "node_author",
