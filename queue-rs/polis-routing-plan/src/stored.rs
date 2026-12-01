@@ -17,13 +17,15 @@
 //! Nothing here reads a clock, a file, the network or the environment, and no
 //! participant id is written: a plan holds comment ids and source ids only.
 
-use crate::plan::{Fallback, Plan, PlanDraw, PlanKind, RuleConfig};
+use crate::plan::{
+    Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, Plan, PlanDraw, PlanKind, RuleConfig,
+    rule_text_digest,
+};
 use core::cmp::Ordering;
 use polis_routing_equation::{
-    BaseCounts, CommentId, FloorParams, FloorPlan, ParamSet, SourceId, StoredWeight, StoredWeights,
-    WEIGHT_CEILING, WeightProvenance,
+    BaseCounts, CommentId, FloorParams, FloorPlan, MetaPolicy, ParamSet, SourceId, StoredWeight,
+    StoredWeights, WEIGHT_CEILING, WeightProvenance,
 };
-use sha2::{Digest, Sha256};
 
 /// The format name every stored plan begins with. A later layout gets a new
 /// name; the reader refuses every name but this one.
@@ -57,6 +59,53 @@ const ID_BYTES: usize = 4;
 const STORED_ENTRY_MIN: usize = ID_BYTES + 1;
 const SCORED_ENTRY: usize = ID_BYTES + 8;
 const TEXT_MIN: usize = 4;
+
+/// The longest rule text the reader accepts. Every rule this crate builds
+/// spells itself in far fewer bytes (a test holds that); the reader refuses
+/// a longer one as `TooLarge` before hashing it.
+pub const MAX_STORED_RULE_TEXT: usize = 4096;
+
+/// The longest source id the library admits (`SourceId::new`).
+const MAX_SOURCE_TEXT: usize = 128;
+const SOURCE_FIELD_MAX: usize = TEXT_MIN + MAX_SOURCE_TEXT;
+const OPTIONAL_SOURCE_MAX: usize = 1 + SOURCE_FIELD_MAX;
+const COUNT_BYTES: usize = 4;
+
+/// The header at its longest: format name, rule text, digest, variant,
+/// source id.
+const HEADER_MAX: usize =
+    1 + STORED_FORMAT.len() + TEXT_MIN + MAX_STORED_RULE_TEXT + 32 + 1 + SOURCE_FIELD_MAX;
+
+/// Stored weights at their longest: a map of `MAX_PLAN_CANDIDATES` numbers.
+const STORED_WEIGHTS_BODY_MAX: usize =
+    1 + SOURCE_FIELD_MAX + 1 + COUNT_BYTES + MAX_PLAN_CANDIDATES * (STORED_ENTRY_MIN + 8);
+
+/// The floor at its longest: `MAX_PLAN_CANDIDATES` comments, all scored
+/// (the costliest entry), and `MAX_PLAN_CANDIDATES` meta ids.
+const FLOOR_BODY_MAX: usize = 8
+    + 1
+    + SOURCE_FIELD_MAX
+    + SOURCE_FIELD_MAX
+    + 2 * OPTIONAL_SOURCE_MAX
+    + COUNT_BYTES
+    + COUNT_BYTES
+    + MAX_PLAN_CANDIDATES * SCORED_ENTRY
+    + COUNT_BYTES
+    + COUNT_BYTES
+    + COUNT_BYTES
+    + MAX_PLAN_CANDIDATES * ID_BYTES;
+
+/// The largest stored form the reader accepts, in bytes: the longest header
+/// and the longest body of any variant at the largest plan a build makes
+/// (`MAX_PLAN_CANDIDATES` comments). Longer bytes are refused as
+/// `TooLarge` before anything is read, so a loader can check a row's
+/// length against this before it fetches the row.
+pub const MAX_STORED_BYTES: usize = HEADER_MAX
+    + if FLOOR_BODY_MAX > STORED_WEIGHTS_BODY_MAX {
+        FLOOR_BODY_MAX
+    } else {
+        STORED_WEIGHTS_BODY_MAX
+    };
 
 /// Why bytes are not a stored plan. Closed, and no variant carries a comment
 /// id or any of the bytes.
@@ -100,6 +149,14 @@ pub enum StoredRefusal {
     /// A comment both scored and unscored, or scored or unscored and also
     /// excluded.
     OverlappingSets,
+    /// More than a build makes: bytes longer than `MAX_STORED_BYTES`, a rule
+    /// text longer than `MAX_STORED_RULE_TEXT`, a map of more than
+    /// `MAX_PLAN_CANDIDATES` entries, a floor whose scored, unscored and
+    /// excluded comments together number more than `MAX_PLAN_CANDIDATES`
+    /// (`MAX_EXCLUDE_META_COMMENTS` under `meta_policy = exclude`), or more
+    /// than `MAX_PLAN_CANDIDATES` meta ids. Checked before anything is
+    /// allocated for the list.
+    TooLarge,
 }
 
 impl StoredRefusal {
@@ -124,6 +181,7 @@ impl StoredRefusal {
             StoredRefusal::BaseCountsMismatch => "base_counts_mismatch",
             StoredRefusal::Terms => "terms",
             StoredRefusal::OverlappingSets => "overlapping_sets",
+            StoredRefusal::TooLarge => "too_large",
         }
     }
 }
@@ -248,7 +306,16 @@ impl StoredFloor {
         if r.count(TEXT_MIN)? != 0 {
             return Err(StoredRefusal::Terms);
         }
-        let n = r.count(SCORED_ENTRY)?;
+        // The most comments a build makes the plan know: the build refuses
+        // an exclude floor over `MAX_EXCLUDE_META_COMMENTS`, and no source it
+        // admits has more than `MAX_PLAN_CANDIDATES` comments. The meta ids
+        // are bounded by the source alone, under either policy.
+        let bound = if params.base().base().meta_policy() == MetaPolicy::Exclude {
+            MAX_EXCLUDE_META_COMMENTS
+        } else {
+            MAX_PLAN_CANDIDATES
+        };
+        let n = r.bounded(SCORED_ENTRY, bound)?;
         let mut scored = Vec::with_capacity(n);
         let mut last = None;
         for _ in 0..n {
@@ -259,9 +326,13 @@ impl StoredFloor {
             }
             scored.push((id, weight));
         }
-        let unscored = r.ids()?;
-        let excluded = r.ids()?;
-        let meta = r.ids()?;
+        let unscored = r.ids(bound.saturating_sub(scored.len()))?;
+        let excluded = r.ids(
+            bound
+                .saturating_sub(scored.len())
+                .saturating_sub(unscored.len()),
+        )?;
+        let meta = r.ids(MAX_PLAN_CANDIDATES)?;
         let scored_ids: Vec<CommentId> = scored.iter().map(|(id, _)| *id).collect();
         if !disjoint(&scored_ids, &unscored)
             || !disjoint(&scored_ids, &excluded)
@@ -326,9 +397,13 @@ impl StoredPlan {
     /// this crate builds in its one spelling, a digest that is not that
     /// text's, a variant that is not the rule's, any unknown byte, ids out of
     /// order or given twice, a field cut short, and anything after the last
-    /// field. Every count is checked against the bytes left before anything
+    /// field; and anything larger than a build makes (`TooLarge`). Every
+    /// count is checked against its bound and the bytes left before anything
     /// is allocated for it.
     pub fn read(bytes: &[u8]) -> Result<StoredPlan, StoredRefusal> {
+        if bytes.len() > MAX_STORED_BYTES {
+            return Err(StoredRefusal::TooLarge);
+        }
         let mut r = Reader { rest: bytes };
         let name_len = usize::from(r.byte().map_err(|_| StoredRefusal::UnknownFormat)?);
         let name = r.take(name_len).map_err(|_| StoredRefusal::UnknownFormat)?;
@@ -336,8 +411,13 @@ impl StoredPlan {
             return Err(StoredRefusal::UnknownFormat);
         }
         let plain = r.text()?;
+        if plain.len() > MAX_STORED_RULE_TEXT {
+            return Err(StoredRefusal::TooLarge);
+        }
         let digest: [u8; 32] = r.array::<32>()?;
-        if digest != rule_digest(plain) {
+        // `RuleConfig::digest` of the rule the text parses to: the text is
+        // its one spelling, so its digest is this text's.
+        if digest != rule_text_digest(plain) {
             return Err(StoredRefusal::RuleDigestMismatch);
         }
         let set = ParamSet::from_plain(plain).map_err(|_| StoredRefusal::InvalidRule)?;
@@ -386,7 +466,7 @@ impl StoredPlan {
             Body::Plan(plan) => plan.to_stored(),
             Body::Floor { floor, source } => {
                 let mut w = Writer(Vec::new());
-                w.header(&self.rule.to_plain(), KIND_FLOOR, source);
+                w.header(&self.rule, KIND_FLOOR, source);
                 floor.write(&mut w);
                 w.0
             }
@@ -396,7 +476,7 @@ impl StoredPlan {
     pub fn rule(&self) -> &RuleConfig {
         &self.rule
     }
-    /// The SHA-256 of the rule's canonical plain text.
+    /// The rule's digest as stored: `RuleConfig::digest` of `rule()`.
     pub fn rule_digest(&self) -> &[u8; 32] {
         &self.digest
     }
@@ -450,15 +530,16 @@ impl Plan {
         let mut w = Writer(Vec::new());
         match self.floor() {
             Some(floor) => {
-                w.header(&floor.drawing_rule().to_plain(), KIND_FLOOR, self.source());
+                let rule = RuleConfig::SymmetricGicFloor2(*floor.params());
+                w.header(&rule, KIND_FLOOR, self.source());
                 StoredFloor::of(floor).write(&mut w);
             }
             None if self.kind() == PlanKind::Uniform => {
-                w.header(&ParamSet::Uniform1.to_plain(), KIND_UNIFORM, self.source());
+                w.header(&RuleConfig::Uniform1, KIND_UNIFORM, self.source());
             }
             None => {
                 w.header(
-                    &ParamSet::StoredWeights1.to_plain(),
+                    &RuleConfig::StoredWeights1,
                     KIND_STORED_WEIGHTS,
                     self.source(),
                 );
@@ -500,7 +581,7 @@ fn read_map(r: &mut Reader<'_>) -> Result<(StoredWeights, usize), StoredRefusal>
     if r.byte()? != PROVENANCE_MATH_ENGINE_STORED {
         return Err(StoredRefusal::UnsupportedProvenance);
     }
-    let n = r.count(STORED_ENTRY_MIN)?;
+    let n = r.bounded(STORED_ENTRY_MIN, MAX_PLAN_CANDIDATES)?;
     let mut entries = Vec::with_capacity(n);
     let mut last = None;
     for _ in 0..n {
@@ -521,13 +602,6 @@ fn read_map(r: &mut Reader<'_>) -> Result<(StoredWeights, usize), StoredRefusal>
     }
     let map = StoredWeights::new(source, entries).map_err(|_| StoredRefusal::DuplicateId)?;
     Ok((map, n))
-}
-
-/// The SHA-256 of a rule's canonical plain text: the rule's identity. The
-/// count policy is not hashed beside it: it is fixed by the rule's version,
-/// never a parameter, so the text alone names it.
-fn rule_digest(plain: &str) -> [u8; 32] {
-    Sha256::digest(plain.as_bytes()).into()
 }
 
 /// Big-endian, length-prefixed writing. A length past `u32::MAX` (far
@@ -569,11 +643,11 @@ impl Writer {
             self.id(*id);
         }
     }
-    fn header(&mut self, plain: &str, kind: u8, source: &SourceId) {
+    fn header(&mut self, rule: &RuleConfig, kind: u8, source: &SourceId) {
         self.byte(u8::try_from(STORED_FORMAT.len()).unwrap_or(u8::MAX));
         self.0.extend_from_slice(STORED_FORMAT.as_bytes());
-        self.text(plain);
-        self.0.extend_from_slice(&rule_digest(plain));
+        self.text(&rule.to_plain());
+        self.0.extend_from_slice(&rule.digest());
         self.byte(kind);
         self.text(source.as_str());
     }
@@ -610,11 +684,19 @@ impl<'a> Reader<'a> {
     /// A count, refused when the entries it declares, at their fewest
     /// bytes, cannot fit in what is left.
     fn count(&mut self, min_each: usize) -> Result<usize, StoredRefusal> {
+        self.bounded(min_each, usize::MAX)
+    }
+    /// A count, refused as `count` is, then as `TooLarge` over `max`.
+    fn bounded(&mut self, min_each: usize, max: usize) -> Result<usize, StoredRefusal> {
         let n = usize::try_from(self.u32()?).map_err(|_| StoredRefusal::Truncated)?;
         match n.checked_mul(min_each) {
-            Some(need) if need <= self.rest.len() => Ok(n),
-            _ => Err(StoredRefusal::Truncated),
+            Some(need) if need <= self.rest.len() => {}
+            _ => return Err(StoredRefusal::Truncated),
         }
+        if n > max {
+            return Err(StoredRefusal::TooLarge);
+        }
+        Ok(n)
     }
     fn text(&mut self) -> Result<&'a str, StoredRefusal> {
         let n = self.count(1)?;
@@ -642,8 +724,8 @@ impl<'a> Reader<'a> {
         *last = Some(id);
         Ok(id)
     }
-    fn ids(&mut self) -> Result<Vec<CommentId>, StoredRefusal> {
-        let n = self.count(ID_BYTES)?;
+    fn ids(&mut self, max: usize) -> Result<Vec<CommentId>, StoredRefusal> {
+        let n = self.bounded(ID_BYTES, max)?;
         let mut ids = Vec::with_capacity(n);
         let mut last = None;
         for _ in 0..n {

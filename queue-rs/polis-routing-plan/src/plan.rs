@@ -20,6 +20,7 @@ use polis_routing_equation::{
     MetaPolicy, ParamSet, Scored, SourceId, StoredWeight, StoredWeights, Unit, ZERO_MASS_DONATION,
     resolve, stored_weights_1, symmetric_gic_2, symmetric_gic_floor_2, uniform_1,
 };
+use sha2::{Digest as _, Sha256};
 use std::mem::size_of;
 
 /// The most candidates any plan draws over: the default comment limit of a
@@ -111,6 +112,16 @@ impl RuleConfig {
     /// The canonical plain form.
     pub fn to_plain(&self) -> String {
         self.param_set().to_plain()
+    }
+
+    /// The rule's identity: the SHA-256 of its canonical plain text alone.
+    /// The count policy is not hashed beside it: it is fixed by the rule's
+    /// version (the registry's `count_policy`, never a parameter), and
+    /// `parse` refuses any policy that does not resolve to the same rule, so
+    /// the text alone names it. The stored form's writer and reader use this
+    /// definition, and anything else that names a rule by digest calls it.
+    pub fn digest(&self) -> [u8; 32] {
+        rule_text_digest(&self.to_plain())
     }
 
     /// The frames this rule reads: the stored map for `stored-weights/1`,
@@ -882,4 +893,10 @@ fn floor_terms(c: &FloorCounts, term: &mut dyn FnMut(&'static str, u64)) -> Opti
     // The meta set the floor plan keeps.
     add("floor: meta set", map(c.meta, id, 0))?;
     Some(())
+}
+
+/// `RuleConfig::digest`, from the canonical text: the reader checks a stored
+/// digest against its text before parsing it.
+pub(crate) fn rule_text_digest(plain: &str) -> [u8; 32] {
+    Sha256::digest(plain.as_bytes()).into()
 }

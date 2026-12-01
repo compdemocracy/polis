@@ -9,8 +9,13 @@
 
 mod support;
 
-use polis_routing_equation::{BaseCounts, CommentId, MetaPolicy, ParamSet};
-use polis_routing_plan::{Plan, PlanKind, RuleConfig, STORED_FORMAT, StoredPlan, StoredRefusal};
+use polis_routing_equation::{
+    BaseCounts, CommentId, MetaPolicy, ParamSet, SourceId, WEIGHT_CEILING,
+};
+use polis_routing_plan::{
+    MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, Plan,
+    PlanKind, RuleConfig, STORED_FORMAT, StoredPlan, StoredRefusal,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use support::*;
@@ -212,8 +217,40 @@ fn ids_bytes(ids: &[u32]) -> Vec<u8> {
     b
 }
 
+/// The floor's lists and the bytes around them, as a test edits them.
+struct FloorParts {
+    policy: u8,
+    terms: Vec<String>,
+    scored: Vec<(u32, f64)>,
+    unscored: Vec<u32>,
+    excluded: Vec<u32>,
+    meta: Vec<u32>,
+}
+
+/// The parts the plan's own stored form holds.
+fn floor_parts(plan: &Plan) -> FloorParts {
+    let read = StoredPlan::read(&plan.to_stored()).unwrap();
+    let f = read.floor().unwrap();
+    let get = |l: &[CommentId]| l.iter().map(|i| i.get()).collect::<Vec<_>>();
+    FloorParts {
+        policy: 1,
+        terms: vec![],
+        scored: f.scored().iter().map(|(id, x)| (id.get(), *x)).collect(),
+        unscored: get(f.unscored()),
+        excluded: get(f.excluded()),
+        meta: get(f.meta()),
+    }
+}
+
 /// The floor written by hand from its parts, with the meta list given.
 fn floor_bytes(plan: &Plan, meta: &[u32]) -> Vec<u8> {
+    let mut p = floor_parts(plan);
+    p.meta = meta.to_vec();
+    floor_bytes_of(plan, &p)
+}
+
+/// The floor written by hand: the plan's header and sources, the parts given.
+fn floor_bytes_of(plan: &Plan, p: &FloorParts) -> Vec<u8> {
     let read = StoredPlan::read(&plan.to_stored()).unwrap();
     let f = read.floor().unwrap();
     let plain = read.rule().to_plain();
@@ -222,7 +259,7 @@ fn floor_bytes(plan: &Plan, meta: &[u32]) -> Vec<u8> {
     let BaseCounts::Latest(s) = f.base_counts() else {
         panic!("lag-0")
     };
-    b.push(1);
+    b.push(p.policy);
     b.extend_from_slice(&(s.as_str().len() as u32).to_be_bytes());
     b.extend_from_slice(s.as_str().as_bytes());
     let text = |b: &mut Vec<u8>, s: &str| {
@@ -239,16 +276,18 @@ fn floor_bytes(plan: &Plan, meta: &[u32]) -> Vec<u8> {
             }
         }
     }
-    b.extend_from_slice(&0u32.to_be_bytes());
-    b.extend_from_slice(&(f.scored().len() as u32).to_be_bytes());
-    for (id, x) in f.scored() {
-        b.extend_from_slice(&id.get().to_be_bytes());
+    b.extend_from_slice(&(p.terms.len() as u32).to_be_bytes());
+    for t in &p.terms {
+        text(&mut b, t);
+    }
+    b.extend_from_slice(&(p.scored.len() as u32).to_be_bytes());
+    for (id, x) in &p.scored {
+        b.extend_from_slice(&id.to_be_bytes());
         b.extend_from_slice(&x.to_bits().to_be_bytes());
     }
-    let get = |l: &[CommentId]| l.iter().map(|i| i.get()).collect::<Vec<_>>();
-    b.extend_from_slice(&ids_bytes(&get(f.unscored())));
-    b.extend_from_slice(&ids_bytes(&get(f.excluded())));
-    b.extend_from_slice(&ids_bytes(meta));
+    b.extend_from_slice(&ids_bytes(&p.unscored));
+    b.extend_from_slice(&ids_bytes(&p.excluded));
+    b.extend_from_slice(&ids_bytes(&p.meta));
     b
 }
 
@@ -565,5 +604,215 @@ fn stored_reader_names_no_evaluation_item() {
         "with_term",
     ] {
         assert!(!source.contains(name), "src/stored.rs names {name}");
+    }
+}
+
+/// The rule digest has one definition, `RuleConfig::digest`: the SHA-256 of
+/// the canonical text alone. The writer stores it and the reader yields it.
+#[test]
+fn rule_digest_is_the_sha256_of_the_rule_text_alone() {
+    let c = &convos()[0];
+    for config in simple_configs().into_iter().chain(floor_configs()) {
+        let plain = config.to_plain();
+        assert!(plain.len() * 4 < MAX_STORED_RULE_TEXT, "{plain}");
+        let expected: [u8; 32] = Sha256::digest(plain.as_bytes()).into();
+        assert_eq!(config.digest(), expected);
+        let bytes = build(&c.value, &config).to_stored();
+        let at = 1 + STORED_FORMAT.len() + 4 + plain.len();
+        assert_eq!(bytes[at..at + 32], expected);
+        assert_eq!(StoredPlan::read(&bytes).unwrap().rule_digest(), &expected);
+    }
+}
+
+fn ascending(from: u32, n: usize) -> Vec<u32> {
+    (from..).take(n).collect()
+}
+
+/// Nothing larger than a build makes is read: bytes past
+/// `MAX_STORED_BYTES`, a map past `MAX_PLAN_CANDIDATES`, a floor whose
+/// comments together pass its bound (`MAX_EXCLUDE_META_COMMENTS` under
+/// exclude), or meta ids past `MAX_PLAN_CANDIDATES`; each bound itself is
+/// read.
+#[test]
+fn read_refuses_more_than_a_build_makes() {
+    let refused = |b: &[u8]| StoredPlan::read(b).unwrap_err();
+    assert_eq!(StoredRefusal::TooLarge.name(), "too_large");
+
+    // The whole length, before anything else.
+    let plan = tiny_stored();
+    let mut long = plan.to_stored();
+    long.resize(MAX_STORED_BYTES + 1, 0);
+    assert_eq!(refused(&long), StoredRefusal::TooLarge);
+
+    // A rule text past its bound.
+    let source = plan.source().as_str().to_string();
+    let plain = "x".repeat(MAX_STORED_RULE_TEXT + 1);
+    let mut b = header(&plain, &plain, 0, &source);
+    b.push(0);
+    assert_eq!(refused(&b), StoredRefusal::TooLarge);
+
+    // The stored map: the bound read, one more refused, and the bound's
+    // longest form within `MAX_STORED_BYTES`.
+    let map_source = plan.stored().unwrap().source().as_str().to_string();
+    let numbers: Vec<Vec<u8>> = ascending(1, MAX_PLAN_CANDIDATES)
+        .into_iter()
+        .map(|id| entry(id, 0, Some(1.0)))
+        .collect();
+    let full = stored_bytes(&source, &map_source, &numbers);
+    assert!(full.len() <= MAX_STORED_BYTES);
+    assert!(StoredPlan::read(&full).is_ok());
+    let nulls: Vec<Vec<u8>> = ascending(1, MAX_PLAN_CANDIDATES + 1)
+        .into_iter()
+        .map(|id| entry(id, 1, None))
+        .collect();
+    assert_eq!(
+        refused(&stored_bytes(&source, &map_source, &nulls)),
+        StoredRefusal::TooLarge
+    );
+
+    let c = &convos()[0];
+    let [exclude, fixed] = floor_configs();
+    for (config, bound) in [
+        (fixed, MAX_PLAN_CANDIDATES),
+        (exclude, MAX_EXCLUDE_META_COMMENTS),
+    ] {
+        let plan = build(&c.value, &config);
+        let empty = || FloorParts {
+            scored: vec![],
+            unscored: vec![],
+            excluded: vec![],
+            meta: vec![],
+            ..floor_parts(&plan)
+        };
+        // The bound in each list alone and split across the three is read;
+        // one more is refused.
+        for (scored, unscored, excluded) in [
+            (bound, 0, 0),
+            (0, bound, 0),
+            (0, 0, bound),
+            (bound / 2, bound / 4, bound - bound / 2 - bound / 4),
+        ] {
+            let mut p = empty();
+            p.scored = ascending(1, scored)
+                .into_iter()
+                .map(|id| (id, 0.5))
+                .collect();
+            p.unscored = ascending(1_000_000, unscored);
+            p.excluded = ascending(2_000_000, excluded);
+            assert!(StoredPlan::read(&floor_bytes_of(&plan, &p)).is_ok());
+            if excluded > 0 {
+                p.excluded.push(3_000_000);
+            } else if unscored > 0 {
+                p.unscored.push(3_000_000);
+            } else {
+                p.scored.push((3_000_000, 0.5));
+            }
+            assert_eq!(refused(&floor_bytes_of(&plan, &p)), StoredRefusal::TooLarge);
+        }
+        // Meta ids: `MAX_PLAN_CANDIDATES` under either policy (a build
+        // bounds them by the source alone), one more refused.
+        let mut p = empty();
+        p.meta = ascending(1, MAX_PLAN_CANDIDATES);
+        assert!(StoredPlan::read(&floor_bytes_of(&plan, &p)).is_ok());
+        p.meta.push(5_000_000);
+        assert_eq!(refused(&floor_bytes_of(&plan, &p)), StoredRefusal::TooLarge);
+    }
+
+    // The floor's longest form: every comment scored and every meta id,
+    // within `MAX_STORED_BYTES`.
+    let plan = build(&c.value, &floor_configs()[1]);
+    let mut p = floor_parts(&plan);
+    p.scored = ascending(1, MAX_PLAN_CANDIDATES)
+        .into_iter()
+        .map(|id| (id, 0.5))
+        .collect();
+    p.unscored = vec![];
+    p.excluded = vec![];
+    p.meta = ascending(1, MAX_PLAN_CANDIDATES);
+    let longest = floor_bytes_of(&plan, &p);
+    assert!(longest.len() <= MAX_STORED_BYTES);
+    assert!(StoredPlan::read(&longest).is_ok());
+
+    // The bound the size assumes for a source id is the library's.
+    assert!(SourceId::new("s".repeat(128)).is_ok());
+    assert!(SourceId::new("s".repeat(129)).is_err());
+    // The README states the largest stored form.
+    assert_eq!(MAX_STORED_BYTES, 644_846);
+}
+
+/// The refusals the other tests do not reach: a text that is not UTF-8,
+/// base counts under the other policy, a term, overlapping sets, and a floor
+/// weight outside the library's range.
+#[test]
+fn read_refuses_the_remaining_reasons() {
+    let refused = |b: &[u8]| StoredPlan::read(b).unwrap_err();
+
+    // A source id that is not UTF-8.
+    let plan = tiny_stored();
+    let source = plan.source().as_str().to_string();
+    let plain = ParamSet::StoredWeights1.to_plain();
+    let mut b = plan.to_stored();
+    let at = header(&plain, &plain, 0, &source).len() - source.len();
+    b[at] = 0xff;
+    assert_eq!(refused(&b), StoredRefusal::NotUtf8);
+
+    let c = &convos()[0];
+    let plan = build(&c.value, &floor_configs()[1]);
+    let base = || floor_parts(&plan);
+    assert!(StoredPlan::read(&floor_bytes_of(&plan, &base())).is_ok());
+
+    // Base counts under `lag-1`.
+    let mut p = base();
+    p.policy = 0;
+    assert_eq!(
+        refused(&floor_bytes_of(&plan, &p)),
+        StoredRefusal::BaseCountsMismatch
+    );
+
+    // One term.
+    let mut p = base();
+    p.terms = vec!["importance".into()];
+    assert_eq!(refused(&floor_bytes_of(&plan, &p)), StoredRefusal::Terms);
+
+    // An id both scored and excluded, both scored and unscored, both
+    // unscored and excluded.
+    for (scored, unscored, excluded) in [
+        (vec![7], vec![], vec![7]),
+        (vec![7], vec![7], vec![]),
+        (vec![], vec![7], vec![7]),
+    ] {
+        let p = FloorParts {
+            scored: scored.into_iter().map(|id| (id, 0.5)).collect(),
+            unscored,
+            excluded,
+            ..base()
+        };
+        assert_eq!(
+            refused(&floor_bytes_of(&plan, &p)),
+            StoredRefusal::OverlappingSets
+        );
+    }
+
+    // A scored weight above the ceiling, negative, and not finite; the
+    // ceiling itself and zero are read.
+    for (weight, ok) in [
+        (WEIGHT_CEILING * 10.0, false),
+        (-1.0, false),
+        (f64::NAN, false),
+        (WEIGHT_CEILING, true),
+        (0.0, true),
+    ] {
+        let p = FloorParts {
+            scored: vec![(7, weight)],
+            unscored: vec![],
+            excluded: vec![],
+            ..base()
+        };
+        let read = StoredPlan::read(&floor_bytes_of(&plan, &p));
+        if ok {
+            assert!(read.is_ok(), "{weight}");
+        } else {
+            assert_eq!(read.unwrap_err(), StoredRefusal::InvalidWeight, "{weight}");
+        }
     }
 }
