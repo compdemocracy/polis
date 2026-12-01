@@ -2751,12 +2751,18 @@ async fn second_look(
 }
 
 /// The second look for another writer's first contact (the comment
-/// writer's): the same reads, bounds and pool rule as a first vote's, with no
-/// test observation.
-pub(crate) async fn look_at_commit(pool: Option<&Arc<db::Pool>>, transaction: i64) -> SecondLook {
+/// writer's): the same reads, pauses and pool rule as a first vote's, asking
+/// until `until` (`look_until` of the request's wait), with no test
+/// observation.
+pub(crate) async fn look_at_commit(
+    pool: Option<&Arc<db::Pool>>,
+    transaction: i64,
+    until: tokio::time::Instant,
+) -> SecondLook {
     second_look(
         pool,
         transaction,
+        until,
         #[cfg(all(test, feature = "db-tests"))]
         None,
     )

@@ -1429,11 +1429,12 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
 /// worker's outcome, which the transaction's bounds and the first contact's
 /// connections (`post_votes::first_contact_connector`) bound. A COMMIT
 /// whose acknowledgement was lost gets the vote writer's second look
-/// (`txid_status`): committed, it is answered 200 with the comment's number and
-/// the person's token; aborted, handed back; unresolved, handed back, logged
-/// and counted. It is never answered 500: a 500 would throw away the token of
-/// a person who may exist, and that person's next action would create a
-/// second one.
+/// (`txid_status`), asked again until the reply window ends: committed, it
+/// is answered 200 with the comment's number and the person's token; aborted,
+/// or still unresolved at the end of the window, Node's answer to a comment
+/// it failed to write (`failed_write`), logged and counted. Once the worker
+/// has claimed its COMMIT the write has begun, and it is never handed to Node:
+/// Node could store the person a second time.
 #[allow(clippy::too_many_arguments)]
 async fn serve_first_contact(
     req: &Request,
@@ -1457,6 +1458,11 @@ async fn serve_first_contact(
     let wait = fault.wait();
     #[cfg(not(all(test, feature = "db-tests")))]
     let wait = post_votes::FIRST_CONTACT_WAIT;
+    // When a claimed COMMIT's answer is decided: the vote writer's window.
+    let look_until = post_votes::look_until(tokio::time::Instant::now() + wait);
+    // A test's look ends sooner, as the vote writer's does.
+    #[cfg(all(test, feature = "db-tests"))]
+    let look_until = look_until.min(tokio::time::Instant::now() + FAULT_LOOK);
     let mut task = tokio::spawn(dispatch_first_contact(
         first,
         writer.admins.clone(),
@@ -1467,6 +1473,7 @@ async fn serve_first_contact(
         person,
         info,
         claim.clone(),
+        look_until,
         active,
         #[cfg(all(test, feature = "db-tests"))]
         fault,
@@ -1509,6 +1516,12 @@ async fn serve_first_contact(
                 Err(_) => route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into())),
             }
         }
+        // Claimed, and the database reports the COMMIT aborted: nothing was
+        // written, and the write had begun, so Node's error, never Node.
+        FirstWritten::Back(FIRST_CONTACT_COMMIT_ABORTED) => {
+            writer.count(FIRST_CONTACT_COMMIT_ABORTED);
+            failed_write(req, res)
+        }
         FirstWritten::Back(reason) => {
             writer.count(reason);
             first_contact_refused()
@@ -1523,11 +1536,20 @@ async fn serve_first_contact(
         } => {
             first_contact_commit_unresolved(zid, transaction, status);
             writer.count("first_contact_commit_unresolved");
-            let mut out = route::bad_gateway();
-            out.headers.push((DISPATCH.into(), "unresolved".into()));
-            out
+            failed_write(req, res)
         }
     }
+}
+
+/// A claimed first contact's COMMIT the database reports aborted.
+const FIRST_CONTACT_COMMIT_ABORTED: &str = "first_contact_commit_aborted";
+
+/// Node's answer to a comment it failed to write (`handle_POST_comments`:
+/// the generic 500 `polis_err_post_comment`), unmarked. A first contact
+/// whose worker claimed its COMMIT gets it when the COMMIT aborted or cannot
+/// be told: the write has begun, so it is never handed to Node.
+fn failed_write(req: &Request, res: Res) -> Outgoing {
+    route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into()))
 }
 
 /// A first contact handed back with nothing written, marked so.
@@ -1583,8 +1605,9 @@ enum Created {
 /// with the vote writer's signer (`post_votes::issue`). A lost COMMIT
 /// acknowledgement is asked about with the vote writer's second look
 /// (`post_votes::look_at_commit`) on the comment writer's read pool (never the
-/// first contact's, whose connection failed): at most three reads inside
-/// 250 ms, and only after a lost acknowledgement.
+/// first contact's, whose connection failed), only after a lost
+/// acknowledgement, asking again until `look_until` (the vote writer's
+/// window, `post_votes::look_until`).
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_first_contact(
     first: FirstContact,
@@ -1596,6 +1619,7 @@ async fn dispatch_first_contact(
     person: NewPerson,
     info: Option<post_votes::ExtendedInfo>,
     claim: Arc<Claim>,
+    look_until: tokio::time::Instant,
     _active: ActiveDispatch,
     #[cfg(all(test, feature = "db-tests"))] fault: FirstContactFault,
 ) -> FirstWritten {
@@ -1638,29 +1662,31 @@ async fn dispatch_first_contact(
             transaction,
             staged,
             code,
-        }) => match post_votes::look_at_commit(Some(&status_reads), transaction).await {
-            post_votes::SecondLook::Committed => match staged {
-                Some((tid, uid, pid)) => {
-                    first_contact_commit_confirmed(zid, transaction);
-                    (tid, uid, pid, code)
+        }) => {
+            match post_votes::look_at_commit(Some(&status_reads), transaction, look_until).await {
+                post_votes::SecondLook::Committed => match staged {
+                    Some((tid, uid, pid)) => {
+                        first_contact_commit_confirmed(zid, transaction);
+                        (tid, uid, pid, code)
+                    }
+                    None => {
+                        return FirstWritten::Unresolved {
+                            transaction: Some(transaction),
+                            status: "unstaged",
+                        };
+                    }
+                },
+                post_votes::SecondLook::Aborted => {
+                    return FirstWritten::Back(FIRST_CONTACT_COMMIT_ABORTED);
                 }
-                None => {
+                post_votes::SecondLook::Unresolved(status) => {
                     return FirstWritten::Unresolved {
                         transaction: Some(transaction),
-                        status: "unstaged",
+                        status,
                     };
                 }
-            },
-            post_votes::SecondLook::Aborted => {
-                return FirstWritten::Back("first_contact_commit_aborted");
             }
-            post_votes::SecondLook::Unresolved(status) => {
-                return FirstWritten::Unresolved {
-                    transaction: Some(transaction),
-                    status,
-                };
-            }
-        },
+        }
         // The pool's wait ended with no connection: the closure never ran,
         // and abandoning the claim makes sure it never commits if it does.
         Err(_) if !started.load(Ordering::SeqCst) => {
@@ -1914,6 +1940,10 @@ pub(crate) const FIRST_CONTACT_FAULT_HEADER: &str = "x-test-first-contact-fault"
 const FAULT_WAIT: Duration = Duration::from_millis(300);
 #[cfg(all(test, feature = "db-tests"))]
 const FAULT_HOLD: Duration = Duration::from_millis(700);
+
+/// How long a test's second look asks.
+#[cfg(all(test, feature = "db-tests"))]
+const FAULT_LOOK: Duration = Duration::from_millis(300);
 
 #[cfg(all(test, feature = "db-tests"))]
 impl FirstContactFault {

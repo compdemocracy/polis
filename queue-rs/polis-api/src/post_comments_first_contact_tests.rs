@@ -481,30 +481,34 @@ fn a_lost_acknowledgement_of_a_commit_is_looked_up_and_answered_with_the_token()
 }
 
 #[test]
-fn a_lost_acknowledgement_of_a_rollback_is_handed_back_with_nothing_written() {
+fn a_lost_acknowledgement_of_a_rollback_answers_nodes_error_with_nothing_written() {
     let stage = stage("comment_first_contact_aborted");
     let rt = runtime();
     let app = app(&stage, &rt, true, true);
     let before = rows(&stage);
     let text = "A generated first comment that rolled back unacknowledged";
     let (status, body, mark) = faulted(&rt, &app, text, None, "lose_ack_aborted");
-    assert_eq!(status, 502, "{body}");
-    assert_eq!(mark.as_deref(), Some("refused"));
+    // The write had begun: Node's error, unmarked, never Node.
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("polis_err_post_comment"), "{body}");
+    assert_eq!(mark, None);
     assert_eq!(rows(&stage), before);
 }
 
 #[test]
-fn a_lost_acknowledgement_the_second_look_cannot_resolve_is_handed_back_and_counted() {
+fn a_lost_acknowledgement_the_second_look_cannot_resolve_answers_nodes_error_and_is_counted() {
     let stage = stage("comment_first_contact_unresolved");
     let rt = runtime();
     let app = app(&stage, &rt, true, true);
     let before = rows(&stage);
     let [_, unknown, _, unresolved] = post_comments::first_contact_counts();
     let text = "A generated first comment nobody can tell about";
-    // Never a 500: handed back, marked as possibly stored, and counted.
+    // The write had begun: Node's error, counted, never handed back.
     let (status, body, mark) = faulted(&rt, &app, text, None, "lose_ack_unresolved");
-    assert_eq!(status, 502, "{body}");
-    assert_eq!(mark.as_deref(), Some("unresolved"));
+    // Never handed to Node, which could create the author a second time.
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("polis_err_post_comment"), "{body}");
+    assert_eq!(mark, None);
     let [_, unknown_after, _, unresolved_after] = post_comments::first_contact_counts();
     assert!(unknown_after > unknown);
     assert!(unresolved_after > unresolved);
