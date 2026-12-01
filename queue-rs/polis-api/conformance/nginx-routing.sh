@@ -1265,13 +1265,20 @@ echo "ok 62 Logs off/on/deduplicated; method/body guards; 502 hands back to Node
 # caller gets that same 404 from Node: the off state cannot be told apart from
 # the route not existing. Selected, every method goes to polis-api and the
 # route's own refusals and its 503 reach the caller.
-docker rm -f "$p-rust" "$p-node" >/dev/null
-stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
+# start() waits for nginx to answer / with a success, and / goes to Node, so
+# Node's stub answers 200 whenever start() runs; its 404 is swapped in (and
+# nginx given time to re-resolve) only where Node's 404 is what is checked.
+docker rm -f "$p-rust" >/dev/null
 stub "$p-rust" polis-api 5100 200 rust
 start ""
 for m in GET POST DELETE; do expect_upstream server "$m" /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'; done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
+sleep 6
 off=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
 [[ $off == "HTTP/1.1 404" ]] || fail "Permission route off answered '$off', expected Node's 404"
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
 start delphiRead,delphiReports,delphiTopicMap,delphiRun
 ! included | grep -q 'delphi/entitlements' || fail "permission route: rendered without its selector"
 expect_upstream server GET /api/v3/delphi/entitlements
@@ -1290,7 +1297,8 @@ expect_upstream server POST /api/v3/comments $'Content-Type: application/json\r\
 expect_upstream server GET /api/v3/nextComment
 # Selected, but polis-api's handler is not built: its 502 falls to Node's 404,
 # for a write too (the buffered body is handed over).
-docker rm -f "$p-rust" >/dev/null
+docker rm -f "$p-rust" "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
 stub "$p-rust" polis-api 5100 502 "handoff"
 sleep 6
 expect_upstream server GET /api/v3/delphi/entitlements

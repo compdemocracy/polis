@@ -220,7 +220,11 @@ mod tests {
             assert_eq!(g.code, "forbidden");
             assert_eq!(g.message, "Polis 2 is not enabled for this account.");
             assert!(g.action.starts_with(nothing), "{code}");
-            assert_eq!(g.action.contains("polis delphi access grant"), names_grant, "{code}");
+            assert_eq!(
+                g.action.contains("polis delphi access grant"),
+                names_grant,
+                "{code}"
+            );
         }
     }
     #[test]
