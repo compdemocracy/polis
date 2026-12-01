@@ -205,6 +205,28 @@ fn configured_pools_keep_next_statement_separate() {
             schema = fixture.schema
         ))
         .unwrap();
+    // The narrative routes refuse to start unless their login acts as their
+    // role (migration 000052). The role is cluster-wide: it is created here
+    // when no migrated test has made it yet, under the lock those tests hold
+    // while they apply the release's migrations, and the routes' login takes
+    // it as its session role.
+    let _roles = crate::delphi_topic_map::tests::migrated_database_tests::exclusive();
+    fixture
+        .db
+        .batch_execute(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='polis_narrative_api') \
+             THEN CREATE ROLE polis_narrative_api NOLOGIN; END IF; END $$",
+        )
+        .unwrap();
+    let mut narrative_url = url::Url::parse(&database).unwrap();
+    narrative_url.query_pairs_mut().append_pair(
+        "options",
+        &format!(
+            "-csearch_path={} -crole={}",
+            fixture.schema,
+            crate::delphi_narrative_routes::ROLE
+        ),
+    );
     let mut url = url::Url::parse(&database).unwrap();
     url.query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={}", fixture.schema));
@@ -271,6 +293,10 @@ fn configured_pools_keep_next_statement_separate() {
     for database in DATABASES {
         command.env(database, url.as_str());
     }
+    command.env(
+        crate::delphi_narrative_routes::DATABASE_URL,
+        narrative_url.as_str(),
+    );
     let output = command.output().unwrap();
     drop(fixture);
     assert!(

@@ -658,7 +658,7 @@ fn default_head(cors: bool) -> Res {
 
 /// Express 3 `utils.wetag` over `etag@1.7.0`: weak, length in hex, MD5 in
 /// unpadded base64.
-fn weak_etag(body: &[u8]) -> String {
+pub(crate) fn weak_etag(body: &[u8]) -> String {
     let digest = base64::engine::general_purpose::STANDARD_NO_PAD.encode(md5::compute(body).0);
     format!("W/\"{:x}-{}\"", body.len(), digest)
 }

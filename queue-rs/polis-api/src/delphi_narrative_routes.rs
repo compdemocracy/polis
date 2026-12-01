@@ -13,7 +13,11 @@
 //!   admitted (422 `STALE_NARRATIVE_INPUTS`), then `pd_derived_admit`
 //!   (migration 000050) with the contract's specification, which names no
 //!   account. The answer is `{job_id, state}`: 202 for a new job, 200 for the
-//!   job the same import already made.
+//!   job the same import already made. Until the import's document and
+//!   receipt have somewhere to be kept ([`keep_import`]), every import that
+//!   passes those checks is refused 503 `NARRATIVE_STORAGE_UNAVAILABLE`
+//!   before `pd_derived_admit` runs, so no import is ever answered 202 for a
+//!   narrative whose text is kept nowhere.
 //!
 //! Citations, section membership and the document's limits are not checked
 //! here beyond the typed decode: the narrative job's check step does that, on
@@ -35,17 +39,26 @@
 //! on a second pool of their own ([`auth_pool_limits`], one connection); never
 //! a participation pool. At most [`MAX_IN_FLIGHT`] requests are in the route
 //! at once; any other, a full pool, a slow database or the [`DEADLINE`] is
-//! answered 503 at once, never queued. No connection is held across anything
-//! slow: each pool closure runs only its own short statements, and decoding,
-//! building and serializing happen after the connection is back.
+//! answered 503 at once, never queued. A request's place is held by each piece
+//! of its database and decode work until that piece ends, even when the
+//! request has already been answered at the deadline, so the places bound the
+//! work and not only the requests; an inputs answer also keeps its place until
+//! its bytes are written. No connection is held across anything slow: each
+//! pool closure runs only its own short statements, and decoding, building
+//! and serializing happen after the connection is back, off the runtime's
+//! threads. The inputs answer (up to the contract's bound) is serialized,
+//! compressed and given its ETag in that blocking task and sent as prepared
+//! bytes ([`route::stored_json`]): no request thread hashes or compresses it.
+//! The login is checked at startup ([`Narrative::check_login`]).
 //!
 //! The private import receipt ([`contract::NarrativeImportReceipt`]): the
 //! contract keeps the importing account apart from the specification and
 //! leaves where the receipt is stored to the schema; migration 000052 gives it
-//! no home and grants the role no table for it. So the receipt is made and
-//! not stored, and an identical import by another account is answered with the
-//! existing job (200) rather than 409 `NARRATIVE_ALREADY_IMPORTED`, until a
-//! migration gives the receipt a place.
+//! no home and grants the role no table for it, and the import's document
+//! (the narrative text the specification names by its digest) has none
+//! either. So imports are refused ([`keep_import`]) until a migration gives
+//! the receipt and the document a place, written in the same transaction as
+//! the admission.
 use crate::{
     db, delphi_narrative_exchange as contract,
     http::{Outgoing, Request},
@@ -82,6 +95,9 @@ pub const AUTH_DATABASE_URL: &str = "POLIS_API_DELPHI_NARRATIVE_AUTH_DATABASE_UR
 /// The build recorded with each admitted job, when the binary's own
 /// `GIT_HASH` is not one (a plain local build): 40 to 64 lowercase hex.
 pub const CODE: &str = "POLIS_API_DELPHI_NARRATIVE_CODE";
+/// The role the routes' login must act as (migration 000052): checked at
+/// startup ([`Narrative::check_login`]).
+pub const ROLE: &str = "polis_narrative_api";
 
 /// Requests in the routes at once in the process; any other is answered 503.
 pub const MAX_IN_FLIGHT: usize = 2;
@@ -192,6 +208,37 @@ impl Narrative {
             code,
         )))
     }
+
+    /// Startup, only with the switch on: the routes' login must act as the
+    /// role [`ROLE`] (its `current_user`; a login granted the role gets it
+    /// as its session role with `ALTER ROLE <login> SET role = 'polis_narrative_api'`),
+    /// so every statement the routes run has that role's grants and none
+    /// wider. Another role, or no answer from the database, refuses to start.
+    /// The error names the setting, never the login or its connection string.
+    pub async fn check_login(&self) -> anyhow::Result<()> {
+        let current = self
+            .pool
+            .with(|c| {
+                Ok(c.query_one("SELECT current_user::text", &[])?
+                    .try_get::<_, String>(0)?)
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{SWITCH}=1: the login in {DATABASE_URL} could not be checked at startup"
+                )
+            })?;
+        login_acts_as_role(&current)
+    }
+}
+
+/// Whether the login's `current_user` is the routes' role ([`ROLE`]).
+pub(crate) fn login_acts_as_role(current_user: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        current_user == ROLE,
+        "{SWITCH}=1 requires the login in {DATABASE_URL} to act as the role {ROLE} (its current_user); it acts as another role"
+    );
+    Ok(())
 }
 
 /// The deployed build as `pd_derived_admit` records it: 40 to 64 lowercase hex.
@@ -211,9 +258,15 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct State(Arc<Inner>);
 
-/// One request's place, held until its answer is made, even when the
-/// request has given up while its database work still runs.
-struct Place(#[allow(dead_code)] OwnedSemaphorePermit);
+/// One request's place. Each piece of the request's database and decode work
+/// holds a clone until that piece ends, so a request answered at the
+/// [`DEADLINE`] while its work still runs does not free the place early, and
+/// [`MAX_IN_FLIGHT`] bounds the work, not only the requests. An inputs answer
+/// keeps it until its bytes are written. (The identity reads in
+/// [`signed_in`] run on the one-connection identity pool, bounded by its
+/// 100 ms statement bound.)
+#[derive(Clone)]
+struct Place(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
 
 impl State {
     pub(crate) fn new(places: usize) -> Self {
@@ -225,7 +278,7 @@ impl State {
     /// A place, or none: never a wait.
     fn admit(&self) -> Option<Place> {
         match self.0.places.clone().try_acquire_owned() {
-            Ok(permit) => Some(Place(permit)),
+            Ok(permit) => Some(Place(Arc::new(permit))),
             Err(_) => {
                 self.0.busy.fetch_add(1, Ordering::Relaxed);
                 None
@@ -240,9 +293,9 @@ impl State {
 
 // --- who may ask -----------------------------------------------------------------
 
-/// Colin's rule for the two routes: an administrator on any conversation; the
-/// owner with a Polis 2 permission row; the owner without one is told so;
-/// anyone else is not the owner.
+/// The authority rule for the two routes: an administrator on any
+/// conversation; the owner with a Polis 2 permission row; the owner without
+/// one is told so; anyone else is not the owner.
 pub(crate) fn decide(admin: bool, owner: bool, permitted: bool) -> Result<(), Refusal> {
     match (admin, owner, permitted) {
         (true, _, _) | (false, true, true) => Ok(()),
@@ -300,6 +353,32 @@ fn stale() -> Refusal {
     )
 }
 
+fn storage_missing() -> Refusal {
+    Refusal::new(
+        RefusalCode::StorageUnavailable,
+        "This site cannot keep imported narratives yet. Nothing was imported and no job was started.",
+    )
+}
+
+/// Where an admitted import is kept: its document (the narrative text the
+/// specification names only by its digest) and its private receipt (the
+/// import's key and the importing account, [`NarrativeImportReceipt`]). The
+/// migration that gives them a table and grants it to [`ROLE`] (000053) is
+/// not merged, so there is nowhere yet: admitting an import now would answer
+/// 202 for a narrative whose text is kept nowhere and a job that could never
+/// run. So every import is refused here, 503 `NARRATIVE_STORAGE_UNAVAILABLE`,
+/// after who may ask and the digest check, before `pd_derived_admit`.
+///
+/// When 000053 lands, this refusal goes and the write takes its place: the
+/// receipt row and the document are inserted in the admission's own
+/// transaction (marked in [`serve_results`]), so an admission never exists
+/// without its document, nor a document without its admission. The unit test
+/// `an_import_is_refused_until_its_storage_exists` marks this place; it
+/// becomes the database test of that transaction.
+fn keep_import() -> Result<(), Refusal> {
+    Err(storage_missing())
+}
+
 /// The statements the routes run on their own login, each within the role's
 /// grants (migration 000052): `conversations` (zid, owner) by primary key.
 pub(crate) const OWNER_SQL: &str = "SELECT owner FROM public.conversations WHERE zid=$1";
@@ -317,6 +396,13 @@ pub(crate) const SEALED_SQL: &str = "SELECT status='succeeded' AND output_manife
 pub(crate) const PACK_SQL: &str = "WITH page AS MATERIALIZED (SELECT scope_key, generation, item, ordinality FROM public.pd_result_page($1, ARRAY[$2]::integer[], NULL, 'Delphi_NarrativePromptPack', NULL, NULL, NULL, NULL, false, NULL) WITH ORDINALITY WHERE item->'report_id'->>'S'=$3), chosen AS (SELECT scope_key, item->'pack_job_id'->>'S' AS job FROM page ORDER BY generation DESC, scope_key DESC LIMIT 1), picked AS (SELECT p.item, p.ordinality, octet_length(p.item::text)::bigint AS bytes FROM page p JOIN chosen c ON c.scope_key=p.scope_key WHERE $4::text IS NULL OR p.item->'section'->>'S'=$4), sized AS (SELECT count(*) AS n, COALESCE(sum(bytes),0)::bigint AS total FROM picked) SELECT (SELECT job FROM chosen), s.n, s.total, CASE WHEN s.n BETWEEN 1 AND 99 AND s.total <= $5 THEN (SELECT array_agg(item->'pack'->>'S' ORDER BY ordinality) FROM picked) END FROM sized s";
 /// The stored pack section of the report whose export is `$4`, newest first:
 /// `$1` env, `$2` zid, `$3` report. Its job, and one section's stored pack.
+///
+/// Any export of the report that is still stored and sealed is accepted, not
+/// only the newest pack's. That is intended and stays: an import written from
+/// an older prompt pack of the same report is admitted, so that narratives
+/// written from different prompt packs can be compared side by side. The
+/// staleness check is the import's `export_id` and `input_digest` against the
+/// pack it names ([`check_digest`]), not against the newest pack.
 pub(crate) const EXPORT_SQL: &str = "SELECT item->'pack_job_id'->>'S', item->'pack'->>'S' FROM public.pd_result_page($1, ARRAY[$2]::integer[], NULL, 'Delphi_NarrativePromptPack', NULL, NULL, NULL, NULL, false, NULL) WHERE item->'report_id'->>'S'=$3 AND item->'export_id'->>'S'=$4 ORDER BY generation DESC, scope_key DESC LIMIT 1";
 /// `pd_derived_admit` (migration 000050), the role's only write.
 pub(crate) const ADMIT_SQL: &str =
@@ -661,6 +747,48 @@ fn served(app: &App, req: &Request) -> bool {
         }
 }
 
+/// What a served request answers with.
+enum Answer {
+    /// The inputs answer, prepared off the runtime's threads.
+    Inputs(Prepared),
+    /// A small JSON answer (an import's job and state) and its status.
+    Json(u16, String),
+}
+
+/// An inputs answer ready to send: its bytes (gzip when the client takes it),
+/// and the ETag of its uncompressed JSON, as Express would have made it.
+pub(crate) struct Prepared {
+    pub(crate) body: Vec<u8>,
+    pub(crate) gzip: bool,
+    pub(crate) etag: String,
+}
+
+/// Below this many bytes an answer is sent as it is, as the compression
+/// middleware does.
+const COMPRESS_FROM: usize = 1024;
+
+/// The inputs answer's JSON as it is sent: compressed when the client takes
+/// gzip and it is large enough, with the ETag of the JSON itself. Run in a
+/// blocking task, never on a request thread.
+pub(crate) fn prepare(json: String, gzip: bool) -> Prepared {
+    let etag = route::weak_etag(json.as_bytes());
+    if gzip
+        && json.len() >= COMPRESS_FROM
+        && let Ok(body) = crate::compress::gzip(json.as_bytes())
+    {
+        return Prepared {
+            body,
+            gzip: true,
+            etag,
+        };
+    }
+    Prepared {
+        body: json.into_bytes(),
+        gzip: false,
+        etag,
+    }
+}
+
 pub(crate) async fn handle(app: &App, req: &Request, mut res: Res) -> Outgoing {
     if !served(app, req) {
         return route::bad_gateway();
@@ -673,17 +801,35 @@ pub(crate) async fn handle(app: &App, req: &Request, mut res: Res) -> Outgoing {
     let Some(place) = n.state.admit() else {
         return refuse(req, res, unavailable(inputs));
     };
+    let gzip = route::negotiate_gzip(req);
     let answer = tokio::time::timeout(DEADLINE, async {
         if inputs {
-            serve_inputs(app, n, req).await.map(|body| (200, body))
+            serve_inputs(app, n, req, &place, gzip)
+                .await
+                .map(Answer::Inputs)
         } else {
-            serve_results(app, n, req).await
+            serve_results(app, n, req, &place)
+                .await
+                .map(|(status, body)| Answer::Json(status, body))
         }
     })
     .await;
-    drop(place);
     match answer {
-        Ok(Ok((status, body))) => {
+        Ok(Ok(Answer::Inputs(prepared))) => {
+            res.set("Cache-Control", "private, no-store");
+            // The place goes with the bytes: let go once they are written or
+            // the connection drops.
+            crate::http::hold_until_written(place);
+            route::stored_json(
+                req,
+                res,
+                Some(prepared.body),
+                prepared.gzip,
+                &prepared.etag,
+                true,
+            )
+        }
+        Ok(Ok(Answer::Json(status, body))) => {
             res.set("Cache-Control", "private, no-store");
             route::json_text(req, res, status, body)
         }
@@ -733,13 +879,16 @@ async fn signed_in(app: &App, n: &Narrative, req: &Request, inputs: bool) -> Res
 /// identity pool, two indexed reads of Node's tables.
 async fn locate(
     n: &Narrative,
+    place: &Place,
     cid: &PublicId,
     rid: &PublicId,
     inputs: bool,
 ) -> Result<i32, Refusal> {
     let (cid, rid) = (cid.as_str().to_owned(), rid.as_str().to_owned());
+    let held = place.clone();
     n.auth
         .with(move |c| {
+            let _place = held;
             let Some(zid) = db::zid_for_conversation_id(c, &cid)? else {
                 return Ok(None);
             };
@@ -754,16 +903,24 @@ async fn locate(
         .ok_or_else(report_not_found)
 }
 
-async fn serve_inputs(app: &App, n: &Narrative, req: &Request) -> Result<String, Refusal> {
+async fn serve_inputs(
+    app: &App,
+    n: &Narrative,
+    req: &Request,
+    place: &Place,
+    gzip: bool,
+) -> Result<Prepared, Refusal> {
     let q = inputs_query(req)?;
     let uid = signed_in(app, n, req, true).await?;
-    let zid = locate(n, &q.conversation_id, &q.report_id, true).await?;
+    let zid = locate(n, place, &q.conversation_id, &q.report_id, true).await?;
     let admin = app.legacy_admin_uids.contains(&uid);
     let (env, rid) = (n.env.clone(), q.report_id.as_str().to_owned());
     let section = q.section.as_ref().map(|s| s.as_str().to_owned());
+    let held = place.clone();
     let read = n
         .pool
         .with(move |c| {
+            let _place = held;
             if let Err(refusal) = authority(c, zid, uid, admin)? {
                 return Ok(Err(refusal));
             }
@@ -771,23 +928,36 @@ async fn serve_inputs(app: &App, n: &Narrative, req: &Request) -> Result<String,
         })
         .await
         .map_err(|_| unavailable(true))??;
-    // Decoding and building the answer run off the connection and off the
-    // runtime's threads.
+    // Decoding, building, serializing, compressing and the ETag run off the
+    // connection and off the runtime's threads.
+    let held = place.clone();
     tokio::task::spawn_blocking(move || {
+        let _place = held;
         inputs_answer(read, &q.conversation_id, &q.report_id, q.section.as_ref())
+            .map(|json| prepare(json, gzip))
     })
     .await
     .map_err(|_| unavailable(true))?
 }
 
-async fn serve_results(app: &App, n: &Narrative, req: &Request) -> Result<(u16, String), Refusal> {
+async fn serve_results(
+    app: &App,
+    n: &Narrative,
+    req: &Request,
+    place: &Place,
+) -> Result<(u16, String), Refusal> {
     results_framing(req)?;
-    let body = req.body.clone();
-    let import = tokio::task::spawn_blocking(move || NarrativeImport::decode(&body))
-        .await
-        .map_err(|_| unavailable(false))??;
+    // Who is asking, from the headers alone, before the body is decoded.
     let uid = signed_in(app, n, req, false).await?;
-    let zid = locate(n, &import.conversation_id, &import.report_id, false).await?;
+    let body = req.body.clone();
+    let held = place.clone();
+    let import = tokio::task::spawn_blocking(move || {
+        let _place = held;
+        NarrativeImport::decode(&body)
+    })
+    .await
+    .map_err(|_| unavailable(false))??;
+    let zid = locate(n, place, &import.conversation_id, &import.report_id, false).await?;
     let admin = app.legacy_admin_uids.contains(&uid);
     // The pack the import names, on the routes' own connection, after who
     // may ask; then the connection goes back before anything is decoded.
@@ -796,9 +966,11 @@ async fn serve_results(app: &App, n: &Narrative, req: &Request) -> Result<(u16, 
         import.report_id.as_str().to_owned(),
         import.export_id.as_str().to_owned(),
     );
+    let held = place.clone();
     let found = n
         .pool
         .with(move |c| {
+            let _place = held;
             if let Err(refusal) = authority(c, zid, uid, admin)? {
                 return Ok(Err(refusal));
             }
@@ -823,7 +995,9 @@ async fn serve_results(app: &App, n: &Narrative, req: &Request) -> Result<(u16, 
         return Err(stale());
     };
     let env = contract::Env::new(n.env.as_str()).map_err(|_| unavailable(false))?;
+    let held = place.clone();
     let (spec, import_key) = tokio::task::spawn_blocking(move || {
+        let _place = held;
         let stored: StoredSection = serde_json::from_str(&pack).map_err(|_| unavailable(false))?;
         check_digest(&import, &stored)?;
         let spec = NarrativeImportSpec::new(
@@ -839,22 +1013,32 @@ async fn serve_results(app: &App, n: &Narrative, req: &Request) -> Result<(u16, 
     })
     .await
     .map_err(|_| unavailable(false))??;
+    // Nowhere to keep the import yet: refused here, before anything is
+    // admitted (see `keep_import`).
+    keep_import()?;
     let (key, pack_job) = import_key;
-    // The private receipt the contract keeps apart from the specification.
-    // It has no stored home yet (see the module's note); it is never written
-    // into the specification or the answer.
+    // The private receipt the contract keeps apart from the specification:
+    // what the receipt row will hold. It is never written into the
+    // specification or the answer.
     let _receipt = ImportingAccount::new(i64::from(uid))
         .map(|account| NarrativeImportReceipt::from_parts(key.clone(), account));
     let (env, code) = (n.env.clone(), n.code.clone());
+    let held = place.clone();
     let reply = n
         .pool
         .with(move |c| {
-            let text: String = c
+            let _place = held;
+            let mut tx = c.transaction()?;
+            let text: String = tx
                 .query_one(
                     ADMIT_SQL,
                     &[&env, &key.as_str(), &pack_job.as_str(), &zid, &spec, &code],
                 )?
                 .try_get(0)?;
+            // HERE, once migration 000053 is merged (`keep_import`): insert
+            // the receipt row and the document on `tx`, so they commit with
+            // the admission or not at all.
+            tx.commit()?;
             Ok(serde_json::from_str::<serde_json::Value>(&text)?)
         })
         .await

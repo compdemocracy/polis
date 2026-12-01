@@ -1232,6 +1232,8 @@ async fn startup() -> Result<Startup> {
     // POLIS_API_DELPHI_NARRATIVE_ROUTES=1: their own pool on their own login,
     // and an identity pool of their own; never a participation pool.
     if let Some(narrative) = delphi_narrative_routes::Narrative::from_env()? {
+        // The routes' login must act as their own role, or nothing starts.
+        narrative.check_login().await?;
         state.read_oidc = hybrid_read::Oidc::from_env()?;
         anyhow::ensure!(
             state.read_oidc.is_some(),

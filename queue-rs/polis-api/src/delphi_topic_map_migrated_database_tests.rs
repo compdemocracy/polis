@@ -38,6 +38,13 @@ fn hex(bytes: &[u8]) -> String {
 // here too, so that every apply of the chain on the test server is serialized.
 static MIGRATED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The same lock, for a test that touches the release's cluster-wide roles
+/// without building a migrated database (the startup wiring test creates the
+/// narrative routes' role when no migrated test has made it yet).
+pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    MIGRATED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) struct Migrated {
     _exclusive: std::sync::MutexGuard<'static, ()>,
     admin: postgres::Config,

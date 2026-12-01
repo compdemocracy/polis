@@ -527,7 +527,8 @@ async fn served_answers_are_the_contracts_and_never_404() {
         (out.status, body_of(&out)["code"].clone()),
         (413, json!("NARRATIVE_TOO_LARGE"))
     );
-    // The typed decode comes before who may ask.
+    // Who is asking comes before the body is decoded: an undecodable
+    // import from nobody signed in is 401, not 422.
     let out = route::handle(
         app.clone(),
         post(&[("content-type", "application/json")], b"{}"),
@@ -535,7 +536,7 @@ async fn served_answers_are_the_contracts_and_never_404() {
     .await;
     assert_eq!(
         (out.status, body_of(&out)["code"].clone()),
-        (422, json!("INVALID_NARRATIVE"))
+        (401, json!("AUTH_REQUIRED"))
     );
     // A decoded import with no account: 401.
     let body = serde_json::to_vec(&import(EXPORT, &digest('b'))).unwrap();
@@ -595,6 +596,92 @@ async fn with_every_place_taken_the_route_answers_503_at_once() {
     )
     .await;
     assert_eq!(out.status, 401, "a freed place admits again");
+}
+
+#[test]
+fn an_import_is_refused_until_its_storage_exists() {
+    // The place where an admitted import's receipt row and document will be
+    // written, in the admission's own transaction, once migration 000053 is
+    // merged. Until then every import that passes every check is refused
+    // here, before `pd_derived_admit`: 503, and nothing imported. When the
+    // storage lands this test becomes the database test of that transaction
+    // (the receipt, the document and the admission commit together or not
+    // at all).
+    let refusal = keep_import().unwrap_err();
+    assert_eq!(refusal.status(), 503);
+    assert_eq!(code_of(&refusal), "NARRATIVE_STORAGE_UNAVAILABLE");
+    let body: Value = serde_json::from_str(&crate::wire::to_json(&refusal).unwrap()).unwrap();
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Nothing was imported")),
+        "{body}"
+    );
+}
+
+#[test]
+fn the_routes_login_must_act_as_their_own_role() {
+    assert!(login_acts_as_role("polis_narrative_api").is_ok());
+    for other in ["postgres", "polis_api", "polis_narrative_api_x", ""] {
+        let error = login_acts_as_role(other).unwrap_err().to_string();
+        assert!(error.contains(DATABASE_URL), "{error}");
+        // The error names the setting and the role, never the login found.
+        assert!(
+            other.is_empty() || !error.contains(&format!(" {other} ")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_inputs_answer_is_compressed_and_tagged_off_the_request_thread() {
+    let json = format!("{{\"text\":\"{}\"}}", "a".repeat(4096));
+    let etag = route::weak_etag(json.as_bytes());
+    let gz = prepare(json.clone(), true);
+    assert!(gz.gzip);
+    assert_eq!(gz.etag, etag, "the ETag is the JSON's, before compression");
+    assert_eq!(&gz.body[..2], &[0x1f, 0x8b]);
+    assert_eq!(gz.body, crate::compress::gzip(json.as_bytes()).unwrap());
+    let plain = prepare(json.clone(), false);
+    assert!(!plain.gzip);
+    assert_eq!((plain.body, plain.etag), (json.into_bytes(), etag));
+    // A small answer is sent as it is, as the compression middleware does.
+    let small = prepare("{}".into(), true);
+    assert!(!small.gzip);
+    assert_eq!(small.body, b"{}");
+    // Sent as prepared bytes: no hashing or compression when it is sent.
+    let out = route::stored_json(
+        &get(&format!(
+            "{INPUTS_PATH}?conversation_id={CID}&report_id={RID}"
+        )),
+        route::res_for_tests(200),
+        Some(gz.body.clone()),
+        gz.gzip,
+        &gz.etag,
+        true,
+    );
+    assert_eq!(out.status, 200);
+    assert_eq!(header(&out, "content-encoding"), Some("gzip"));
+    assert_eq!(header(&out, "etag"), Some(gz.etag.as_str()));
+    assert_eq!(header(&out, "vary"), Some("Authorization, Accept-Encoding"));
+}
+
+#[test]
+fn a_place_is_held_until_the_last_of_its_work_ends() {
+    let state = State::new(1);
+    let place = state.admit().unwrap();
+    // A piece of the request's work still running holds a clone.
+    let work = place.clone();
+    drop(place);
+    assert!(
+        state.admit().is_none(),
+        "the place went before its work ended"
+    );
+    drop(work);
+    assert!(
+        state.admit().is_some(),
+        "the place came back when the work ended"
+    );
 }
 
 // --- the role's grants, as the routes use them (an owned Postgres) -------------
