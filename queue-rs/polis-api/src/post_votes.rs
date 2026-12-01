@@ -79,10 +79,15 @@ pub(crate) struct Writer {
 /// What a first contact writes with: a pool of its own on the primary, and the
 /// participant signing key. Nothing else uses this pool. A first vote takes
 /// no connection of the vote append pool: its person, its vote and its star
-/// are written here.
+/// are written here. A COMMIT whose acknowledgement was lost is asked about
+/// on `looks`, a second pool of its own.
 #[derive(Clone)]
 pub(crate) struct FirstContact {
     pub(crate) pool: Arc<db::Pool>,
+    /// The second look's reads (`commit_look_limits`), and nothing else's:
+    /// a look that keeps asking never holds, or waits in the queue of, a
+    /// connection that admits a vote or a comment.
+    pub(crate) looks: Arc<db::Pool>,
     pub(crate) keys: Arc<polis_auth::keys::Keys>,
     pub(crate) issuer: String,
     pub(crate) audience: String,
@@ -103,6 +108,23 @@ pub(crate) fn first_contact_limits() -> db::Limits {
 /// statement. Full, it sheds: the request is handed back before dispatch,
 /// inside the one admission deadline (`ADMISSION_DEADLINE`).
 pub(crate) fn identity_read_limits() -> db::Limits {
+    db::Limits {
+        size: 2,
+        acquire_timeout: Duration::from_millis(50),
+        statement_timeout: Duration::from_millis(100),
+        max_lifetime: Duration::from_secs(300),
+    }
+}
+
+/// The second look's pool: two read connections on the primary, 50 ms to get
+/// one, 100 ms a read. Only the look at a COMMIT whose acknowledgement was
+/// lost reads here, so however long a look keeps asking, no admission waits
+/// behind it (the identity reads' pool admits first votes; the comment
+/// writer's read pool admits every comment). Two, so that two lost
+/// acknowledgements at once each have one; a third look that finds both
+/// taken counts it a failed read and asks again. No connection is opened
+/// until a look asks.
+pub(crate) fn commit_look_limits() -> db::Limits {
     db::Limits {
         size: 2,
         acquire_timeout: Duration::from_millis(50),
@@ -441,6 +463,10 @@ pub(crate) fn configure(
                     "polis-api-vote-first-contact/1",
                 )?),
                 first_contact_limits(),
+            ),
+            looks: db::Pool::new(
+                config::connector_for_dsn(&dsn, "polis-api-vote-commit-looks/1")?,
+                commit_look_limits(),
             ),
             keys: Arc::new(keys),
             issuer: issuer.clone(),
@@ -2270,12 +2296,16 @@ enum InTransaction {
 /// a task the request does not own, so a request cancelled at any point
 /// cannot stop work that may still commit; both exist or neither does. The
 /// request answers from the worker's outcome (`FirstVoteOutcome`): until
-/// `FIRST_CONTACT_WAIT`, the task's full reply for a commit, the degraded
-/// 200 from the person when that reply does not come, and the marked
-/// hand-back for nothing written or a COMMIT whose outcome cannot be told.
-/// Past the wait with no outcome, it hands the vote back only if it abandons
-/// it before the worker claims its COMMIT; otherwise it waits for the
-/// worker's outcome and answers from it.
+/// `FIRST_CONTACT_WAIT`, the task's full reply for a commit, and the degraded
+/// 200 from the person when that reply does not come. Once the worker has
+/// claimed its COMMIT the write has begun, and the vote is never handed back:
+/// a COMMIT the second look finds aborted, or cannot tell about inside the
+/// reply window (`look_until`), is Node's error for a failed write (500
+/// `polis_err_vote`, `FAILED_WRITE`), counted on /health. Only a vote with
+/// nothing written, or one the request abandons before the worker claims its
+/// COMMIT, is handed back marked. Past the wait with no outcome, it hands the
+/// vote back only if it abandons it before the claim; otherwise it waits for
+/// the worker's outcome and answers from it.
 #[allow(clippy::too_many_arguments)]
 async fn serve_first_contact(
     req: &Request,
@@ -2302,7 +2332,7 @@ async fn serve_first_contact(
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
     let _task = tokio::spawn(first_contact_vote(
         first.clone(),
-        writer.identity_reads.clone(),
+        Some(first.looks.clone()),
         writer.admins.clone(),
         new,
         ExtendedInfo::of(req),
@@ -2812,8 +2842,10 @@ pub(crate) enum SecondLook {
 
 /// Asks the database whether a first contact's transaction committed, after
 /// its COMMIT's acknowledgement was lost: `SELECT txid_status($1)`, on a
-/// connection of the identity read pool (never the first contact's pool,
-/// whose connection failed, and never a members' pool). While the answer is
+/// connection of the first contact's look pool (`FirstContact::looks`,
+/// `commit_look_limits`): never the first contact's write pool, whose
+/// connection failed, and never an admission pool, so its asking never makes
+/// a vote or a comment wait for a connection. While the answer is
 /// "in progress", or a read fails, it asks again after `SECOND_LOOK_PAUSE`,
 /// until `until`: the write has begun, so the writer keeps asking rather
 /// than hand it to Node. Absence of the person's row would not prove
