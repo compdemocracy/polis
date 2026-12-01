@@ -65,8 +65,22 @@ const COMMENT: (&str, &str) = (
 fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
     use crate::{post_comments, post_votes};
     // A first contact's COMMIT, once the worker has claimed it, is waited for
-    // whatever it takes: its connection's protocol bound, then the second look
-    // after a lost acknowledgement.
+    // whatever it takes. Every statement sent after the claim is counted here,
+    // and there is one: the claim is `admit_then_claimed`'s last hook, run after
+    // the transaction id is read, so only COMMIT follows it (pinned in
+    // polis-auth's `admission_then` tests). The COMMIT is bounded by the
+    // connection's protocol bound (a client-side socket timeout, so it holds
+    // for a server that freezes as well as one that is slow); then the second
+    // look after a lost acknowledgement. The claim itself happens before the
+    // request's wait ends or not at all: the request's abandonment and the
+    // claim are decided under one lock.
+    //
+    // A server that freezes after receiving COMMIT and later recovers may
+    // still make it durable after polis-api has answered. polis-api has then
+    // answered inside this bound either way (a 200 when the second look sees
+    // it committed; the marked 502 hand-back when it cannot tell), so nginx's
+    // own 504 does not happen on this path; what can follow is the unresolved
+    // hand-back to Node, which may store the person and the vote a second time.
     let claimed_commit =
         post_votes::first_contact_limits().connection_bounds().io + post_votes::SECOND_LOOK_BOUND;
     vec![
