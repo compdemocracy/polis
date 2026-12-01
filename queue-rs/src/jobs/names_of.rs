@@ -1,7 +1,8 @@
 //! A run that names another run's topics (`config.names_of`).
 //!
 //! A named run takes the layout and the clusters of a finished keyword run of
-//! the same conversation and comment rule, and only names them: the two runs
+//! the same conversation and comment rule (any of the three a conversation
+//! can run under), and only names them: the two runs
 //! hold the same positions and assignments, byte for byte, and differ in their
 //! names. Before such a child starts, the daemon reads the source run's record
 //! (`pd_run_record`) and the codec files of its two families
@@ -31,9 +32,18 @@ pub const FAMILIES: [&str; 2] = [POSITIONS, ASSIGNMENTS];
 pub const DIRECTORY: &str = "inputs/names_of";
 /// The frame's `names_of` value names this schema.
 pub const SCHEMA: &str = "polis-jobs.names-of/1";
-/// The only comment rule a named run, and its source, can be under: the
-/// comments participants are shown. No other rule's text reaches a model.
+/// The comments participants are shown: the rule of the first named runs.
 pub const SELECTION: &str = super::inputs::contract::PARTICIPANT_VISIBLE;
+/// The comment rules a named run, and its source, can be under: the three a
+/// conversation runs under (the comments participants are shown, every
+/// comment, every comment but the moderated-out ones). A named run is under
+/// its source's rule, so the comments whose text reaches the model are the
+/// ones its source laid out and clustered. Any other rule is refused.
+pub const SELECTIONS: [&str; 3] = [
+    SELECTION,
+    super::inputs::contract::ALL_COMMENTS,
+    super::inputs::contract::ALL_BUT_MODERATED_OUT,
+];
 
 /// Why a source run cannot be named. Each is the job's recorded outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +52,7 @@ pub enum Refusal {
     NotAJob,
     /// `names_of` without a model namer: there would be nothing to name.
     WithoutNamer,
-    /// The named run itself is under another comment rule.
+    /// The named run itself is under none of [`SELECTIONS`].
     RuleNotNamed,
     /// No run record for the source job.
     Missing,
@@ -50,7 +60,7 @@ pub enum Refusal {
     Unfinished,
     /// The source is of another conversation.
     OtherConversation,
-    /// The source is under another comment rule.
+    /// The source is under another comment rule than the named run.
     OtherRule,
     /// The source is itself a named run: only a keyword run is named.
     Named,
@@ -86,7 +96,7 @@ impl Refusal {
 }
 
 /// The source job a run's configuration names, if any. A `names_of` is only
-/// accepted with a model namer and the participant-shown rule.
+/// accepted with a model namer and one of [`SELECTIONS`].
 pub fn source(config: &Value) -> Result<Option<String>, Refusal> {
     let job = match config.get("names_of") {
         None | Some(Value::Null) => return Ok(None),
@@ -97,7 +107,10 @@ pub fn source(config: &Value) -> Result<Option<String>, Refusal> {
     if config["naming"]["by"] != "model" {
         return Err(Refusal::WithoutNamer);
     }
-    if config["selection"] != SELECTION {
+    if !config["selection"]
+        .as_str()
+        .is_some_and(|s| SELECTIONS.contains(&s))
+    {
         return Err(Refusal::RuleNotNamed);
     }
     Ok(Some(job.hyphenated().to_string()))
@@ -122,8 +135,10 @@ pub struct Plan {
 }
 
 /// Check the source's run record (`pd_run_record(env, job)`, `Value::Null`
-/// when there is none) for the named run of conversation `zid`.
-pub fn plan(job: &str, zid: i64, record: &Value) -> Result<Plan, Refusal> {
+/// when there is none) for the named run of conversation `zid` under the
+/// comment rule `selection` (the named run's own): the source must be under
+/// the same rule.
+pub fn plan(job: &str, zid: i64, selection: &str, record: &Value) -> Result<Plan, Refusal> {
     if record.is_null() || record["job_id"] != job {
         return Err(Refusal::Missing);
     }
@@ -138,7 +153,7 @@ pub fn plan(job: &str, zid: i64, record: &Value) -> Result<Plan, Refusal> {
         return Err(Refusal::OtherConversation);
     }
     let config = &record["config_effective"];
-    if config["selection"] != SELECTION {
+    if !SELECTIONS.contains(&selection) || config["selection"] != selection {
         return Err(Refusal::OtherRule);
     }
     if !config["names_of"].is_null() || config["naming"]["by"] == "model" {
@@ -187,7 +202,8 @@ pub struct Source {
     pub wires: Vec<String>,
 }
 
-/// Read the source through `call` (a committed queue call by name, as
+/// Read the source of a named run of conversation `zid` under `selection`
+/// through `call` (a committed queue call by name, as
 /// `Rpc::committed` makes it): the record, then each family's wire, each
 /// checked against the batch and digest the record names. A stored batch is
 /// immutable, so the checks make the separate reads one consistent source.
@@ -196,10 +212,11 @@ pub fn read(
     env: &str,
     job: &str,
     zid: i64,
+    selection: &str,
 ) -> Result<Source, Refusal> {
     let record =
         call("pd_run_record", &[json!(env), json!(job)]).map_err(|_| Refusal::Unreadable)?;
-    let plan = plan(job, zid, &record)?;
+    let plan = plan(job, zid, selection, &record)?;
     let mut wires = Vec::new();
     for f in &plan.families {
         let w = call(
@@ -282,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn names_of_needs_a_job_id_a_model_namer_and_the_shown_rule() {
+    fn names_of_needs_a_job_id_a_model_namer_and_one_of_the_three_rules() {
         assert_eq!(source(&named(JOB)), Ok(Some(JOB.to_owned())));
         assert_eq!(source(&named("not a job")), Err(Refusal::NotAJob));
         assert_eq!(
@@ -297,18 +314,46 @@ mod tests {
         for rule in ["all_comments/1", "all_but_moderated_out/1"] {
             let mut other = named(JOB);
             other["selection"] = json!(rule);
+            assert_eq!(source(&other), Ok(Some(JOB.to_owned())), "{rule}");
+        }
+        for rule in [
+            json!("all_comments/2"),
+            json!("participant_visible"),
+            Value::Null,
+        ] {
+            let mut other = named(JOB);
+            other["selection"] = rule.clone();
             assert_eq!(source(&other), Err(Refusal::RuleNotNamed), "{rule}");
         }
     }
 
     #[test]
     fn a_finished_keyword_run_of_the_conversation_is_planned() {
-        let p = plan(JOB, 7, &record()).unwrap();
+        let p = plan(JOB, 7, SELECTION, &record()).unwrap();
         assert_eq!(p.batch_id, "b1");
         assert_eq!(
             p.families.iter().map(|f| f.family).collect::<Vec<_>>(),
             FAMILIES
         );
+    }
+
+    #[test]
+    fn a_source_is_planned_only_under_the_named_runs_own_rule() {
+        for rule in SELECTIONS {
+            let mut r = record();
+            r["config_effective"]["selection"] = json!(rule);
+            assert!(plan(JOB, 7, rule, &r).is_ok(), "{rule}");
+            for other in SELECTIONS.iter().filter(|o| **o != rule) {
+                assert_eq!(
+                    plan(JOB, 7, other, &r),
+                    Err(Refusal::OtherRule),
+                    "{rule} {other}"
+                );
+            }
+        }
+        let mut r = record();
+        r["config_effective"]["selection"] = json!("other/1");
+        assert_eq!(plan(JOB, 7, "other/1", &r), Err(Refusal::OtherRule));
     }
 
     #[test]
@@ -365,7 +410,7 @@ mod tests {
         for (change, refusal) in cases {
             let mut r = record();
             change(&mut r);
-            assert_eq!(plan(JOB, 7, &r), Err(refusal));
+            assert_eq!(plan(JOB, 7, SELECTION, &r), Err(refusal));
         }
     }
 
@@ -384,31 +429,31 @@ mod tests {
     fn the_read_checks_each_wire_against_the_record() {
         let good =
             |f: &str| json!({"wire": f, "batch_id": "b1", "sha256": sha256_hex(f.as_bytes())});
-        let s = read(reader(record(), good), "e", JOB, 7).unwrap();
+        let s = read(reader(record(), good), "e", JOB, 7, SELECTION).unwrap();
         assert_eq!(s.wires, vec![POSITIONS.to_owned(), ASSIGNMENTS.to_owned()]);
 
         // Removed by retention: the wire function finds nothing.
         let gone = |_: &str| json!({"wire": null, "batch_id": null, "sha256": null});
         assert_eq!(
-            read(reader(record(), gone), "e", JOB, 7),
+            read(reader(record(), gone), "e", JOB, 7, SELECTION),
             Err(Refusal::Removed)
         );
         // Another batch's bytes, or bytes that are not the digest.
         let other =
             |f: &str| json!({"wire": f, "batch_id": "b2", "sha256": sha256_hex(f.as_bytes())});
         assert_eq!(
-            read(reader(record(), other), "e", JOB, 7),
+            read(reader(record(), other), "e", JOB, 7, SELECTION),
             Err(Refusal::Removed)
         );
         let changed =
             |f: &str| json!({"wire": "x", "batch_id": "b1", "sha256": sha256_hex(f.as_bytes())});
         assert_eq!(
-            read(reader(record(), changed), "e", JOB, 7),
+            read(reader(record(), changed), "e", JOB, 7, SELECTION),
             Err(Refusal::Removed)
         );
         // A failed read may be retried; nothing else may.
         let fail = |_: &str, _: &[Value]| -> Result<Value> { anyhow::bail!("down") };
-        assert_eq!(read(fail, "e", JOB, 7), Err(Refusal::Unreadable));
+        assert_eq!(read(fail, "e", JOB, 7, SELECTION), Err(Refusal::Unreadable));
         assert!(!Refusal::Unreadable.permanent() && Refusal::Removed.permanent());
     }
 
@@ -417,7 +462,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("polis-names-of-{}", uuid::Uuid::new_v4()));
         let good =
             |f: &str| json!({"wire": f, "batch_id": "b1", "sha256": sha256_hex(f.as_bytes())});
-        let s = read(reader(record(), good), "e", JOB, 7).unwrap();
+        let s = read(reader(record(), good), "e", JOB, 7, SELECTION).unwrap();
         let frame = write(&dir, &s)?;
         assert_eq!(frame["schema"], SCHEMA);
         assert_eq!(frame["job_id"], JOB);
