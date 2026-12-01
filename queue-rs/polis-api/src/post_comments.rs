@@ -266,6 +266,17 @@ pub(crate) fn configure(
         !waiting || switch == Switch::Live,
         "{WAIT_SWITCH}=1 requires POLIS_API_POST_COMMENTS=1"
     );
+    // A stop drains dispatched work only; the wait lengthens the insert.
+    anyhow::ensure!(
+        !waiting
+            || wait::fits_drain(
+                &wait::comment_insert(writer_limits()),
+                crate::shutdown::DRAIN_BOUND
+            ),
+        "{WAIT_SWITCH}=1 needs a stop drain of at least {:?}, the comment insert at its longest; this build drains for {:?}",
+        wait::dispatched_worst(&wait::comment_insert(writer_limits())),
+        crate::shutdown::DRAIN_BOUND
+    );
     if switch == Switch::Off {
         return Ok(Configured::Off);
     }
@@ -1200,6 +1211,10 @@ pub(crate) fn health(app: &App) -> Js {
             .into(),
         ),
     );
+    // Only with the wait switch on: off, the body is unchanged.
+    if app.post_comments.as_ref().is_some_and(|w| w.wait) {
+        body.set("wait", Js::Bool(true));
+    }
     for (key, value) in [
         ("served", &SERVED),
         ("handedBack", &HANDED_BACK),

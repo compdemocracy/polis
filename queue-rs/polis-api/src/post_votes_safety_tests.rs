@@ -2279,8 +2279,15 @@ fn wait_switch_full_admission_pool_waits_and_serves_the_vote() {
         assert_handback(&response);
         held.release().await;
     });
+    // /health shows the switch only when it is on.
+    let shows_wait = |app: &Arc<App>| match crate::post_votes::health(app) {
+        crate::js::Js::Obj(body) => body.get("wait").is_some(),
+        _ => unreachable!(),
+    };
+    assert!(!shows_wait(&app));
     let db = Database::new("wait_on_admission_full");
     let (app, request) = setup_waiting(&db);
+    assert!(shows_wait(&app));
     rt.block_on(async {
         let writer = app.post_votes.as_ref().unwrap();
         let held = hold_pool(&writer.reads, 2).await;
@@ -2389,7 +2396,13 @@ fn wait_switch_loaded_votes_are_all_served() {
     assert_eq!(status(502), 0, "a vote was handed back");
     assert_eq!(status(202), 0, "a vote was answered unknown");
     assert_eq!(status(200), VOTES as usize);
-    assert!(slowest < crate::post_votes::wait::CLIENT_TIMEOUT);
+    // Inside nginx's read timeout on the vote writer, with half the margin
+    // the bounds leave: a slower answer would be nginx's 504 in production.
+    assert!(
+        slowest + crate::post_votes::wait::OUTSIDE_BOUNDS / 2
+            < crate::post_votes::wait::NGINX_VOTE_READ_TIMEOUT,
+        "slowest {slowest:?}"
+    );
     let stored: i64 = db
         .connect()
         .query_one("select count(*) from votes where zid=1 and pid=0", &[])

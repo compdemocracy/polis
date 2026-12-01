@@ -3458,6 +3458,10 @@ pub(crate) fn health(app: &App) -> Js {
             .into(),
         ),
     );
+    // Only with the wait switch on: off, the body is unchanged.
+    if app.post_votes.as_ref().is_some_and(|w| w.wait) {
+        body.set("wait", Js::Bool(true));
+    }
     for (key, value) in [
         ("served", &SERVED),
         ("handedBack", &HANDED_BACK),

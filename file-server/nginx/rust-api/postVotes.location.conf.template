@@ -36,8 +36,11 @@ location = /api/v3/votes {
 # The vote writer. nginx reads the whole body before it contacts polis-api,
 # so a hand-back can give Node the complete request. polis-api answers within
 # its own deadlines (250 ms to admit the vote, then 1 s for the dispatched
-# write, after which it answers 202 "acceptance unknown" instead of failing);
-# the 5 s read timeout is for a process that has stopped answering. polis-api's
+# write, after which it answers 202 "acceptance unknown" instead of failing;
+# with POLIS_API_POST_VOTES_WAIT=1, 1.5 s and 2.5 s); the 5 s read timeout is
+# for a process that has stopped answering. polis-api keeps its deadlines
+# under it (queue-rs/polis-api/src/writer_wait.rs, whose tests read this
+# file), so a timeout here is never a vote still on its way. polis-api's
 # own answers, 202 and the 4xx and 500 refusals included, pass through.
 location @polis_api_vote_write {
     recursive_error_pages on;
