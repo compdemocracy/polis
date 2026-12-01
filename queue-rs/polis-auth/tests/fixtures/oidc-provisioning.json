@@ -1,9 +1,9 @@
 {
   "format": "oidc-provisioning-recordings-v1",
   "source": "server/src/auth/create-user.ts",
-  "source_commit": "015b0c49892e55c1c25d5999dbeaaf8e0fa0fc6e",
-  "source_sha256": "cfe7c8c3b0377a4bdbabef7148e0d7aef232089b31ec3f27a7a55bf3a5958731",
-  "runtime": "v24.21.0",
+  "source_commit": "f6684b95402757394c21f496f28f8dbe8b1a3e9c",
+  "source_sha256": "95e84783322b162eabae45ff9513e385f55ce1a019eb8abc9891572506d3a056",
+  "runtime": "v22.23.4",
   "comparison": "Unchanged Node provisioning function with real PostgreSQL and transaction adapter; account/mapping projection only. Random default site IDs and timestamps are structural assertions.",
   "cases": [
     {
@@ -445,6 +445,150 @@
       },
       "results": [
         {
+          "uid": null,
+          "error": "email_unconfirmed",
+          "after": {
+            "users": [
+              {
+                "uid": 1,
+                "email": "local@example.invalid",
+                "hname": "Old",
+                "username": "old",
+                "is_owner": false,
+                "site_owner": true,
+                "site_id": "existing-site",
+                "created": true
+              }
+            ],
+            "mappings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "conflict-mapped",
+      "seed": {
+        "email": "local@example.invalid",
+        "hname": "Old",
+        "username": "old",
+        "is_owner": true,
+        "site_id": "existing-site",
+        "sub": "old-social"
+      },
+      "steps": [
+        {
+          "sub": "new-social",
+          "email": "local@example.invalid",
+          "name": "New",
+          "nickname": "new"
+        }
+      ],
+      "before": {
+        "users": [
+          {
+            "uid": 1,
+            "email": "local@example.invalid",
+            "hname": "Old",
+            "username": "old",
+            "is_owner": true,
+            "site_owner": true,
+            "site_id": "existing-site",
+            "created": true
+          }
+        ],
+        "mappings": [
+          {
+            "oidc_sub": "old-social",
+            "uid": 1,
+            "created": true
+          }
+        ]
+      },
+      "results": [
+        {
+          "uid": null,
+          "error": "email_unconfirmed",
+          "after": {
+            "users": [
+              {
+                "uid": 1,
+                "email": "local@example.invalid",
+                "hname": "Old",
+                "username": "old",
+                "is_owner": true,
+                "site_owner": true,
+                "site_id": "existing-site",
+                "created": true
+              }
+            ],
+            "mappings": [
+              {
+                "oidc_sub": "old-social",
+                "uid": 1,
+                "created": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "missing-email",
+      "steps": [
+        {
+          "sub": "missing"
+        }
+      ],
+      "before": {
+        "users": [],
+        "mappings": []
+      },
+      "results": [
+        {
+          "uid": null,
+          "error": "invalid_user_data",
+          "after": {
+            "users": [],
+            "mappings": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "conflict-unmapped-confirmed",
+      "seed": {
+        "email": "local@example.invalid",
+        "hname": "Old",
+        "username": "old",
+        "is_owner": false,
+        "site_id": "existing-site"
+      },
+      "steps": [
+        {
+          "sub": "social",
+          "email": "local@example.invalid",
+          "name": "New",
+          "nickname": "new",
+          "email_verified": true
+        }
+      ],
+      "before": {
+        "users": [
+          {
+            "uid": 1,
+            "email": "local@example.invalid",
+            "hname": "Old",
+            "username": "old",
+            "is_owner": false,
+            "site_owner": true,
+            "site_id": "existing-site",
+            "created": true
+          }
+        ],
+        "mappings": []
+      },
+      "results": [
+        {
           "uid": 1,
           "error": null,
           "after": {
@@ -472,7 +616,7 @@
       ]
     },
     {
-      "name": "conflict-mapped",
+      "name": "conflict-mapped-confirmed",
       "seed": {
         "email": "local@example.invalid",
         "hname": "Old",
@@ -486,7 +630,8 @@
           "sub": "new-social",
           "email": "local@example.invalid",
           "name": "New",
-          "nickname": "new"
+          "nickname": "new",
+          "ns/email_verified": true
         }
       ],
       "before": {
@@ -539,10 +684,149 @@
       ]
     },
     {
-      "name": "missing-email",
+      "name": "conflict-mapped-namespaced-false",
+      "seed": {
+        "email": "local@example.invalid",
+        "hname": "Old",
+        "username": "old",
+        "is_owner": true,
+        "site_id": "existing-site",
+        "sub": "old-social"
+      },
       "steps": [
         {
-          "sub": "missing"
+          "sub": "new-social",
+          "email": "local@example.invalid",
+          "name": "New",
+          "nickname": "new",
+          "ns/email_verified": false,
+          "email_verified": true
+        }
+      ],
+      "before": {
+        "users": [
+          {
+            "uid": 1,
+            "email": "local@example.invalid",
+            "hname": "Old",
+            "username": "old",
+            "is_owner": true,
+            "site_owner": true,
+            "site_id": "existing-site",
+            "created": true
+          }
+        ],
+        "mappings": [
+          {
+            "oidc_sub": "old-social",
+            "uid": 1,
+            "created": true
+          }
+        ]
+      },
+      "results": [
+        {
+          "uid": null,
+          "error": "email_unconfirmed",
+          "after": {
+            "users": [
+              {
+                "uid": 1,
+                "email": "local@example.invalid",
+                "hname": "Old",
+                "username": "old",
+                "is_owner": true,
+                "site_owner": true,
+                "site_id": "existing-site",
+                "created": true
+              }
+            ],
+            "mappings": [
+              {
+                "oidc_sub": "old-social",
+                "uid": 1,
+                "created": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "conflict-mapped-string",
+      "seed": {
+        "email": "local@example.invalid",
+        "hname": "Old",
+        "username": "old",
+        "is_owner": true,
+        "site_id": "existing-site",
+        "sub": "old-social"
+      },
+      "steps": [
+        {
+          "sub": "new-social",
+          "email": "local@example.invalid",
+          "name": "New",
+          "nickname": "new",
+          "email_verified": "true"
+        }
+      ],
+      "before": {
+        "users": [
+          {
+            "uid": 1,
+            "email": "local@example.invalid",
+            "hname": "Old",
+            "username": "old",
+            "is_owner": true,
+            "site_owner": true,
+            "site_id": "existing-site",
+            "created": true
+          }
+        ],
+        "mappings": [
+          {
+            "oidc_sub": "old-social",
+            "uid": 1,
+            "created": true
+          }
+        ]
+      },
+      "results": [
+        {
+          "uid": null,
+          "error": "email_unconfirmed",
+          "after": {
+            "users": [
+              {
+                "uid": 1,
+                "email": "local@example.invalid",
+                "hname": "Old",
+                "username": "old",
+                "is_owner": true,
+                "site_owner": true,
+                "site_id": "existing-site",
+                "created": true
+              }
+            ],
+            "mappings": [
+              {
+                "oidc_sub": "old-social",
+                "uid": 1,
+                "created": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "new-unconfirmed",
+      "steps": [
+        {
+          "sub": "fresh",
+          "email": "fresh@example.invalid",
+          "ns/email_verified": false
         }
       ],
       "before": {
@@ -551,11 +835,28 @@
       },
       "results": [
         {
-          "uid": null,
-          "error": "invalid_user_data",
+          "uid": 1,
+          "error": null,
           "after": {
-            "users": [],
-            "mappings": []
+            "users": [
+              {
+                "uid": 1,
+                "email": "fresh@example.invalid",
+                "hname": "fresh",
+                "username": "fresh",
+                "is_owner": true,
+                "site_owner": true,
+                "site_id": "<default>",
+                "created": true
+              }
+            ],
+            "mappings": [
+              {
+                "oidc_sub": "fresh",
+                "uid": 1,
+                "created": true
+              }
+            ]
           }
         }
       ]
