@@ -33,7 +33,7 @@ use std::time::Duration;
 
 const USAGE: &str = "usage:
   polis-shadow queries [--route votes|comments]
-  polis-shadow run --route votes|comments --from <UTC time> --to <UTC time>
+  polis-shadow run --route votes|comments (--from <UTC time> --to <UTC time> | --last-days <N>)
                    --log-group <name> --db-instance <id> --load-balancer <app/name/id>
                    [--aws <program>] [--timeout-s <seconds>]
   polis-shadow report --route votes|comments --results <directory>
@@ -83,6 +83,23 @@ pub fn settled(window: (i64, i64), now_s: i64) -> Result<()> {
     Ok(())
 }
 
+/// The window of `run --last-days N`: the N whole UTC days that end at the
+/// latest midnight (00:00Z) that has settled, at least `SETTLE_S` ago. Run
+/// at 00:20Z it is the N days up to that day's midnight; run at 00:05Z, when
+/// midnight is only 300 s past, it is the N days up to the midnight before.
+pub fn last_days(days: i64, now_s: i64) -> (i64, i64) {
+    let to = (now_s - SETTLE_S).div_euclid(86_400) * 86_400;
+    (to - days * 86_400, to)
+}
+
+/// The present, in epoch seconds.
+fn now_s() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("the clock is before 1970")?
+        .as_secs() as i64)
+}
+
 #[derive(Debug, PartialEq)]
 pub struct RunArgs {
     pub route: &'static str,
@@ -123,6 +140,12 @@ fn resource(flag: &str, value: String) -> Result<String> {
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
+    parse_args_at(args, now_s()?)
+}
+
+/// `parse_args` at the present `now_s` (epoch seconds), which only
+/// `--last-days` reads.
+pub fn parse_args_at(args: impl IntoIterator<Item = String>, now_s: i64) -> Result<Command> {
     let mut args = args.into_iter();
     let command = args.next().context(USAGE)?;
     let mut options: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -136,6 +159,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
         "--aws",
         "--timeout-s",
         "--results",
+        "--last-days",
     ];
     while let Some(arg) = args.next() {
         let value = if valued.contains(&arg.as_str()) {
@@ -157,6 +181,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
             "--route",
             "--from",
             "--to",
+            "--last-days",
             "--log-group",
             "--db-instance",
             "--load-balancer",
@@ -193,7 +218,26 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
     match command.as_str() {
         "queries" => Ok(Command::Queries { route }),
         "run" => {
-            let window = window(&mut take, true)?;
+            let window = match take("--last-days") {
+                Some(days) => {
+                    ensure!(
+                        take("--from").is_none() && take("--to").is_none(),
+                        "--last-days takes the place of --from and --to"
+                    );
+                    let most = max_window_s(found) / 86_400;
+                    let days = days
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|d| (1..=most).contains(d) && !days.starts_with('+'))
+                        .with_context(|| {
+                            format!(
+                                "--last-days takes a number of days from 1 to {most} for this route"
+                            )
+                        })?;
+                    last_days(days, now_s)
+                }
+                None => window(&mut take, true)?,
+            };
             let mut need = |name: &str| -> Result<String> {
                 resource(
                     name,
@@ -558,11 +602,7 @@ fn real_main() -> Result<i32> {
             let cli = aws::Cli {
                 program: args.aws.clone(),
             };
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .context("the clock is before 1970")?
-                .as_secs() as i64;
-            let report = run(&cli, &args, now_s, &mut std::io::stderr())?;
+            let report = run(&cli, &args, now_s()?, &mut std::io::stderr())?;
             write!(stdout, "{}", report.text)?;
             Ok(report.verdict.exit_code())
         }

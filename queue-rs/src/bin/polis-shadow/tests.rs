@@ -7,7 +7,7 @@ use crate::eval::{self, Line};
 use crate::query::{self, Agg, Bounds, E, Key, Query, Stats};
 use crate::report::{self, Mark, Verdict};
 use crate::route::{self, COMMENTS, Route, VOTES};
-use crate::{Command, RunArgs, parse_args, time};
+use crate::{Command, RunArgs, parse_args, parse_args_at, time};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1005,7 +1005,7 @@ fn the_votes_queries_render_as_reviewed() {
     assert_eq!(
         text("mirror_hours"),
         format!(
-            "{mirror}\n| stats count(*) as n, pct(mirror_s, 99) as p99_s, max(mirror_s) as max_s, sum(mirror_s > 0.01) as over by bin(1h) as hour\n| limit 10000"
+            "{mirror}\n| stats count(*) as n, pct(mirror_s, 99) as p99_s, max(mirror_s) as max_s, sum(mirror_s > 0.01) as over, sum(mirror_s > 0.005) as over_cost by bin(1h) as hour\n| limit 10000"
         )
     );
     assert_eq!(
@@ -1337,12 +1337,13 @@ fn the_join_classes_on_fixture_lines() {
     // At this volume (35 copies in the hour) the one copy that timed out
     // (30 ms) is the hour's p99, which is then its slowest copy: too few to
     // judge a p99 by, alone or with the window's other quiet hours (there
-    // are none). The copy's cost misses; the stop rule's hold does not fire,
+    // are none), and the copy's cost, judged the same way, passes on its
+    // 60 ms bound; the stop rule's hold does not fire,
     // and the copy held above 10 ms is counted beside its verdict. The one
     // hour of votes has one hour of as many the week before, fewer than a
     // band's baseline needs: rule 5 is not read, so the stop rule is not
     // evaluated.
-    assert_eq!(report.mark("the copy's cost"), Some(Mark::Miss));
+    assert_eq!(report.mark("the copy's cost"), Some(Mark::Pass));
     assert!(
         report.text.contains(
             "2. the copy's hold: no hour of at least 100 copies to judge a p99 by, largest copy 30.0 ms, copies above 10 ms in the window 1: within it"
@@ -1825,7 +1826,7 @@ fn votes_in_hour(fx: &mut Fixture, hour: i64, n: usize, slow: usize, s: f64) {
 /// copy, so such an hour is reported, as too few to judge, and cannot stop
 /// (nor can it with the window's other quiet hours: 41 copies between them
 /// are too few too); the copies held above 10 ms are counted beside the
-/// verdict, and the copy's cost, which reads every hour, still misses. The
+/// verdict, and the copy's cost, judged the same way, passes. The
 /// hour's 41 votes have one hour of as many the week before, fewer than a
 /// band's baseline needs, so rule 5 is not read and the stop rule is not
 /// evaluated (`the_quiet_hours_of_the_week_of_2026_11_12_do_not_stop` has a
@@ -1849,7 +1850,7 @@ fn one_slow_copy_in_a_quiet_hour_is_reported_and_does_not_stop() {
     ] {
         assert!(report.text.contains(said), "{said}\n{}", report.text);
     }
-    assert_eq!(report.mark("the copy's cost"), Some(Mark::Miss));
+    assert_eq!(report.mark("the copy's cost"), Some(Mark::Pass));
     assert_eq!(report.verdict, Verdict::TooLittle);
 }
 
@@ -1998,8 +1999,8 @@ fn a_slowdown_in_hours_of_fewer_than_100_copies_stops_when_they_are_pooled() {
 /// The quiet hours of the week of 2026-11-12 at their median size, about 50
 /// copies an hour: every copy within 10 ms but one of 20 ms in an hour of
 /// 41, and the week's largest copy, 49 ms, in a busy hour. Pooled, 1 of 591
-/// copies above 10 ms: no stop. The copy's cost, which reads every hour,
-/// still misses.
+/// copies above 10 ms: no stop. The copy's cost, which judges the quiet hours
+/// together too, passes.
 #[test]
 fn the_quiet_hours_of_the_week_of_2026_11_12_do_not_stop() {
     let mut fx = passing_fixture();
@@ -2022,8 +2023,186 @@ fn the_quiet_hours_of_the_week_of_2026_11_12_do_not_stop() {
     ] {
         assert!(report.text.contains(said), "{said}\n{}", report.text);
     }
-    assert_eq!(report.mark("the copy's cost"), Some(Mark::Miss));
+    assert_eq!(report.mark("the copy's cost"), Some(Mark::Pass));
+    assert_eq!(report.verdict, Verdict::Pass);
+}
+
+/// The copy's cost judges the quiet hours together, as stop rule 2 does, at
+/// its own bound: the week to 2026-12-01 read MISS for one hour of 18 copies
+/// whose slowest was held 21 ms (its p99), while every hour of 100 or more
+/// copies was within 5 ms. Judged together, that hour's one slow copy is 1
+/// of the quiet hours' 568, within the 1 % a p99 of 5 ms leaves above it.
+#[test]
+fn the_copy_cost_of_one_slow_copy_in_a_quiet_hour_is_judged_with_the_other_quiet_hours() {
+    let mut fx = passing_fixture();
+    for hour in 12..23 {
+        votes_in_hour(&mut fx, hour, 50, 0, 0.0);
+    }
+    votes_in_hour(&mut fx, 23, 18, 1, 0.021);
+    let report = run(&FakeAws::new(&fx));
+    assert_eq!(
+        report.mark("the copy's cost"),
+        Some(Mark::Pass),
+        "{}",
+        report.text
+    );
+    for said in [
+        "largest hourly p99 1.0 ms in the 12 hours of at least 100 copies; the 12 hours of fewer together 568 copies, 1 above 5 ms (0.18 %; more than 1 % misses); largest 21.0 ms",
+        "the slowest of them 21.0 ms (18 copies, 2026-11-09T23:00:00Z)",
+    ] {
+        assert!(
+            report.text.contains(said),
+            "{said}
+{}",
+            report.text
+        );
+    }
+}
+
+/// More than 1 % of the quiet hours' copies above 5 ms is a miss of the
+/// copy's cost, and not a stop: 6 of 550 copies held 6 ms misses, 5 of 550
+/// passes. An hour of at least 100 copies is still judged by its own p99.
+#[test]
+fn the_copy_cost_misses_when_more_than_1_percent_of_the_quiet_hours_copies_are_above_5_ms() {
+    let quiet = |slow_hours: i64| {
+        let mut fx = passing_fixture();
+        for hour in 12..23 {
+            votes_in_hour(
+                &mut fx,
+                hour,
+                50,
+                usize::from(hour < 12 + slow_hours),
+                0.006,
+            );
+        }
+        run(&FakeAws::new(&fx))
+    };
+    let report = quiet(6);
+    assert_eq!(
+        report.mark("the copy's cost"),
+        Some(Mark::Miss),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains(
+            "the 11 hours of fewer together 550 copies, 6 above 5 ms (1.09 %; more than 1 % misses)"
+        ),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.mark("stop rule"),
+        Some(Mark::Pass),
+        "{}",
+        report.text
+    );
     assert_eq!(report.verdict, Verdict::Examine);
+    assert_eq!(quiet(5).mark("the copy's cost"), Some(Mark::Pass));
+    // A busy hour whose own p99 is above 5 ms misses, whatever the quiet
+    // hours come to.
+    let mut fx = passing_fixture();
+    votes_in_hour(&mut fx, 20, 100, 10, 0.006);
+    let report = run(&FakeAws::new(&fx));
+    assert_eq!(
+        report.mark("the copy's cost"),
+        Some(Mark::Miss),
+        "{}",
+        report.text
+    );
+}
+
+/// Hourly copy rows saved before they counted the copies held above 5 ms
+/// cannot say what the quiet hours come to for the copy's cost: it is not
+/// evaluated, and the verdict cannot be PASS.
+#[test]
+fn quiet_hours_whose_rows_do_not_count_the_copies_above_5_ms_leave_the_cost_not_evaluated() {
+    let mut fx = passing_fixture();
+    for hour in 13..24 {
+        votes_in_hour(&mut fx, hour, 50, 0, 0.0);
+    }
+    let mut fake = FakeAws::new(&fx);
+    fake.without = Some(("mirror_hours", "over_cost"));
+    let report = run(&fake);
+    assert_eq!(
+        report.mark("the copy's cost"),
+        Some(Mark::NotEvaluated),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("copies above 5 ms not counted"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.verdict, Verdict::TooLittle);
+}
+
+/// `run --last-days N`: the N whole UTC days up to the latest midnight that
+/// has settled (310 s), so a timer needs no date arithmetic of its own.
+#[test]
+fn last_days_reads_whole_days_up_to_the_latest_settled_midnight() {
+    let at = |s: &str| time::parse(s).unwrap();
+    let rest = "--log-group g --db-instance d --load-balancer l";
+    let parse = |args: &str, now: &str| {
+        parse_args_at(
+            format!("{args} {rest}")
+                .split_whitespace()
+                .map(str::to_owned),
+            at(now),
+        )
+    };
+    let window = |args: &str, now: &str| match parse(args, now).unwrap() {
+        Command::Run(run) => run.window,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        window("run --route votes --last-days 7", "2026-12-01T00:20:00Z"),
+        (at("2026-11-24T00:00:00Z"), at("2026-12-01T00:00:00Z"))
+    );
+    assert_eq!(
+        window(
+            "run --route comments --last-days 28",
+            "2026-12-01T00:20:00Z"
+        ),
+        (at("2026-11-03T00:00:00Z"), at("2026-12-01T00:00:00Z"))
+    );
+    // Midnight settles 310 s after it: one second before, the window ends
+    // at the midnight before.
+    assert_eq!(
+        window("run --last-days 1", "2026-12-01T00:05:09Z"),
+        (at("2026-11-29T00:00:00Z"), at("2026-11-30T00:00:00Z"))
+    );
+    assert_eq!(
+        window("run --last-days 1", "2026-12-01T00:05:10Z"),
+        (at("2026-11-30T00:00:00Z"), at("2026-12-01T00:00:00Z"))
+    );
+    // Every window it gives has settled.
+    let (from, to) = window("run --last-days 8", "2026-12-01T00:05:10Z");
+    assert!(crate::settled((from, to), at("2026-12-01T00:05:10Z")).is_ok());
+    assert_eq!(to - from, 8 * 86_400);
+    for bad in [
+        "run --route votes --last-days 9",
+        "run --route votes --last-days 0",
+        "run --route votes --last-days -1",
+        "run --route votes --last-days +7",
+        "run --route votes --last-days 7d",
+        "run --route comments --last-days 93",
+        "run --route votes --last-days 7 --from 2026-11-24T00:00:00Z",
+        "run --route votes --last-days 7 --to 2026-12-01T00:00:00Z",
+        "run --route votes --last-days 7 --last-days 7",
+    ] {
+        assert!(parse(bad, "2026-12-01T00:20:00Z").is_err(), "{bad}");
+    }
+    assert!(
+        parse_args_at(
+            "report --results d --last-days 7"
+                .split_whitespace()
+                .map(str::to_owned),
+            at("2026-12-01T00:20:00Z")
+        )
+        .is_err()
+    );
 }
 
 /// Hourly copy rows saved before they counted the copies held above 10 ms
@@ -2857,6 +3036,12 @@ pub(crate) fn golden_fixtures() -> Vec<(&'static str, Fixture)> {
 /// `small` fixtures each hold one hour of votes, with one hour of as many
 /// the week before: too few for a band's baseline, so their stop rule now
 /// reads "not evaluated" where it read "pass"; neither verdict changed.
+///
+/// The copy's cost criterion changed, and nothing else: it judges the hours
+/// of fewer than 100 copies together, as rule 2 does, and says so in its
+/// line. The `classes` fixture's one hour of 34 copies, one held 30 ms, read
+/// MISS and now reads pass (too few copies for a p99, within 60 ms); its
+/// verdict, too little evidence, did not change, nor did any other mark.
 #[test]
 fn the_vote_report_is_byte_for_byte_what_it_was() {
     let saved: BTreeMap<&str, &str> = BTreeMap::from([

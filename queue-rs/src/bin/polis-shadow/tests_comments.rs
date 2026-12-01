@@ -1685,6 +1685,59 @@ fn a_comment_shadow_that_holds_every_comment_50_ms_stops() {
     assert_eq!(report.verdict, Verdict::Pass, "{}", report.text);
 }
 
+/// The comments' copy's cost is judged as their hold is: no comment hour
+/// holds 100 copies, so the copies are judged together. The week to
+/// 2026-12-01 read MISS at 6.0 ms, the slowest copy of an hour; one copy
+/// held 6 ms among the others' 1 ms is within it, and more than 1 % of the
+/// copies above 5 ms misses.
+#[test]
+fn the_comment_copy_cost_judges_the_quiet_hours_together() {
+    let held = |slow: usize| {
+        let mut fx = comments_held(0.001);
+        let mut left = slow;
+        for (_, json) in fx.lines.iter_mut() {
+            if left > 0 && json.contains(r#""message":"shadow_mirror""#) {
+                let mut v: Value = serde_json::from_str(json).unwrap();
+                v["mirror_s"] = json!(0.006);
+                *json = v.to_string();
+                left -= 1;
+            }
+        }
+        run(&comments(&fx))
+    };
+    let report = held(1);
+    assert_eq!(
+        report.mark("the copy's cost"),
+        Some(Mark::Pass),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("no hour of at least 100 copies; the "),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains(" 1 above 5 ms ("), "{}", report.text);
+    assert_eq!(report.verdict, Verdict::Pass, "{}", report.text);
+    let copies = report_copies(&report.text);
+    let report = held(copies / 100 + 1);
+    assert_eq!(
+        report.mark("the copy's cost"),
+        Some(Mark::Miss),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.verdict, Verdict::Examine, "{}", report.text);
+}
+
+/// The quiet hours' copies, as the copy's cost prints them.
+fn report_copies(text: &str) -> usize {
+    let (_, rest) = text
+        .split_once(" together ")
+        .expect("the quiet hours together");
+    rest.split_whitespace().next().unwrap().parse().unwrap()
+}
+
 /// No count of any query depends on how Logs Insights reads the three rules
 /// no probe has measured (`eval::Reading`): over fixtures holding every
 /// class of both routes, every compiled query gives the same counts under

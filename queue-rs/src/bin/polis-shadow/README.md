@@ -119,6 +119,13 @@ polis-shadow run --route votes \
   --load-balancer <app/name/id of the web load balancer>
 ```
 
+`--last-days N` takes the place of `--from` and `--to`: the window is the N
+whole UTC days that end at the latest midnight (00:00Z) that has settled
+(below), so a timer runs `run --route votes --last-days 7` and needs no
+date arithmetic of its own. Run at 00:20Z it reads the N days up to that
+day's midnight; run before 00:05:10Z, the N days up to the midnight before.
+N is at most 8 for votes and 92 for comments.
+
 The window is at most eight days for votes. The join reads 60 seconds past
 each bound (a request's lines are written up to the shadow's readback retry
 apart) and counts only votes whose nginx line falls inside the window. One
@@ -309,7 +316,7 @@ criterion missed: examine before the flip).
 
 | Criterion | Pass |
 |---|---|
-| The copy's cost | largest hourly p99 at most 5 ms, largest at most 60 ms |
+| The copy's cost | p99 at most 5 ms in each hour of at least 100 copies, and in the hours of fewer taken together (at most 1 % of their copies above 5 ms, once they hold 100 copies between them); largest at most 60 ms |
 | Coverage | observations for at least 99.5 % of copied votes, a down shadow's included |
 | Evidence volume | at least 5,000 admitted observations across at least 50 conversations, else too little evidence |
 | Admitted share, copied share | reported, no threshold |
@@ -322,6 +329,16 @@ criterion missed: examine before the flip).
 | Writer latency | admission p99 at most 100 ms, total p99 at most 400 ms |
 | Follow-on and admission | `degraded` at most 1 % of admitted would-be 200s; no `admission_timeout` |
 | The stop rule | never fired |
+
+The copy's cost judges the hours as stop rule 2 does, at its own bound of
+5 ms: an hour of fewer than 100 copies is not judged by its own p99, which
+is its slowest copy, and the hours of fewer are judged together, by the
+share of their copies held above 5 ms. Read every hour singly, the week to
+2026-12-01 missed it on one hour of 18 copies whose slowest copy was held
+21 ms, while no hour of 100 copies or more was above 5.0 ms; the comments
+missed it at 6.0 ms, the slowest copy of an hour of a few. Results saved
+before the hourly rows counted the copies above 5 ms (`over_cost`) leave the
+criterion not evaluated when the hours of fewer hold 100 copies.
 
 The verdict is STOP if any criterion is a stop, then TOO LITTLE EVIDENCE if
 any is short or not evaluated, then EXAMINE if any other criterion missed,

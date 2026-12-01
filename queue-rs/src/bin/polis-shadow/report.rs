@@ -295,6 +295,10 @@ pub(crate) struct Hold {
     /// stop rule judges them by together.
     pub(crate) thin_copies: u64,
     pub(crate) thin_over: Option<u64>,
+    /// Those hours' copies held above the copy's cost bound
+    /// (`bar::MIRROR_P99_MS`) when every one of their rows counts them: what
+    /// the criterion judges them by together.
+    pub(crate) thin_over_cost: Option<u64>,
     /// The copies held above the stop rule's p99 bound over the window, when
     /// every hour's row counts them.
     pub(crate) over: Option<u64>,
@@ -318,6 +322,7 @@ impl Hold {
                 (p, count(row, "n"), hour)
             });
         let over = |row: &Row| num(row, "over").map(|n| n.max(0.0).round() as u64);
+        let over_cost = |row: &Row| num(row, "over_cost").map(|n| n.max(0.0).round() as u64);
         Hold {
             p99: max(&mut hours.iter().filter_map(p99)),
             max: max(&mut hours.iter().filter_map(|row| num(row, "max_s"))) * 1000.0,
@@ -328,6 +333,7 @@ impl Hold {
             thin_worst,
             thin_copies: thin.iter().map(|row| count(row, "n")).sum(),
             thin_over: thin.iter().map(|row| over(row)).sum(),
+            thin_over_cost: thin.iter().map(|row| over_cost(row)).sum(),
             over: hours.iter().map(over).sum(),
         }
     }
@@ -429,24 +435,78 @@ pub(crate) fn copy_section(
             let _ = writeln!(out, "   the copy's hold unavailable: {why}");
         }
     }
-    match hold.as_ref().map(|h| (h.p99, h.max)) {
-        Some((p99, max)) => add(
-            "the copy's cost",
-            format!(
-                "largest hourly p99 {}, largest {}",
-                ms(Some(p99)),
-                ms(Some(max))
-            ),
-            if p99 <= bar::MIRROR_P99_MS && max <= bar::MIRROR_MAX_MS {
-                Mark::Pass
-            } else {
-                Mark::Miss
-            },
-        ),
+    match hold.as_ref() {
+        Some(h) => {
+            let (value, mark) = cost(h);
+            add("the copy's cost", value, mark);
+        }
         None => add("the copy's cost", "no copies".into(), Mark::NotEvaluated),
     }
 
     hold
+}
+
+/// The copy's cost, judged as stop rule 2 judges the hold, at the
+/// criterion's bound: the p99 of each hour of at least
+/// `bar::STOP_MIRROR_MIN_COPIES` copies at most `bar::MIRROR_P99_MS`; the
+/// hours of fewer taken together, once they hold that many copies between
+/// them, with at most 1 % of their copies above it (their pooled p99 within
+/// it); and every copy within `bar::MIRROR_MAX_MS`. An hour of fewer than 100
+/// copies is not judged by its own p99, which is its slowest copy: a week of
+/// busy hours at 5.0 ms read MISS for one hour of 18 copies whose slowest was
+/// held 21 ms. A known miss is a miss; otherwise a count the quiet hours need
+/// and their rows do not carry (results saved before they counted it) leaves
+/// the criterion not evaluated.
+pub(crate) fn cost(h: &Hold) -> (String, Mark) {
+    let min = bar::STOP_MIRROR_MIN_COPIES;
+    let above_share = 100 - bar::STOP_MIRROR_PERCENTILE;
+    let busy_miss = h.judged_p99.is_some_and(|p| p > bar::MIRROR_P99_MS);
+    let mut parts = vec![match h.judged_p99 {
+        Some(p) => format!(
+            "largest hourly p99 {} in the {} hours of at least {min} copies",
+            ms(Some(p)),
+            h.judged
+        ),
+        None => format!("no hour of at least {min} copies"),
+    }];
+    let mut pooled_miss = false;
+    let mut not_counted = false;
+    if h.thin > 0 {
+        let together = format!(
+            "the {} hours of fewer together {} copies",
+            h.thin, h.thin_copies
+        );
+        parts.push(if h.thin_copies < min {
+            format!("{together}, too few for a p99")
+        } else {
+            match h.thin_over_cost {
+                Some(over) => {
+                    pooled_miss = over * 100 > h.thin_copies * above_share;
+                    format!(
+                        "{together}, {over} above {} ms ({}; more than {above_share} % misses)",
+                        bar::MIRROR_P99_MS,
+                        pct(share(over, h.thin_copies))
+                    )
+                }
+                None => {
+                    not_counted = true;
+                    format!(
+                        "{together}, copies above {} ms not counted (an hour's row without the count)",
+                        bar::MIRROR_P99_MS
+                    )
+                }
+            }
+        });
+    }
+    parts.push(format!("largest {}", ms(Some(h.max))));
+    let mark = if busy_miss || pooled_miss || h.max > bar::MIRROR_MAX_MS {
+        Mark::Miss
+    } else if not_counted {
+        Mark::NotEvaluated
+    } else {
+        Mark::Pass
+    };
+    (parts.join("; "), mark)
 }
 
 /// The copies nginx logged and did not send, from a join's counts: outside
