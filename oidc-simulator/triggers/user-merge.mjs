@@ -55,14 +55,24 @@ exports.onExecutePostLogin = async (event, api) => {
         const primaryUser = users[1];
         const secondaryUser = users[0];
 
-        await management.users.link({ id: primaryUser.user_id }, {
-          user_id: secondaryUser.user_id,
-          provider: secondaryUser.identities[0].provider,
-        });
+        // Two accounts are joined only when both have confirmed this email
+        // address. Otherwise the signed-in account stays on its own, and the
+        // token below carries its own profile.
+        if (
+          primaryUser.email_verified === true &&
+          secondaryUser.email_verified === true
+        ) {
+          await management.users.link({ id: primaryUser.user_id }, {
+            user_id: secondaryUser.user_id,
+            provider: secondaryUser.identities[0].provider,
+          });
 
-        // After linking, we'll use the primary user's profile for the token.
-        finalUser = primaryUser;
-        console.log('Successfully linked accounts. Using primary user:', finalUser.user_id);
+          // After linking, we'll use the primary user's profile for the token.
+          finalUser = primaryUser;
+          console.log('Successfully linked accounts. Using primary user:', finalUser.user_id);
+        } else {
+          console.log('Accounts not linked: an email address is not confirmed.');
+        }
       }
     } catch (err) {
       console.log("Error during user merge logic: ", err.message);
@@ -78,5 +88,12 @@ exports.onExecutePostLogin = async (event, api) => {
   if (event.authorization && finalUser) {
     api.accessToken.setCustomClaim(`${namespace}email`, finalUser.email);
     api.accessToken.setCustomClaim(`${namespace}name`, finalUser.name);
+    // Whether the email address in this token is confirmed, for the same
+    // profile as the email claim: strictly true or false. Polis gives an
+    // existing account to a new sign-in only when this is true.
+    api.accessToken.setCustomClaim(
+      `${namespace}email_verified`,
+      finalUser.email_verified === true
+    );
   }
 };

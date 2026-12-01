@@ -485,6 +485,16 @@ pub fn build(inputs: &Inputs) -> Report {
                 .collect();
             let after = by_word(&serving, "after_insert", &AFTER_INSERT);
             strange += by_word(obs, "after_insert", &AFTER_INSERT).2;
+            // Whose seed a seed flag is, on the admitted copies; a line
+            // printed before the shadow said it carries none.
+            let seeds = by_word(&serving, "seed", &SEED);
+            strange += by_word(obs, "seed", &SEED).2;
+            let _ = writeln!(
+                out,
+                "   would store, by whose seed flag it carried (seed): {}, no flag {}",
+                words_line(&seeds),
+                seeds.1
+            );
             let older = sum(obs, "n", |row| {
                 text(row, "outcome") == "would_hand_back" && text(row, "reason") == STRICT
             });

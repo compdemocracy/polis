@@ -64,7 +64,7 @@ fn observer_set(key: &str) -> Vec<String> {
 }
 
 /// The shadow's `shadow_observation` keys for a comment, in its order.
-const COMMENT_KEYS: [&str; 34] = [
+const COMMENT_KEYS: [&str; 35] = [
     "message",
     "listener",
     "service",
@@ -85,6 +85,7 @@ const COMMENT_KEYS: [&str; 34] = [
     "after_insert",
     "vote_present",
     "seed_present",
+    "seed",
     "body_class",
     "write",
     "text_row",
@@ -102,7 +103,7 @@ const COMMENT_KEYS: [&str; 34] = [
 ];
 
 /// The fixture line, the tool's word lists and the observer cannot drift
-/// apart: the 34 keys and every closed set are read from the observer's own
+/// apart: the 35 keys and every closed set are read from the observer's own
 /// tests and compared, and the observer's document names each of them.
 #[test]
 fn the_comment_line_is_the_observers_key_for_key_and_word_for_word() {
@@ -113,6 +114,7 @@ fn the_comment_line_is_the_observers_key_for_key_and_word_for_word() {
     for (key, set) in [
         ("body_class", strs(&words::BODY_CLASS)),
         ("after_insert", strs(&words::AFTER_INSERT)),
+        ("seed", strs(&words::SEED)),
         ("text_row", strs(&words::TEXT_ROW)),
         ("node_comment", strs(&words::NODE_COMMENT)),
         ("node_txt", strs(&words::NODE_TXT)),
@@ -178,6 +180,7 @@ fn the_comment_line_is_the_observers_key_for_key_and_word_for_word() {
         .chain(&words::ROW_DIFFERS)
         .chain(&words::NODE_TXT_DIFFERENCE)
         .chain(&words::AFTER_INSERT)
+        .chain(&words::SEED)
         .chain(&["strict_moderation", "duplicate", "closed", "no_anchor"])
     {
         assert!(named(word), "the document does not name {word}");
@@ -449,6 +452,7 @@ fn observation_line(id: &str, at: i64, o: &Obs) -> (i64, String) {
         ("after_insert", word(o.after_insert)),
         ("vote_present", json!(o.vote_present)),
         ("seed_present", json!(false)),
+        ("seed", Value::Null),
         ("body_class", json!("le_1k")),
         ("write", json!("not_modelled")),
         ("text_row", word(o.text_row)),
@@ -505,6 +509,7 @@ fn assert_comment_line(printed: &str) {
     one_of("reason", &words::REASONS, true);
     one_of("body_class", &words::BODY_CLASS, false);
     one_of("after_insert", &words::AFTER_INSERT, true);
+    one_of("seed", &words::SEED, true);
     one_of("text_row", &words::TEXT_ROW, true);
     one_of("node_comment", &words::NODE_COMMENT, false);
     one_of("node_txt", &words::NODE_TXT, true);
@@ -3011,6 +3016,7 @@ fn the_comment_queries_read_only_the_fields_they_need() {
         "zid",
         "strict",
         "after_insert",
+        "seed",
         "vote_present",
         "seed_present",
         "body_class",
@@ -3861,4 +3867,46 @@ fn a_stopped_comment_line_is_counted_apart_and_judged_in_no_class() {
         assert_eq!(report.mark(c.name), Some(c.mark), "{}", c.name);
     }
     assert_eq!(report.verdict, report_before.verdict, "{}", report.text);
+}
+
+/// Whose seed a seed flag is (`seed`): the would-be stores are counted by
+/// it on a line of their own, and judged with every other stored comment. A
+/// word the tool does not know withholds the pass, as any unknown word does.
+#[test]
+fn seed_comments_are_counted_by_whose_flag_and_judged_like_any_other() {
+    let mut seen = 0;
+    let (seeded, changed) = rewritten(&passing_comments(), |_, line| {
+        if line["outcome"] != "would_serve" {
+            return false;
+        }
+        seen += 1;
+        let word = match seen {
+            1..=10 => "seed",
+            11..=12 => "ignored",
+            _ => return false,
+        };
+        line["seed_present"] = json!(true);
+        line["seed"] = json!(word);
+        true
+    });
+    assert_eq!(changed, 12);
+    let report = run(&comments(&seeded));
+    assert_eq!(report.verdict, Verdict::Pass, "{}", report.text);
+    assert!(
+        report.text.contains(
+            "would store, by whose seed flag it carried (seed): seed 10, ignored 2, no flag 294"
+        ),
+        "{}",
+        report.text
+    );
+    let (strange, changed) = rewritten(&passing_comments(), |_, line| {
+        if line["outcome"] != "would_serve" || line["seed"] != Value::Null {
+            return false;
+        }
+        line["seed"] = json!("generated-unknown-word");
+        true
+    });
+    assert!(changed > 0);
+    let report = run(&comments(&strange));
+    assert_ne!(report.verdict, Verdict::Pass, "{}", report.text);
 }

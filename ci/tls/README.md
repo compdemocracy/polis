@@ -46,13 +46,9 @@ The native checks add evidence beyond exporting stores to host OpenSSL:
   requires that libcrypto and Python ssl report the same OpenSSL version.
   Generic path verification disables time checks and does not select TLS EKU;
   every store rejects sixteen objects, while isolated stale roots accept them.
-- Java uses its own PKIX validator and final `cacerts`, with revocation-network
-  lookups disabled and a fixed date within each object's validity. Every object
-  must fail with `NO_TRUST_ANCHOR`; old roots must accept the same objects. There
-  is no TLS EKU restriction that could hide code-signing trust.
 
 The matrix builds final server `prod`, Delphi `final` (CPU dependency option,
-including the real `polis-jobs` binary and RDS bundle), math `runtime`, nginx,
+including the real `polis-jobs` binary and RDS bundle), nginx,
 migration-carrying Postgres, API, migrator, OIDC, coordinator, file-server, three
 standalone client images and the local probe base/worker. Commentgraph is not
 built or deployed; its legacy recipe remains an optional named audit.
@@ -65,21 +61,21 @@ one or more of the named groups in `check-images.sh`; unset means every required
 group. Use `TLS_IMAGE_SELECTION=commentgraph` to audit the legacy recipe.
 Hosted CI assigns a group to each native arm64 runner to bound disk use and
 match the probe recipes. An x86 local builder needs arm64 emulation for probes. The matrix regression
-tests require all fifteen shipped configurations and the daemon/RDS audit, and
+tests require all fourteen shipped configurations and the daemon/RDS audit, and
 check that the optional legacy audit remains selectable.
 Remove only your own image tags and build outputs after local checks.
 
 Node 22.23.4 / 24.22.1 update NSS roots and block the compromised intermediate
 keys. certifi 2026.10.19 removes the affected roots. The CLI locks webpki-roots
 1.0.10 and rustls-webpki 0.103.16; its separate tests check anchors and the twelve
-TLS chains with old roots supplied. The legacy nginx and Java images explicitly
-remove affected roots. Maintained Alpine/Debian versions are checked against
+TLS chains with old roots supplied. The legacy nginx image explicitly
+removes affected roots. Maintained Alpine/Debian versions are checked against
 the advisory floor. RPM stores are verified by their actual certificate paths,
 not by assuming a release-pinned package command updated them.
 
 Rebuild and replace running images and CLI binaries. An OS update does not
 change embedded Node or Rust stores. Deployments must separately audit mounted
-CA files, Java truststore overrides, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE/
+CA files, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE/
 SSL_CERT_DIR, REQUESTS_CA_BUNDLE and AWS_CA_BUNDLE. `--rds-only` is reserved for
 the coordinator, whose TLS client disables system roots; it is inappropriate
 for a client which also trusts public roots. Backup Lambda packaging retains

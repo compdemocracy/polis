@@ -135,6 +135,10 @@ pub const REASONS: [&str; 45] = [
     "before_readback",
     "before_retry",
 ];
+/// Whose seed an admitted copy carrying the seed flag is (`seed`): a
+/// moderator's, which Node stores as a seed, or anyone else's, whose flag
+/// Node ignores. A copy without the flag carries none.
+pub const SEED: [&str; 2] = ["seed", "ignored"];
 /// What the line says Node does after it stores the comment (`after_insert`,
 /// on a `would_serve` line only): the notification task, or, in a
 /// conversation with strict moderation, the moderators' email.
@@ -186,7 +190,7 @@ impl Route {
     fn comment_observations(&self) -> Query {
         Self::one(
             "observations",
-            "The shadow's outcomes, would-be statuses and reasons, whether the conversation has strict moderation, and what Node does after it stores the comment.",
+            "The shadow's outcomes, would-be statuses and reasons, whether the conversation has strict moderation, what Node does after it stores the comment, and whose seed a seed flag is.",
             self.observation(),
             Stats {
                 aggs: vec![("n", Agg::Count)],
@@ -197,6 +201,7 @@ impl Route {
                     Key::Field("reason"),
                     Key::Field("strict"),
                     Key::Field("after_insert"),
+                    Key::Field("seed"),
                 ],
             },
         )

@@ -897,6 +897,15 @@ services:
       # appends it to the project .env), the login that applied the
       # migrations and so can read the result store.
       - POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL:-${DATABASE_URL:-}}
+      # The Polis 2 permission route (list, give, remove rows of
+      # delphi_entitlements, for site administrators in ADMIN_UIDS, which
+      # reaches this service through the env file above). Off unless 1, and
+      # nginx sends it nothing unless RUST_API_ROUTES names delphiEntitlements.
+      # Its three one-connection pools use the primary (the login that applied
+      # the migrations and owns the table), never the read replica, so a change
+      # is seen at once; they share nothing with the participation path.
+      - POLIS_API_DELPHI_ENTITLEMENT_WRITES=${POLIS_API_DELPHI_ENTITLEMENT_WRITES:-0}
+      - POLIS_API_DELPHI_ENTITLEMENT_DATABASE_URL=${POLIS_API_DELPHI_ENTITLEMENT_DATABASE_URL:-${DATABASE_URL:-}}
       - POLIS_API_DB_POOL=8
       - POLIS_API_DB_ACQUIRE_TIMEOUT_MS=2000
       - POLIS_API_DB_STATEMENT_TIMEOUT_MS=3000

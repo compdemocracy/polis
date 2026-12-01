@@ -20,11 +20,16 @@ import CommentsReport, {
   isTrackedJobLive,
   reconcileTrackedJob,
 } from './CommentsReport.jsx';
+import { POLIS2_UNKNOWN_TEXT } from '../../util/polis2Access';
 
 jest.mock('../../util/net', () => ({
   __esModule: true,
   default: { polisGet: jest.fn(), polisPost: jest.fn() },
 }));
+// The Polis 2 access helper reports a malformed answer through the client error
+// module, which installs the reporter (and its fetch wrapper) when loaded. Mocked
+// here as in the helper's own test, so `fetch` stays the test's fetch mock.
+jest.mock('../../util/clientErrors', () => ({ reportClientFetch: jest.fn() }));
 
 // `mock`-prefixed so the jest.mock factory may close over it.
 const mockReport = { id: 'r-test' };
@@ -38,11 +43,15 @@ beforeEach(() => {
 
 jest.mock('../lists/commentList.jsx', () => () => <div />);
 
-// The run-confirmation modal only offers "Run Analysis" to a token carrying the
-// delphi_enabled claim; the namespace comes from the build-time env.
-jest.mock('jwt-decode', () => ({
-  jwtDecode: () => ({ [`${process.env.AUTH_NAMESPACE}delphi_enabled`]: true }),
-}));
+// The run-confirmation modal offers "Run Analysis" only when the server says
+// the account has Polis 2 (GET /api/v3/delphi/me). That request goes through
+// fetch, mocked here; every other request goes through the mocked net module.
+// The helper keeps one answer per token per page load, so each test that needs
+// its own answer uses its own made-up token.
+beforeEach(() => {
+  fetch.resetMocks();
+  fetch.mockResponse(JSON.stringify({ delphi_entitled: true }));
+});
 
 function mockEndpoints({ jobs = [], jobsByCall, withTopics = false } = {}) {
   let call = 0;
@@ -188,6 +197,59 @@ describe('CommentsReport Delphi job status', () => {
     })) {
       expect(button).toBeDisabled();
     }
+  });
+});
+
+describe('the run dialog follows the server answer on Polis 2 access', () => {
+  const UPSELL = /Upgrade at/;
+
+  async function openDialog(token) {
+    mockEndpoints({ jobs: [], withTopics: true });
+    render(<CommentsReport {...props} showControls authToken={token} />);
+    await waitFor(() => expect(net.polisGet).toHaveBeenCalled());
+    fireEvent.click(screen.getAllByRole('button', { name: /Generate Batch Topics/ })[0]);
+  }
+
+  it('shows the checking line, and neither Run Analysis nor the upsell, while the answer is pending', async () => {
+    fetch.mockResponse(() => new Promise(() => {}));
+    await openDialog('made-up-token-dialog-pending');
+    expect(await screen.findByText(/Checking Polis 2 access…/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Close/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
+    expect(screen.queryByText(UPSELL)).toBeNull();
+  });
+
+  it('offers Run Analysis when the server answers true', async () => {
+    fetch.mockResponse(JSON.stringify({ delphi_entitled: true }));
+    await openDialog('made-up-token-dialog-yes');
+    expect(await screen.findByRole('button', { name: /Run Analysis/ })).toBeInTheDocument();
+    expect(screen.queryByText(UPSELL)).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toMatch(/\/api\/v3\/delphi\/me$/);
+  });
+
+  it('shows the upsell, unchanged, when the server answers false', async () => {
+    fetch.mockResponse(JSON.stringify({ delphi_entitled: false }));
+    await openDialog('made-up-token-dialog-no');
+    expect(await screen.findByText(UPSELL)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'pro.pol.is' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
+  });
+
+  it('shows the could-not-check line when the request fails', async () => {
+    fetch.mockReject(new TypeError('Failed to fetch'));
+    await openDialog('made-up-token-dialog-fail');
+    expect(await screen.findByText(POLIS2_UNKNOWN_TEXT)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Close/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
+    expect(screen.queryByText(UPSELL)).toBeNull();
+  });
+
+  it('sends no request and shows the upsell to a reader who is not signed in', async () => {
+    await openDialog(undefined);
+    expect(screen.getByText(UPSELL)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Run Analysis/ })).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 

@@ -247,6 +247,40 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_comments_health('pca2,version,delphiTopicMap', switches,
                                            mutation is None, mutation=mutation)
 
+    # The Polis 2 permission route (delphiEntitlements): its write switch is
+    # accepted exactly when the route is selected, beside the other selectors.
+    ENTITLEMENTS = 'POLIS_API_DELPHI_ENTITLEMENT_WRITES'
+
+    def test_entitlements_selection_switch_matrix(self):
+        from itertools import product
+
+        names = ('POLIS_API_COMMENT_READS', self.TOPIC_MAP, self.ENTITLEMENTS)
+        for pca, comments, topic_map, entitlements in product((False, True), repeat=4):
+            selected = ','.join(name for name, enabled in zip(
+                ('pca2', 'comments', 'delphiTopicMap', 'delphiEntitlements'),
+                (pca, comments, topic_map, entitlements)) if enabled)
+            for flags in product((False, True), repeat=3):
+                switches = [name for name, enabled in zip(names, flags) if enabled]
+                accepted = flags == (comments, topic_map, entitlements)
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_comments_health(selected, switches, accepted)
+
+    def test_entitlements_exact_selector_and_unrelated_switches(self):
+        for selected in ('delphientitlements', 'DelphiEntitlements', 'entitlements',
+                         'delphiEntitlement', 'delphiEntitlementsx', 'xdelphiEntitlements'):
+            for switches, accepted in (([], True), ([self.ENTITLEMENTS], False)):
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_comments_health(selected, switches, accepted)
+        for selected in (' delphiEntitlements ', 'delphiEntitlements,delphiEntitlements',
+                         'pca2,\tdelphiEntitlements\n'):
+            with self.subTest(selected=selected):
+                self.check_comments_health(selected, [self.ENTITLEMENTS], True)
+        for extra in ('POLIS_API_TOPIC_SELECTION_WRITES', 'POLIS_API_TREEVITE_CODE_WRITES',
+                      'POLIS_API_PARTICIPANT_READS'):
+            with self.subTest(extra=extra):
+                self.check_comments_health('delphiEntitlements', [self.ENTITLEMENTS, extra],
+                                           False)
+
     WRITER_COUNTERS = ('served', 'handedBack', 'durableAcceptedWithDegradedFollowOn', 'unknown',
                        'writerAcquireAlarmHits', 'inFlight', 'notificationsInFlight',
                        'notificationDropped')

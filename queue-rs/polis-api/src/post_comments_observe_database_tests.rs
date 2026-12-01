@@ -113,6 +113,7 @@ fn votes_again(c: &mut Client, tid: i32, choice: VoteChoice) {
 /// handler's own vote write.
 fn votes_as(c: &mut Client, pid: i32, uid: i32, tid: i32, choice: VoteChoice) {
     let admitted = Admitted {
+        seed: false,
         zid: 1,
         pid,
         uid,
@@ -339,22 +340,37 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
                 "not_checked",
             ),
         ),
+        // A seed flag is admitted: a member's is ignored, as Node ignores
+        // it, and the owner's is a seed. Node stores both.
         (
             (CID, 3, 2, new, json!({"is_seed": true})),
             (
-                "would_hand_back",
-                502,
-                Some("is_seed"),
-                0,
+                "would_serve",
+                200,
                 None,
+                1,
+                Some(false),
+                Some("none"),
+                "absent",
+            ),
+        ),
+        (
+            (CID, 1, 0, new, json!({"is_seed": true})),
+            (
+                "would_serve",
+                200,
                 None,
-                "not_checked",
+                1,
+                Some(false),
+                Some("none"),
+                "absent",
             ),
         ),
     ];
     let mut served = 0;
     for ((cid, uid, pid, text, extra), expected) in cases {
         let carried_vote = extra.get("vote").is_some();
+        let carried_seed = extra.get("is_seed").is_some();
         let line = stage.observe(Some(&claims(uid, pid, cid)), &body(cid, text, extra));
         let (outcome, status, reason, admitted, strict, text_row, node_comment) = expected;
         assert_eq!(line["outcome"], outcome, "{line}");
@@ -386,6 +402,13 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
         assert_eq!(line["text_row"], json!(text_row), "{line}");
         assert_eq!(line["node_comment"], node_comment, "{line}");
         assert_eq!(line["vote_present"], carried_vote, "{line}");
+        // Whose seed it is, on an admitted copy carrying the flag only.
+        let seed = match (carried_seed, admitted, uid) {
+            (true, 1, 1 | 100004) => json!("seed"),
+            (true, 1, _) => json!("ignored"),
+            _ => Value::Null,
+        };
+        assert_eq!(line["seed"], seed, "{line}");
         // Nothing of Node's is there to compare with.
         assert!(line["node_txt"].is_null(), "{line}");
         assert_eq!(line["node_vote"], "not_checked", "{line}");
@@ -400,7 +423,7 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
         }
         served += usize::from(outcome == "would_serve");
     }
-    assert_eq!(served, 3);
+    assert_eq!(served, 5);
     let no_token = stage.observe(None, &body(CID, new, agree()));
     assert_eq!(no_token["reason"], "no_token");
     // A listed admin is handed back before admission.
@@ -419,13 +442,13 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
     let health = stage.health();
     assert_eq!(health["status"], "ok");
     let comments = &health["postComments"];
-    assert_eq!(comments["observed"], 16);
-    assert_eq!(comments["wouldServe"], 3);
+    assert_eq!(comments["observed"], 17);
+    assert_eq!(comments["wouldServe"], 5);
     assert_eq!(comments["wouldAnswer"], 4);
-    assert_eq!(comments["wouldHandBack"], 9);
+    assert_eq!(comments["wouldHandBack"], 8);
     assert_eq!(comments["wouldFail"], 0);
     assert_eq!(comments["unknown"], 0);
-    assert_eq!(comments["readbackAbsent"], 4);
+    assert_eq!(comments["readbackAbsent"], 6);
     assert_eq!(comments["readbackOther"], 3);
     assert_eq!(comments["readbackOwn"], 0);
     drop(admin);
@@ -683,6 +706,79 @@ fn a_comment_moderated_before_the_read_back_is_moderated_not_a_difference() {
     assert_eq!(line["node_row"], "mod", "{line}");
 }
 
+/// Node's own row for a moderator's seed, written by Node's insert (`mod` 1,
+/// active, `is_seed` true), against the owner's copy carrying the flag: it
+/// is the row a seed expects. A row stored otherwise is named by its column,
+/// a seed rejected after its insert is `moderated`, and a member's ignored
+/// flag is compared with Node's ordinary row.
+#[test]
+fn a_seed_node_stored_is_compared_with_the_row_a_seed_expects() {
+    let stage = stage("observe_seed_row");
+    let mut c = stage.db.connect();
+    let owner = claims(1, 0, CID);
+    let flag = || json!({"is_seed": true});
+    // Node's insert (`handle_POST_comments`) for the owner's comment, with
+    // the values it binds for a moderator's seed: `velocity` 1, active,
+    // `mod` ok, not anonymous, `is_seed` true, and no language without
+    // translation. `moderation` and `is_seed` vary for the rows stored
+    // otherwise.
+    let node_inserts = |c: &mut Client, text: &str, moderation: i32, is_seed: bool| {
+        c.execute(
+            "INSERT INTO COMMENTS
+             (pid, zid, txt, velocity, active, mod, uid, anon, is_seed, created, tid, lang, lang_confidence)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, default, null, null, null)",
+            &[&0_i32, &1_i32, &text, &1.0_f32, &true, &moderation, &1_i32, &false, &is_seed],
+        )
+        .unwrap();
+    };
+    let seed = "Generated seed Node stored as a seed";
+    node_inserts(&mut c, seed, 1, true);
+    let before = live::snapshot(&mut c);
+    let line = stage.observe(Some(&owner), &body(CID, seed, flag()));
+    assert_eq!(line["outcome"], "would_serve", "{line}");
+    assert!(line["reason"].is_null(), "{line}");
+    assert_eq!(line["seed"], "seed", "{line}");
+    assert_eq!(line["text_row"], "own", "{line}");
+    assert_eq!(line["node_comment"], "own", "{line}");
+    assert_eq!(line["node_txt"], "same", "{line}");
+    assert_eq!(line["node_author"], "same", "{line}");
+    assert_eq!(line["node_row"], "as_expected", "{line}");
+    assert_eq!(line["node_lang"], "unset", "{line}");
+    assert_eq!(line["node_vote"], "not_sent", "{line}");
+    assert_eq!(live::snapshot(&mut c), before, "observe mode wrote");
+    // Node's seed row stored otherwise: the column that differs is named.
+    for (text, moderation, is_seed, column) in [
+        ("Generated seed Node stored unmoderated", 0, true, "mod"),
+        ("Generated seed Node stored as no seed", 1, false, "is_seed"),
+    ] {
+        node_inserts(&mut c, text, moderation, is_seed);
+        let line = stage.observe(Some(&owner), &body(CID, text, flag()));
+        assert_eq!(line["seed"], "seed", "{line}");
+        assert_eq!(line["node_comment"], "own", "{line}");
+        assert_eq!(line["node_row"], column, "{line}");
+    }
+    // The seed rejected by a moderator before the read-back (Node's
+    // moderation statement stamps `modified`): not a difference.
+    c.execute(
+        "UPDATE comments SET active = true, mod = -1, is_meta = false,
+         modified = greatest(now_as_millis(), created + 1)
+         WHERE zid = 1 AND txt = $1",
+        &[&seed],
+    )
+    .unwrap();
+    let line = stage.observe(Some(&owner), &body(CID, seed, flag()));
+    assert_eq!(line["node_row"], "moderated", "{line}");
+    // A member's flag is ignored by Node: its ordinary row is as expected,
+    // and the line says the flag was ignored.
+    let ignored = "Generated member's flag Node ignored";
+    stage.node_stores(&member(), &body(CID, ignored, json!({})));
+    let line = stage.observe(Some(&member()), &body(CID, ignored, flag()));
+    assert_eq!(line["outcome"], "would_serve", "{line}");
+    assert_eq!(line["seed"], "ignored", "{line}");
+    assert_eq!(line["node_comment"], "own", "{line}");
+    assert_eq!(line["node_row"], "as_expected", "{line}");
+}
+
 fn subject(text: &str, vote: Option<VoteChoice>) -> Subject {
     Subject {
         zid: 1,
@@ -690,6 +786,7 @@ fn subject(text: &str, vote: Option<VoteChoice>) -> Subject {
         uid: 3,
         text: CommentText::new(text.into()),
         vote,
+        seed: false,
     }
 }
 
@@ -1041,6 +1138,7 @@ fn every_observer_pool_refuses_each_of_the_handlers_writes() {
             .rt
             .block_on(pool.with(|c| {
                 let admitted = Admitted {
+                    seed: false,
                     zid: 1,
                     pid: 2,
                     uid: 3,
@@ -1400,6 +1498,7 @@ fn every_observer_statement_prepares_and_every_read_is_index_bounded() {
         let mut tx = c.transaction().unwrap();
         let mut vote = |pid: i32, uid: i32, tid: i32| {
             let admitted = Admitted {
+                seed: false,
                 zid: 1,
                 pid,
                 uid,

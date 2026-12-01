@@ -179,17 +179,22 @@ integration test; it must never point at an existing installation.
 connection. No route calls it. Its future authentication caller must invoke it
 on any authenticated request, including reads, before route field validation.
 `Profile::from_verified_claims` preserves Node's standard/namespaced email and
-name fallbacks, nickname, local part, and whitespace. `email_verified` stays
-request metadata, not a database column. The namespaced Polis 2 permission
+name fallbacks, nickname, local part, and whitespace. `email_verified` (the
+namespaced claim when the token carries one, otherwise the standard one) is
+not a database column; it decides only whether a new sign-in may be given an
+existing account (below). The namespaced Polis 2 permission
 claim is not mapped at all: no Rust route reads it, and whether an account may
 use Polis 2 is recorded in Postgres (`delphi_entitlements`), not in the token.
 
 A mapping hit returns the existing UID without updating the account. A miss
-upserts by email, updates only hname/username on conflict, and installs the
-mapping in the same READ COMMITTED transaction. New accounts have `is_owner`
-true and the database's default site_id/site_owner. An existing email keeps its
-owner rights and site. A new social login for an existing email replaces its old
-mapping. Uniqueness losers roll back all writes and retry from primary at most
+inserts an account for an email no account has, and installs the mapping in the
+same READ COMMITTED transaction. New accounts have `is_owner` true and the
+database's default site_id/site_owner. A miss whose email an existing account
+has is given that account only when the token's `email_verified` is exactly
+`true`: then only hname/username change (the account keeps its owner rights
+and site) and the new sign-in replaces the old mapping. Otherwise it is refused
+with `EmailUnconfirmed` and nothing is written; a missing claim counts as not
+confirmed. Uniqueness losers roll back all writes and retry from primary at most
 three times, using the same five-second transaction timeout policy as admission.
 A failed COMMIT returns CommitUnknown, never an automatic retry. Sequence gaps
 are possible; orphan accounts from a losing mapping insertion are not.

@@ -6,6 +6,7 @@ import { useDispatch } from 'react-redux'
 import { populateUserStore } from './actions'
 import { isAuthReady } from './util/net'
 import { UserProvider } from './util/auth'
+import { Polis2AccessProvider } from './util/polis2Access'
 
 import { Routes, Route, Navigate } from 'react-router'
 
@@ -137,27 +138,29 @@ const App = () => {
     <>
       <OidcConnector />
       <UserProvider>
-        <Routes>
-          {/* Public routes */}
-          <Route path="/home" element={<Home />} />
-          <Route path="/home2" element={<Home2 />} />
-          <Route path="/signin" element={<SignIn authed={isAuthed()} />} />
-          <Route path="/signout" element={<SignOut />} />
-          <Route path="/tos" element={<TOS />} />
-          <Route path="/privacy" element={<Privacy />} />
-          <Route path="/donate" element={<Donate />} />
+        <Polis2AccessProvider>
+          <Routes>
+            {/* Public routes */}
+            <Route path="/home" element={<Home />} />
+            <Route path="/home2" element={<Home2 />} />
+            <Route path="/signin" element={<SignIn authed={isAuthed()} />} />
+            <Route path="/signout" element={<SignOut />} />
+            <Route path="/tos" element={<TOS />} />
+            <Route path="/privacy" element={<Privacy />} />
+            <Route path="/donate" element={<Donate />} />
 
-          {/* Protected routes */}
-          <Route element={<ProtectedRoute isAuthed={isAuthed()} isLoading={isLoading} />}>
-            <Route path="/" element={<Conversations />} />
-            <Route path="/conversations" element={<Conversations />} />
-            <Route path="/integrate" element={<Integrate />} />
-            <Route path="/account" element={<Account />} />
-            <Route path="/home/about" element={<About />} />
-            <Route path="/m/:conversation_id/*" element={<ConversationAdminContainer />} />
-            <Route path="/ops/*" element={<Ops />} />
-          </Route>
-        </Routes>
+            {/* Protected routes */}
+            <Route element={<ProtectedRoute isAuthed={isAuthed()} isLoading={isLoading} />}>
+              <Route path="/" element={<Conversations />} />
+              <Route path="/conversations" element={<Conversations />} />
+              <Route path="/integrate" element={<Integrate />} />
+              <Route path="/account" element={<Account />} />
+              <Route path="/home/about" element={<About />} />
+              <Route path="/m/:conversation_id/*" element={<ConversationAdminContainer />} />
+              <Route path="/ops/*" element={<Ops />} />
+            </Route>
+          </Routes>
+        </Polis2AccessProvider>
       </UserProvider>
     </>
   )

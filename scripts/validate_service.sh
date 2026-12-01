@@ -115,7 +115,8 @@ polis_api_ready() {
             ...(selected.includes("comments") ? ["POLIS_API_COMMENT_READS"] : []),
             ...(selected.includes("postVotes") ? ["POLIS_API_POST_VOTES"] : []),
             ...(selected.includes("postComments") ? ["POLIS_API_POST_COMMENTS"] : []),
-            ...(selected.includes("delphiTopicMap") ? ["POLIS_API_DELPHI_TOPIC_MAP_READS"] : [])
+            ...(selected.includes("delphiTopicMap") ? ["POLIS_API_DELPHI_TOPIC_MAP_READS"] : []),
+            ...(selected.includes("delphiEntitlements") ? ["POLIS_API_DELPHI_ENTITLEMENT_WRITES"] : [])
           ].sort().join(",");
           // Derived reads modify the selected topic map handler; they do not
           // select another route and are optional when that handler is selected.

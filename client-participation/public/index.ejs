@@ -85,8 +85,6 @@
           return params.ui_lang;
         }
 
-        window.POLIS_DELPHI_ENABLED = null;
-
         function getOidcToken() {
           function _getOidcTokenFromStorage(storage) {
             if (!storage) return null;
@@ -156,14 +154,6 @@
 
           return _hasOidcInStorage(window.localStorage) || _hasOidcInStorage(window.sessionStorage);
         }
-
-        try {
-            let XPT__ = getOidcToken();
-            window.POLIS_DELPHI_ENABLED = jwt_decode(XPT__)['<%= authNamespace %>delphi_enabled'];
-          } catch (error) {
-            console.error(error);
-          }
-
 
         function getConversationIdFromPath() {
           var pathname = document.location.pathname;

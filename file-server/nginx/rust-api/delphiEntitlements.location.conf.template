@@ -1,0 +1,27 @@
+# Every method on /api/v3/delphi/entitlements goes to polis-api (RUST_API_ROUTES
+# contains delphiEntitlements): GET lists, POST gives and DELETE removes the
+# Polis 2 permission, for site administrators. Node has no handler for this
+# path, so whenever polis-api does not take the request the caller gets Node's
+# own 404, exactly as when the route is not selected.
+#
+# Node answers when polis-api gives no response (no such host, refused, slower
+# than the timeouts below before sending its status line) and when polis-api
+# answers its own 502: that is what it sends when this route's handler is not
+# built (POLIS_API_DELPHI_ENTITLEMENT_WRITES is not 1). Every other answer of
+# the route (400, 401, 403, 404, 405, 500 and its 503 when more than four
+# requests are in flight) reaches the caller unchanged. The request body (at
+# most 1024 bytes for the route) is buffered, so a fallback to Node can still
+# read it. The route's own deadline is 500 ms.
+location = /api/v3/delphi/entitlements {
+    proxy_pass http://$polis_api_target;
+    proxy_intercept_errors on;
+    error_page 502 504 = @polis_node_api;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+    proxy_set_header Connection close;
+    proxy_connect_timeout 100ms;
+    proxy_send_timeout 1s;
+    proxy_read_timeout 1s;
+    proxy_buffering off;
+    proxy_request_buffering on;
+}
