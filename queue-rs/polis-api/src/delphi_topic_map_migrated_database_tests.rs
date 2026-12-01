@@ -34,9 +34,11 @@ fn hex(bytes: &[u8]) -> String {
 
 // These tests share process-named database/logins and cluster-wide migration
 // roles. Hold the lock through teardown, not just through migration setup.
+// Other modules' tests that need the release's roles build their database
+// here too, so that every apply of the chain on the test server is serialized.
 static MIGRATED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct Migrated {
+pub(crate) struct Migrated {
     _exclusive: std::sync::MutexGuard<'static, ()>,
     admin: postgres::Config,
     name: String,
@@ -45,7 +47,7 @@ struct Migrated {
 }
 
 impl Migrated {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let exclusive = MIGRATED.lock().unwrap_or_else(|e| e.into_inner());
         let admin: postgres::Config = std::env::var("POLIS_API_TEST_DATABASE_URL")
             .unwrap()
@@ -140,7 +142,7 @@ impl Migrated {
         )
     }
 
-    fn connect(&self, user: &str) -> Client {
+    pub(crate) fn connect(&self, user: &str) -> Client {
         self.config(&self.name, user).connect(NoTls).unwrap()
     }
 

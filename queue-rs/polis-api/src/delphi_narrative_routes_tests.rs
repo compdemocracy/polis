@@ -600,16 +600,18 @@ async fn with_every_place_taken_the_route_answers_503_at_once() {
 // --- the role's grants, as the routes use them (an owned Postgres) -------------
 
 /// Every statement the routes run on their own login, run as the role
-/// `polis_narrative_api` (migration 000052) against a database migrated
-/// through 000052, with no rows: each is within the role's grants. The
-/// admission is asked as a look-up only (`p_spec` NULL), which writes nothing.
-/// Run as a login that may `SET ROLE polis_narrative_api` (a superuser in the
-/// test stack).
+/// `polis_narrative_api` (migration 000052) against a database the test builds
+/// with the release's own migrations, with no rows: each is within the role's
+/// grants. The admission is asked as a look-up only (`p_spec` NULL), which
+/// writes nothing. The database, its applying login and its teardown are the
+/// topic map's migrated database (POLIS_API_TEST_DATABASE_URL is a superuser
+/// URL to a throwaway server); the statements run after `SET ROLE` from the
+/// server's superuser, so they have the role's privileges and nothing else.
 #[cfg(feature = "db-tests")]
 #[test]
 fn the_narrative_role_may_run_every_statement_the_routes_run_and_nothing_wider() {
-    let url = std::env::var("POLIS_API_TEST_DATABASE_URL").expect("db-tests requires PostgreSQL");
-    let mut c = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let db = crate::delphi_topic_map::tests::migrated_database_tests::Migrated::new();
+    let mut c = db.connect("postgres");
     let migrated: bool = c
         .query_one(
             "SELECT to_regrole('polis_narrative_api') IS NOT NULL AND to_regprocedure('public.pd_derived_admit(text,text,uuid,integer,jsonb,text)') IS NOT NULL",
@@ -619,7 +621,7 @@ fn the_narrative_role_may_run_every_statement_the_routes_run_and_nothing_wider()
         .get(0);
     assert!(
         migrated,
-        "the test database must be migrated through 000052"
+        "the release's migrations must create the role and the admission (000050, 000052)"
     );
     let mut tx = c.transaction().unwrap();
     tx.batch_execute("SET LOCAL ROLE polis_narrative_api")
