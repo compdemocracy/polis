@@ -238,3 +238,54 @@ test('StrictMode discards the first effect response', async () => {
   await act(async () => pending.resolve({ ...second, initialStatus: 'voted' } as Next))
   expect(screen.getByText(first.txt)).toBeVisible()
 })
+
+// A vote reply from the Rust vote writer says what became of the next comment
+// in followOn. "degraded": stored, but not picked in time; the client asks once.
+const followOn = (nextComment: string) => ({
+  star: 'absent',
+  nextComment,
+  notifications: 'best_effort'
+})
+const receipt = { tid: 0, vote: -1, created: '1', replayed: false }
+test('a degraded vote reply fetches the next comment once instead of showing the end', async () => {
+  await ready()
+  vote.mockResolvedValueOnce({ currentPid: 0, vote: receipt, followOn: followOn('degraded') })
+  next.mockResolvedValueOnce(second as Next)
+  fireEvent.click(screen.getByTestId('vote-agree'))
+  await screen.findByText(second.txt)
+  expect(next).toHaveBeenCalledTimes(2)
+  expect(next).toHaveBeenLastCalledWith(props.conversation_id)
+  expect(screen.queryByText('Exhausted')).not.toBeInTheDocument()
+  expect(screen.getByTestId('vote-agree')).toBeEnabled()
+})
+test('a degraded vote reply whose fetch has nothing shows the end screen', async () => {
+  await ready()
+  vote.mockResolvedValueOnce({ currentPid: 0, vote: receipt, followOn: followOn('degraded') })
+  next.mockResolvedValueOnce({} as Next)
+  fireEvent.click(screen.getByTestId('vote-agree'))
+  await screen.findByText('Exhausted')
+  expect(next).toHaveBeenCalledTimes(2)
+})
+test('a degraded vote reply whose fetch fails shows the end screen, not an error', async () => {
+  await ready()
+  vote.mockResolvedValueOnce({ currentPid: 0, vote: receipt, followOn: followOn('degraded') })
+  next.mockRejectedValueOnce(new Error('fixture network failure'))
+  fireEvent.click(screen.getByTestId('vote-agree'))
+  await screen.findByText('Exhausted')
+  expect(next).toHaveBeenCalledTimes(2)
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+test('a Node vote reply with no next comment shows the end screen with no second request', async () => {
+  await ready()
+  vote.mockResolvedValueOnce({ currentPid: 0 })
+  fireEvent.click(screen.getByTestId('vote-agree'))
+  await screen.findByText('Exhausted')
+  expect(next).toHaveBeenCalledTimes(1)
+})
+test('a Rust vote reply with nothing left shows the end screen with no second request', async () => {
+  await ready()
+  vote.mockResolvedValueOnce({ currentPid: 0, vote: receipt, followOn: followOn('absent') })
+  fireEvent.click(screen.getByTestId('vote-agree'))
+  await screen.findByText('Exhausted')
+  expect(next).toHaveBeenCalledTimes(1)
+})
