@@ -1715,7 +1715,9 @@ async fn dispatch_first_contact(
 /// The first contact's one transaction (`polis_auth::admission::admit_then`): the
 /// user (for a request with no token), the participant's extended row and the
 /// participant under the participant-number lock, then the comment and its
-/// author's vote, then the claim (`Claim::commit`), then COMMIT. All are
+/// author's vote, then the transaction id, then the claim (`Claim::commit`,
+/// `admit_then_claimed`'s last hook), then COMMIT, the only statement after
+/// the claim. All are
 /// committed or none is. The code the token names is the one Node signs with,
 /// read first, as the vote writer reads it.
 fn create(
@@ -1743,7 +1745,7 @@ fn create(
     let mut staged = None;
     #[cfg(all(test, feature = "db-tests"))]
     let mut lost: Option<i64> = None;
-    let outcome = join::admit_then(
+    let outcome = join::admit_then_claimed(
         c,
         &join::Request {
             zid: Zid(zid),
@@ -1773,26 +1775,33 @@ fn create(
                 })?;
             }
             staged = Some((tid, person.uid, person.pid));
-            // The last thing before COMMIT: the worker claims it, or rolls
-            // back because the request abandoned the comment.
-            if !claim.commit() {
-                return Err(FIRST_CONTACT_ABANDONED_REASON);
-            }
             #[cfg(all(test, feature = "db-tests"))]
             if fault.loses_acknowledgement() {
                 lost = tx
                     .query_one("select txid_current()", &[])
                     .ok()
                     .map(|row| row.get::<_, i64>(0));
-                if fault.rolls_back() {
-                    return Err("first_contact_test_rollback");
-                }
+            }
+            Ok(tid)
+        },
+        |_| {
+            // The last thing before COMMIT, after the transaction id is read:
+            // the worker claims it, or rolls back because the request
+            // abandoned the comment. Once claimed, COMMIT is the only
+            // statement left, so the request's wait from here is one round
+            // trip and the second look.
+            if !claim.commit() {
+                return Err(FIRST_CONTACT_ABANDONED_REASON);
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            if fault.loses_acknowledgement() && fault.rolls_back() {
+                return Err("first_contact_test_rollback");
             }
             #[cfg(all(test, feature = "db-tests"))]
             if fault == FirstContactFault::HoldAfterClaim {
                 std::thread::sleep(FAULT_HOLD);
             }
-            Ok(tid)
+            Ok(())
         },
     );
     // A test loses the acknowledgement of what really happened.

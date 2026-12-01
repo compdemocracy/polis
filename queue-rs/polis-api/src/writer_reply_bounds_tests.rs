@@ -138,6 +138,23 @@ fn the_first_comment_waits_as_a_first_vote_does() {
     let source = include_str!("post_comments.rs");
     assert!(source.contains("post_votes::first_contact_limits(),"));
     assert!(source.contains("let wait = post_votes::FIRST_CONTACT_WAIT;"));
+    // Every statement after the comment's claim is counted in its row, as the
+    // vote's: one, the COMMIT. The claim is `admit_then_claimed`'s last hook
+    // (after the transaction id is read), and the hook itself sends nothing
+    // from the claim to its end.
+    assert!(source.contains("join::admit_then_claimed("));
+    assert!(!source.contains("join::admit_then("));
+    let claim = source
+        .find("if !claim.commit()")
+        .expect("the comment's first contact claims its COMMIT");
+    let hook = &source[claim..];
+    let hook = &hook[..hook.find("Ok(())").expect("the claim hook ends")];
+    for statement in ["tx.", ".query", ".execute", ".batch_execute", ".prepare"] {
+        assert!(
+            !hook.contains(statement),
+            "a statement after the comment's claim: {statement}"
+        );
+    }
 }
 
 #[test]
