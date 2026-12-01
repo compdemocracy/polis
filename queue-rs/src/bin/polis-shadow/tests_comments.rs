@@ -3016,6 +3016,7 @@ fn the_comment_queries_read_only_the_fields_they_need() {
         "zid",
         "strict",
         "after_insert",
+        "seed",
         "vote_present",
         "seed_present",
         "body_class",
@@ -3892,9 +3893,9 @@ fn seed_comments_are_counted_by_whose_flag_and_judged_like_any_other() {
     let report = run(&comments(&seeded));
     assert_eq!(report.verdict, Verdict::Pass, "{}", report.text);
     assert!(
-        report
-            .text
-            .contains("would store, by whose seed flag it carried (seed): seed 10, ignored 2, no flag 294"),
+        report.text.contains(
+            "would store, by whose seed flag it carried (seed): seed 10, ignored 2, no flag 294"
+        ),
         "{}",
         report.text
     );

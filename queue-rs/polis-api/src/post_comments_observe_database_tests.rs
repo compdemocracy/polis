@@ -113,6 +113,7 @@ fn votes_again(c: &mut Client, tid: i32, choice: VoteChoice) {
 /// handler's own vote write.
 fn votes_as(c: &mut Client, pid: i32, uid: i32, tid: i32, choice: VoteChoice) {
     let admitted = Admitted {
+        seed: false,
         zid: 1,
         pid,
         uid,
@@ -369,6 +370,7 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
     let mut served = 0;
     for ((cid, uid, pid, text, extra), expected) in cases {
         let carried_vote = extra.get("vote").is_some();
+        let carried_seed = extra.get("is_seed").is_some();
         let line = stage.observe(Some(&claims(uid, pid, cid)), &body(cid, text, extra));
         let (outcome, status, reason, admitted, strict, text_row, node_comment) = expected;
         assert_eq!(line["outcome"], outcome, "{line}");
@@ -401,7 +403,7 @@ fn observe_reaches_the_live_decision_for_every_request_and_changes_no_row() {
         assert_eq!(line["node_comment"], node_comment, "{line}");
         assert_eq!(line["vote_present"], carried_vote, "{line}");
         // Whose seed it is, on an admitted copy carrying the flag only.
-        let seed = match (extra.get("is_seed").is_some(), admitted, uid) {
+        let seed = match (carried_seed, admitted, uid) {
             (true, 1, 1 | 100004) => json!("seed"),
             (true, 1, _) => json!("ignored"),
             _ => Value::Null,
@@ -711,6 +713,7 @@ fn subject(text: &str, vote: Option<VoteChoice>) -> Subject {
         uid: 3,
         text: CommentText::new(text.into()),
         vote,
+        seed: false,
     }
 }
 
@@ -1062,6 +1065,7 @@ fn every_observer_pool_refuses_each_of_the_handlers_writes() {
             .rt
             .block_on(pool.with(|c| {
                 let admitted = Admitted {
+                    seed: false,
                     zid: 1,
                     pid: 2,
                     uid: 3,
@@ -1421,6 +1425,7 @@ fn every_observer_statement_prepares_and_every_read_is_index_bounded() {
         let mut tx = c.transaction().unwrap();
         let mut vote = |pid: i32, uid: i32, tid: i32| {
             let admitted = Admitted {
+                seed: false,
                 zid: 1,
                 pid,
                 uid,

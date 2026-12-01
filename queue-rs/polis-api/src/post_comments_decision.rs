@@ -455,7 +455,10 @@ mod tests {
             let row = store.row();
             assert!(row.is_seed());
             assert_eq!(row.moderation(), MOD_OK);
-            assert_eq!((row.zid, row.pid, row.uid, row.vote), (1, 2, 3, Some(VoteChoice::Pass)));
+            assert_eq!(
+                (row.zid, row.pid, row.uid, row.vote),
+                (1, 2, 3, Some(VoteChoice::Pass))
+            );
             assert_eq!(
                 store.after_insert(),
                 if strict {

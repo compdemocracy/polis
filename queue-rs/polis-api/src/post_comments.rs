@@ -258,7 +258,11 @@ pub(crate) fn configure(
     }
     let seeds = seeds_mode(
         switch,
-        parse_seeds(std::env::var("POLIS_API_POST_COMMENTS_SEEDS").ok().as_deref())?,
+        parse_seeds(
+            std::env::var("POLIS_API_POST_COMMENTS_SEEDS")
+                .ok()
+                .as_deref(),
+        )?,
     )?;
     // Node detects a comment's language when its translation setting is on.
     // That provider stays Node's: an absent setting does not mean off.
@@ -317,6 +321,7 @@ struct Comment {
 /// reads them, and neither does this. `xid` is a parameter of the route and
 /// selects another identity; `x_name`, `x_profile_image_url` and `x_email`
 /// travel with it. Any other key is one no client of this repository sends.
+#[cfg(test)]
 fn request_reasoned(req: &Request) -> Result<(String, Comment), &'static str> {
     request_reasoned_with(req, false)
 }

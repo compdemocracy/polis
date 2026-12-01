@@ -477,6 +477,7 @@ impl AuthorVote {
 /// when only the moderation columns differ and the row was changed after its
 /// insert (`changed_later`): a moderator approved or rejected the comment
 /// between Node's insert and this read, which says nothing about the insert.
+#[cfg(test)]
 pub(crate) fn row_class(
     moderation: Option<i32>,
     active: Option<bool>,
@@ -485,7 +486,15 @@ pub(crate) fn row_class(
     anon: Option<bool>,
     changed_later: bool,
 ) -> &'static str {
-    row_class_for(false, moderation, active, is_seed, velocity, anon, changed_later)
+    row_class_for(
+        false,
+        moderation,
+        active,
+        is_seed,
+        velocity,
+        anon,
+        changed_later,
+    )
 }
 
 /// `row_class` against the row the live insert stores for this copy: with
