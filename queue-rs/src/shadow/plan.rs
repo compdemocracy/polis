@@ -1835,6 +1835,45 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_child_names_a_named_run_of_an_all_comments_or_all_but_moderated_out_source() {
+        // What the scheduler admits for a rule's keyword run is what the job
+        // child starts with its namer, not a refusal at dispatch.
+        use crate::jobs::child;
+        let app = std::path::Path::new("/app");
+        let claim = child::Claim {
+            env: "shadow".into(),
+            job_id: "j".into(),
+            run_id: "r".into(),
+            attempt_id: "a".into(),
+            owner_id: "o".into(),
+            lease_epoch: "1".into(),
+            stage: "delphi_full_pipeline".into(),
+        };
+        let all = "0e8a7c1e-1111-4222-8333-444455557777";
+        for rule in [ALL_COMMENTS, ALL_BUT_MODERATED_OUT] {
+            let source = rule_admission(7, &census_under(rule, "d"), None, None).config;
+            let a = names_admission(7, all, &source, &bedrock_sonnet()).unwrap();
+            let adm = child::Admission {
+                zid: a.zid.into(),
+                report_id: None,
+                config: a.config.clone(),
+                inputs: json!({}),
+            };
+            assert!(child::namer(&adm).unwrap().is_some(), "{rule}");
+            let (script, args) = child::command_args(app, &claim, &adm, "run").unwrap();
+            assert_eq!(script, app.join("run_delphi.py"));
+            assert!(args.contains(&format!("--selection={rule}")), "{rule}");
+            assert!(
+                args.iter().any(|arg| arg.starts_with("--namer=")
+                    && arg.contains(r#""provider":"bedrock""#)
+                    && arg.contains(r#""model":"claude-sonnet-5-5""#)),
+                "{rule}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_conversation_not_on_the_named_list_gets_no_named_run_of_any_rule() {
         // 9 is on both rule lists but not on the named list; 7 is on the
         // named list and the all_but_moderated_out list only.
