@@ -494,10 +494,12 @@ fn slow_proxy(upstream: SocketAddr, delay: Duration) -> SocketAddr {
     address
 }
 
-/// SIGTERM while a dispatched vote cannot finish: it committed, but every
-/// query its next-statement selection sends is held back two seconds on the
-/// way to the database, so the selection is still running when the drain
-/// bound ends. The
+/// SIGTERM while work outlasts the drain bound: a request whose head is still
+/// arriving (its head may take 30 s, and it is counted from its first byte),
+/// beside a dispatched vote whose next-statement selection has every query
+/// held back two seconds on the way to the database. (The drain bound covers
+/// a dispatched vote's own worst case, so a slow selection alone may end
+/// inside it.) The
 /// caller was already answered at the one-second deadline: 200, the vote's
 /// receipt, the next statement marked degraded (optional, best-effort work,
 /// as the contract names it). The process waits the bound, says what it left,
@@ -534,12 +536,19 @@ fn sigterm_exits_inside_the_bound_when_a_dispatch_does_not_finish() {
     assert!(answer.contains(r#""replayed":false"#), "{answer}");
     assert!(answer.contains(r#""nextComment":"degraded""#), "{answer}");
     assert_eq!(db.votes_on(7), 1, "the vote is written before the stop");
+    let mut stalled = TcpStream::connect(api.address).unwrap();
+    stalled
+        .write_all(b"POST /api/v3/votes HTTP/1.1\r\nHost: polis\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
     let sent = api.signal("TERM");
     let (exit, took) = api.exit(sent);
     let stopped = stop_line(&mut api);
     eprintln!("stopped {took:?} after SIGTERM: {stopped}");
     assert_eq!(stopped["drained"], false, "{stopped}\n{}", api.printed());
-    assert_eq!(stopped["dispatches"], 1, "{stopped}");
+    assert_eq!(stopped["requests"], 1, "{stopped}");
+    assert!(stopped["dispatches"].as_u64().unwrap() <= 1, "{stopped}");
+    drop(stalled);
     let bound = Duration::from_millis(stopped["boundMs"].as_u64().unwrap());
     assert!(exit.success(), "{exit}\n{}", api.printed());
     assert!(took >= bound, "it waited the bound: {took:?}");
