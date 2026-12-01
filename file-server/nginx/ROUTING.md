@@ -255,9 +255,8 @@ the comment shadow; what follows is what differs or is worth saying again.
   waits is the next request on the same client connection, for at most the
   copy's timeouts.
 - **Refused.** `commentsShadow` together with a route that writes comments.
-  No such selector exists yet; the name reserved for it, `postComments`, is
-  refused beside `commentsShadow` by the web deploy and its validation
-  already, and the renderer refuses it as an unknown name.
+  That selector is `postComments` (below); the renderer, the web deploy and
+  its validation each refuse it beside `commentsShadow`.
 - **The service.** The web deploy starts `polis-api-shadow` when either
   shadow is selected. The comment observer's switch is not in the env
   document and not in `docker-compose.yml`, where it is empty: the deploy
