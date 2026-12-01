@@ -1794,7 +1794,7 @@ process stops accepting connections, serves the connections the kernel had
 already completed, and hands back (502, marked on `POST /api/v3/votes` and
 `POST /api/v3/comments`) any write it has not yet dispatched. It exits as soon
 as no request is being read or answered, no dispatched write is running and no
-notification is queued, or after 5 s, printing `polis_api_stopping` and then
+notification is queued, or after 14.5 s, printing `polis_api_stopping` and then
 `polis_api_stopped` (whether it drained, and what it left). The shadow role
 prints `shadow_stopping`, stops accepting copies, and waits at most 7.5 s for
 the observations it has begun to print their lines: a copy's line follows its
@@ -1807,8 +1807,18 @@ the observation had found; then `shadow_stopped` gives the counts (`kept`,
 stored by the first look is always kept, and of those waiting for the second
 look, the ones that arrived at least 2.5 s before the stop: three in four, with
 copies arriving evenly. Blocking work still running is not waited for more
-than 0.5 s after that, so a stop ends inside Compose's 10 s window before
-SIGKILL.
+than 0.5 s after that, so a stop ends inside its window before SIGKILL: 16 s
+for polis-api (its `stop_grace_period` in docker-compose.yml), Compose's
+default 10 s for the two shadow services.
+
+Why 14.5 s: a vote dispatched just before the stop resolves on its writer
+(commits or rolls back) within 14 s: up to 5 s waiting for a writer
+connection, up to 5 s setting one up (or checking an idle one), then the vote
+transaction's three statements and its COMMIT, at most 1 s each (the writer
+pool's statement timeout; a lock wait is 100 ms of it). The drain waits that
+and half a second more, so the stop never cuts a dispatched vote before its
+COMMIT: a vote answered 202 (outcome unknown) at its 1 s deadline is stored,
+or not, before the process exits. An idle process still exits at once.
 
 Before rolling back to a release at or before 2.42.2, stop the service explicitly
 on each web host, using the current Compose files and project:

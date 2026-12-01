@@ -1,5 +1,6 @@
 //! What the process does when it is told to stop. `docker stop`, `docker
-//! compose down` and the web deploy send SIGTERM and, 10 s later, SIGKILL.
+//! compose down` and the web deploy send SIGTERM and, after the service's
+//! `stop_grace_period` (16 s for polis-api, 10 s for the shadow), SIGKILL.
 //! Each test here starts the real binary against its own database, puts work
 //! in flight, and sends the signal the way the container runtime sends it.
 #![cfg(feature = "db-tests")]
@@ -12,11 +13,12 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// What the container runtime allows between SIGTERM and SIGKILL: Compose's
-/// default `stop_grace_period`, which the polis-api services do not change.
-const STOP_WINDOW: Duration = Duration::from_secs(10);
-/// The most a stop may take, so that it ends inside that window with margin.
-const STOP_MOST: Duration = Duration::from_secs(7);
+/// What the container runtime allows polis-api between SIGTERM and SIGKILL:
+/// its `stop_grace_period` in docker-compose.yml.
+const STOP_WINDOW: Duration = Duration::from_secs(16);
+/// The most a stop may take, so that it ends inside that window with margin:
+/// the drain bound (14.5 s), the runtime's half second, and scheduling.
+const STOP_MOST: Duration = Duration::from_millis(15_800);
 /// A watchdog for events that take milliseconds; never a measure of order.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
@@ -492,10 +494,12 @@ fn slow_proxy(upstream: SocketAddr, delay: Duration) -> SocketAddr {
     address
 }
 
-/// SIGTERM while a dispatched vote cannot finish: it committed, but every
-/// query its next-statement selection sends is held back two seconds on the
-/// way to the database, so the selection is still running when the drain
-/// bound ends. The
+/// SIGTERM while work outlasts the drain bound: a request whose head is still
+/// arriving (its head may take 30 s, and it is counted from its first byte),
+/// beside a dispatched vote whose next-statement selection has every query
+/// held back two seconds on the way to the database. (The drain bound covers
+/// a dispatched vote's own worst case, so a slow selection alone may end
+/// inside it.) The
 /// caller was already answered at the one-second deadline: 200, the vote's
 /// receipt, the next statement marked degraded (optional, best-effort work,
 /// as the contract names it). The process waits the bound, says what it left,
@@ -532,12 +536,19 @@ fn sigterm_exits_inside_the_bound_when_a_dispatch_does_not_finish() {
     assert!(answer.contains(r#""replayed":false"#), "{answer}");
     assert!(answer.contains(r#""nextComment":"degraded""#), "{answer}");
     assert_eq!(db.votes_on(7), 1, "the vote is written before the stop");
+    let mut stalled = TcpStream::connect(api.address).unwrap();
+    stalled
+        .write_all(b"POST /api/v3/votes HTTP/1.1\r\nHost: polis\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
     let sent = api.signal("TERM");
     let (exit, took) = api.exit(sent);
     let stopped = stop_line(&mut api);
     eprintln!("stopped {took:?} after SIGTERM: {stopped}");
     assert_eq!(stopped["drained"], false, "{stopped}\n{}", api.printed());
-    assert_eq!(stopped["dispatches"], 1, "{stopped}");
+    assert_eq!(stopped["requests"], 1, "{stopped}");
+    assert!(stopped["dispatches"].as_u64().unwrap() <= 1, "{stopped}");
+    drop(stalled);
     let bound = Duration::from_millis(stopped["boundMs"].as_u64().unwrap());
     assert!(exit.success(), "{exit}\n{}", api.printed());
     assert!(took >= bound, "it waited the bound: {took:?}");
@@ -682,6 +693,9 @@ fn sigterm_answers_every_connection_queued_in_the_backlog() {
 /// second for blocking work, and the lines it prints, inside the window with
 /// margin.
 const SHADOW_STOP_MOST: Duration = Duration::from_millis(8500);
+/// What the container runtime allows the shadow between SIGTERM and SIGKILL:
+/// Compose's default `stop_grace_period`, which polis-api-shadow keeps.
+const SHADOW_STOP_WINDOW: Duration = Duration::from_secs(10);
 
 /// The shadow role as production runs `polis-api-shadow` (docker-compose.yml):
 /// the vote observer and the comment observer, each with its own cap.
@@ -924,7 +938,7 @@ fn sigterm_the_shadow_prints_a_stopped_line_for_each_copy_still_waiting_at_its_b
     let bound = Duration::from_millis(stopped["boundMs"].as_u64().unwrap());
     assert!(took >= bound, "it waited its bound: {took:?}");
     assert!(took < SHADOW_STOP_MOST, "{took:?}\n{}", api.everything());
-    assert!(SHADOW_STOP_MOST < STOP_WINDOW);
+    assert!(SHADOW_STOP_MOST < SHADOW_STOP_WINDOW);
     assert_eq!(stopped["drained"], false, "{stopped}");
     assert_eq!(stopped["kept"], 2, "{stopped}");
     assert_eq!(stopped["stopped"], 3, "{stopped}");
