@@ -49,7 +49,14 @@ The native checks add evidence beyond exporting stores to host OpenSSL:
 - Java uses its own PKIX validator and final `cacerts`, with revocation-network
   lookups disabled and a fixed date within each object's validity. Every object
   must fail with `NO_TRUST_ANCHOR`; old roots must accept the same objects. There
-  is no TLS EKU restriction that could hide code-signing trust.
+  is no TLS EKU restriction that could hide code-signing trust. When the JDK's
+  own `lib/security/blocked.certs` lists an object (Temurin 17.0.21.1 lists all
+  sixteen), the validator refuses it even with the old roots supplied. For such
+  an object the stale-store control is instead: its signature verifies against
+  an old root, and the validator refuses it with the blocklist's
+  "Untrusted certificate" error under the old roots, and with that error or
+  `NO_TRUST_ANCHOR` under the final store. The removal of the affected roots
+  from `cacerts` is still audited for every object.
 
 The matrix builds final server `prod`, Delphi `final` (CPU dependency option,
 including the real `polis-jobs` binary and RDS bundle), math `runtime`, nginx,
