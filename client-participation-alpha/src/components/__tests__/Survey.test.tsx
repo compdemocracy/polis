@@ -9,6 +9,8 @@ import s from '../../strings/en_us'
 
 jest.mock('../../api/comments', () => ({ fetchNextComment: jest.fn() }))
 jest.mock('../../api/votes', () => ({ submitVote: jest.fn() }))
+// The votes module's transport reads import.meta; its manual mock lets requireActual load the wire constants.
+jest.mock('../../lib/net')
 jest.mock('../../lib/auth', () => ({ getConversationToken: jest.fn() }))
 jest.mock('../EmailSubscribeForm', () => ({ __esModule: true, default: () => <p>Exhausted</p> }))
 jest.mock('../InviteCodeSubmissionForm', () => ({

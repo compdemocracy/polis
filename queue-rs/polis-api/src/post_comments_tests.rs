@@ -1052,7 +1052,9 @@ pub(crate) mod database {
             &rt,
             &fixture,
             &standard(100004, 3),
-            &comment(json!({"txt": "Generated seed with a vote", "is_seed": true, "vote": crate::votes::WIRE_AGREE})),
+            &comment(
+                json!({"txt": "Generated seed with a vote", "is_seed": true, "vote": crate::votes::WIRE_AGREE}),
+            ),
         );
         assert_eq!(out.status, 200);
         assert_eq!(body_of(&out), r#"{"tid":3,"currentPid":3}"#);
