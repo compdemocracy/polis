@@ -12,15 +12,18 @@ use postgres::{Client, GenericClient, error::SqlState};
 use serde_json::Value;
 
 /// Mapped verified claims. No Debug: profile/credential values are not logs.
-/// email_verified is request metadata, never persisted by Node's provisioning
-/// SQL and never grounds for escalating account privileges. No claim that
-/// grants a Polis permission is mapped: whether an account may use Polis 2 is
-/// recorded by Polis, not read from the token.
+/// email_verified is never persisted. It decides one thing: a sign-in with no
+/// mapping is given an existing account that has its email only when the
+/// claim is exactly `true` (`email_confirmed`). No claim that grants a Polis
+/// permission is mapped: whether an account may use Polis 2 is recorded by
+/// Polis, not read from the token.
 pub struct Profile {
     pub subject: String,
     pub email: String,
     pub display_name: String,
     pub username: String,
+    /// The namespaced `<namespace>email_verified` claim when the token
+    /// carries one, otherwise the standard `email_verified` claim.
     pub email_verified: Option<Value>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +32,9 @@ pub enum Error {
     Unavailable,
     /// An unacknowledged COMMIT is not proof of rollback. Never blindly retry.
     CommitUnknown,
+    /// A sign-in with no mapping carries the email of an existing account and
+    /// its token does not say the email is confirmed. Nothing was written.
+    EmailUnconfirmed,
 }
 
 impl Profile {
@@ -65,8 +71,18 @@ impl Profile {
             email: email.into(),
             display_name: name.or(nickname).unwrap_or(local).into(),
             username: nickname.unwrap_or(local).into(),
-            email_verified: claims.get("email_verified").cloned(),
+            email_verified: claims
+                .get(format!("{namespace}email_verified"))
+                .or_else(|| claims.get("email_verified"))
+                .cloned(),
         })
+    }
+
+    /// Whether the token says its email is confirmed: only the boolean
+    /// `true`. A missing claim is treated as not confirmed, as is any other
+    /// value (a string "true" among them).
+    pub fn email_confirmed(&self) -> bool {
+        matches!(self.email_verified, Some(Value::Bool(true)))
     }
 }
 
@@ -81,7 +97,12 @@ pub fn provision(
     for attempt in 0..3 {
         let mut tx = crate::transaction::begin(client).map_err(|_| Error::Unavailable)?;
         match resolve(&mut PostgresStore(&mut tx), profile) {
-            Ok((uid, created)) => {
+            Ok(Resolved::Unconfirmed) => {
+                // Nothing was written; end the transaction and refuse.
+                tx.rollback().map_err(|_| Error::Unavailable)?;
+                return Err(Error::EmailUnconfirmed);
+            }
+            Ok(Resolved::Account(uid, created)) => {
                 tx.commit().map_err(|_| Error::CommitUnknown)?;
                 if created {
                     counters.record(Event::UserCreatedOidc);
@@ -107,16 +128,43 @@ pub fn provision(
 trait Store {
     type Error;
     fn mapping(&mut self, sub: &str) -> Result<Option<Uid>, Self::Error>;
-    fn account(&mut self, p: &Profile) -> Result<(Uid, bool), Self::Error>;
+    /// A new account for the email; None, with nothing written, when an
+    /// account already has it.
+    fn create_account(&mut self, p: &Profile) -> Result<Option<Uid>, Self::Error>;
+    /// The account that has the email, and the subject it is mapped to.
+    fn existing_account(&mut self, email: &str) -> Result<(Uid, Option<String>), Self::Error>;
+    /// The account takes the sign-in's names.
+    fn rename(&mut self, uid: Uid, p: &Profile) -> Result<(), Self::Error>;
     fn replace_mapping(&mut self, sub: &str, uid: Uid) -> Result<(), Self::Error>;
 }
-fn resolve<S: Store>(store: &mut S, p: &Profile) -> Result<(Uid, bool), S::Error> {
+/// What a sign-in resolves to: an account (and whether it was created), or a
+/// refusal with nothing written.
+#[derive(Debug, PartialEq, Eq)]
+enum Resolved {
+    Account(Uid, bool),
+    Unconfirmed,
+}
+fn resolve<S: Store>(store: &mut S, p: &Profile) -> Result<Resolved, S::Error> {
     if let Some(uid) = store.mapping(&p.subject)? {
-        return Ok((uid, false));
+        return Ok(Resolved::Account(uid, false));
     }
-    let account = store.account(p)?;
-    store.replace_mapping(&p.subject, account.0)?;
-    Ok(account)
+    if let Some(uid) = store.create_account(p)? {
+        store.replace_mapping(&p.subject, uid)?;
+        return Ok(Resolved::Account(uid, true));
+    }
+    // Read after the conflict, under READ COMMITTED: a concurrent first use
+    // by this same subject is seen with its mapping.
+    let (uid, mapped) = store.existing_account(&p.email)?;
+    if mapped.as_deref() == Some(p.subject.as_str()) {
+        return Ok(Resolved::Account(uid, false));
+    }
+    // An existing account goes to a new sign-in only with a confirmed email.
+    if !p.email_confirmed() {
+        return Ok(Resolved::Unconfirmed);
+    }
+    store.rename(uid, p)?;
+    store.replace_mapping(&p.subject, uid)?;
+    Ok(Resolved::Account(uid, false))
 }
 struct PostgresStore<'a, T>(&'a mut T);
 impl<T: GenericClient> Store for PostgresStore<'_, T> {
@@ -130,22 +178,40 @@ impl<T: GenericClient> Store for PostgresStore<'_, T> {
             .map(|r| r.try_get(0).map(Uid))
             .transpose()
     }
-    fn account(&mut self, p: &Profile) -> Result<(Uid, bool), Self::Error> {
-        // The default site_id and site_owner are intentionally omitted. On an
-        // email conflict, only names change: existing owner rights stay intact.
-        let r = self.0.query_one(
-            "INSERT INTO users(email,hname,username,is_owner,created)
+    fn create_account(&mut self, p: &Profile) -> Result<Option<Uid>, Self::Error> {
+        // The default site_id and site_owner are intentionally omitted.
+        self.0
+            .query_opt(
+                "INSERT INTO users(email,hname,username,is_owner,created)
           VALUES($1,$2,$3,true,now_as_millis())
-          ON CONFLICT(email) DO UPDATE SET hname=EXCLUDED.hname,username=EXCLUDED.username
-          RETURNING uid, (xmax=0)",
-            &[&p.email, &p.display_name, &p.username],
+          ON CONFLICT(email) DO NOTHING
+          RETURNING uid",
+                &[&p.email, &p.display_name, &p.username],
+            )?
+            .map(|r| r.try_get(0).map(Uid))
+            .transpose()
+    }
+    fn existing_account(&mut self, email: &str) -> Result<(Uid, Option<String>), Self::Error> {
+        let r = self.0.query_one(
+            "SELECT u.uid, m.oidc_sub FROM users u
+             LEFT JOIN oidc_user_mappings m ON m.uid = u.uid WHERE u.email=$1",
+            &[&email],
         )?;
         Ok((Uid(r.try_get(0)?), r.try_get(1)?))
     }
+    fn rename(&mut self, uid: Uid, p: &Profile) -> Result<(), Self::Error> {
+        // Only names change: existing owner rights and site stay intact.
+        self.0.execute(
+            "UPDATE users SET hname=$2,username=$3 WHERE uid=$1",
+            &[&uid.0, &p.display_name, &p.username],
+        )?;
+        Ok(())
+    }
     fn replace_mapping(&mut self, sub: &str, uid: Uid) -> Result<(), Self::Error> {
-        // The account upsert holds its row lock through COMMIT. A new social
-        // login for this email wins. Never delete a concurrent winner for this
-        // sub at another uid: the INSERT must conflict and roll back our user.
+        // The account's INSERT or rename holds its row lock through COMMIT. A
+        // new sign-in whose email is confirmed takes this account. Never
+        // delete a concurrent winner for this sub at another uid: the INSERT
+        // must conflict and roll back our user.
         if let Some(row) = self.0.query_opt(
             "SELECT oidc_sub FROM oidc_user_mappings WHERE uid=$1",
             &[&uid.0],
@@ -267,6 +333,9 @@ mod tests {
     }
     struct Fake {
         hit: Option<Uid>,
+        /// The account that has the email (None: no account has it) and the
+        /// subject it is mapped to.
+        existing: Option<(Uid, Option<&'static str>)>,
         calls: Vec<&'static str>,
     }
     impl Store for Fake {
@@ -275,30 +344,117 @@ mod tests {
             self.calls.push("lookup");
             Ok(self.hit)
         }
-        fn account(&mut self, _: &Profile) -> Result<(Uid, bool), ()> {
-            self.calls.push("email conflict names");
-            Ok((Uid(7), false))
+        fn create_account(&mut self, _: &Profile) -> Result<Option<Uid>, ()> {
+            self.calls.push("create");
+            Ok(self.existing.is_none().then_some(Uid(8)))
         }
-        fn replace_mapping(&mut self, _: &str, uid: Uid) -> Result<(), ()> {
+        fn existing_account(&mut self, _: &str) -> Result<(Uid, Option<String>), ()> {
+            self.calls.push("existing");
+            let (uid, sub) = self.existing.unwrap();
+            Ok((uid, sub.map(str::to_owned)))
+        }
+        fn rename(&mut self, uid: Uid, _: &Profile) -> Result<(), ()> {
             assert_eq!(uid, Uid(7));
+            self.calls.push("rename");
+            Ok(())
+        }
+        fn replace_mapping(&mut self, _: &str, _: Uid) -> Result<(), ()> {
             self.calls.push("replace mapping");
             Ok(())
         }
     }
+    fn profile(claims: Value) -> Profile {
+        let mut claims = claims;
+        claims["sub"] = json!("s");
+        claims["email"] = json!("e");
+        Profile::from_verified_claims(&claims, "ns/").unwrap()
+    }
     #[test]
-    fn hit_does_not_update_profile_and_conflict_replaces_mapping() {
-        let p = Profile::from_verified_claims(&json!({"sub":"s","email":"e"}), "ns/").unwrap();
-        for hit in [Some(Uid(7)), None] {
-            let mut f = Fake { hit, calls: vec![] };
-            assert_eq!(resolve(&mut f, &p), Ok((Uid(7), false)));
+    fn confirmed_claim_namespaced_first_and_only_true() {
+        for (claims, confirmed) in [
+            (json!({}), false),
+            (json!({"email_verified": true}), true),
+            (json!({"ns/email_verified": true}), true),
+            (json!({"email_verified": false}), false),
+            (
+                json!({"ns/email_verified": false, "email_verified": true}),
+                false,
+            ),
+            (
+                json!({"ns/email_verified": null, "email_verified": true}),
+                false,
+            ),
+            (json!({"email_verified": "true"}), false),
+            (json!({"email_verified": 1}), false),
+        ] {
             assert_eq!(
-                f.calls,
-                if hit.is_some() {
-                    vec!["lookup"]
-                } else {
-                    vec!["lookup", "email conflict names", "replace mapping"]
-                }
+                profile(claims.clone()).email_confirmed(),
+                confirmed,
+                "{claims}"
             );
+        }
+    }
+    #[test]
+    fn hit_does_not_update_profile_and_only_a_confirmed_email_takes_an_account() {
+        let unconfirmed = profile(json!({}));
+        let confirmed = profile(json!({"ns/email_verified": true}));
+        for (p, hit, existing, expected, calls) in [
+            // A mapped subject: one read, whatever its claims say.
+            (
+                &unconfirmed,
+                Some(Uid(7)),
+                Some((Uid(7), Some("s"))),
+                Resolved::Account(Uid(7), false),
+                vec!["lookup"],
+            ),
+            // No account has the email: a new account, confirmed or not.
+            (
+                &unconfirmed,
+                None,
+                None,
+                Resolved::Account(Uid(8), true),
+                vec!["lookup", "create", "replace mapping"],
+            ),
+            // Another subject's account, unconfirmed: refused, nothing written.
+            (
+                &unconfirmed,
+                None,
+                Some((Uid(7), Some("other"))),
+                Resolved::Unconfirmed,
+                vec!["lookup", "create", "existing"],
+            ),
+            // An account with no mapping, unconfirmed: refused too.
+            (
+                &unconfirmed,
+                None,
+                Some((Uid(7), None)),
+                Resolved::Unconfirmed,
+                vec!["lookup", "create", "existing"],
+            ),
+            // This subject's own account, seen after a concurrent first use.
+            (
+                &unconfirmed,
+                None,
+                Some((Uid(7), Some("s"))),
+                Resolved::Account(Uid(7), false),
+                vec!["lookup", "create", "existing"],
+            ),
+            // Confirmed: names and mapping move, as before.
+            (
+                &confirmed,
+                None,
+                Some((Uid(7), Some("other"))),
+                Resolved::Account(Uid(7), false),
+                vec!["lookup", "create", "existing", "rename", "replace mapping"],
+            ),
+        ] {
+            let mut f = Fake {
+                hit,
+                existing,
+                calls: vec![],
+            };
+            assert_eq!(resolve(&mut f, p), Ok(expected));
+            assert_eq!(f.calls, calls);
         }
     }
 }
