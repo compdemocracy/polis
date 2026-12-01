@@ -3830,7 +3830,7 @@
         {
           "table": "delphi_jobs",
           "name": "delphi_jobs_kind_check",
-          "definition": "CHECK ((kind = ANY (ARRAY['full_pipeline'::text, 'embed'::text, 'snapshot'::text, 'umap'::text, 'cluster'::text, 'keywords'::text, 'topics'::text, 'topic_name'::text, 'narrative'::text, 'collective_statement'::text, 'visualize'::text, 'math_rebuild'::text, 'legacy_import'::text, 'legacy_queue_record'::text, 'derived'::text]))) NOT VALID"
+          "definition": "CHECK ((kind = ANY (ARRAY['full_pipeline'::text, 'embed'::text, 'snapshot'::text, 'umap'::text, 'cluster'::text, 'keywords'::text, 'topics'::text, 'topic_name'::text, 'narrative'::text, 'collective_statement'::text, 'visualize'::text, 'math_rebuild'::text, 'legacy_import'::text, 'legacy_queue_record'::text, 'derived'::text, 'math_compute'::text]))) NOT VALID"
         },
         {
           "table": "delphi_jobs",
@@ -5389,6 +5389,704 @@
           "table": "math_exportstatus",
           "name": "math_exportstatus_zid_math_env_key",
           "definition": "UNIQUE (zid, math_env)"
+        }
+      ]
+    },
+    {
+      "table": "math_job_admissions",
+      "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:515",
+      "columns": [
+        {
+          "table": "math_job_admissions",
+          "name": "env",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:516"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:516"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "zid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:516"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "root_job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:516"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "source_id",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 5,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:517"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "previous_job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 6,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:517"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "created_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 7,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:518"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_job_id_key",
+          "definition": "CREATE UNIQUE INDEX math_job_admissions_env_root_job_id_job_id_key ON public.math_job_admissions USING btree (env, root_job_id, job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_previous_job_id_key",
+          "definition": "CREATE UNIQUE INDEX math_job_admissions_env_root_job_id_previous_job_id_key ON public.math_job_admissions USING btree (env, root_job_id, previous_job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_source_id_key",
+          "definition": "CREATE UNIQUE INDEX math_job_admissions_env_root_job_id_source_id_key ON public.math_job_admissions USING btree (env, root_job_id, source_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_pkey",
+          "definition": "CREATE UNIQUE INDEX math_job_admissions_pkey ON public.math_job_admissions USING btree (env, job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_previous",
+          "definition": "CREATE INDEX math_job_admissions_previous ON public.math_job_admissions USING btree (env, previous_job_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_check",
+          "definition": "CHECK ((previous_job_id IS DISTINCT FROM job_id))"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_check1",
+          "definition": "CHECK (((previous_job_id IS NULL) = (job_id = root_job_id)))"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_job_id_key",
+          "definition": "UNIQUE (env, root_job_id, job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_previous_job_id_key",
+          "definition": "UNIQUE (env, root_job_id, previous_job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_source_id_key",
+          "definition": "UNIQUE (env, root_job_id, source_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_root_job_id_zid_fkey",
+          "definition": "FOREIGN KEY (env, root_job_id, zid) REFERENCES math_job_chains(env, root_job_id, zid)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_env_zid_job_id_fkey",
+          "definition": "FOREIGN KEY (env, zid, job_id) REFERENCES delphi_jobs(env, zid, job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_pkey",
+          "definition": "PRIMARY KEY (env, job_id)"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_previous_fkey",
+          "definition": "FOREIGN KEY (env, root_job_id, previous_job_id) REFERENCES math_job_admissions(env, root_job_id, job_id) DEFERRABLE"
+        },
+        {
+          "table": "math_job_admissions",
+          "name": "math_job_admissions_source_id_check",
+          "definition": "CHECK (((length(source_id) >= 1) AND (length(source_id) <= 256)))"
+        }
+      ]
+    },
+    {
+      "table": "math_job_chains",
+      "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:499",
+      "columns": [
+        {
+          "table": "math_job_chains",
+          "name": "env",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:500"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "root_job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:500"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "zid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:500"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "kind",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:501"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "chain_key",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 5,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:502"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "state",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 6,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:503"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "state_reason",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 7,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:504"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "consecutive_failures",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": "0",
+          "ordinal": 8,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:505"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "last_failure_reason",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 9,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:506"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "refused_order_key",
+          "sql_type": "bigint",
+          "udt": "int8",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 10,
+          "definition_type": "bigint",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:507"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "refused_source_id",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 11,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:507"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "refused_reason",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 12,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:508"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "created_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 13,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:509"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "updated_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 14,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:509"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_env_root_job_id_zid_chain_key_key",
+          "definition": "CREATE UNIQUE INDEX math_job_chains_env_root_job_id_zid_chain_key_key ON public.math_job_chains USING btree (env, root_job_id, zid, chain_key)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_env_root_job_id_zid_key",
+          "definition": "CREATE UNIQUE INDEX math_job_chains_env_root_job_id_zid_key ON public.math_job_chains USING btree (env, root_job_id, zid)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_one_active",
+          "definition": "CREATE UNIQUE INDEX math_job_chains_one_active ON public.math_job_chains USING btree (env, zid, kind, chain_key) WHERE (state = 'active'::text)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_pkey",
+          "definition": "CREATE UNIQUE INDEX math_job_chains_pkey ON public.math_job_chains USING btree (env, root_job_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_chain_key_check",
+          "definition": "CHECK ((chain_key ~ '^[0-9a-f]{64}$'::text))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_check",
+          "definition": "CHECK ((((refused_order_key IS NULL) = (refused_source_id IS NULL)) AND ((refused_source_id IS NULL) = (refused_reason IS NULL))))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_consecutive_failures_check",
+          "definition": "CHECK ((consecutive_failures >= 0))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_env_check",
+          "definition": "CHECK ((env <> ''::text))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_env_root_job_id_zid_chain_key_key",
+          "definition": "UNIQUE (env, root_job_id, zid, chain_key)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_env_root_job_id_zid_key",
+          "definition": "UNIQUE (env, root_job_id, zid)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_env_zid_root_job_id_fkey",
+          "definition": "FOREIGN KEY (env, zid, root_job_id) REFERENCES delphi_jobs(env, zid, job_id)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_kind_check",
+          "definition": "CHECK ((kind ~ '^[a-z][a-z0-9_]{0,62}$'::text))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_last_failure_reason_check",
+          "definition": "CHECK (((length(last_failure_reason) >= 1) AND (length(last_failure_reason) <= 256)))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_pkey",
+          "definition": "PRIMARY KEY (env, root_job_id)"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_refused_reason_check",
+          "definition": "CHECK (((length(refused_reason) >= 1) AND (length(refused_reason) <= 256)))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_refused_source_id_check",
+          "definition": "CHECK (((length(refused_source_id) >= 1) AND (length(refused_source_id) <= 256)))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_state_check",
+          "definition": "CHECK ((state = ANY (ARRAY['active'::text, 'stopped'::text, 'superseded'::text])))"
+        },
+        {
+          "table": "math_job_chains",
+          "name": "math_job_chains_state_reason_check",
+          "definition": "CHECK (((length(state_reason) >= 1) AND (length(state_reason) <= 256)))"
+        }
+      ]
+    },
+    {
+      "table": "math_job_inputs",
+      "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:532",
+      "columns": [
+        {
+          "table": "math_job_inputs",
+          "name": "env",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:533"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "zid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:533"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "digest",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:534"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "body",
+          "sql_type": "bytea",
+          "udt": "bytea",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "bytea",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:534"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "created_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 5,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:535"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "math_job_inputs",
+          "name": "math_job_inputs_pkey",
+          "definition": "CREATE UNIQUE INDEX math_job_inputs_pkey ON public.math_job_inputs USING btree (env, zid, digest)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "math_job_inputs",
+          "name": "math_job_inputs_check",
+          "definition": "CHECK ((encode(sha256(body), 'hex'::text) = digest))"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "math_job_inputs_digest_check",
+          "definition": "CHECK ((digest ~ '^[0-9a-f]{64}$'::text))"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "math_job_inputs_env_check",
+          "definition": "CHECK ((env <> ''::text))"
+        },
+        {
+          "table": "math_job_inputs",
+          "name": "math_job_inputs_pkey",
+          "definition": "PRIMARY KEY (env, zid, digest)"
+        }
+      ]
+    },
+    {
+      "table": "math_job_results",
+      "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:538",
+      "columns": [
+        {
+          "table": "math_job_results",
+          "name": "env",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:539"
+        },
+        {
+          "table": "math_job_results",
+          "name": "job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:539"
+        },
+        {
+          "table": "math_job_results",
+          "name": "zid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:539"
+        },
+        {
+          "table": "math_job_results",
+          "name": "root_job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:539"
+        },
+        {
+          "table": "math_job_results",
+          "name": "chain_key",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 5,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:540"
+        },
+        {
+          "table": "math_job_results",
+          "name": "order_key",
+          "sql_type": "bigint",
+          "udt": "int8",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 6,
+          "definition_type": "bigint",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:540"
+        },
+        {
+          "table": "math_job_results",
+          "name": "code_digest",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 7,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:541"
+        },
+        {
+          "table": "math_job_results",
+          "name": "input_digest",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 8,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:542"
+        },
+        {
+          "table": "math_job_results",
+          "name": "output",
+          "sql_type": "bytea",
+          "udt": "bytea",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 9,
+          "definition_type": "bytea",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:543"
+        },
+        {
+          "table": "math_job_results",
+          "name": "output_sha256",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 10,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:543"
+        },
+        {
+          "table": "math_job_results",
+          "name": "facts",
+          "sql_type": "jsonb",
+          "udt": "jsonb",
+          "nullable": "NO",
+          "default": "'{}'::jsonb",
+          "ordinal": 11,
+          "definition_type": "jsonb",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:544"
+        },
+        {
+          "table": "math_job_results",
+          "name": "created_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 12,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000051_add_computed_jobs.sql:545"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_input",
+          "definition": "CREATE INDEX math_job_results_input ON public.math_job_results USING btree (env, zid, input_digest)"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_newest",
+          "definition": "CREATE INDEX math_job_results_newest ON public.math_job_results USING btree (env, chain_key, order_key DESC, job_id)"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_pkey",
+          "definition": "CREATE UNIQUE INDEX math_job_results_pkey ON public.math_job_results USING btree (env, job_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_check",
+          "definition": "CHECK ((encode(sha256(output), 'hex'::text) = output_sha256))"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_code_digest_check",
+          "definition": "CHECK ((code_digest ~ '^[0-9a-f]{40,64}$'::text))"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_env_root_job_id_job_id_fkey",
+          "definition": "FOREIGN KEY (env, root_job_id, job_id) REFERENCES math_job_admissions(env, root_job_id, job_id)"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_env_root_job_id_zid_chain_key_fkey",
+          "definition": "FOREIGN KEY (env, root_job_id, zid, chain_key) REFERENCES math_job_chains(env, root_job_id, zid, chain_key)"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_env_zid_input_digest_fkey",
+          "definition": "FOREIGN KEY (env, zid, input_digest) REFERENCES math_job_inputs(env, zid, digest)"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_facts_check",
+          "definition": "CHECK ((jsonb_typeof(facts) = 'object'::text))"
+        },
+        {
+          "table": "math_job_results",
+          "name": "math_job_results_pkey",
+          "definition": "PRIMARY KEY (env, job_id)"
         }
       ]
     },
@@ -9691,7 +10389,7 @@
         {
           "table": "polis_queue_jobs",
           "name": "polis_queue_jobs_stage_check",
-          "definition": "CHECK ((stage = ANY (ARRAY['noop'::text, 'delphi_full_pipeline'::text, 'delphi_narrative'::text, 'math_rebuild'::text, 'graph_embed'::text, 'graph_cluster'::text, 'graph_topics'::text, 'graph_narrative'::text, 'delphi_derived'::text]))) NOT VALID"
+          "definition": "CHECK ((stage = ANY (ARRAY['noop'::text, 'delphi_full_pipeline'::text, 'delphi_narrative'::text, 'math_rebuild'::text, 'graph_embed'::text, 'graph_cluster'::text, 'graph_topics'::text, 'graph_narrative'::text, 'delphi_derived'::text, 'math_compute'::text]))) NOT VALID"
         },
         {
           "table": "polis_queue_jobs",
@@ -9706,7 +10404,7 @@
         {
           "table": "polis_queue_jobs",
           "name": "polis_queue_jobs_worker_class_check",
-          "definition": "CHECK ((worker_class = ANY (ARRAY['noop'::text, 'delphi'::text, 'large'::text, 'derived'::text]))) NOT VALID"
+          "definition": "CHECK ((worker_class = ANY (ARRAY['noop'::text, 'delphi'::text, 'large'::text, 'derived'::text, 'math_compute'::text]))) NOT VALID"
         },
         {
           "table": "polis_queue_jobs",
@@ -9717,6 +10415,11 @@
           "table": "polis_queue_jobs",
           "name": "pq_stage_large",
           "definition": "CHECK ((((stage = 'math_rebuild'::text) AND (worker_class = 'large'::text)) OR ((stage = 'graph_cluster'::text) AND (worker_class = ANY (ARRAY['delphi'::text, 'large'::text]))) OR ((stage <> ALL (ARRAY['math_rebuild'::text, 'graph_cluster'::text])) AND (worker_class <> 'large'::text))))"
+        },
+        {
+          "table": "polis_queue_jobs",
+          "name": "pq_stage_math_compute",
+          "definition": "CHECK (((stage = 'math_compute'::text) = (worker_class = 'math_compute'::text))) NOT VALID"
         },
         {
           "table": "polis_queue_jobs",
@@ -12926,6 +13629,10 @@
     {
       "path": "server/postgres/migrations/000050_add_derived_jobs.sql",
       "sha256": "928d74e15c3f6ff48296b5bc0afd2d6581eab381691d8a71447dd74b2ec5f9e5"
+    },
+    {
+      "path": "server/postgres/migrations/000051_add_computed_jobs.sql",
+      "sha256": "a2dfc9208c10e1799098c8237c4760f606c9bc672937cf3bcca5c28603ec9c48"
     }
   ]
 }
