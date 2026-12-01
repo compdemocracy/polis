@@ -67,8 +67,9 @@ location @polis_api_vote_write {
 }
 
 # Node takes a vote back only when polis-api said so (it marks every hand-back
-# X-Polis-Vote-Dispatch: not-started, and hands back only before the write has
-# begun: once a first vote's COMMIT is claimed, a vote it cannot confirm is
+# X-Polis-Vote-Dispatch: not-started, and hands back only a vote with nothing
+# stored: before the write has begun, or a first vote whose claimed COMMIT
+# the database reports aborted; a claimed COMMIT it cannot tell about is
 # answered with Node's error for a failed write, 500, never handed back), or
 # no byte of the request reached
 # polis-api (no such host, connection refused, connect timeout). Any other

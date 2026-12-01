@@ -2298,12 +2298,13 @@ enum InTransaction {
 /// request answers from the worker's outcome (`FirstVoteOutcome`): until
 /// `FIRST_CONTACT_WAIT`, the task's full reply for a commit, and the degraded
 /// 200 from the person when that reply does not come. Once the worker has
-/// claimed its COMMIT the write has begun, and the vote is never handed back:
-/// a COMMIT the second look finds aborted, or cannot tell about inside the
-/// reply window (`look_until`), is Node's error for a failed write (500
-/// `polis_err_vote`, `FAILED_WRITE`), counted on /health. Only a vote with
-/// nothing written, or one the request abandons before the worker claims its
-/// COMMIT, is handed back marked. Past the wait with no outcome, it hands the
+/// claimed its COMMIT the write has begun: a COMMIT the second look cannot
+/// tell about inside the reply window (`look_until`) is Node's error for a
+/// failed write (500 `polis_err_vote`, `FAILED_WRITE`), never handed back;
+/// one the database reports aborted stored nothing, and is handed back
+/// marked, for Node to store once while Node exists; both are counted on
+/// /health. A vote with nothing written, or one the request abandons before
+/// the worker claims its COMMIT, is handed back marked too. Past the wait with no outcome, it hands the
 /// vote back only if it abandons it before the claim; otherwise it waits for
 /// the worker's outcome and answers from it.
 #[allow(clippy::too_many_arguments)]
@@ -2398,7 +2399,8 @@ async fn serve_first_contact(
 
 /// The request's answer from a first vote's outcome, which it takes, and
 /// counts unless it is already counted: a commit is the degraded 200 with the
-/// person's token (signed here when the task has not); anything else is
+/// person's token (signed here when the task has not); a claimed COMMIT the
+/// database reports aborted is the marked hand-back; anything else is
 /// `not_written`: the marked hand-back when the worker never claimed its
 /// COMMIT, Node's answer to a failed vote write when it did.
 async fn answer_first_vote(
@@ -2415,8 +2417,13 @@ async fn answer_first_vote(
     if counts {
         outcome.count(&settled);
     }
-    let Settled::Committed { person, .. } = settled else {
-        return not_written(req, res, outcome.committing());
+    let person = match settled {
+        Settled::Committed { person, .. } => person,
+        // Claimed, and the database reports the COMMIT aborted: nothing was
+        // stored, so the vote is handed back, marked, and Node stores it once
+        // while Node exists. Counted as aborted above.
+        Settled::RolledBack(FIRST_CONTACT_COMMIT_ABORTED) => return route::bad_gateway(),
+        _ => return not_written(req, res, outcome.committing()),
     };
     let auth = match person.auth {
         Some(auth) => Some(auth),
@@ -2428,13 +2435,15 @@ async fn answer_first_vote(
 }
 
 /// The answer to a first vote that was not stored, or whose COMMIT's outcome
-/// cannot be told. Before the worker claimed its COMMIT nothing has begun:
-/// the vote is handed back, marked, and nginx gives it to Node. Once the
-/// worker claimed it, the write has begun and is never handed to Node (a
-/// hand-back then could store the person and the vote twice): the answer is
-/// Node's to a vote it failed to write, `handle_POST_votes`'s 500
-/// `polis_err_vote`, unmarked, and the outcome is counted on `/health`
-/// (`firstContactCommitAborted`, `firstContactCommitUnresolved`,
+/// cannot be told, other than a claimed COMMIT the database reports aborted
+/// (`answer_first_vote` hands that back, counted as
+/// `firstContactCommitAborted`). Before the worker claimed its COMMIT nothing
+/// has begun: the vote is handed back, marked, and nginx gives it to Node.
+/// Once the worker claimed it and the outcome cannot be told, the write is
+/// never handed to Node (a hand-back then could store the person and the vote
+/// twice): the answer is Node's to a vote it failed to write,
+/// `handle_POST_votes`'s 500 `polis_err_vote`, unmarked, and the outcome is
+/// counted on `/health` (`firstContactCommitUnresolved`,
 /// `firstContactCommitUnknown`).
 fn not_written(req: &Request, res: Res, claimed: bool) -> Outgoing {
     if claimed {
@@ -2818,8 +2827,9 @@ const FIRST_CONTACT_COMMIT_UNKNOWN: &str = "first_contact_commit_unknown";
 /// request abandoned the vote, and the worker rolls back whenever it gets
 /// there. Nothing was written, or ever will be.
 const FIRST_CONTACT_ABANDONED: &str = "first_contact_abandoned";
-/// A lost acknowledgement whose transaction the second look found aborted:
-/// nothing was written.
+/// A claimed COMMIT whose transaction the second look found aborted: nothing
+/// was written, and the vote is handed back, marked, for Node to store once
+/// while Node exists. Counted as `firstContactCommitAborted`.
 const FIRST_CONTACT_COMMIT_ABORTED: &str = "first_contact_commit_aborted";
 
 /// The least time the second look has: the bounds test counts it after the
@@ -3691,9 +3701,10 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
 }
 
 /// A future gateway can distinguish explicit pre-dispatch hand-back from its
-/// own transport 502. Never emit this marker after dispatch begins: a first
-/// vote whose worker claimed its COMMIT is answered by Rust whatever became
-/// of it (`not_written`).
+/// own transport 502. Never emit this marker for a vote that may be stored: a
+/// first vote whose worker claimed its COMMIT is answered by Rust
+/// (`not_written`) unless the database reports that COMMIT aborted, when
+/// nothing was stored and the vote is handed back (`answer_first_vote`).
 pub(crate) fn mark_handback(out: &mut Outgoing) {
     out.headers
         .push(("X-Polis-Vote-Dispatch".into(), "not-started".into()));

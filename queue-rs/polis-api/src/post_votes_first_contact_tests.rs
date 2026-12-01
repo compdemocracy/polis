@@ -1679,7 +1679,7 @@ fn every_state_of_a_first_vote_writes_its_person_and_vote_together_or_neither() 
             "the COMMIT refused: the second look finds it aborted",
             None,
             on(9),
-            Answer::Failed,
+            Answer::HandedBack,
             false,
             Counted::Aborted,
         ),
@@ -2625,8 +2625,8 @@ fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 5] {
 /// counted as confirmed and never handed back; the look takes one connection
 /// of its own pool and none of the members' admission pool, the append pool,
 /// the first contact's pool or the identity read pool (admission's only). Not landed (refused at COMMIT, or the session ended
-/// during it): Node's error for a failed write (500 `polis_err_vote`),
-/// unmarked, with nothing written and no token, counted as aborted.
+/// during it): nothing written and no token; handed back, marked, for Node
+/// to store once while Node exists, and counted as aborted.
 #[test]
 fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() {
     let stage = stage("first_contact_second_look");
@@ -2685,7 +2685,7 @@ fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() 
     );
 
     // Not landed: refused at COMMIT, and the session ended during COMMIT.
-    // The write had begun: Node's error, never a hand-back.
+    // Nothing was stored: handed back, marked, for Node to store once.
     for (state, tid) in [
         ("refused at COMMIT", 9),
         ("the session ended during COMMIT", 10),
@@ -2693,7 +2693,8 @@ fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() 
         let before = person_and_vote(&stage);
         let aborted = Counted::Aborted.read();
         let (out, reply, _) = first_vote_with(&rt, &app, on(tid), None);
-        assert_eq!(answer_of(&out, &reply), Answer::Failed, "{state}");
+        assert_eq!(answer_of(&out, &reply), Answer::HandedBack, "{state}");
+        assert!(marked_for_node(&out), "{state}: marked for Node");
         assert!(!reply.contains("token"), "{state}: no token");
         assert_eq!(person_and_vote(&stage), after(before, false), "{state}");
         assert!(
@@ -2814,7 +2815,8 @@ enum Heard {
     /// The request is gone: nobody is told.
     Nothing,
     /// 500, unmarked, Node's `polis_err_vote`, no token: a claimed write
-    /// whose COMMIT aborted or cannot be told, never handed to Node.
+    /// whose COMMIT cannot be told, never handed to Node. (One the database
+    /// reports aborted is `Marked`.)
     Failed,
     /// Anything else: always a failure of the row.
     Other(u16, bool),
@@ -3296,7 +3298,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             name: "3. the worker claims: the transaction's id read fails after the claim",
             drive: the_transaction_id_read_fails_after_the_claim,
             both: neither,
-            heard: Heard::Failed,
+            heard: Heard::Marked,
             counted: &["aborted"],
             accepted: false,
         },
@@ -3328,7 +3330,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             name: "7. the worker claims: COMMIT refused, the look finds it aborted",
             drive: commit_refused_found_aborted,
             both: neither,
-            heard: Heard::Failed,
+            heard: Heard::Marked,
             counted: &["aborted"],
             accepted: false,
         },
@@ -3336,7 +3338,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             name: "7b. the worker claims: the session ended during COMMIT, the look finds it aborted",
             drive: session_ended_during_commit_found_aborted,
             both: neither,
-            heard: Heard::Failed,
+            heard: Heard::Marked,
             counted: &["aborted"],
             accepted: false,
         },
