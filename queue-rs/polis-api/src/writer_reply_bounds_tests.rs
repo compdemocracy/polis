@@ -78,9 +78,10 @@ fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
     // A server that freezes after receiving COMMIT and later recovers may
     // still make it durable after polis-api has answered. polis-api has then
     // answered inside this bound either way (a 200 when the second look sees
-    // it committed; the marked 502 hand-back when it cannot tell), so nginx's
-    // own 504 does not happen on this path; what can follow is the unresolved
-    // hand-back to Node, which may store the person and the vote a second time.
+    // it committed; Node's 500 for a failed write when it cannot tell, never a
+    // hand-back, since the write had begun), so nginx's own 504 does not happen
+    // on this path. The second look asks until the end of this same bound
+    // (`post_votes::look_until`).
     let claimed_commit =
         post_votes::first_contact_limits().connection_bounds().io + post_votes::SECOND_LOOK_BOUND;
     vec![
