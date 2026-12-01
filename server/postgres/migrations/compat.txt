@@ -51,3 +51,4 @@
 000049_add_topic_map_document_family.sql additive
 000050_add_derived_jobs.sql additive
 000051_add_computed_jobs.sql additive
+000052_add_narrative_api_role_and_prompt_pack_family.sql additive
