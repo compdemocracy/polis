@@ -81,7 +81,7 @@ const MAX_CITATION: i64 = 2_147_483_647;
 // --- string rules ------------------------------------------------------------
 
 /// JavaScript's `length`: UTF-16 code units.
-fn js_length(value: &str) -> usize {
+pub(crate) fn js_length(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
@@ -708,7 +708,7 @@ impl NarrativeImport {
     }
 }
 
-fn compact_bytes<T: Serialize>(value: &T) -> usize {
+pub(crate) fn compact_bytes<T: Serialize>(value: &T) -> usize {
     wire::to_json(value).map_or(usize::MAX, |s| s.len())
 }
 
@@ -1314,7 +1314,7 @@ impl NarrativeImportReceipt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const CASES: &str =
@@ -1322,7 +1322,7 @@ mod tests {
     const SCHEMA: &str =
         include_str!("../../../server/__tests__/fixtures/narrative-import/schema.json");
 
-    fn cases() -> Value {
+    pub(crate) fn cases() -> Value {
         serde_json::from_str(CASES).expect("cases.json")
     }
 
@@ -1364,7 +1364,7 @@ mod tests {
     }
 
     /// A case's body as the bytes a client would send.
-    fn body(case: &Value, base: &Value) -> Vec<u8> {
+    pub(crate) fn body(case: &Value, base: &Value) -> Vec<u8> {
         if let Some(raw) = case.get("raw") {
             return raw.as_str().unwrap().as_bytes().to_vec();
         }
@@ -1388,7 +1388,10 @@ mod tests {
         serde_json::to_vec(&body).unwrap()
     }
 
-    fn named<'a>(c: &'a Value, list: &str) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    pub(crate) fn named<'a>(
+        c: &'a Value,
+        list: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a Value)> {
         c[list]
             .as_array()
             .unwrap()

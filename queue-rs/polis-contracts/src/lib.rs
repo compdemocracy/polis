@@ -15,6 +15,7 @@ pub mod delphi_input_bundle;
 pub mod delphi_input_bundle_schema;
 pub mod delphi_job_result;
 pub mod delphi_logs;
+pub mod delphi_narrative_check;
 pub mod delphi_narrative_exchange;
 pub mod delphi_provenance;
 pub mod delphi_read;
