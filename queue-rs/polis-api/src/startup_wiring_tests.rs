@@ -218,14 +218,42 @@ fn configured_pools_keep_next_statement_separate() {
              THEN CREATE ROLE polis_narrative_api NOLOGIN; END IF; END $$",
         )
         .unwrap();
+    // The role is set as the connection starts, by a role option in the
+    // routes' URL. The Postgres client decodes a query value by percent
+    // decoding only, never `+` as a space, so the two options are joined by
+    // %20: form encoding's `+` would reach the server inside the search path
+    // and the role would never be set.
+    let narrative_options = format!(
+        "-csearch_path={} -crole={}",
+        fixture.schema,
+        crate::delphi_narrative_routes::ROLE
+    );
+    let encoded = url::form_urlencoded::byte_serialize(narrative_options.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
     let mut narrative_url = url::Url::parse(&database).unwrap();
-    narrative_url.query_pairs_mut().append_pair(
-        "options",
-        &format!(
-            "-csearch_path={} -crole={}",
-            fixture.schema,
-            crate::delphi_narrative_routes::ROLE
+    let query = match narrative_url.query().filter(|q| !q.is_empty()) {
+        Some(q) => format!("{q}&options={encoded}"),
+        None => format!("options={encoded}"),
+    };
+    narrative_url.set_query(Some(&query));
+    // The login the process is given for the routes acts as their role, in
+    // the fixture's schema, before the process starts: what the startup check
+    // reads is what this URL gives.
+    let session = Client::connect(narrative_url.as_str(), NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT current_user::text, current_setting('search_path')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (session.get::<_, String>(0), session.get::<_, String>(1)),
+        (
+            crate::delphi_narrative_routes::ROLE.to_owned(),
+            fixture.schema.clone()
         ),
+        "the routes' URL must give its login the role and the fixture's schema"
     );
     let mut url = url::Url::parse(&database).unwrap();
     url.query_pairs_mut()
