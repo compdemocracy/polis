@@ -1156,13 +1156,16 @@ fn no_argument_takes_query_text() {
     .unwrap();
     assert_eq!(
         ok,
-        Command::Run(RunArgs {
-            log_group: "server-log-group".into(),
-            db_instance: "db-1".into(),
-            load_balancer: "app/lb/1".into(),
-            timeout_s: 900,
-            ..run_args()
-        })
+        Command::Run(
+            RunArgs {
+                log_group: "server-log-group".into(),
+                db_instance: "db-1".into(),
+                load_balancer: "app/lb/1".into(),
+                timeout_s: 900,
+                ..run_args()
+            },
+            Default::default()
+        )
     );
     assert_eq!(
         parse("queries").unwrap(),
@@ -2153,7 +2156,7 @@ fn last_days_reads_whole_days_up_to_the_latest_settled_midnight() {
         )
     };
     let window = |args: &str, now: &str| match parse(args, now).unwrap() {
-        Command::Run(run) => run.window,
+        Command::Run(run, _) => run.window,
         other => panic!("{other:?}"),
     };
     assert_eq!(

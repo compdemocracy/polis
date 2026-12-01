@@ -5,6 +5,7 @@
 //! route table (no query text is accepted from anywhere), reads the stop
 //! rule's CloudWatch metrics, and writes nothing. See README.md.
 mod aws;
+mod daily;
 mod query;
 mod report;
 mod report_comments;
@@ -36,6 +37,7 @@ const USAGE: &str = "usage:
   polis-shadow run --route votes|comments (--from <UTC time> --to <UTC time> | --last-days <N>)
                    --log-group <name> --db-instance <id> --load-balancer <app/name/id>
                    [--aws <program>] [--timeout-s <seconds>]
+                   [--report-dir <dir>] [--summary-log <file>]
   polis-shadow report --route votes|comments --results <directory>
                    [--from <UTC time> --to <UTC time>]
 Exit: 0 pass, 1 stop, 2 too little evidence (or not evaluated), 3 error,
@@ -116,7 +118,7 @@ pub enum Command {
     Queries {
         route: &'static str,
     },
-    Run(RunArgs),
+    Run(RunArgs, daily::Outputs),
     Report {
         route: &'static str,
         results: PathBuf,
@@ -160,6 +162,8 @@ pub fn parse_args_at(args: impl IntoIterator<Item = String>, now_s: i64) -> Resu
         "--timeout-s",
         "--results",
         "--last-days",
+        "--report-dir",
+        "--summary-log",
     ];
     while let Some(arg) = args.next() {
         let value = if valued.contains(&arg.as_str()) {
@@ -187,6 +191,8 @@ pub fn parse_args_at(args: impl IntoIterator<Item = String>, now_s: i64) -> Resu
             "--load-balancer",
             "--aws",
             "--timeout-s",
+            "--report-dir",
+            "--summary-log",
         ],
         "report" => &["--route", "--results", "--from", "--to"],
         _ => bail!("unknown command {command}\n{USAGE}"),
@@ -238,6 +244,19 @@ pub fn parse_args_at(args: impl IntoIterator<Item = String>, now_s: i64) -> Resu
                 }
                 None => window(&mut take, true)?,
             };
+            let mut path = |name: &str| -> Result<Option<PathBuf>> {
+                match take(name) {
+                    Some(p) => {
+                        ensure!(!p.is_empty(), "{name} takes a path");
+                        Ok(Some(PathBuf::from(p)))
+                    }
+                    None => Ok(None),
+                }
+            };
+            let outputs = daily::Outputs {
+                report_dir: path("--report-dir")?,
+                summary_log: path("--summary-log")?,
+            };
             let mut need = |name: &str| -> Result<String> {
                 resource(
                     name,
@@ -252,15 +271,18 @@ pub fn parse_args_at(args: impl IntoIterator<Item = String>, now_s: i64) -> Resu
                 Some(t) => t.parse::<u64>().context("--timeout-s takes seconds")?,
                 None => 900,
             };
-            Ok(Command::Run(RunArgs {
-                route,
-                window,
-                log_group,
-                db_instance,
-                load_balancer,
-                aws,
-                timeout_s,
-            }))
+            Ok(Command::Run(
+                RunArgs {
+                    route,
+                    window,
+                    log_group,
+                    db_instance,
+                    load_balancer,
+                    aws,
+                    timeout_s,
+                },
+                outputs,
+            ))
         }
         _ => {
             let results = PathBuf::from(take("--results").context("report needs --results")?);
@@ -598,13 +620,22 @@ fn real_main() -> Result<i32> {
             }
             Ok(0)
         }
-        Command::Run(args) => {
+        Command::Run(args, outputs) => {
             let cli = aws::Cli {
                 program: args.aws.clone(),
             };
-            let report = run(&cli, &args, now_s()?, &mut std::io::stderr())?;
-            write!(stdout, "{}", report.text)?;
-            Ok(report.verdict.exit_code())
+            let now = now_s()?;
+            let mut stderr = std::io::stderr();
+            let outcome = run(&cli, &args, now, &mut stderr);
+            daily::finish(
+                args.route,
+                args.window,
+                &outputs,
+                now_s()?,
+                outcome,
+                &mut stdout,
+                &mut stderr,
+            )
         }
         Command::Report {
             route,

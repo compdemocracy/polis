@@ -126,6 +126,27 @@ date arithmetic of its own. Run at 00:20Z it reads the N days up to that
 day's midnight; run before 00:05:10Z, the N days up to the midnight before.
 N is at most 8 for votes and 92 for comments.
 
+For a timer, two more options. `--report-dir <dir>` writes the report to
+`<dir>/<window end date>-<route>.txt` (the directory is made if it is
+missing, and the file is written beside itself and renamed, so a reader never
+sees half of it) instead of standard output; a run of `--last-days 7` at
+00:20Z on 2 December writes `2026-12-02-votes.txt`. `--summary-log <file>`
+appends one line for the run:
+
+```text
+2026-12-02T00:21:07Z votes OK exit=0 window=2026-11-25T00:00:00Z..2026-12-02T00:00:00Z | status agreement: pass, 99.98 % (6002 / 6003); ... | node_vote: pass, ... | admitted share: reported, 99.93 % (6003 of 6007)
+```
+
+that is, when the run ended, the route, a verdict word (`OK` for pass,
+`EXAMINE`, `TOO-LITTLE`, `STOP`, or `ERROR` when the run failed), the
+exit status and the window, then the criteria read first, each with its mark
+and value as the report prints them: status agreement, node_vote and the
+admitted share for votes; the admitted share, would serve, the stored comment
+and the author's vote for comments; and any other criterion that reads STOP
+or MISS. A run that fails writes its error to the report's file and to
+standard error, and its summary line carries no error text. Without either
+option `run` prints the report and fails as before.
+
 The window is at most eight days for votes. The join reads 60 seconds past
 each bound (a request's lines are written up to the shadow's readback retry
 apart) and counts only votes whose nginx line falls inside the window. One
