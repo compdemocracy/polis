@@ -24,8 +24,8 @@
     "minimum_rust_successes": 6,
     "commands": [],
     "expected_requests": 17,
-    "expected_node_handoffs": 8,
-    "scope": "Mapped OIDC plain reads and supported moderation reads use verified caller visibility. Report enrichment and unsupported identities remain Node handoffs; non-read methods stay on Node."
+    "expected_node_handoffs": 9,
+    "scope": "Mapped OIDC plain reads and supported moderation reads use verified caller visibility. Report enrichment and unsupported identities remain Node handoffs. The participant's comment POST reaches polis-api through postComments, whose writer is off in this fixture, and hands back to Node; it is the ninth handoff. Other non-read methods stay on Node."
   },
   "nextComment": {
     "path": "/api/v3/nextComment",
@@ -437,6 +437,15 @@
     "expected_node_handoffs": 2,
     "commands": ["vote", "vote important"],
     "scope": "The vote writer is off in this fixture, so each CLI vote POST reaches polis-api through the write selector and hands back before dispatch with its marked 502; nginx replays the whole body to Node, which records the vote. Only POST lines count here; no Rust write is claimed."
+  },
+  "postComments": {
+    "path": "/api/v3/comments",
+    "method": "POST",
+    "minimum_rust_successes": 0,
+    "expected_requests": 1,
+    "expected_node_handoffs": 1,
+    "commands": ["comment"],
+    "scope": "The comment writer is off in this fixture, so the participant's CLI comment POST reaches polis-api through the write selector and hands back before dispatch with its marked 502; nginx replays the whole body to Node, which records the comment. Seeds go to /api/v3/comments-bulk and are not counted here. Only POST lines count; no Rust write is claimed."
   },
   "delphiEntitlements": {
     "path": "/api/v3/delphi/entitlements",
