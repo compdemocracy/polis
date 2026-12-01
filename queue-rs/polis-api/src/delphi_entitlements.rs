@@ -114,7 +114,8 @@ impl Entitlements {
     }
 
     /// A lowered list limit, so a test can reach truncation with few rows.
-    #[cfg(test)]
+    /// Gated as its only users, the database tests, are.
+    #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn with_max_rows(mut self, max_rows: usize) -> Self {
         self.max_rows = max_rows;
         self
