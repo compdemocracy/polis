@@ -59,7 +59,7 @@ on a machine's disk.
   (`delphi/polismath/pca_kmeans_rep/repness.py`, `conv_repness`). The
   result is the engine's `repness_full`; `to_document` gives it with the
   served `repness` and `consensus` in the engine's key spellings. Every
-  sum in it is an integer count, so it equals the engine bit for bit. Invalid
+  sum in it is an integer count, so it equals the engine bit for bit (the engine as recorded on arm64: an x86 Python may order exactly tied consensus entries differently when five or fewer qualify, and that is the one named case). Invalid
   input (a group twice, a member with no row or in two groups, a cell that is
   not a vote, a moderated-out column not zeroed) is a typed error
   (`RepnessError`), never an empty list.

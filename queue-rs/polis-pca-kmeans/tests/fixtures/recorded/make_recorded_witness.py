@@ -140,7 +140,10 @@ def record_repness(conv, np, rep):
         'groups_unfolded': [{'id': int(g['id']), 'members': [int(m) for m in g['members']]}
                             for g in conv._unfolded_group_clusters()],
         'mod_out': sorted(int(t) for t in conv.mod_out_tids),
-        'consensus_evaluated': 'comment_repness' in r,
+        # Consensus is evaluated only when the per-comment statistics exist:
+        # absent on the "votes but no groups" path, empty on the "groups but no
+        # clustered vote" path (conv_repness returns its empty result there).
+        'consensus_evaluated': bool(r.get('comment_repness')),
         'printed': printed.getvalue().splitlines(),
         'group_order': [str(g) for g in (r.get('group_repness') or {}).keys()],
         'served': {'repness': val(d.get('repness'), np),

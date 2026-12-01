@@ -17,8 +17,10 @@
 //! **No floating-point sum.** Every sum here is an integer count. Every float
 //! is a short chain of IEEE operations on those counts, written in Python's
 //! order of evaluation, with the square root the only function beyond the
-//! four operations. So the same matrix and groups give the same bits as the
-//! engine, on every machine.
+//! four operations. So the same matrix and groups give the same bits on every
+//! machine. The engine they are certified against was recorded on arm64: an
+//! x86 Python may order exactly tied consensus entries differently when five
+//! or fewer qualify, and a difference only in that order is that named case.
 //!
 //! **The vote sign.** A cell is classified by exact equality with
 //! `VoteChoice::semantic_value` of agree, disagree and pass (polis-contracts'
@@ -31,7 +33,9 @@
 //! error, never an empty list: an empty group list and an empty consensus are
 //! both valid outputs and would hide a defect. (The engine catches errors in
 //! one group's selection, or in consensus, and writes an empty list; that is
-//! not ported.)
+//! not ported.) A job must unfold the groups from one k-means output (its
+//! group and base clusters, through `unfold_groups`) and pass the fold's own
+//! moderated-out set; given anything else, these errors are the right answer.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};

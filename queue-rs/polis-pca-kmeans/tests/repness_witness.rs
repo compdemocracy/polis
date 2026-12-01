@@ -20,7 +20,13 @@
 //!    row order) must be Python's, and nothing may have been printed (the
 //!    engine's caught-error path never fired).
 //!
-//! Not recorded, so not tested here: the public battery's vw uniform 8 cuts
+//! Each recording's export is the one included here: its SHA-256 must equal
+//! the recording's `votes_csv_sha256`.
+//!
+//! Not recorded, so not tested here: the two empty shapes, no groups at all
+//! and groups with no clustered vote (no recording has an update of either
+//! shape; they are covered by the unit tests in `src/repness/tests.rs` only).
+//! Nor the public battery's vw uniform 8 cuts
 //! with a restart after update 4. A faithful reload needs the full vote
 //! history replayed, which the recorder does not do; that entry is covered
 //! by the certification harness once `math-chain` emits these fields.
@@ -33,7 +39,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use polis_pca_kmeans::kmeans::{BaseCluster, Cluster, GroupCluster};
 use polis_pca_kmeans::repness::{Group, Repness, consensus_stats, repness, unfold_groups};
-use polis_pca_kmeans::{Matrix, Order, Pid, Tid, Vote, VoteChoice, fold};
+use polis_pca_kmeans::votes::SOURCE_AGREE_EXPORT;
+use polis_pca_kmeans::{Matrix, Order, Pid, Tid, Vote, fold};
 use serde_json::Value;
 use support::recorded::{arr, engine_moderated_out, export_votes, int};
 
@@ -296,10 +303,14 @@ fn certify(name: &str) -> (Tally, Vec<(Matrix, Repness, BTreeSet<Tid>)>) {
             &order_of_groups,
             &python_order,
         );
+        // Consensus is evaluated when the per-comment statistics exist: not on
+        // the no-groups shape (no comment_repness) nor on the groups-with-no-
+        // clustered-vote shape (comment_repness empty).
+        let evaluated = rep["consensus_evaluated"].as_bool().unwrap();
         tally.check(
             &format!("{at}: consensus evaluated"),
-            &out.comment_repness.is_some(),
-            &rep["consensus_evaluated"].as_bool().unwrap(),
+            &out.comment_repness.as_ref().is_some_and(|c| !c.is_empty()),
+            &evaluated,
         );
 
         // 3. The consensus candidates, and nothing printed.
@@ -338,7 +349,7 @@ fn certify(name: &str) -> (Tally, Vec<(Matrix, Repness, BTreeSet<Tid>)>) {
             tally.check(
                 &format!("{at}: {side} Python's list is the rule"),
                 &cand["served_matches_rule"].as_bool(),
-                &Some(true),
+                &evaluated.then_some(true),
             );
         }
         tally.check(&format!("{at}: printed"), &arr(&rep["printed"]).len(), &0);
@@ -461,33 +472,170 @@ fn consensus_ties_of_both_shapes_keep_pythons_order() {
     assert!(straddling >= 1);
 }
 
+/// A recording's export as written: (timestamp, voter, comment, the raw
+/// `vote` cell), in time order (stable, as `export_votes` orders them). No
+/// decoding: the sign self-check reads the cell as the export wrote it.
+fn raw_export(source: Source) -> Vec<(i64, Pid, Tid, i32)> {
+    let csv = match source {
+        Source::Vw => VW_VOTES,
+        Source::Biodiversity => BIODIVERSITY_VOTES,
+    };
+    let mut lines = csv.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let at = |name: &str| header.iter().position(|h| *h == name).unwrap();
+    let (time, pid, tid, cell) = (
+        at("timestamp"),
+        at("voter-id"),
+        at("comment-id"),
+        at("vote"),
+    );
+    let mut rows: Vec<(i64, Pid, Tid, i32)> = lines
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let cells: Vec<&str> = line.split(',').collect();
+            (
+                cells[time].parse().unwrap(),
+                Pid(cells[pid].parse().unwrap()),
+                Tid(cells[tid].parse().unwrap()),
+                cells[cell].parse().unwrap(),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|r| r.0);
+    rows
+}
+
+/// SHA-256 (FIPS 180-4), written out so the test needs no new dependency;
+/// checked against the standard vectors in `sha256_is_sha256`.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for (k, wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(*k)
+                .wrapping_add(*wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+#[test]
+fn sha256_is_sha256() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+/// Each recording was made from the export this test includes: the SHA-256
+/// of the included CSV equals the recording's `votes_csv_sha256`.
+#[test]
+fn the_included_exports_are_the_recorded_ones() {
+    for (name, source, text) in RECORDINGS {
+        let doc: Value = serde_json::from_str(text).unwrap();
+        let csv = match source {
+            Source::Vw => VW_VOTES,
+            Source::Biodiversity => BIODIVERSITY_VOTES,
+        };
+        assert_eq!(
+            sha256_hex(csv.as_bytes()),
+            doc["votes_csv_sha256"].as_str().unwrap(),
+            "{name}: the included export is not the one recorded"
+        );
+    }
+}
+
 /// The sign self-check: at every update of vw, vw with moderation and
 /// biodiversity, the comment with the most agrees among those not moderated
-/// out, counted straight from the export (each participant's last vote up to
-/// the cut, decoded by the contracts' typed choice), must have the same
-/// agrees AND disagrees in Rust's consensus statistics. A flip swaps the two.
+/// out, counted from the export's raw `vote` column against the export's
+/// declared agree value (`SOURCE_AGREE_EXPORT`, parsed; nothing decoded, so
+/// the expectation shares nothing with the fold's input path), must have the
+/// same agrees AND disagrees in Rust's consensus statistics. A flip in the
+/// decoder or the fold swaps the two.
 #[test]
 fn sign_self_check_the_most_agreed_comment_reads_as_agreed() {
+    let agree: i32 = SOURCE_AGREE_EXPORT.parse().unwrap();
     for name in ["vw-10", "vw-moderation-5", "biodiversity-6"] {
         let (source, doc) = recording(name);
-        let votes = votes(source);
+        let rows = raw_export(source);
         let (_, updates) = certify(name);
         for (t, ((matrix, _, mod_out), tick)) in updates.iter().zip(arr(&doc["ticks"])).enumerate()
         {
-            let prefix = &votes[..int(&tick["n_votes_so_far"]) as usize];
-            // The last vote of each participant on each comment (votes are in
-            // time order; a later one at the same time wins).
-            let mut last: BTreeMap<(Pid, Tid), VoteChoice> = BTreeMap::new();
-            for v in prefix {
-                last.insert((v.pid, v.tid), v.choice);
+            let prefix = &rows[..int(&tick["n_votes_so_far"]) as usize];
+            // The last raw cell of each participant on each comment (rows are
+            // in time order; a later one at the same time wins).
+            let mut last: BTreeMap<(Pid, Tid), i32> = BTreeMap::new();
+            for (_, pid, tid, cell) in prefix {
+                last.insert((*pid, *tid), *cell);
             }
             let mut counts: BTreeMap<Tid, (u64, u64)> = BTreeMap::new();
-            for ((_, tid), choice) in &last {
+            for ((_, tid), cell) in &last {
                 let c = counts.entry(*tid).or_default();
-                match choice {
-                    VoteChoice::Agree => c.0 += 1,
-                    VoteChoice::Disagree => c.1 += 1,
-                    VoteChoice::Pass => {}
+                if *cell == agree {
+                    c.0 += 1;
+                } else if *cell != 0 {
+                    assert_eq!(cell.abs(), agree.abs(), "{name}: a cell that is not a vote");
+                    c.1 += 1;
                 }
             }
             let (tid, (agrees, disagrees)) = counts

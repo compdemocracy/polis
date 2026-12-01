@@ -54,8 +54,12 @@ group_clusters, base_clusters, mod_out_effective and the rest):
                       every cell's bits, row-major (NaN for no vote)
   groups_unfolded     each group's participant ids, as conv_repness gets them
   mod_out             the moderated-out set conv_repness gets
-  consensus_evaluated whether consensus was evaluated (false on the engine's
-                      "votes but no groups" path)
+  consensus_evaluated whether consensus was evaluated, that is whether the
+                      engine's comment_repness is non-empty (false on its
+                      "votes but no groups" path, where it is absent, and on
+                      its "groups but no clustered vote" path, where it is
+                      empty); true in every recording, as no recording has
+                      an update of either shape
   printed             any line the engine printed (its caught-error messages
                       print here); empty in every recording
   group_order         the order of group_repness's keys
@@ -82,14 +86,18 @@ straddling the cap of five (updates 6 to 56). Every other recording has
 exact ties among more than five qualifying agree rows, several touching or
 straddling the cap; biodiversity also has them on the disagree side.
 
-Regenerate (from a checkout, with a venv of the pinned versions):
-  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I \
-    ../recorded/make_recorded_witness.py --delphi delphi \
-    --votes-csv <the export's votes.csv> --ticks 10 --repness --out vw-10.json
-  ... --ticks 5 --moderation '2:19,5;3:19;4:' --repness --out vw-moderation-5.json
-  ... (biodiversity) --ticks 6 --repness --out biodiversity-6.json
-  ... --cuts 585,1171,1756,2342,2927,3512,4098,4683 --repness --out battery-vw-uniform8.json
-  ... --cuts 130,520,1171,2081,3252,4683 --repness --out battery-vw-front-loaded6.json
-  ... --cuts 4683 --repness --out battery-vw-single-cut.json
-  ... --cuts 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56 --repness --out battery-vw-every-vote-56.json
-  ... (biodiversity) --cuts 3725,7450,11176,14901,18626,22352,26077,29802 --repness --out battery-biodiversity-uniform8.json
+Regenerate (from the repository root, in a venv of the pinned versions;
+every line pasted in the same shell, the last one checks the bytes):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  R=queue-rs/polis-pca-kmeans/tests/fixtures
+  VW=delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  BIO=delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --ticks 10 --repness --out $R/repness/vw-10.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --ticks 5 --moderation '2:19,5;3:19;4:' --repness --out $R/repness/vw-moderation-5.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $BIO --ticks 6 --repness --out $R/repness/biodiversity-6.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 585,1171,1756,2342,2927,3512,4098,4683 --repness --out $R/repness/battery-vw-uniform8.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 130,520,1171,2081,3252,4683 --repness --out $R/repness/battery-vw-front-loaded6.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 4683 --repness --out $R/repness/battery-vw-single-cut.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56 --repness --out $R/repness/battery-vw-every-vote-56.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $BIO --cuts 3725,7450,11176,14901,18626,22352,26077,29802 --repness --out $R/repness/battery-biodiversity-uniform8.json
+  (cd $R/repness && shasum -a 256 -c SHA256SUMS)
