@@ -35,10 +35,15 @@
 //!   pack, made from a topic run, and the narrative import, made from a pack.
 //!   Each is named by its key, the SHA-256 of a canonical object written out
 //!   by hand. Models, prompt versions and namers are data, never a closed
-//!   list, so a new model needs no migration and no code change. The
-//!   importing account is kept by [`StoredNarrativeImport`], whose only
-//!   writer is [`StoredNarrativeImport::to_stored_json`] (the value given to
-//!   the admission); no `Serialize` emits it.
+//!   list, so a new model needs no migration and no code change. Neither
+//!   specification holds the importing account: a specification is the
+//!   admission's `p_spec`, kept as the run's `config_effective.derived`,
+//!   which the run-record read (`GET /api/v3/delphi/run`) gives to the
+//!   conversation's moderators.
+//! - [`NarrativeImportReceipt`]: the importing account, in a private
+//!   receipt kept apart from the specification, as the collective exchange
+//!   keeps its importer. It has no `Serialize` and its `Debug` does not
+//!   print the account; where it is stored is decided with the schema.
 use crate::delphi_job_result::{
     ModelName, NarrativeClause, NarrativeDocument, NarrativeParagraph, NarrativeSentence, Tid,
 };
@@ -783,8 +788,13 @@ impl Admission {
 pub enum RefusalCode {
     /// No signed-in account.
     AuthRequired,
-    /// Not on the admin list, and not the owner with a Polis 2 permission.
-    NotPermitted,
+    /// Not the conversation's owner, and not on the admin list.
+    OwnerRequired,
+    /// The conversation's owner, without the Polis 2 permission. Its code is
+    /// not one the CLI knows, so the CLI does not replace this refusal with
+    /// its owner guidance ("sign in as the conversation owner"); it prints
+    /// the server's code and message.
+    PermissionRequired,
     /// No such report, or the report is another conversation's.
     ReportNotFound,
     /// No such section in the report's pack.
@@ -799,20 +809,29 @@ pub enum RefusalCode {
     BodyTooLarge,
     /// The body is not the import schema, or its results do not fit the pack.
     InvalidNarrative,
-    /// `export_id` or `input_digest` is not the sealed pack's.
-    InputMismatch,
+    /// `export_id` or `input_digest` is not the sealed pack's: the inputs
+    /// are stale, and the CLI's guidance is to export them again.
+    StaleInputs,
     /// The admission refused the pack as a source (missing, another env or
     /// conversation, not succeeded).
     SourceRefused,
     /// The import's key is held by a job with another specification.
     ImportConflict,
-    /// The route's pool or the queue could not answer.
-    Unavailable,
+    /// This exact narrative (the same pack, section, model and document) is
+    /// already imported, by another account. The key does not name the
+    /// account, so the admission finds the existing job and the receipt
+    /// names another importer ([`NarrativeImportReceipt::check_importer`]).
+    AlreadyImported,
+    /// The inputs route's pool or store could not answer.
+    InputsUnavailable,
+    /// The results route's pool or the queue could not confirm the import.
+    StorageUnavailable,
 }
 impl RefusalCode {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::AuthRequired,
-        Self::NotPermitted,
+        Self::OwnerRequired,
+        Self::PermissionRequired,
         Self::ReportNotFound,
         Self::SectionNotFound,
         Self::InputsNotReady,
@@ -820,34 +839,41 @@ impl RefusalCode {
         Self::SectionTooLarge,
         Self::BodyTooLarge,
         Self::InvalidNarrative,
-        Self::InputMismatch,
+        Self::StaleInputs,
         Self::SourceRefused,
         Self::ImportConflict,
-        Self::Unavailable,
+        Self::AlreadyImported,
+        Self::InputsUnavailable,
+        Self::StorageUnavailable,
     ];
     /// The HTTP status. Never 404.
     pub fn status(self) -> u16 {
         match self {
             Self::AuthRequired => 401,
-            Self::NotPermitted => 403,
+            Self::OwnerRequired | Self::PermissionRequired => 403,
             Self::BodyTooLarge => 413,
-            Self::ImportConflict => 409,
-            Self::Unavailable => 503,
+            Self::ImportConflict | Self::AlreadyImported => 409,
+            Self::InputsUnavailable | Self::StorageUnavailable => 503,
             Self::ReportNotFound
             | Self::SectionNotFound
             | Self::InputsNotReady
             | Self::InputsTooLarge
             | Self::SectionTooLarge
             | Self::InvalidNarrative
-            | Self::InputMismatch
+            | Self::StaleInputs
             | Self::SourceRefused => 422,
         }
     }
     /// The wire code, in the spelling of the collective exchange's codes.
+    /// Where the CLI already knows a code for the meaning
+    /// ([`crate::upstream`], its narrative list), that code is used, and the
+    /// CLI shows its own guidance for it. A code it does not know is printed
+    /// with the server's message under the CLI's status guidance.
     pub fn code(self) -> &'static str {
         match self {
             Self::AuthRequired => "AUTH_REQUIRED",
-            Self::NotPermitted => "OWNER_REQUIRED",
+            Self::OwnerRequired => "OWNER_REQUIRED",
+            Self::PermissionRequired => "NARRATIVE_NOT_PERMITTED",
             Self::ReportNotFound => "REPORT_NOT_FOUND",
             Self::SectionNotFound => "SECTION_NOT_FOUND",
             Self::InputsNotReady => "NARRATIVE_INPUTS_NOT_READY",
@@ -855,10 +881,12 @@ impl RefusalCode {
             Self::SectionTooLarge => "NARRATIVE_SECTION_TOO_LARGE",
             Self::BodyTooLarge => "NARRATIVE_TOO_LARGE",
             Self::InvalidNarrative => "INVALID_NARRATIVE",
-            Self::InputMismatch => "NARRATIVE_INPUT_MISMATCH",
+            Self::StaleInputs => "STALE_NARRATIVE_INPUTS",
             Self::SourceRefused => "NARRATIVE_SOURCE_REFUSED",
             Self::ImportConflict => "IMPORT_CONFLICT",
-            Self::Unavailable => "NARRATIVE_UNAVAILABLE",
+            Self::AlreadyImported => "NARRATIVE_ALREADY_IMPORTED",
+            Self::InputsUnavailable => "NARRATIVE_INPUTS_UNAVAILABLE",
+            Self::StorageUnavailable => "NARRATIVE_STORAGE_UNAVAILABLE",
         }
     }
 }
@@ -881,6 +909,20 @@ impl Refusal {
     }
     pub fn status(&self) -> u16 {
         self.code.status()
+    }
+    /// The owner of the conversation, without the Polis 2 permission.
+    pub fn permission_required() -> Self {
+        Self::new(
+            RefusalCode::PermissionRequired,
+            "You own this conversation, but this account does not have the Polis 2 permission that importing narratives needs. Nothing was imported.",
+        )
+    }
+    /// The identical narrative, already imported by another account.
+    pub fn already_imported() -> Self {
+        Self::new(
+            RefusalCode::AlreadyImported,
+            "This exact narrative is already imported: the same document and model, for the same export and section. Nothing was changed; view the existing narrative.",
+        )
     }
     /// A one-word refusal of `pd_derived_admit` about the source.
     pub fn from_admission_word(word: &str) -> Option<Self> {
@@ -1040,10 +1082,11 @@ pub struct PackSource {
     pub report_id: PublicId,
 }
 
-/// The narrative import's public specification: everything a reader may see
-/// of what the narrative was made from. Its key names the pack, the env, the
-/// section, the model and the document; the importing account is not in it
-/// (see [`StoredNarrativeImport`]).
+/// The narrative import's specification: what the narrative was made from.
+/// It is the admission's `p_spec`, and the run-record read gives it to the
+/// conversation's moderators, so it holds nothing private: the importing
+/// account is not in it, in any field (see [`NarrativeImportReceipt`]). Its
+/// key names the pack, the env, the section, the model and the document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NarrativeImportSpec {
     pub version: u32,
@@ -1103,7 +1146,7 @@ impl NarrativeImportSpec {
             || import.report_id != pack.source.report_id
         {
             return Err(Refusal::new(
-                RefusalCode::InputMismatch,
+                RefusalCode::InvalidNarrative,
                 "The import names another conversation or report than its inputs.",
             ));
         }
@@ -1222,51 +1265,51 @@ impl fmt::Debug for ImportingAccount {
     }
 }
 
-/// The key of the private field in the stored specification.
-const ACCOUNT_FIELD: &str = "account";
-
-/// The narrative import as the job stores it: the public specification and
-/// the importing account. It has no `Serialize`: the account is written
-/// only by [`Self::to_stored_json`], the value given to
-/// `pd_derived_admit`, and a reader is given [`Self::public`] alone.
+/// The private receipt of a narrative import: the account that imported the
+/// narrative whose specification has this key. It is kept apart from the
+/// specification, as the collective exchange keeps its importer in a private
+/// receipt: the specification is the admission's `p_spec`, which
+/// `pd_derived_admit` (migration 000050) keeps as the run's
+/// `config_effective.derived`, and the run-record read gives
+/// `config_effective` to the conversation's moderators. This type has no
+/// `Serialize` and its `Debug` does not print the account, so no public
+/// path can write it. Where it is stored is decided with the schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredNarrativeImport {
-    spec: NarrativeImportSpec,
+pub struct NarrativeImportReceipt {
+    import_key: Sha256Hex,
     account: ImportingAccount,
 }
-impl StoredNarrativeImport {
-    pub fn new(spec: NarrativeImportSpec, account: ImportingAccount) -> Self {
-        Self { spec, account }
+impl NarrativeImportReceipt {
+    /// The receipt of `spec`, imported by `account`.
+    pub fn new(spec: &NarrativeImportSpec, account: ImportingAccount) -> Self {
+        Self {
+            import_key: spec.key(),
+            account,
+        }
     }
-    pub fn public(&self) -> &NarrativeImportSpec {
-        &self.spec
+    /// A receipt read back from where it is stored.
+    pub fn from_parts(import_key: Sha256Hex, account: ImportingAccount) -> Self {
+        Self {
+            import_key,
+            account,
+        }
+    }
+    /// The key of the import's specification (and of its job).
+    pub fn import_key(&self) -> &Sha256Hex {
+        &self.import_key
     }
     pub fn account(&self) -> ImportingAccount {
         self.account
     }
-    /// The stored specification (`config_effective.derived`): the public
-    /// one with the account added. Never served.
-    pub fn to_stored_json(&self) -> Value {
-        let mut value = serde_json::to_value(&self.spec).expect("a specification is JSON");
-        value[ACCOUNT_FIELD] = json!({"uid": self.account.uid()});
-        value
-    }
-    /// Reads a stored specification; the account is required.
-    pub fn from_stored_json(value: &Value) -> Result<Self, Invalid> {
-        let mut value = value.clone();
-        let account = value
-            .as_object_mut()
-            .and_then(|m| m.remove(ACCOUNT_FIELD))
-            .ok_or_else(|| Invalid("a stored import names its account".to_owned()))?;
-        let uid = match account.as_object() {
-            Some(m) if m.len() == 1 => m.get("uid").and_then(Value::as_i64),
-            _ => None,
-        };
-        let account = uid
-            .and_then(ImportingAccount::new)
-            .ok_or_else(|| Invalid("account is {uid: a positive int4}".to_owned()))?;
-        let spec = serde_json::from_value(value).map_err(|e| Invalid(e.to_string()))?;
-        Ok(Self { spec, account })
+    /// An import whose specification the admission already holds: the
+    /// account that imported it is answered with the existing job; another
+    /// account is refused with [`RefusalCode::AlreadyImported`] (409).
+    pub fn check_importer(&self, account: ImportingAccount) -> Result<(), Refusal> {
+        if account == self.account {
+            Ok(())
+        } else {
+            Err(Refusal::already_imported())
+        }
     }
 }
 
@@ -1654,7 +1697,7 @@ mod tests {
         }
         assert_eq!(RefusalCode::ReportNotFound.status(), 422);
         assert_eq!(RefusalCode::SectionNotFound.status(), 422);
-        assert_eq!(RefusalCode::InputMismatch.status(), 422);
+        assert_eq!(RefusalCode::StaleInputs.status(), 422);
         assert_eq!(RefusalCode::ImportConflict.status(), 409);
         for word in [
             "source_missing",
@@ -1856,36 +1899,60 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             (refused.status(), refused.code),
-            (422, RefusalCode::InputMismatch)
+            (422, RefusalCode::InvalidNarrative)
         );
     }
 
+    /// Every key and every value in a JSON value, as text.
+    fn every_key_and_value(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    out.push(k.clone());
+                    every_key_and_value(x, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|x| every_key_and_value(x, out)),
+            other => out.push(other.to_string()),
+        }
+    }
+
     #[test]
-    fn the_importing_account_is_stored_and_never_serialized_publicly() {
-        let account = ImportingAccount::new(4242).unwrap();
-        let stored = StoredNarrativeImport::new(import_spec("m"), account);
-        let public = serde_json::to_string(stored.public()).unwrap();
+    fn the_serialized_specification_contains_no_account_field_or_value() {
+        let spec = import_spec("m");
+        let receipt = NarrativeImportReceipt::new(&spec, ImportingAccount::new(4242).unwrap());
+        let value = serde_json::to_value(&spec).unwrap();
+        let mut seen = Vec::new();
+        every_key_and_value(&value, &mut seen);
+        for item in &seen {
+            let item = item.to_ascii_lowercase();
+            assert!(
+                !item.contains("account")
+                    && !item.contains("uid")
+                    && !item.contains("imported_by")
+                    && !item.contains("4242"),
+                "{item}"
+            );
+        }
+        let text = serde_json::to_string(&spec).unwrap();
         assert!(
-            !public.contains("account") && !public.contains("4242"),
-            "{public}"
+            !text.contains("account") && !text.contains("4242"),
+            "{text}"
         );
-        let debug = format!("{stored:?}");
+        // The specification is the whole of what the admission stores; it
+        // reads back to itself, and one carrying an account is refused.
+        assert_eq!(
+            serde_json::from_value::<NarrativeImportSpec>(value.clone()).unwrap(),
+            spec
+        );
+        let mut with_account = value;
+        with_account["account"] = json!({"uid": 4242});
+        assert!(serde_json::from_value::<NarrativeImportSpec>(with_account).is_err());
+        // The receipt holds the account and never prints it.
+        assert_eq!(receipt.account().uid(), 4242);
+        assert_eq!(receipt.import_key(), &spec.key());
+        let debug = format!("{receipt:?}");
         assert!(!debug.contains("4242"), "{debug}");
-        let row = stored.to_stored_json();
-        assert_eq!(row["account"], json!({"uid": 4242}));
-        assert_eq!(row["key"], stored.public().key().as_str());
-        let back = StoredNarrativeImport::from_stored_json(&row).unwrap();
-        assert_eq!(back, stored);
-        assert_eq!(back.account().uid(), 4242);
-        // A stored row with its account removed is not a stored import, and
-        // a public specification with an account is refused.
-        let mut without = row.clone();
-        without.as_object_mut().unwrap().remove("account");
-        assert!(StoredNarrativeImport::from_stored_json(&without).is_err());
-        assert!(serde_json::from_value::<NarrativeImportSpec>(row.clone()).is_err());
-        let mut bad = row;
-        bad["account"] = json!({"uid": 0});
-        assert!(StoredNarrativeImport::from_stored_json(&bad).is_err());
         for uid in [0, -1, i64::from(i32::MAX) + 1] {
             assert!(ImportingAccount::new(uid).is_none());
         }
@@ -1895,14 +1962,26 @@ mod tests {
     #[test]
     fn the_import_key_names_pack_section_model_and_document_and_not_the_account() {
         let spec = import_spec("m");
+        let first = NarrativeImportReceipt::new(&spec, ImportingAccount::new(1).unwrap());
+        let second = NarrativeImportReceipt::new(&spec, ImportingAccount::new(2).unwrap());
+        assert_eq!(first.import_key(), second.import_key());
         assert_eq!(
-            StoredNarrativeImport::new(spec.clone(), ImportingAccount::new(1).unwrap())
-                .public()
-                .key(),
-            StoredNarrativeImport::new(spec.clone(), ImportingAccount::new(2).unwrap())
-                .public()
-                .key()
+            NarrativeImportReceipt::from_parts(spec.key(), ImportingAccount::new(1).unwrap()),
+            first
         );
+        // The same account again is the existing job; another account is
+        // told that this exact narrative is already imported.
+        assert!(first
+            .check_importer(ImportingAccount::new(1).unwrap())
+            .is_ok());
+        let refused = first
+            .check_importer(ImportingAccount::new(2).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            (refused.status(), refused.code),
+            (409, RefusalCode::AlreadyImported)
+        );
+        assert!(refused.message.contains("already imported"));
         assert_ne!(import_spec("n").key(), spec.key());
         let mut whole = spec.clone();
         whole.section = None;
@@ -1910,5 +1989,50 @@ mod tests {
         assert!(whole.key_object().contains("\"section\":null"));
         let object: Value = serde_json::from_str(&spec.key_object()).unwrap();
         assert_eq!(canonical_json(&object), spec.key_object());
+    }
+
+    /// The CLI (polis-client) replaces a refusal with its own guidance when
+    /// [`crate::upstream::code_from`] finds a code it knows in the body, and
+    /// otherwise answers by status and prints the server's code and message.
+    #[test]
+    fn the_cli_reads_each_refusal_code_as_meant() {
+        let known_to_cli = [
+            (RefusalCode::AuthRequired, "auth_required"),
+            (RefusalCode::OwnerRequired, "owner_required"),
+            (RefusalCode::SectionNotFound, "section_not_found"),
+            (RefusalCode::InvalidNarrative, "invalid_narrative"),
+            (RefusalCode::StaleInputs, "stale_narrative_inputs"),
+            (RefusalCode::ImportConflict, "narrative_conflict"),
+            (
+                RefusalCode::InputsUnavailable,
+                "narrative_inputs_unavailable",
+            ),
+            (
+                RefusalCode::StorageUnavailable,
+                "narrative_storage_unavailable",
+            ),
+        ];
+        for code in RefusalCode::ALL {
+            let body = serde_json::to_value(Refusal::new(code, "m")).unwrap();
+            let found = crate::upstream::code_from(&body);
+            match known_to_cli.iter().find(|(c, _)| *c == code) {
+                Some((_, kind)) => {
+                    assert_eq!(found, Some(code.code()), "{code:?}");
+                    assert_eq!(crate::upstream::guidance(code.code()).code, *kind);
+                }
+                None => assert_eq!(found, None, "{code:?}"),
+            }
+        }
+        // The two refusals whose meaning the CLI has no guidance for keep
+        // their own message: neither the code nor the message is one it knows.
+        for refusal in [Refusal::permission_required(), Refusal::already_imported()] {
+            let body = serde_json::to_value(&refusal).unwrap();
+            assert_eq!(crate::upstream::code_from(&body), None, "{body}");
+        }
+        assert_eq!(RefusalCode::PermissionRequired.status(), 403);
+        assert_eq!(RefusalCode::OwnerRequired.status(), 403);
+        assert_eq!(RefusalCode::AlreadyImported.status(), 409);
+        assert_eq!(RefusalCode::InputsUnavailable.status(), 503);
+        assert_eq!(RefusalCode::StorageUnavailable.status(), 503);
     }
 }
