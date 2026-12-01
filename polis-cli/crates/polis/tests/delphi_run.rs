@@ -107,8 +107,15 @@ fn missing_delphi_claim_is_a_refusal_not_an_uncertain_write() {
     assert_eq!(v["error"]["outcome"], "rejected");
     assert_eq!(v["error"]["upstream"]["status"], 403);
     assert_eq!(v["error"]["upstream"]["code"], REFUSAL);
+    assert_eq!(
+        v["error"]["message"], "Polis 2 is not enabled for this account.",
+        "{v}"
+    );
     assert!(
-        v["error"]["message"].as_str().unwrap().contains("Delphi"),
+        v["error"]["action"]
+            .as_str()
+            .unwrap()
+            .contains("polis delphi access grant"),
         "{v}"
     );
     let requests = s.join().unwrap();

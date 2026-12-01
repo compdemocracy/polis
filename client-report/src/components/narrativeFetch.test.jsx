@@ -21,6 +21,10 @@ jest.mock('../util/net.js', () => ({
   __esModule: true,
   default: { polisGet: jest.fn(() => Promise.resolve([])), polisPost: jest.fn(() => Promise.resolve({})) },
 }));
+// The report's Polis 2 access helper loads the client error module, which
+// installs the reporter (and its fetch wrapper) when loaded; mocked, as the net
+// module is, so `fetch` stays the test's fetch mock.
+jest.mock('../util/clientErrors', () => ({ reportClientFetch: jest.fn() }));
 
 jest.mock('./globals.js', () => ({
   brandColors: { agree: 'green', disagree: 'red', pass: 'yellow' },

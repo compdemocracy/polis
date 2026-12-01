@@ -2046,7 +2046,10 @@ fn a_first_vote_held_after_its_claim_past_the_wait_is_answered_by_its_commit() {
     let (observation, task) = paused_first_vote(&rt, &app, Fault::PauseBeforeCommit);
     observation.lock().unwrap().hold.push(Hold::AfterClaim);
     // Most of the request's wait passes before the transaction begins.
-    std::thread::sleep(Duration::from_millis(2600).saturating_sub(started.elapsed()));
+    std::thread::sleep(
+        (crate::post_votes::FIRST_CONTACT_WAIT - Duration::from_millis(500))
+            .saturating_sub(started.elapsed()),
+    );
     observation.lock().unwrap().worker_released = true;
     assert!(
         eventually(|| reached(&observation, Hold::AfterClaim)),
@@ -2808,7 +2811,10 @@ fn held_after_the_claim_past_the_wait(t: &Table) -> Seen {
     let started = std::time::Instant::now();
     let (observation, task) = paused_first_vote(&t.rt, &t.app, Fault::PauseBeforeCommit);
     observation.lock().unwrap().hold.push(Hold::AfterClaim);
-    std::thread::sleep(Duration::from_millis(2600).saturating_sub(started.elapsed()));
+    std::thread::sleep(
+        (crate::post_votes::FIRST_CONTACT_WAIT - Duration::from_millis(500))
+            .saturating_sub(started.elapsed()),
+    );
     observation.lock().unwrap().worker_released = true;
     assert!(
         eventually(|| reached(&observation, Hold::AfterClaim)),

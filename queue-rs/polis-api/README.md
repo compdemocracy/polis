@@ -364,6 +364,10 @@ a 100 ms acquisition deadline and a 1 s statement deadline; sessions are read-on
 They never borrow the vote, comment-write or next-statement pools. This bounds
 waiting within this process; it does not prove shared database load isolation.
 
+In Compose the `polis-api` service gives `POLIS_API_COMMENTS_DATABASE_URL` the
+box's own `DATABASE_URL` unless the key is set, as the shadow's read lane does, so
+the deploy's env document never carries a database credential for it.
+
 Both the process flag and nginx's `RUST_API_ROUTES=comments` remain off by default.
 Plain lists retain their existing participant-token admission. Moderation lists
 also admit already-mapped OIDC users through the existing static JWKS verifier

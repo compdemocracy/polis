@@ -38,8 +38,8 @@ pub const PATH: &str = contract::PATH;
 pub(crate) use contract::{InvalidField, boolean, integer, string};
 pub(crate) const MAX_BODY_BYTES: usize = 65536;
 const REJECTED_COMMENT_MOD: i32 = -1;
-const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
-const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
+pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
 // Accepted work may outlive the HTTP response. Report writer contention while
 // preserving queue position until the pool's dispatched-acquisition cutoff.
 const DISPATCH_ACQUIRE_ALARM: Duration = Duration::from_secs(1);
@@ -1775,14 +1775,17 @@ impl Dispatch {
 
 /// How long a first vote's request waits for its answer: the first-contact
 /// pool's acquire (100 ms), the transaction's own bound (2 s,
-/// `FIRST_CONTACT_BOUNDS`) and a second more. A commit is answered well
-/// inside it. Past it the request hands the vote back only if it abandons it
+/// `FIRST_CONTACT_BOUNDS`) and 100 ms more. A commit is answered inside it.
+/// It is no longer because a claimed COMMIT may then take the connection's
+/// protocol bound (5 s, `db::Limits::connection_bounds`) and a second look,
+/// and the whole answer must still come before nginx's read timeout for the
+/// vote writer (`writer_reply_bounds_tests`). Past it the request hands the vote back only if it abandons it
 /// before the worker claims its COMMIT (`FirstVoteOutcome::abandon`): a
 /// transaction timeout cannot stop work that has not begun (a pool wait, a
 /// lock wait, a task not yet scheduled). Once the worker has claimed it, the
 /// request waits for the worker's outcome, which the transaction's bounds and
 /// the first contact's connections (`first_contact_connector`) bound.
-pub(crate) const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(3100);
+pub(crate) const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(2200);
 
 /// How long a first contact's connection may stay silent before it fails:
 /// data sent and not acknowledged (`tcp_user_timeout`), or a peer that stops
@@ -2630,7 +2633,7 @@ const FIRST_CONTACT_ABANDONED: &str = "first_contact_abandoned";
 const FIRST_CONTACT_COMMIT_ABORTED: &str = "first_contact_commit_aborted";
 
 /// The whole second look, every read and every wait between them.
-const SECOND_LOOK_BOUND: Duration = Duration::from_millis(250);
+pub(crate) const SECOND_LOOK_BOUND: Duration = Duration::from_millis(250);
 /// At most this many reads, while the transaction is still in progress.
 const SECOND_LOOK_READS: usize = 3;
 /// The wait between two reads that found it in progress.

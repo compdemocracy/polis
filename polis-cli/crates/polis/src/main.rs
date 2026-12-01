@@ -4,6 +4,7 @@ mod collective_read;
 mod commands;
 mod comment_stats;
 mod commenting;
+mod delphi_access;
 mod delphi_show;
 mod highlights;
 mod importance;
@@ -237,6 +238,9 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
         | "collective view"
         | "collective statements" => pass7::execute(&path, m, config, site, timeout),
         "delphi show" => delphi_show::execute(m, config, site, timeout),
+        "delphi access list" | "delphi access grant" | "delphi access revoke" => {
+            delphi_access::execute(&path, m, config, site, timeout)
+        }
         "topic list"
         | "topic comments"
         | "topic hierarchy"
@@ -885,6 +889,21 @@ fn main() -> ExitCode {
                 print!("{}", listing::terminal_text(&delphi_show::text(value)));
             }
             return ExitCode::SUCCESS;
+        }
+    }
+    if !json_mode {
+        if let Some(action) = root
+            .subcommand_matches("delphi")
+            .and_then(|m| m.subcommand_matches("access"))
+            .and_then(ArgMatches::subcommand_name)
+        {
+            if let Ok(value) = &result {
+                print!(
+                    "{}",
+                    listing::terminal_text(&delphi_access::text(action, value))
+                );
+                return ExitCode::SUCCESS;
+            }
         }
     }
     if !json_mode

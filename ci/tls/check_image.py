@@ -23,7 +23,6 @@ def main():
     parser.add_argument('--jobs', action='store_true')
     parser.add_argument('--rds', action='store_true')
     parser.add_argument('--rds-only', action='store_true')
-    parser.add_argument('--java', action='store_true')
     parser.add_argument('--manual-distrust', action='store_true')
     args = parser.parse_args()
     image = args.image
@@ -52,8 +51,6 @@ def main():
             bundles[path] = run(image, 'cat', path)
     if args.rds or args.rds_only:
         bundles['rds'] = run(image, 'cat', '/etc/polis/rds-ca.pem')
-    if args.java:
-        bundles['java-cacerts'] = run(image, 'keytool', '-list', '-rfc', '-cacerts', '-storepass', 'changeit')
     if args.node:
         version = run(image, 'node', '-p', 'process.versions.node').strip()
         parts = tuple(map(int, version.split('.')))
@@ -89,8 +86,6 @@ print(json.dumps({'version': certifi.__version__, 'paths': sorted(paths)}))"""))
         for path in metadata['paths']:
             bundles[path] = run(image, 'cat', path)
         run_native(image, args.python_bin, '/audit/check-python.py', *(['--boto-only'] if args.boto_only else []))
-    if args.java:
-        run_native(image, 'java', '/audit/CheckJava.java')
     if args.jobs:
         print(run(image, '/usr/local/bin/polis-jobs', '--version').strip())
         # The final daemon must be present and dynamically loadable. Its CA

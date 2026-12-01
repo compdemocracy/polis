@@ -282,8 +282,9 @@ fn every_implemented_command_has_json_help_and_csv_discovery() {
     }
     let mut count = 0;
     visit(&schema["data"], t.path(), &mut count);
-    // Pin the remaining implemented commands after the dormant-operation retirements.
-    assert_eq!(count, 155);
+    // Pin the remaining implemented commands after the dormant-operation retirements,
+    // plus the three Polis 2 permission commands (delphi access list, grant, revoke).
+    assert_eq!(count, 158);
 }
 
 #[test]
