@@ -1635,17 +1635,32 @@ describe("P-024 queue substrate protocol", () => {
     // 000023 (polis-queue/2) adds seven pq_ overloads beside the /1 twenty-one.
     // Six of them pin search_path but not the time zone: none reads a clock
     // for a reply, and the daemon never compares their timestamps. 000024
-    // (polis-queue/3) adds pq_class_depth, which pins both.
+    // (polis-queue/3) adds pq_class_depth, which pins both. 000051 adds the
+    // claim by a list of computed job kinds, which pins search_path only,
+    // like the claim it extends.
+    const computedJobsInstalled = await sql(
+      mainPool,
+      "SELECT to_regclass('public.math_job_results') IS NOT NULL"
+    );
     const utcUnpinnedUnderFoundation = [
       "pq_attempt_logs(text,uuid,bigint,integer)",
       "pq_claim(text,smallint,uuid,uuid,integer,text)",
+      ...(computedJobsInstalled
+        ? ["pq_claim(text,smallint,uuid,uuid,integer,text,text[])"]
+        : []),
       "pq_fail(text,uuid,uuid,uuid,bigint,boolean,text,boolean)",
       "pq_park(text,uuid,uuid,uuid,bigint,text,boolean,timestamp with time zone)",
       "pq_reap(text,uuid,integer,text)",
       "pq_release(text,uuid,uuid,uuid,bigint,boolean)",
     ];
     expect(functions).toHaveLength(
-      largeClassInstalled ? 29 : foundationInstalled ? 28 : 21
+      computedJobsInstalled
+        ? 30
+        : largeClassInstalled
+          ? 29
+          : foundationInstalled
+            ? 28
+            : 21
     );
     const utcUnpinned: string[] = [];
     for (const fn of functions) {

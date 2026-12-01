@@ -517,6 +517,60 @@ row! {
 }
 
 row! {
+    MathJobAdmissionsRow, "math_job_admissions", "server/postgres/migrations/000051_add_computed_jobs.sql:515";
+    env: String => ("env", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:516"),
+    job_id: PgUuid => ("job_id", "uuid", false, "server/postgres/migrations/000051_add_computed_jobs.sql:516"),
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000051_add_computed_jobs.sql:516"),
+    root_job_id: PgUuid => ("root_job_id", "uuid", false, "server/postgres/migrations/000051_add_computed_jobs.sql:516"),
+    source_id: String => ("source_id", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:517"),
+    previous_job_id: Option<PgUuid> => ("previous_job_id", "uuid", true, "server/postgres/migrations/000051_add_computed_jobs.sql:517"),
+    created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000051_add_computed_jobs.sql:518"),
+}
+
+row! {
+    MathJobChainsRow, "math_job_chains", "server/postgres/migrations/000051_add_computed_jobs.sql:499";
+    env: String => ("env", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:500"),
+    root_job_id: PgUuid => ("root_job_id", "uuid", false, "server/postgres/migrations/000051_add_computed_jobs.sql:500"),
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000051_add_computed_jobs.sql:500"),
+    kind: String => ("kind", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:501"),
+    chain_key: String => ("chain_key", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:502"),
+    state: String => ("state", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:503"),
+    state_reason: Option<String> => ("state_reason", "text", true, "server/postgres/migrations/000051_add_computed_jobs.sql:504"),
+    consecutive_failures: i32 => ("consecutive_failures", "int4", false, "server/postgres/migrations/000051_add_computed_jobs.sql:505"),
+    last_failure_reason: Option<String> => ("last_failure_reason", "text", true, "server/postgres/migrations/000051_add_computed_jobs.sql:506"),
+    refused_order_key: Option<i64> => ("refused_order_key", "int8", true, "server/postgres/migrations/000051_add_computed_jobs.sql:507"),
+    refused_source_id: Option<String> => ("refused_source_id", "text", true, "server/postgres/migrations/000051_add_computed_jobs.sql:507"),
+    refused_reason: Option<String> => ("refused_reason", "text", true, "server/postgres/migrations/000051_add_computed_jobs.sql:508"),
+    created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000051_add_computed_jobs.sql:509"),
+    updated_at: PgTimestamp => ("updated_at", "timestamptz", false, "server/postgres/migrations/000051_add_computed_jobs.sql:509"),
+}
+
+row! {
+    MathJobInputsRow, "math_job_inputs", "server/postgres/migrations/000051_add_computed_jobs.sql:532";
+    env: String => ("env", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:533"),
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000051_add_computed_jobs.sql:533"),
+    digest: String => ("digest", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:534"),
+    body: Vec<u8> => ("body", "bytea", false, "server/postgres/migrations/000051_add_computed_jobs.sql:534"),
+    created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000051_add_computed_jobs.sql:535"),
+}
+
+row! {
+    MathJobResultsRow, "math_job_results", "server/postgres/migrations/000051_add_computed_jobs.sql:538";
+    env: String => ("env", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:539"),
+    job_id: PgUuid => ("job_id", "uuid", false, "server/postgres/migrations/000051_add_computed_jobs.sql:539"),
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000051_add_computed_jobs.sql:539"),
+    root_job_id: PgUuid => ("root_job_id", "uuid", false, "server/postgres/migrations/000051_add_computed_jobs.sql:539"),
+    chain_key: String => ("chain_key", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:540"),
+    order_key: i64 => ("order_key", "int8", false, "server/postgres/migrations/000051_add_computed_jobs.sql:540"),
+    code_digest: String => ("code_digest", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:541"),
+    input_digest: Option<String> => ("input_digest", "text", true, "server/postgres/migrations/000051_add_computed_jobs.sql:542"),
+    output: Vec<u8> => ("output", "bytea", false, "server/postgres/migrations/000051_add_computed_jobs.sql:543"),
+    output_sha256: String => ("output_sha256", "text", false, "server/postgres/migrations/000051_add_computed_jobs.sql:543"),
+    facts: PgJson => ("facts", "jsonb", false, "server/postgres/migrations/000051_add_computed_jobs.sql:544"),
+    created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000051_add_computed_jobs.sql:545"),
+}
+
+row! {
     MathMainRow, "math_main", "server/postgres/migrations/000000_initial.sql:658";
     zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000000_initial.sql:659"),
     math_env: String => ("math_env", "varchar", false, "server/postgres/migrations/000000_initial.sql:660"),
@@ -1473,6 +1527,30 @@ pub const TABLES: &[Table] = &[
         columns: MathExportstatusRow::COLUMNS,
         roundtrip: roundtrip::<MathExportstatusRow>,
         decode: decode::<MathExportstatusRow>,
+    },
+    Table {
+        name: "math_job_admissions",
+        columns: MathJobAdmissionsRow::COLUMNS,
+        roundtrip: roundtrip::<MathJobAdmissionsRow>,
+        decode: decode::<MathJobAdmissionsRow>,
+    },
+    Table {
+        name: "math_job_chains",
+        columns: MathJobChainsRow::COLUMNS,
+        roundtrip: roundtrip::<MathJobChainsRow>,
+        decode: decode::<MathJobChainsRow>,
+    },
+    Table {
+        name: "math_job_inputs",
+        columns: MathJobInputsRow::COLUMNS,
+        roundtrip: roundtrip::<MathJobInputsRow>,
+        decode: decode::<MathJobInputsRow>,
+    },
+    Table {
+        name: "math_job_results",
+        columns: MathJobResultsRow::COLUMNS,
+        roundtrip: roundtrip::<MathJobResultsRow>,
+        decode: decode::<MathJobResultsRow>,
     },
     Table {
         name: "math_main",
