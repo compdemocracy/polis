@@ -1587,9 +1587,9 @@ enum FirstWritten {
     /// No connection was obtained and no statement was sent.
     NotStarted,
     /// A COMMIT whose outcome cannot be told: the second look could not
-    /// decide, or the worker ended after it claimed its COMMIT. Handed back:
-    /// a comment already stored is refused by Node as a duplicate, so it is
-    /// never stored twice, but its author may be created twice.
+    /// decide, or the worker ended after it claimed its COMMIT. Never handed
+    /// back: answered with Node's error for a failed write (`failed_write`,
+    /// a 500), because the comment and its author may exist.
     Unresolved {
         transaction: Option<i64>,
         status: &'static str,
