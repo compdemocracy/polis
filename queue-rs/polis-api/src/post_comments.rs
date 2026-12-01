@@ -140,6 +140,12 @@ impl Writer {
         self.first_contact.as_ref().map(|first| &first.pool)
     }
 
+    /// The first contact's second-look pool, for the tests.
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn first_contact_looks(&self) -> Option<&Arc<db::Pool>> {
+        self.first_contact.as_ref().map(|first| &first.looks)
+    }
+
     /// The live handler with its identity switches, for the tests.
     #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn with_identity(
@@ -423,6 +429,10 @@ pub(crate) fn configure(
                     "polis-api-comment-first-contact/1",
                 )?),
                 post_votes::first_contact_limits(),
+            ),
+            looks: db::Pool::new(
+                config::connector_for_dsn(&dsn, "polis-api-comment-commit-looks/1")?,
+                post_votes::commit_look_limits(),
             ),
             keys: Arc::new(keys),
             issuer,
@@ -1463,11 +1473,14 @@ async fn serve_first_contact(
     // A test's look ends sooner, as the vote writer's does.
     #[cfg(all(test, feature = "db-tests"))]
     let look_until = look_until.min(tokio::time::Instant::now() + FAULT_LOOK);
+    // The second look reads on the first contact's look pool, never on
+    // `writer.reads`, which admits every comment.
+    let looks = first.looks.clone();
     let mut task = tokio::spawn(dispatch_first_contact(
         first,
         writer.admins.clone(),
         writer.background.clone(),
-        writer.reads.clone(),
+        looks,
         writer.email.clone().filter(|_| strict),
         writable,
         person,
@@ -1604,8 +1617,10 @@ enum Created {
 /// the person came from, and the person's token, signed after the COMMIT
 /// with the vote writer's signer (`post_votes::issue`). A lost COMMIT
 /// acknowledgement is asked about with the vote writer's second look
-/// (`post_votes::look_at_commit`) on the comment writer's read pool (never the
-/// first contact's, whose connection failed), only after a lost
+/// (`post_votes::look_at_commit`) on the first contact's look pool
+/// (`FirstContact::looks`, `post_votes::commit_look_limits`): never the
+/// first contact's write pool, whose connection failed, and never the comment
+/// writer's read pool, which admits every comment. Only after a lost
 /// acknowledgement, asking again until `look_until` (the vote writer's
 /// window, `post_votes::look_until`).
 #[allow(clippy::too_many_arguments)]

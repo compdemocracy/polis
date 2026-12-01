@@ -73,6 +73,7 @@ fn app(
         identity,
         first_contact.then(|| FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
+            looks: db::Pool::new(connector(), crate::post_votes::commit_look_limits()),
             keys: Arc::new(keys(stage)),
             issuer: "fixture".into(),
             audience: "fixture".into(),
@@ -514,6 +515,93 @@ fn a_lost_acknowledgement_the_second_look_cannot_resolve_answers_nodes_error_and
     assert!(unresolved_after > unresolved);
     // The test's transaction really rolled back.
     assert_eq!(rows(&stage), before);
+}
+
+/// Two lost acknowledgements at once, while both connections of the second
+/// look's pool are held, as two looks stalled on a database that stopped
+/// answering would hold them: a first comment and a member's comment are
+/// still admitted and stored, and the two lost acknowledgements, whose looks
+/// cannot read, are Node's error for a failed write, never handed back. Had
+/// the looks read on the comment writer's read pool (which admits every
+/// comment), they would have found their COMMITs and answered 200.
+#[test]
+fn two_lost_acknowledgements_at_once_leave_comments_admitted() {
+    let stage = stage("comment_first_contact_two_looks");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let looks = app
+        .post_comments
+        .as_ref()
+        .unwrap()
+        .first_contact_looks()
+        .unwrap()
+        .clone();
+    let mut release = Vec::new();
+    for _ in 0..crate::post_votes::commit_look_limits().size {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (entered, seen) = std::sync::mpsc::channel::<()>();
+        let looks = looks.clone();
+        rt.spawn(async move {
+            looks
+                .with(move |_| {
+                    entered.send(()).unwrap();
+                    let _ = wait.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        seen.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a connection of the look pool held");
+        release.push(go);
+    }
+    let [_, _, _, unresolved] = post_comments::first_contact_counts();
+    let lost = [
+        "A generated first comment whose acknowledgement was lost, one",
+        "A generated first comment whose acknowledgement was lost, two",
+    ];
+    let first = "A generated first comment while two looks ask";
+    let member = "A generated member comment while two looks ask";
+    let token = member_token(&stage, 2, 0);
+    let (looked, admitted) = std::thread::scope(|s| {
+        let looked: Vec<_> = lost
+            .iter()
+            .map(|text| {
+                let (rt, app) = (&rt, &app);
+                s.spawn(move || faulted(rt, app, text, None, "lose_ack_committed"))
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let admitted = [
+            comment(
+                &rt,
+                &app,
+                json!({"conversation_id":"2plain","txt":first}),
+                None,
+            ),
+            comment(
+                &rt,
+                &app,
+                json!({"conversation_id":"2plain","txt":member}),
+                Some(&token),
+            ),
+        ];
+        let looked: Vec<_> = looked.into_iter().map(|h| h.join().unwrap()).collect();
+        (looked, admitted)
+    });
+    for (status, body) in &admitted {
+        assert_eq!(*status, 200, "admitted while two looks ask: {body}");
+    }
+    assert!(author_of(&stage, first).is_some());
+    assert_eq!(author_of(&stage, member).map(|(pid, _)| pid), Some(0));
+    for ((status, body, mark), text) in looked.iter().zip(lost) {
+        assert_eq!(*status, 500, "{body}");
+        assert!(body.contains("polis_err_post_comment"), "{body}");
+        assert_eq!(*mark, None, "never handed back");
+        assert!(author_of(&stage, text).is_some(), "its COMMIT landed");
+    }
+    assert!(post_comments::first_contact_counts()[3] >= unresolved + 2);
+    drop(release);
 }
 
 #[test]
