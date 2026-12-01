@@ -232,10 +232,30 @@ def test_a_program_that_fails_or_breaks_its_contract_is_namer_failed(stub, monke
 
 
 def test_a_name_too_long_is_namer_failed(stub, monkeypatch):
-    names = {"0_0": "x" * 51, "0_1": "b", "1_0": "c"}
+    names = {"0_0": "x" * 201, "0_1": "b", "1_0": "c"}
     (stub / "names.json").write_text(json.dumps(names))
     monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
     assert topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))["outcome"] == "namer_failed"
+
+
+def test_a_name_over_fifty_characters_is_kept_whole_and_counted(stub, monkeypatch):
+    long = "y" * 51
+    names = {"0_0": long, "0_1": "b", "1_0": "z" * 200}
+    (stub / "names.json").write_text(json.dumps(names))
+    monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
+    result = topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))
+    assert (result["outcome"], result["names"]["0_0"], result["long_names"]) == ("named", long, 2)
+    assert topic_namer.step_facts(result)["long_names"] == 2
+    assert topic_namer.record_of(result)["long_names"] == 2
+
+
+def test_short_names_add_no_count(stub, monkeypatch):
+    names = {"0_0": "y" * 50, "0_1": "b", "1_0": "c"}
+    (stub / "names.json").write_text(json.dumps(names))
+    monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
+    result = topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))
+    assert result["outcome"] == "named" and "long_names" not in result
+    assert "long_names" not in topic_namer.step_facts(result)
 
 
 def test_a_program_that_does_not_finish_is_stopped(stub, monkeypatch):
