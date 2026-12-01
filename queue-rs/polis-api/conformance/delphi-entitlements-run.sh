@@ -35,6 +35,9 @@ ready() {
 "${compose[@]}" restart server
 ready
 "${compose[@]}" exec -T driver node characterization/cli.cjs seed
+# seed-comments needs its foreign owner to own a conversation; this run needs
+# no math tables, so the light seed stands in for math-seed, as in votes-read.
+"${compose[@]}" exec -T driver node /conformance/votes-read-seed.cjs
 "${compose[@]}" exec -T driver node characterization/cli.cjs seed-comments
 "${compose[@]}" exec -T driver node -e 'fetch("http://server:5001/public-key").then(r=>r.json()).then(v=>require("fs").writeFileSync("/artifacts/participant-public.pem",v.publicKey))'
 "${compose[@]}" exec -T driver node -e 'fetch("https://oidc-simulator:3000/.well-known/jwks.json").then(r=>r.json()).then(v=>require("fs").writeFileSync("/artifacts/read-jwks.json",JSON.stringify(v)))'
