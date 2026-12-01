@@ -808,6 +808,7 @@ pub(crate) mod database {
             verifier: participant::Verifier::new(public_pem, "fixture", "fixture").unwrap(),
             admins,
             seeds: false,
+            email: None,
             reasons: Mutex::default(),
         }
     }
