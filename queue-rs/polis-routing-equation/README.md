@@ -26,6 +26,13 @@ It holds today's two rules and the candidates for the next equation:
 logging, no switch and no randomness of its own: it is a library of pure
 functions. No participant sees anything different because it exists.
 
+**The draw itself lives in `polis-routing-draw`.** The draw over given
+weights (`stored-weights/1`, `uniform/1`, the floor's draw over stored parts),
+the receipt, and the parameter and provenance types are in
+`queue-rs/polis-routing-draw` (its README). This crate depends on it,
+re-exports those items under the same paths, and keeps every function that
+computes a weight.
+
 **No rule here has been shown to be better for participants, and none is
 chosen.** Which rule, and which parameters, Polis should use is a decision not
 yet made. The crate exists so that the candidates can be read, and compared
@@ -924,8 +931,8 @@ or `tests/fixtures`; a fixture missing from `SHA256SUMS` or not matching its
 digest, or a digest removed; a README parameter table that differs from the
 registry; a rule missing from the manifests or listed twice; anything under
 `src/` that reaches files, the network, the clock, the environment, threads,
-processes, output or global state; a dependency other than `serde` and
-`serde_json`, or any crate in the dependency graph but `polis-routing-plan`
+processes, output or global state; a dependency other than
+`polis-routing-draw`, `serde` and `serde_json`, or any crate in the dependency graph but `polis-routing-plan`
 depending on this one (directly, by any kind of dependency: normal, dev or
 build, renamed, by path or for one target only); a
 binding that does not name an implemented weight-producing rule reproducing
@@ -1153,7 +1160,8 @@ this one directly, and only `polis-routing-plan`, the pure adapter in
 `queue-rs/polis-routing-plan`; none is also fine; every kind of dependency
 counts: normal, dev and build, renamed with `package =`, by path, and
 target-specific, including optional dependencies and non-workspace path
-crates; this crate depends on `serde` and `serde_json` only; the rule
+crates; this crate depends on `polis-routing-draw`, `serde` and `serde_json`
+only; the rule
 first judges a set of constructed metadata documents, a planted dependency of
 each kind among them, and fails if it judges any wrongly), and an
 unchanged-fixture

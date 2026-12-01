@@ -10,8 +10,9 @@
 //! compute weights from frames and counts are in `polis-routing-equation`,
 //! which depends on this crate, never the reverse.
 //!
-//! Nothing calls this crate yet. It is a pure library: no route, no database,
-//! no clock, no logging and no randomness of its own.
+//! Called only by polis-api's vote shadow comparison (observe mode, shadow
+//! role); no live route draws with it. It is a pure library: no route, no
+//! database, no clock, no logging and no randomness of its own.
 
 #![forbid(unsafe_code)]
 

@@ -6,16 +6,22 @@
 # in its dependency tree, normal, build or dev, and no .rs or Cargo.toml file
 # under queue-rs/polis-api may name one (its README is left out: it names the
 # crates in prose). tests/no_rule_evaluation_crate.rs makes the first check
-# again from Cargo.lock.
+# again from Cargo.lock. Nor may a polis-api .rs file call the draw crate's
+# three hidden constructors, which only the equation crate may use: they
+# make a map or a provenance that says a rule made the weights.
 (
   cd "$CHECK_ROOT/queue-rs"
   TREE="$(cargo tree --locked -p polis-api -e normal,build,dev --prefix none)"
-  if printf '%s\n' "$TREE" | grep -Eq '^polis-routing-(equation|plan) '; then
+  if grep -Eq '^polis-routing-(equation|plan) ' <<<"$TREE"; then
     echo 'check-polis-api: polis-api depends on a crate that computes routing weights' >&2
     exit 1
   fi
   if grep -rlE 'polis[-_]routing[-_](equation|plan)' polis-api --include='*.rs' --include=Cargo.toml; then
     echo 'check-polis-api: a polis-api source or manifest names a crate that computes routing weights' >&2
+    exit 1
+  fi
+  if grep -rnE 'StoredWeights[[:space:]]*::[[:space:]]*computed|CorrectedProvenance[[:space:]]*::[[:space:]]*from_parts|HistoricalProvenance[[:space:]]*::[[:space:]]*new' polis-api --include='*.rs'; then
+    echo 'check-polis-api: a polis-api source calls a hidden constructor that only the equation crate may call' >&2
     exit 1
   fi
   echo 'dependency rule: polis-api reaches no crate that computes routing weights'
