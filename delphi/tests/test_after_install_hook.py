@@ -1163,6 +1163,19 @@ def test_other_roles_never_start_or_read_back_the_read_shadow(tmp_path, service_
     assert "polis-api-shadow-reads" not in _override(tmp_path)
 
 
+def test_the_api_service_reads_the_comment_list_from_the_box_database_with_its_switch_off():
+    # GET /api/v3/comments needs POLIS_API_COMMENTS_DATABASE_URL whenever its
+    # switch is on, and startup refuses the switch without it. The main API
+    # service takes it from the box's own DATABASE_URL (never the env
+    # document), and its switch stays the env file's alone: off by default.
+    compose = _find(Path("docker-compose.yml")).read_text()
+    block = compose.split("\n  polis-api:\n", 1)[1].split("\n\n", 1)[0]
+    lines = [line.strip() for line in block.splitlines()]
+    assert [line for line in lines if line.startswith("- POLIS_API_COMMENTS_DATABASE_URL=")] == [
+        "- POLIS_API_COMMENTS_DATABASE_URL=${POLIS_API_COMMENTS_DATABASE_URL:-${DATABASE_URL:-}}"]
+    assert not [line for line in lines if line.startswith("- POLIS_API_COMMENT_READS=")]
+
+
 def test_the_read_shadow_service_carries_its_own_settings_with_every_lane_off():
     compose = _find(Path("docker-compose.yml")).read_text()
     block = compose.split("\n  polis-api-shadow-reads:\n", 1)[1].split("\n\n", 1)[0]
