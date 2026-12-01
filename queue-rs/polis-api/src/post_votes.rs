@@ -1426,6 +1426,9 @@ struct Prepared {
     fields: ParsedFields,
     res: Res,
     admission: Duration,
+    /// When admission began: a first vote's wait is anchored to it
+    /// (`first_contact_wait_until`).
+    started: tokio::time::Instant,
     /// A first contact: who is to be created, and the conversation's code
     /// for the token. Nobody is written yet; `admitted` carries no
     /// participant until `create`.
@@ -1748,6 +1751,7 @@ async fn prepare(
         fields,
         res,
         admission: admission_time,
+        started,
         first_contact,
     })
 }
@@ -1766,6 +1770,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         fields,
         res,
         admission: _,
+        started,
         first_contact,
     } = match prepare(app, writer.admission(), req, res).await {
         Ok(prepared) => prepared,
@@ -1796,7 +1801,10 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         let Some(first) = &writer.first_contact else {
             return route::bad_gateway();
         };
-        return serve_first_contact(req, res, writer, first, new, lane, admitted, fields).await;
+        return serve_first_contact(
+            req, res, writer, first, new, lane, admitted, fields, started,
+        )
+        .await;
     }
     // Publish a receipt immediately after SQL acknowledges the vote
     // transaction commit. A disconnected caller cannot cancel the task. A
@@ -1871,6 +1879,22 @@ impl Dispatch {
 /// request waits for the worker's outcome, which the transaction's bounds and
 /// the first contact's connections (`first_contact_connector`) bound.
 pub(crate) const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(2200);
+
+/// When a first vote's wait ends: `FIRST_CONTACT_WAIT` after the moment
+/// admission is due to end without the wait switch (`ADMISSION_DEADLINE`
+/// after it began), and never later than `FIRST_CONTACT_WAIT` from `now`.
+/// An admission inside its ordinary bound leaves the wait as it was. A slower
+/// one (with `POLIS_API_POST_VOTES_WAIT=1` admission may run to 1.5 s)
+/// shortens it by as much, so a first vote's worst case is the same with the
+/// switch on or off and stays inside nginx's read timeout
+/// (`writer_reply_bounds_tests`). A shorter wait only hands back to Node a
+/// vote its worker has not yet claimed: nothing is written twice or lost.
+pub(crate) fn first_contact_wait_until(
+    admission_started: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (admission_started + ADMISSION_DEADLINE + FIRST_CONTACT_WAIT).min(now + FIRST_CONTACT_WAIT)
+}
 
 /// How long a first contact's connection may stay silent before it fails:
 /// data sent and not acknowledged (`tcp_user_timeout`), or a peer that stops
@@ -2260,6 +2284,7 @@ async fn serve_first_contact(
     lane: Dispatch,
     admitted: Admitted,
     fields: ParsedFields,
+    admission_started: tokio::time::Instant,
 ) -> Outgoing {
     let star = fields.starred.is_some();
     let subject = new.account.as_ref().map(|(_, subject)| subject.clone());
@@ -2271,7 +2296,7 @@ async fn serve_first_contact(
         observation.clone(),
     );
     let _attending = Attending(outcome.clone());
-    let wait_until = tokio::time::Instant::now() + FIRST_CONTACT_WAIT;
+    let wait_until = first_contact_wait_until(admission_started, tokio::time::Instant::now());
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
     let _task = tokio::spawn(first_contact_vote(
         first.clone(),

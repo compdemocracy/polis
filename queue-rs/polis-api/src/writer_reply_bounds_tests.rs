@@ -63,7 +63,7 @@ const COMMENT: (&str, &str) = (
 
 /// Each writer path on this branch: its name, its location, and its worst case.
 fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
-    use crate::{post_comments, post_votes};
+    use crate::{post_comments, post_votes, post_votes::wait as writer_wait};
     // A first contact's COMMIT, once the worker has claimed it, is waited for
     // whatever it takes: its connection's protocol bound, then the second look
     // after a lost acknowledgement.
@@ -88,7 +88,61 @@ fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
             COMMENT,
             post_comments::ADMISSION_DEADLINE + post_comments::DISPATCH_DEADLINE + OUTSIDE_BOUNDS,
         ),
+        (
+            "a member's vote with POLIS_API_POST_VOTES_WAIT",
+            VOTE,
+            writer_wait::ADMISSION + writer_wait::VOTE_REPLY + OUTSIDE_BOUNDS,
+        ),
+        (
+            "a first vote with POLIS_API_POST_VOTES_WAIT, admission at its longest, claimed at the end of its wait",
+            VOTE,
+            first_vote_wait_after(writer_wait::ADMISSION) + claimed_commit + OUTSIDE_BOUNDS,
+        ),
+        (
+            "a member's comment with POLIS_API_POST_COMMENTS_WAIT",
+            COMMENT,
+            writer_wait::ADMISSION + writer_wait::COMMENT_REPLY + OUTSIDE_BOUNDS,
+        ),
     ]
+}
+
+/// From the start of a first vote's admission to the end of its wait, when
+/// admission took `admission`: read from the writer's own anchoring
+/// (`post_votes::first_contact_wait_until`), not restated here.
+fn first_vote_wait_after(admission: Duration) -> Duration {
+    let started = tokio::time::Instant::now();
+    crate::post_votes::first_contact_wait_until(started, started + admission) - started
+}
+
+#[test]
+fn a_first_votes_wait_is_anchored_to_admission() {
+    use crate::post_votes::{ADMISSION_DEADLINE, FIRST_CONTACT_WAIT};
+    // Inside the ordinary admission bound the wait is the whole wait, from
+    // the moment admission ends.
+    for admission in [
+        Duration::ZERO,
+        Duration::from_millis(100),
+        ADMISSION_DEADLINE,
+    ] {
+        assert_eq!(
+            first_vote_wait_after(admission),
+            admission + FIRST_CONTACT_WAIT,
+            "admission {admission:?}"
+        );
+    }
+    // A slower admission (the wait switch's) shortens it by as much: the
+    // first vote's worst case is the same with the switch on or off.
+    for admission in [
+        Duration::from_millis(300),
+        Duration::from_secs(1),
+        crate::post_votes::wait::ADMISSION,
+    ] {
+        assert_eq!(
+            first_vote_wait_after(admission),
+            ADMISSION_DEADLINE + FIRST_CONTACT_WAIT,
+            "admission {admission:?}"
+        );
+    }
 }
 
 #[test]
