@@ -324,6 +324,30 @@ fn add(a: u64, b: Option<u64>) -> Option<u64> {
 }
 
 impl Plan {
+    /// A stored-weights plan read back from its stored form: the map (or
+    /// none) and the source its receipts name. `entries` is the map's
+    /// length, as `Plan::build` records it from the frame.
+    pub(crate) fn stored_weights_from_parts(
+        map: Option<StoredWeights>,
+        entries: usize,
+        source: SourceId,
+    ) -> Plan {
+        Plan {
+            variant: Variant::StoredWeights {
+                map,
+                entries,
+                source,
+            },
+        }
+    }
+
+    /// A uniform plan read back from its stored form.
+    pub(crate) fn uniform_from_parts(source: SourceId) -> Plan {
+        Plan {
+            variant: Variant::Uniform { source },
+        }
+    }
+
     /// Builds the plan for `config` from one read's frames. Uniform needs no
     /// frame; stored weights need only the stored map (read, even if
     /// absent); the floor needs the extremity, groups and meta frames.
