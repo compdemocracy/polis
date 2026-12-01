@@ -22,6 +22,9 @@
 //! and answers the comment all the same. A log line carries the conversation
 //! number and a reason, never an address, a name or the text.
 //!
+//! A failed send is retried as Node's SES client retries it (the AWS SDK's
+//! standard mode, `Ses::retry`), every attempt inside that one bound.
+//!
 //! One difference of order: Node reads the count and the recipients before
 //! it answers, and sends after; here both happen after the answer.
 use crate::{
@@ -223,7 +226,7 @@ impl Message {
     }
 }
 
-type Sending<'a> = Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>>;
+pub(crate) type Sending<'a> = Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>>;
 
 /// Where an email goes. Its error is one word of a closed set.
 pub(crate) trait Transport: Send + Sync {
@@ -237,6 +240,8 @@ pub(crate) struct Ses {
     given: Option<Credentials>,
     chain: tokio::sync::OnceCell<SharedCredentialsProvider>,
     client: reqwest::Client,
+    /// The SDK's retry quota for this process (`INITIAL_RETRY_TOKENS`).
+    quota: std::sync::Mutex<u32>,
 }
 
 fn setting(name: &str) -> Option<String> {
@@ -267,8 +272,8 @@ impl Ses {
         given: Option<Credentials>,
         timeout: Duration,
     ) -> Result<Self> {
-        // No redirect and no retry inside the HTTP library: one send is one
-        // request, so a moderator never gets the same email twice from here.
+        // No redirect and no retry inside the HTTP library: the only retries
+        // are Node's SDK's, in `send` (`Ses::retry`).
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(CONNECT_TIMEOUT.min(timeout))
@@ -282,6 +287,7 @@ impl Ses {
             given,
             chain: tokio::sync::OnceCell::new(),
             client,
+            quota: std::sync::Mutex::new(INITIAL_RETRY_TOKENS),
         })
     }
 
@@ -310,45 +316,247 @@ impl Ses {
     }
 }
 
-impl Transport for Ses {
-    fn send<'a>(&'a self, from: &'a str, message: &'a Message) -> Sending<'a> {
-        Box::pin(async move {
-            let body = serde_json::to_string(&message.ses_body(from)).map_err(|_| "encode")?;
-            let credentials = self.credentials().await.ok_or("no_credentials")?;
-            let signed = sigv4_headers(
-                &credentials,
-                &self.region,
-                &self.url,
-                &body,
-                SystemTime::now(),
-            )
-            .ok_or("cannot_sign")?;
-            let mut request = self
-                .client
-                .post(&self.url)
-                .header("content-type", "application/json");
-            for (name, value) in signed {
-                request = request.header(name, value);
-            }
-            let response = request.body(body).send().await.map_err(|error| {
-                if error.is_timeout() {
+/// Node's SES client (`server/src/email/senders.ts`) retries as the AWS
+/// SDK's default, standard mode does (`@smithy/util-retry` and
+/// `@smithy/service-error-classification`, copied here): at most
+/// `MAX_ATTEMPTS` attempts; only a throttling error (status 429, or a
+/// throttling error type whatever the status) or a transient one (500, 502,
+/// 503, 504, a transient error type, a timeout or a failed connection) is
+/// retried; before retry `n` (from 0) it waits a random fraction of 2^n x
+/// 100 ms, x 500 ms after throttling, at most 20 s and no less than the
+/// answer's `retry-after`; and a quota of 500 tokens for the process pays 5
+/// for a retry, 10 after a transient error, and is refilled on success. All
+/// attempts are inside the mailer's one bound on a send (`SEND_TIMEOUT`).
+const MAX_ATTEMPTS: u32 = 3;
+const RETRY_DELAY_BASE: u64 = 100;
+const THROTTLING_RETRY_DELAY_BASE: u64 = 500;
+const MAXIMUM_RETRY_DELAY: u64 = 20_000;
+const INITIAL_RETRY_TOKENS: u32 = 500;
+const RETRY_COST: u32 = 5;
+const TIMEOUT_RETRY_COST: u32 = 10;
+const NO_RETRY_INCREMENT: u32 = 1;
+/// The SDK's `THROTTLING_ERROR_CODES`.
+const THROTTLING_ERROR_CODES: [&str; 14] = [
+    "BandwidthLimitExceeded",
+    "EC2ThrottledException",
+    "LimitExceededException",
+    "PriorRequestNotComplete",
+    "ProvisionedThroughputExceededException",
+    "RequestLimitExceeded",
+    "RequestThrottled",
+    "RequestThrottledException",
+    "SlowDown",
+    "ThrottledException",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "TransactionInProgressException",
+];
+/// The SDK's `TRANSIENT_ERROR_CODES` and `TRANSIENT_ERROR_STATUS_CODES`.
+const TRANSIENT_ERROR_CODES: [&str; 3] =
+    ["TimeoutError", "RequestTimeout", "RequestTimeoutException"];
+const TRANSIENT_ERROR_STATUS_CODES: [u16; 4] = [500, 502, 503, 504];
+
+/// How the SDK classes a failed attempt (`getRetryErrorType`); only the
+/// first two are retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorKind {
+    Throttling,
+    Transient,
+    Final,
+}
+
+/// The SDK's `sanitizeErrorCode` of the `x-amzn-errortype` header.
+pub(crate) fn error_code(header: &str) -> &str {
+    let code = header.split(',').next().unwrap_or(header);
+    let code = code.split(':').next().unwrap_or(code);
+    match code.split_once('#') {
+        Some((_, name)) => name,
+        None => code,
+    }
+}
+
+/// The SDK's `isThrottlingError` and `isTransientError`, in its order.
+pub(crate) fn classify(status: u16, code: Option<&str>) -> ErrorKind {
+    let code = code.unwrap_or("");
+    if status == 429 || THROTTLING_ERROR_CODES.contains(&code) {
+        ErrorKind::Throttling
+    } else if TRANSIENT_ERROR_CODES.contains(&code)
+        || TRANSIENT_ERROR_STATUS_CODES.contains(&status)
+    {
+        ErrorKind::Transient
+    } else {
+        ErrorKind::Final
+    }
+}
+
+/// The SDK's delay before retry `retry` (from 0), given a random fraction in
+/// [0, 1) and the answer's `retry-after`.
+pub(crate) fn backoff(
+    kind: ErrorKind,
+    retry: u32,
+    fraction: f64,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let base = if kind == ErrorKind::Throttling {
+        THROTTLING_RETRY_DELAY_BASE
+    } else {
+        RETRY_DELAY_BASE
+    };
+    let computed = (fraction * f64::from(1_u32 << retry.min(16)) * base as f64)
+        .min(MAXIMUM_RETRY_DELAY as f64)
+        .floor();
+    let computed = Duration::from_millis(computed as u64);
+    retry_after
+        .map_or(computed, |hint| hint.max(computed))
+        .min(Duration::from_millis(MAXIMUM_RETRY_DELAY))
+}
+
+/// A fraction in [0, 1), as `Math.random()` gives it (no stronger claim).
+pub(crate) fn random_fraction() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    (hasher.finish() >> 11) as f64 / (1_u64 << 53) as f64
+}
+
+/// One failed attempt: the word the log gets, its class, and the answer's
+/// `retry-after` (seconds, as the SDK reads it).
+pub(crate) struct Failure {
+    word: &'static str,
+    kind: ErrorKind,
+    retry_after: Option<Duration>,
+}
+
+impl Ses {
+    async fn attempt(&self, credentials: &Credentials, body: &str) -> Result<(), Failure> {
+        let fail = |word, kind| Failure {
+            word,
+            kind,
+            retry_after: None,
+        };
+        // Each attempt is signed afresh, as the SDK signs each.
+        let signed = sigv4_headers(
+            credentials,
+            &self.region,
+            &self.url,
+            body,
+            SystemTime::now(),
+        )
+        .ok_or_else(|| fail("cannot_sign", ErrorKind::Final))?;
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json");
+        for (name, value) in signed {
+            request = request.header(name, value);
+        }
+        // A timeout, a refused or reset connection: the SDK's transient
+        // network errors.
+        let response = request
+            .body(body.to_owned())
+            .send()
+            .await
+            .map_err(|error| {
+                let word = if error.is_timeout() {
                     "timeout"
                 } else if error.is_connect() {
                     "connect"
                 } else {
                     "transport"
-                }
+                };
+                fail(word, ErrorKind::Transient)
             })?;
-            let status = response.status();
-            // The answer's body is not read: it is not needed, and an error's
-            // could name the recipient.
-            drop(response);
-            if status.is_success() {
-                Ok(())
-            } else if status.is_client_error() {
-                Err("refused")
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        // The answer's body is not read: it is not needed, and an error's
+        // could name the recipient. Its error type is in a header.
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let code = header("x-amzn-errortype");
+        let retry_after = header("retry-after")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(Duration::from_secs_f64);
+        drop(response);
+        Err(Failure {
+            word: if status.is_client_error() {
+                "refused"
             } else {
-                Err("unavailable")
+                "unavailable"
+            },
+            kind: classify(status.as_u16(), code.as_deref().map(error_code)),
+            retry_after,
+        })
+    }
+
+    /// The SDK's `refreshRetryTokenForRetry`: the delay before the next
+    /// attempt and what it cost the quota, or None when the failure is final.
+    fn retry(&self, retries: u32, failure: &Failure) -> Option<(Duration, u32)> {
+        if failure.kind == ErrorKind::Final || retries + 1 >= MAX_ATTEMPTS {
+            return None;
+        }
+        let cost = if failure.kind == ErrorKind::Transient {
+            TIMEOUT_RETRY_COST
+        } else {
+            RETRY_COST
+        };
+        let mut capacity = self.quota.lock().unwrap_or_else(|p| p.into_inner());
+        if *capacity < cost {
+            return None;
+        }
+        *capacity -= cost;
+        Some((
+            backoff(
+                failure.kind,
+                retries,
+                random_fraction(),
+                failure.retry_after,
+            ),
+            cost,
+        ))
+    }
+
+    /// The SDK's `recordSuccess`, as it is written there: the quota is given
+    /// back the last retry's cost (1 when there was none) and is never left
+    /// below its initial size.
+    fn succeeded(&self, cost: Option<u32>) {
+        let mut capacity = self.quota.lock().unwrap_or_else(|p| p.into_inner());
+        *capacity = INITIAL_RETRY_TOKENS.max(*capacity + cost.unwrap_or(NO_RETRY_INCREMENT));
+    }
+}
+
+impl Transport for Ses {
+    fn send<'a>(&'a self, from: &'a str, message: &'a Message) -> Sending<'a> {
+        Box::pin(async move {
+            let body = serde_json::to_string(&message.ses_body(from)).map_err(|_| "encode")?;
+            let credentials = self.credentials().await.ok_or("no_credentials")?;
+            let mut retries = 0;
+            let mut cost = None;
+            loop {
+                match self.attempt(&credentials, &body).await {
+                    Ok(()) => {
+                        self.succeeded(cost);
+                        return Ok(());
+                    }
+                    Err(failure) => {
+                        let (delay, paid) = self.retry(retries, &failure).ok_or(failure.word)?;
+                        retries += 1;
+                        cost = Some(paid);
+                        tokio::time::sleep(delay).await;
+                    }
+                }
             }
         })
     }

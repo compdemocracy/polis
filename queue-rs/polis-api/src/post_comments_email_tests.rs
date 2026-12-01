@@ -3,6 +3,7 @@
 //! failing or full transport never delays the caller.
 use super::*;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const FROM: &str = "Example <team@example.invalid>";
@@ -380,6 +381,175 @@ async fn ses_refusals_and_silence_are_failures() {
     let started = std::time::Instant::now();
     assert_eq!(ses.send(FROM, &message).await, Err("timeout"));
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// The SDK's classes: throttling by status 429 or by error type whatever the
+/// status; transient by 500, 502, 503, 504 or a transient type; the rest
+/// final, never retried.
+#[test]
+fn failures_are_classed_as_nodes_sdk_classes_them() {
+    assert_eq!(classify(429, None), ErrorKind::Throttling);
+    assert_eq!(
+        classify(400, Some("LimitExceededException")),
+        ErrorKind::Throttling
+    );
+    assert_eq!(
+        classify(
+            400,
+            Some(error_code(
+                "TooManyRequestsException:http://internal.example.invalid/"
+            ))
+        ),
+        ErrorKind::Throttling
+    );
+    assert_eq!(
+        classify(400, Some(error_code("aws.example#ThrottlingException"))),
+        ErrorKind::Throttling
+    );
+    for status in [500, 502, 503, 504] {
+        assert_eq!(classify(status, None), ErrorKind::Transient);
+    }
+    assert_eq!(classify(408, Some("RequestTimeout")), ErrorKind::Transient);
+    for status in [400, 403, 404, 501, 505] {
+        assert_eq!(classify(status, None), ErrorKind::Final);
+    }
+    assert_eq!(classify(400, Some("MessageRejected")), ErrorKind::Final);
+}
+
+/// The SDK's delay: a fraction of 2^n x 100 ms, or x 500 ms after
+/// throttling, at most 20 s, never under the answer's retry-after.
+#[test]
+fn the_delay_before_a_retry_is_nodes_sdks() {
+    let ms = Duration::from_millis;
+    assert_eq!(backoff(ErrorKind::Transient, 0, 0.5, None), ms(50));
+    assert_eq!(backoff(ErrorKind::Transient, 1, 0.5, None), ms(100));
+    assert_eq!(backoff(ErrorKind::Throttling, 0, 0.5, None), ms(250));
+    assert_eq!(backoff(ErrorKind::Throttling, 1, 0.999, None), ms(999));
+    assert_eq!(backoff(ErrorKind::Throttling, 10, 1.0, None), ms(20_000));
+    assert_eq!(
+        backoff(ErrorKind::Transient, 0, 0.5, Some(Duration::from_secs(2))),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        backoff(ErrorKind::Transient, 0, 0.5, Some(Duration::from_secs(60))),
+        Duration::from_secs(20)
+    );
+    for _ in 0..1000 {
+        assert!((0.0..1.0).contains(&random_fraction()));
+    }
+}
+
+/// A server that answers each connection in turn with the next of
+/// `answers` (a status line, and any headers after it), counting requests.
+async fn answering(answers: Vec<&'static str>) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    tokio::spawn(async move {
+        for answer in answers {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(
+                "HTTP/1.1 {answer}\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (base, seen)
+}
+
+/// The SES transport retries what Node's SDK retries, as often, and nothing
+/// else: a passing server error or throttling is sent on a later attempt;
+/// throttling every time is three attempts; a refusal or a server error the
+/// SDK does not retry is one; an empty quota stops retries.
+#[tokio::test]
+async fn ses_retries_as_nodes_sdk_does() {
+    let credentials = Credentials::new("AKIDEXAMPLE", "secret", None, None, "test");
+    let message = compose(1, Some("abc"), "ada@example.invalid".into());
+    let ses_at = |base: &str| {
+        Ses::new(
+            base,
+            "us-east-1",
+            Some(credentials.clone()),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    };
+    for (answers, expected, attempts) in [
+        (vec!["503 Service Unavailable", "200 OK"], Ok(()), 2),
+        (
+            vec!["500 Internal Server Error", "502 Bad Gateway", "200 OK"],
+            Ok(()),
+            3,
+        ),
+        (
+            vec![
+                "400 Bad Request\r\nx-amzn-errortype: LimitExceededException",
+                "200 OK",
+            ],
+            Ok(()),
+            2,
+        ),
+        (vec!["429 Too Many Requests"; 4], Err("refused"), 3),
+        (vec!["504 Gateway Timeout"; 4], Err("unavailable"), 3),
+        (
+            vec![
+                "400 Bad Request\r\nx-amzn-errortype: MessageRejected",
+                "200 OK",
+            ],
+            Err("refused"),
+            1,
+        ),
+        (vec!["501 Not Implemented", "200 OK"], Err("unavailable"), 1),
+    ] {
+        let label = format!("{answers:?}");
+        let (base, seen) = answering(answers).await;
+        assert_eq!(
+            ses_at(&base).send(FROM, &message).await,
+            expected,
+            "{label}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), attempts, "{label}");
+    }
+    let (base, seen) = answering(vec!["503 Service Unavailable", "200 OK"]).await;
+    let ses = ses_at(&base);
+    *ses.quota.lock().unwrap() = TIMEOUT_RETRY_COST - 1;
+    assert_eq!(ses.send(FROM, &message).await, Err("unavailable"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    // A success gives the quota back, never below its initial size.
+    let (base, _seen) = answering(vec!["200 OK"]).await;
+    let ses = ses_at(&base);
+    *ses.quota.lock().unwrap() = 3;
+    assert_eq!(ses.send(FROM, &message).await, Ok(()));
+    assert_eq!(*ses.quota.lock().unwrap(), INITIAL_RETRY_TOKENS);
 }
 
 /// Node's reads against PostgreSQL: the count of unmoderated comments, the
