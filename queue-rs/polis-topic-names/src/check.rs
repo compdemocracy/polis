@@ -4,8 +4,20 @@
 use crate::hierarchy::Hierarchy;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The most characters a cleaned name may have.
-pub const MAX_NAME_CHARS: usize = 50;
+/// The most characters a cleaned name may have. The prompt asks for a short
+/// name; a longer one is kept as the model wrote it (after [`clean`]) up to
+/// this bound, which is set by what carries a name on: the map document is
+/// one stored row of at most 1 MiB holding up to 400 names, and the map
+/// draws every name on its canvas, wrapped, in full.
+pub const MAX_NAME_CHARS: usize = 200;
+
+/// Names longer than this (the bound before long names were kept) are kept,
+/// and counted in the record ([`long_names`]).
+pub const LONG_NAME_CHARS: usize = 50;
+
+/// The warning a named run carries beside its count when any name is longer
+/// than [`LONG_NAME_CHARS`] (`record.warn`; absent otherwise).
+pub const LONG_NAMES_WARNING: &str = "contains_long_topic_names";
 
 /// The share of names that may be in the wrong script or language before the
 /// whole reply falls back: more than one in five fails.
@@ -35,7 +47,7 @@ const PREFIXES: [&str; 17] = [
 ];
 
 /// The pipeline's `clean_topic_name`, without its 50-character cut (a longer
-/// name is refused instead): an id prefix such as `0_3: `, the stock
+/// name is kept whole, up to [`MAX_NAME_CHARS`]): an id prefix such as `0_3: `, the stock
 /// prefixes, everything after the first line, surrounding quotes, a list
 /// marker and asterisks are removed. `None` when nothing is left.
 pub fn clean(raw: &str) -> Option<String> {
@@ -536,6 +548,15 @@ pub fn check_length(names: &BTreeMap<String, String>) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// How many names are longer than [`LONG_NAME_CHARS`]: each is kept, and the
+/// record counts them so a run's long names can be seen.
+pub fn long_names(names: &BTreeMap<String, String>) -> usize {
+    names
+        .values()
+        .filter(|n| n.chars().count() > LONG_NAME_CHARS)
+        .count()
 }
 
 /// No two topics of one layer share a name (compared without case and with

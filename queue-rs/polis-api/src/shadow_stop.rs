@@ -8,8 +8,8 @@
 //!
 //! The window. `docker stop`, Compose's `down` and the web deploy's teardown
 //! (`scripts/after_install.sh`, `--profile rust-api down`, with no `-t`) give
-//! each polis-api service Compose's default `stop_grace_period`, 10 s, before
-//! SIGKILL: none of the three services sets one (docker-compose.yml). The
+//! the shadow service Compose's default `stop_grace_period`, 10 s, before
+//! SIGKILL: it sets none (docker-compose.yml; only polis-api does). The
 //! bound leaves 2.5 s of it: the runtime's half second for blocking work
 //! (`crate::shutdown::RUNTIME_BOUND`), the lines, and the scheduling of a
 //! container that has a quarter of a CPU (`cpus: 0.25`).

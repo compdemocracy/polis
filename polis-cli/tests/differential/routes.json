@@ -438,6 +438,14 @@
     "commands": ["vote", "vote important"],
     "scope": "The vote writer is off in this fixture, so each CLI vote POST reaches polis-api through the write selector and hands back before dispatch with its marked 502; nginx replays the whole body to Node, which records the vote. Only POST lines count here; no Rust write is claimed."
   },
+  "delphiEntitlements": {
+    "path": "/api/v3/delphi/entitlements",
+    "minimum_rust_successes": 0,
+    "expected_requests": 3,
+    "expected_node_handoffs": 3,
+    "commands": ["delphi access list", "delphi access grant", "delphi access revoke"],
+    "scope": "Rust-only Polis 2 permission route (GET, POST, DELETE). Its write switch is unset in this fixture, so polis-api has no handler and each of the three CLI requests hands back with its 502; nginx sends it to Node, whose answer for this path is 404, and the CLI exits 8 in both phases. No Rust answer is claimed; polis-api's database tests and the route's conformance run serve it with the switch on, and the nginx routing test covers its selector."
+  },
   "delphiLogs": {
     "path": "/api/v3/delphi/logs",
     "minimum_rust_successes": 0,

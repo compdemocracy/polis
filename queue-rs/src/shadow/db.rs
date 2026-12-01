@@ -165,7 +165,7 @@ impl<'a> Db<'a> {
     /// after it, with its statement and lock timeouts.
     pub fn naming(
         &self,
-        zids: &[i32],
+        targets: &[(i32, &str)],
         namer: &str,
         default_bound_micro_usd: i64,
     ) -> Result<(NamingState, Vec<NamingSource>)> {
@@ -173,7 +173,7 @@ impl<'a> Db<'a> {
         self.read(|tx| {
             Ok((
                 naming_state(tx, &env, default_bound_micro_usd)?,
-                naming_sources(tx, &env, zids, namer)?,
+                naming_sources(tx, &env, targets, namer)?,
             ))
         })
     }
@@ -440,19 +440,25 @@ pub struct NamingState {
     pub spent_micro_usd: i64,
     /// The oldest named run of the env not yet ended, with its conversation.
     pub in_flight: Option<(i32, RuleRun)>,
+    /// That run's comment rule (`config_effective.selection`).
+    pub in_flight_selection: Option<String>,
 }
 
-/// One conversation of the named list, in list order: its newest finished
-/// keyword run under what participants are shown, and whether it is named.
+/// One (conversation, comment rule) the named list may name
+/// (`plan::naming_targets`), in that order: its newest finished keyword run
+/// under that rule, and whether it is named.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamingSource {
     pub zid: i32,
+    /// The comment rule (`participant_visible/1`, `all_comments/1`,
+    /// `all_but_moderated_out/1`).
+    pub selection: String,
     /// The run (`job_id`) and its `config_effective`, or `None` when it has
     /// no finished keyword run yet.
     pub source: Option<(String, Value)>,
     /// A named run by the same namer of the same comments has succeeded with
-    /// the model's names: the same selection and comment-set digests as the
-    /// source, and its output manifest does not record the topic model as
+    /// the model's names: under the same rule, with the same selection and
+    /// comment-set digests as the source, and its output manifest does not record the topic model as
     /// `keywords` (the fallback), or it was admitted today (UTC, by the
     /// database's clock): a fallback of these comments today holds every
     /// keyword run of them, not only its own source, until the next day. A
@@ -469,6 +475,14 @@ pub struct NamingSource {
     /// How many named runs of this very source by the same namer exist: the
     /// next ask's key (`plan::asked_again`).
     pub asks: i64,
+    /// A named run by the same namer under another of the three rules that
+    /// names exactly the comments this source laid out
+    /// (`plan::same_comments_under_another_rule`), counted as `named` is
+    /// (succeeded, or a fallback admitted today): its job id and its rule,
+    /// the oldest first. Its names are these comments' names, so the source
+    /// is not named again: two identical comment sets of one conversation
+    /// are named once.
+    pub names_from: Option<(String, String)>,
 }
 
 /// Statement one (`NamingState`). Bounds: one range of the shadow env's run
@@ -501,7 +515,8 @@ pub fn naming_state(
                 (extract(epoch FROM clock_timestamp() - f.created_at) * 1000)::bigint, \
                 f.config_effective #>> '{shadow,selection_sha256}', \
                 f.config_effective #>> '{shadow,comment_set_sha256}', \
-                coalesce((f.config_effective #>> '{shadow,comments}')::bigint, 0), f.zid \
+                coalesce((f.config_effective #>> '{shadow,comments}')::bigint, 0), f.zid, \
+                f.config_effective ->> 'selection' \
          FROM (SELECT 1) one LEFT JOIN LATERAL ( \
                 SELECT * FROM n WHERE n.status NOT IN ('succeeded','dead','cancelled') \
                 ORDER BY n.created_at, n.job_id LIMIT 1) f ON true",
@@ -526,26 +541,35 @@ pub fn naming_state(
     Ok(NamingState {
         spent_micro_usd: row.try_get(0)?,
         in_flight,
+        in_flight_selection: row.try_get(8)?,
     })
 }
 
-/// Statement two (`NamingSource`), for the listed conversations `zids` in
-/// their order and the namer word `namer`. Bounds: per conversation, index
-/// ranges of `delphi_jobs_history` on (env, zid) only: the newest succeeded
-/// keyword run (newest first, one row), two existence checks and a count
+/// Statement two (`NamingSource`), for the (conversation, comment rule)
+/// `targets` in their order (`plan::naming_targets`) and the namer word
+/// `namer`. Bounds: per target, index ranges of `delphi_jobs_history` on
+/// (env, zid) only: the newest succeeded keyword run under the rule, in the
+/// rule's scope (newest first, one row), two existence checks and a count
 /// over the same range, and for each named run met there its own attempts
-/// and their manifest lines. At most `RULE_LIST_MAX` conversations, the
-/// list's own bound. It reads only `delphi_jobs`, `polis_queue_attempts` and
+/// and their manifest lines, and the named runs under the other rules of the
+/// same comment-set digest (`names_from`). At most three targets for each of
+/// `RULE_LIST_MAX` conversations, the list's own bound. It reads only `delphi_jobs`, `polis_queue_attempts` and
 /// `polis_queue_logs`, which the read login already reads.
 pub fn naming_sources(
     tx: &mut Transaction<'_>,
     env: &str,
-    zids: &[i32],
+    targets: &[(i32, &str)],
     namer: &str,
 ) -> Result<Vec<NamingSource>> {
-    if zids.is_empty() {
+    if targets.is_empty() {
         return Ok(Vec::new());
     }
+    let zids: Vec<i32> = targets.iter().map(|(zid, _)| *zid).collect();
+    let selections: Vec<String> = targets.iter().map(|(_, s)| (*s).to_owned()).collect();
+    let scopes: Vec<String> = targets
+        .iter()
+        .map(|(_, s)| super::plan::rule_scope(s))
+        .collect();
     // A named run "fell back" when it succeeded and its finalized output
     // manifest (the `manifest` line of one of its attempts whose SHA-256 the
     // run record holds) names the topic model `keywords`. Read by the run's
@@ -564,6 +588,7 @@ pub fn naming_sources(
                 s.job_id IS NOT NULL AND EXISTS (SELECT 1 FROM public.delphi_jobs n, d \
                    WHERE n.env = $1 AND n.zid = l.zid AND n.status = 'succeeded' \
                      AND n.config_effective ->> 'names_of' IS NOT NULL \
+                     AND n.config_effective ->> 'selection' = l.selection \
                      AND n.config_effective #>> '{{shadow,namer}}' = $3 \
                      AND n.config_effective #>> '{{shadow,selection_sha256}}' \
                          = s.config_effective #>> '{{shadow,selection_sha256}}' \
@@ -579,29 +604,51 @@ pub fn naming_sources(
                    WHERE s.job_id IS NOT NULL AND n.env = $1 AND n.zid = l.zid \
                      AND n.config_effective ->> 'names_of' = s.job_id::text \
                      AND n.config_effective #>> '{{shadow,namer}}' = $3) \
-         FROM unnest($2::int[]) WITH ORDINALITY AS l(zid, ord) \
+                , l.selection, \
+                (SELECT coalesce(jsonb_agg(jsonb_build_object('job_id', n.job_id::text, \
+                                                              'config', n.config_effective) \
+                                           ORDER BY n.created_at, n.job_id), '[]'::jsonb) \
+                   FROM public.delphi_jobs n, d \
+                   WHERE s.job_id IS NOT NULL AND n.env = $1 AND n.zid = l.zid \
+                     AND n.status = 'succeeded' \
+                     AND n.config_effective ->> 'names_of' IS NOT NULL \
+                     AND n.config_effective ->> 'selection' <> l.selection \
+                     AND n.config_effective #>> '{{shadow,namer}}' = $3 \
+                     AND n.config_effective #>> '{{shadow,comment_set_sha256}}' \
+                         = s.config_effective #>> '{{shadow,comment_set_sha256}}' \
+                     AND NOT (n.created_at < d.start AND {FELL_BACK})) \
+         FROM unnest($2::int[], $4::text[], $5::text[]) WITH ORDINALITY AS l(zid, selection, scope, ord) \
          LEFT JOIN LATERAL (SELECT j.job_id, j.config_effective FROM public.delphi_jobs j \
                 WHERE j.env = $1 AND j.zid = l.zid AND j.status = 'succeeded' \
-                  AND j.config_effective ->> 'selection' = $4 \
-                  AND j.config_effective ->> 'result_scope' = $5 \
+                  AND j.config_effective ->> 'selection' = l.selection \
+                  AND j.config_effective ->> 'result_scope' = l.scope \
                   AND j.config_effective ->> 'names_of' IS NULL \
                 ORDER BY j.created_at DESC, j.job_id DESC LIMIT 1) s ON true \
          ORDER BY l.ord"
     );
-    let rows = tx.query(
-        sql.as_str(),
-        &[&env, &zids, &namer, &super::plan::SELECTION, &SCOPE],
-    )?;
+    let rows = tx.query(sql.as_str(), &[&env, &zids, &namer, &selections, &scopes])?;
     rows.iter()
         .map(|r| {
             let job: Option<String> = r.try_get(1)?;
             let config: Option<Value> = r.try_get(2)?;
+            let alike: Value = r.try_get(7)?;
+            let names_from = config.as_ref().and_then(|source| {
+                let n = alike.as_array()?.iter().find(|n| {
+                    super::plan::same_comments_under_another_rule(source, &n["config"])
+                })?;
+                Some((
+                    n["job_id"].as_str()?.to_owned(),
+                    n["config"]["selection"].as_str()?.to_owned(),
+                ))
+            });
             Ok(NamingSource {
                 zid: r.try_get(0)?,
+                selection: r.try_get(6)?,
                 source: job.zip(config),
                 named: r.try_get(3)?,
                 asked: r.try_get(4)?,
                 asks: r.try_get(5)?,
+                names_from,
             })
         })
         .collect()
@@ -669,7 +716,14 @@ pub fn census(tx: &mut Transaction<'_>, zid: i32, selection: &str) -> Result<Com
             velocity: Some(r.try_get(7)?),
         });
     }
-    let selection = contract::select(selection, &comments, strict)?;
+    comment_set_of(&comments, selection, strict)
+}
+
+/// The census of `comments` (every comment of one conversation, each with
+/// its velocity) under `selection` and the conversation's strict moderation:
+/// what [`census`] computes from what it read.
+pub fn comment_set_of(comments: &[Comment], selection: &str, strict: bool) -> Result<CommentSet> {
+    let selection = contract::select(selection, comments, strict)?;
     let has_text = |c: &&Comment| !c.txt.trim().is_empty();
     let selected = comments
         .iter()
@@ -677,7 +731,7 @@ pub fn census(tx: &mut Transaction<'_>, zid: i32, selection: &str) -> Result<Com
         .filter(|c| selection.tids.binary_search(&c.tid).is_ok())
         .count() as i64;
     Ok(CommentSet {
-        digest: contract::comment_set_sha256(&comments),
+        digest: contract::comment_set_sha256(comments),
         comments: comments.iter().filter(has_text).count() as i64,
         selection: selection.name,
         selection_digest: selection.sha256,

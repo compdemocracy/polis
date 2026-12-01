@@ -15,7 +15,6 @@ on:
       - 'cdk/package*.json'
       - 'ci/probe_box/local/**'
       - 'ci/probe_box/ami/**'
-      - 'math/distrust-ca.sh'
       - 'server/mise.toml'
       - '.github/workflows/tls-trust.yml'
   push:
@@ -34,7 +33,6 @@ on:
       - 'cdk/package*.json'
       - 'ci/probe_box/local/**'
       - 'ci/probe_box/ami/**'
-      - 'math/distrust-ca.sh'
       - 'server/mise.toml'
       - '.github/workflows/tls-trust.yml'
   workflow_dispatch:
@@ -45,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [server, python, nginx, postgres, java, api, migrate, oidc, coordinator, file-server, clients, probe]
+        image: [server, python, nginx, postgres, api, migrate, oidc, coordinator, file-server, clients, probe]
     env:
       TLS_IMAGE_SELECTION: ${{ matrix.image }}
     # Match the arm64 runtime/probe builds without emulation.

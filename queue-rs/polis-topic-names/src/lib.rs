@@ -130,6 +130,17 @@ pub struct Record {
     pub namer: String,
     pub outcome: String,
     pub reason: Option<String>,
+    /// Named only: how many names are longer than
+    /// [`check::LONG_NAME_CHARS`] (kept, up to [`check::MAX_NAME_CHARS`]).
+    /// Absent when there is none, so a run whose names are all short writes
+    /// the file it wrote before.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub long_names: usize,
+    /// [`check::LONG_NAMES_WARNING`] when `long_names` is above 0; absent
+    /// otherwise, so a run whose names are all short writes the file it
+    /// wrote before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn: Option<&'static str>,
     /// Tries to reach the provider: 0 when no call was made, 2 only when the
     /// first try failed before anything was sent.
     pub attempts: u32,
@@ -146,6 +157,10 @@ pub struct Record {
     /// computed at, with its stated source, as given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<GivenPrice>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn finite_or_null<S: serde::Serializer>(x: &f64, s: S) -> Result<S::Ok, S::Error> {
@@ -256,6 +271,11 @@ pub fn name_topics_with(
     let run = decide_and_call(h, namer, access, cap, settings, &body, counted, worst);
     let outcome = run.outcome.word();
     let dollars = run.usage.and_then(|u| namer.dollars(given, &u));
+    let long_names = if run.outcome == Outcome::Named {
+        check::long_names(&run.names)
+    } else {
+        0
+    };
     NamesFile {
         schema: NAMES_SCHEMA,
         outcome: outcome.clone(),
@@ -279,6 +299,8 @@ pub fn name_topics_with(
             namer: namer.word(),
             outcome,
             reason: run.reason,
+            long_names,
+            warn: (long_names > 0).then_some(check::LONG_NAMES_WARNING),
             attempts: run.attempts,
             request_sent: run.request_sent,
             http_status: run.http_status,
@@ -683,7 +705,7 @@ mod tests {
     }
 
     /// One random reply body, and whether the marker was put inside a name
-    /// (always with a control character or past 50 characters, though a later
+    /// (always with a control character or past MAX_NAME_CHARS, though a later
     /// byte edit can make that name a valid one).
     fn mutate(rng: &mut Rng, reply: &Value) -> (Vec<u8>, bool) {
         let mut in_name = false;
@@ -714,7 +736,8 @@ mod tests {
                         let bad = match rng.below(3) {
                             0 => format!("{MARKER}\u{7}"),
                             1 => format!("\u{202E}{MARKER}"),
-                            _ => MARKER.repeat(3),
+                            // Past MAX_NAME_CHARS (200): 11 x 19 characters.
+                            _ => MARKER.repeat(11),
                         };
                         set(
                             &mut inner,

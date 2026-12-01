@@ -1235,7 +1235,7 @@ fn stored_named_run(
     let job = Uuid::new_v4();
     let config = serde_json::json!({
         "selection": plan::SELECTION, "names_of": source,
-        "result_scope": plan::names_scope(&namer()),
+        "result_scope": plan::names_scope(plan::SELECTION, &namer()),
         "shadow": {"namer": namer(), "selection_sha256": digest,
                    "comment_set_sha256": format!("{digest}-set"), "comments": 3,
                    "names_of": source, "price_bound_micro_usd": bound}});
@@ -1312,7 +1312,7 @@ fn named_outcome(f: &Fixture, zid: i32, source: &str, digest: &str, topic: &str,
     let attempt = Uuid::new_v4();
     let config = serde_json::json!({
         "selection": plan::SELECTION, "names_of": source,
-        "result_scope": plan::names_scope(&namer()),
+        "result_scope": plan::names_scope(plan::SELECTION, &namer()),
         "shadow": {"namer": namer(), "selection_sha256": digest,
                    "comment_set_sha256": format!("{digest}-set"), "comments": 3,
                    "names_of": source, "price_bound_micro_usd": 500_000}});
@@ -1475,7 +1475,10 @@ fn a_listed_conversation_is_named_once_and_only_under_a_daily_limit() {
     assert_eq!((*zid, job), (381, &flight.job_id));
     assert_eq!(config["names_of"], source.as_str());
     assert_eq!(config["naming"], plan::shadow_naming());
-    assert_eq!(config["result_scope"], plan::names_scope(&namer()).as_str());
+    assert_eq!(
+        config["result_scope"],
+        plan::names_scope(plan::SELECTION, &namer()).as_str()
+    );
     assert_eq!(config["shadow"]["namer"], namer().as_str());
     assert_eq!(config["shadow"]["price_bound_micro_usd"], 500_000);
     assert_eq!(config["shadow"]["selection_sha256"], "digest381");
@@ -1807,6 +1810,112 @@ fn a_conversation_already_named_for_the_same_comments_is_passed_over() {
     let named = named_jobs(&f);
     assert_eq!(named.len(), 2);
     assert_eq!(named[1].2["names_of"], changed.as_str());
+}
+
+/// A constructed finished keyword run of `zid` under the comment rule
+/// `rule`, in the rule's scope, whose census was over the comment set `set`
+/// (its digest) and kept `selected` of its 3 comments with text.
+fn rule_keyword_source(
+    f: &Fixture,
+    zid: i32,
+    rule: &str,
+    set: &str,
+    selected: i64,
+) -> (String, Value) {
+    let job = Uuid::new_v4();
+    let config = serde_json::json!({
+        "selection": rule, "result_scope": plan::rule_scope(rule),
+        "result_backend": "postgres", "exclude_comment_selections": false,
+        "shadow": {"schema": "delphi-shadow/2", "comment_set_sha256": set,
+                   "comments": 3, "selection": rule, "selection_sha256": format!("{rule}-{set}"),
+                   "selected": selected, "size_class": "small"}});
+    let mut c = f.superuser();
+    let mut tx = c.transaction().unwrap();
+    tx.batch_execute("SET LOCAL session_replication_role = replica")
+        .unwrap();
+    tx.execute(
+        "INSERT INTO delphi_jobs(job_id,env,zid,kind,origin,status,config_effective) \
+         VALUES($1,$2,$3,'full_pipeline','queued','succeeded',$4)",
+        &[&job, &ENV, &zid, &config],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    (job.to_string(), config)
+}
+
+/// A succeeded named run of `source` (its configuration `source_config`) by
+/// the shadow's namer, as the scheduler admits it, admitted today with no
+/// output manifest found (so it counts as named). Returns its job id.
+fn stored_names_of(f: &Fixture, zid: i32, source: &str, source_config: &Value) -> String {
+    let a = plan::names_admission(zid, source, source_config, &plan::shadow_naming()).unwrap();
+    let mut config = a.config;
+    config["result_scope"] = a.scope.into();
+    let mut c = f.superuser();
+    let mut tx = c.transaction().unwrap();
+    tx.batch_execute("SET LOCAL session_replication_role = replica")
+        .unwrap();
+    tx.execute(
+        "INSERT INTO delphi_jobs(job_id,env,zid,kind,origin,status,config_effective) \
+         VALUES($1,$2,$3,'full_pipeline','queued','succeeded',$4)",
+        &[&a.job_id, &ENV, &zid, &config],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    a.job_id.to_string()
+}
+
+/// Two comment rules of one conversation that keep the same comments are
+/// named once: the every-comment map of a conversation with nothing
+/// moderated takes the names of its participant-shown map, said once, and
+/// no named run is made for it. Where the sets differ (one comment
+/// moderated out, so every comment keeps one more), each is named.
+#[test]
+fn identical_comment_sets_under_two_rules_are_named_once_and_differing_ones_each() {
+    let f = Fixture::new();
+    f.conversation(431, 3);
+    f.conversation(432, 3);
+    let (shown431, shown431_config) =
+        rule_keyword_source(&f, 431, plan::SELECTION, &"a".repeat(64), 3);
+    let named431 = stored_names_of(&f, 431, &shown431, &shown431_config);
+    let (every431, _) = rule_keyword_source(&f, 431, plan::ALL_COMMENTS, &"a".repeat(64), 3);
+    let (shown432, shown432_config) =
+        rule_keyword_source(&f, 432, plan::SELECTION, &"b".repeat(64), 2);
+    stored_names_of(&f, 432, &shown432, &shown432_config);
+    let (every432, _) = rule_keyword_source(&f, 432, plan::ALL_COMMENTS, &"b".repeat(64), 3);
+    let cfg = f.config(&[
+        ("DELPHI_SHADOW_BENCHMARK", "c431 c432"),
+        (NAMED, "c431 c432"),
+        ("DELPHI_SHADOW_ALL_COMMENTS", "c431 c432"),
+        (DAILY, "5"),
+    ]);
+    let mut s = Scheduler::new(&cfg).unwrap();
+    // Whatever the scheduler admits (a keyword run, the one named run) is
+    // ended, so every step of the cycle is reached.
+    for _ in 0..8 {
+        s.cycle().unwrap();
+        if let Some(flight) = s.state.in_flight.clone() {
+            f.cancel(&flight.job_id);
+            s.cycle().unwrap();
+        }
+    }
+    let named = named_jobs(&f);
+    assert_eq!(named.len(), 3, "the two stored and one new: {named:?}");
+    assert_eq!(named[2].0, 432);
+    assert_eq!(named[2].2["names_of"], every432.as_str());
+    assert_eq!(named[2].2["selection"], plan::ALL_COMMENTS);
+    assert!(
+        named
+            .iter()
+            .all(|(_, _, c)| c["names_of"] != every431.as_str()),
+        "431's every-comment map is not named again"
+    );
+    let shared = kept_events(&f, "names_shared");
+    assert_eq!(shared.len(), 1, "said once: {shared:?}");
+    assert_eq!(shared[0]["job_id"], every431.as_str());
+    assert_eq!(shared[0]["selection"], plan::ALL_COMMENTS);
+    assert_eq!(shared[0]["names_from"], named431.as_str());
+    assert_eq!(shared[0]["names_from_selection"], plan::SELECTION);
+    assert_eq!(shared[0]["namer"], namer().as_str());
 }
 
 /// A named run not yet ended is taken up from Postgres, by a scheduler that

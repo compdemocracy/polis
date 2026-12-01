@@ -6,7 +6,8 @@
   "scripts": {
     "build": "tsc",
     "start": "ts-node src/index.ts",
-    "dev": "nodemon --watch 'src/**/*.ts' --exec 'ts-node' src/index.ts"
+    "dev": "nodemon --watch 'src/**/*.ts' --exec 'ts-node' src/index.ts",
+    "test:triggers": "node --test triggers/user-merge.test.mjs"
   },
   "dependencies": {
     "@simulacrum/auth0-simulator": "0.10.2",

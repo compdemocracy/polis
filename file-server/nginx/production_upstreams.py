@@ -30,8 +30,8 @@ SHARED_IMAGES = {'polis-api-shadow': 'polis-api', 'polis-api-shadow-reads': 'pol
 
 # A shadow selection is refused together with the route that writes what it
 # observes, so the checker renders the shadows in a selection of their own.
-# No route writes comments yet; the name reserved for it is refused with the
-# comment shadow by the deploy hook and its validation already. A read shadow
+# postComments writes comments; the renderer, the deploy hook and its
+# validation each refuse it with the comment shadow. A read shadow
 # is refused together with the read route that has Rust answer that read.
 SHADOW_CONFLICTS = {'votesShadow': 'postVotes', 'commentsShadow': 'postComments',
                     'votesReadShadow': 'votesRead', 'commentsReadShadow': 'comments',
@@ -417,6 +417,7 @@ def check(root):
     documents = {}
     for path in paths:
         if path in (folder / 'rust-api/upstreams.conf.template',
+                    folder / 'rust-api/postComments-target.conf.template',
                     folder / 'rust-api/shadow-mirror.conf.template',
                     folder / 'rust-api/shadow-read-mirror.conf.template'):
             continue  # Their placeholders are checked after the real renderer.
