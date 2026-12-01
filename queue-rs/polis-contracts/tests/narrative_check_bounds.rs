@@ -2,7 +2,7 @@
 //! the worst shapes for the check, checked within a stated time and memory.
 //! One test in its own binary, so no other test allocates while it counts.
 use polis_contracts::delphi_job_result::Tid;
-use polis_contracts::delphi_narrative_check::{check_narrative, Verdict};
+use polis_contracts::delphi_narrative_check::{check_narrative, Exported, FailReason};
 use polis_contracts::delphi_narrative_exchange::{ExportedSection, SectionName, MAX_IMPORT_BYTES};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -32,8 +32,8 @@ static ALLOCATOR: Counting = Counting;
 
 /// The stated bounds, for a debug build (the one `cargo test` makes): a 1 MiB
 /// import is checked in under 2 s, allocating at most 8 times its size at
-/// its peak. Measured on an M4 Pro, debug: 70 to 140 ms, and a peak of 0.9
-/// to 2.6 bytes per input byte, across the three shapes below.
+/// its peak. Measured on an M4 Pro, debug, across the shapes below: see the
+/// lines the test prints (`-- --nocapture`).
 const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_PEAK_PER_BYTE: usize = 8;
 
@@ -119,29 +119,69 @@ fn import(text: &str, cites: usize) -> Vec<u8> {
     body.into_bytes()
 }
 
+/// An import as close under 1 MiB as it goes, of one result whose document
+/// is `open`, then `element` repeated, then `close`: the most elements the
+/// loose pass collects into one list before its count is checked.
+fn tiny(open: &str, element: &str, close: &str) -> Vec<u8> {
+    let head = format!("{{\"schema_version\":1,\"conversation_id\":\"demo\",\"report_id\":\"rdemo\",\"export_id\":\"external_00000000-0000-4000-8000-000000000000\",\"input_digest\":\"abababababababababababababababababababababababababababababababab\",\"section\":null,\"model\":\"example-model 1.0\",\"results\":[{{\"section\":\"s0\",\"report_data\":{{\"id\":\"d\",\"title\":\"A title\",{open}");
+    let tail = format!("{close}}}}}]}}");
+    let n = (MAX_IMPORT_BYTES - head.len() - tail.len() + 1) / (element.len() + 1);
+    let body = format!("{head}{}{tail}", vec![element; n].join(","));
+    assert!(body.len() <= MAX_IMPORT_BYTES, "{}", body.len());
+    assert!(body.len() > MAX_IMPORT_BYTES - 64, "{}", body.len());
+    body.into_bytes()
+}
+
 #[test]
 fn a_one_mebibyte_import_is_checked_within_the_stated_time_and_memory() {
     let pack = pack();
     let shapes = [
         // Every clause citing 100 comments: the most lookups 1 MiB holds.
-        ("citations", import("x", 100)),
+        ("citations", import("x", 100), None),
         // Text of escapes only: every string decoded into a buffer of its own.
-        ("escaped text", import(&"\\u00e9".repeat(600), 0)),
+        ("escaped text", import(&"\\u00e9".repeat(600), 0), None),
         // Plain text at the clause limit.
-        ("plain text", import(&"z".repeat(4000), 1)),
+        ("plain text", import(&"z".repeat(4000), 1), None),
+        // Many tiny elements, each its own entry in a growing list: about
+        // 70,000 empty sentences in one paragraph,
+        (
+            "tiny sentences",
+            tiny(
+                "\"paragraphs\":[{\"id\":\"p\",\"title\":\"t\",\"sentences\":[",
+                "{\"clauses\":[]}",
+                "]}]",
+            ),
+            Some(FailReason::SentenceCount),
+        ),
+        // about 37,000 one-letter clauses in one sentence,
+        (
+            "tiny clauses",
+            tiny(
+                "\"paragraphs\":[{\"id\":\"p\",\"title\":\"t\",\"sentences\":[{\"clauses\":[",
+                "{\"text\":\"x\",\"citations\":[]}",
+                "]}]}]",
+            ),
+            Some(FailReason::ClauseCount),
+        ),
+        // and about 23,000 empty paragraphs in one document.
+        (
+            "tiny paragraphs",
+            tiny(
+                "\"paragraphs\":[",
+                "{\"id\":\"p\",\"title\":\"t\",\"sentences\":[]}",
+                "]",
+            ),
+            Some(FailReason::ParagraphCount),
+        ),
     ];
-    for (name, body) in &shapes {
+    for (name, body, want) in &shapes {
         let before = CURRENT.load(Relaxed);
         PEAK.store(before, Relaxed);
         let start = Instant::now();
-        let verdict = check_narrative(body, &pack);
+        let verdict = check_narrative(body, &pack, Exported::WholePack);
         let took = start.elapsed();
         let peak = PEAK.load(Relaxed) - before;
-        assert!(
-            matches!(verdict, Verdict::Sealed(_)),
-            "{name}: {:?}",
-            verdict.reason()
-        );
+        assert_eq!(verdict.reason(), *want, "{name}");
         drop(verdict);
         println!(
             "{name}: {} bytes checked in {took:?}, peak {} bytes allocated ({:.1} per input byte)",

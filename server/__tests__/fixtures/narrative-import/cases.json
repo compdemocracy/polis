@@ -1521,6 +1521,236 @@
     {
       "name": "the body a string",
       "body": "narrative"
+    },
+    {
+      "name": "the body an array of its fields in order",
+      "body": [
+        1,
+        "demo",
+        "rdemo",
+        "external_00000000-0000-4000-8000-000000000000",
+        "abababababababababababababababababababababababababababababababab",
+        "group_informed_consensus",
+        "example-model 1.0",
+        [
+          {
+            "section": "group_informed_consensus",
+            "report_data": {
+              "id": "gic",
+              "title": "What holds",
+              "paragraphs": [
+                {
+                  "id": "p1",
+                  "title": "Common ground",
+                  "sentences": [
+                    {
+                      "clauses": [
+                        {
+                          "text": "Most people agree.",
+                          "citations": [
+                            1,
+                            2
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a result an array of its fields in order",
+      "set": [
+        [
+          [
+            "results",
+            0
+          ],
+          [
+            "group_informed_consensus",
+            {
+              "id": "gic",
+              "title": "What holds",
+              "paragraphs": [
+                {
+                  "id": "p1",
+                  "title": "Common ground",
+                  "sentences": [
+                    {
+                      "clauses": [
+                        {
+                          "text": "Most people agree.",
+                          "citations": [
+                            1,
+                            2
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "report_data an array of its fields in order",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data"
+          ],
+          [
+            "gic",
+            "What holds",
+            [
+              {
+                "id": "p1",
+                "title": "Common ground",
+                "sentences": [
+                  {
+                    "clauses": [
+                      {
+                        "text": "Most people agree.",
+                        "citations": [
+                          1,
+                          2
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a paragraph an array of its fields in order",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0
+          ],
+          [
+            "p1",
+            "Common ground",
+            [
+              {
+                "clauses": [
+                  {
+                    "text": "Most people agree.",
+                    "citations": [
+                      1,
+                      2
+                    ]
+                  }
+                ]
+              }
+            ]
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a sentence an array of its fields in order",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0
+          ],
+          [
+            [
+              {
+                "text": "Most people agree.",
+                "citations": [
+                  1,
+                  2
+                ]
+              }
+            ]
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "a clause an array of its fields in order",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data",
+            "paragraphs",
+            0,
+            "sentences",
+            0,
+            "clauses",
+            0
+          ],
+          [
+            "Most people agree.",
+            [
+              1,
+              2
+            ]
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "report_data arrays at every level",
+      "set": [
+        [
+          [
+            "results",
+            0,
+            "report_data"
+          ],
+          [
+            "gic",
+            "What holds",
+            [
+              [
+                "p1",
+                "Common ground",
+                [
+                  [
+                    [
+                      [
+                        "Most people agree.",
+                        [
+                          1,
+                          2
+                        ]
+                      ]
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
     }
   ],
   "rust_stricter": [

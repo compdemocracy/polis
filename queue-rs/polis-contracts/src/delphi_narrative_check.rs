@@ -15,13 +15,19 @@
 //!   4000 UTF-16 code units (JavaScript's `length`); and one result's
 //!   compact JSON at most 250,000 bytes (Node's storage limit in
 //!   `validateResults`);
-//! - every section the import names is in the pack: the import's own
-//!   `section` (the one section exported, or `null` for the whole pack) and
-//!   each result's section, once each, covering exactly what was exported;
+//! - every object is a JSON object: an array in its place is refused, as
+//!   Node's schema refuses it;
+//! - the sections exported are the ones the job's record says were
+//!   ([`Exported`], supplied by the caller from the pack job and its export,
+//!   never read from the import); the import's own `section` says the same
+//!   (the one section exported, or `null` for the whole pack), and each
+//!   result's section is in the pack and was exported, once each, covering
+//!   exactly what was exported;
 //! - every citation is a comment id in its own section's pack entry.
 //!
-//! It does not judge the narrative, compare digests or identities (the
-//! import route does that before admission), read or write anything, or
+//! It does not judge the narrative, compare digests or identities (binding
+//! the import to its export through `export_id` and `input_digest` is the
+//! caller's, before it calls this), read or write anything, or
 //! keep any state between calls: it is a pure function of its two
 //! arguments. Nothing calls it yet; the derived worker's dispatch will.
 //!
@@ -35,9 +41,10 @@
 //! it breaks; then to the import type) and serialized once more to measure
 //! its compact size. Measured on a 1 MiB import: tests/narrative_check_bounds.rs.
 use crate::delphi_job_result::Tid;
+use crate::delphi_narrative_exchange::object_only;
 use crate::delphi_narrative_exchange::{
-    compact_bytes, js_length, ExportedSection, NarrativeImport, MAX_IMPORT_BYTES, MAX_RESULT_BYTES,
-    MAX_SECTIONS,
+    compact_bytes, js_length, ExportedSection, NarrativeImport, SectionName, MAX_IMPORT_BYTES,
+    MAX_RESULT_BYTES, MAX_SECTIONS,
 };
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -152,12 +159,15 @@ pub const MAX_DETAIL_CHARS: usize = 300;
 pub struct Failure {
     pub reason: FailReason,
     /// Where, as a JSON path (`results[2].report_data.paragraphs[0]`), and
-    /// what; at most [`MAX_DETAIL_CHARS`] characters.
+    /// what; at most [`MAX_DETAIL_CHARS`] characters. Escaped as Rust's
+    /// `escape_debug` escapes (`\n`, `\u{1b}`, `\"`): a key or value
+    /// from the import, which a parse error may quote, can put no control
+    /// character, newline or terminal escape into a log.
     pub detail: String,
 }
 impl Failure {
     fn new(reason: FailReason, detail: impl Into<String>) -> Self {
-        let mut detail: String = detail.into();
+        let mut detail: String = detail.into().escape_debug().to_string();
         if let Some((cut, _)) = detail.char_indices().nth(MAX_DETAIL_CHARS) {
             detail.truncate(cut);
         }
@@ -188,24 +198,43 @@ impl Verdict {
     }
 }
 
+/// What the export an import answers included, as the job's record states
+/// it: the caller reads it from the pack job and its export, never from the
+/// import being checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exported<'a> {
+    /// Every section of the pack (the import's `section` is `null`).
+    WholePack,
+    /// The one section named (the import's `section` is this name).
+    Section(&'a SectionName),
+}
+
 /// Checks one imported narrative, its body as the import route received it,
-/// against the stored prompt pack it was exported from: every section of the
-/// pack, with the comment ids each may cite. The sections exported are the
-/// import's own `section` when it names one, else the whole pack.
+/// against the stored prompt pack it was exported from (every section of the
+/// pack, with the comment ids each may cite) and what that export included,
+/// from the job's record. The import's own `section` must say the same as
+/// `exported`; it never widens or narrows what is held to.
 ///
-/// The first failure found wins, in this order: the pack; the raw size; the
-/// loose shape; the document limits, in document order; the import type; the
-/// compact size; the import's own section; then each result in order (its
-/// section, a repeat, its citations, its size); then exported sections left
-/// without a result.
-pub fn check_narrative(import: &[u8], pack: &[ExportedSection]) -> Verdict {
-    match check(import, pack) {
+/// The caller has already bound the import to its export (its `export_id`
+/// and `input_digest` are the export's); this check does not compare them.
+///
+/// The first failure found wins, in this order: the pack and the record; the
+/// raw size; the loose shape; the document limits, in document order; the
+/// import type; the compact size; the import's own section; then each result
+/// in order (its section, a repeat, its citations, its size); then exported
+/// sections left without a result.
+pub fn check_narrative(import: &[u8], pack: &[ExportedSection], exported: Exported<'_>) -> Verdict {
+    match check(import, pack, exported) {
         Ok(import) => Verdict::Sealed(import),
         Err(failure) => Verdict::Failed(failure),
     }
 }
 
-fn check(body: &[u8], pack: &[ExportedSection]) -> Result<NarrativeImport, Failure> {
+fn check(
+    body: &[u8],
+    pack: &[ExportedSection],
+    record: Exported<'_>,
+) -> Result<NarrativeImport, Failure> {
     use FailReason as R;
     if pack.is_empty() {
         return Err(Failure::new(R::PackInvalid, "the pack has no sections"));
@@ -216,6 +245,17 @@ fn check(body: &[u8], pack: &[ExportedSection]) -> Result<NarrativeImport, Failu
             return Err(Failure::new(
                 R::PackInvalid,
                 format!("the pack names section {} twice", section.section.as_str()),
+            ));
+        }
+    }
+    if let Exported::Section(name) = record {
+        if !by_name.contains_key(name.as_str()) {
+            return Err(Failure::new(
+                R::PackInvalid,
+                format!(
+                    "the record exported section {}, which is not in the pack",
+                    name.as_str()
+                ),
             ));
         }
     }
@@ -239,15 +279,38 @@ fn check(body: &[u8], pack: &[ExportedSection]) -> Result<NarrativeImport, Failu
         ));
     }
 
-    let exported: HashSet<&str> = match &import.section {
-        Some(name) if !by_name.contains_key(name.as_str()) => {
+    match (&import.section, record) {
+        (Some(name), _) if !by_name.contains_key(name.as_str()) => {
             return Err(Failure::new(
                 R::UnknownSection,
                 format!("section {} is not in the pack", name.as_str()),
             ));
         }
-        Some(name) => HashSet::from([name.as_str()]),
-        None => by_name.keys().copied().collect(),
+        (None, Exported::WholePack) => {}
+        (Some(name), Exported::Section(exported)) if name == exported => {}
+        (said, record) => {
+            let words = |s: Option<&SectionName>| {
+                s.map_or("the whole pack".to_owned(), |n| {
+                    format!("section {}", n.as_str())
+                })
+            };
+            let recorded = match record {
+                Exported::WholePack => None,
+                Exported::Section(name) => Some(name),
+            };
+            return Err(Failure::new(
+                R::SectionNotExported,
+                format!(
+                    "the import answers {}; the export was {}",
+                    words(said.as_ref()),
+                    words(recorded)
+                ),
+            ));
+        }
+    }
+    let exported: HashSet<&str> = match record {
+        Exported::Section(name) => HashSet::from([name.as_str()]),
+        Exported::WholePack => by_name.keys().copied().collect(),
     };
     let mut seen: HashSet<&str> = HashSet::with_capacity(exported.len());
     for (i, result) in import.results.as_slice().iter().enumerate() {
@@ -319,21 +382,28 @@ fn check(body: &[u8], pack: &[ExportedSection]) -> Result<NarrativeImport, Failu
 // --- the loose shape: only what the limits need, every length unbounded -------
 //
 // Fields not named here are skipped (the import type refuses unknown ones
-// next); text borrows from the body when it holds no escape.
+// next); text borrows from the body when it holds no escape. Each level is
+// read from a JSON object only (`object_only!`), as the import type reads
+// it: an array in an object's place fails here, first.
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct LooseImport<'a> {
     #[serde(borrow)]
     results: Vec<LooseResult<'a>>,
 }
+object_only!(LooseImport<'a> => LooseImport, "an object (the import)");
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct LooseResult<'a> {
     #[serde(borrow)]
     report_data: LooseDocument<'a>,
 }
+object_only!(LooseResult<'a> => LooseResult, "an object (a result)");
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct LooseDocument<'a> {
     #[serde(borrow)]
     id: Cow<'a, str>,
@@ -342,8 +412,10 @@ struct LooseDocument<'a> {
     #[serde(borrow)]
     paragraphs: Vec<LooseParagraph<'a>>,
 }
+object_only!(LooseDocument<'a> => LooseDocument, "an object (a document)");
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct LooseParagraph<'a> {
     #[serde(borrow)]
     id: Cow<'a, str>,
@@ -352,14 +424,18 @@ struct LooseParagraph<'a> {
     #[serde(borrow)]
     sentences: Vec<LooseSentence<'a>>,
 }
+object_only!(LooseParagraph<'a> => LooseParagraph, "an object (a paragraph)");
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct LooseSentence<'a> {
     #[serde(borrow)]
     clauses: Vec<LooseClause<'a>>,
 }
+object_only!(LooseSentence<'a> => LooseSentence, "an object (a sentence)");
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct LooseClause<'a> {
     #[serde(borrow)]
     text: Cow<'a, str>,
@@ -367,6 +443,7 @@ struct LooseClause<'a> {
     /// allocates nothing. The values are checked by the import type.
     citations: Vec<IgnoredAny>,
 }
+object_only!(LooseClause<'a> => LooseClause, "an object (a clause)");
 
 fn count(
     path: &str,
@@ -545,14 +622,36 @@ mod tests {
         pack(&[("s", &[1, 2, 3])])
     }
 
+    /// The section a body says it answers, when it names one in the pack's
+    /// pattern: the record that agrees with the import.
+    fn said(body: &[u8]) -> Option<SectionName> {
+        serde_json::from_slice::<Value>(body)
+            .ok()?
+            .get("section")?
+            .as_str()
+            .and_then(|s| SectionName::new(s).ok())
+    }
+
+    fn agreeing(said: &Option<SectionName>) -> Exported<'_> {
+        said.as_ref().map_or(Exported::WholePack, Exported::Section)
+    }
+
+    /// The reason, checked against a record that exported what the import
+    /// says it answers (the tests of a record that disagrees name it).
     fn reason(body: &[u8], pack: &[ExportedSection]) -> Option<FailReason> {
-        check_narrative(body, pack).reason()
+        check_narrative(body, pack, agreeing(&said(body))).reason()
+    }
+
+    fn s(name: &str) -> SectionName {
+        SectionName::new(name).unwrap()
     }
 
     #[test]
     fn a_narrative_within_its_pack_is_sealed_as_the_import_route_decodes_it() {
         let body = bytes(&base());
-        let Verdict::Sealed(sealed) = check_narrative(&body, &base_pack()) else {
+        let Verdict::Sealed(sealed) =
+            check_narrative(&body, &base_pack(), Exported::Section(&s("s")))
+        else {
             panic!("refused");
         };
         assert_eq!(sealed, NarrativeImport::decode(&body).unwrap());
@@ -616,7 +715,7 @@ mod tests {
             // What the schema takes, the check's schema and limits take:
             // whether the results then fit the pack is the results checks'
             // (one case repeats a section 99 times, as Node's schema allows).
-            let verdict = check_narrative(&body, &pack_of(&body));
+            let verdict = check_narrative(&body, &pack_of(&body), Exported::WholePack);
             assert!(
                 !matches!(
                     verdict.reason(),
@@ -637,10 +736,30 @@ mod tests {
         }
         for (name, case) in named(&c, "refused").chain(named(&c, "rust_stricter")) {
             let body = case_body(case, &c["base"]);
-            assert!(reason(&body, &pack_of(&body)).is_some(), "{name}: sealed");
+            // Against a pack and a record that agree with the body, so it
+            // fails for its schema or a limit and for nothing after them.
+            let pack = pack_of(&body);
+            let said = said(&body).filter(|n| pack.iter().any(|p| p.section == *n));
+            let verdict = check_narrative(&body, &pack, agreeing(&said));
+            assert!(
+                matches!(
+                    verdict.reason(),
+                    Some(
+                        FailReason::ImportTooLarge
+                            | FailReason::NotTheImportSchema
+                            | FailReason::ResultCount
+                            | FailReason::ParagraphCount
+                            | FailReason::SentenceCount
+                            | FailReason::ClauseCount
+                            | FailReason::CitationCount
+                            | FailReason::TextLength
+                    )
+                ),
+                "{name}: {verdict:?}"
+            );
             counted.1 += 1;
         }
-        assert_eq!(counted, (24, 82));
+        assert_eq!(counted, (24, 89));
     }
 
     #[test]
@@ -660,7 +779,7 @@ mod tests {
                     citation_ids: serde_json::from_value(s["citation_ids"].clone()).unwrap(),
                 })
                 .collect();
-            let verdict = match check_narrative(&bytes(&v), &exported) {
+            let verdict = match check_narrative(&bytes(&v), &exported, Exported::WholePack) {
                 Verdict::Sealed(_) => "accepted",
                 Verdict::Failed(_) => "refused",
             };
@@ -801,7 +920,7 @@ mod tests {
         let body = bytes(&v);
         assert!(body.len() < MAX_IMPORT_BYTES);
         let p = pack(&[("s", &ids)]);
-        let Verdict::Failed(f) = check_narrative(&body, &p) else {
+        let Verdict::Failed(f) = check_narrative(&body, &p, Exported::Section(&s("s"))) else {
             panic!("sealed");
         };
         assert_eq!(f.reason, FailReason::CitationCount);
@@ -813,36 +932,98 @@ mod tests {
         use FailReason as R;
         let r = |s: &str, id: u32| result(s, simple(json!([clause("x", json!([id]))])));
         let ab = pack(&[("a", &[1]), ("b", &[2])]);
-        let cases: [(Value, Value, Option<R>); 9] = [
-            (json!(null), json!([r("a", 1), r("b", 2)]), None),
-            (json!(null), json!([r("b", 2), r("a", 1)]), None),
-            (json!("a"), json!([r("a", 1)]), None),
-            (json!("b"), json!([r("b", 2)]), None),
-            (json!("z"), json!([r("a", 1)]), Some(R::UnknownSection)),
+        let (a, b, z) = (s("a"), s("b"), s("z"));
+        let whole = Exported::WholePack;
+        let cases: [(Value, Exported, Value, Option<R>); 14] = [
+            (json!(null), whole, json!([r("a", 1), r("b", 2)]), None),
+            (json!(null), whole, json!([r("b", 2), r("a", 1)]), None),
+            (json!("a"), Exported::Section(&a), json!([r("a", 1)]), None),
+            (json!("b"), Exported::Section(&b), json!([r("b", 2)]), None),
+            (
+                json!("z"),
+                Exported::Section(&a),
+                json!([r("a", 1)]),
+                Some(R::UnknownSection),
+            ),
+            (
+                json!("z"),
+                whole,
+                json!([r("a", 1)]),
+                Some(R::UnknownSection),
+            ),
             (
                 json!(null),
+                whole,
                 json!([r("a", 1), r("z", 2)]),
                 Some(R::UnknownSection),
             ),
             (
                 json!("a"),
+                Exported::Section(&a),
                 json!([r("a", 1), r("b", 2)]),
                 Some(R::SectionNotExported),
             ),
             (
                 json!(null),
+                whole,
                 json!([r("a", 1), r("a", 1)]),
                 Some(R::DuplicateSection),
             ),
-            (json!(null), json!([r("a", 1)]), Some(R::SectionsMissing)),
+            (
+                json!(null),
+                whole,
+                json!([r("a", 1)]),
+                Some(R::SectionsMissing),
+            ),
+            // The record, not the import, says what was exported: an import
+            // that names one section of a whole-pack export is not held to
+            // that section alone, and the other way round.
+            (
+                json!("a"),
+                whole,
+                json!([r("a", 1)]),
+                Some(R::SectionNotExported),
+            ),
+            (
+                json!(null),
+                Exported::Section(&a),
+                json!([r("a", 1)]),
+                Some(R::SectionNotExported),
+            ),
+            (
+                json!("b"),
+                Exported::Section(&a),
+                json!([r("b", 2)]),
+                Some(R::SectionNotExported),
+            ),
+            // A record naming a section the pack lacks: the record is wrong.
+            (
+                json!("z"),
+                Exported::Section(&z),
+                json!([r("a", 1)]),
+                Some(R::PackInvalid),
+            ),
         ];
-        for (section, results, want) in cases {
+        for (section, exported, results, want) in cases {
             let v = import(section.clone(), results.clone());
-            assert_eq!(reason(&bytes(&v), &ab), want, "{section} {results}");
+            assert_eq!(
+                check_narrative(&bytes(&v), &ab, exported).reason(),
+                want,
+                "{section} {exported:?} {results}"
+            );
         }
         // A duplicate is found before the section it leaves uncovered.
         let v = import(json!(null), json!([r("b", 2), r("b", 2)]));
         assert_eq!(reason(&bytes(&v), &ab), Some(R::DuplicateSection));
+        // The disagreement is named, with both sides.
+        let v = import(json!("a"), json!([r("a", 1)]));
+        let Verdict::Failed(f) = check_narrative(&bytes(&v), &ab, whole) else {
+            panic!("sealed");
+        };
+        assert_eq!(
+            f.detail,
+            "the import answers section a; the export was the whole pack"
+        );
     }
 
     #[test]
@@ -891,7 +1072,9 @@ mod tests {
             .replace("\"citations\":[1]", "\"citations\":[1.0]");
         assert_eq!(reason(body.as_bytes(), &ab), None);
         // The failure names the comment and where it was cited.
-        let Verdict::Failed(f) = check_narrative(&cite(json!([1, 2])), &ab) else {
+        let Verdict::Failed(f) =
+            check_narrative(&cite(json!([1, 2])), &ab, Exported::Section(&s("a")))
+        else {
             panic!("sealed");
         };
         assert_eq!(
@@ -958,12 +1141,92 @@ mod tests {
             bytes(&unknown),
             bytes(&missing),
         ] {
-            let Verdict::Failed(f) = check_narrative(&body, &p) else {
+            let Verdict::Failed(f) = check_narrative(&body, &p, Exported::Section(&s("s"))) else {
                 panic!("sealed");
             };
             assert_eq!(f.reason, FailReason::NotTheImportSchema);
             assert!(f.detail.chars().count() <= MAX_DETAIL_CHARS);
         }
+    }
+
+    #[test]
+    fn an_array_in_place_of_any_object_fails_as_not_the_import_schema() {
+        let p = base_pack();
+        let base = base();
+        let r = "/results/0".to_owned();
+        let d = "/results/0/report_data";
+        let places: [(String, Value); 7] = [
+            (r.clone(), json!(["s", base["results"][0]["report_data"]])),
+            (
+                d.to_owned(),
+                json!(["d", "A title", [{"id": "p", "title": "A paragraph", "sentences": [{"clauses": [{"text": "x", "citations": [1]}]}]}]]),
+            ),
+            (
+                format!("{d}/paragraphs/0"),
+                json!(["p", "A paragraph", [{"clauses": [{"text": "x", "citations": [1]}]}]]),
+            ),
+            (
+                format!("{d}/paragraphs/0/sentences/0"),
+                json!([[{"text": "x", "citations": [1]}]]),
+            ),
+            (
+                format!("{d}/paragraphs/0/sentences/0/clauses/0"),
+                json!(["x", [1]]),
+            ),
+            // Every level of the document at once.
+            (
+                d.to_owned(),
+                json!(["d", "t", [["p", "t", [[[["x", [1]]]]]]]]),
+            ),
+            // The result and its document both.
+            (r, json!(["s", ["d", "t", [["p", "t", [[[["x", [1]]]]]]]]])),
+        ];
+        for (path, value) in places {
+            let mut v = base.clone();
+            *v.pointer_mut(&path).unwrap() = value;
+            let body = bytes(&v);
+            assert_eq!(
+                reason(&body, &p),
+                Some(FailReason::NotTheImportSchema),
+                "{path}"
+            );
+            assert!(NarrativeImport::decode(&body).is_err(), "{path}: decoded");
+        }
+        // The whole body as an array, its fields in order.
+        let fields: Vec<Value> = [
+            "schema_version",
+            "conversation_id",
+            "report_id",
+            "export_id",
+            "input_digest",
+            "section",
+            "model",
+            "results",
+        ]
+        .iter()
+        .map(|k| base[*k].clone())
+        .collect();
+        let body = bytes(&Value::Array(fields));
+        assert_eq!(reason(&body, &p), Some(FailReason::NotTheImportSchema));
+        assert!(NarrativeImport::decode(&body).is_err());
+    }
+
+    #[test]
+    fn a_detail_quoting_the_import_carries_no_control_character() {
+        let p = base_pack();
+        let mut v = base();
+        v["results"][0]["report_data"]["\u{1b}[31m\nforged line\r\u{7}"] = json!(1);
+        let Verdict::Failed(f) = check_narrative(&bytes(&v), &p, Exported::Section(&s("s"))) else {
+            panic!("sealed");
+        };
+        assert_eq!(f.reason, FailReason::NotTheImportSchema);
+        assert!(!f.detail.chars().any(char::is_control), "{}", f.detail);
+        assert!(
+            f.detail.contains("\\u{1b}[31m\\nforged line"),
+            "{}",
+            f.detail
+        );
+        assert!(f.detail.chars().count() <= MAX_DETAIL_CHARS);
     }
 
     #[test]

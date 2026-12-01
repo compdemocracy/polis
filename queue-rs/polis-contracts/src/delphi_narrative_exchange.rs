@@ -22,7 +22,9 @@
 //!   bodies are server/__tests__/fixtures/narrative-import/cases.json, read by
 //!   the tests here and by Node's. Rust is stricter in two places only: a
 //!   duplicated key and a lone surrogate are refused (Node keeps the last key,
-//!   and the surrogate).
+//!   and the surrogate). Every object of the body is read from a JSON object
+//!   only: an array in its place is refused, as Node's schema refuses it
+//!   (serde's derived reading would take the fields from the array in order).
 //! - [`ImportReply`] and [`Refusal`]: the answers. A 202 (or 200 for a job
 //!   the import already made) is `{job_id, state}`, never a top-level
 //!   `status`, `error`, `ok` or `success` field, which the CLI reads as an
@@ -50,12 +52,13 @@ use crate::delphi_job_result::{
 use crate::delphi_run::RunModels;
 use crate::votes;
 use crate::wire::{self, literal, required, text, Extra, Invalid};
-use serde::de::{self, Visitor};
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
 /// The inputs route.
@@ -525,38 +528,127 @@ pub fn check_inputs_size(section_bytes: &[usize], one_section: bool) -> Result<(
     Ok(())
 }
 
+// --- objects only -------------------------------------------------------------
+
+/// A struct read from a JSON object and from nothing else.
+///
+/// serde's derived `Deserialize` also reads a struct from a JSON array, its
+/// fields in order (`["x",[1]]` as a clause); a JSON Schema `"type":
+/// "object"` refuses that. A type that must agree with such a schema derives
+/// its field reading on a private twin with `#[serde(remote = "...")]` (or on
+/// itself, with `remote = "Self"`, when it is private) and gets its
+/// `Deserialize` from [`object_only!`], which reads only a map
+/// (`deserialize_map`, whose visitor has no `visit_seq`).
+pub(crate) trait FromObject<'de>: Sized {
+    /// What an error says was expected instead.
+    const EXPECTING: &'static str;
+    /// The derived field reading, given the object's map.
+    fn from_object<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
+}
+
+/// Reads `T` from a JSON object; anything else is "invalid type".
+pub(crate) fn read_object<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: FromObject<'de>,
+    D: Deserializer<'de>,
+{
+    struct Only<T>(PhantomData<T>);
+    impl<'de, T: FromObject<'de>> Visitor<'de> for Only<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(T::EXPECTING)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::from_object(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Only(PhantomData))
+}
+
+/// `Deserialize` for `$ty` from a JSON object only, its fields read by
+/// `$fields::deserialize` (the inherent function `#[serde(remote = ...)]`
+/// derives).
+macro_rules! object_only {
+    ($ty:ident $(<$lt:lifetime>)? => $fields:ident, $expecting:literal) => {
+        impl<'de $(: $lt, $lt)?> $crate::delphi_narrative_exchange::FromObject<'de> for $ty $(<$lt>)? {
+            const EXPECTING: &'static str = $expecting;
+            fn from_object<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                $fields::deserialize(deserializer)
+            }
+        }
+        impl<'de $(: $lt, $lt)?> serde::Deserialize<'de> for $ty $(<$lt>)? {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                $crate::delphi_narrative_exchange::read_object(deserializer)
+            }
+        }
+    };
+}
+pub(crate) use object_only;
+
 // --- the import body ---------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+// Every object of the body is read from a JSON object only, as Node's schema
+// requires (`"type": "object"` at every level): each type's fields are read
+// by a private twin (`remote`), and its `Deserialize` is `object_only!`'s,
+// which refuses an array where serde's derived reading would take one.
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportClause {
     pub text: ClauseText,
     pub citations: Bounded<Citation, 0, 100>,
 }
+#[derive(Deserialize)]
+#[serde(remote = "ImportClause", deny_unknown_fields)]
+struct ImportClauseFields {
+    text: ClauseText,
+    citations: Bounded<Citation, 0, 100>,
+}
+object_only!(ImportClause => ImportClauseFields, "an object (a clause)");
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportSentence {
     pub clauses: Bounded<ImportClause, 1, 30>,
 }
+#[derive(Deserialize)]
+#[serde(remote = "ImportSentence", deny_unknown_fields)]
+struct ImportSentenceFields {
+    clauses: Bounded<ImportClause, 1, 30>,
+}
+object_only!(ImportSentence => ImportSentenceFields, "an object (a sentence)");
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportParagraph {
     pub id: DocumentId,
     pub title: DocumentTitle,
     pub sentences: Bounded<ImportSentence, 1, 30>,
 }
+#[derive(Deserialize)]
+#[serde(remote = "ImportParagraph", deny_unknown_fields)]
+struct ImportParagraphFields {
+    id: DocumentId,
+    title: DocumentTitle,
+    sentences: Bounded<ImportSentence, 1, 30>,
+}
+object_only!(ImportParagraph => ImportParagraphFields, "an object (a paragraph)");
 
 /// One cited document, stricter than the stored [`NarrativeDocument`]: every
 /// field required, none added.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportDocument {
     pub id: DocumentId,
     pub title: DocumentTitle,
     pub paragraphs: Bounded<ImportParagraph, 1, 20>,
 }
+#[derive(Deserialize)]
+#[serde(remote = "ImportDocument", deny_unknown_fields)]
+struct ImportDocumentFields {
+    id: DocumentId,
+    title: DocumentTitle,
+    paragraphs: Bounded<ImportParagraph, 1, 20>,
+}
+object_only!(ImportDocument => ImportDocumentFields, "an object (a document)");
 impl ImportDocument {
     /// The same document as the stored type; no field is lost.
     pub fn to_document(&self) -> NarrativeDocument {
@@ -611,12 +703,18 @@ impl ImportDocument {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportResult {
     pub section: SectionName,
     pub report_data: ImportDocument,
 }
+#[derive(Deserialize)]
+#[serde(remote = "ImportResult", deny_unknown_fields)]
+struct ImportResultFields {
+    section: SectionName,
+    report_data: ImportDocument,
+}
+object_only!(ImportResult => ImportResultFields, "an object (a result)");
 
 /// A pack section as an import is checked against it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -626,8 +724,7 @@ pub struct ExportedSection {
 }
 
 /// The import body, "External agent narrative import v1".
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NarrativeImport {
     pub schema_version: SchemaVersion,
     pub conversation_id: PublicId,
@@ -635,12 +732,25 @@ pub struct NarrativeImport {
     pub export_id: ExportId,
     pub input_digest: Sha256Hex,
     /// The one section exported, or `null` for a whole report.
-    #[serde(deserialize_with = "required")]
     pub section: Option<SectionName>,
     /// The model as its user names it.
     pub model: Label,
     pub results: Bounded<ImportResult, 1, MAX_SECTIONS>,
 }
+#[derive(Deserialize)]
+#[serde(remote = "NarrativeImport", deny_unknown_fields)]
+struct NarrativeImportFields {
+    schema_version: SchemaVersion,
+    conversation_id: PublicId,
+    report_id: PublicId,
+    export_id: ExportId,
+    input_digest: Sha256Hex,
+    #[serde(deserialize_with = "required")]
+    section: Option<SectionName>,
+    model: Label,
+    results: Bounded<ImportResult, 1, MAX_SECTIONS>,
+}
+object_only!(NarrativeImport => NarrativeImportFields, "an object (the import)");
 impl NarrativeImport {
     /// The route's order: the raw body bounded (413), decoded to the type and
     /// its compact JSON bounded (422), as Node's `validateImport` does.
@@ -1416,7 +1526,7 @@ pub(crate) mod tests {
             );
             counted.1 += 1;
         }
-        assert_eq!(counted, (24, 82));
+        assert_eq!(counted, (24, 89));
     }
 
     #[test]
