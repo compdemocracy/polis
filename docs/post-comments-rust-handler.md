@@ -309,3 +309,11 @@ admits is answered with Node's recorded bytes and writes Node's recorded rows,
 and each it hands back leaves the database untouched. `make check-polis-api`
 runs them on a database built by the migrations and again on the shape of an
 installation older than the migrations.
+
+## The moderators' email (`POLIS_API_POST_COMMENTS_MODERATION_EMAIL`)
+
+Off by default. With `POLIS_API_POST_COMMENTS_MODERATION_EMAIL=1` beside `POLIS_API_POST_COMMENTS=1`, the live handler stores a comment in a conversation with strict moderation (the same row Node stores: active, `mod` 0) instead of handing it back, and then emails the conversation's moderators as Node's `handle_POST_comments` does: when the conversation has unmoderated comments, each user on the site of the conversation's page and its owner gets one email, with Node's subject (`Waiting for review (conversation <code>)`), text, HTML and plain bodies, sender (`POLIS_FROM_ADDRESS`, required with the switch) and transport (SES's SendEmail, at `SES_ENDPOINT` when set, as the local emulator is; credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` when both are set, otherwise the default chain). As in Node, a strict conversation's comment upserts no notification task.
+
+The email is never on the reply's path: it is scheduled after the commit and the reply does not wait for it. It runs on a lane of its own (16 at once; beyond that it is dropped and counted), reads on a pool of its own (one read-only connection, released before anything is sent), and each send is bounded (10 seconds), its retries included. A failed send is retried as Node's SES client retries it (the AWS SDK's standard mode: at most 3 attempts, only on throttling and on 500, 502, 503 or 504, a timeout or a failed connection, with the SDK's delays and retry quota). A full lane logs `post_comments_moderation_email_dropped`. A failed read or send is logged (`post_comments_moderation_email_failed`, with the conversation number and a reason, never an address or text) and counted in `/health` under `postComments.moderationEmail`; the comment stays stored, as in Node. One difference of order: Node reads the count and the recipients before it answers; Rust reads them after.
+
+The shadow role refuses the switch: a copy never sends an email.

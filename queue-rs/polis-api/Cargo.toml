@@ -49,6 +49,14 @@ polis-routing-draw = { path = "../polis-routing-draw" }
 postgres = "0.19"
 ryu-js = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# The moderators' email (post_comments_email.rs): SES's SendEmail, signed
+# with SigV4, with the default credential chain; the same crates and features
+# polis-topic-names uses for Bedrock.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+aws-config = { version = "1.13.4", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
+aws-credential-types = "1.3.1"
+aws-sigv4 = { version = "1.6.6", default-features = false, features = ["sign-http"] }
+aws-smithy-runtime-api = { version = "1", default-features = false, features = ["client"] }
 
 [dev-dependencies]
 openssl = "0.10"
