@@ -1,0 +1,378 @@
+//! The live comment handler's identity switches, asked through the whole
+//! route against a database built from the published migrations, with the
+//! vote writer's first contact underneath: a comment with no token creates
+//! its author and returns a token, or is refused first with nothing written
+//! in a closed conversation; an anonymous member token whose row is gone gets
+//! a new participant and a new token (Colin's rulings of 2026-12-01); a
+//! Treevite member whose row is the token's is admitted. With each switch
+//! off, the request is handed back exactly as before.
+use super::{database::Database, *};
+use crate::http::Headers;
+use crate::post_comments;
+use polis_auth::Pid;
+use polis_queue_adapter::jobs::transport::Connector;
+use serde_json::{Value, json};
+
+struct Stage {
+    db: Database,
+    private: String,
+    public: String,
+}
+
+/// Owner 9 owns both conversations. Conversation 1 (`2plain`) is open, with
+/// members 2 and 3 as participants 0 and 1; conversation 5 (`2closed`) is
+/// closed.
+fn stage(label: &str) -> Stage {
+    let db = Database::new(label);
+    db.connect()
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS oidc_user_mappings(uid integer);
+             INSERT INTO users(uid) VALUES (9),(2),(3);
+             SELECT setval(pg_get_serial_sequence('users','uid'), 100);
+             INSERT INTO conversations(zid,owner,is_active,modified) VALUES (1,9,true,0);
+             INSERT INTO conversations(zid,owner,is_active,modified) VALUES (5,9,false,0);
+             INSERT INTO zinvites(zid,zinvite) VALUES (1,'2plain'),(5,'2closed');
+             ALTER TABLE participants DISABLE TRIGGER USER;
+             INSERT INTO participants(zid,pid,uid,nsli) VALUES (1,0,2,0),(1,1,3,0);
+             ALTER TABLE participants ENABLE TRIGGER USER;",
+        )
+        .unwrap();
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    Stage {
+        db,
+        private: String::from_utf8(rsa.private_key_to_pem().unwrap()).unwrap(),
+        public: String::from_utf8(rsa.public_key_to_pem().unwrap()).unwrap(),
+    }
+}
+
+fn keys(stage: &Stage) -> polis_auth::keys::Keys {
+    polis_auth::keys::Keys::from_environment(|name| match name {
+        "JWT_PRIVATE_KEY" => Some(stage.private.clone().into()),
+        "JWT_PUBLIC_KEY" => Some(stage.public.clone().into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+/// The live comment handler with the identity switch and the first-contact
+/// switch each on or off.
+fn app(
+    stage: &Stage,
+    rt: &tokio::runtime::Runtime,
+    identity: bool,
+    first_contact: bool,
+) -> Arc<App> {
+    let connector = || Connector::Plain(Box::new(stage.db.config.clone()));
+    let writer = post_comments::tests::database::writer_on(
+        &stage.db.config,
+        stage.public.as_bytes(),
+        vec![],
+        post_comments::tests::database::patient_insert_limits(),
+    )
+    .with_identity(
+        identity,
+        first_contact.then(|| FirstContact {
+            pool: db::Pool::writer(connector(), first_contact_limits()),
+            keys: Arc::new(keys(stage)),
+            issuer: "fixture".into(),
+            audience: "fixture".into(),
+        }),
+    );
+    let mut app = App::new(
+        &post_comments::tests::database::app_config(),
+        db::Pool::new(connector(), read_limits()),
+    );
+    app.post_comments = Some(writer);
+    let app = Arc::new(app);
+    // Every pool's first connection, before anything is timed.
+    rt.block_on(async {
+        if let Some(lane) = &app.post_comments.as_ref().unwrap().first_contact_pool() {
+            lane.with(|c| Ok(c.simple_query("select 1").map(drop)?))
+                .await
+                .unwrap();
+        }
+    });
+    app
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A comment through the whole route, and its notification work settled.
+fn comment(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    body: Value,
+    token: Option<&str>,
+) -> (u16, String) {
+    let mut r = post_comments::tests::req(&body.to_string());
+    let bearer = token.map(|token| format!("Bearer {token}"));
+    let mut headers = vec![
+        ("host", "localhost:5000"),
+        ("content-type", "application/json"),
+        ("x-forwarded-proto", "https"),
+    ];
+    if let Some(bearer) = &bearer {
+        headers.push(("authorization", bearer.as_str()));
+    }
+    r.headers = Headers::from_raw(headers);
+    let out = rt.block_on(route::handle(app.clone(), r));
+    post_comments::tests::database::settle(rt, app);
+    (out.status, post_comments::tests::database::body_of(&out))
+}
+
+fn now() -> u64 {
+    (crate::clock::now_ms() / 1000.0) as u64
+}
+
+/// An anonymous member's token for `2plain`.
+fn member_token(stage: &Stage, uid: i32, pid: u32) -> String {
+    polis_auth::participant_mint::mint(
+        &keys(stage),
+        polis_auth::participant_mint::Identity::anonymous(Uid(uid)),
+        "2plain",
+        Pid(pid),
+        "fixture",
+        "fixture",
+        now,
+    )
+    .unwrap()
+}
+
+/// Who a token the reply carried names, as the writer verifies it.
+fn holder(stage: &Stage, token: &str) -> (participant::Kind, i32) {
+    let verifier =
+        participant::Verifier::new(stage.public.as_bytes(), "fixture", "fixture").unwrap();
+    let identity = verifier
+        .verify(&format!("Bearer {token}"), "2plain", now())
+        .expect("the reply's token verifies");
+    (identity.kind, identity.uid().0)
+}
+
+/// Users, participants, extended rows and comments.
+fn rows(stage: &Stage) -> [i64; 4] {
+    let mut c = stage.db.connect();
+    let mut count = |table: &str| -> i64 {
+        c.query_one(&format!("select count(*) from {table}"), &[])
+            .unwrap()
+            .get(0)
+    };
+    [
+        count("users"),
+        count("participants"),
+        count("participants_extended"),
+        count("comments"),
+    ]
+}
+
+fn author_of(stage: &Stage, text: &str) -> Option<(i32, i32)> {
+    stage
+        .db
+        .connect()
+        .query_opt(
+            "select pid, uid from comments where zid=1 and txt=$1",
+            &[&text],
+        )
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1)))
+}
+
+fn pid_of(stage: &Stage, uid: i32) -> Option<i32> {
+    stage
+        .db
+        .connect()
+        .query_opt(
+            "select pid from participants where zid=1 and uid=$1",
+            &[&uid],
+        )
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+#[test]
+fn a_first_comment_with_no_token_creates_its_author_and_returns_a_token() {
+    let stage = stage("comment_first_contact");
+    let rt = runtime();
+    let app = app(&stage, &rt, true, true);
+    let before = rows(&stage);
+    let text = "A generated first comment from nobody yet";
+    let (status, body) = comment(
+        &rt,
+        &app,
+        json!({"conversation_id":"2plain","txt":text}),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    // A user, a participant, its extended row and the comment.
+    assert_eq!(
+        rows(&stage),
+        [before[0] + 1, before[1] + 1, before[2] + 1, before[3] + 1]
+    );
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["currentPid"], json!(2));
+    let token = value["auth"]["token"].as_str().unwrap().to_owned();
+    assert_eq!(value["auth"]["token_type"], json!("Bearer"));
+    let (kind, uid) = holder(&stage, &token);
+    assert_eq!(kind, participant::Kind::Anonymous);
+    assert_eq!(author_of(&stage, text), Some((2, uid)));
+    assert_eq!(pid_of(&stage, uid), Some(2));
+    // Its token makes it a member: no token in the reply, nobody new.
+    let after = rows(&stage);
+    let (status, body) = comment(
+        &rt,
+        &app,
+        json!({"conversation_id":"2plain","txt":"A generated second comment"}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(r#""auth""#), "{body}");
+    assert_eq!(rows(&stage)[..3], after[..3]);
+    assert_eq!(
+        author_of(&stage, "A generated second comment"),
+        Some((2, uid))
+    );
+}
+
+#[test]
+fn a_first_comment_is_refused_first_or_handed_back_with_nothing_written() {
+    let stage = stage("comment_first_contact_not");
+    let rt = runtime();
+    let on = app(&stage, &rt, true, true);
+    // A member's comment, for the duplicate below.
+    let said = "A generated comment already said";
+    let (status, body) = comment(
+        &rt,
+        &on,
+        json!({"conversation_id":"2plain","txt":said}),
+        Some(&member_token(&stage, 3, 1)),
+    );
+    assert_eq!(status, 200, "{body}");
+    let before = rows(&stage);
+    // Closed: Node's 403, nobody created, no token.
+    let (status, body) = comment(
+        &rt,
+        &on,
+        json!({"conversation_id":"2closed","txt":"A generated closed comment"}),
+        None,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("polis_err_conversation_is_closed"), "{body}");
+    assert!(!body.contains(r#""auth""#), "{body}");
+    // A duplicate: Node creates the person before its 409. Handed back.
+    let (status, _) = comment(
+        &rt,
+        &on,
+        json!({"conversation_id":"2plain","txt":said}),
+        None,
+    );
+    assert_eq!(status, 502);
+    // The first-contact switch off: handed back, as before it existed.
+    let off = app(&stage, &rt, true, false);
+    let (status, _) = comment(
+        &rt,
+        &off,
+        json!({"conversation_id":"2plain","txt":"A generated comment, switch off"}),
+        None,
+    );
+    assert_eq!(status, 502);
+    assert_eq!(rows(&stage), before);
+}
+
+/// Drops uid 3's row (participant 1) and gives participant number 1 to
+/// another person, uid 5, as the highest plus one would after it was removed.
+fn stage_with_row_gone(label: &str) -> Stage {
+    let stage = stage(label);
+    stage
+        .db
+        .connect()
+        .batch_execute(
+            "INSERT INTO users(uid) VALUES (5);
+             DELETE FROM participants WHERE zid=1 AND uid=3;
+             ALTER TABLE participants DISABLE TRIGGER USER;
+             INSERT INTO participants(zid,pid,uid,nsli) VALUES (1,1,5,0);
+             ALTER TABLE participants ENABLE TRIGGER USER;",
+        )
+        .unwrap();
+    stage
+}
+
+#[test]
+fn a_member_whose_row_is_gone_gets_a_new_row_and_a_new_token() {
+    let stage = stage_with_row_gone("comment_rejoin");
+    let rt = runtime();
+    let stale = member_token(&stage, 3, 1);
+    // The first-contact switch off: handed back, nothing written.
+    let off = app(&stage, &rt, true, false);
+    let before = rows(&stage);
+    let (status, _) = comment(
+        &rt,
+        &off,
+        json!({"conversation_id":"2plain","txt":"A generated stale comment"}),
+        Some(&stale),
+    );
+    assert_eq!(status, 502);
+    assert_eq!(rows(&stage), before);
+    // On: no user; a participant, its extended row and the comment, under the
+    // new number, never under uid 5's.
+    let on = app(&stage, &rt, true, true);
+    let text = "A generated comment from a stale token";
+    let (status, body) = comment(
+        &rt,
+        &on,
+        json!({"conversation_id":"2plain","txt":text}),
+        Some(&stale),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        rows(&stage),
+        [before[0], before[1] + 1, before[2] + 1, before[3] + 1]
+    );
+    assert_eq!(pid_of(&stage, 3), Some(2));
+    assert_eq!(author_of(&stage, text), Some((2, 3)));
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["currentPid"], json!(2));
+    assert_eq!(
+        holder(&stage, value["auth"]["token"].as_str().unwrap()),
+        (participant::Kind::Anonymous, 3)
+    );
+}
+
+#[test]
+fn a_treevite_member_whose_row_is_the_tokens_comments_with_the_identity_switch() {
+    let stage = stage("comment_treevite_member");
+    stage
+        .db
+        .connect()
+        .batch_execute("UPDATE conversations SET treevite_enabled=true WHERE zid=1")
+        .unwrap();
+    let rt = runtime();
+    let token = member_token(&stage, 3, 1);
+    let off = app(&stage, &rt, false, false);
+    let before = rows(&stage);
+    let (status, _) = comment(
+        &rt,
+        &off,
+        json!({"conversation_id":"2plain","txt":"A generated Treevite comment"}),
+        Some(&token),
+    );
+    assert_eq!(status, 502);
+    assert_eq!(rows(&stage), before);
+    let on = app(&stage, &rt, true, false);
+    let (status, body) = comment(
+        &rt,
+        &on,
+        json!({"conversation_id":"2plain","txt":"A generated Treevite comment"}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        author_of(&stage, "A generated Treevite comment"),
+        Some((1, 3))
+    );
+    assert!(!body.contains(r#""auth""#), "{body}");
+}

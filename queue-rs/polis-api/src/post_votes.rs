@@ -106,7 +106,7 @@ pub(crate) fn identity_read_limits() -> db::Limits {
 /// Each attempt's transaction, the person's statements and the vote's
 /// together: 100 ms for a lock (the participant-number lock among them), one
 /// second a statement and between statements, two seconds in all.
-const FIRST_CONTACT_BOUNDS: join::Bounds = join::Bounds {
+pub(crate) const FIRST_CONTACT_BOUNDS: join::Bounds = join::Bounds {
     statement: Duration::from_millis(1000),
     lock: Duration::from_millis(100),
     idle: Duration::from_millis(1000),
@@ -243,7 +243,7 @@ fn first_contact_switch() -> Result<bool> {
 /// the writer itself refuses, so startup proves the two agree: a token signed
 /// with `keys` must verify with `verifier`. The error names the settings and
 /// never a key.
-fn signer_matches_verifier(
+pub(crate) fn signer_matches_verifier(
     keys: &polis_auth::keys::Keys,
     verifier: &participant::Verifier,
     issuer: &str,
@@ -668,7 +668,7 @@ fn token_names(c: &mut Client, code: &str, zid: i32) -> Result<bool> {
 /// A request admission does not admit: handed back for its reason, or
 /// answered with Node's refusal (status and code) before anything is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Turned {
+pub(crate) enum Turned {
     Back(&'static str),
     Answer(u16, &'static str),
     /// A first contact: nobody exists and nothing is written yet. Whether
@@ -876,7 +876,7 @@ fn xid_member(
 /// A first contact's admission: the decision for `identity` (a new anonymous
 /// user, or a signed-in account), and, when it creates, whether the
 /// conversation is open. Nothing is written.
-fn first_contact_turn(
+pub(crate) fn first_contact_turn(
     c: &mut Client,
     zid: i32,
     identity: &join::Identity<'_>,
@@ -918,7 +918,7 @@ fn first_contact_turn(
 /// stays handed back as before. A closed conversation is refused first, with
 /// nothing written and no token (the ruling for a first vote into a closed
 /// conversation).
-fn rejoin_turn(
+pub(crate) fn rejoin_turn(
     c: &mut Client,
     zid: i32,
     member: &participant::Verified,
@@ -1782,7 +1782,7 @@ impl Dispatch {
 /// lock wait, a task not yet scheduled). Once the worker has claimed it, the
 /// request waits for the worker's outcome, which the transaction's bounds and
 /// the first contact's connections (`first_contact_connector`) bound.
-const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(3100);
+pub(crate) const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(3100);
 
 /// How long a first contact's connection may stay silent before it fails:
 /// data sent and not acknowledged (`tcp_user_timeout`), or a peer that stops
@@ -1796,7 +1796,7 @@ const FIRST_CONTACT_KEEPALIVE_PROBES: u32 = 2;
 /// The first contact's connector: `connector` with `FIRST_CONTACT_SILENCE`
 /// on every connection it opens. Only the first contact's pool is built with
 /// it; every other pool keeps its connector as it is.
-fn first_contact_connector(connector: Connector) -> Connector {
+pub(crate) fn first_contact_connector(connector: Connector) -> Connector {
     let bound = |mut config: Box<postgres::Config>| {
         config
             .tcp_user_timeout(FIRST_CONTACT_SILENCE)
@@ -2719,7 +2719,7 @@ fn first_contact_commit_unresolved(zid: i32, transaction: i64, status: &'static 
 /// Whether an admission's person is this first contact's: a new anonymous
 /// user and its participant, or, for an account, a new participant of that
 /// user.
-fn created_by_this_request(admitted: &join::Admitted, account: Option<Uid>) -> bool {
+pub(crate) fn created_by_this_request(admitted: &join::Admitted, account: Option<Uid>) -> bool {
     admitted.new_participant
         && match account {
             None => admitted.new_user,
@@ -2734,14 +2734,14 @@ fn created_by_this_request(admitted: &join::Admitted, account: Option<Uid>) -> b
 /// non-empty. Neither is truncated to its column. Node's encrypted address,
 /// written only by a deployment named `PolisWebServer`, is not written here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ExtendedInfo {
+pub(crate) struct ExtendedInfo {
     referrer: Option<String>,
     origin: Option<String>,
 }
 
 impl ExtendedInfo {
     /// None when the request carries neither: Node then writes nothing.
-    fn of(req: &Request) -> Option<Self> {
+    pub(crate) fn of(req: &Request) -> Option<Self> {
         let header = |name| req.headers.get(name).filter(|value| !value.is_empty());
         let referrer = header("referer")
             .or_else(|| header("referrer"))
@@ -2780,25 +2780,47 @@ fn schedule_extended_info(
     let modified = crate::clock::now_ms() as i64;
     lane.schedule_reporting(
         move |c| {
-            if !external_id_may_be_sent(c) {
-                let count = EXTENDED_INFO_NOT_SENT.fetch_add(1, Ordering::Relaxed) + 1;
-                if count.is_power_of_two() {
-                    eprintln!(
-                        "{{\"event\":\"post_votes_first_contact_extended_info_not_sent\",\"reason\":\"{EXTERNAL_ID_LOGGING}\",\"count\":{count}}}"
-                    );
-                }
-                anyhow::bail!("{EXTERNAL_ID_LOGGING}");
-            }
-            c.execute(
-                "update participants_extended
-                 set referrer=coalesce($3,referrer), origin=coalesce($4,origin), modified=$5
-                 where zid=$1 and uid=$2",
-                &[&zid, &uid, &info.referrer, &info.origin, &modified],
-            )?;
-            Ok(())
+            write_extended_info(
+                c,
+                zid,
+                uid,
+                &info,
+                modified,
+                "post_votes_first_contact_extended_info_not_sent",
+            )
         },
         NotificationPool::record_extended_info_drop,
     )
+}
+
+/// The referrer and origin a first contact records on its participant's
+/// extended row, on the connection that sends them: the vote writer's and the
+/// comment writer's alike. `event` names the line a refusal to send is
+/// counted under.
+pub(crate) fn write_extended_info(
+    c: &mut Client,
+    zid: i32,
+    uid: i32,
+    info: &ExtendedInfo,
+    modified: i64,
+    event: &str,
+) -> Result<()> {
+    if !external_id_may_be_sent(c) {
+        let count = EXTENDED_INFO_NOT_SENT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            eprintln!(
+                "{{\"event\":\"{event}\",\"reason\":\"{EXTERNAL_ID_LOGGING}\",\"count\":{count}}}"
+            );
+        }
+        anyhow::bail!("{EXTERNAL_ID_LOGGING}");
+    }
+    c.execute(
+        "update participants_extended
+                 set referrer=coalesce($3,referrer), origin=coalesce($4,origin), modified=$5
+                 where zid=$1 and uid=$2",
+        &[&zid, &uid, &info.referrer, &info.origin, &modified],
+    )?;
+    Ok(())
 }
 
 /// A first contact handed back. A commit whose outcome is unknown with no
@@ -2826,7 +2848,7 @@ fn first_contact_handed_back(reason: &'static str, zid: i32, transaction: Option
 /// commit, off the async runtime, as Node issues it: anonymous for a new
 /// user, a standard user's (its subject from the token it presented) for an
 /// account.
-async fn issue(
+pub(crate) async fn issue(
     lane: &FirstContact,
     uid: Uid,
     pid: polis_auth::Pid,

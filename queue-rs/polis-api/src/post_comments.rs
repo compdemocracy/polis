@@ -21,6 +21,7 @@
 use crate::post_comments_contract as contract;
 use crate::post_comments_decision::{Admitted, Decision, Existing, Live, Row, Writable, decide};
 use crate::post_comments_text::CommentText;
+use crate::post_votes::{self, FirstContact, Turned};
 use crate::{
     config, db,
     http::{Outgoing, Request},
@@ -29,7 +30,7 @@ use crate::{
     votes::{StorageConvention, VoteChoice},
 };
 use anyhow::{Context, Result};
-use polis_auth::{Zid, participant};
+use polis_auth::{Uid, Zid, admission as join, participant};
 use postgres::Client;
 use std::{
     collections::BTreeMap,
@@ -63,6 +64,15 @@ pub(crate) struct Writer {
     /// comment is written here, and its moderators emailed after it is stored
     /// (`email`). None, it is handed back.
     email: Option<Arc<email::Mailer>>,
+    /// `POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE` (`IDENTITY_SWITCH`): a member token in a
+    /// Treevite conversation whose row is the token's is admitted, as the
+    /// vote writer's identity switch admits it. Off, it is handed back.
+    identity: bool,
+    /// `POLIS_API_POST_COMMENTS_FIRST_CONTACT` (`FIRST_CONTACT_SWITCH`): a comment with
+    /// no token, and an anonymous member token whose row is gone, create the
+    /// person and return its token, on a pool of the first contact's own.
+    /// None, both are handed back exactly as before the switch existed.
+    first_contact: Option<FirstContact>,
     /// The time the transaction's statements may take in all: the insert
     /// pool's statement bound.
     budget: Duration,
@@ -116,9 +126,29 @@ impl Writer {
             admins,
             seeds,
             email: None,
+            identity: false,
+            first_contact: None,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
         })
+    }
+
+    /// The first contact's pool, for the tests.
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn first_contact_pool(&self) -> Option<&Arc<db::Pool>> {
+        self.first_contact.as_ref().map(|first| &first.pool)
+    }
+
+    /// The live handler with its identity switches, for the tests.
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn with_identity(
+        mut self,
+        identity: bool,
+        first_contact: Option<FirstContact>,
+    ) -> Self {
+        self.identity = identity;
+        self.first_contact = first_contact;
+        self
     }
 
     /// The live handler with the moderators' email (`email::SWITCH`).
@@ -142,6 +172,10 @@ impl Writer {
             // Built only with the email switch, which these inventories never
             // set; its own pool is counted by its own tests.
             email: _,
+            // Built only with the first-contact switch, which these
+            // inventories never set.
+            identity: _,
+            first_contact: _,
             budget: _,
             reasons: _,
         } = self;
@@ -167,6 +201,8 @@ impl Writer {
             reads: &self.reads,
             admins: &self.admins,
             seeds: self.seeds,
+            identity: self.identity,
+            first_contact: self.first_contact.is_some(),
         }
     }
 
@@ -233,6 +269,42 @@ fn seeds_mode(switch: Switch, seeds: bool) -> Result<bool> {
     }
 }
 
+/// The live handler's identity switch: unset, empty or `0` is off; `1`
+/// admits a Treevite member whose row is the token's. Another value is a
+/// startup error.
+pub(crate) const IDENTITY_SWITCH: &str = "POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE";
+
+/// The live handler's first-contact switch: unset, empty or `0` is off; `1`
+/// creates the person for a comment with no token (refused first, with
+/// nothing written, in a closed conversation) and a new participant and
+/// token for an anonymous member token whose row is gone, as the vote
+/// writer's first contact does. It requires the identity switch and the
+/// participant signing key. Another value is a startup error.
+pub(crate) const FIRST_CONTACT_SWITCH: &str = "POLIS_API_POST_COMMENTS_FIRST_CONTACT";
+
+fn parse_flag(name: &str, value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => anyhow::bail!("{name} must be unset, 0 or 1"),
+    }
+}
+
+/// What a role does with the two identity switches: only the live handler
+/// reads them (observe mode refuses either rather than ignore it), and the
+/// first contact needs the identity switch beside it.
+fn identity_modes(switch: Switch, identity: bool, first_contact: bool) -> Result<(bool, bool)> {
+    anyhow::ensure!(
+        switch != Switch::Observe || !(identity || first_contact),
+        "{IDENTITY_SWITCH} and {FIRST_CONTACT_SWITCH} are the live handler's switches: the shadow role observes without them"
+    );
+    anyhow::ensure!(
+        !first_contact || identity,
+        "{FIRST_CONTACT_SWITCH}=1 requires {IDENTITY_SWITCH}=1 and POLIS_API_POST_COMMENTS=1"
+    );
+    Ok((identity, first_contact))
+}
+
 /// What a role does with a switch. The main role builds the live handler for
 /// `1` and refuses `observe`; the shadow role accepts `observe` and refuses
 /// `1`.
@@ -276,6 +348,17 @@ pub(crate) fn configure(
             std::env::var("POLIS_API_POST_COMMENTS_SEEDS")
                 .ok()
                 .as_deref(),
+        )?,
+    )?;
+    let (identity, first_contact) = identity_modes(
+        switch,
+        parse_flag(
+            IDENTITY_SWITCH,
+            std::env::var(IDENTITY_SWITCH).ok().as_deref(),
+        )?,
+        parse_flag(
+            FIRST_CONTACT_SWITCH,
+            std::env::var(FIRST_CONTACT_SWITCH).ok().as_deref(),
         )?,
     )?;
     let moderation_email = email::mode(
@@ -322,6 +405,28 @@ pub(crate) fn configure(
         writer = writer.with_email(email::Mailer::from_env(|name| {
             config::connector_for_dsn(&dsn, name)
         })?);
+    }
+    writer.identity = identity;
+    if first_contact {
+        let keys = polis_auth::keys::Keys::from_env()
+            .map_err(|error| anyhow::anyhow!("{FIRST_CONTACT_SWITCH}=1: {error:?}"))?;
+        anyhow::ensure!(
+            keys.private_key().is_some(),
+            "{FIRST_CONTACT_SWITCH}=1 requires the participant signing key (JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_PATH)"
+        );
+        post_votes::signer_matches_verifier(&keys, &writer.verifier, &issuer, &audience)?;
+        writer.first_contact = Some(FirstContact {
+            pool: db::Pool::writer(
+                post_votes::first_contact_connector(config::connector_for_dsn(
+                    &dsn,
+                    "polis-api-comment-first-contact/1",
+                )?),
+                post_votes::first_contact_limits(),
+            ),
+            keys: Arc::new(keys),
+            issuer,
+            audience,
+        });
     }
     Ok(Configured::Live(Box::new(writer)))
 }
@@ -482,6 +587,10 @@ struct Admission<'a> {
     admins: &'a [i32],
     /// Requests carrying the seed flag reach admission.
     seeds: bool,
+    /// The identity switch: Treevite members whose row is the token's.
+    identity: bool,
+    /// The first-contact switch: no token, and a member whose row is gone.
+    first_contact: bool,
 }
 
 /// A database error with nothing of the statement, its parameters or the
@@ -520,52 +629,116 @@ const ADMISSION: &str =
 /// with Treevite, member or not.
 const TREEVITE: &str = "select treevite_enabled from conversations where zid = $1";
 
-/// Admission's reads. A refusal is Ok(Err(reason, the conversation when it
-/// is known)); every one is handed back.
-type Refusal = (&'static str, Option<i32>);
+/// Who a request is, once its token is read.
+enum Caller {
+    /// A verified participant token for this conversation.
+    Member(participant::Verified),
+    /// No token, with the first-contact switch on.
+    New,
+}
 
+/// The person a first contact creates, inside the transaction that stores
+/// its comment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewPerson {
+    /// No token: a new anonymous user and its participant.
+    Anonymous,
+    /// An anonymous member token whose participant row is gone: a new
+    /// participant for the token's user (the vote writer's rule,
+    /// `post_votes::rejoin_turn`).
+    Rejoin(Uid),
+}
+
+/// A request admission does not admit: handed back for its reason (with the
+/// conversation when it is known), or answered with Node's refusal before
+/// anything is written. Only the identity switches answer.
+enum Turn {
+    Back(&'static str, Option<i32>),
+    Answer(u16, &'static str),
+}
+
+/// Admission's reads, on the read-only pool. A member's participant number
+/// comes from its token's row; with the identity switch a Treevite member
+/// whose row is the token's is found too, as the vote writer finds it. With
+/// the first-contact switch, a request with no token is admitted as a person
+/// to create when the vote writer's first-contact decision would create one
+/// (`post_votes::first_contact_turn`), and an anonymous member token whose row
+/// is gone as a new participant for its user. Nothing is written here.
+#[allow(clippy::too_many_arguments)]
 fn admit(
     c: &mut Client,
     cid: &str,
-    identity: &participant::Verified,
+    caller: &Caller,
     text: &CommentText,
     seed: bool,
-) -> Result<Result<Admitted, Refusal>> {
+    identity_on: bool,
+    first_contact: bool,
+    admins: &[i32],
+) -> Result<Result<(Admitted, Option<NewPerson>), Turn>> {
     let Some(zid) = db::zid_for_conversation_id(c, cid)? else {
-        return Ok(Err(("unknown_conversation", None)));
+        return Ok(Err(Turn::Back("unknown_conversation", None)));
     };
-    let Some(pid) = participant::resolve(c, Zid(zid), identity)? else {
-        let treevite = c
-            .query_opt(TREEVITE, &[&zid])?
-            .map(|row| row.try_get::<_, Option<bool>>(0))
-            .transpose()?
-            .flatten()
-            .unwrap_or(false);
-        return Ok(Err((
-            if treevite {
-                "treevite"
+    let (pid, uid, person) = match caller {
+        Caller::New => {
+            match post_votes::first_contact_turn(c, zid, &join::Identity::Anonymous, admins)? {
+                Turned::FirstContact { .. } => (-1, 0, Some(NewPerson::Anonymous)),
+                Turned::Answer(status, code) => return Ok(Err(Turn::Answer(status, code))),
+                Turned::Back(reason) => return Ok(Err(Turn::Back(reason, Some(zid)))),
+                Turned::Rejoin { .. } => return Ok(Err(Turn::Back("no_token", Some(zid)))),
+            }
+        }
+        Caller::Member(identity) => {
+            let pid = if identity_on {
+                participant::resolve_member(c, Zid(zid), identity)?
             } else {
-                "not_a_participant"
-            },
-            Some(zid),
-        )));
+                participant::resolve(c, Zid(zid), identity)?
+            };
+            match pid {
+                Some(pid) => (pid.0 as i32, identity.uid().0, None),
+                None => match rejoin(c, zid, identity, first_contact, admins)? {
+                    Some(Ok(())) => (
+                        -1,
+                        identity.uid().0,
+                        Some(NewPerson::Rejoin(identity.uid())),
+                    ),
+                    Some(Err(turn)) => return Ok(Err(turn)),
+                    None => {
+                        let treevite = c
+                            .query_opt(TREEVITE, &[&zid])?
+                            .map(|row| row.try_get::<_, Option<bool>>(0))
+                            .transpose()?
+                            .flatten()
+                            .unwrap_or(false);
+                        return Ok(Err(Turn::Back(
+                            if treevite {
+                                "treevite"
+                            } else {
+                                "not_a_participant"
+                            },
+                            Some(zid),
+                        )));
+                    }
+                },
+            }
+        }
     };
-    let row = c.query_one(ADMISSION, &[&zid, &identity.uid().0, text])?;
+    let row = c.query_one(ADMISSION, &[&zid, &uid, text])?;
     let flag = |index: usize| -> Result<bool> {
         Ok(row.try_get::<_, Option<bool>>(index)?.unwrap_or(false))
     };
     // A moderator's comment starts approved, and may be a seed. Only a
     // moderator's seed is modelled; a moderator's other comments stay
     // Node's. A seed flag from anyone else is ignored, as Node ignores it.
+    // A person a first contact creates moderates nothing.
     let moderator = flag(4)?;
     if moderator && !seed {
-        return Ok(Err(("moderator", Some(zid))));
+        return Ok(Err(Turn::Back("moderator", Some(zid))));
     }
     if flag(2)? {
-        return Ok(Err(("xid_required", Some(zid))));
+        return Ok(Err(Turn::Back("xid_required", Some(zid))));
     }
     if flag(3)? {
-        return Ok(Err(("xid_allowlist", Some(zid))));
+        return Ok(Err(Turn::Back("xid_allowlist", Some(zid))));
     }
     let existing = match row.try_get::<_, Option<i32>>(5)? {
         Some(tid) => Some(Existing {
@@ -575,15 +748,42 @@ fn admit(
         }),
         None => None,
     };
-    Ok(Ok(Admitted {
-        zid,
-        pid: pid.0 as i32,
-        uid: identity.uid().0,
-        active: flag(0)?,
-        strict: flag(1)?,
-        existing,
-        seed: moderator && seed,
-    }))
+    Ok(Ok((
+        Admitted {
+            zid,
+            pid,
+            uid,
+            active: flag(0)?,
+            strict: flag(1)?,
+            existing,
+            seed: moderator && seed,
+        },
+        person,
+    )))
+}
+
+/// An anonymous member token whose participant row is gone, with the
+/// first-contact switch: Colin's ruling of 2026-12-01, "New row and token",
+/// through the vote writer's own reads (`post_votes::rejoin_turn`), which also
+/// refuse a closed conversation first. None where the rule does not reach
+/// (the switch off, a signed-in member's token, a row that is not simply
+/// gone): handed back as before.
+fn rejoin(
+    c: &mut Client,
+    zid: i32,
+    identity: &participant::Verified,
+    first_contact: bool,
+    admins: &[i32],
+) -> Result<Option<Result<(), Turn>>> {
+    if !first_contact || identity.kind != participant::Kind::Anonymous {
+        return Ok(None);
+    }
+    Ok(match post_votes::rejoin_turn(c, zid, identity, admins)? {
+        Turned::Rejoin { .. } => Some(Ok(())),
+        Turned::Answer(status, code) => Some(Err(Turn::Answer(status, code))),
+        Turned::Back("not_a_participant") | Turned::FirstContact { .. } => None,
+        Turned::Back(reason) => Some(Err(Turn::Back(reason, Some(zid)))),
+    })
 }
 
 /// Why a token was not accepted, from its unverified payload. A label for
@@ -615,11 +815,14 @@ fn token_reason(authorization: &str, cid: &str) -> &'static str {
 #[derive(Debug)]
 struct Prepared {
     decision: Decision,
+    /// The person a first contact creates; None for a member.
+    person: Option<NewPerson>,
     #[allow(dead_code)]
     admission: Duration,
 }
 
-/// A request handed back before any decision.
+/// A request handed back before any decision, or answered with Node's
+/// refusal before anything is written (`answer`).
 #[derive(Debug)]
 struct Refused {
     reason: &'static str,
@@ -627,6 +830,9 @@ struct Refused {
     #[allow(dead_code)]
     zid: Option<i32>,
     admission: Option<Duration>,
+    /// Node's status and code for a refusal Node makes before it writes
+    /// anything; only the identity switches give one.
+    answer: Option<(u16, &'static str)>,
 }
 
 impl Refused {
@@ -635,6 +841,7 @@ impl Refused {
             reason,
             zid: None,
             admission: None,
+            answer: None,
         }
     }
 }
@@ -647,6 +854,8 @@ struct Checked {
     /// The request carried the seed flag (`admitted.seed` says whether it
     /// is a moderator's seed).
     seed: bool,
+    /// The person a first contact creates; None for a member.
+    person: Option<NewPerson>,
     admission: Duration,
 }
 
@@ -658,60 +867,84 @@ async fn prepare(writer: Admission<'_>, req: &Request) -> Result<Prepared, Refus
         text,
         vote,
         seed: _,
+        person,
         admission,
     } = check(writer, req).await?;
     Ok(Prepared {
         decision: decide(&admitted, text, vote),
+        person,
         admission,
     })
 }
 
 /// `prepare` up to the decision, for the live handler and for observe mode
 /// alike: the same shape check, token verification, admin refusal and
-/// admission statement, under the same deadline.
+/// admission statement, under the same deadline. A request with no token is
+/// admitted only with the first-contact switch, which observe mode never has.
 async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused> {
     let (cid, comment) =
         request_reasoned_with(req, writer.seeds).map_err(Refused::before_admission)?;
-    let Some(auth) = req.headers.get("authorization") else {
-        return Err(Refused::before_admission("no_token"));
+    let caller = match req.headers.get("authorization") {
+        None if writer.first_contact => Caller::New,
+        None => return Err(Refused::before_admission("no_token")),
+        Some(auth) => {
+            let Some(identity) =
+                writer
+                    .verifier
+                    .verify(auth, &cid, (crate::clock::now_ms() / 1000.0) as u64)
+            else {
+                return Err(Refused::before_admission(token_reason(auth, &cid)));
+            };
+            if writer.admins.contains(&identity.uid().0) {
+                return Err(Refused::before_admission("admin"));
+            }
+            Caller::Member(identity)
+        }
     };
-    let Some(identity) =
-        writer
-            .verifier
-            .verify(auth, &cid, (crate::clock::now_ms() / 1000.0) as u64)
-    else {
-        return Err(Refused::before_admission(token_reason(auth, &cid)));
-    };
-    if writer.admins.contains(&identity.uid().0) {
-        return Err(Refused::before_admission("admin"));
-    }
     let Comment { text, vote, seed } = comment;
     let started = tokio::time::Instant::now();
     let lookup = text.clone();
+    let (identity_on, first_contact) = (writer.identity, writer.first_contact);
+    let admins = writer.admins.to_vec();
     let admission = tokio::time::timeout(
         ADMISSION_DEADLINE,
-        writer
-            .reads
-            .with(move |c| admit(c, &cid, &identity, &lookup, seed).map_err(scrub)),
+        writer.reads.with(move |c| {
+            admit(
+                c,
+                &cid,
+                &caller,
+                &lookup,
+                seed,
+                identity_on,
+                first_contact,
+                &admins,
+            )
+            .map_err(scrub)
+        }),
     )
     .await;
     let admission_time = started.elapsed();
-    let refused = |reason, zid| Refused {
+    let refused = |reason, zid, answer| Refused {
         reason,
         zid,
         admission: Some(admission_time),
+        answer,
     };
-    let admitted = match admission {
+    let (admitted, person) = match admission {
         Ok(Ok(Ok(admitted))) => admitted,
-        Ok(Ok(Err((reason, zid)))) => return Err(refused(reason, zid)),
-        Ok(Err(_)) => return Err(refused("admission_unavailable", None)),
-        Err(_) => return Err(refused("admission_timeout", None)),
+        Ok(Ok(Err(Turn::Back(reason, zid)))) => return Err(refused(reason, zid, None)),
+        Ok(Ok(Err(Turn::Answer(status, code)))) => {
+            return Err(refused("answered", None, Some((status, code))));
+        }
+        Ok(Err(_)) => return Err(refused("admission_unavailable", None, None)),
+        Err(_) => return Err(refused("admission_timeout", None, None)),
     };
     Ok(Checked {
         admitted,
         text,
         vote,
         seed,
+        person,
         admission: admission_time,
     })
 }
@@ -1019,6 +1252,42 @@ enum Written {
     Refused(&'static str),
 }
 
+/// What follows a stored comment, best effort and never a condition of the
+/// reply, as in Node; the same for a member's comment and a first contact's.
+fn after_stored(
+    background: &Arc<Background>,
+    email: Option<Arc<email::Mailer>>,
+    zid: i32,
+    uid: i32,
+) {
+    // Best effort, as in Node: none is a condition of the reply. In
+    // a strict conversation Node emails the moderators in place of
+    // the notification task; the email is scheduled here, once, and
+    // never waited for (`email::Mailer::schedule`).
+    let follow = email::after_store(email.is_some());
+    if follow.notification_task {
+        background.schedule(move |c| {
+            c.execute(
+                "insert into notification_tasks (zid) values ($1)
+                         on conflict (zid) do update set modified = now_as_millis()",
+                &[&zid],
+            )?;
+            Ok(())
+        });
+    }
+    background.schedule(move |c| {
+        c.execute(
+            "update participants set last_interaction = now_as_millis(), nsli = 0
+                     where zid = $1 and uid = $2",
+            &[&zid, &uid],
+        )?;
+        Ok(())
+    });
+    if let Some(mailer) = email.filter(|_| follow.moderator_email) {
+        mailer.schedule(zid);
+    }
+}
+
 async fn dispatch(
     pool: Arc<db::Pool>,
     background: Arc<Background>,
@@ -1041,32 +1310,7 @@ async fn dispatch(
         .await;
     match result {
         Ok(Stored::Tid(tid)) => {
-            // Best effort, as in Node: none is a condition of the reply. In
-            // a strict conversation Node emails the moderators in place of
-            // the notification task; the email is scheduled here, once, and
-            // never waited for (`email::Mailer::schedule`).
-            let follow = email::after_store(email.is_some());
-            if follow.notification_task {
-                background.schedule(move |c| {
-                    c.execute(
-                        "insert into notification_tasks (zid) values ($1)
-                         on conflict (zid) do update set modified = now_as_millis()",
-                        &[&zid],
-                    )?;
-                    Ok(())
-                });
-            }
-            background.schedule(move |c| {
-                c.execute(
-                    "update participants set last_interaction = now_as_millis(), nsli = 0
-                     where zid = $1 and uid = $2",
-                    &[&zid, &uid],
-                )?;
-                Ok(())
-            });
-            if let Some(mailer) = email.filter(|_| follow.moderator_email) {
-                mailer.schedule(zid);
-            }
+            after_stored(&background, email, zid, uid);
             Written::Stored { tid, pid }
         }
         Ok(Stored::Failed(status, code)) => Written::Failed(status, code),
@@ -1094,10 +1338,17 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     };
     let prepared = match prepare(writer.admission(), req).await {
         Ok(prepared) => prepared,
-        Err(refused) => return hand_back(refused.reason),
+        Err(refused) => {
+            // Node's refusal before it writes anything (identity switches).
+            if let Some((status, code)) = refused.answer {
+                return route::fail_json(req, res, status, Js::Str(code.into()));
+            }
+            return hand_back(refused.reason);
+        }
     };
     // With the email switch a strict conversation's comment is written too,
     // and only a strict conversation's comment takes the mailer.
+    let person = prepared.person;
     let strict = prepared.decision.strict;
     let live = if writer.email.is_some() {
         prepared.decision.live_emailing()
@@ -1105,6 +1356,9 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         prepared.decision.live()
     };
     let writable = match live {
+        // A first contact's duplicate: Node creates the person before it
+        // answers 409, so that stays Node's.
+        Live::Answer(409, _) if person.is_some() => return hand_back("first_contact_duplicate"),
         Live::Answer(status, code) => {
             return route::fail_json(req, res, status, Js::Str(code.into()));
         }
@@ -1116,6 +1370,13 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let Some(active) = ActiveDispatch::begin() else {
         return hand_back("stopping");
     };
+    if let Some(person) = person {
+        let Some(first) = writer.first_contact.clone() else {
+            return hand_back("no_token");
+        };
+        return serve_first_contact(req, res, writer, first, person, writable, strict, active)
+            .await;
+    }
     // The task owns the write through completion: a caller that disconnects
     // or a reply deadline cannot cancel it. After this line a hand-back is
     // possible only when the task itself reports that nothing was sent, or
@@ -1157,6 +1418,246 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         }
     }
 }
+
+/// A first contact's reply. Nothing is written before its dispatch; after
+/// it, the request is handed back only when the transaction is known to have
+/// stored nothing (rolled back before COMMIT, or never begun), and a COMMIT
+/// whose outcome cannot be told is answered 500, never handed back: Node must
+/// never be asked to repeat a comment that may already be stored.
+#[allow(clippy::too_many_arguments)]
+async fn serve_first_contact(
+    req: &Request,
+    res: Res,
+    writer: &Writer,
+    first: FirstContact,
+    person: NewPerson,
+    writable: Writable,
+    strict: bool,
+    active: ActiveDispatch,
+) -> Outgoing {
+    // Where a new person came from, as Node's participant middleware
+    // records it when it creates one; not for a rejoined member.
+    let info = match person {
+        NewPerson::Anonymous => post_votes::ExtendedInfo::of(req),
+        NewPerson::Rejoin(_) => None,
+    };
+    let task = tokio::spawn(dispatch_first_contact(
+        first,
+        writer.admins.clone(),
+        writer.background.clone(),
+        writer.email.clone().filter(|_| strict),
+        writable,
+        person,
+        info,
+        active,
+    ));
+    match tokio::time::timeout(post_votes::FIRST_CONTACT_WAIT, task).await {
+        Ok(Ok(FirstWritten::Stored { tid, pid, auth })) => {
+            match serde_json::to_string(&contract::Success {
+                tid,
+                current_pid: pid,
+                auth,
+            }) {
+                Ok(body) => route::json_text(req, res, 200, body),
+                Err(_) => route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into())),
+            }
+        }
+        Ok(Ok(FirstWritten::Back(reason))) => {
+            writer.count(reason);
+            let mut out = route::bad_gateway();
+            out.headers.push((DISPATCH.into(), "refused".into()));
+            out
+        }
+        Ok(Ok(FirstWritten::NotStarted)) => {
+            writer.count("first_contact_unavailable");
+            route::bad_gateway()
+        }
+        _ => {
+            UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            route::fail_json(req, res, 500, Js::Str("polis_err_post_comment".into()))
+        }
+    }
+}
+
+/// What a first contact's dispatch did.
+enum FirstWritten {
+    Stored {
+        tid: i32,
+        pid: i32,
+        auth: Option<contract::Auth>,
+    },
+    /// Nothing is stored: the transaction rolled back before COMMIT.
+    Back(&'static str),
+    /// No connection was obtained and no statement was sent.
+    NotStarted,
+    /// A COMMIT whose outcome cannot be told, or work that did not report.
+    Unknown,
+}
+
+/// What a first contact's transaction did.
+enum Created {
+    Stored {
+        tid: i32,
+        uid: Uid,
+        pid: polis_auth::Pid,
+        code: String,
+    },
+    Back(&'static str),
+    Unknown,
+}
+
+/// A first contact, on the first contact's own pool (never the comment
+/// insert's or the vote writer's), then what follows a stored comment, where
+/// the person came from, and the person's token, signed after the COMMIT
+/// with the vote writer's signer (`post_votes::issue`).
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_first_contact(
+    first: FirstContact,
+    admins: Vec<i32>,
+    background: Arc<Background>,
+    email: Option<Arc<email::Mailer>>,
+    writable: Writable,
+    person: NewPerson,
+    info: Option<post_votes::ExtendedInfo>,
+    _active: ActiveDispatch,
+) -> FirstWritten {
+    let account = match person {
+        NewPerson::Anonymous => None,
+        NewPerson::Rejoin(uid) => Some(uid),
+    };
+    let zid = writable.row().zid;
+    let started = Arc::new(AtomicBool::new(false));
+    let entered = started.clone();
+    let result = first
+        .pool
+        .with(move |c| {
+            entered.store(true, Ordering::SeqCst);
+            Ok(create(c, &admins, &writable, account))
+        })
+        .await;
+    let (tid, uid, pid, code) = match result {
+        Ok(Created::Stored {
+            tid,
+            uid,
+            pid,
+            code,
+        }) => (tid, uid, pid, code),
+        Ok(Created::Back(reason)) => return FirstWritten::Back(reason),
+        Ok(Created::Unknown) => return FirstWritten::Unknown,
+        Err(_) if !started.load(Ordering::SeqCst) => return FirstWritten::NotStarted,
+        Err(_) => return FirstWritten::Unknown,
+    };
+    after_stored(&background, email, zid, uid.0);
+    if let Some(info) = info {
+        let modified = crate::clock::now_ms() as i64;
+        background.schedule(move |c| {
+            post_votes::write_extended_info(
+                c,
+                zid,
+                uid.0,
+                &info,
+                modified,
+                "post_comments_first_contact_extended_info_not_sent",
+            )
+        });
+    }
+    let auth = post_votes::issue(&first, uid, pid, &code, None)
+        .await
+        .map(|auth| contract::Auth {
+            token: auth.token,
+            token_type: auth.token_type,
+            expires_in: auth.expires_in,
+        });
+    FirstWritten::Stored {
+        tid,
+        pid: pid.0 as i32,
+        auth,
+    }
+}
+
+/// The first contact's one transaction (`polis_auth::admission::admit_then`): the
+/// user (for a request with no token), the participant's extended row and the
+/// participant under the participant-number lock, then the comment and its
+/// author's vote, then COMMIT. All are committed or none is. The code the
+/// token names is the one Node signs with, read first, as the vote writer
+/// reads it.
+fn create(c: &mut Client, admins: &[i32], writable: &Writable, account: Option<Uid>) -> Created {
+    let zid = writable.row().zid;
+    let code = match c.query("select * from zinvites where zid = ($1);", &[&zid]) {
+        Ok(rows) => match rows
+            .first()
+            .map(|row| row.try_get::<_, String>("zinvite"))
+            .transpose()
+        {
+            Ok(Some(code)) => code,
+            Ok(None) => return Created::Back("first_contact_no_code"),
+            Err(_) => return Created::Back("first_contact_unavailable"),
+        },
+        Err(_) => return Created::Back("first_contact_unavailable"),
+    };
+    let admin_uids: Vec<Uid> = admins.iter().copied().map(Uid).collect();
+    let outcome = join::admit_then(
+        c,
+        &join::Request {
+            zid: Zid(zid),
+            identity: account.map_or(join::Identity::Anonymous, join::Identity::Account),
+            entry: join::Entry::Participation {
+                create_if_missing: true,
+            },
+            admin_uids: &admin_uids,
+            x_name: None,
+            x_email: None,
+            x_profile_image_url: None,
+        },
+        &post_votes::FIRST_CONTACT_BOUNDS,
+        |tx, person| {
+            if !post_votes::created_by_this_request(person, account) {
+                return Err("first_contact_not_created");
+            }
+            let authored = writable.authored(person.pid.0 as i32, person.uid.0);
+            let tid = insert(tx, &authored).map_err(|_| "first_contact_insert_refused")?;
+            if let Some(choice) = authored.row().vote {
+                author_vote(tx, &authored, tid, choice).map_err(|error| {
+                    if error.is::<ClosedBeforeVote>() {
+                        "closed_before_vote"
+                    } else {
+                        "first_contact_vote_refused"
+                    }
+                })?;
+            }
+            Ok(tid)
+        },
+    );
+    match outcome {
+        Ok(join::Then::Created {
+            admitted,
+            value: tid,
+        }) => Created::Stored {
+            tid,
+            uid: admitted.uid,
+            pid: admitted.pid,
+            code,
+        },
+        // An existing participant: nothing was written.
+        Ok(join::Then::NotCreated(_)) => Created::Back("first_contact_not_created"),
+        Err(join::ThenError::Refused(_)) => Created::Back("first_contact_refused"),
+        // A lock wait, a statement or the transaction past its bound, or a
+        // dropped connection: rolled back.
+        Err(join::ThenError::Unavailable) => Created::Back("first_contact_unavailable"),
+        // The comment's or the vote's statements failed: the person rolled
+        // back with them.
+        Err(join::ThenError::Callback(reason)) => Created::Back(reason),
+        Err(join::ThenError::CommitUnknown { transaction }) => {
+            let count = FIRST_CONTACT_UNKNOWN.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!(
+                "{{\"event\":\"post_comments_first_contact_commit_unknown\",\"zid\":{zid},\"transaction\":{transaction},\"count\":{count}}}"
+            );
+            Created::Unknown
+        }
+    }
+}
+
+static FIRST_CONTACT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
 /// The notification task and the author's last interaction, off the reply's
 /// path. One bound covers running work and work waiting for the two
