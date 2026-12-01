@@ -3,7 +3,10 @@ import { GetVerificationKey, expressJwtSecret } from "jwks-rsa";
 import os from "os";
 import Config from "../config";
 import logger from "../utils/logger";
-import { getOrCreateUserIDFromOidcSub } from "./create-user";
+import {
+  EmailUnconfirmedError,
+  getOrCreateUserIDFromOidcSub,
+} from "./create-user";
 
 // JWT validation middleware using OIDC
 const jwtValidation = expressjwt({
@@ -92,6 +95,18 @@ const extractUserFromJWT = (
             assigner(req, "uid", localUid);
           }
         } catch (userCreationError: any) {
+          // A new sign-in carrying an existing account's email, without a
+          // confirmed-email claim: refused, nothing written. The person
+          // confirms their address and signs in again.
+          if (userCreationError instanceof EmailUnconfirmedError) {
+            logger.warn("OIDC sign-in refused: email not confirmed", {
+              oidcSub,
+            });
+            return res.status(403).json({
+              error: "polis_err_email_unconfirmed",
+              message: "Confirm your email address, then sign in again.",
+            });
+          }
           logger.error("Error creating/mapping user from JWT:", {
             oidcSub: oidcSub,
             email: req.jwtPayload.email,

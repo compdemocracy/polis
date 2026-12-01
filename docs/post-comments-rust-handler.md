@@ -29,6 +29,35 @@ not start, and the vote observer in that process stops with it: the switch
 and what it requires have to arrive in one change. With the switch off
 nothing is built: no pool, no verifier, no connection.
 
+`POLIS_API_POST_COMMENTS_SEEDS`, read only when the comment handler is built:
+
+| Value | Main role (`1`) | Shadow role (`observe`) |
+|---|---|---|
+| unset, empty, `0` | a request carrying `is_seed: true` is handed back (`is_seed`) | seed copies are observed |
+| `1` | seeds are written as Node writes them (below, "Seed comments") | startup error: the observer compares seeds without it |
+| anything else | startup error | startup error |
+
+## Seed comments
+
+Node's `handle_POST_comments` honours `is_seed` only from a moderator of the
+conversation (`isModerator`: its owner, or a user on the owner's site): such
+a comment is stored approved on arrival (`mod` 1, `active` true) with
+`is_seed` true. From anyone else the flag is ignored and the comment is
+stored as any other (`mod` 0, `is_seed` false). A seed gets no automatic
+vote: its author's vote is stored only when the request carries one, through
+the vote convention, in the same transaction, exactly as for any comment.
+After the insert Node upserts the notification task, or, in a conversation
+with strict moderation, emails the moderators.
+
+With `POLIS_API_POST_COMMENTS_SEEDS=1` the live handler does the same. The
+admission statement already says whether the author moderates the
+conversation, so no read is added. A moderator's seed is written with `mod`
+1 and `is_seed` true; a flag from anyone else is ignored. A moderator's
+comment without the flag is still handed back (`moderator`), and a seed in
+a conversation with strict moderation is handed back (`strict_moderation`),
+because the handler sends no email. A listed admin is handed back
+(`admin`) before any of this, as before.
+
 ## What is admitted
 
 A request of at most 65,536 bytes, `Content-Type` one of `application/json`,
@@ -40,7 +69,7 @@ A request of at most 65,536 bytes, `Content-Type` one of `application/json`,
 | `conversation_id` | the conversation |
 | `txt` | the text: at most 997 UTF-16 units, then leading and trailing ASCII spaces removed, as Node parses it |
 | `vote` | the author's vote, when present and not null |
-| `is_seed` | `false` or null is admitted; `true` is handed back |
+| `is_seed` | `false` or null is admitted; `true` is handed back unless `POLIS_API_POST_COMMENTS_SEEDS=1` (then admission decides whose seed it is) |
 | `pid`, `agid` | not parameters of this route in Node; never read |
 | `xid`; `x_name`, `x_profile_image_url`, `x_email` | handed back |
 | any other key | handed back |
@@ -65,7 +94,7 @@ there is nothing to count on, so `unconfigured` is never counted.
 | `xid_key`, `xid_profile_key` | names an external identity |
 | `txt_invalid`, `vote_invalid`, `is_seed_invalid`, `txt_empty` | Node answers 400 |
 | `txt_nul` | a character PostgreSQL cannot store |
-| `is_seed` | a seed comment |
+| `is_seed` | a seed comment, while `POLIS_API_POST_COMMENTS_SEEDS` is off |
 | `not_https`, `not_production`, `unconfigured` | the process or the request is outside the handler's configuration |
 | `no_token` | no token: a person's first action, for which Node creates the participant |
 | `token_oidc`, `token_xid`, `token_other_conversation`, `token_refused` | a token the handler does not accept |
@@ -73,7 +102,7 @@ there is nothing to count on, so `unconfigured` is never counted.
 | `unknown_conversation` | no such conversation |
 | `treevite` | a Treevite conversation |
 | `not_a_participant` | no existing membership |
-| `moderator` | the conversation's owner, or a user on the owner's site: their comments start approved |
+| `moderator` | the conversation's owner, or a user on the owner's site, without the seed flag: their comments start approved |
 | `xid_required`, `xid_allowlist` | the conversation requires or lists external identities |
 | `strict_moderation` | a comment Node would store in a conversation with strict moderation (below) |
 | `admission_unavailable`, `admission_timeout` | admission could not read in time |
@@ -193,7 +222,12 @@ The observer holds two read-only pools (admission: 2 connections; the
 read-back: 1; each 100 ms to get a connection and 100 ms a statement) and
 nothing that can write. It runs the live handler's own shape check, token
 verification, admin refusal and admission statement under the live deadline,
-and says what the live handler would do:
+and says what the live handler would do. A copy carrying the seed flag is not
+refused at its shape here, whatever `POLIS_API_POST_COMMENTS_SEEDS` says:
+admission decides whose seed it is, and the copy is compared as the write
+Node makes (`seed`: `seed` or `ignored`, see "Seed comments"). This adds no
+pool and no statement: the same admission read and the same read-back, on
+the observer's own read-only pools and lane.
 
 | `outcome` | The live handler would |
 |---|---|
@@ -223,8 +257,9 @@ connection while it waits. `node_comment` is `own`, `other`, `absent`,
 `not_checked`. For Node's own row it compares, in process: the text
 (`node_txt`: `same`, or `different` with a class `space`, `control`, `case`,
 `truncated` or `other` and the two lengths in UTF-16 units and bytes); the
-user (`node_author`); the columns against what the live insert stores
-(`node_row`: `as_expected`, or the first of `mod`, `active`, `is_seed`,
+user (`node_author`); the columns against what the live insert stores for this copy (a
+moderator's seed: `mod` 1 and `is_seed` true; anything else: `mod` 0 and
+`is_seed` false) (`node_row`: `as_expected`, or the first of `mod`, `active`, `is_seed`,
 `velocity`, `anon` that differs, or `moderated` when only `mod` or `active`
 differs and the row's `modified` is no longer its `created`: a moderator
 approved or rejected the comment after Node's insert and before the read, so
@@ -246,8 +281,10 @@ a word from a closed set: the outcome, `admitted`, the would-be `status`,
 `reason`, `queue_ms`, `admission_ms`, `total_ms`, `readback_s`, `strict`,
 `after_insert` (on a `would_serve` line only: `notification_task`, or
 `moderator_email` where the conversation has strict moderation),
-`vote_present`, `seed_present`, `body_class`, `write: "not_modelled"`, and
-the classes above. A copy's body is dropped when
+`vote_present`, `seed_present`, `seed` (on an admitted copy carrying the
+seed flag only: `seed` when its author moderates the conversation and Node
+stores a seed, `ignored` when Node ignores the flag),
+`body_class`, `write: "not_modelled"`, and the classes above. A copy's body is dropped when
 its admission ends; the parsed text alone is kept, in the type that cannot be
 printed, until the read-back ends. A process that builds the observer prints
 a panic's location and never its message, and prints once, at startup, the

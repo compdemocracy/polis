@@ -3,10 +3,15 @@
 
 import { Heading, Flex, Box } from 'theme-ui'
 import { Routes, Route, Link, useParams, useLocation } from 'react-router-dom'
-import { useAuth } from 'react-oidc-context'
 import React, { useEffect, useRef } from 'react'
 
-import { hasDelphiEnabled } from '../../../util/auth'
+import {
+  POLIS2_NO,
+  POLIS2_UNKNOWN,
+  POLIS2_UNKNOWN_TEXT,
+  POLIS2_YES,
+  usePolis2Access
+} from '../../../util/polis2Access'
 import { useConversationData } from '../../../util/conversation_data'
 import ProximityVisualization from './ProximityVisualization'
 import TopicDetail from './TopicDetail'
@@ -20,7 +25,7 @@ const TopicModeration = () => {
   const location = useLocation()
   const conversationData = useConversationData()
   const getTopicsRepeatedly = useRef(null)
-  const { user: authUser } = useAuth()
+  const polis2Access = usePolis2Access()
 
   const loadTopics = () => {
     // Dispatch actions to load topics data
@@ -64,7 +69,7 @@ const TopicModeration = () => {
         }}>
         Topic Moderation
       </Heading>
-      {hasDelphiEnabled(authUser) ? (
+      {polis2Access === POLIS2_YES && (
         <Flex sx={{ mb: [4], gap: [2, 3, 4], flexWrap: 'wrap' }}>
           <Link
             sx={{
@@ -91,7 +96,8 @@ const TopicModeration = () => {
             Statistics
           </Link>
         </Flex>
-      ) : (
+      )}
+      {polis2Access === POLIS2_NO && (
         <>
           <h3>Topic moderation is not enabled for this conversation.</h3>
           <p>
@@ -100,7 +106,8 @@ const TopicModeration = () => {
           </p>
         </>
       )}
-      {hasDelphiEnabled(authUser) && (
+      {polis2Access === POLIS2_UNKNOWN && <p>{POLIS2_UNKNOWN_TEXT}</p>}
+      {polis2Access === POLIS2_YES && (
         <Box>
           <Routes>
             <Route path="/" element={<TopicTree conversation_id={conversation_id} />} />

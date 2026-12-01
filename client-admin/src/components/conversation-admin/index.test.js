@@ -2,13 +2,15 @@ import { AuthContext } from 'react-oidc-context'
 import { MemoryRouter, Routes, Route } from 'react-router'
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { ThemeUIProvider } from 'theme-ui'
 import PropTypes from 'prop-types'
 
 import * as actions from '../../actions'
 import * as authUtils from '../../util/auth'
 import * as conversationDataUtils from '../../util/conversation_data'
+import PolisNet from '../../util/net'
+import { Polis2AccessProvider } from '../../util/polis2Access'
 import ConversationAdminContainer from './index'
 import theme from '../../theme'
 
@@ -58,6 +60,12 @@ jest.mock('./InviteTree', () => {
 jest.mock('./InviteCodes', () => {
   return function InviteCodes() {
     return <div data-testid="invite-codes">InviteCodes</div>
+  }
+})
+
+jest.mock('./ParticipantManagement', () => {
+  return function ParticipantManagement() {
+    return <div data-testid="participant-management">ParticipantManagement</div>
   }
 })
 
@@ -520,5 +528,99 @@ describe('ConversationAdminContainer', () => {
       // Should not call checkConvoPermissions yet
       expect(authUtils.checkConvoPermissions).not.toHaveBeenCalled()
     })
+  })
+})
+
+describe('ConversationAdmin: the Participants and Import links and the Participants route follow the server answer', () => {
+  let originalFetch
+  let pending
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    actions.populateConversationDataStore.mockReturnValue({ type: 'POPULATE_CONVERSATION_DATA' })
+    actions.resetMetadataStore.mockReturnValue({ type: 'RESET_METADATA' })
+    jest.spyOn(authUtils, 'useUser').mockReturnValue({ user: { uid: 4242 } })
+    jest.spyOn(authUtils, 'checkConvoPermissions').mockReturnValue(true)
+    // A new object on each render, as the hook gives when the conversation's
+    // data changes after mount. With one object for the whole test the page's
+    // permission check (reset when the page mounts) never re-runs, the content
+    // area stays on its spinner, and no route is ever rendered.
+    jest.spyOn(conversationDataUtils, 'useConversationData').mockImplementation(() => ({
+      conversation_id: 'test-conv-123',
+      loading: false,
+      is_active: true,
+      is_mod: true,
+      treevite_enabled: false
+    }))
+    jest.spyOn(PolisNet, 'getAccessTokenSilentlySPA').mockResolvedValue('made-up-access-token')
+    originalFetch = global.fetch
+    pending = []
+    global.fetch = jest.fn(
+      () => new Promise((resolve, reject) => pending.push({ resolve, reject }))
+    )
+  })
+
+  afterEach(() => {
+    global.fetch = originalFetch
+    jest.restoreAllMocks()
+  })
+
+  const renderAndAsk = async () => {
+    renderWithProviders(
+      <Polis2AccessProvider>
+        <ConversationAdminContainer />
+      </Polis2AccessProvider>,
+      { route: '/m/test-conv-123/participants' }
+    )
+    await waitFor(() => expect(screen.getByText('Invite Tree')).toBeInTheDocument())
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1))
+  }
+
+  const answer = (entitled) =>
+    act(async () =>
+      pending[0].resolve({ status: 200, json: () => Promise.resolve({ delphi_entitled: entitled }) })
+    )
+
+  // The content area has left its permission spinner, so a missing route is the
+  // answer's doing and not the spinner's.
+  const pastPermissionCheck = () =>
+    waitFor(() => expect(screen.queryByTestId('spinner')).not.toBeInTheDocument())
+
+  const expectNone = () => {
+    expect(screen.queryByText('Participants')).not.toBeInTheDocument()
+    expect(screen.queryByText('Import')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('participant-management')).not.toBeInTheDocument()
+  }
+
+  it('shows neither link, and the Participants route renders nothing, while the answer loads', async () => {
+    await renderAndAsk()
+    // Nothing re-renders the page before the answer here, so its content area is
+    // still on the permission spinner; the three tests below cover the route
+    // once the answer has arrived.
+    expectNone()
+    expect(screen.queryByTestId('no-permission')).not.toBeInTheDocument()
+  })
+
+  it("shows both links and the Participants route on 'yes'", async () => {
+    await renderAndAsk()
+    await answer(true)
+    await pastPermissionCheck()
+    expect(screen.getByText('Participants')).toBeInTheDocument()
+    expect(screen.getByText('Import')).toBeInTheDocument()
+    expect(screen.getByTestId('participant-management')).toBeInTheDocument()
+  })
+
+  it("shows neither on 'no'", async () => {
+    await renderAndAsk()
+    await answer(false)
+    await pastPermissionCheck()
+    expectNone()
+  })
+
+  it("shows neither on 'unknown'", async () => {
+    await renderAndAsk()
+    await act(async () => pending[0].reject(new TypeError('Failed to fetch')))
+    await pastPermissionCheck()
+    expectNone()
   })
 })

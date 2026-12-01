@@ -25,7 +25,6 @@ jest.mock('../../components/framework/heading.jsx',()=>()=> <div data-view="head
 jest.mock('../../components/framework/Footer.jsx',()=>()=> <div data-view="footer"/>);
 jest.mock('../../components/topicStats/visualizations/TopicBeeswarm.jsx',()=>()=> <div data-view="beeswarm"/>);
 jest.mock('../../components/topicStats/visualizations/AllCommentsScatterplot.jsx',()=>()=> <div data-view="scatter"/>);
-jest.mock('jwt-decode',()=>({jwtDecode:()=>({})}));
 jest.mock('../../../../client-participation-alpha/src/api/delphi',()=>({fetchDelphiTopicData:jest.fn(),fetchTopicModProximity:jest.fn(),fetchDelphiReport:jest.fn()}));
 jest.mock('../../../../client-participation-alpha/src/api/topicAgenda',()=>({fetchTopicPrioritize:jest.fn(),fetchTopicAgendaSelections:jest.fn(),saveTopicAgendaSelections:jest.fn()}));
 jest.mock('../../../../client-participation-alpha/src/api/comments',()=>({fetchComments:jest.fn()}));
