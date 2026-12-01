@@ -245,6 +245,7 @@ def test_a_name_over_fifty_characters_is_kept_whole_and_counted(stub, monkeypatc
     monkeypatch.setenv("STUB_NAMES", str(stub / "names.json"))
     result = topic_namer.run_namer(HAIKU, small_hierarchy(), str(stub / "work"))
     assert (result["outcome"], result["names"]["0_0"], result["long_names"]) == ("named", long, 2)
+    assert result["names"]["1_0"] == "z" * 200 and result["names"]["0_1"] == "b"
     assert topic_namer.step_facts(result)["long_names"] == 2
     assert topic_namer.record_of(result)["long_names"] == 2
 
