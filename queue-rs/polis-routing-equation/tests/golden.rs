@@ -12,8 +12,8 @@ mod support;
 use polis_routing_equation::{
     Candidates, CommentId, Counts, DrawRefusal, Drawn, Extremity, ExtremityFrame,
     HistoricalCountFrame, HistoricalParams, MetaComments, ParamSet, Refusal, RuleId, StoredWeights,
-    Unit, WeightProvenance, WeightsUsed, describe, historical_1, lookup, params_table,
-    stored_weights_1,
+    StoredWeightsFrom, Unit, WeightProvenance, WeightsUsed, describe, historical_1, lookup,
+    params_table, stored_weights_1,
 };
 use serde_json::Value;
 

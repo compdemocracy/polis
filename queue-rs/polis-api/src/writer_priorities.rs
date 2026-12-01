@@ -100,11 +100,11 @@ impl Weights {
     }
     /// The stored value for `tid`, looked up as `select` looks it up. Read
     /// only by the vote shadow's routing comparison.
-    pub(super) fn stored(&self, tid: i32) -> Option<polis_routing_plan::StoredWeight> {
+    pub(super) fn stored(&self, tid: i32) -> Option<polis_routing_draw::StoredWeight> {
         self.0.get(&tid.to_string()).map(|weight| match *weight {
-            Weight::Null => polis_routing_plan::StoredWeight::Null,
-            Weight::False => polis_routing_plan::StoredWeight::False,
-            Weight::Number(n) => polis_routing_plan::StoredWeight::Number(n),
+            Weight::Null => polis_routing_draw::StoredWeight::Null,
+            Weight::False => polis_routing_draw::StoredWeight::False,
+            Weight::Number(n) => polis_routing_draw::StoredWeight::Number(n),
         })
     }
     pub(super) fn select(&self, tids: &[i32], unit: f64) -> Result<(usize, f64)> {
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn stage1_library_matches_writer_select_seeded() {
         use crate::post_votes::observe::compare;
-        let source = polis_routing_plan::SourceId::new("test source").unwrap();
+        let source = polis_routing_draw::SourceId::new("test source").unwrap();
         let equal: Vec<i32> = (0..1200).collect();
         let mut created_order: Vec<i32> = (0..14).filter(|t| ![3, 5, 8].contains(t)).collect();
         created_order.retain(|t| *t != 2);
@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn stage1_domain_edges_refused_and_recorded() {
         use crate::post_votes::observe::compare;
-        let source = polis_routing_plan::SourceId::new("test source").unwrap();
+        let source = polis_routing_draw::SourceId::new("test source").unwrap();
         let subnormal = format!("{{\"0\":{:e},\"1\":{:e}}}", 5e-324, 5e-324);
         for (text, tids, name) in [
             (

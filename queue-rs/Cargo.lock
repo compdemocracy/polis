@@ -1481,7 +1481,7 @@ dependencies = [
  "polis-auth",
  "polis-migrate",
  "polis-queue-adapter",
- "polis-routing-plan",
+ "polis-routing-draw",
  "polis-topic-map",
  "postgres",
  "rand",
@@ -1551,9 +1551,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-routing-draw"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "polis-routing-equation"
 version = "0.1.0"
 dependencies = [
+ "polis-routing-draw",
  "serde",
  "serde_json",
 ]

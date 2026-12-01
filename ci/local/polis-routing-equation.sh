@@ -4,7 +4,7 @@
 # source scan (nothing under src/ reaches files, network, clock, environment,
 # threads, processes, output or global state), the dependency rule (at most
 # one crate in the dependency graph depends on it, and only polis-routing-plan; it
-# depends on serde and serde_json only), and the unchanged-fixture rule (no golden or fixture file is modified,
+# depends on polis-routing-draw, serde and serde_json only), and the unchanged-fixture rule (no golden or fixture file is modified,
 # deleted or renamed against the base). They are review aids, not a proof:
 # someone editing this script defeats them.
 . "$(dirname "$0")/runtime.sh"
@@ -69,8 +69,8 @@ def violations(meta, queue_rs):
         pkg_dir = os.path.realpath(os.path.dirname(pkg["manifest_path"]))
         if pkg["name"] == "polis-routing-equation" or pkg_dir == crate_dir:
             deps = sorted((d["name"], d["kind"]) for d in pkg["dependencies"])
-            if deps != [("serde", None), ("serde_json", None)]:
-                bad.append(f"its dependencies are {deps}, not serde and serde_json")
+            if deps != [("polis-routing-draw", None), ("serde", None), ("serde_json", None)]:
+                bad.append(f"its dependencies are {deps}, not polis-routing-draw, serde and serde_json")
             continue
         for d in pkg["dependencies"]:
             path = d.get("path")
@@ -94,7 +94,7 @@ def pkg(name, deps, folder=None):
 def dep(kind=None, rename=None, target=None, name="polis-routing-equation", path=True, optional=False):
     return {"name": name, "kind": kind, "rename": rename, "target": target,
             "path": f"{ROOT}/polis-routing-equation" if path else None, "optional": optional}
-library = pkg("polis-routing-equation", [dep(name="serde", path=False), dep(name="serde_json", path=False)])
+library = pkg("polis-routing-equation", [dep(name="polis-routing-draw", path=False), dep(name="serde", path=False), dep(name="serde_json", path=False)])
 def doc(*pkgs):
     every = (library,) + pkgs
     return {"packages": list(every), "workspace_members": [p["id"] for p in every]}
@@ -131,7 +131,7 @@ bad = violations(meta, sys.argv[2])
 if bad:
     print("\n".join(bad)); sys.exit(1)
 PY3
-echo 'dependency rule: no dependent in the dependency graph but polis-routing-plan; dependencies serde and serde_json'
+echo 'dependency rule: no dependent in the dependency graph but polis-routing-plan; dependencies polis-routing-draw, serde and serde_json'
 
 # The unchanged-fixture rule, against the pull request base (GITHUB_BASE_REF
 # on hosted runs, origin/edge locally, ROUTING_EQUATION_BASE to override). The

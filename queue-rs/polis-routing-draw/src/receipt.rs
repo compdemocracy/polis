@@ -9,14 +9,14 @@
 //! exactly when their texts are. Reading a receipt back does not re-run or
 //! verify the draw; it restores what was written.
 
-use crate::corrected::BaseCounts;
 use crate::draw::{
     Candidates, CorrectedProvenance, DrawFlags, DrawMode, Drawn, Lane, WeightProvenance,
     WeightsUsed,
 };
 use crate::floor::ZERO_MASS_DONATION;
-use crate::historical::HistoricalProvenance;
-use crate::latest::CountPolicy;
+use crate::params::BaseCounts;
+use crate::params::CountPolicy;
+use crate::params::HistoricalProvenance;
 use crate::registry::{ParamSet, exact_keys, number};
 use crate::types::{CommentId, MAX_CANDIDATES, Refusal, SourceId, WEIGHT_CEILING};
 use serde_json::{Map, Value};
@@ -166,10 +166,10 @@ impl WeightProvenance {
                     exact_keys(top, &["kind", "rule", "inputs"], "produced_by")?;
                 }
                 let mut rule_value = field(top, "rule")?.clone();
-                let terms: Vec<crate::importance::TermParams> = match rule_value.get("terms") {
+                let terms: Vec<crate::params::TermParams> = match rule_value.get("terms") {
                     Some(Value::Array(ts)) => ts
                         .iter()
-                        .map(crate::importance::TermParams::from_value)
+                        .map(crate::params::TermParams::from_value)
                         .collect::<Result<_, _>>()?,
                     _ => return Err(plain_refusal("terms is not an array")),
                 };
@@ -273,7 +273,7 @@ fn latest_from(
     rule: ParamSet,
     policy: Option<&Value>,
     inputs: &Map<String, Value>,
-    terms: Vec<crate::importance::TermParams>,
+    terms: Vec<crate::params::TermParams>,
 ) -> Result<WeightProvenance, Refusal> {
     let Some(policy) = policy else {
         return Err(plain_refusal(format!(

@@ -115,5 +115,6 @@ injected INSERT error. Separate fresh-key tests still prove 500/406 and complete
 rollback. Health also exposes detached `inFlight` and `notificationsInFlight`
 counts. On SIGTERM or SIGINT the process stops accepting connections, hands
 back (502, marked) any vote not yet dispatched, and waits for dispatched writes,
-requests being answered and queued notifications, at most 5 s, before it exits;
+requests being answered and queued notifications, at most 14.5 s (a dispatched
+vote's worst case on its writer, 14 s), before it exits;
 whatever is still running then is abandoned and counted in its last log line.

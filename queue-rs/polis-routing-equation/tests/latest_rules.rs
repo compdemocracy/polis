@@ -25,10 +25,11 @@ use polis_routing_equation::{
     BaseCounts, Candidates, CommentId, CommentMarks, ConsensusForm, CorrectedWeights, CountPolicy,
     Counts, CurrentGroupFrame, Drawn, Extremity, ExtremityFrame, FloorParams, GicParams, GroupId,
     HistoricalCountFrame, LiftParams, MarkTotals, Marks, MetaComments, MetaPolicy,
-    NormalizedLiftParams, ParamSet, Refusal, RuleId, StoredWeights, SymmetricGicParams,
-    SymmetricParams, TermInputs, TermParams, Unit, VoterWeightFrame, WeightProvenance, WeightsUsed,
-    describe, resolve, stored_weights_1, symmetric_1, symmetric_2, symmetric_gic_1,
-    symmetric_gic_2, symmetric_gic_floor_1, symmetric_gic_floor_2, with_importance,
+    NormalizedLiftParams, ParamSet, Refusal, RuleId, StoredWeights, StoredWeightsFrom,
+    SymmetricGicParams, SymmetricParams, TermInputs, TermParams, Unit, VoterWeightFrame,
+    WeightProvenance, WeightsUsed, describe, resolve, stored_weights_1, symmetric_1, symmetric_2,
+    symmetric_gic_1, symmetric_gic_2, symmetric_gic_floor_1, symmetric_gic_floor_2,
+    with_importance,
 };
 use serde_json::Value;
 use support::{XorShift, src};
