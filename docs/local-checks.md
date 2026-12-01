@@ -45,7 +45,6 @@ check. No command reduces the test selection or changes an assertion.
 | Dynamo removal | `make check-dynamo-removal` | Node 22.23.4, Python 3.12, pinned Rust, Docker |
 | Embeddings table | `make check-embeddings-table` | Python 3.12, pinned Rust, Docker |
 | TLS trust | `make check-tls-trust` | Python 3, Docker; Node 22.23.4 for server selection |
-| Clojure math | `cd math && clojure -M:test` | Java 16.0.2, Clojure CLI 1.10.1.693 |
 | Test images | `bash ci/local/test-images.sh build --tag TAG` | Docker Buildx |
 | E2E shard | `bash ci/local/e2e.sh --shard I/6` | Docker, Node/npm, Python 3, mkcert |
 | E2E combine | `bash ci/local/e2e.sh combine DIR...` | Python 3; all six shard receipts |
