@@ -459,6 +459,7 @@ fn two_namers_of_one_keyword_run_are_two_jobs_reading_its_stored_families() {
             ENV,
             job,
             zid,
+            names_of::SELECTION,
         )
     };
     let read_source = read(&source.job_id, 1424).unwrap();

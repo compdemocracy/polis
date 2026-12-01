@@ -27,9 +27,14 @@ With it, the naming step does not use the older per-topic provider path
    and is never retried here. A failure to create, write, read or remove the
    step's own files is such a failure (``scratch_unavailable``).
 
-Only the participants' comment rule (``participant_visible/1``) is named in
-this version: a namer with any other selection is refused before the run
-starts, so no comment a moderator removed is ever sent.
+A namer is named under the three comment rules a conversation runs under
+(``participant_visible/1``, ``all_comments/1``, ``all_but_moderated_out/1``,
+``polismath.selection.SELECTIONS``): the comments whose text is sent are the
+ones the run's rule lays out and clusters, so under ``all_comments/1`` that
+includes comments a moderator removed. A namer with any other selection, or
+none, is refused before the run starts. The job child passes a namer under
+the two rules other than ``participant_visible/1`` only for a run that names
+another run's topics under the same rule.
 
 The program, its file shapes and its exit status are described in
 ``queue-rs/polis-topic-names``. This module holds no state between runs:
@@ -90,8 +95,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-# The one comment rule version 1 names.
-NAMER_SELECTION = "participant_visible/1"
+# The comment rules a namer is named under: the three a conversation runs
+# under, as polismath.selection.SELECTIONS lists them.
+NAMER_SELECTIONS = ("participant_visible/1", "all_comments/1", "all_but_moderated_out/1")
 MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5")
 PROMPTS = ("polis-topic-names/1",)
 THINKING = ("default", "off")
@@ -198,9 +204,9 @@ def exit_on_sigterm() -> None:
 
 
 def check_selection(namer: Optional[Dict[str, str]], selection: Optional[str]) -> None:
-    """Refuse a namer under any comment rule but the participants' own."""
-    if namer is not None and selection != NAMER_SELECTION:
-        raise NamerRefused(f"a namer is named only for the selection {NAMER_SELECTION}, not {selection!r}")
+    """Refuse a namer under a comment rule outside the three, or under none."""
+    if namer is not None and selection not in NAMER_SELECTIONS:
+        raise NamerRefused(f"a namer is named only for the selections {', '.join(NAMER_SELECTIONS)}, not {selection!r}")
 
 
 def build_hierarchy(layer_data, cluster_layers, comment_texts: Sequence[str], document_map) -> Dict[str, Any]:

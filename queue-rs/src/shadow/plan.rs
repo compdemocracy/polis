@@ -596,11 +596,41 @@ pub fn namer_word(naming: &Value) -> Result<String, &'static str> {
     })
 }
 
-/// The publication scope of runs named by `namer` (a [`namer_word`]): its
-/// own, so a named run never moves the keyword run's current pointer and two
-/// namers never move each other's.
-pub fn names_scope(namer: &str) -> String {
-    format!("{SCOPE}:names:{namer}")
+/// The publication scope of runs under the comment rule `selection` named by
+/// `namer` (a [`namer_word`]): the rule's scope ([`rule_scope`]) with the
+/// namer's, so a named run never moves a keyword run's current pointer, two
+/// namers never move each other's, and the named runs of one rule never move
+/// another rule's. Under [`SELECTION`] it is `delphi:names:<namer>`, as
+/// before; under `all_comments/1` it is `delphi:all_comments:names:<namer>`.
+pub fn names_scope(selection: &str, namer: &str) -> String {
+    format!("{}:names:{namer}", rule_scope(selection))
+}
+
+/// The comment rules a keyword run can be named under: the three a
+/// conversation runs under ([`SELECTION`] and the two the lists add). The
+/// job refuses any other (`jobs::names_of::SELECTIONS`).
+pub const NAMED_RULES: [&str; 3] = [SELECTION, ALL_COMMENTS, ALL_BUT_MODERATED_OUT];
+
+/// What the named list may name, in order: for each conversation of `named`
+/// (the named list's conversations, in list order), its keyword runs under
+/// [`SELECTION`]; then, rule by rule in [`NAMED_RULES`] order, its keyword
+/// runs under each rule a list adds for it ([`Rules::added`]). So the map
+/// participants see is named for every listed conversation before any other
+/// rule's map, and each of the three maps of a conversation gets its own
+/// named run. A conversation not on the named list has none, whatever lists
+/// add rules for it.
+pub fn naming_targets(named: &[i32], rules: &Rules) -> Vec<(i32, &'static str)> {
+    let mut targets = Vec::new();
+    for rule in NAMED_RULES {
+        for &zid in named {
+            if (rule == SELECTION || rules.added(zid).contains(&rule))
+                && !targets.contains(&(zid, rule))
+            {
+                targets.push((zid, rule));
+            }
+        }
+    }
+    targets
 }
 
 /// The namer every named run of the shadow asks for: Claude Sonnet through
@@ -678,23 +708,25 @@ pub fn asked_again(mut admission: Admission, asks: i64) -> Admission {
 }
 
 /// The admission of a run that names the topics of `source`, a finished
-/// keyword run of conversation `zid` under [`SELECTION`], with `naming` (the
+/// keyword run of conversation `zid` under one of [`NAMED_RULES`], with `naming` (the
 /// configuration's `naming` object, `by: model`). `source_config` is the
 /// source's own `config_effective`, read from its run record in Postgres.
 ///
 /// Identity. The key is `shadow:names:<zid>:<source, no dashes>:<namer>`,
 /// derived from the durable history alone, so a restart that asks again gets
 /// the same job back (`existing`) and two identical requests are one job. The
-/// scope is the namer's ([`names_scope`]). So a named run is never its
-/// source's duplicate (another key shape and another scope), and two named
-/// runs of one source with different namers are two jobs (another key and
-/// another scope). The configuration carries the source's selection and
+/// scope is the source's rule's and the namer's ([`names_scope`]). So a named
+/// run is never its source's duplicate (another key shape and another scope),
+/// two named runs of one source with different namers are two jobs (another
+/// key and another scope), and the named runs of a conversation's three rules
+/// are three jobs (three sources) in three scopes. The named run is under its
+/// source's rule: the configuration carries that selection, the source's
 /// census digests, `names_of` and `naming`, and is stored in the job's run
 /// record (`config_effective`).
 ///
-/// Refused: a source under another comment rule (only the comments
-/// participants are shown are ever sent to a model), a source that is itself
-/// a named run (only keyword runs are named), and a namer no child runs.
+/// Refused: a source under a rule outside [`NAMED_RULES`], a source that is
+/// itself a named run (only keyword runs are named), and a namer no child
+/// runs.
 pub fn names_admission(
     zid: i32,
     source: &str,
@@ -702,9 +734,12 @@ pub fn names_admission(
     naming: &Value,
 ) -> Result<Admission, &'static str> {
     let source = uuid::Uuid::parse_str(source).map_err(|_| "names_of_not_a_job")?;
-    if source_config["selection"] != SELECTION {
+    let Some(selection) = source_config["selection"]
+        .as_str()
+        .and_then(|s| NAMED_RULES.iter().copied().find(|r| *r == s))
+    else {
         return Err("names_of_source_other_rule");
-    }
+    };
     if !source_config["names_of"].is_null() || source_config["naming"]["by"] == "model" {
         return Err("names_of_source_named");
     }
@@ -721,7 +756,7 @@ pub fn names_admission(
     let shadow = &source_config["shadow"];
     let source = source.hyphenated().to_string();
     let config = json!({
-        "selection": SELECTION,
+        "selection": selection,
         "exclude_comment_selections": false,
         "names_of": source,
         "naming": naming,
@@ -729,7 +764,7 @@ pub fn names_admission(
             "schema": "delphi-shadow/2",
             "comment_set_sha256": shadow["comment_set_sha256"],
             "comments": shadow["comments"],
-            "selection": SELECTION,
+            "selection": selection,
             "selection_sha256": shadow["selection_sha256"],
             "selected": shadow["selected"],
             "size_class": shadow["size_class"],
@@ -738,7 +773,7 @@ pub fn names_admission(
             "scheduler": concat!("polis-delphi-shadow ", env!("CARGO_PKG_VERSION")),
         }
     });
-    let scope = names_scope(&namer);
+    let scope = names_scope(selection, &namer);
     let key = format!("shadow:names:{zid}:{}:{namer}", source.replace('-', ""));
     let request = json!({"zid": zid, "kind": "names", "scope": scope, "config": config});
     Ok(Admission {
@@ -750,6 +785,47 @@ pub fn names_admission(
         run_id: uuid::Uuid::new_v4(),
         config,
     })
+}
+
+/// Whether `named`, the `config_effective` of a named run of the same
+/// conversation under another of [`NAMED_RULES`], names exactly the comments
+/// `source`, a keyword run's `config_effective`, laid out: then its names
+/// are these comments' names, and the model is not asked again for them
+/// (`db::naming_sources`, `names_from`). The caller has already matched the
+/// namer and that the named run succeeded.
+///
+/// Exact, from two census values every run carries (a named run carries its
+/// source's, [`names_admission`]): `shadow.comment_set_sha256` is over every
+/// comment of the conversation (tid, moderation, active, a digest of the
+/// text), so equal digests mean the same comments in the same states; and
+/// the three rules are nested over one set of comments (what participants
+/// are shown, then every comment but the moderated-out ones, then every
+/// comment), whatever the velocities and the strict moderation, so two
+/// rules that keep the same number of comments with text
+/// (`shadow.selected`) keep the same comments with text, which are the
+/// comments a run lays out, clusters and names. The selection digests
+/// cannot be compared: each begins with its rule's name, so they differ
+/// across rules even for the same comments. Under the same rule this is
+/// never true (the selection digest decides that, `NamingSource::named`),
+/// nor for a run that does not carry both values.
+pub fn same_comments_under_another_rule(source: &Value, named: &Value) -> bool {
+    let rule = |c: &Value| {
+        c["selection"]
+            .as_str()
+            .filter(|s| NAMED_RULES.contains(s))
+            .map(str::to_owned)
+    };
+    let (Some(a), Some(b)) = (rule(source), rule(named)) else {
+        return false;
+    };
+    let (s, n) = (&source["shadow"], &named["shadow"]);
+    a != b
+        && s["comment_set_sha256"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty() && n["comment_set_sha256"].as_str() == Some(d))
+        && s["selected"]
+            .as_i64()
+            .is_some_and(|k| n["selected"].as_i64() == Some(k))
 }
 
 /// Rest after a run: d·(1−duty)/duty.
@@ -1666,18 +1742,53 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn only_a_keyword_run_of_the_shown_rule_is_named_and_only_by_a_known_namer() {
-        let rule = rule_admission(7, &census_under(ALL_COMMENTS, "d"), None, None).config;
-        assert_eq!(
-            names_admission(7, SOURCE, &rule, &haiku()).unwrap_err(),
-            "names_of_source_other_rule"
-        );
-        let not_out =
-            rule_admission(7, &census_under(ALL_BUT_MODERATED_OUT, "d"), None, None).config;
-        assert_eq!(
-            names_admission(7, SOURCE, &not_out, &haiku()).unwrap_err(),
-            "names_of_source_other_rule"
-        );
+    fn a_keyword_run_of_any_of_the_three_rules_is_named_and_only_by_a_known_namer() {
+        // A keyword run under each of the three rules is named, in its rule's
+        // scope, under its rule, and the child accepts what is stored.
+        for (rule, scope) in [
+            (SELECTION, "delphi:names:claude-haiku-5-5.p1.default"),
+            (
+                ALL_COMMENTS,
+                "delphi:all_comments:names:claude-haiku-5-5.p1.default",
+            ),
+            (
+                ALL_BUT_MODERATED_OUT,
+                "delphi:all_but_moderated_out:names:claude-haiku-5-5.p1.default",
+            ),
+        ] {
+            let source = if rule == SELECTION {
+                source_config()
+            } else {
+                rule_admission(7, &census_under(rule, "d"), None, None).config
+            };
+            let a = names_admission(7, SOURCE, &source, &haiku()).unwrap();
+            assert_eq!(a.scope, scope, "{rule}");
+            assert_eq!(a.config["selection"], rule);
+            assert_eq!(a.config["shadow"]["selection"], rule);
+            assert_eq!(
+                crate::jobs::names_of::source(&a.config),
+                Ok(Some(SOURCE.to_owned())),
+                "{rule}"
+            );
+            // A named run of any rule is never itself named.
+            assert_eq!(
+                names_admission(7, SOURCE, &a.config, &haiku()).unwrap_err(),
+                "names_of_source_named"
+            );
+        }
+        // A rule outside the three, or none, is refused.
+        for selection in [
+            json!("all_comments/2"),
+            json!("participant_visible"),
+            Value::Null,
+        ] {
+            let mut other = source_config();
+            other["selection"] = selection;
+            assert_eq!(
+                names_admission(7, SOURCE, &other, &haiku()).unwrap_err(),
+                "names_of_source_other_rule"
+            );
+        }
         let named = names_admission(7, SOURCE, &source_config(), &haiku())
             .unwrap()
             .config;
@@ -1714,6 +1825,257 @@ mod tests {
                 word
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_all_comments_keyword_run_of_a_named_conversation_is_admitted_in_its_scope() {
+        // Conversation 7 is on the named list and on the all_comments list.
+        let mut rules = Rules::default();
+        rules.add(7, ALL_COMMENTS);
+        let targets = naming_targets(&[7], &rules);
+        assert_eq!(targets, vec![(7, SELECTION), (7, ALL_COMMENTS)]);
+
+        // Its all_comments keyword run is admitted for naming, in
+        // all_comments' named scope, keyed by that source run.
+        let source = rule_admission(7, &census_under(ALL_COMMENTS, "d"), None, None).config;
+        let all = "0e8a7c1e-1111-4222-8333-444455557777";
+        let a = names_admission(7, all, &source, &bedrock_sonnet()).unwrap();
+        assert_eq!(
+            a.key,
+            "shadow:names:7:0e8a7c1e111142228333444455557777:bedrock.claude-sonnet-5-5.p1.default"
+        );
+        assert_eq!(
+            a.scope,
+            "delphi:all_comments:names:bedrock.claude-sonnet-5-5.p1.default"
+        );
+        assert_eq!(
+            a.scope,
+            names_scope(ALL_COMMENTS, "bedrock.claude-sonnet-5-5.p1.default")
+        );
+        assert_eq!(a.config["selection"], ALL_COMMENTS);
+        assert_eq!(a.config["names_of"], all);
+        // The participant-shown named run of the same conversation is another
+        // job in another scope; neither moves a keyword run's pointer.
+        let shown = names_admission(7, SOURCE, &source_config(), &bedrock_sonnet()).unwrap();
+        assert_ne!(shown.key, a.key);
+        assert_ne!(shown.scope, a.scope);
+        assert_eq!(
+            shown.scope,
+            "delphi:names:bedrock.claude-sonnet-5-5.p1.default"
+        );
+        for s in [&a.scope, &shown.scope] {
+            assert_ne!(*s, rule_scope(ALL_COMMENTS));
+            assert_ne!(*s, rule_scope(SELECTION));
+        }
+        // The child accepts it and plans its source under the same rule.
+        assert_eq!(
+            crate::jobs::names_of::source(&a.config),
+            Ok(Some(all.to_owned()))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_child_names_a_named_run_of_an_all_comments_or_all_but_moderated_out_source() {
+        // What the scheduler admits for a rule's keyword run is what the job
+        // child starts with its namer, not a refusal at dispatch.
+        use crate::jobs::child;
+        let app = std::path::Path::new("/app");
+        let claim = child::Claim {
+            env: "shadow".into(),
+            job_id: "j".into(),
+            run_id: "r".into(),
+            attempt_id: "a".into(),
+            owner_id: "o".into(),
+            lease_epoch: "1".into(),
+            stage: "delphi_full_pipeline".into(),
+        };
+        let all = "0e8a7c1e-1111-4222-8333-444455557777";
+        for rule in [ALL_COMMENTS, ALL_BUT_MODERATED_OUT] {
+            let source = rule_admission(7, &census_under(rule, "d"), None, None).config;
+            let a = names_admission(7, all, &source, &bedrock_sonnet()).unwrap();
+            let adm = child::Admission {
+                zid: a.zid.into(),
+                report_id: None,
+                config: a.config.clone(),
+                inputs: json!({}),
+            };
+            assert!(child::namer(&adm).unwrap().is_some(), "{rule}");
+            let (script, args) = child::command_args(app, &claim, &adm, "run").unwrap();
+            assert_eq!(script, app.join("run_delphi.py"));
+            assert!(args.contains(&format!("--selection={rule}")), "{rule}");
+            assert!(
+                args.iter().any(|arg| arg.starts_with("--namer=")
+                    && arg.contains(r#""provider":"bedrock""#)
+                    && arg.contains(r#""model":"claude-sonnet-5-5""#)),
+                "{rule}: {args:?}"
+            );
+        }
+    }
+
+    /// One conversation's comments, each active, shown (velocity 1) and
+    /// unmoderated, tids 1 to `n`.
+    fn shown_comments(n: i64) -> Vec<crate::jobs::inputs::contract::Comment> {
+        (1..=n)
+            .map(|tid| crate::jobs::inputs::contract::Comment {
+                tid,
+                zid: 7,
+                pid: tid,
+                txt: format!("comment {tid}"),
+                created: Some(tid),
+                r#mod: 0,
+                active: true,
+                velocity: Some(1.0),
+            })
+            .collect()
+    }
+
+    /// The keyword run of conversation 7 under `rule` of `comments`, as the
+    /// scheduler admits it (the census by `db::comment_set_of`, the
+    /// computation it reads Postgres for).
+    #[allow(clippy::unwrap_used)]
+    fn keyword_run_of(
+        rule: &'static str,
+        comments: &[crate::jobs::inputs::contract::Comment],
+    ) -> Value {
+        let census = crate::shadow::db::comment_set_of(comments, rule, false).unwrap();
+        if rule == SELECTION {
+            admission(7, &census, Some(Set::Benchmark), None).config
+        } else {
+            rule_admission(7, &census, None, None).config
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn identical_comment_sets_under_two_rules_are_named_once_and_differing_ones_each() {
+        let named_under = |rule, comments: &[_]| {
+            names_admission(7, SOURCE, &keyword_run_of(rule, comments), &haiku())
+                .unwrap()
+                .config
+        };
+        // Nothing moderated, nothing muted: the three rules keep the same
+        // comments. A named run of any rule names every other rule's source.
+        let same = shown_comments(4);
+        for named in NAMED_RULES {
+            for other in NAMED_RULES {
+                let source = keyword_run_of(other, &same);
+                assert_eq!(
+                    same_comments_under_another_rule(&source, &named_under(named, &same)),
+                    named != other,
+                    "{other} by a named run under {named}"
+                );
+            }
+        }
+        // The selection digests differ across rules for the same comments, so
+        // they cannot decide it.
+        assert_ne!(
+            keyword_run_of(SELECTION, &same)["shadow"]["selection_sha256"],
+            keyword_run_of(ALL_COMMENTS, &same)["shadow"]["selection_sha256"]
+        );
+
+        // One comment moderated out: shown and all-but-moderated-out keep the
+        // same three, every-comment keeps four. Named for every comment and for
+        // what is shown, each; all-but-moderated-out takes the shown names.
+        let mut one_out = shown_comments(4);
+        one_out[3].r#mod = -1;
+        let shown = named_under(SELECTION, &one_out);
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &one_out),
+            &shown
+        ));
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(SELECTION, &one_out),
+            &named_under(ALL_COMMENTS, &one_out)
+        ));
+        assert!(same_comments_under_another_rule(
+            &keyword_run_of(ALL_BUT_MODERATED_OUT, &one_out),
+            &shown
+        ));
+
+        // One comment muted (velocity 0): not shown, kept by the other two.
+        let mut muted = shown_comments(4);
+        muted[0].velocity = Some(0.0);
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_BUT_MODERATED_OUT, &muted),
+            &named_under(SELECTION, &muted)
+        ));
+        assert!(same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &muted),
+            &named_under(ALL_BUT_MODERATED_OUT, &muted)
+        ));
+
+        // A moderated-out comment with no text is laid out by no rule: the
+        // comments laid out are the same, so named once.
+        let mut blank = shown_comments(4);
+        blank.push(crate::jobs::inputs::contract::Comment {
+            txt: "  ".into(),
+            r#mod: -1,
+            ..blank[0].clone()
+        });
+        blank[4].tid = 5;
+        assert!(same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &blank),
+            &named_under(SELECTION, &blank)
+        ));
+
+        // A comment's text changed between the two runs: another comment set.
+        let mut edited = shown_comments(4);
+        edited[2].txt = "comment three, edited".into();
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &edited),
+            &named_under(SELECTION, &same)
+        ));
+        // One comment more: another comment set.
+        assert!(!same_comments_under_another_rule(
+            &keyword_run_of(ALL_COMMENTS, &shown_comments(5)),
+            &named_under(SELECTION, &same)
+        ));
+
+        // A run that does not carry both census values is never alike.
+        let source = keyword_run_of(ALL_COMMENTS, &same);
+        for field in ["comment_set_sha256", "selected"] {
+            let mut bare = named_under(SELECTION, &same);
+            bare["shadow"][field] = Value::Null;
+            assert!(!same_comments_under_another_rule(&source, &bare), "{field}");
+        }
+        let mut other_rule = named_under(SELECTION, &same);
+        other_rule["selection"] = json!("all_comments/2");
+        assert!(!same_comments_under_another_rule(&source, &other_rule));
+    }
+
+    #[test]
+    fn a_conversation_not_on_the_named_list_gets_no_named_run_of_any_rule() {
+        // 9 is on both rule lists but not on the named list; 7 is on the
+        // named list and the all_but_moderated_out list only.
+        let mut rules = Rules::default();
+        rules.add(9, ALL_COMMENTS);
+        rules.add(9, ALL_BUT_MODERATED_OUT);
+        rules.add(7, ALL_BUT_MODERATED_OUT);
+        let targets = naming_targets(&[7], &rules);
+        assert_eq!(targets, vec![(7, SELECTION), (7, ALL_BUT_MODERATED_OUT)]);
+        assert!(targets.iter().all(|(zid, _)| *zid != 9));
+        // No named list: nothing at all.
+        assert!(naming_targets(&[], &rules).is_empty());
+        // Rule-major order: every listed conversation's shown map first, and a
+        // conversation listed twice is one target per rule.
+        rules.add(8, ALL_COMMENTS);
+        rules.add(7, ALL_COMMENTS);
+        assert_eq!(
+            naming_targets(&[7, 8, 7], &rules),
+            vec![
+                (7, SELECTION),
+                (8, SELECTION),
+                (7, ALL_COMMENTS),
+                (8, ALL_COMMENTS),
+                (7, ALL_BUT_MODERATED_OUT),
+            ]
+        );
+    }
+
+    fn bedrock_sonnet() -> Value {
+        shadow_naming()
     }
 
     #[test]
