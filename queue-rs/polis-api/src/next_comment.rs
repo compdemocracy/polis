@@ -117,10 +117,19 @@ impl Query {
         // Node's parser for this key is `want("lang", getStringLimitLength(1,
         // 10))`. Only a plain ASCII string of 1 to 10 characters is taken here,
         // where every way of counting its length agrees; anything else (empty,
-        // too long, repeated, an array) is Node's to answer.
+        // too long, repeated, an array) is Node's to answer. Node's parser also
+        // strips leading and trailing spaces after its length check, so a
+        // language of spaces only reaches it as none and answers `[]`: a
+        // language that starts or ends with a space is Node's to answer too.
         let lang = match o.get("lang") {
             None => None,
-            Some(Js::Str(s)) if !s.is_empty() && s.len() <= LANG_MAX_LENGTH && s.is_ascii() => {
+            Some(Js::Str(s))
+                if !s.is_empty()
+                    && s.len() <= LANG_MAX_LENGTH
+                    && s.is_ascii()
+                    && !s.starts_with(' ')
+                    && !s.ends_with(' ') =>
+            {
                 Some(s.clone())
             }
             Some(_) => return Err("param_lang"),
@@ -524,6 +533,9 @@ mod tests {
             "",
             "conversation_id=a&lang=",
             "conversation_id=a&lang=abcdefghijk",
+            "conversation_id=a&lang=+",
+            "conversation_id=a&lang=%20%20",
+            "conversation_id=a&lang=%20en",
             "conversation_id=a&lang[]=en",
             "conversation_id=a&lang=%C3%A9",
             "conversation_id=a&lang=en&pid=1",

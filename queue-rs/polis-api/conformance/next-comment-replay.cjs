@@ -157,7 +157,7 @@ async function main(){
   // Real engine outputs, including generation zero and non-uniform priorities.
   for(const f of math) add(`math/${f.zid}/${f.shape}`,f.capability);
   const cid=fixtures.find(f=>f.shape==="content-edges").capability;
-  for(const suffix of ["&lang=","&lang=abcdefghijk","&pid=1","&not_voted_by_pid=0","&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
+  for(const suffix of ["&lang=","&lang=abcdefghijk","&lang=+","&pid=1","&not_voted_by_pid=0","&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
   for(const [name,value] of [["Authorization",`Bearer ${tokens['comments-owner-1']}`],["Cookie","polis=invalid"],["Content-Length","0"]]) {
     add(`boundary/${name}`,cid,"",{served:false});cases[cases.length - 1].headers.push([name,value]);
   }
