@@ -88,6 +88,14 @@ fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
             COMMENT,
             post_comments::ADMISSION_DEADLINE + post_comments::DISPATCH_DEADLINE + OUTSIDE_BOUNDS,
         ),
+        (
+            "a first comment (POLIS_API_POST_COMMENTS_FIRST_CONTACT), claimed at the end of its wait",
+            COMMENT,
+            post_comments::ADMISSION_DEADLINE
+                + post_votes::FIRST_CONTACT_WAIT
+                + claimed_commit
+                + OUTSIDE_BOUNDS,
+        ),
     ]
 }
 
@@ -105,6 +113,17 @@ fn every_writer_path_answers_inside_its_locations_read_timeout() {
         }
     }
     assert!(over.is_empty(), "past nginx's read timeout: {over:#?}");
+}
+
+#[test]
+fn the_first_comment_waits_as_a_first_vote_does() {
+    // The comment writer's first contact writes on a pool built with the vote
+    // writer's first-contact limits, and waits the vote writer's
+    // FIRST_CONTACT_WAIT, so the first vote's claimed COMMIT is the first
+    // comment's too. A change to either is a new row above.
+    let source = include_str!("post_comments.rs");
+    assert!(source.contains("post_votes::first_contact_limits(),"));
+    assert!(source.contains("let wait = post_votes::FIRST_CONTACT_WAIT;"));
 }
 
 #[test]
