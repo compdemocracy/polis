@@ -329,7 +329,11 @@ fn the_seed_switch_is_the_live_handlers_and_has_two_values() {
         (Switch::Observe, false, Some(false)),
         (Switch::Observe, true, None),
     ] {
-        assert_eq!(seeds_mode(switch, seeds).ok(), expected, "{switch:?} {seeds}");
+        assert_eq!(
+            seeds_mode(switch, seeds).ok(),
+            expected,
+            "{switch:?} {seeds}"
+        );
     }
 }
 
@@ -344,7 +348,8 @@ fn the_seed_flag_passes_the_shape_only_where_seeds_are_accepted() {
     );
     let (_, parsed) = request_reasoned_with(&req(&body), true).unwrap();
     assert!(parsed.seed);
-    let (_, plain) = request_reasoned_with(&req(&comment(json!({"is_seed": false}))), true).unwrap();
+    let (_, plain) =
+        request_reasoned_with(&req(&comment(json!({"is_seed": false}))), true).unwrap();
     assert!(!plain.seed);
     // The checks before it keep their order.
     assert_eq!(
@@ -1128,7 +1133,10 @@ pub(crate) mod database {
             ),
         ));
         assert!(handed_back(&out));
-        assert_eq!(off.app.post_comments.as_ref().unwrap().counted("is_seed"), 1);
+        assert_eq!(
+            off.app.post_comments.as_ref().unwrap().counted("is_seed"),
+            1
+        );
         assert_eq!(snapshot(&mut c), before);
         drop(off);
         drop(fixture);
