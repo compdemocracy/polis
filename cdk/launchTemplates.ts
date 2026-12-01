@@ -5,6 +5,7 @@ import * as s3_assets from 'aws-cdk-lib/aws-s3-assets';
 import {
   ByClass, WORKER_AGENT_CONFIG, WorkerClassSpec, WorkerClassesSettings, mathLargeRow,
 } from './workerClasses';
+import { DELPHI_IMDS_HOP_LIMIT } from './delphiRole';
 
 export default (
   self: Construct,
@@ -37,7 +38,9 @@ export default (
   // template per row of the class table, each with its own instance type and
   // role; the math-large row is the Delphi large template. Undefined: the
   // Delphi large template is unchanged and no worker template exists.
-  workers?: { settings: WorkerClassesSettings; roles: ByClass<cdk.aws_iam.IRole> }
+  workers?: { settings: WorkerClassesSettings; roles: ByClass<cdk.aws_iam.IRole> },
+  // The Delphi box's own role (cdk/delphiRole.ts), on the Delphi small template only.
+  delphiRole?: cdk.aws_iam.IRole,
 ) => {
   // The jobs daemon of a worker box, started with the box's class (see usrdata).
   const workerDaemonCommands = (configDir: string): string[] => {
@@ -188,6 +191,7 @@ const cwAgentConfigAsset = new s3_assets.Asset(self, 'CwAgentConfigAsset', {
 
 // Grant the instance role read access to the asset bucket
 cwAgentConfigAsset.grantRead(instanceRole);
+if (delphiRole) cwAgentConfigAsset.grantRead(delphiRole);
 // The worker boxes' agent config: the shared one plus disk free bytes rolled
 // up by AutoScalingGroupName, for the per-class WorkerDisk alarm. Only the
 // worker roles read it.
@@ -279,7 +283,12 @@ if (enableOllama) {
     instanceType: instanceTypeDelphiSmall,
     securityGroup: delphiSecurityGroup,
     keyPair: delphiSmallKeyPair,
-    role: instanceRole,
+    role: delphiRole ?? instanceRole,
+    // IMDSv2 required, hop limit 2: the topic namer reads the role's
+    // credentials from inside a bridged container (cdk/delphiRole.ts).
+    httpEndpoint: true,
+    httpTokens: ec2.LaunchTemplateHttpTokens.REQUIRED,
+    httpPutResponseHopLimit: DELPHI_IMDS_HOP_LIMIT,
     // 200 GiB: the root volume holds every image this box pulls (two sets of
     // them during a deploy) and the Delphi shadow's scheduler stops admitting
     // under 10 GiB free. Only boxes launched from this template get it; a

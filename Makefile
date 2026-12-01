@@ -332,6 +332,10 @@ check-client-report: ## Run the client-report verification commands
 check-client-topic-map: ## Run the topic map package's tests
 	@bash ci/local/client-topic-map.sh
 
+.PHONY: check-client-topic-map-embed
+check-client-topic-map-embed: ## Run the topic map page's tests and build
+	@bash ci/local/client-topic-map-embed.sh
+
 .PHONY: check-lint
 check-lint: ## Run the lint verification commands
 	@bash ci/local/lint.sh
@@ -371,6 +375,22 @@ check-polis-migrate: ## Run polis-migrate checks
 .PHONY: check-polis-topic-map
 check-polis-topic-map: ## Run the topic map generator's checks
 	@bash ci/local/polis-topic-map.sh
+
+.PHONY: check-polis-topic-names
+check-polis-topic-names: ## Run the topic namer's checks (offline, no model call)
+	@bash ci/local/polis-topic-names.sh
+
+.PHONY: check-polis-routing-equation
+check-polis-routing-equation: ## Run the routing equation crate's checks
+	@bash ci/local/polis-routing-equation.sh
+
+.PHONY: check-polis-pca-kmeans
+check-polis-pca-kmeans: ## Run the vote matrix, PCA and k-means crate's checks
+	@bash ci/local/polis-pca-kmeans.sh
+
+.PHONY: check-polis-routing-plan
+check-polis-routing-plan: ## Run the routing plan crate's checks (the frames adapter)
+	@bash ci/local/polis-routing-plan.sh
 
 .PHONY: check-job-graphs
 check-job-graphs: ## Run job-graphs checks

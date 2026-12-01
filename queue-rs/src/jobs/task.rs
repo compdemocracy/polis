@@ -473,6 +473,13 @@ pub fn run(ctx: Arc<Ctx>, claim: Claim, reply: Value) {
         // A run that names a selection reads the two columns it needs in the
         // same snapshot (an unknown one is refused below, with the arguments).
         let selection = matches!(child::selection(&admission), Ok(Some(_)));
+        // Stored embeddings the run may reuse (one switch, default off, and
+        // only with the embeddings table): off, no read and no frame key.
+        let reuse = (cfg.embeddings_reuse && cfg.embeddings_table).then(|| super::reuse::Request {
+            env: claim.env.clone(),
+            model: super::reuse::run_model(&|key| std::env::var(key).ok()),
+            max_bytes: super::embedding::MAX_SPOOL_BYTES,
+        });
         match super::inputs::prepare(
             dsn,
             &cfg.transport,
@@ -480,10 +487,48 @@ pub fn run(ctx: Arc<Ctx>, claim: Claim, reply: Value) {
             admission.zid,
             &math_env,
             selection,
+            reuse.as_ref(),
         ) {
-            Ok(bundle) => frame["inputs"]["bundle"] = bundle,
+            Ok((bundle, embeddings)) => {
+                frame["inputs"]["bundle"] = bundle;
+                if let Some(embeddings) = embeddings {
+                    frame["inputs"]["embeddings"] = embeddings;
+                }
+            }
             Err(_) => {
                 refuse_without_child(&ctx, &mut rpc, &claim, false, "input_bundle_unavailable");
+                let _ = ctx.journal.remove(&claim.attempt_id);
+                return;
+            }
+        }
+    }
+    // A run that names another run's topics (`config.names_of`): the source
+    // run's positions and assignments, read from its stored results in
+    // Postgres with the queue login, written into the attempt directory and
+    // named in the frame. Any source that cannot be named is the job's
+    // recorded outcome before a child starts. Without it the frame is
+    // unchanged.
+    if claim.stage == "delphi_full_pipeline" {
+        let named = super::names_of::source(&admission.config).and_then(|source| match source {
+            None => Ok(None),
+            Some(job) => super::names_of::read(
+                |name, args| rpc.committed(name, args),
+                &claim.env,
+                &job,
+                admission.zid,
+            )
+            .map(Some),
+        });
+        let written = named.map(|source| {
+            source.map(|s| {
+                super::names_of::write(&dir, &s).map_err(|_| super::names_of::Refusal::Unreadable)
+            })
+        });
+        match written {
+            Ok(None) => {}
+            Ok(Some(Ok(value))) => frame["names_of"] = value,
+            Ok(Some(Err(refusal))) | Err(refusal) => {
+                refuse_without_child(&ctx, &mut rpc, &claim, refusal.permanent(), refusal.word());
                 let _ = ctx.journal.remove(&claim.attempt_id);
                 return;
             }

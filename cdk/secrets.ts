@@ -17,7 +17,9 @@ export default (
   // Queue worker classes (cdk/workerClasses.ts): each class role reads the env
   // document and the DB secret in after_install.sh (and nothing else here);
   // every worker group besides asgDelphiLarge gets the same dependencies.
-  workers?: { roles: cdk.aws_iam.IRole[]; extraGroups: cdk.aws_autoscaling.AutoScalingGroup[] }
+  workers?: { roles: cdk.aws_iam.IRole[]; extraGroups: cdk.aws_autoscaling.AutoScalingGroup[] },
+  // The Delphi box's own role (cdk/delphiRole.ts): the same reads as the shared role.
+  delphiRole?: cdk.aws_iam.IRole,
 ) => {
   const webAppEnvVarsSecret = new secretsmanager.Secret(self, 'WebAppEnvVarsSecret', {
     secretName: 'polis-web-app-env-vars',
@@ -35,6 +37,11 @@ export default (
   webAppEnvVarsSecret.grantRead(instanceRole);
   clientAdminEnvVarsSecret.grantRead(instanceRole);
   clientReportEnvVarsSecret.grantRead(instanceRole);
+  if (delphiRole) {
+    webAppEnvVarsSecret.grantRead(delphiRole);
+    clientAdminEnvVarsSecret.grantRead(delphiRole);
+    clientReportEnvVarsSecret.grantRead(delphiRole);
+  }
   for (const role of workers?.roles ?? []) {
     webAppEnvVarsSecret.grantRead(role);
     db.secret!.grantRead(role);

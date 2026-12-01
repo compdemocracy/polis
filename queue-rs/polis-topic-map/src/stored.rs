@@ -251,6 +251,24 @@ pub fn store(run: &RunIdentity, wires: &Wires) -> Result<Stored, String> {
 /// [`store`] with another row limit, for the tests of the limit.
 #[doc(hidden)]
 pub fn store_with_limit(run: &RunIdentity, wires: &Wires, limit: usize) -> Result<Stored, String> {
+    store_inner(run, wires, limit, &run.job_id)
+}
+
+/// [`store`] for a map made by another job than the run it is drawn from (a
+/// derived job): the document, its gzip and its SHA-256 are exactly the bytes
+/// [`store`] makes for `run` (the document names `run`, its source), and only
+/// the outer rows' `job_id` names `owner`, the job whose batch stores them, so
+/// a reader can tell whose batch the family belongs to.
+pub fn store_owned(run: &RunIdentity, wires: &Wires, owner: &str) -> Result<Stored, String> {
+    store_inner(run, wires, ROW_LIMIT, owner)
+}
+
+fn store_inner(
+    run: &RunIdentity,
+    wires: &Wires,
+    limit: usize,
+    owner: &str,
+) -> Result<Stored, String> {
     let conversation = run.conversation_id.to_string();
     let positions = Codec::read(wires.positions, POSITIONS)?;
     let assignments = Codec::read(wires.assignments, ASSIGNMENTS)?;
@@ -263,7 +281,7 @@ pub fn store_with_limit(run: &RunIdentity, wires: &Wires, limit: usize) -> Resul
     let mut execution_row = Item::new();
     execution_row.s("conversation_id", &conversation);
     execution_row.s("part", part::EXECUTION);
-    execution_row.s("job_id", &run.job_id);
+    execution_row.s("job_id", owner);
     execution_row.s("body", &execution);
     let execution_line = execution_row.line();
     if execution_line.len() > limit {
@@ -297,7 +315,7 @@ pub fn store_with_limit(run: &RunIdentity, wires: &Wires, limit: usize) -> Resul
             version: env!("CARGO_PKG_VERSION"),
         },
     };
-    let no_map = |reason| Stored::no_map(run, reason, None, &execution_line);
+    let no_map = |reason| Stored::no_map(run, owner, reason, None, &execution_line);
     if nodes.is_empty() {
         return Ok(no_map(NoMap::NoPositions));
     }
@@ -355,7 +373,7 @@ pub fn store_with_limit(run: &RunIdentity, wires: &Wires, limit: usize) -> Resul
         let mut item = Item::new();
         item.s("conversation_id", &conversation);
         item.s("part", name);
-        item.s("job_id", &run.job_id);
+        item.s("job_id", owner);
         item
     };
     let mut doc_row = base(part::DOCUMENT);
@@ -371,6 +389,7 @@ pub fn store_with_limit(run: &RunIdentity, wires: &Wires, limit: usize) -> Resul
     if lines.iter().any(|l| l.len() > limit) {
         return Ok(Stored::no_map(
             run,
+            owner,
             NoMap::TooLarge,
             Some(document.len()),
             &execution_line,
@@ -407,6 +426,7 @@ pub fn stored_execution(wire: &str) -> Result<Option<Value>, String> {
 impl Stored {
     fn no_map(
         run: &RunIdentity,
+        owner: &str,
         reason: NoMap,
         document: Option<usize>,
         execution_line: &str,
@@ -415,7 +435,7 @@ impl Stored {
         let mut item = Item::new();
         item.s("conversation_id", &conversation);
         item.s("part", part::NO_MAP);
-        item.s("job_id", &run.job_id);
+        item.s("job_id", owner);
         item.s("reason", reason.as_str());
         if let Some(bytes) = document {
             item.n("bytes", bytes);
@@ -933,6 +953,53 @@ mod tests {
             canonical_string("a\"b\\c\u{8}\u{c}\n\r\t\u{0}\u{1f}\u{7f}é \u{2028}/"),
             "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u001f\u{7f}é \u{2028}/\""
         );
+    }
+
+    /// The record a run given a namer writes for each layer
+    /// (`_name_with_namer` in `delphi/umap_narrative/run_pipeline.py`): named,
+    /// every cluster is the model's; on any other outcome it is recorded
+    /// under `keywords` with no model cluster, so its labels are taken by
+    /// their shape.
+    #[test]
+    fn the_namers_record_names_the_models_clusters_only_when_it_named() {
+        let entry = |layer: i64, model: &str, outcome: &str, clusters: Value| {
+            serde_json::json!({"layer": layer, "provider": "polis-topic-names", "model": model,
+                "namer": "{\"model\":\"claude-haiku-5-5\",\"prompt\":\"polis-topic-names/1\",\"thinking\":\"default\"}",
+                "prompt": "polis-topic-names/1", "thinking": "default", "outcome": outcome,
+                "reason": null, "clusters": 2, "written_by_model": 2, "fallback": 0,
+                "origin_unknown": 0, "model_clusters": clusters})
+        };
+        let record = |entries: Value| {
+            serde_json::json!({"schema": EXECUTION_SCHEMA, "available": true,
+                "algorithms": {"topic_names": entries}})
+        };
+        let named = record(serde_json::json!([
+            entry(0, "claude-haiku-5-5", "named", serde_json::json!([0, 1])),
+            entry(1, "claude-haiku-5-5", "named", serde_json::json!([0])),
+        ]));
+        assert_eq!(
+            model_written(&named),
+            BTreeSet::from([(0, 0), (0, 1), (1, 0)])
+        );
+        assert_eq!(
+            safe_name(0, 1, "0_1: Parks, Roads, and Housing", true),
+            (
+                Some("0_1: Parks, Roads, and Housing".to_owned()),
+                NameKind::Model
+            )
+        );
+        let failed = record(serde_json::json!([entry(
+            0,
+            "keywords",
+            "http_429",
+            serde_json::json!([])
+        )]));
+        assert!(model_written(&failed).is_empty());
+        assert_eq!(
+            safe_name(0, 1, "0_1: Parks, Roads, and Housing", false),
+            (None, NameKind::Replaced)
+        );
+        assert!(model_written(&execution_unavailable("none")).is_empty());
     }
 
     #[test]

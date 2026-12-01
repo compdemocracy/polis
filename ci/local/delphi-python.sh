@@ -208,6 +208,14 @@ endgroup
 group "copy the tests and their inputs into the delphi container"
 compose cp delphi/tests delphi:/app/tests
 compose cp delphi/real_data delphi:/app/real_data
+# The routing equation crate's recorded fixtures, for the Python drift test
+# (delphi/tests/test_routing_equation_parity.py): copied, made read-only and
+# checked against their SHA-256 list; a missing or changed fixture fails.
+compose cp queue-rs/polis-routing-equation/tests/fixtures delphi:/app/routing-equation-fixtures
+compose exec -T --user root delphi chmod -R a-w /app/routing-equation-fixtures \
+  || die "could not make the routing equation fixtures read-only"
+compose exec -T delphi sh -c 'cd /app/routing-equation-fixtures && sha256sum -c --quiet SHA256SUMS' \
+  || die "the routing equation fixtures are missing or do not match SHA256SUMS"
 compose cp delphi/generate_coverage_md.py delphi:/app/generate_coverage_md.py
 compose cp delphi/polismath/run_math_pipeline.py delphi:/app/run_math_pipeline.py
 compose cp delphi/umap_narrative delphi:/app/umap_narrative
@@ -230,7 +238,8 @@ fi
 # input is present under /app/projgate. Recordings tests also load the packer
 # and its digest helper from ci/; representative payload tests import the box
 # planner/gate and their helpers from this same root; light-shadow triage tests
-# import the compare/triage modules.
+# import the compare/triage modules; the topic naming tests read the topic map's
+# Bowling Green layout and a saved Sonnet reply from queue-rs.
 compose exec -T delphi mkdir -p /app/projgate
 # Iterate a captured list: `docker compose exec` inside a while-read loop drains
 # the piped stdin and truncates the list.
@@ -243,7 +252,9 @@ for rel in $inputs \
   ci/private_cert/image_admission.py ci/probe_box/receipt.py \
   ci/probe_box/contracts.py ci/probe_box/light_shadow.py ci/probe_box/light_shadow_queries.py \
   ci/private_cert/images/light_shadow_compare.py ci/private_cert/images/light_shadow_triage.py \
-  ci/private_cert/images/recipe.py scripts/run-import-dry-run.py; do
+  ci/private_cert/images/recipe.py scripts/run-import-dry-run.py \
+  queue-rs/polis-topic-map/tests/fixtures/bg2050/proximity.json \
+  queue-rs/polis-topic-names/tests/fixtures/replies/bg2050/sonnet-default-r1.json; do
   compose exec -T delphi mkdir -p "/app/projgate/$(dirname "$rel")" </dev/null
   compose cp "$rel" "delphi:/app/projgate/$rel" </dev/null || die "failed to copy scan input: $rel"
 done

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 import traceback
 import uuid  # For generating job_id
@@ -190,8 +191,78 @@ def _texts_and_ids(comments):
     )
 
 
-def _embed(comment_texts):
-    """The comments' vectors, from the run's embedding model."""
+def _reuse_offer():
+    """The stored vectors the job frame offers this run (inputs.embeddings), checked
+    against the name this run stores its vectors under; None when the frame
+    offers none (outside the daemon, or the daemon's reuse switch off)."""
+    if not os.environ.get("DELPHI_FRAME", "").strip():
+        return None
+    from polismath import embedding_model as em
+    from polismath.job_child import embedding_reuse
+    try:
+        stored = DynamoDBStorage._EMBEDDING_MODEL_ALIASES.get(em.resolve().model)
+    except Exception:
+        stored = None
+    return embedding_reuse.offer(stored, em.DIMS)
+
+
+def _embed_reusing(comment_texts, comment_ids, offer):
+    """``_embed`` with the frame's stored vectors: a comment whose id is stored
+    with the SHA-256 of this text takes the stored vector; the others are encoded
+    in one batch, and the model is loaded only when there is one to encode. The
+    vectors come back in the input order, the shape and dtype ``_embed`` returns."""
+    from polismath import embedding_model as em
+
+    stored = [offer.vector_for(tid, text) for tid, text in zip(comment_ids, comment_texts)]
+    missing = [i for i, vector in enumerate(stored) if vector is None]
+    changed = sum(1 for tid, text in zip(comment_ids, comment_texts) if offer.text_changed(tid, text))
+    reason = offer.reason
+    with step_log.step("embed_load") as facts:
+        if missing:
+            embedding_model, resolved = em.load()
+            facts["model_source"] = "image" if resolved.local else "hub"
+        else:
+            embedding_model, resolved = None, em.resolve()
+            facts["model_source"] = "none"
+        facts["model"] = resolved.model
+    with step_log.step("embed_encode", n_comments=len(comment_texts)) as facts:
+        encoded = None
+        if missing:
+            encoded = em.encode(embedding_model, [comment_texts[i] for i in missing], show_progress_bar=True)
+            if getattr(encoded, "ndim", 0) != 2 or encoded.shape != (len(missing), em.DIMS):
+                # Not the width the stored vectors have: nothing is mixed in.
+                document_vectors = em.encode(embedding_model, comment_texts, show_progress_bar=True)
+                missing, reason = list(range(len(comment_texts))), "dims"
+                encoded = None
+        if encoded is not None or not missing:
+            dtype = encoded.dtype if encoded is not None else np.float32
+            document_vectors = np.empty((len(comment_texts), em.DIMS), dtype=dtype)
+            for i, vector in enumerate(stored):
+                if vector is not None:
+                    document_vectors[i] = np.asarray(vector, dtype=dtype)
+            if encoded is not None:
+                document_vectors[missing] = encoded
+        facts["dims"] = int(document_vectors.shape[1]) if getattr(document_vectors, "ndim", 0) == 2 else None
+        facts["embeddings_reused"] = len(comment_texts) - len(missing)
+        facts["embeddings_encoded"] = len(missing)
+        if facts["embeddings_reused"] == 0:
+            facts["embeddings_reuse"] = reason or "unmatched"
+        if changed:
+            facts["embeddings_text_changed"] = changed
+    logger.info(f"Embeddings: {len(comment_texts) - len(missing)} reused from the store, "
+                f"{len(missing)} encoded" + (f" (nothing reused: {reason or 'unmatched'})"
+                                             if len(missing) == len(comment_texts) else ""))
+    return document_vectors
+
+
+def _embed(comment_texts, comment_ids=None):
+    """The comments' vectors, from the run's embedding model, or, for a comment
+    the job frame offers a stored vector of the same text under the same model,
+    that vector (``_embed_reusing``)."""
+    if comment_ids is not None:
+        offer = _reuse_offer()
+        if offer is not None:
+            return _embed_reusing(comment_texts, comment_ids, offer)
     # Generate embeddings with SentenceTransformer. DELPHI_EMBED_MODEL_PATH set
     # (the Delphi services): the model's files carried in the image, checked
     # against DELPHI_EMBED_MODEL_LOCK and read with no network. Unset: the
@@ -233,7 +304,7 @@ def process_selected_comments(comments, conversation_id, selected):
         f"laying out the {len(selected)} its selection keeps..."
     )
     all_texts, all_ids = _texts_and_ids(comments)
-    all_vectors = _embed(all_texts)
+    all_vectors = _embed(all_texts, all_ids)
     keep = [i for i, tid in enumerate(all_ids) if int(tid) in selected]
     comment_texts = [all_texts[i] for i in keep]
     comment_ids = [all_ids[i] for i in keep]
@@ -268,7 +339,7 @@ def process_comments(comments, conversation_id):
     # Extract comment texts and IDs
     comment_texts, comment_ids = _texts_and_ids(comments)
 
-    document_vectors = _embed(comment_texts)
+    document_vectors = _embed(comment_texts, comment_ids)
 
     from umap_narrative.numerical_stages import project_and_cluster
     document_map, cluster_layers = project_and_cluster(document_vectors)
@@ -832,6 +903,11 @@ def process_layers_and_create_visualizations(
     name_topics=False,
     dynamo_storage=None,
     job_id=None,  # Added job_id
+    namer=None,
+    namer_dir=None,
+    naming=None,
+    naming_record_fd=None,
+    naming_keywords_only=False,
 ):
     """
     Process layers, store data, and create visualizations.
@@ -847,6 +923,15 @@ def process_layers_and_create_visualizations(
             LLM_PROVIDER; default anthropic via the Batch API)
         dynamo_storage: Optional DynamoDBStorage object for storing in DynamoDB
         job_id: Job ID for this run
+        namer: A checked namer (umap_narrative/topic_namer.py): the topics are
+            named by polis-topic-names, in place of the provider path below,
+            and keep their keyword labels on any outcome but ``named``. None:
+            the run is what it was.
+        namer_dir: The directory for the naming's files (required with namer)
+        naming: A dict filled with how the naming ended (topic_namer's record,
+            without the names), when a namer is given
+        naming_record_fd: The pipe run_delphi.py reads that record from, for
+            the run's manifest (with a namer; None: no one reads it)
     """
     # Process layers and store characteristics
     with step_log.step("keywords", layers=len(cluster_layers)):
@@ -878,8 +963,14 @@ def process_layers_and_create_visualizations(
                 layer_data=layer_data,
             )
 
+    # A run whose job names a namer: the whole hierarchy named in one call by
+    # polis-topic-names, or the keyword labels (never the provider path below).
+    if namer is not None:
+        _name_with_namer(namer, namer_dir, naming, conversation_id, document_map, cluster_layers,
+                         comment_texts, output_dir, layer_data, dynamo_storage, job_id,
+                         record_fd=naming_record_fd, keywords_only=naming_keywords_only)
     # If topic naming is requested, generate LLM topic labels.
-    if name_topics:
+    elif name_topics:
         provider_type = resolve_provider_type()
         topic_model = resolve_model_name(provider_type)
         logger.info(
@@ -963,6 +1054,147 @@ def process_layers_and_create_visualizations(
             )
 
     return index_file
+
+
+def _name_with_namer(namer, namer_dir, naming, conversation_id, document_map, cluster_layers,
+                     comment_texts, output_dir, layer_data, dynamo_storage, job_id, record_fd=None, keywords_only=False):
+    """Name every layer's topics in one call (umap_narrative/topic_namer.py),
+    or keep the keyword labels. Whatever the program or its scratch files do,
+    this returns: a naming failure never fails the run, and nothing here retries.
+
+    The order of writes: the run's record of the naming is sent (to
+    run_delphi.py, for the manifest) before any label is written, and the
+    model's names are written only once run_delphi.py has answered that it
+    holds that record whole. If the record cannot be sent, it is sent once
+    more as a keyword record with the same token counts. With no answer the
+    keyword labels are written and the pipeline's exit status says so
+    (topic_namer.exit_status), and run_delphi.py records keywords. So what
+    is stored and what is recorded agree, and the only partial state is
+    keyword labels recorded as keywords with the reason."""
+    from umap_narrative import topic_namer
+    from umap_narrative.topic_naming import _conventional_labels
+
+    # A run naming another run's topics whose layout holds a comment its own
+    # selection no longer keeps sends nothing (polismath/job_child/names_of.py).
+    refused = naming.pop("source_refused", None) if naming is not None else None
+    with step_log.step("topic_names_call") as facts:
+        if keywords_only:
+            hierarchy = None
+            result = topic_namer.exchange_unavailable(namer)
+        else:
+            try:
+                if refused is not None:
+                    raise LookupError(refused)
+                hierarchy = topic_namer.build_hierarchy(layer_data, cluster_layers, comment_texts, document_map)
+            except LookupError:
+                logger.error(f"The topics are not sent to a model ({refused}); keeping keyword labels")
+                hierarchy = None
+                result = topic_namer._result(namer, topic_namer.NAMER_FAILED, refused)
+            except Exception as e:  # noqa: BLE001 - naming must never fail the run.
+                logger.error(f"The topic hierarchy could not be built ({type(e).__name__}); keeping keyword labels")
+                hierarchy = None
+                result = topic_namer._result(namer, topic_namer.NAMER_FAILED, "hierarchy_unbuildable")
+            if hierarchy is not None:
+                result = _call_namer(topic_namer, namer, hierarchy, namer_dir)
+        facts["topics"] = len(hierarchy["topics"]) if hierarchy is not None else None
+        facts["outcome"] = result["outcome"]
+
+        # The call's cost, in this process's own log, whatever becomes of
+        # the record sent below.
+        for key in ("tokens_in", "tokens_out", "dollars"):
+            facts[key] = result[key]
+    logger.info(f"Topic naming call: outcome {result['outcome']}, tokens in {result['tokens_in']}, "
+                f"tokens out {result['tokens_out']}, dollars {result['dollars']}")
+
+    if record_fd is not None:
+        sent = True
+        try:
+            topic_namer.send_record(record_fd, result)
+        except OSError as e:
+            # Not sent whole: the keyword labels, under a keyword record with
+            # the same counts, sent once more.
+            logger.error(f"The naming's record could not be sent ({type(e).__name__}); keeping keyword labels")
+            result = topic_namer.keep_keywords(result, f"record_unsent ({type(e).__name__})")
+            try:
+                topic_namer.send_record(record_fd, result)
+            except OSError as again:
+                sent = False
+                logger.error(f"The keyword record could not be sent either ({type(again).__name__})")
+        # No label is written until run_delphi.py says it holds the record
+        # whole. Without that answer the keyword labels are written, and the
+        # exit status tells run_delphi.py to record keywords whatever it holds.
+        unheld = topic_namer.await_ack(record_fd) if sent else "unsent"
+        topic_namer.set_acknowledged(unheld is None)
+        if unheld is not None:
+            logger.error(f"run_delphi.py did not acknowledge the naming's record ({unheld}); keeping keyword labels")
+            if sent:
+                result = topic_namer.keep_keywords(result, f"record_unacknowledged ({unheld})")
+
+    named = result["outcome"] == topic_namer.NAMED
+    written_by = namer["model"] if named else topic_namer.KEYWORD_TOPIC_MODEL
+    logger.info(f"Topic naming by {namer['model']}: outcome {result['outcome']}"
+                + ("" if named else f" ({result['reason']}); keeping keyword labels"))
+
+    record = topic_namer.record_of(result)
+    if naming is not None:
+        naming.clear()
+        naming.update(record)
+
+    for layer_idx, cluster_layer in _timed_layers("topic_names", cluster_layers):
+        characteristics = layer_data[layer_idx]["characteristics"]
+        clusters = sorted(int(c) for c in np.unique(cluster_layer[cluster_layer >= 0]))
+        if named:
+            cluster_labels = topic_namer.layer_names(result, layer_idx, clusters)
+            name_origins = {c: "model" for c in cluster_labels}
+        else:
+            cluster_labels = _conventional_labels(characteristics)
+            name_origins = {c: "fallback" for c in cluster_labels}
+
+        # The run's record of how this layer was named: the stored map keeps
+        # the names of model_clusters as written (polis-topic-map.names/3).
+        # A fallback is recorded under "keywords", never under the model's name.
+        if step_log.recording():
+            step_log.note(
+                "topic_names", layer=layer_idx, clusters=len(cluster_labels),
+                **{**topic_namer.step_facts(result), "model": written_by},
+                **origin_facts(cluster_labels, name_origins),
+            )
+
+        with open(
+            os.path.join(output_dir, f"{conversation_id}_comment_layer_{layer_idx}_labels.json"), "w"
+        ) as f:
+            json.dump(cluster_labels, f, indent=2)
+
+        if dynamo_storage:
+            llm_topic_models = DataConverter.batch_convert_llm_topic_names(
+                conversation_id,
+                cluster_labels,
+                layer_idx,
+                model_name=written_by,
+                job_id=job_id,
+            )
+            stored = dynamo_storage.batch_create_llm_topic_names(llm_topic_models)
+            logger.info(
+                f"Stored {stored['success']} topic names for layer {layer_idx} with {stored['failure']} failures"
+            )
+    return record
+
+
+def _call_namer(topic_namer, namer, hierarchy, namer_dir):
+    """run_namer in this attempt's directory, or in a temporary one; a
+    temporary directory that cannot be made or removed keeps the keywords."""
+    if namer_dir:
+        return topic_namer.run_namer(namer, hierarchy, namer_dir)
+    result = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="delphi-topic-names-") as tmp:
+            result = topic_namer.run_namer(namer, hierarchy, tmp)
+    except OSError as e:
+        reason = f"{topic_namer.SCRATCH_UNAVAILABLE} ({type(e).__name__})"
+        if result is None:
+            return topic_namer._result(namer, topic_namer.NAMER_FAILED, reason)
+        return topic_namer.keep_keywords(result, reason)
+    return result
 
 
 def create_enhanced_multilayer_index(
@@ -1131,7 +1363,7 @@ def create_enhanced_multilayer_index(
 
 def process_conversation(
     zid, export_dynamo=True, name_topics=False, include_moderation=False, exclude_comment_selections=True,
-    selection=None,
+    selection=None, namer=None, namer_dir=None, naming_record_fd=None, naming_keywords_only=False,
 ):
     """
     Main function to process a conversation and generate visualizations.
@@ -1148,7 +1380,19 @@ def process_conversation(
             named and stored. It is the whole rule, so the two filters above
             must be off. None (the default, and every run but the shadow's):
             the run is what it was.
+        namer: A checked namer (umap_narrative/topic_namer.py parse_namer):
+            the topics are named by polis-topic-names instead of the older
+            provider path, keeping the keyword labels on any outcome but
+            ``named``. Only with the selection participant_visible/1. None
+            (the default): the run is what it was.
+        namer_dir: This attempt's directory for the naming's files; with a
+            namer and no directory, a temporary one is made and removed.
+        naming_record_fd: The pipe the naming's record is sent on (run_delphi.py).
     """
+    if namer is not None:
+        from umap_narrative import topic_namer
+        topic_namer.check_selection(namer, selection)
+
     # Create conversation directory
     output_dir = os.path.join(
         "polis_data", str(zid), "python_output", "comments_enhanced_multilayer"
@@ -1162,9 +1406,12 @@ def process_conversation(
         step_log.record()
 
     with step_log.step("total") as total:
+        extra = {} if namer is None else {"namer": namer, "namer_dir": namer_dir,
+                                          "naming_record_fd": naming_record_fd,
+                                          "naming_keywords_only": naming_keywords_only}
         ok = _process_conversation(zid, output_dir, export_dynamo, name_topics,
                                    include_moderation, exclude_comment_selections, total,
-                                   selection=selection)
+                                   selection=selection, **extra)
         total["ok"] = bool(ok)
     return ok
 
@@ -1247,6 +1494,16 @@ def _read_selected_inputs(zid, selection_name, facts):
     return comments, metadata, kept
 
 
+def _embeddings_to_store(texts, ids, vectors):
+    """Hand over every vector used, including a text conflict.
+
+    The immutable table refuses a different text for a stored comment id. Keep
+    that refusal: silently omitting the new vector would close a set containing
+    the old vector while this run's layout used the new one.
+    """
+    return texts, ids, vectors
+
+
 def _store_base(export_dynamo, conversation_id, document_vectors, document_map, cluster_layers,
                 comment_texts, comment_ids, metadata, embedded=None):
     """The run's first writes: metadata, embeddings, UMAP edges, assignments, topics.
@@ -1293,6 +1550,7 @@ def _store_base(export_dynamo, conversation_id, document_vectors, document_map, 
         logger.info("Storing comment embeddings...")
         if dynamo_storage.embeddings_table_enabled():
             import hashlib
+            embed_texts, embed_ids, embed_vectors = _embeddings_to_store(embed_texts, embed_ids, embed_vectors)
             text_shas = [hashlib.sha256(text.encode("utf-8")).digest() for text in embed_texts]
             result = dynamo_storage.put_comment_embeddings_table(
                 conversation_id, embed_ids, text_shas, embed_vectors, model_name
@@ -1343,8 +1601,41 @@ def _store_base(export_dynamo, conversation_id, document_vectors, document_map, 
     return dynamo_storage
 
 
+def _store_copy(export_dynamo, conversation_id, source, document_map, cluster_layers, comment_texts):
+    """A named run's first writes: the source run's positions and assignments,
+    row for row as the source stored them (so its batch holds the same bytes),
+    and the topics of that layout. No embedding is made or stored, and no
+    conversation metadata: the run embedded nothing. Only through the Postgres
+    writer, whose base is this run's own scope."""
+    if not export_dynamo:
+        return None
+    from polismath.delphi_storage.writer import WriterResource
+    from polismath.job_child import names_of
+
+    raw_endpoint = os.environ.get("DYNAMODB_ENDPOINT")
+    endpoint_url = raw_endpoint if raw_endpoint and raw_endpoint.strip() else None
+    dynamo_storage = DynamoDBStorage(region_name=os.environ.get("AWS_REGION", "us-east-1"),
+                                     endpoint_url=endpoint_url)
+    if not isinstance(dynamo_storage.dynamodb, WriterResource):
+        raise ValueError("a run naming another run's topics writes only through the Postgres writer")
+    for family in names_of.FAMILIES:
+        table = dynamo_storage.dynamodb.Table(family)
+        for item in source.rows[family]:
+            table.put_item(Item=item)
+    logger.info(f"Copied the source run's {', '.join(names_of.FAMILIES)} "
+                f"({sum(len(source.rows[f]) for f in names_of.FAMILIES)} rows)")
+    topic_models = DataConverter.batch_convert_topics(
+        conversation_id, cluster_layers, document_map, comment_texts,
+        topic_names={}, characteristics={},
+    )
+    result = dynamo_storage.batch_create_cluster_topics(topic_models)
+    logger.info(f"Stored {result['success']} topics with {result['failure']} failures")
+    return dynamo_storage
+
+
 def _process_conversation(zid, output_dir, export_dynamo, name_topics, include_moderation,
-                          exclude_comment_selections, total, selection=None):
+                          exclude_comment_selections, total, selection=None, namer=None,
+                          namer_dir=None, naming_record_fd=None, naming_keywords_only=False):
     with step_log.step("inputs") as facts:
         if selection is None:
             comments, metadata = _read_inputs(zid, include_moderation, exclude_comment_selections, facts)
@@ -1359,6 +1650,13 @@ def _process_conversation(zid, output_dir, export_dynamo, name_topics, include_m
     if selected is not None and not facts["comments_selected"]:
         logger.error(f"Selection {selection} keeps no comment with text: nothing to lay out.")
         return False
+    # A run that names another run's topics (the frame's names_of): never a
+    # fresh layout. Only with a namer and the participant-shown rule; the
+    # daemon refuses anything else before the child starts.
+    from polismath.job_child import names_of
+    source = names_of.load()
+    if source is not None and (namer is None or selected is None):
+        raise ValueError("a run naming another run's topics needs a namer and a selection")
     total["n_comments"] = len(comments)
 
     # Generate a job_id for this pipeline run
@@ -1370,22 +1668,48 @@ def _process_conversation(zid, output_dir, export_dynamo, name_topics, include_m
     conversation_name = metadata.get("conversation_name", f"Conversation {zid}")
 
     # Process comments
-    if selected is None:
-        document_map, document_vectors, cluster_layers, comment_texts, comment_ids = (
-            process_comments(comments, conversation_id)
-        )
-        embedded = None
+    refused = None
+    if source is not None:
+        # The source's layout and clusters; no embedding, UMAP or EVoC. The
+        # texts are this run's own read of the same comments.
+        texts = {int(c["tid"]): c["txt"] for c in comments}
+        missing = names_of.not_shown(source, selected, texts)
+        with step_log.step("names_of", n_comments=len(source.comment_ids)) as copied:
+            copied["source_job"] = source.job_id
+            copied["source_batch"] = source.batch_id
+            copied["layers"] = len(source.cluster_layers)
+            copied["not_shown"] = len(missing)
+        refused = "source_comment_not_shown" if missing else None
+        comment_ids = list(source.comment_ids)
+        comment_texts = [texts.get(t) or "" for t in comment_ids]
+        document_map, cluster_layers = source.document_map, source.cluster_layers
+        with step_log.step("store_base", n_comments=len(comment_ids)):
+            dynamo_storage = _store_copy(export_dynamo, conversation_id, source, document_map,
+                                         cluster_layers, comment_texts)
     else:
-        embedded, document_map, document_vectors, cluster_layers, comment_texts, comment_ids = (
-            process_selected_comments(comments, conversation_id, selected)
-        )
+        if selected is None:
+            document_map, document_vectors, cluster_layers, comment_texts, comment_ids = (
+                process_comments(comments, conversation_id)
+            )
+            embedded = None
+        else:
+            embedded, document_map, document_vectors, cluster_layers, comment_texts, comment_ids = (
+                process_selected_comments(comments, conversation_id, selected)
+            )
 
-    with step_log.step("store_base", n_comments=len(comment_ids)):
-        dynamo_storage = _store_base(export_dynamo, conversation_id, document_vectors, document_map,
-                                     cluster_layers, comment_texts, comment_ids, metadata,
-                                     embedded=embedded)
+        with step_log.step("store_base", n_comments=len(comment_ids)):
+            dynamo_storage = _store_base(export_dynamo, conversation_id, document_vectors, document_map,
+                                         cluster_layers, comment_texts, comment_ids, metadata,
+                                         embedded=embedded)
 
-    # Process layers, store characteristics, and create visualizations
+    # Process layers, store characteristics, and create visualizations. A run
+    # that names a namer is told so, and learns how its naming ended (for the
+    # map's provenance below and for the manifest); every other run's call is
+    # what it was.
+    naming = None if namer is None else ({} if refused is None else {"source_refused": refused})
+    extra = {} if namer is None else {"namer": namer, "namer_dir": namer_dir, "naming": naming,
+                                      "naming_record_fd": naming_record_fd,
+                                      "naming_keywords_only": naming_keywords_only}
     process_layers_and_create_visualizations(
         conversation_id,
         conversation_name,
@@ -1396,6 +1720,7 @@ def _process_conversation(zid, output_dir, export_dynamo, name_topics, include_m
         name_topics=name_topics,
         dynamo_storage=dynamo_storage,
         job_id=job_id,  # Pass job_id
+        **extra,
     )
 
     # The topic map step, off unless DELPHI_TOPIC_MAP_DOCUMENT=1: the run's
@@ -1407,7 +1732,7 @@ def _process_conversation(zid, output_dir, export_dynamo, name_topics, include_m
         from polismath.job_child import full_pipeline_models
         with step_log.step("topic_map") as facts:
             stored = topic_map.store_run_map(
-                zid, selection, full_pipeline_models(),
+                zid, selection, full_pipeline_models() if naming is None else full_pipeline_models(naming),
                 execution=topic_map.execution_record(step_log.recorded(), selection))
             facts["outcome"] = stored["outcome"] if stored else "not_stored"
             for key in ("reason", "failure", "document_bytes", "gzip_bytes", "family_bytes"):
@@ -1486,10 +1811,54 @@ def main():
              "(the whole rule: both filters above must be False). Absent, the run is what it was.",
     )
 
+    parser.add_argument(
+        "--namer",
+        default=None,
+        help="Name the topics with a model (umap_narrative/topic_namer.py): a JSON object of "
+             "model, prompt and thinking. Only with --selection=participant_visible/1. "
+             "Absent, the run is what it was.",
+    )
+    parser.add_argument(
+        "--namer-dir",
+        default=None,
+        help="This attempt's directory for the naming's files (run_delphi.py passes it and "
+             "removes it). Absent with --namer, a temporary directory is used and removed.",
+    )
+    parser.add_argument(
+        "--naming-record-fd",
+        type=int,
+        default=None,
+        help="A pipe run_delphi.py passes: the naming's record (outcome, token counts) is sent "
+             "on it before any label is written, for the run's manifest. Only with --namer.",
+    )
+
+    parser.add_argument(
+        "--naming-keywords-only", action="store_true",
+        help="Keep keyword names without a model call when run_delphi.py cannot set up "
+             "the record exchange. Only with --namer, without --naming-record-fd.",
+    )
+
     args = parser.parse_args()
     if args.selection is not None and (args.include_moderation or args.exclude_comment_selections):
         parser.error("--selection is the whole rule: it takes --include_moderation=False "
                      "and --exclude_comment_selections=False")
+    namer = None
+    if args.namer is not None:
+        from umap_narrative import topic_namer
+        try:
+            namer = topic_namer.parse_namer(args.namer)
+            topic_namer.check_selection(namer, args.selection)
+        except topic_namer.NamerRefused as e:
+            parser.error(f"--namer refused: {e}")
+    elif args.namer_dir is not None or args.naming_record_fd is not None or args.naming_keywords_only:
+        parser.error("--namer-dir, --naming-record-fd and --naming-keywords-only require --namer")
+    if args.naming_keywords_only and args.naming_record_fd is not None:
+        parser.error("--naming-keywords-only cannot use --naming-record-fd")
+    if args.naming_record_fd is not None:
+        # Never handed on to a program this pipeline starts.
+        os.set_inheritable(args.naming_record_fd, False)
+    if namer is not None:
+        topic_namer.exit_on_sigterm()
 
     # Set up environment
     setup_environment(
@@ -1568,6 +1937,11 @@ def main():
         # Process with real data from PostgreSQL. process_conversation returns
         # False when it could not fetch the conversation; that is a failed
         # stage, and the exit code must say so (run_delphi.py reads it).
+        # Only a run that names a namer passes one: every other run's call
+        # is what it was.
+        extra = {} if namer is None else {"namer": namer, "namer_dir": args.namer_dir,
+                                          "naming_record_fd": args.naming_record_fd,
+                                          "naming_keywords_only": args.naming_keywords_only}
         ok = process_conversation(
             args.zid,
             export_dynamo=not args.no_dynamo,
@@ -1575,10 +1949,15 @@ def main():
             include_moderation=args.include_moderation,
             exclude_comment_selections=args.exclude_comment_selections,
             selection=args.selection,
+            **extra,
         )
         if not ok:
             logger.error(f"Processing conversation {args.zid} failed.")
             sys.exit(1)
+    if namer is not None:
+        # 0, or the status that says the naming kept keyword labels because
+        # run_delphi.py did not acknowledge its record (topic_namer.py).
+        sys.exit(topic_namer.exit_status())
 
 
 if __name__ == "__main__":

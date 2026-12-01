@@ -153,7 +153,7 @@ export class CdkStack extends cdk.Stack {
     const delphiLargeKeyPair = getKeyPair('DelphiLargeKeyPair', props.delphiLargeKeyPairName);
     const ollamaKeyPair = enableOllama ? getKeyPair('OllamaKeyPair', props.ollamaKeyPairName) : undefined;
 
-    const { instanceRole, codeDeployRole, dbBackupLambdaRole } = createRoles(this);
+    const { instanceRole, delphiRole, codeDeployRole, dbBackupLambdaRole } = createRoles(this);
 
     // --- Queue worker classes (one Auto Scaling group per class of the
     // Postgres job queue; the math-large row is the P-073 large memory class).
@@ -176,6 +176,8 @@ export class CdkStack extends cdk.Stack {
 
     // Create ECR repos
     const { ecrWebRepository, ecrDelphiRepository, ecrMathRepository, imageTagParameter } = createECRRepos(this, instanceRole);
+    // The Delphi box's own role pulls the same images (cdk/delphiRole.ts).
+    for (const repo of [ecrWebRepository, ecrMathRepository, ecrDelphiRepository]) repo.grantPull(delphiRole);
 
     // Create DB and related resources
     const {
@@ -259,7 +261,8 @@ export class CdkStack extends cdk.Stack {
       ollamaKeyPair,
       ollamaSecurityGroup,
       enableOllama,
-      workerClasses && workerRoles ? { settings: workerClasses, roles: workerRoles } : undefined
+      workerClasses && workerRoles ? { settings: workerClasses, roles: workerRoles } : undefined,
+      delphiRole
     );
 
     // Auto Scaling Groups and alarms
@@ -327,6 +330,8 @@ export class CdkStack extends cdk.Stack {
       webTargetGroup,
       workerWiring
     );
+    // The Delphi box's own role fetches revisions too (cdk/delphiRole.ts).
+    deploymentBucket.grantRead(delphiRole);
 
     // --- Image build box (OFF unless `-c enableBuildBox=true`). The deploy
     // workflow builds every image there; production boxes only pull by digest.
@@ -389,6 +394,7 @@ export class CdkStack extends cdk.Stack {
         secretStringValue: cdk.SecretValue.unsafePlainText(`http://${ollamaNlb.loadBalancerDnsName}:${ollamaPort}`),
       });
       ollamaServiceSecret.grantRead(instanceRole);
+      ollamaServiceSecret.grantRead(delphiRole);
     }
 
     // --- DB Access Rules
@@ -513,7 +519,8 @@ export class CdkStack extends cdk.Stack {
       asgDelphiLarge,
       asgOllama,
       fileSystem,
-      workerWiring
+      workerWiring,
+      delphiRole
     );
 
     // add ECS Fargate service for BYOPD import worker

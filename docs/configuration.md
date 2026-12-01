@@ -144,6 +144,12 @@ The other workloads cap themselves through their own pool settings, each a membe
 - **`POLIS_API_DB_POOL`** the typed read API server's pool (default 8), with **`POLIS_API_DB_ACQUIRE_TIMEOUT_MS`** (2000) and **`POLIS_API_DB_STATEMENT_TIMEOUT_MS`** (3000).
 - **`POLIS_API_PCA_CACHE_ENTRIES`** maximum conversations retained in the per-process PCA cache, including their math and presentation bodies. Default `300`; blank uses the default and invalid values refuse startup. Accepts positive integers. `CACHE_MATH_RESULTS=false` keeps at most one conversation. The byte limit below also applies. Other route caches are unchanged.
 - **`POLIS_API_PCA_CACHE_BYTES`** bounds retained PCA math and presentation bodies together (bytes; default `201326592`, or 192 MiB). Blank uses the default; invalid, negative or out-of-range values refuse startup. The cache evicts least-recently-used conversations until both its entry and byte limits hold. An oversized conversation is served without retaining it; an oversized presentation also drops its source. `0` retains no bodies: every request reads the full math row, parses and rebuilds it, including gzip. Very small budgets repeatedly rebuild larger conversations; cyclic polling of a set just above either bound can miss on every request. `/health.pcaCache` reports entries, accounted bytes, both limits, byte/entry eviction counts and oversized admissions. Accounting includes parsed object capacities, gzip bodies, allocation padding and entry metadata, counting shared math/presentation storage once; it is not process RSS. The default leaves 320 MiB of a 512 MiB container for transient builds, active responses, database buffers, allocator retention and other memory. Concurrent or exceptionally large requests can still exceed that headroom. Values above the container limit are accepted silently because configuration parsing does not inspect deployment limits; such an override can remove memory protection. Evictions change cache misses, not response encoding or headers.
+- **`POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL`** the report topic map route's login (`GET /api/v3/delphi/topicMap`; it reads nothing unless `POLIS_API_DELPHI_TOPIC_MAP_READS=1`). Default in Compose: the box's own `DATABASE_URL`, the login that applied the migrations, which can read what the route reads (`reports`, `comments`, and the result store's views and functions through its membership in the role that owns them). Set the key to a dedicated login to override it; that is the stricter choice, since the application login can also read and write everything else the server can, while a dedicated login can be granted only what the route reads. Either way the route's sessions are read only, on its own pool of 2 connections (50 ms acquire, 2 s statement timeout), with at most 4 requests in the process at once and the rest answered 503 at once. A request with a bearer token reads who it is on a 1-connection pool (50 ms acquire, 100 ms statements) from **`POLIS_API_DELPHI_TOPIC_MAP_AUTH_DATABASE_URL`**, else `READ_ONLY_DATABASE_URL`, else `DATABASE_URL`. So the route adds at most 3 connections per API server, on whichever login it is given.
+- **`POLIS_API_DELPHI_TOPIC_MAP_READS`** (default off; `1` is on) switches on the report topic map route. It reads stored maps from the Postgres result store only, from one or both of two envs, and starts in one of two modes:
+  - **Served and shadow.** When the served Delphi's results are in Postgres (`DELPHI_RESULT_BACKEND=postgres`, with `DELPHI_RESULT_ENV` set), the route reads that env, under `DELPHI_RESULT_SCOPE` (default `delphi`), and, when **`POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV`** names one, the shadow's env too. A request naming no `source` reads the served env, then the shadow's when the served env has nothing stored; `source=served` or `source=shadow` reads that side alone.
+  - **Shadow alone.** When the served Delphi's results are in DynamoDB (`DELPHI_RESULT_BACKEND` unset, empty or `dynamodb`, the default), the route reads only the env that `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` names and never `DELPHI_RESULT_ENV`, so switching it on changes nothing for Node or the regular Delphi service, which read the same two keys. The served side then has nothing stored: a request naming no `source` answers from the shadow's runs (or, when the shadow has nothing either, the served side's "no run" answer), `source=shadow`, `job_id` and `selection` work as in the first mode, the job list lists the shadow's runs only, and `source=served` answers that no run is stored (a `job_id` with `source=served`: no such job).
+  
+  `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` must start `shadow-` and differ from `DELPHI_RESULT_ENV`. Startup refuses when neither mode is configured (no served env in Postgres and no shadow env; the message names both ways), when `DELPHI_RESULT_BACKEND=postgres` has no `DELPHI_RESULT_ENV`, and when `DELPHI_RESULT_BACKEND` is any value other than `postgres`, `dynamodb` or empty. `/health` lists the switch among `routing.enabledSwitches` in either mode.
 - The import worker reuses the API server's read-write and read pools (never the participation pools), so it carries those pools' per-process budget; it scales to a small number of tasks on queue depth.
 
 Production total against its single primary (no read replica; the RDS
@@ -303,7 +309,8 @@ The `delphi` service has no `env_file`, so it sees only the keys its `environmen
 
 Off by default; nothing changes until it is set, and off is today's behaviour byte for byte.
 
-- **`DELPHI_EMBEDDINGS_TABLE`** (default off) When set to exactly `1`, the Delphi job daemon and the graph stages store and read comment embeddings as one row per comment in the `delphi_comment_embeddings` table (migration 000038) instead of the `Delphi_CommentEmbeddings` codec family, which a few thousand comments of 384 floats already overflow at the family's 64 MiB bound. It is read by the `polis-jobs` daemon ([config.rs](../queue-rs/src/jobs/config.rs)) and carried from the daemon into each Delphi child through the job frame, never through the child's environment (graph children run with a cleared environment). Because the Delphi service does not read it from its own environment, it is not listed in the `delphi` Compose `environment` block. Only the graph path (`graph_embed`/`graph_cluster`) routes to the table today; the legacy full pipeline keeps writing the codec family.
+- **`DELPHI_EMBEDDINGS_TABLE`** (default off) When set to exactly `1`, the Delphi job daemon and the graph stages store and read comment embeddings as one row per comment in the `delphi_comment_embeddings` table (migration 000038) instead of the `Delphi_CommentEmbeddings` codec family, which a few thousand comments of 384 floats already overflow at the family's 64 MiB bound. It is read by the `polis-jobs` daemon ([config.rs](../queue-rs/src/jobs/config.rs)) and carried from the daemon into each Delphi child through the job frame, never through the child's environment (graph children run with a cleared environment). Because the Delphi service does not read it from its own environment, it is not listed in the `delphi` Compose `environment` block. With it on, both the graph path (`graph_embed`/`graph_cluster`) and the full pipeline store their vectors in the table.
+- **`POLIS_JOBS_EMBEDDINGS_REUSE`** (default off) When set to exactly `1` on a `polis-jobs` daemon that also has `DELPHI_EMBEDDINGS_TABLE=1` and `POLIS_JOBS_INPUT_BUNDLE=1`, a full-pipeline run is handed its conversation's stored comment embeddings for the run's model (`inputs/embeddings.spool` in the attempt directory, named by the frame's `inputs.embeddings`), read on the input bundle's connection before the run starts ([reuse.rs](../queue-rs/src/jobs/reuse.rs)). The run uses a stored vector for a comment when the stored model name equals the run's exactly, that name pins the computation, and the comment's id is stored with the SHA-256 of its current text; it encodes only the other comments, in one batch, and when no comment needs encoding the embedding model is not loaded. **A name pins the computation only in the form `<repo>@<revision>:<dims>`, with the revision a full 40-hex commit id** (the shipped granite model's stored name has this form); any other name, such as `sentence-transformers/all-MiniLM-L6-v2`, is never reused: the daemon writes no file for it (reason `unpinned`) and the run refuses such a file even if offered. The daemon's whole preparation of the file (every exchange on the connection and the file's write) has one 15-second deadline; past it the run goes on without the file (reason `timeout`) and the connection's socket has been closed. Any doubt (no file, another model, an unpinned model, a file that fails its checks or exceeds the 256 MiB spool bound) means the run encodes everything, as without the switch, and never fails or retries the run on that account. What a reader of the run sees: the `embed_encode` step (in the step log and in the run's record of its steps) carries `embeddings_reused` and `embeddings_encoded`, and, when nothing was reused, `embeddings_reuse` with one word saying why (for example `empty`, `model`, `unpinned`, `file`, `timeout`); `embed_load` says `model_source` `none` when the model was not loaded. The run hands every vector it used to the table, where a comment already stored with the same text adds no row, so each comment's vector is stored once and the run's embedding set covers them all. A comment stored under a different text than this run's is refused by the table (`embedding text conflict`) and fails the run's store, as it does without the switch: comment text has no ordinary editing path, so the conflict is a provenance problem to look at, not something to hide. Rows are offered only from a closed embedding set: a row whose first writer never closed its set is never offered, and every later run encodes that comment again; a set that closed is offered even if its attempt failed afterwards. It is hard-set on in the `delphi-shadow` Compose service and off everywhere else.
 
 ### Topic Map Document
 
@@ -379,11 +386,120 @@ of that list still names the conversation; when none does, nothing is queued
 and the codes are read again. The job-graph path is separate and follows none
 of these rules. No reader serves these runs.
 
+### Delphi Shadow Named Runs
+
+A named run gives the topics of a finished keyword run names written by a
+model: Claude Sonnet through Amazon Bedrock, naming prompt version 1, fixed in
+code (`bedrock.claude-sonnet-5-5.p1.default`). It is off by default. With the
+list empty nothing is read for it, no line is written about it, and every run
+is as it was.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DELPHI_SHADOW_NAMED` | empty: nothing is named | Conversation codes, read as `DELPHI_SHADOW_BENCHMARK` is. Each must also be on `DELPHI_SHADOW_BENCHMARK`, or the scheduler refuses to start, naming the entry's position, never the code. |
+| `DELPHI_NAMING_DAILY_MAX_USD` | empty or 0: no named run is admitted | The most the named runs of one UTC day may cost, in US dollars, 0 to 50. Read by the scheduler only when the list is set. |
+| `DELPHI_NAMING_RUN_MAX_USD` | empty: 0.50 | The most one attempt of a named run may cost, in US dollars, 0 to 2; three times it must be no more than the daily limit, or the scheduler refuses to start. The naming program in the executor refuses a run whose worst case is over it; the scheduler counts each named run at it. Read by the scheduler only when the list is set. Give both services the same value. |
+| `DELPHI_NAMING_BEDROCK_INPUT_USD_PER_MTOK` | empty: no price, no request | The naming model's Amazon Bedrock price for input, in US dollars per million tokens, above 0 and at most 100. Read by the naming program in the executor (`delphi-shadow`) only. |
+| `DELPHI_NAMING_BEDROCK_OUTPUT_USD_PER_MTOK` | empty: no price, no request | The same for output tokens. |
+| `DELPHI_NAMING_BEDROCK_PRICE_SOURCE` | empty: no price, no request | Where and when the two figures were read (free text, at most 500 characters), recorded with each named run. |
+
+There is no default price. If any of the three price settings is empty, the
+naming program refuses before reading a credential or sending anything (its
+outcome is `no_price`, naming the first setting that is missing), and the run
+keeps its keyword names. Bedrock is called in the executor's `AWS_REGION`,
+which Compose already gives it (`us-east-1` unless the environment document
+sets another).
+
+For each listed conversation, in list order, after the benchmark, featured
+and current sets' runs and the comment rules' runs, the scheduler reads the
+database and:
+- takes up a named run of its env that has not ended, and watches it, so at
+  most one named run is in flight, whatever the scheduler's own state file
+  holds;
+- passes over a conversation whose newest finished keyword run under
+  `participant_visible/1` is already named by the same namer for the same
+  comments (the same selection and comment-set digests) with the model's
+  names or by a run admitted today, or already has a named run of its own
+  that is not a keyword fallback admitted on an earlier UTC day;
+- admits a named run only when today's spend plus this run's bound, once for
+  each of the queue's three attempts, is at most the daily limit.
+
+A named run that ended on keyword names (its manifest records the topic
+model as `keywords`: the request was refused, timed out or its answer was
+rejected) does not count as named. Its conversation is asked again on a later
+UTC day, under a key of its own, counted against that day's limit; never
+again on the day that run was admitted, by any keyword run of the same
+comments. Nothing else bounds the asking: a conversation whose naming keeps
+falling back is asked once on each later UTC day while its comments are
+unchanged, each ask counted against that day's limit. A named run that failed
+or was cancelled is not asked again for the same keyword run.
+
+Today's spend is read from the run records at every decision, never from
+the box: every attempt of a named run of the env started since the start of
+the UTC day (by the database's clock), counted at the run cap frozen into
+that run's configuration, plus one cap for each named run not yet ended that
+has no attempt yet. An attempt sends at most one request, so this can count
+more than was spent and never less. The queue gives a run up to three
+attempts, and each attempt that reaches the naming step may send its one
+request, so a run repeated after a failure past the send (a box lost while
+its request was out, or a later step of the run failing) counts at its cap
+once per attempt: one named run can send up to three requests. The limit
+is checked when a run is admitted, with room for all three attempts, and no
+other named run is admitted until it has ended, so with one scheduler the
+day's count never passes the limit. An attempt is counted on the UTC day it
+started, not the day its request left: an attempt started just before
+midnight UTC whose request leaves after it is counted on the earlier day, so
+by when the money left one UTC day can carry one run cap more than its
+limit. A run already admitted keeps its remaining attempts when the limit is
+lowered; the lower limit only stops further admissions. The named run is its own job in its
+own publication scope (`delphi:names:<namer>`), so it never replaces the
+keyword run it names. The two reads run on the scheduler's own read login,
+which needs to read `delphi_jobs`, `polis_queue_attempts` and
+`polis_queue_logs`.
+
+Known limits:
+- The spend read scans every run record of the shadow's env at each
+  decision while the list is set, so its cost grows with the shadow's
+  history; a read that times out admits nothing.
+- Two schedulers running at once with different lists (an overlapping
+  deploy) can each admit a named run, so the day can pass its limit by up to
+  one more run's three attempts.
+
 ### Delphi Shadow Resources
 
 Read only where the Delphi shadow runs (its services start on the exact line `DELPHI_SHADOW_ENABLED=1`). Compose alone reads this key, for the `delphi-shadow` container's limit; no service sees it.
 
 - **`DELPHI_SHADOW_CONTAINER_CPUS`** (`delphi-shadow`, default `2`) the shadow daemon's CPU limit ([Compose:541](../docker-compose.yml#L541)), behind the lowest CPU weight of any service. The daemon runs one library thread (torch, Numba, OpenMP, OpenBLAS) per CPU of the limit; a positive number sets that many CPUs. `0` removes the limit: the shadow then takes the CPU nothing else is using and its libraries count the box's CPUs. Measured with `make check-delphi-shadow-cpu-priority` ([local checks](local-checks.md)), the math engine's recompute ran, while the shadow embedded, about 5-7 % slower with the 2-CPU limit and 9-13 % with none on a 12-vCPU arm64 host, and 16-17 % and 41-43 % on a 6-core, 12-thread x86 desktop with hyperthreading. Keep a limit on a burstable instance, where an unlimited shadow would spend the CPU credits the whole box runs on.
+
+### Derived Topic Maps
+
+A derived job makes something new from a Delphi run that is already stored, and nothing else: it reads that run's stored results and stores its own output in a result batch of its own, without running any pipeline step or model again. The first and only kind today is the topic map: for a stored run that has no topic map, a derived job draws one from the run's stored layout, clusters and topic names. The run's own results are never changed. A derived job is recorded once per run (migration 000050), so asking again finds the same job.
+
+Everything here is off by default. **The first deployment of a release carrying the derived worker must have all four switches off. Let that deployment succeed before enabling any of them**, so the previous successful revision also knows this service. Existing services keep their configuration; validation additionally checks that the switched-off worker has no container.
+
+**Before deploying any release from before this feature**, turn admission and backfill off, turn the worker off, and deploy a release that knows `delphi-derived-worker`. Verify that its container is absent, including stopped containers, before deploying the older release. Clear the derived settings before that downgrade. A direct downgrade with the container present fails: the older hook lists it, but its `rm -s -f delphi-derived-worker` exits 1 because the old Compose file does not know the service, leaving the container running. This occurs with Compose v2.40.0 and v5.6.0. Changing the settings alone does not remove the container; they are not rolled back with the application revision.
+
+The carrying release already removes switched-off worker containers during AfterInstall. ValidateService silently confirms absence using `ps -a -q delphi-derived-worker`; a leftover container or an inventory error fails validation with a downgrade warning. The selected worker remains optional: failure to run it is reported without failing deployment. These checks cannot change an older release's hook or make a direct downgrade safe while the worker exists. ApplicationStop continues to defer shutdown until migrations succeed.
+
+Four switches, each `1` for on and anything else off, in the order one would turn them on:
+
+1. **`POLIS_JOBS_DERIVED_WORKER`** (`delphi-derived-worker`, default `0`) the worker, on the Delphi box. The deploy hook starts its service only on the exact line `POLIS_JOBS_DERIVED_WORKER=1`, after reading its composed settings back (it is not started, and the deploy goes on, when it has no job queue login `QUEUE_DATABASE_URL`, TLS without `POLIS_JOBS_CA_FILE` or a nonempty `POLIS_JOBS_HOST_ALLOWLIST`, an env other than the shadow's `DELPHI_SHADOW_ENV`, any other login, or a volume). Alone it runs only derived jobs already asked for; with none, it waits. It claims only jobs of worker class `derived`, which no other daemon claims. It uses the job queue's own login and at most three connections (never the web services' pools), one CPU, a 1 GiB memory ceiling, the lowest CPU weight and the highest OOM score, and keeps nothing on the box (no volume, a read-only root). With its switch on, the deploy check prints one line saying whether it runs; running is optional. With the switch off, a remaining container fails validation as described above.
+2. **`POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS`** (`polis-api`, through its env file like every route switch; read only when `POLIS_API_DELPHI_TOPIC_MAP_READS=1`) the report topic map route also looks for a derived map: a run without its own map is served the map its derived job made, and the reply names both the run and the job that made the map. Alone, with no derived job, every reply is unchanged. Its login needs `SELECT` on `delphi_job_aliases`; without it no derived map is found (one log line says so) and replies stay unchanged.
+3. **`DELPHI_SHADOW_DERIVED_BACKFILL`** (`delphi-shadow-scheduler`, default `0`; needs `DELPHI_SHADOW_ENABLED=1`) the Delphi shadow's scheduler finds every stored run of the shadow's env without a map and asks for its map job, a few at a time. Its settings are in `docker-compose.derived.yml`, which the deploy hook adds only on the exact line `DELPHI_SHADOW_DERIVED_BACKFILL=1`; the scheduler then runs as `polis-topic-map shadow-scheduler` (same image, same limits). `DELPHI_SHADOW_DERIVED_PER_CYCLE` (default `2`, 1-20) is the most admission calls it makes in one cycle, whatever each answers (a job queued, one already there, a refusal), and the most queued or running before it asks again; `DELPHI_SHADOW_DERIVED_DAILY` (default `100`, 1-2000) the most derived jobs of the shadow's env made per UTC day, by any asker and for any conversation; `DELPHI_SHADOW_DERIVED_EVERY_SECONDS` (default `3600`, 60-86400) its rest after a pass that found nothing owed. It keeps the shadow's own pauses (math engine lag, database latency, disk, storage).
+4. **`POLIS_JOBS_DERIVED_ADMISSION`** (`delphi-shadow-scheduler`, default `0`) lets the backfill's requests be recorded as jobs. Without it the backfill logs `derived_held` `admission_off` and makes no derived storage reading, inventory or admission call. The deploy hook composes it `0` whenever no worker was started on the same deploy, so nothing is asked that nothing would run.
+
+
+Derived maps have a separate budget, **`DELPHI_SHADOW_DERIVED_STORAGE_BYTES`** (default `1073741824`, 1 GiB; integer range 1048576-1099511627776, checked at scheduler startup). The scheduler stops derived requests when its latest stored-byte estimate is at or above this budget, or no usable reading exists. It reads only with backfill and admission both on and after the full-run cycle allows derived work. A successful reading is refreshed when at least five minutes old; a failed reading leaves the total unknown and retries on the next eligible cycle. The reading precedes the backfill's inventory-rest, queue-depth and daily-cap checks, so those holds do not suppress it.
+
+This is a per-environment growth threshold, not a reservation or a hard database-size ceiling. The reading includes terminal derived jobs in this scheduler's environment, including retained output from their earlier attempts; queued or running jobs are not yet included. Jobs can finish between readings, and requests reserve no bytes for their eventual output. The per-cycle and daily limits constrain this scheduler, not independent askers. Other environments need their own budgets, and retained maps from an environment with no scheduler remain outside the active schedulers' derived totals. Keep aggregate database headroom for all environments and work still in progress.
+
+The total comes from one read-only statement. It counts 16 KiB of queue rows per terminal job, result-family records and log lines, and estimates result-row bytes from family row counts, wire lengths and environment length. It excludes embeddings and graph records, which derived maps do not store. The checked-in small, large and no-map examples estimated above the existing measurement model; the large example was about 3.2 times its result rows and 2 times its whole job. This is a calibration, not a proven upper or lower bound on storage files, indexes, WAL or bloat.
+
+Full runs keep their original ledger and budget. A fresh listing excludes derived jobs of every environment. A ledger already saved by an older release can contain derived bytes: those bytes remain as a conservative overcount after upgrade, without being added again from the separate reading. Its total does not clear at midnight or on ordinary restart; only the daily counter rolls over. Do not delete the scheduler's state file to correct it, since that file also holds run and graph progress. The separate derived reading changes no full-run budget decision, but it runs synchronously and delays the next cycle. Its statement timeout (30 seconds by default) bounds server execution, not a silent network connection or the whole cycle.
+
+What one sees, with all four on: the scheduler's log lines `derived_*` (counts and closed words), and the admission's own line for each job it records (the source and derived job ids, the env and the derived key's SHA-256; never a conversation code or id); jobs of kind `derived` in the job tables, a few at a time; then, on the report's topic map page, maps for stored runs that had none, each saying which run it came from and which job made it.
+
+The way back: turn the switches off in the reverse order (admission, then the backfill, then the worker; the reader last or not at all) and deploy. Nothing is deleted: the derived jobs and their maps stay stored. With the reader switch on they are still served; with it off the route answers exactly as it did before derived maps. A job running when the worker is removed is retried by a worker after its lease, or waits queued while no worker runs. After the container-removal sequence above, an older release has no derived worker, scheduler or reader and ignores these rows: its daemons claim only their own classes. The migration's down file refuses once any derived job exists, and the way back never needs it.
 
 ### Large Memory Class
 
