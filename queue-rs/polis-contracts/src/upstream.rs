@@ -62,7 +62,7 @@ pub fn guidance(code: &'static str) -> Guidance {
         "polis_err_delphi_jobs_delphi_disabled" =>
             ("forbidden", "Polis 2 is not enabled for this account.", "No job was queued. Check the selected site; a site administrator gives the permission with polis delphi access grant."),
         "polis_err_votes_bulk_delphi_disabled" =>
-            ("forbidden", "Polis 2 is not enabled for this account.", "No votes were imported. Check the selected site; a site administrator gives the permission with polis delphi access grant."),
+            ("forbidden", "Polis 2 is not enabled for this account.", "No votes were imported. Check the selected site and that you are signed in with an account that has Polis 2."),
         // The Polis 2 permission route (polis delphi access). Kept ahead of the
         // "auth" catch-all below; the CLI sets each exit from the HTTP status.
         "polis_err_delphi_entitlements_bad_request" =>
@@ -199,15 +199,19 @@ mod tests {
         );
     }
     #[test]
-    fn the_polis_2_refusals_name_the_permission_and_the_grant_command() {
-        for (code, nothing) in [
+    fn the_polis_2_refusals_name_the_permission_and_only_the_job_refusal_names_the_grant_command() {
+        // The vote import reads the sign-in role, not the permission row, so a
+        // grant would not help there and its refusal must not suggest one.
+        for (code, nothing, names_grant) in [
             (
                 "polis_err_delphi_jobs_delphi_disabled",
                 "No job was queued.",
+                true,
             ),
             (
                 "polis_err_votes_bulk_delphi_disabled",
                 "No votes were imported.",
+                false,
             ),
         ] {
             let body = json!({"error": code, "message": code, "status": 403});
@@ -216,7 +220,7 @@ mod tests {
             assert_eq!(g.code, "forbidden");
             assert_eq!(g.message, "Polis 2 is not enabled for this account.");
             assert!(g.action.starts_with(nothing), "{code}");
-            assert!(g.action.contains("polis delphi access grant"), "{code}");
+            assert_eq!(g.action.contains("polis delphi access grant"), names_grant, "{code}");
         }
     }
     #[test]
