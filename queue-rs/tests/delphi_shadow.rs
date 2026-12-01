@@ -1235,7 +1235,7 @@ fn stored_named_run(
     let job = Uuid::new_v4();
     let config = serde_json::json!({
         "selection": plan::SELECTION, "names_of": source,
-        "result_scope": plan::names_scope(&namer()),
+        "result_scope": plan::names_scope(plan::SELECTION, &namer()),
         "shadow": {"namer": namer(), "selection_sha256": digest,
                    "comment_set_sha256": format!("{digest}-set"), "comments": 3,
                    "names_of": source, "price_bound_micro_usd": bound}});
@@ -1312,7 +1312,7 @@ fn named_outcome(f: &Fixture, zid: i32, source: &str, digest: &str, topic: &str,
     let attempt = Uuid::new_v4();
     let config = serde_json::json!({
         "selection": plan::SELECTION, "names_of": source,
-        "result_scope": plan::names_scope(&namer()),
+        "result_scope": plan::names_scope(plan::SELECTION, &namer()),
         "shadow": {"namer": namer(), "selection_sha256": digest,
                    "comment_set_sha256": format!("{digest}-set"), "comments": 3,
                    "names_of": source, "price_bound_micro_usd": 500_000}});
@@ -1475,7 +1475,10 @@ fn a_listed_conversation_is_named_once_and_only_under_a_daily_limit() {
     assert_eq!((*zid, job), (381, &flight.job_id));
     assert_eq!(config["names_of"], source.as_str());
     assert_eq!(config["naming"], plan::shadow_naming());
-    assert_eq!(config["result_scope"], plan::names_scope(&namer()).as_str());
+    assert_eq!(
+        config["result_scope"],
+        plan::names_scope(plan::SELECTION, &namer()).as_str()
+    );
     assert_eq!(config["shadow"]["namer"], namer().as_str());
     assert_eq!(config["shadow"]["price_bound_micro_usd"], 500_000);
     assert_eq!(config["shadow"]["selection_sha256"], "digest381");
