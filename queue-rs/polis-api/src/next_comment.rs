@@ -735,6 +735,20 @@ mod tests {
             Connector::Plain(Box::new(pg.clone())),
             crate::votes_famous::auth_pool_limits(),
         ));
+        // The narrative routes' own pool (a writer: it admits narrative jobs)
+        // and their identity pool, sized as in production.
+        app.delphi_narrative = Some(crate::delphi_narrative_routes::Narrative::new(
+            db::Pool::writer(
+                Connector::Plain(Box::new(pg.clone())),
+                crate::delphi_narrative_routes::pool_limits(),
+            ),
+            db::Pool::new(
+                Connector::Plain(Box::new(pg.clone())),
+                crate::delphi_narrative_routes::auth_pool_limits(),
+            ),
+            "test".into(),
+            "0".repeat(40),
+        ));
         let app = Arc::new(app);
         async fn park(
             pool: Arc<db::Pool>,
@@ -798,7 +812,7 @@ mod tests {
             isolated(&control_sample),
             "invalid isolation control: {control_sample:?}"
         );
-        // Each of the 20 pools this test saturates stays full through all loaded
+        // Each of the 22 pools this test saturates stays full through all loaded
         // reads. Counters and available permits witness occupancy directly;
         // a task handle alone could still be pending after releasing its slot.
         let slower = [
@@ -842,6 +856,11 @@ mod tests {
             (
                 "featured participants identity",
                 app.votes_famous_auth_db.as_ref().unwrap(),
+            ),
+            ("narrative", &app.delphi_narrative.as_ref().unwrap().pool),
+            (
+                "narrative identity",
+                &app.delphi_narrative.as_ref().unwrap().auth,
             ),
         ]
         .map(|(name, pool)| (name, pool, size(pool)));

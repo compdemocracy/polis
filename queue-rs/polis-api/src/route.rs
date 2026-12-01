@@ -236,6 +236,8 @@ pub struct App {
     pub delphi_topic_map_served: AtomicU64,
     pub delphi_topic_map_fallback: AtomicU64,
     pub delphi_topic_map: crate::delphi_topic_map::State,
+    /// The narrative inputs and import routes, when switched on.
+    pub delphi_narrative: Option<crate::delphi_narrative_routes::Narrative>,
     pub collective_statement_db: Option<Arc<Pool>>,
     pub collective_statement_served: AtomicU64,
     pub collective_statement_fallback: AtomicU64,
@@ -508,6 +510,7 @@ impl App {
             delphi_topic_map_served: AtomicU64::new(0),
             delphi_topic_map_fallback: AtomicU64::new(0),
             delphi_topic_map: crate::delphi_topic_map::State::default(),
+            delphi_narrative: None,
             collective_statement_db: None,
             collective_statement_served: AtomicU64::new(0),
             collective_statement_fallback: AtomicU64::new(0),
@@ -1852,6 +1855,14 @@ pub(crate) async fn serve(app: &App, req: &Request) -> Outgoing {
 
     if req.path() == crate::delphi_entitlements::PATH {
         return crate::delphi_entitlements::handle(
+            app,
+            req,
+            default_head(app.cors.applies(&req.headers)),
+        )
+        .await;
+    }
+    if crate::delphi_narrative_routes::matches(req.path()) {
+        return crate::delphi_narrative_routes::handle(
             app,
             req,
             default_head(app.cors.applies(&req.headers)),

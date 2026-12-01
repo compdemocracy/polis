@@ -278,6 +278,7 @@ fn catalog_switches_are_real_startup_reads() {
                             "POLIS_API_POST_VOTES",
                             "POLIS_API_POST_TREEVITE_WAVES",
                             "POLIS_API_TREEVITE_WRITE",
+                            "POLIS_API_DELPHI_NARRATIVE_ROUTES",
                         ]
                         .contains(&name))
                 {

@@ -314,6 +314,10 @@ struct Head {
     http10: bool,
     close: bool,
     hand_back: bool,
+    /// A narrative import declared over its 1 MiB bound: its body is never
+    /// read, the route answers 413 from the declared length, and the
+    /// connection closes so the unread bytes are never taken for a request.
+    unread: bool,
 }
 
 fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
@@ -353,6 +357,10 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
         && req
             .path
             .is_some_and(|p| p.split('?').next() == Some(crate::post_comments::PATH));
+    let narrative_path = req.method == Some("POST")
+        && req.path.is_some_and(|p| {
+            p.split('?').next() == Some(crate::delphi_narrative_exchange::RESULTS_PATH)
+        });
     let mut hand_back = transfer_encoded && (write_path || vote_path || wave_path || comment_path);
     if transfer_encoded && !hand_back {
         bail!("chunked request bodies are not accepted");
@@ -372,7 +380,18 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
         hand_back = true;
         body_len = 0;
     }
-    if len > LIMIT || body_len > LIMIT.saturating_sub(len) {
+    // A narrative import carries up to 1 MiB of body beside its head; nothing
+    // else's bound changes.
+    let unread = narrative_path && body_len > crate::delphi_narrative_exchange::MAX_IMPORT_BYTES;
+    if unread {
+        body_len = 0;
+    }
+    let body_limit = if narrative_path {
+        crate::delphi_narrative_exchange::MAX_IMPORT_BYTES
+    } else {
+        LIMIT.saturating_sub(len)
+    };
+    if len > LIMIT || body_len > body_limit {
         bail!("request over limit");
     }
     let http10 = req.version == Some(0);
@@ -396,6 +415,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
         http10,
         close,
         hand_back,
+        unread,
     }))
 }
 
@@ -742,7 +762,7 @@ where
         };
         // An HTTP/1.0 body without a length is delimited by closing.
         let unframed = head.http10 && matches!(response.body, Body::Chunked(_));
-        let keep_alive = !head.close && !response.close && !unframed;
+        let keep_alive = !head.close && !response.close && !unframed && !head.unread;
         let bytes = write_response_for(&response, head_only, keep_alive, head.http10, &date_now())?;
         let held = holds.lock().map(|h| !h.is_empty()).unwrap_or(true);
         if held {
@@ -1289,5 +1309,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_narrative_import_takes_a_mebibyte_of_body_and_leaves_a_larger_one_unread() {
+        let max = crate::delphi_narrative_exchange::MAX_IMPORT_BYTES;
+        let head = |path: &str, length: usize| {
+            parse_head(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let path = crate::delphi_narrative_exchange::RESULTS_PATH;
+        let within = head(path, max);
+        assert_eq!(within.body_len, max);
+        assert!(!within.unread && !within.hand_back);
+        let over = head(path, max + 1);
+        assert_eq!(over.body_len, 0);
+        assert!(over.unread && !over.hand_back);
+        // Only the import's path: the inputs path and every other keep LIMIT.
+        assert!(
+            parse_head(
+                format!(
+                    "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {max}\r\n\r\n",
+                    crate::delphi_narrative_exchange::INPUTS_PATH
+                )
+                .as_bytes()
+            )
+            .is_err()
+        );
+        let votes = head(
+            crate::post_votes::PATH,
+            crate::post_votes::MAX_BODY_BYTES + 1,
+        );
+        assert!(votes.hand_back && !votes.unread);
     }
 }

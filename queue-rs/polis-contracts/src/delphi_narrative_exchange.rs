@@ -49,14 +49,20 @@ use crate::delphi_job_result::{
 };
 use crate::delphi_run::RunModels;
 use crate::votes;
-use crate::wire::{self, literal, required, text, Extra, Invalid};
+use crate::wire::{self, literal, required, text};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU32;
+
+// Kept apart from the names above: the CLI's workspace (edition 2021) and the
+// Rust API (edition 2024), which compiles this file too, sort capitalised and
+// lower-case names in opposite orders.
+use crate::wire::{Extra, Invalid};
+use serde_json::Value;
 
 /// The inputs route.
 pub const INPUTS_PATH: &str = "/api/v3/delphi/narrative/inputs";
@@ -1971,9 +1977,8 @@ mod tests {
         );
         // The same account again is the existing job; another account is
         // told that this exact narrative is already imported.
-        assert!(first
-            .check_importer(ImportingAccount::new(1).unwrap())
-            .is_ok());
+        let same = first.check_importer(ImportingAccount::new(1).unwrap());
+        assert!(same.is_ok());
         let refused = first
             .check_importer(ImportingAccount::new(2).unwrap())
             .unwrap_err();
@@ -1989,50 +1994,5 @@ mod tests {
         assert!(whole.key_object().contains("\"section\":null"));
         let object: Value = serde_json::from_str(&spec.key_object()).unwrap();
         assert_eq!(canonical_json(&object), spec.key_object());
-    }
-
-    /// The CLI (polis-client) replaces a refusal with its own guidance when
-    /// [`crate::upstream::code_from`] finds a code it knows in the body, and
-    /// otherwise answers by status and prints the server's code and message.
-    #[test]
-    fn the_cli_reads_each_refusal_code_as_meant() {
-        let known_to_cli = [
-            (RefusalCode::AuthRequired, "auth_required"),
-            (RefusalCode::OwnerRequired, "owner_required"),
-            (RefusalCode::SectionNotFound, "section_not_found"),
-            (RefusalCode::InvalidNarrative, "invalid_narrative"),
-            (RefusalCode::StaleInputs, "stale_narrative_inputs"),
-            (RefusalCode::ImportConflict, "narrative_conflict"),
-            (
-                RefusalCode::InputsUnavailable,
-                "narrative_inputs_unavailable",
-            ),
-            (
-                RefusalCode::StorageUnavailable,
-                "narrative_storage_unavailable",
-            ),
-        ];
-        for code in RefusalCode::ALL {
-            let body = serde_json::to_value(Refusal::new(code, "m")).unwrap();
-            let found = crate::upstream::code_from(&body);
-            match known_to_cli.iter().find(|(c, _)| *c == code) {
-                Some((_, kind)) => {
-                    assert_eq!(found, Some(code.code()), "{code:?}");
-                    assert_eq!(crate::upstream::guidance(code.code()).code, *kind);
-                }
-                None => assert_eq!(found, None, "{code:?}"),
-            }
-        }
-        // The two refusals whose meaning the CLI has no guidance for keep
-        // their own message: neither the code nor the message is one it knows.
-        for refusal in [Refusal::permission_required(), Refusal::already_imported()] {
-            let body = serde_json::to_value(&refusal).unwrap();
-            assert_eq!(crate::upstream::code_from(&body), None, "{body}");
-        }
-        assert_eq!(RefusalCode::PermissionRequired.status(), 403);
-        assert_eq!(RefusalCode::OwnerRequired.status(), 403);
-        assert_eq!(RefusalCode::AlreadyImported.status(), 409);
-        assert_eq!(RefusalCode::InputsUnavailable.status(), 503);
-        assert_eq!(RefusalCode::StorageUnavailable.status(), 503);
     }
 }

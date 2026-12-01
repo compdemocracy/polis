@@ -258,4 +258,51 @@ mod tests {
             assert_eq!(known(code), Some(code));
         }
     }
+    /// The CLI (polis-client) replaces a refusal with its own guidance when
+    /// [`code_from`] finds a code it knows in the body, and
+    /// otherwise answers by status and prints the server's code and message.
+    #[test]
+    fn the_cli_reads_each_narrative_refusal_code_as_meant() {
+        // Here and not in the exchange module, which the Rust API compiles
+        // without this module.
+        use crate::delphi_narrative_exchange::{Refusal, RefusalCode};
+        let known_to_cli = [
+            (RefusalCode::AuthRequired, "auth_required"),
+            (RefusalCode::OwnerRequired, "owner_required"),
+            (RefusalCode::SectionNotFound, "section_not_found"),
+            (RefusalCode::InvalidNarrative, "invalid_narrative"),
+            (RefusalCode::StaleInputs, "stale_narrative_inputs"),
+            (RefusalCode::ImportConflict, "narrative_conflict"),
+            (
+                RefusalCode::InputsUnavailable,
+                "narrative_inputs_unavailable",
+            ),
+            (
+                RefusalCode::StorageUnavailable,
+                "narrative_storage_unavailable",
+            ),
+        ];
+        for code in RefusalCode::ALL {
+            let body = serde_json::to_value(Refusal::new(code, "m")).unwrap();
+            let found = code_from(&body);
+            match known_to_cli.iter().find(|(c, _)| *c == code) {
+                Some((_, kind)) => {
+                    assert_eq!(found, Some(code.code()), "{code:?}");
+                    assert_eq!(guidance(code.code()).code, *kind);
+                }
+                None => assert_eq!(found, None, "{code:?}"),
+            }
+        }
+        // The two refusals whose meaning the CLI has no guidance for keep
+        // their own message: neither the code nor the message is one it knows.
+        for refusal in [Refusal::permission_required(), Refusal::already_imported()] {
+            let body = serde_json::to_value(&refusal).unwrap();
+            assert_eq!(code_from(&body), None, "{body}");
+        }
+        assert_eq!(RefusalCode::PermissionRequired.status(), 403);
+        assert_eq!(RefusalCode::OwnerRequired.status(), 403);
+        assert_eq!(RefusalCode::AlreadyImported.status(), 409);
+        assert_eq!(RefusalCode::InputsUnavailable.status(), 503);
+        assert_eq!(RefusalCode::StorageUnavailable.status(), 503);
+    }
 }

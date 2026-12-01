@@ -146,6 +146,7 @@ impl App {
                 treevite_codes,
                 delphi_entitlements,
                 revocations,
+                delphi_narrative,
             ],
             other: [
                 // Never configured in the main role, whose startup refuses

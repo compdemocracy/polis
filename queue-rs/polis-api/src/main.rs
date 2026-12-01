@@ -37,6 +37,12 @@ mod delphi_job_result;
 mod delphi_run;
 mod delphi_entitlements;
 mod delphi_logs;
+// The narrative exchange contract, shared with the CLI's workspace, whose
+// lints allow an `expect` on a value that cannot fail (a SHA-256 is hex).
+#[allow(dead_code, clippy::expect_used)]
+#[path = "../../polis-contracts/src/delphi_narrative_exchange.rs"]
+mod delphi_narrative_exchange;
+mod delphi_narrative_routes;
 mod delphi_narratives;
 mod delphi_read;
 mod delphi_reports;
@@ -190,7 +196,8 @@ fn health_response(
                     || key == "POLIS_API_POST_COMMENTS"
                     || key == "POLIS_API_POST_TREEVITE_WAVES"
                     || key == "POLIS_API_POST_VOTES"
-                    || key == "POLIS_API_TREEVITE_WRITE"))
+                    || key == "POLIS_API_TREEVITE_WRITE"
+                    || key == "POLIS_API_DELPHI_NARRATIVE_ROUTES"))
                 .then_some(js::Js::Str(key))
         })
         .collect();
@@ -798,6 +805,7 @@ async fn dispatch_at_clock(
         path if admin_page::matches(path) => route::handle(app, req).await,
         path if report_export::matches(path) => route::handle(app, req).await,
         path if xid_report::matches(path) => route::handle(app, req).await,
+        path if delphi_narrative_routes::matches(path) => route::handle(app, req).await,
         "/health" if req.method == "GET" => health(&app).await,
         // Not a path this process serves: nginx gives the request to Node.
         _ => route::bad_gateway(),
@@ -1219,6 +1227,23 @@ async fn startup() -> Result<Startup> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[]".into());
         state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+    }
+    // The two narrative routes (narrative inputs and imports), off unless
+    // POLIS_API_DELPHI_NARRATIVE_ROUTES=1: their own pool on their own login,
+    // and an identity pool of their own; never a participation pool.
+    if let Some(narrative) = delphi_narrative_routes::Narrative::from_env()? {
+        state.read_oidc = hybrid_read::Oidc::from_env()?;
+        anyhow::ensure!(
+            state.read_oidc.is_some(),
+            "{}=1 requires POLIS_API_READ_JWKS_FILE: the routes admit signed-in accounts only",
+            delphi_narrative_routes::SWITCH
+        );
+        let admins = std::env::var("ADMIN_UIDS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "[]".into());
+        state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+        state.delphi_narrative = Some(narrative);
     }
     if std::env::var("POLIS_API_COLLECTIVE_STATEMENT_READS")
         .ok()
