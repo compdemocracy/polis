@@ -246,7 +246,8 @@ const followOn = (nextComment: string) => ({
   nextComment,
   notifications: 'best_effort'
 })
-const receipt = { tid: 0, vote: -1, created: '1', replayed: false }
+const { WIRE_AGREE } = jest.requireActual('../../api/votes')
+const receipt = { tid: 0, vote: WIRE_AGREE, created: '1', replayed: false }
 test('a degraded vote reply fetches the next comment once instead of showing the end', async () => {
   await ready()
   vote.mockResolvedValueOnce({ currentPid: 0, vote: receipt, followOn: followOn('degraded') })
