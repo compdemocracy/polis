@@ -808,6 +808,7 @@ pub(crate) mod database {
             verifier: participant::Verifier::new(public_pem, "fixture", "fixture").unwrap(),
             admins,
             seeds: false,
+            email: None,
             reasons: Mutex::default(),
         }
     }
@@ -1052,7 +1053,9 @@ pub(crate) mod database {
             &rt,
             &fixture,
             &standard(100004, 3),
-            &comment(json!({"txt": "Generated seed with a vote", "is_seed": true, "vote": -1})),
+            &comment(
+                json!({"txt": "Generated seed with a vote", "is_seed": true, "vote": crate::votes::WIRE_AGREE}),
+            ),
         );
         assert_eq!(out.status, 200);
         assert_eq!(body_of(&out), r#"{"tid":3,"currentPid":3}"#);
@@ -1635,6 +1638,110 @@ pub(crate) mod database {
         );
         assert_eq!(out.status, 200);
         drop(fixture);
+        drop(rt);
+    }
+
+    /// A strict conversation's comment through the handler. With the
+    /// moderators' email switched off it is handed back to Node with nothing
+    /// written. With it on it is stored as Node stores it and answered with
+    /// Node's reply, no notification task is written (Node's strict branch),
+    /// the author's last interaction is updated, and exactly one email is
+    /// scheduled, which sends once to each moderator.
+    #[test]
+    fn a_strict_comment_with_the_email_switch_is_stored_and_emails_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct Counting(AtomicUsize);
+        impl email::Transport for Counting {
+            fn send<'a>(
+                &'a self,
+                _from: &'a str,
+                _message: &'a email::Message,
+            ) -> email::Sending<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+        let db = Database::new("strict_email");
+        let mut c = db.connect();
+        let rt = runtime();
+        c.batch_execute(
+            "UPDATE conversations SET strict_moderation = true WHERE zid = 1;
+             UPDATE participants SET last_interaction = 5, nsli = 3 WHERE uid = 3;",
+        )
+        .unwrap();
+        let body = comment(json!({"txt": "Generated strict emailed comment"}));
+        // Off: handed back, nothing written.
+        let off = setup(&db);
+        let before = snapshot(&mut c);
+        let out = send(&rt, &off, &member(), &body);
+        assert!(handed_back(&out), "{}", out.status);
+        let writer_off = off.app.post_comments.as_ref().unwrap();
+        assert_eq!(writer_off.counted("strict_moderation"), 1);
+        assert_eq!(snapshot(&mut c), before);
+        drop(off);
+        // On.
+        let transport = Arc::new(Counting(AtomicUsize::new(0)));
+        let mailer = email::Mailer::new(
+            email::Source::Fixed(Some(email::Pending {
+                count: 1,
+                zinvite: Some("2p027generated".into()),
+                moderators: vec![email::Moderator {
+                    hname: Some("Owner".into()),
+                    email: Some("owner@example.invalid".into()),
+                }],
+            })),
+            "Example <team@example.invalid>".into(),
+            transport.clone(),
+            Duration::from_secs(2),
+        );
+        let (writer, key) = writer(&db, vec![]);
+        let on = fixture_of(&db, writer.with_email(mailer.clone()), key);
+        let out = send(&rt, &on, &member(), &body);
+        assert_eq!(out.status, 200);
+        assert_eq!(body_of(&out), r#"{"tid":2,"currentPid":2}"#);
+        let row = c
+            .query_one(
+                "select pid, uid, txt, velocity, active, mod, anon, is_seed
+                 from comments where zid = 1 and tid = 2",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 2);
+        assert_eq!(row.get::<_, i32>(1), 3);
+        assert_eq!(row.get::<_, String>(2), "Generated strict emailed comment");
+        assert_eq!(row.get::<_, Option<f32>>(3), Some(1.0));
+        assert!(row.get::<_, bool>(4));
+        assert_eq!(row.get::<_, i32>(5), 0);
+        assert!(!row.get::<_, bool>(6));
+        assert!(!row.get::<_, bool>(7));
+        assert_eq!(count(&mut c, "select count(*) from notification_tasks"), 0);
+        let touched = c
+            .query_one(
+                "select last_interaction, nsli from participants where zid = 1 and uid = 3",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(touched.get::<_, i64>(0), 1700000000000);
+        assert_eq!(touched.get::<_, i16>(1), 0);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while transport.0.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the moderators' email was not sent");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        assert_eq!(mailer.counts.scheduled.load(Ordering::SeqCst), 1);
+        assert_eq!(mailer.counts.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(mailer.counts.dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+        let writer_on = on.app.post_comments.as_ref().unwrap();
+        assert_eq!(writer_on.counted("strict_moderation"), 0);
+        drop(on);
         drop(rt);
     }
 
