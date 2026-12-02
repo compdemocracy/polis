@@ -26,6 +26,22 @@
 //! returns the first one's job. An admission never lands in a chain that is
 //! not active: the chain record is locked `FOR SHARE` by the admission.
 //!
+//! **The row order, and a new seed when it parts from Python's.** The
+//! k-means starts from the order of its participants, which is the Python
+//! engine's matrix row order; that order depends on the engine's process
+//! history (a restart rebuilds the rows from the whole history in (tid, pid,
+//! created) order), so it cannot be read from the votes. A chain's seed
+//! takes its rows from the document's `in-conv` list, which the engine
+//! writes in its row order (`polis_pca_kmeans::seed`). Each PCA admission
+//! that continues a chain reads the chain's carried rows (the previous PCA
+//! result's order) and compares them with the new capture's `in-conv` list
+//! (`polis_pca_kmeans::carried_order_agrees`). When they no longer agree,
+//! the same transaction supersedes the chain, its state reason starting
+//! with [`ROW_ORDER_DIVERGED`] and naming the tick, and admits a new
+//! chain's first job from that capture's seed; the chains downstream follow
+//! the new PCA chain as they do any new one. The admission reports it
+//! (`Admitted::reseeded`).
+//!
 //! No vote is read here. The participation path stays clear: the capture
 //! and every other read are plain `SELECT`s (`ACCESS SHARE`) on the worker's
 //! own connection, each transaction bounded (statement 30 s, the capture's
@@ -42,6 +58,8 @@ use crate::math::canonical::canonical_json;
 use crate::math::capture::{self, CAPTURE_SCHEMA, Capture, CaptureError};
 use crate::math::sha256_hex;
 use anyhow::{Result, anyhow, bail, ensure};
+use polis_pca_kmeans::carried_order_agrees;
+use polis_pca_kmeans::state::read_pca;
 use polis_pca_kmeans::votes::StorageConvention;
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
@@ -181,7 +199,25 @@ pub struct Admitted {
     pub skipped_updates: i64,
     /// False when another admitter had admitted the same update first.
     pub new: bool,
+    /// Set when this admission superseded the chain it was to continue,
+    /// because the chain's row order and Python's had parted, and started a
+    /// new chain from this update's seed.
+    pub reseeded: Option<Reseeded>,
 }
+
+/// A chain superseded at a PCA admission because its row order parted from
+/// Python's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reseeded {
+    pub superseded_root_job_id: Uuid,
+    /// The superseded chain's state reason: [`ROW_ORDER_DIVERGED`], the
+    /// tick and where the two orders first part.
+    pub reason: String,
+}
+
+/// The start of the state reason of a chain superseded because its row
+/// order parted from Python's (a Python restart, or polls folded together).
+pub const ROW_ORDER_DIVERGED: &str = "row order diverged from python's";
 
 /// An update refused, stored on a chain record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,6 +408,7 @@ fn bounded(db: &mut Client) -> Result<postgres::Transaction<'_>> {
     Ok(tx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admitted(
     view: &due::View,
     a: store::Admitted,
@@ -380,6 +417,7 @@ fn admitted(
     capture_digest: String,
     body: &[u8],
     skipped_updates: i64,
+    reseeded: Option<Reseeded>,
 ) -> Outcome {
     Outcome::Admitted(Admitted {
         kind: view.kind,
@@ -394,6 +432,43 @@ fn admitted(
         manifest_digest: sha256_hex(body),
         skipped_updates,
         new: a.new,
+        reseeded,
+    })
+}
+
+/// What the admitting transaction reads of the chain's carried row order.
+enum Carried {
+    /// The previous PCA job's stored output's rows.
+    Rows(Vec<polis_pca_kmeans::Pid>),
+    /// The output is not a stored PCA form: there is no order to compare,
+    /// and the job's own read refuses it (`math_previous_unreadable`),
+    /// which stops the chain with that reason.
+    Unreadable,
+    /// The result is not the one the due query read: the chain moved.
+    Moved,
+}
+
+/// The row order the chain carries: the previous PCA job's stored output's
+/// rows, read in the admitting transaction.
+fn carried_rows(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    previous: &due::Previous,
+) -> Result<Carried> {
+    let Some(row) = tx.query_opt(
+        "SELECT output, output_sha256 FROM public.math_job_results WHERE env=$1 AND job_id=$2",
+        &[&env, &previous.job_id],
+    )?
+    else {
+        return Ok(Carried::Moved);
+    };
+    let (output, digest): (Vec<u8>, String) = (row.try_get(0)?, row.try_get(1)?);
+    if digest != previous.output_sha256 || sha256_hex(&output) != digest {
+        return Ok(Carried::Moved);
+    }
+    Ok(match read_pca(&output) {
+        Ok(pca) => Carried::Rows(pca.order.rows),
+        Err(_) => Carried::Unreadable,
     })
 }
 
@@ -484,6 +559,47 @@ fn admit_pca(
         if !still_due(due, tick) {
             return Ok(Outcome::Skipped(no_newer(tick)));
         }
+        // The chain continues only while Python's row order can still be
+        // the chain's; else it is superseded here and a new chain starts
+        // from this update's seed, in the same transaction.
+        let mut start = start.clone();
+        let mut reseeded = None;
+        if let Start::After(p) = &start {
+            let rows = match carried_rows(&mut tx, &settings.env, p)? {
+                Carried::Rows(rows) => Some(rows),
+                Carried::Unreadable => None,
+                Carried::Moved => {
+                    tx.rollback()?;
+                    return Ok(Outcome::Skipped(MOVED.into()));
+                }
+            };
+            if let Some(Err(why)) =
+                rows.map(|rows| carried_order_agrees(&rows, &capture.in_conv_order()))
+            {
+                let reason: String = format!("{ROW_ORDER_DIVERGED} at tick {tick}: {why}")
+                    .chars()
+                    .take(256)
+                    .collect();
+                let n = tx.execute(
+                    "UPDATE public.math_job_chains SET state = 'superseded', state_reason = $3, \
+                     updated_at = clock_timestamp() \
+                     WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+                     AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+                       WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $4)",
+                    &[&settings.env, &p.root_job_id, &reason, &p.job_id],
+                )?;
+                if n != 1 {
+                    tx.rollback()?;
+                    return Ok(Outcome::Skipped(MOVED.into()));
+                }
+                reseeded = Some(Reseeded {
+                    superseded_root_job_id: p.root_job_id,
+                    reason,
+                });
+                start = Start::Root;
+            }
+        }
+        let start = &start;
         let stored = capture.canonical_bytes();
         let capture_digest = sha256_hex(&stored);
         let previous = previous_ref(start);
@@ -544,6 +660,7 @@ fn admit_pca(
                     capture_digest,
                     &body,
                     skipped,
+                    reseeded,
                 ));
             }
             Ok(Admit::Stale(_)) => {
@@ -690,6 +807,7 @@ fn admit_downstream(
                     capture_digest.into(),
                     &body,
                     skipped,
+                    None,
                 ));
             }
             Ok(Admit::Stale(_)) => {

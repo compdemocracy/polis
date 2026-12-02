@@ -374,6 +374,22 @@ impl Capture {
         &self.in_conv
     }
 
+    /// The `in-conv` list in the order the document holds it (null is
+    /// empty): the Python engine writes it in its matrix's row order, so it
+    /// is that order restricted to the participants the k-means sees.
+    pub fn in_conv_order(&self) -> Vec<Pid> {
+        self.projection
+            .get("in-conv")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                    .map(Pid)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// One field of the projection as read, by its name in `FIELDS`. A field
     /// the document lacks reads as JSON null, except `pca`, which is always
     /// `{"center": ..., "comps": ...}` with each part null when absent (so a

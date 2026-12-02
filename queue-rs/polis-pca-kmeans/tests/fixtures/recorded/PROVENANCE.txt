@@ -88,3 +88,27 @@ Regenerate:
     --moderation "2:19,5;3:19;4:" --order production \
     --out vw-moderation-production.json
   ... --ticks 10 --order production --out vw-kswitch-production.json
+
+The restart recording (for queue-rs/tests/math_steps.rs, the re-seed
+rule's test): the same script, export, Python, packages, one BLAS thread
+and machine class, with --order production --restart-at 6. Before update
+6 it does what the production service does when it restarts
+(delphi/polismath/poller/service.py, load-or-init): the document the
+engine wrote at update 5 goes through the service's own encoding
+(json.dumps with polismath/utils/serialization.py's convert_numpy_types,
+as database/postgres.py's encode_math_blob) and back,
+Conversation.from_dict restores it, and update 6 folds the whole history
+up to its cut in (tid, pid, created) order. Updates 1 to 5 equal
+vw-kswitch-production.json's; from update 6 the engine's rows are in the
+rebuilt order and the smoother chooses k = 2 at updates 6 to 10, where
+the run without a restart chooses 3. Each update also records
+"document": the fields of the document the engine wrote (to_dict through
+the same encoding) that the math steps' capture reads, as plain JSON
+numbers; the file records "restart_at": 6. Recorded on delphi/polismath
+as of this folder's commit (its engine unchanged since the production-order
+recordings).
+  vw-restart-production.json: N = 10, no moderation, restart at update 6.
+Regenerate:
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+    --delphi delphi --votes-csv <the vw votes.csv> --ticks 10 \
+    --order production --restart-at 6 --out vw-restart-production.json

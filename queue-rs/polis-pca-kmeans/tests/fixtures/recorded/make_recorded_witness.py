@@ -54,6 +54,21 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
       columns) as 'rows' and 'cols', and the file records "order":
       "production". --order time (the default) is the replay every file
       recorded before this option was added used, unchanged.
+  ... --restart-at R : with --order production, the production service's
+      restart before update R (delphi/polismath/poller/service.py, load-or-
+      init): the document the engine wrote at update R - 1 goes through the
+      service's own encoding (database/postgres.py, encode_math_blob:
+      json.dumps with utils/serialization.py's convert_numpy_types) and
+      back, Conversation.from_dict restores it, and update R is the whole
+      history up to its cut in (tid, pid, created) order, as the service's
+      full-history read gives it (postgres.py, poll_votes(zid, None)). The
+      engine's warm state that from_dict does not restore (the per-k group
+      clusterings, the smoother, the in-conversation set and the row order)
+      starts again from what that read rebuilds. Every update also records
+      'document': the fields of the document the engine writes (to_dict,
+      through the same encoder) that the math steps' capture reads, as
+      plain JSON numbers, exactly as the service stores them; the file
+      records "restart_at": R.
   ... --pca-only --out <file.json> : per update only the PCA (center, comps,
       components in full, digests of the centre and projections, start vectors,
       row and column order), for the ordered-arithmetic comparison (run on the
@@ -61,6 +76,7 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
 """
 import argparse
 import contextlib
+import copy
 import hashlib
 import json
 import platform
@@ -184,6 +200,18 @@ def clusters(cs):
              'center': [bits(v) for v in c['center']]} for c in cs]
 
 
+# The fields of the engine's document the math steps' capture reads
+# (queue-rs/src/math/capture.rs, FIELDS) that a seed and the row order use.
+DOCUMENT_FIELDS = ('tids', 'in-conv', 'pca', 'base-clusters', 'group-clusters',
+                   'mod-out', 'meta-tids')
+
+
+def served_document(conv, encode):
+    """The document the service writes for this state (to_dict through the
+    service's encoder), read back as the database gives it."""
+    return json.loads(encode(copy.deepcopy(conv).to_dict()))
+
+
 def parse_moderation(spec):
     out = {}
     if not spec:
@@ -255,6 +283,15 @@ def run(a):
     from polismath.pca_kmeans_rep.clusters import calculate_silhouette_sklearn
     import polismath.pca_kmeans_rep.repness as rep
     import pandas
+    if a.restart_at:
+        if a.order != 'production':
+            sys.exit('--restart-at needs --order production')
+        # The service's encoder (database/postgres.py, encode_math_blob) is
+        # json.dumps with this default; that module needs a database driver.
+        from polismath.utils.serialization import convert_numpy_types
+
+        def encode_math_blob(data):
+            return json.dumps(data, default=convert_numpy_types)
 
     with open(a.votes_csv, 'rb') as fh:
         csv_sha = hashlib.sha256(fh.read()).hexdigest()
@@ -278,8 +315,17 @@ def run(a):
                 last = max(v['created'] for v in batch)
             else:
                 last = batch[-1]['created']
-            conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': last},
-                                     recompute=False)
+            if a.restart_at and i + 1 == a.restart_at:
+                # The service's load-or-init: restore the stored document,
+                # then rebuild the matrix from the whole history.
+                conv = Conversation.from_dict(served_document(conv, encode_math_blob))
+                full = sorted(votes[:cuts[i + 1]], key=lambda v: (v['tid'], v['pid'], v['created']))
+                conv = conv.update_votes({'votes': full,
+                                          'lastVoteTimestamp': max(v['created'] for v in full)},
+                                         recompute=False)
+            else:
+                conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': last},
+                                         recompute=False)
             given = moderation.get(i + 1, [])
             conv = conv.update_moderation({'mod_out_tids': given}, recompute=False)
             prev_pca = conv.pca
@@ -335,6 +381,10 @@ def run(a):
             if a.order == 'production':
                 tick['rows'] = [int(p) for p in conv.raw_rating_mat.index]
                 tick['cols'] = [int(c) for c in conv.raw_rating_mat.columns]
+            if a.restart_at:
+                written = served_document(conv, encode_math_blob)
+                tick['document'] = {k: written.get(k) for k in DOCUMENT_FIELDS}
+                tick['restarted'] = i + 1 == a.restart_at
             if recorder:
                 tick['kmeans_calls'] = recorder.calls
             if a.repness:
@@ -351,6 +401,8 @@ def run(a):
                'sklearn': sklearn.__version__, 'ticks': ticks}
         if a.order == 'production':
             doc['order'] = 'production'
+        if a.restart_at:
+            doc['restart_at'] = a.restart_at
         if a.repness:
             doc.update({'pandas': pandas.__version__, 'python': sys.version.split()[0],
                         'machine': platform.machine(), 'cuts': cuts[1:]})
@@ -370,6 +422,7 @@ def main():
     ap.add_argument('--repness', action='store_true')
     ap.add_argument('--cuts')
     ap.add_argument('--order', choices=['time', 'production'], default='time')
+    ap.add_argument('--restart-at', type=int, default=0)
     ap.add_argument('--out')
     run(ap.parse_args())
 

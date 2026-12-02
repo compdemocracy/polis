@@ -67,7 +67,9 @@ use polis_pca_kmeans::repness::{repness, unfold_groups};
 use polis_pca_kmeans::state::{
     PcaOutput, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
 };
-use polis_pca_kmeans::{Pid, Seed, Tid, fold, pca, project, seed_from_document};
+use polis_pca_kmeans::{
+    Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
+};
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -289,6 +291,9 @@ struct Bound {
     manifest_sha256: String,
     skipped_updates: i64,
     moderated_out: BTreeSet<Tid>,
+    /// The capture's `in-conv` list: Python's row order restricted to the
+    /// participants its k-means saw at this update.
+    python_in_conv: Vec<Pid>,
     votes: VotesRead,
     start: Start,
     upstream: Option<Got>,
@@ -459,6 +464,7 @@ impl MathStep {
             manifest_sha256: sha256_hex(&job.manifest),
             skipped_updates: m.skipped_updates,
             moderated_out: capture.moderated_out().clone(),
+            python_in_conv: capture.in_conv_order(),
             votes,
             start,
             upstream,
@@ -516,13 +522,28 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_pca(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
-                    Start::Seed(_, seed) => seed.pca,
+                    Start::Seed(_, seed) => {
+                        // The seed's rows are Python's in-conv list; the
+                        // first fold takes the whole read order when the
+                        // list follows it (polis_pca_kmeans::seed).
+                        let mut first = seed.pca;
+                        first.order.rows = first_fold_rows(&first.order.rows, votes);
+                        first
+                    }
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
                 let this = pca(&matrix, &previous.pca.comps);
                 facts["rows"] = json!(matrix.n_rows());
                 facts["comments"] = json!(matrix.n_cols());
+                // Whether the k-means of this update takes its participants
+                // in Python's order (the comparison reads it: an update whose
+                // order differs is not held to Python's k and groups).
+                facts["row_order"] = json!(if row_order_agrees(matrix.rows(), &b.python_in_conv) {
+                    "agrees"
+                } else {
+                    "differs"
+                });
                 write_pca(&PcaOutput {
                     pca: this,
                     order: matrix.into_order(),

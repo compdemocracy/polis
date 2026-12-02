@@ -37,7 +37,7 @@ fn document() -> Value {
 #[test]
 fn the_seed_restores_every_centre_and_keeps_the_components_as_stored() {
     let seed = seed_from_document(&document()).unwrap();
-    assert_eq!(seed.pca.order.rows, Vec::<Pid>::new());
+    assert_eq!(seed.pca.order.rows, vec![Pid(1), Pid(2), Pid(3)]);
     assert_eq!(seed.pca.order.cols, vec![Tid(5), Tid(7)]);
     assert_eq!(seed.pca.pca.center, vec![0.75, -0.25]);
     assert_eq!(seed.pca.pca.comps, vec![vec![0.6, 0.8], vec![0.8, -0.6]]);
@@ -251,4 +251,77 @@ fn a_document_as_jsonb_returns_it_gives_the_same_next_update() {
     );
     // The next update is the same to the bit.
     assert_eq!(next_update(&as_jsonb), next_update(&as_written));
+}
+
+#[test]
+fn the_seeds_rows_are_the_in_conv_list_in_the_order_python_wrote_it() {
+    let mut doc = document();
+    doc["in-conv"] = json!([3, 1, 2]);
+    let seed = seed_from_document(&doc).unwrap();
+    assert_eq!(seed.pca.order.rows, vec![Pid(3), Pid(1), Pid(2)]);
+    // The first fold appends the participants outside in-conv after them.
+    let vote = |p, t| Vote {
+        pid: Pid(p),
+        tid: Tid(t),
+        choice: VoteChoice::Agree,
+        created: 1,
+    };
+    let votes = [vote(9, 5), vote(1, 5), vote(2, 7), vote(3, 7)];
+    let m = fold(&seed.pca.order, &votes, &BTreeSet::new());
+    assert_eq!(m.rows(), &[Pid(3), Pid(1), Pid(2), Pid(9)]);
+    assert!(row_order_agrees(m.rows(), &[Pid(3), Pid(1), Pid(2)]));
+}
+
+#[test]
+fn the_first_fold_takes_the_read_order_whole_when_the_list_follows_it() {
+    let vote = |p| Vote {
+        pid: Pid(p),
+        tid: Tid(5),
+        choice: VoteChoice::Agree,
+        created: 1,
+    };
+    let votes: Vec<Vote> = [4, 9, 1, 4, 7].into_iter().map(vote).collect();
+    let p = |v: &[i32]| v.iter().copied().map(Pid).collect::<Vec<_>>();
+    // The list follows the read order: the fold reads every row in it.
+    assert_eq!(first_fold_rows(&p(&[4, 1, 7]), &votes), Vec::<Pid>::new());
+    assert_eq!(first_fold_rows(&[], &votes), Vec::<Pid>::new());
+    // Another order: the listed participants first.
+    assert_eq!(first_fold_rows(&p(&[1, 4, 7]), &votes), p(&[1, 4, 7]));
+}
+
+#[test]
+fn an_in_conv_list_that_names_a_participant_twice_is_refused() {
+    let mut doc = document();
+    doc["in-conv"] = json!([1, 2, 1, 3]);
+    assert!(seed_from_document(&doc).is_err());
+}
+
+#[test]
+fn a_carried_order_agrees_with_pythons_list_only_while_python_appends() {
+    let p = |v: &[i32]| v.iter().copied().map(Pid).collect::<Vec<_>>();
+    let carried = p(&[11, 21, 6, 8, 22, 2]);
+    // The same order, some participants not in in-conv, new ones after.
+    assert_eq!(
+        carried_order_agrees(&carried, &p(&[11, 6, 22, 2, 40, 31])),
+        Ok(())
+    );
+    assert_eq!(carried_order_agrees(&carried, &[]), Ok(()));
+    assert_eq!(carried_order_agrees(&[], &p(&[5, 1])), Ok(()));
+    // A restart rebuilds the rows from the whole history: another order.
+    let e = carried_order_agrees(&carried, &p(&[2, 6, 8, 11, 21, 22])).unwrap_err();
+    assert!(e.contains("participant 6 comes after 2"), "{e}");
+    // A participant the chain holds after one it does not hold yet.
+    let e = carried_order_agrees(&carried, &p(&[11, 40, 21])).unwrap_err();
+    assert!(e.contains("participant 21 follows 40"), "{e}");
+}
+
+#[test]
+fn a_folds_rows_agree_with_pythons_list_only_when_restricted_they_are_it() {
+    let p = |v: &[i32]| v.iter().copied().map(Pid).collect::<Vec<_>>();
+    let rows = p(&[4, 9, 1, 7]);
+    assert!(row_order_agrees(&rows, &p(&[4, 1, 7])));
+    assert!(row_order_agrees(&rows, &[]));
+    assert!(!row_order_agrees(&rows, &p(&[1, 4, 7])));
+    // A listed participant the rows do not hold.
+    assert!(!row_order_agrees(&rows, &p(&[4, 1, 7, 8])));
 }

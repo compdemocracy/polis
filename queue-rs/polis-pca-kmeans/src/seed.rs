@@ -14,7 +14,12 @@
 //!   axis and comes back through [`crate::axis::restore_axis`]; the
 //!   components are written as computed and are taken as stored, never
 //!   flipped (they are the next PCA's start vectors).
-//! - `in-conv`: the in-conversation set.
+//! - `in-conv`: the in-conversation set, and the row order. The Python
+//!   engine writes this list in its matrix's row order (`to_dict` builds
+//!   it from `user-vote-counts`, which runs over the rating matrix's rows),
+//!   and the k-means takes its participants in that order (`_compute_clusters`:
+//!   the projections' order, which is the matrix's, restricted to in-conv), so
+//!   it is the order that decides how the k-means starts.
 //! - `base-clusters`: the folded form (`id`, `members`, `x`, `y`,
 //!   `count`), each centre `[x, y]` back through the same function.
 //! - `group-clusters`: the chosen groups, members as base cluster ids
@@ -27,10 +32,25 @@
 //! own comment calls that an open question). The group centres here are the
 //! next update's start, so they go on the axis they are computed on.
 //!
+//! **The row order.** The seed's rows are the `in-conv` list, in the
+//! order the document wrote it: the Python engine's row order restricted to
+//! the participants the k-means sees, so the chain's k-means starts as the
+//! engine's does. The participants outside `in-conv` are not in the
+//! document in any order. The first fold takes its rows from
+//! [`first_fold_rows`]: when the list is the order the votes are read in
+//! (restricted to it), the engine's rows are taken to be that read order
+//! whole, which is exactly what it rebuilds after a restart (every
+//! participant in first appearance in the whole history read in (tid, pid,
+//! created) order); otherwise the listed participants come first and the
+//! fold appends the others after them, in the order the votes are read. An
+//! unlisted participant's place moves only the order of the PCA's sums
+//! (within the tolerance) until it joins `in-conv`; if the guess was wrong,
+//! the engine's order and the chain's then disagree, which
+//! [`carried_order_agrees`] sees at the next admission (the chain is then
+//! seeded again).
+//!
 //! **What the document does not hold, and what the seed takes instead.**
-//! The fold's row order: the seed's row order is empty, and the first fold
-//! appends participants in the order the votes are read, as the Python
-//! engine's matrix is rebuilt after a restart. The groupings for the k not
+//! The groupings for the k not
 //! chosen: absent, so those k start cold. The smoother's counter and its
 //! last best k: the seed takes the chosen k as both the last best and the
 //! choice, seen once (`last_k` and `smoothed_k` the chosen k,
@@ -78,7 +98,7 @@ use crate::smoother::SmootherState;
 use crate::state::{
     PcaOutput, StateError, cold_kmeans, read_kmeans, read_pca, write_kmeans, write_pca,
 };
-use crate::{Order, Pca, Pid, Tid};
+use crate::{Order, Pca, Pid, Tid, Vote};
 
 /// A chain's starting state: what the PCA chain's first step and the
 /// k-means chain's first step read as their previous output.
@@ -227,10 +247,14 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
         }
     };
 
-    let in_conv: BTreeSet<Pid> = list(required(doc, "in-conv")?, "in-conv")?
+    let in_conv_rows: Vec<Pid> = list(required(doc, "in-conv")?, "in-conv")?
         .iter()
         .map(|v| int32(v, "in-conv").map(Pid))
         .collect::<Seeded<_>>()?;
+    let in_conv: BTreeSet<Pid> = in_conv_rows.iter().copied().collect();
+    if in_conv.len() != in_conv_rows.len() {
+        return refuse("in-conv names a participant twice");
+    }
 
     let base_clusters = base_clusters(optional(doc, "base-clusters"))?;
     let base_ids: BTreeSet<ClusterId> = base_clusters.iter().map(|c| c.id).collect();
@@ -264,7 +288,7 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
         pca: PcaOutput {
             pca,
             order: Order {
-                rows: Vec::new(),
+                rows: in_conv_rows,
                 cols: tids,
             },
         },
@@ -273,6 +297,79 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
     // The seed keeps every rule of the stored form, so a job can store it.
     seed.to_bytes().map_err(|e| SeedError(e.to_string()))?;
     Ok(seed)
+}
+
+/// Whether a chain's carried row order can still be the Python engine's,
+/// given the `in-conv` list of the engine's next document (its row order
+/// restricted to in-conv; see the module's notes).
+///
+/// While the engine runs, an update keeps its rows and appends the new
+/// participants after them; so its list, read against the chain's carried
+/// rows, must name the participants the chain already holds in the chain's
+/// order, and every one of them before any participant the chain does not
+/// hold yet. A list that breaks either rule is an order the chain cannot
+/// reach by folding: the engine rebuilt its rows (a restart rebuilds them
+/// from the whole history, `delphi/polismath/poller/service.py`, load-or-
+/// init), or it folded two polls at once, or the chain passed over an
+/// update. The error says where the two first part.
+pub fn carried_order_agrees(carried: &[Pid], python_in_conv: &[Pid]) -> Result<(), String> {
+    let at: BTreeMap<Pid, usize> = carried.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+    let mut last: Option<(Pid, usize)> = None;
+    let mut first_new: Option<Pid> = None;
+    for &p in python_in_conv {
+        match at.get(&p) {
+            None => {
+                first_new.get_or_insert(p);
+            }
+            Some(&i) => {
+                if let Some(n) = first_new {
+                    return Err(format!(
+                        "participant {} follows {}, whom the chain does not hold yet",
+                        p.0, n.0
+                    ));
+                }
+                if let Some((q, j)) = last
+                    && j > i
+                {
+                    return Err(format!(
+                        "participant {} comes after {} in python's list and before it in the chain's rows",
+                        p.0, q.0
+                    ));
+                }
+                last = Some((p, i));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rows a chain's first fold starts from, given the seed's rows (the
+/// document's `in-conv` list) and the update's votes in the order they are
+/// read: none (the fold then takes every participant in the read order)
+/// when the list is that read order restricted to it, as after the
+/// engine rebuilt its rows; else the list itself. See the module's notes.
+pub fn first_fold_rows(listed: &[Pid], votes: &[Vote]) -> Vec<Pid> {
+    let mut seen = BTreeSet::new();
+    let read: Vec<Pid> = votes
+        .iter()
+        .filter(|v| seen.insert(v.pid))
+        .map(|v| v.pid)
+        .collect();
+    if row_order_agrees(&read, listed) {
+        Vec::new()
+    } else {
+        listed.to_vec()
+    }
+}
+
+/// Whether a fold's rows, restricted to the participants of the engine's
+/// `in-conv` list for the same update, are that list exactly: the k-means
+/// then takes its participants in the engine's order.
+pub fn row_order_agrees(rows: &[Pid], python_in_conv: &[Pid]) -> bool {
+    let listed: BTreeSet<Pid> = python_in_conv.iter().copied().collect();
+    rows.iter()
+        .filter(|p| listed.contains(p))
+        .eq(python_in_conv.iter())
 }
 
 /// The folded base clusters (`id`, `members`, `x`, `y`, `count`, one
