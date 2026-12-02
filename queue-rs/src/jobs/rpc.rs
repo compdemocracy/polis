@@ -201,7 +201,17 @@ impl Rpc {
 
     /// Call one `/2` RPC. Arguments are JSON values bound by `signature_v2`.
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Completion> {
-        let casts = signature_v2(name)?;
+        self.call_typed(name, signature_v2(name)?, args)
+    }
+
+    /// `call` with an explicit argument list, for an overload whose name
+    /// `signature_v2` already gives to another arity (the seven-argument
+    /// `pq_claim`, `crate::PQ_CLAIM_KINDS`).
+    pub fn call_typed(&mut self, name: &str, casts: &[&str], args: &[Value]) -> Result<Completion> {
+        ensure!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "queue_rpc_name"
+        );
         ensure!(casts.len() == args.len(), "queue_rpc_arity");
         ensure!(
             args.first().and_then(Value::as_str) == Some(self.env.as_str()),
