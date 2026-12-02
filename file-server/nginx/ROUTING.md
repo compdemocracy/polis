@@ -103,6 +103,38 @@ request, query string and Referer included), and nginx's error log, whose
 lines print the whole request line and Referer of a request that failed at
 an upstream.
 
+## The shared bound in front of polis-api
+
+polis-api runs in one container with half a CPU (`docker-compose.yml`,
+`cpus: 0.5`). A flood of any route it serves spends that quota, and every
+other request then waits for the next quota period (100 ms), the
+participation reads included. So every Rust route but the participation
+routes (votes, comments and the next comment: `votesRead`, `comments`,
+`nextComment`, `postVotes`, `postComments`) counts against one rate zone
+for the box, `polis_api_others` (`rust-api/others-rate.conf.template`): 100
+requests a second for all of them together, and 100 more at once (`burst=100
+nodelay` in each of their locations). The key is a constant, so the zone has
+one state whoever asks.
+
+A request over the bound never reaches polis-api. nginx answers it 503, and
+the location's own `error_page` decides what the client sees: most locations
+already hand polis-api's 503 to Node, so Node answers, as it did before the
+route was selected; the topic map answers its own busy 503 (it also keeps its
+own zone of 200 a second); `owner-conversations` and `delphiEntitlements`,
+which hand no 503 to Node, answer nginx's 503. A non-GET request a location
+hands to Node before proxying (the 418 hand-over) is not counted: the limit
+runs after it. Refusals are logged at `info`, below the error log's level,
+whose lines name the peer address.
+
+The participation routes' locations carry no limit, and the zone is rendered
+only when at least one bounded route is selected, so a selection of
+participation routes or shadows alone renders exactly as before. Production
+traffic is far below the bound (the whole site is a few requests a second).
+The conformance harness (`queue-rs/polis-api/conformance/nginx-routing.sh`,
+its last block) checks where the bound is rendered and that a burst over it at
+`pca2` goes to Node while the same burst at the next comment stays on
+polis-api.
+
 ## The vote shadow (`votesShadow`)
 
 `votesShadow` in `RUST_API_ROUTES` selects no Rust route. `POST

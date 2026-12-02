@@ -1904,7 +1904,8 @@ for routes in pca2,votesShadow,commentsShadow commentsShadow,votesShadow,pca2 'p
   for format in polis_shadow_edge polis_shadow_mirror polis_shadow_access; do
     [[ $(grep -c "^log_format $format " <<<"$shadow_conf") == 1 ]] || fail "$routes: log format $format not rendered once"
   done
-  [[ $(grep -c '^limit_req_zone ' <<<"$shadow_conf") == 1 ]] || fail "$routes: not exactly one rate zone"
+  # The shadow zones only: pca2 brings the shared bound's zone, checked at the end.
+  [[ $(grep -c '^limit_req_zone $polis_shadow_name ' <<<"$shadow_conf") == 1 ]] || fail "$routes: not exactly one rate zone"
   [[ $(grep -c 'polis_shadow_copyable {$' <<<"$shadow_conf") == 1 ]] || fail "$routes: the map of copied requests is not rendered once"
   [[ $(sed -n '/^map .* \$polis_shadow_copyable {$/,/^}$/p' <<<"$shadow_conf") == "$copyable" ]] || fail "$routes: the map of copied requests differs from the vote shadow's"
   ! grep -q 'limit_' <<<"$(block '= \/_polis_shadow\/votesShadow')" || fail "$routes: the vote copy has a rate"
@@ -2136,7 +2137,7 @@ for routes in "$all" 'nextCommentShadow commentsReadShadow votesReadShadow comme
   done
   [[ $(grep -c 'polis_shadow_copyable {$' <<<"$conf") == 1 && $(grep -c 'polis_shadow_read_copyable {$' <<<"$conf") == 1 ]] \
     || fail "$routes: a map of copied requests is not rendered once"
-  [[ $(grep -c '^limit_req_zone ' <<<"$conf") == 4 ]] || fail "$routes: not one rate zone for each shadow with a rate"
+  [[ $(grep -c '^limit_req_zone $polis_shadow_name ' <<<"$conf") == 4 ]] || fail "$routes: not one rate zone for each shadow with a rate"
   [[ $(grep -v '^[[:space:]]*#' <<<"$conf" | grep -c 'polis-api-shadow:5101') == 2 ]] || fail "$routes: not one write target line for each write shadow"
   [[ $(grep -v '^[[:space:]]*#' <<<"$conf" | grep -c 'polis-api-shadow-reads:5102') == 3 ]] || fail "$routes: not one read target line for each read shadow"
   expect '/api/v3/math/pca2?conversation_id=x' rust "$routes: pca2 beside every shadow"
@@ -2435,3 +2436,42 @@ for routes in '' pca2,conversationPage,votesRead,comments,nextComment; do
   python3 "$root/file-server/nginx/test-access-log.py" "$p"
 done
 echo "ok access line: no query string and no Referer query string or fragment, with nothing selected and with read routes selected"
+
+# The bound every Rust route but votes, comments and the next comment shares
+# (file-server/nginx/rust-api/others-rate.conf.template): never rendered with
+# the participation routes or the shadows alone; rendered once beside them
+# with any other route; in every other route's location and in no
+# participation location; and a burst over it at one route is answered by
+# Node, never by polis-api.
+docker rm -f "$p-node" "$p-rust" >/dev/null
+stub "$p-node" server 5000 200 node
+stub "$p-rust" polis-api 5100 200 rust
+for routes in votesRead,comments,nextComment postVotes,postComments \
+  votesShadow,commentsShadow,votesReadShadow,commentsReadShadow,nextCommentShadow; do
+  start "$routes"
+  ! included | grep -q 'polis_api_others' || fail "$routes: the shared bound rendered with participation routes alone"
+done
+start pca2,delphiTopicMap,conversationStats,votesRead,comments,nextComment
+conf=$(included)
+[[ $(grep -cxF -- 'limit_req_zone polis_api_others zone=polis_api_others:1m rate=100r/s;' <<<"$conf") == 1 ]] \
+  || fail "shared bound: its zone is not rendered once at 100 a second"
+for path in '= \/api\/v3\/math\/pca2' '= \/api\/v3\/delphi\/topicMap' '= \/api\/v3\/conversationStats'; do
+  grep -qxF -- '    limit_req zone=polis_api_others burst=100 nodelay;' <<<"$(block "$path")" || fail "shared bound: missing in $path"
+done
+for path in '= \/api\/v3\/votes' '= \/api\/v3\/votes\/me' '= \/api\/v3\/comments' '= \/api\/v3\/nextComment'; do
+  [[ -n $(block "$path") ]] || fail "shared bound: $path not rendered"
+  ! grep -q 'limit_' <<<"$(block "$path")" || fail "shared bound: a limit on the participation location $path"
+done
+expect '/api/v3/math/pca2?conversation_id=x' rust "shared bound: pca2 under the bound"
+expect '/api/v3/nextComment?conversation_id=x' rust "shared bound: the next comment"
+# 300 requests at once, 16 at a time: the first 100 at least are polis-api's
+# (the burst), and whatever exceeds the bound is Node's, as polis-api's own
+# 503 would be. Nothing else answers.
+answers=$(docker exec "$p-proxy" sh -c 'seq 300 | xargs -P 16 -n 1 sh -c "wget -qO- \"http://127.0.0.1/api/v3/math/pca2?conversation_id=x\"" _' | sort | uniq -c)
+rust=$(awk '$2 == "rust" { print $1 }' <<<"$answers"); node=$(awk '$2 == "node" { print $1 }' <<<"$answers")
+[[ ${rust:-0} -ge 100 && ${node:-0} -ge 1 && $(( ${rust:-0} + ${node:-0} )) == 300 ]] \
+  || fail "shared bound: a burst of 300 at pca2 answered: $answers"
+# The participation routes carry no bound: the same burst at the next comment is polis-api's.
+answers=$(docker exec "$p-proxy" sh -c 'seq 300 | xargs -P 16 -n 1 sh -c "wget -qO- \"http://127.0.0.1/api/v3/nextComment?conversation_id=x\"" _' | sort | uniq -c)
+[[ $(awk '$2 == "rust" { print $1 }' <<<"$answers") == 300 ]] || fail "shared bound: a burst at the next comment answered: $answers"
+echo "ok shared bound: absent with participation routes or shadows alone; one zone at 100 a second; in every other route's location and no participation location; a burst over it at pca2 goes to Node; the next comment unbounded"
