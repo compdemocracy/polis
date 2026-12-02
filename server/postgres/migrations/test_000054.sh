@@ -192,7 +192,7 @@ narrative_credentials.created_at timestamptz NO
 narrative_credentials.status_at timestamptz NO" ] || { echo "$COLS"; fail "the tables' columns"; }
 [ "$(scalar t "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('narrative_credentials','narrative_credential_events') AND udt_name='bytea'")" = 1 ] \
   || fail "a bytea column other than sealed"
-[ "$(scalar t "SELECT string_agg(conrelid::regclass::text||' '||confrelid::regclass::text||' '||confdeltype,',' ORDER BY conrelid::regclass::text) FROM pg_constraint WHERE contype='f' AND conrelid IN ('public.narrative_credentials'::regclass,'public.narrative_credential_events'::regclass)")" \
+[ "$(scalar t "SELECT string_agg(conrelid::regclass::text||' '||confrelid::regclass::text||' '||confdeltype::text,',' ORDER BY conrelid::regclass::text) FROM pg_constraint WHERE contype='f' AND conrelid IN ('public.narrative_credentials'::regclass,'public.narrative_credential_events'::regclass)")" \
   = "narrative_credential_events users n,narrative_credentials users c" ] || fail "the foreign keys: a key's owner cascades, an event's account is set null, nothing references the keys"
 [ "$(scalar t "SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgrelid IN ('public.narrative_credentials'::regclass,'public.narrative_credential_events'::regclass)")/$(scalar t "SELECT count(*) FROM pg_rewrite WHERE ev_class IN ('public.narrative_credentials'::regclass,'public.narrative_credential_events'::regclass)")" = 0/0 ] \
   || fail "a trigger or a rule on the new tables"
