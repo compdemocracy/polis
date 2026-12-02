@@ -143,7 +143,12 @@ fn every_float_returns_to_the_bit() {
     assert_eq!(bits(&back), bits(&p));
     assert_eq!(back.order, p.order);
 
+    // A silhouette only for a k that was grouped, and a base member only
+    // from the in-conversation set (the form's rules).
     let mut k = cold_kmeans();
+    k.state.group_clusterings.insert(2, Vec::new());
+    k.state.group_clusterings.insert(3, Vec::new());
+    k.state.in_conv.insert(Pid(1));
     k.silhouettes.insert(2, f64::NAN);
     k.silhouettes.insert(3, -0.0);
     k.state.base_clusters.push(Cluster {
@@ -288,4 +293,44 @@ fn a_carried_output_with_no_projections_round_trips() {
         read_pca(&write_pca(&PcaOutput::cold()).unwrap()).unwrap(),
         PcaOutput::cold()
     );
+}
+
+/// A k-means output that breaks a rule is refused when written, and its
+/// bytes, made without the check, are refused when read.
+fn refused_both_ways(bad: &KmeansOutput, says: &str) {
+    assert!(
+        matches!(write_kmeans(bad), Err(StateError::Malformed(e)) if e.contains(says)),
+        "write: {says}"
+    );
+    let bytes = kmeans_bytes(bad).unwrap();
+    assert!(
+        matches!(read_kmeans(&bytes), Err(StateError::Malformed(e)) if e.contains(says)),
+        "read: {says}"
+    );
+}
+
+#[test]
+fn a_chosen_k_that_is_not_the_smoothers_is_refused() {
+    let (_, k) = &chain()[1];
+    let chosen = k.chosen_k.expect("the chain chooses a k");
+    let mut bad = k.clone();
+    bad.state.smoother.smoothed_k = Some(chosen + 1);
+    refused_both_ways(&bad, "smoother's k");
+}
+
+#[test]
+fn a_silhouette_for_a_k_with_no_grouping_is_refused() {
+    let (_, k) = &chain()[1];
+    let mut bad = k.clone();
+    bad.silhouettes.insert(9, 0.5);
+    refused_both_ways(&bad, "silhouette for k 9");
+}
+
+#[test]
+fn a_base_member_outside_the_conversation_is_refused() {
+    let (_, k) = &chain()[1];
+    let mut bad = k.clone();
+    let member = bad.state.base_clusters[0].members[0];
+    bad.state.in_conv.remove(&member);
+    refused_both_ways(&bad, "not in the conversation");
 }

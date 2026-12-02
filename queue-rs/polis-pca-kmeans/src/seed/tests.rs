@@ -4,6 +4,8 @@ use serde_json::json;
 
 use super::*;
 use crate::axis::emit_axis;
+use crate::kmeans::{KmeansInput, kmeans_update, vote_counts_before_moderation};
+use crate::{Vote, VoteChoice, fold, pca, project};
 
 /// A served document of a small conversation, written by hand in the
 /// Python engine's shape: two comments, three participants in two base
@@ -126,4 +128,105 @@ fn a_document_that_cannot_seed_is_refused_never_guessed() {
     assert!(refused(|d| d["group-clusters"][0]["center"] = json!([1.0])).contains("two numbers"));
     assert!(refused(|d| d["group-clusters"][0]["id"] = json!(3)).contains("ascending"));
     assert!(refused(|d| d["tids"] = json!(["5", 7])).contains("tids"));
+}
+
+#[test]
+fn a_grouping_that_lost_a_group_seeds_the_k_its_ids_show() {
+    // The engine dropped group 1 of a k = 3 grouping: ids [0, 2].
+    let mut doc = document();
+    doc["group-clusters"][1]["id"] = json!(2);
+    let seed = seed_from_document(&doc).unwrap();
+    assert_eq!(seed.kmeans.chosen_k, Some(3));
+    let s = &seed.kmeans.state;
+    assert_eq!(
+        s.group_clusterings.keys().copied().collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert_eq!(
+        s.group_clusterings[&3]
+            .iter()
+            .map(|g| g.id)
+            .collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    assert_eq!(seed.kmeans.group_clusters, s.group_clusterings[&3]);
+    assert_eq!(
+        s.smoother,
+        SmootherState {
+            last_k: Some(3),
+            last_k_count: 1,
+            smoothed_k: Some(3)
+        }
+    );
+}
+
+/// `document()` with one value the Python engine writes in exponent
+/// notation (`-1e-05`).
+fn written() -> Value {
+    let mut doc = document();
+    doc["pca"]["center"][0] = json!(emit_axis(1e-5));
+    doc
+}
+
+/// `written()` as Postgres gives back a jsonb column: the keys reordered
+/// (shorter keys first), the exponent written out, and the served -0.0 of
+/// base cluster 4 and group 1 written as 0.0 (jsonb keeps no negative zero).
+const WRITTEN_AS_JSONB: &str = r#"{"n": 3, "pca": {"comps": [[0.6, 0.8], [0.8, -0.6]], "center": [-0.00001, 0.25], "comment-projection": [[1.0, 2.0], [3.0, 4.0]]}, "tids": [5, 7], "in-conv": [1, 2, 3], "base-clusters": {"x": [-1.5, 2.0], "y": [-0.5, 0.0], "id": [0, 4], "count": [2, 1], "members": [[2, 1], [3]]}, "group-clusters": [{"id": 0, "center": [-1.5, -0.5], "members": [0]}, {"id": 1, "center": [2.0, 0.0], "members": [4]}]}"#;
+
+/// The next update from a seed, on twelve participants' votes on the two
+/// comments: the stored bytes of the PCA and k-means outputs.
+fn next_update(seed: &Seed) -> (Vec<u8>, Vec<u8>) {
+    let choices = [VoteChoice::Agree, VoteChoice::Disagree, VoteChoice::Pass];
+    let mut votes = Vec::new();
+    for p in 1..=12 {
+        for (i, tid) in [5, 7].into_iter().enumerate() {
+            votes.push(Vote {
+                pid: Pid(p),
+                tid: Tid(tid),
+                choice: choices[((p as usize) * (i + 1)) % 3],
+                created: i64::from(p) * 2 + i as i64,
+            });
+        }
+    }
+    let matrix = fold(&seed.pca.order, &votes, &BTreeSet::new());
+    let this = pca(&matrix, &seed.pca.pca.comps);
+    let proj: Vec<(Pid, [f64; 2])> = matrix
+        .rows()
+        .iter()
+        .copied()
+        .zip(project(&matrix, &this))
+        .collect();
+    let counts = vote_counts_before_moderation(matrix.rows(), &votes);
+    let k = kmeans_update(
+        &KmeansInput {
+            proj: &proj,
+            vote_counts: &counts,
+            n_comments: matrix.n_cols(),
+        },
+        &seed.kmeans.state,
+    );
+    let p = PcaOutput {
+        pca: this,
+        order: matrix.into_order(),
+    };
+    (write_pca(&p).unwrap(), write_kmeans(&k).unwrap())
+}
+
+#[test]
+fn a_document_as_jsonb_returns_it_gives_the_same_next_update() {
+    let as_written = seed_from_document(&written()).unwrap();
+    let as_jsonb = seed_from_document(&serde_json::from_str(WRITTEN_AS_JSONB).unwrap()).unwrap();
+    // Equal by value, and not in their bits: the sign of a zero centre.
+    assert_eq!(as_jsonb, as_written);
+    assert_ne!(as_jsonb.to_bytes().unwrap(), as_written.to_bytes().unwrap());
+    assert_eq!(
+        as_written.kmeans.state.base_clusters[1].center[1].to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        as_jsonb.kmeans.state.base_clusters[1].center[1].to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    // The next update is the same to the bit.
+    assert_eq!(next_update(&as_jsonb), next_update(&as_written));
 }

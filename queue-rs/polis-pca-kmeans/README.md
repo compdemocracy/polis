@@ -112,6 +112,12 @@ refuses the same values, so nothing it writes is refused on reading.
   (rows and columns in matrix order, clusters by id, members as k-means
   gave them, k ascending). No map whose key order a library chooses, so the
   bytes do not depend on serde_json's features.
+- **Kept as bytes, never as jsonb.** A job keeps the bytes `write_*`
+  gives as `bytea` or `text` and digests exactly those. A `jsonb` column
+  would reorder the keys (shorter keys first, so `step` before `schema`)
+  and the bytes read back would no longer be the ones whose digest names
+  the state; a reader outside Rust or Python would also lose the integers
+  above 2^53 that the floats are written as.
 - **Exact floats.** Every float is the unsigned 64-bit integer of its
   IEEE-754 bits (`f64::to_bits`), read back with `f64::from_bits`; the
   sign of zero, subnormals and a NaN silhouette come back to the bit.
@@ -149,6 +155,14 @@ output.
   takes the chosen k as the last best k and the choice, seen once, so the
   stored choice is held unless the smoother's own rule moves it); the
   silhouettes (none).
+- **The chosen k.** The document records no k, and the engine drops a group
+  that ends an update with no members, so a grouping can hold fewer groups
+  than its k. Ids start at 0 and are kept warm, so the seed takes k as the
+  larger of the number of groups and the highest group id plus one (groups
+  [0, 2] seed k = 3). A dropped highest id cannot be seen: the chosen k and
+  the chosen groups are not certifiable for 4 updates (`GROUP_K_BUFFER`)
+  after a seed, nor after the Python engine restarts (its `from_dict`
+  restores no smoother and no groupings).
 - **Checked against the recordings** (`tests/seed_witness.rs`):
   `a_seed_from_a_stored_document_puts_a_known_agree_on_pythons_side`
   reads the public vw conversation's stored document
@@ -165,8 +179,12 @@ output.
   four recordings); what
   the document does not hold is printed, not asserted.
 - **Read from jsonb.** A job reads the document from `math_main.data`
-  (jsonb), which gives back the decimal text the Python engine wrote, so
-  every number is exact, except that jsonb keeps no negative zero.
+  (jsonb), which gives back decimal text that reads back to the float the
+  Python engine wrote (keys reordered, `1e-05` written `0.00001`), so
+  every number is exact, except that jsonb keeps no negative zero. No later
+  arithmetic changes (a seed test reads a document as jsonb returns it and
+  gets the same next update), but a comparison of document floats compares
+  them by value, never by their bits.
 
 ## The vote sign
 

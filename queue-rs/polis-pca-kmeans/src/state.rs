@@ -31,6 +31,13 @@
 //! participant twice, lengths that agree), so nothing written is ever
 //! refused on reading.
 //!
+//! **Kept as bytes, never as jsonb.** A job keeps the bytes `write_*`
+//! gives as `bytea` or `text` and digests exactly those bytes. A `jsonb`
+//! column would reorder the keys (shorter keys first, so `step` before
+//! `schema`), and the bytes read back would no longer be the ones whose
+//! digest names the state; a reader outside Rust or Python would also lose
+//! the integers above 2^53 that the floats are written as.
+//!
 //! The geometry is stored on the engine's axis (agree = +1), as computed:
 //! this is the engine's own state, not the served document. Putting it on
 //! the served axis is [`crate::axis`]'s, at the boundary that serves it.
@@ -350,6 +357,33 @@ fn check_kmeans(out: &KmeansOutput) -> Result<(), StateError> {
             "the chosen groups are not the grouping for the chosen k",
         ));
     }
+    // `kmeans_update` chooses the smoother's k; with nothing chosen (no
+    // projections) the smoother is carried and this does not apply.
+    if let Some(k) = out.chosen_k
+        && state.smoother.smoothed_k != Some(k)
+    {
+        return Err(malformed(format!(
+            "the chosen k {k} is not the smoother's k {:?}",
+            state.smoother.smoothed_k
+        )));
+    }
+    // A silhouette is computed only for a k that was grouped.
+    if let Some(k) = out
+        .silhouettes
+        .keys()
+        .find(|k| !state.group_clusterings.contains_key(k))
+    {
+        return Err(malformed(format!(
+            "a silhouette for k {k}, which has no grouping"
+        )));
+    }
+    // The base clusters are computed only from the in-conversation set.
+    if let Some(p) = members.iter().find(|p| !state.in_conv.contains(p)) {
+        return Err(malformed(format!(
+            "participant {} is in a base cluster and not in the conversation",
+            p.0
+        )));
+    }
     Ok(())
 }
 
@@ -418,6 +452,12 @@ fn cluster_from<N, M>(w: ClusterWire<M>, member: impl Fn(M) -> N) -> Cluster<N> 
 /// value where they are not is refused.
 pub fn write_kmeans(out: &KmeansOutput) -> Result<Vec<u8>, StateError> {
     check_kmeans(out)?;
+    kmeans_bytes(out)
+}
+
+/// The bytes of a k-means output, its rules not checked: `write_kmeans`
+/// checks them first, and the tests make bytes that break them with it.
+fn kmeans_bytes(out: &KmeansOutput) -> Result<Vec<u8>, StateError> {
     let state = &out.state;
     to_bytes(&KmeansWire {
         schema: SCHEMA.to_owned(),

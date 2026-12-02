@@ -39,12 +39,29 @@
 //! update is the same unless it was part of the way through a switch, which
 //! the document cannot show. The silhouettes: none.
 //!
+//! **The chosen k.** The document records no k: it holds the chosen
+//! grouping's groups, and the engine drops a group that ends an update with
+//! no members (`kmeans.rs`, `cluster_step`, as the Python engine does), so
+//! a grouping can hold fewer groups than its k. Group ids start at 0 on a
+//! cold start and are kept by the warm start, so the seed takes k as the
+//! larger of the number of groups and the highest group id plus one: groups
+//! [0, 2] seed k = 3. A dropped highest id cannot be seen. So the chosen k,
+//! and with it the chosen groups, is not certifiable for
+//! [`crate::smoother::GROUP_K_BUFFER`] (4) updates after a seed; the same
+//! holds after the Python engine restarts (its `from_dict` restores no
+//! smoother and no groupings), and a comparison treats the updates after
+//! either alike.
+//!
 //! The document is read as Postgres gives back `math_main.data` (jsonb):
-//! numbers come back as the decimal text the Python engine wrote, which is
-//! the shortest text that reads back to the same float, so every value is
-//! exact, except that jsonb keeps no negative zero (a served -0.0 comes back
-//! as 0.0, so a value of exactly zero can come back with the other sign of
-//! zero).
+//! numbers come back as decimal text that reads back to the float the
+//! Python engine wrote (jsonb may write `1e-05` as `0.00001` and reorders
+//! the keys; neither changes a value read here), so every value is exact,
+//! except that jsonb keeps no negative zero (a served -0.0 comes back as 0,
+//! so a value of exactly zero can come back with the other sign of zero).
+//! That changes no later arithmetic (the test
+//! `a_document_as_jsonb_returns_it_gives_the_same_next_update`), but it
+//! means a comparison of a document's floats compares them by value, never
+//! by their bits: only a comparison of bits sees the sign of zero.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -214,7 +231,13 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
         smoother: SmootherState::default(),
     };
     if !groups.is_empty() {
-        let k = groups.len();
+        // A grouping can have lost a group (see the module's notes): an id
+        // past the number of groups shows the larger k.
+        let k = groups
+            .iter()
+            .filter_map(|g| usize::try_from(g.id).ok())
+            .map(|id| id + 1)
+            .fold(groups.len(), usize::max);
         kmeans.state.group_clusterings.insert(k, groups.clone());
         kmeans.state.smoother = SmootherState {
             last_k: Some(k),
