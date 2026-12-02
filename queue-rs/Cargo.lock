@@ -1546,6 +1546,7 @@ dependencies = [
  "libc",
  "native-tls",
  "polis-migrate",
+ "polis-pca-kmeans",
  "postgres",
  "postgres-native-tls",
  "postgres-protocol",

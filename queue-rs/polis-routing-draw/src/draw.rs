@@ -288,6 +288,11 @@ impl StoredWeights {
     pub fn get(&self, id: CommentId) -> Option<StoredWeight> {
         self.map.get(&id).copied()
     }
+    /// Every entry, in ascending comment id: what a stored form of the map
+    /// writes. It only reads; nothing a draw reads changes.
+    pub fn entries(&self) -> impl Iterator<Item = (CommentId, StoredWeight)> + '_ {
+        self.map.iter().map(|(id, w)| (*id, *w))
+    }
 }
 
 /// The result of the shared arithmetic over a list of draw weights.

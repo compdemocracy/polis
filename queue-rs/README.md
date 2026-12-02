@@ -167,6 +167,39 @@ DynamoDB outputs: its staged bundle is in Postgres under the staged label and
 is named by the manifest's `inputs`. No deployment runs a large worker yet;
 the math poller's job entry is a later change.
 
+**The math worker (class `math_compute`, migration 000051; off).** A third
+class, never a default: it is chosen only by `POLIS_JOBS_WORKER_CLASS=math_compute`
+with `POLIS_JOBS_MATH_KINDS` (a list of `math_pca`, `math_kmeans`,
+`math_repness`, `routing_weights`; any other name is refused), and it starts
+only with its one switch, `POLIS_JOBS_MATH_WORKER=1` (without it the daemon
+exits 0). It runs in its own mode (`src/jobs/math`): it claims through the
+seven-argument `pq_claim` with its kinds, renews the lease with the same
+heartbeat, runs each kind's step in process on its own thread (no child, no
+file, no journal: the restart journal is never opened, and it runs with no
+writable directory) under the kind's maximum
+(`POLIS_JOBS_MATH_STEP_MAX_SECONDS`, `kind=seconds` pairs, default 900 s;
+past it the attempt ends as failed and the process exits 4 so the step's
+thread ends with it), and finishes in ONE transaction on its own connection: the
+`math_job_results` row, the manifest line the queue's finish reads (an empty
+`outputs` list), then `pq_finalize`, committed only when it answers
+`succeeded`, so an attempt that lost its lease writes nothing; a finish the
+queue refuses ends the attempt at once. A failed attempt ends with
+`pq_end_attempt`; a dead job stops its chain with the reason, and every
+reap tick cancels the queued jobs of any chain that has ended, so a cancel
+that failed is driven again from Postgres. Admission (`math::store::admit`)
+is one transaction: `pd_enqueue` (scope and product key `math:<job>`), the
+chain record for a root, the admission row and the admission manifest,
+stored by content; the unique keys of 000051 make two admitters of one
+update one job. The caller names the job its manifest was built after
+(none for a new chain); when the chain has moved on, the answer is `Stale`
+and nothing is written. Every statement on the worker's math connection
+carries the session's statement, lock and idle timeouts, and a connection
+the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
+and `polis_math_worker`; it refuses any other. No step is built into the
+binary yet, so with the switch on it refuses to start (exit 2) until the
+kinds it is given have steps. Tests: `tests/math_worker.rs` (with
+`--features jobs-integration`, as below).
+
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its
 conversation forever. The daemon now releases it: after a terminal reply
