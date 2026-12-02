@@ -38,13 +38,19 @@
 //! - a chain that ended: a new root is due when the source tick differs from
 //!   the newest tick it admitted or refused.
 //!
+//! Every lookup is by an index except one: the newest ended chain of a key
+//! with no active chain (000051 indexes only active chains), read in one
+//! scan per kind and only where the rule needs it. One conversation's slow
+//! statement or unreadable row skips that conversation for the pass, logged
+//! and reported, never the others.
+//!
 //! The same rows give the same answer to any worker after any restart:
 //! nothing is kept by a process or on a box.
 use super::MathKind;
 use super::store::{ChainKey, ChainState};
 use crate::math::canonical::canonical_json;
 use anyhow::{Context, Result, anyhow, ensure};
-use postgres::{Client, GenericClient, IsolationLevel};
+use postgres::{Client, IsolationLevel, Row, Transaction};
 use serde_json::json;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -147,18 +153,66 @@ pub fn chain_key(
     })))
 }
 
+/// The columns of a chain's newest job, for a chain row aliased `c`.
+const TAIL_COLUMNS: &str = "t.job_id AS tail_job_id, t.source_id AS tail_source_id, \
+       q.state AS tail_state, tr.output_sha256 AS tail_output_sha256, \
+       tn.job_id AS tail_next_job_id";
+
+/// A chain's newest job, for a chain row aliased `c` (its `root_job_id` and
+/// `chain_key`), found by index lookups only, never by a scan of the chain's
+/// admissions: a continuation is admitted only after a job that succeeded,
+/// so the newest job is the job of the chain's newest result or the one
+/// admission naming that job as its previous; with no result, the root.
+/// - the root's admission (primary key), whose source id names its tick;
+/// - the newest result under the chain's key and root, at or above the
+///   root's tick (`math_job_results_newest`): every result of a chain is at
+///   or above its root's tick, so only another chain's results above it are
+///   passed over (a chain superseded because Python's tick went down);
+/// - the admission naming that job as previous, and the one naming the
+///   newest job as previous (`UNIQUE(env, root_job_id, previous_job_id)`):
+///   the second exists only when a result was deleted under a later job,
+///   which is read as an error for that conversation;
+/// - the newest job's queue state (primary key) and result (primary key).
+///
+/// A root source id whose tick is not a number is an error in the
+/// statement, for that conversation alone (`isolated`). `$1` the queue env.
+const TAIL_JOINS: &str = "\
+LEFT JOIN public.math_job_admissions ra ON ra.env = $1::text AND ra.job_id = c.root_job_id \
+LEFT JOIN LATERAL ( \
+  SELECT r.job_id FROM public.math_job_results r \
+  WHERE r.env = $1::text AND r.chain_key = c.chain_key AND r.root_job_id = c.root_job_id \
+    AND r.order_key >= split_part(split_part(ra.source_id, ';', 1), ':', 2)::int8 \
+  ORDER BY r.order_key DESC, r.job_id LIMIT 1) nr ON true \
+LEFT JOIN public.math_job_admissions ns ON ns.env = $1::text \
+  AND ns.root_job_id = c.root_job_id AND ns.previous_job_id = nr.job_id \
+LEFT JOIN public.math_job_admissions t ON t.env = $1::text \
+  AND t.job_id = COALESCE(ns.job_id, nr.job_id, ra.job_id) \
+LEFT JOIN public.math_job_admissions tn ON tn.env = $1::text \
+  AND tn.root_job_id = c.root_job_id AND tn.previous_job_id = t.job_id \
+LEFT JOIN public.polis_queue_jobs q ON q.env = $1::text AND q.job_id = t.job_id \
+LEFT JOIN public.math_job_results tr ON tr.env = $1::text AND tr.job_id = t.job_id ";
+
 /// The due query for one kind. `$1` the queue env, `$2` `$3` `$5` `$7`
 /// the conversations, their chain keys, their upstream roots and the upstream
 /// chains' keys (null for PCA), one entry per chain, `$4` the served math
 /// label, `$6` the kind. Plain `SELECT`s: `ACCESS SHARE` on every table.
-pub const DUE_SQL: &str = "\
+///
+/// Every lookup is by an index: the active chain of each key by
+/// `math_job_chains_one_active`; its newest job as `TAIL_JOINS` says; the
+/// newest upstream result by `math_job_results_newest` from the upstream
+/// root's tick up; the active chains under other keys by
+/// `math_job_chains_one_active` again, each with the first bytes of the
+/// capture its root's source id names (the label it was admitted under). The
+/// newest ended chain of a key with no active chain is read by `ENDED_SQL`,
+/// only where the rule needs it.
+pub fn due_sql() -> String {
+    format!(
+        "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[], $5::uuid[], $7::text[]) \
   AS w(zid, chain_key, upstream_root, upstream_key)) \
 SELECT w.zid, w.chain_key, w.upstream_root, \
        m.math_tick::int8 AS math_tick, m.modified::int8 AS modified, \
-       c.root_job_id, c.state, c.refused_order_key, \
-       t.job_id AS tail_job_id, t.source_id AS tail_source_id, q.state AS tail_state, \
-       tr.output_sha256 AS tail_output_sha256, \
+       c.root_job_id, c.state, c.refused_order_key, {TAIL_COLUMNS}, \
        u.job_id AS up_job_id, u.order_key AS up_order_key, u.output_sha256 AS up_output_sha256, \
        ua.source_id AS up_source_id, \
        (SELECT count(*) FROM public.math_job_results r \
@@ -166,27 +220,75 @@ SELECT w.zid, w.chain_key, w.upstream_root, \
            AND r.order_key > tr.order_key AND r.order_key < u.order_key)::int8 AS up_between, \
        ARRAY(SELECT s.root_job_id FROM public.math_job_chains s \
          WHERE s.env = $1::text AND s.zid = w.zid AND s.kind = $6::text AND s.state = 'active' \
-           AND s.chain_key <> w.chain_key ORDER BY s.root_job_id) AS strays \
+           AND s.chain_key <> w.chain_key ORDER BY s.root_job_id) AS strays, \
+       ARRAY(SELECT (SELECT substring(i.body FROM 1 FOR {HEAD_BYTES}) FROM public.math_job_inputs i \
+           WHERE i.env = s.env AND i.zid = s.zid \
+             AND i.digest = substring(sa.source_id FROM ';capture:([0-9a-f]{{64}})$')) \
+         FROM public.math_job_chains s \
+         LEFT JOIN public.math_job_admissions sa ON sa.env = s.env AND sa.job_id = s.root_job_id \
+         WHERE s.env = $1::text AND s.zid = w.zid AND s.kind = $6::text AND s.state = 'active' \
+           AND s.chain_key <> w.chain_key ORDER BY s.root_job_id) AS stray_heads \
 FROM want w \
 LEFT JOIN public.math_main m ON m.zid = w.zid AND m.math_env = $4::text \
-LEFT JOIN LATERAL ( \
-  SELECT c.root_job_id, c.state, c.refused_order_key FROM public.math_job_chains c \
-  WHERE c.env = $1::text AND c.zid = w.zid AND c.kind = $6::text AND c.chain_key = w.chain_key \
-  ORDER BY (c.state = 'active') DESC, c.created_at DESC, c.root_job_id DESC LIMIT 1) c ON true \
-LEFT JOIN LATERAL ( \
-  SELECT a.job_id, a.source_id FROM public.math_job_admissions a \
-  WHERE a.env = $1::text AND a.root_job_id = c.root_job_id \
-    AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
-      WHERE b.env = a.env AND b.root_job_id = a.root_job_id AND b.previous_job_id = a.job_id) \
-  ORDER BY a.created_at DESC, a.job_id DESC LIMIT 1) t ON true \
-LEFT JOIN public.polis_queue_jobs q ON q.env = $1::text AND q.job_id = t.job_id \
-LEFT JOIN public.math_job_results tr ON tr.env = $1::text AND tr.job_id = t.job_id \
+LEFT JOIN public.math_job_chains c ON c.env = $1::text AND c.zid = w.zid AND c.kind = $6::text \
+  AND c.chain_key = w.chain_key AND c.state = 'active' \
+{TAIL_JOINS}\
+LEFT JOIN public.math_job_admissions ura ON ura.env = $1::text AND ura.job_id = w.upstream_root \
 LEFT JOIN LATERAL ( \
   SELECT r.job_id, r.order_key, r.output_sha256 FROM public.math_job_results r \
   WHERE r.env = $1::text AND r.chain_key = w.upstream_key AND r.root_job_id = w.upstream_root \
+    AND r.order_key >= split_part(split_part(ura.source_id, ';', 1), ':', 2)::int8 \
   ORDER BY r.order_key DESC, r.job_id LIMIT 1) u ON true \
 LEFT JOIN public.math_job_admissions ua ON ua.env = $1::text AND ua.job_id = u.job_id \
-ORDER BY m.modified ASC NULLS LAST, w.zid";
+ORDER BY m.modified ASC NULLS LAST, w.zid"
+    )
+}
+
+/// The newest ended chain of each listed key that has no active chain, with
+/// its newest job. `$1` the queue env, `$2` `$3` the conversations and
+/// their keys, `$4` the kind. 000051 has no index over chains that are not
+/// active, so this reads `math_job_chains` once (one scan for all the keys
+/// of a kind, never one per key); it runs only for keys with no active chain
+/// whose rule reads the ended one (a source tick to compare). Its cost grows
+/// with the number of chain records in the env, not with any chain's length.
+pub fn ended_sql() -> String {
+    format!(
+        "\
+WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)), \
+c AS (SELECT DISTINCT ON (c.zid, c.chain_key) \
+        c.zid, c.chain_key, c.root_job_id, c.state, c.refused_order_key \
+      FROM public.math_job_chains c JOIN want w ON w.zid = c.zid AND w.chain_key = c.chain_key \
+      WHERE c.env = $1::text AND c.kind = $4::text \
+      ORDER BY c.zid, c.chain_key, c.created_at DESC, c.root_job_id DESC) \
+SELECT c.zid, c.chain_key, c.root_job_id, c.state, c.refused_order_key, {TAIL_COLUMNS} \
+FROM c {TAIL_JOINS}"
+    )
+}
+
+/// How many bytes of a stray chain's capture are read: enough for the
+/// label at its start (`label_of_capture_head`).
+const HEAD_BYTES: usize = 512;
+
+/// The label (`math_env`) a stored capture was read under, from its first
+/// bytes. A capture's canonical bytes begin
+/// `{"caching_tick":<n>,"last_vote_timestamp":<n>,"math_env":"<label>",`
+/// (keys in byte order; the capture's own test pins the form), so the label
+/// is read without reading the document. None when the bytes do not begin
+/// that way.
+pub fn label_of_capture_head(head: &[u8]) -> Option<String> {
+    fn int(b: &[u8]) -> Option<&[u8]> {
+        let b = b.strip_prefix(b"-").unwrap_or(b);
+        let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        (n > 0).then(|| &b[n..])
+    }
+    let rest = head.strip_prefix(b"{\"caching_tick\":")?;
+    let rest = int(rest)?.strip_prefix(b",\"last_vote_timestamp\":")?;
+    let rest = int(rest)?.strip_prefix(b",\"math_env\":")?;
+    serde_json::Deserializer::from_slice(rest)
+        .into_iter::<String>()
+        .next()?
+        .ok()
+}
 
 /// A chain's newest job, as the due query read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,12 +307,14 @@ impl Tail {
         self.output_sha256.is_some()
     }
 
-    /// Dead or cancelled, or gone from the queue without a result (only a
-    /// finished job can be deleted, and a succeeded one keeps its result).
+    /// Dead or cancelled, gone from the queue without a result (only a
+    /// finished job can be deleted, and a succeeded one keeps its result), or
+    /// succeeded with its result row deleted: no job can continue from it.
     pub fn ended_without_result(&self) -> Option<&str> {
         match (self.state.as_deref(), &self.output_sha256) {
             (Some(s @ ("dead" | "cancelled")), _) => Some(s),
             (None, None) => Some("gone"),
+            (Some("succeeded"), None) => Some("succeeded but its result is gone"),
             _ => None,
         }
     }
@@ -363,86 +467,228 @@ fn chain_state(name: &str) -> Result<ChainState> {
     })
 }
 
-/// One kind's rows: `wanted` is (zid, chain key, upstream root, upstream key).
-fn read_kind(
-    c: &mut impl GenericClient,
-    settings: &MathSettings,
+/// A conversation whose chains could not be read this pass, the kind, and
+/// why. It is skipped this pass and read again on the next.
+pub type Failure = (MathKind, i32, String);
+
+/// One listed chain to read: (zid, chain key, upstream root, upstream key).
+type Wanted = (i32, ChainKey, Option<Uuid>, Option<ChainKey>);
+
+/// Records and logs a conversation skipped this pass.
+fn skipped(failed: &mut Vec<Failure>, kind: MathKind, zid: i32, e: &anyhow::Error) {
+    let why = format!("{e:#}");
+    crate::jobs::readiness::emit(&format!(
+        "polis_jobs math due: conversation {zid} {} skipped this pass: {why}",
+        kind.name()
+    ));
+    failed.push((kind, zid, why));
+}
+
+/// Runs `read` over every item at once under a savepoint; when that
+/// statement fails (one conversation's slow statement or bad row), runs it
+/// again for each item alone under its own savepoint, so the failure is that
+/// conversation's only: it is recorded in `failed` and skipped this pass,
+/// and the others are read. All in the caller's one snapshot.
+fn isolated<W>(
+    tx: &mut Transaction<'_>,
     kind: MathKind,
-    wanted: &[(i32, ChainKey, Option<Uuid>, Option<ChainKey>)],
-) -> Result<Vec<View>> {
-    if wanted.is_empty() {
+    items: &[W],
+    zid: impl Fn(&W) -> i32,
+    failed: &mut Vec<Failure>,
+    mut read: impl FnMut(&mut Transaction<'_>, &[W]) -> Result<Vec<Row>>,
+) -> Result<Vec<Row>> {
+    if items.is_empty() {
         return Ok(vec![]);
     }
-    let zids: Vec<i32> = wanted.iter().map(|w| w.0).collect();
-    let keys: Vec<String> = wanted.iter().map(|w| w.1.as_str().to_owned()).collect();
-    let roots: Vec<Option<Uuid>> = wanted.iter().map(|w| w.2).collect();
-    let up_keys: Vec<Option<String>> = wanted
-        .iter()
-        .map(|w| w.3.as_ref().map(|k| k.as_str().to_owned()))
+    let mut all = tx.savepoint("math_due_all")?;
+    match read(&mut all, items) {
+        Ok(rows) => {
+            all.commit()?;
+            return Ok(rows);
+        }
+        Err(_) => all.rollback()?,
+    }
+    let mut rows = vec![];
+    for one in items.chunks(1) {
+        let mut sp = tx.savepoint("math_due_one")?;
+        match read(&mut sp, one) {
+            Ok(r) => {
+                sp.commit()?;
+                rows.extend(r);
+            }
+            Err(e) => {
+                sp.rollback()?;
+                skipped(failed, kind, zid(&one[0]), &e);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// A chain and its newest job from a row of `due_sql` or `ended_sql`.
+fn chain_read(row: &Row) -> Result<Option<ChainRead>> {
+    let Some(root_job_id) = row.try_get::<_, Option<Uuid>>("root_job_id")? else {
+        return Ok(None);
+    };
+    if let Some(next) = row.try_get::<_, Option<Uuid>>("tail_next_job_id")? {
+        return Err(anyhow!(
+            "math_chain_job_after_a_missing_result: chain {root_job_id}, job {next}"
+        ));
+    }
+    let tail = match row.try_get::<_, Option<Uuid>>("tail_job_id")? {
+        None => None,
+        Some(job_id) => {
+            let source: String = row.try_get("tail_source_id")?;
+            Some(Tail {
+                job_id,
+                tick: tick_of(&source)
+                    .ok_or_else(|| anyhow!("math_source_id_without_tick {job_id}"))?,
+                state: row.try_get("tail_state")?,
+                output_sha256: row.try_get("tail_output_sha256")?,
+            })
+        }
+    };
+    Ok(Some(ChainRead {
+        root_job_id,
+        state: chain_state(&row.try_get::<_, String>("state")?)?,
+        refused_order_key: row.try_get("refused_order_key")?,
+        tail,
+    }))
+}
+
+/// One row of `due_sql`. Of the active chains under other keys, only those
+/// admitted under the served label are strays: another label's chains (a
+/// worker of another configuration on the same queue env) are left alone,
+/// and so is a chain whose label cannot be read (its capture is gone).
+fn view_of(row: &Row, kind: MathKind, math_env: &str) -> Result<View> {
+    let upstream_root: Option<Uuid> = row.try_get("upstream_root")?;
+    let upstream = match (upstream_root, row.try_get::<_, Option<Uuid>>("up_job_id")?) {
+        (Some(root_job_id), Some(job_id)) => Some(Upstream {
+            root_job_id,
+            job_id,
+            order_key: row.try_get("up_order_key")?,
+            output_sha256: row.try_get("up_output_sha256")?,
+            source_id: row
+                .try_get::<_, Option<String>>("up_source_id")?
+                .ok_or_else(|| anyhow!("math_upstream_without_admission {job_id}"))?,
+            between: row.try_get("up_between")?,
+        }),
+        _ => None,
+    };
+    let strays: Vec<Uuid> = row.try_get("strays")?;
+    let heads: Vec<Option<Vec<u8>>> = row.try_get("stray_heads")?;
+    ensure!(strays.len() == heads.len(), "math_stray_heads");
+    let strays = strays
+        .into_iter()
+        .zip(heads)
+        .filter(|(_, head)| {
+            head.as_deref().and_then(label_of_capture_head).as_deref() == Some(math_env)
+        })
+        .map(|(root, _)| root)
         .collect();
-    let rows = c.query(
-        DUE_SQL,
-        &[
-            &settings.env,
-            &zids,
-            &keys,
-            &settings.math_env,
-            &roots,
-            &kind.name(),
-            &up_keys,
-        ],
+    Ok(View {
+        kind,
+        zid: row.try_get("zid")?,
+        chain_key: ChainKey::parse(&row.try_get::<_, String>("chain_key")?)?,
+        math_tick: row.try_get("math_tick")?,
+        modified: row.try_get("modified")?,
+        chain: chain_read(row)?,
+        upstream_root,
+        upstream,
+        strays,
+    })
+}
+
+/// One row of `ended_sql`: its (conversation, key) and chain.
+fn ended_row(row: &Row) -> Result<((i32, String), Option<ChainRead>)> {
+    let zid: i32 = row.try_get("zid")?;
+    let key = ChainKey::parse(&row.try_get::<_, String>("chain_key")?)?;
+    Ok(((zid, key.as_str().to_owned()), chain_read(row)?))
+}
+
+/// One kind's views. A conversation whose rows cannot be read is recorded in
+/// `failed` and has no view this pass.
+fn read_kind(
+    tx: &mut Transaction<'_>,
+    settings: &MathSettings,
+    kind: MathKind,
+    wanted: &[Wanted],
+    failed: &mut Vec<Failure>,
+) -> Result<Vec<View>> {
+    let sql = due_sql();
+    let rows = isolated(
+        tx,
+        kind,
+        wanted,
+        |w| w.0,
+        failed,
+        |c, part| {
+            let zids: Vec<i32> = part.iter().map(|w| w.0).collect();
+            let keys: Vec<String> = part.iter().map(|w| w.1.as_str().to_owned()).collect();
+            let roots: Vec<Option<Uuid>> = part.iter().map(|w| w.2).collect();
+            let up_keys: Vec<Option<String>> = part
+                .iter()
+                .map(|w| w.3.as_ref().map(|k| k.as_str().to_owned()))
+                .collect();
+            Ok(c.query(
+                sql.as_str(),
+                &[
+                    &settings.env,
+                    &zids,
+                    &keys,
+                    &settings.math_env,
+                    &roots,
+                    &kind.name(),
+                    &up_keys,
+                ],
+            )?)
+        },
     )?;
     let mut views = Vec::with_capacity(rows.len());
     for row in rows {
-        let chain = match row.try_get::<_, Option<Uuid>>("root_job_id")? {
-            None => None,
-            Some(root_job_id) => {
-                let tail = match row.try_get::<_, Option<Uuid>>("tail_job_id")? {
-                    None => None,
-                    Some(job_id) => {
-                        let source: String = row.try_get("tail_source_id")?;
-                        Some(Tail {
-                            job_id,
-                            tick: tick_of(&source)
-                                .ok_or_else(|| anyhow!("math_source_id_without_tick {job_id}"))?,
-                            state: row.try_get("tail_state")?,
-                            output_sha256: row.try_get("tail_output_sha256")?,
-                        })
-                    }
-                };
-                Some(ChainRead {
-                    root_job_id,
-                    state: chain_state(&row.try_get::<_, String>("state")?)?,
-                    refused_order_key: row.try_get("refused_order_key")?,
-                    tail,
-                })
+        match view_of(&row, kind, &settings.math_env) {
+            Ok(v) => views.push(v),
+            Err(e) => skipped(failed, kind, row.try_get("zid").unwrap_or_default(), &e),
+        }
+    }
+    // The newest ended chain, where there is no active one and the rule
+    // compares it with a source tick.
+    let need: Vec<(i32, ChainKey)> = views
+        .iter()
+        .filter(|v| v.chain.is_none() && v.source_tick().is_some_and(|t| t >= 0))
+        .map(|v| (v.zid, v.chain_key.clone()))
+        .collect();
+    let before = failed.len();
+    let sql = ended_sql();
+    let rows = isolated(
+        tx,
+        kind,
+        &need,
+        |w| w.0,
+        failed,
+        |c, part| {
+            let zids: Vec<i32> = part.iter().map(|w| w.0).collect();
+            let keys: Vec<String> = part.iter().map(|w| w.1.as_str().to_owned()).collect();
+            Ok(c.query(sql.as_str(), &[&settings.env, &zids, &keys, &kind.name()])?)
+        },
+    )?;
+    let mut ended = std::collections::BTreeMap::new();
+    for row in rows {
+        match ended_row(&row) {
+            Ok((k, chain)) => {
+                ended.insert(k, chain);
             }
-        };
-        let upstream_root: Option<Uuid> = row.try_get("upstream_root")?;
-        let upstream = match (upstream_root, row.try_get::<_, Option<Uuid>>("up_job_id")?) {
-            (Some(root_job_id), Some(job_id)) => Some(Upstream {
-                root_job_id,
-                job_id,
-                order_key: row.try_get("up_order_key")?,
-                output_sha256: row.try_get("up_output_sha256")?,
-                source_id: row
-                    .try_get::<_, Option<String>>("up_source_id")?
-                    .ok_or_else(|| anyhow!("math_upstream_without_admission {job_id}"))?,
-                between: row.try_get("up_between")?,
-            }),
-            _ => None,
-        };
-        views.push(View {
-            kind,
-            zid: row.try_get("zid")?,
-            chain_key: ChainKey::parse(&row.try_get::<_, String>("chain_key")?)?,
-            math_tick: row.try_get("math_tick")?,
-            modified: row.try_get("modified")?,
-            chain,
-            upstream_root,
-            upstream,
-            strays: row.try_get("strays")?,
-        });
+            Err(e) => skipped(failed, kind, row.try_get("zid").unwrap_or_default(), &e),
+        }
+    }
+    let unread: BTreeSet<i32> = failed[before..].iter().map(|f| f.1).collect();
+    views.retain(|v| !(v.chain.is_none() && unread.contains(&v.zid)));
+    for v in &mut views {
+        if v.chain.is_none() {
+            v.chain = ended
+                .remove(&(v.zid, v.chain_key.as_str().to_owned()))
+                .flatten();
+        }
     }
     Ok(views)
 }
@@ -458,13 +704,23 @@ fn active_roots(views: &[View]) -> Vec<(i32, Uuid, ChainKey)> {
         .collect()
 }
 
+/// What one due read found: the views, and the conversations skipped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Read {
+    pub views: Vec<View>,
+    pub failed: Vec<Failure>,
+}
+
 /// Reads every listed conversation's three chains in one read-only snapshot
 /// (REPEATABLE READ, statement timeout 2 s, lock timeout 1 s) on the
 /// worker's own connection, committed before anything is acted on. A
-/// downstream kind is read only where its upstream chain is active.
-pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Vec<View>> {
+/// downstream kind is read only where its upstream chain is active. One
+/// conversation's slow statement or unreadable row skips that conversation
+/// this pass (`Read::failed`), never the others.
+pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Read> {
+    let mut read = Read::default();
     if settings.conversations.is_empty() {
-        return Ok(vec![]);
+        return Ok(read);
     }
     let mut tx = db
         .build_transaction()
@@ -476,15 +732,22 @@ pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Vec<View>>
          SET LOCAL idle_in_transaction_session_timeout='2s'",
     )?;
     let env = settings.math_env.as_str();
-    let pca_wanted: Vec<_> = settings
+    let pca_wanted: Vec<Wanted> = settings
         .conversations
         .iter()
         .map(|&zid| (zid, chain_key(zid, env, MathKind::Pca, None), None, None))
         .collect();
-    let mut all = read_kind(&mut tx, settings, MathKind::Pca, &pca_wanted)?;
-    let mut upstream = active_roots(&all);
+    let pca = read_kind(
+        &mut tx,
+        settings,
+        MathKind::Pca,
+        &pca_wanted,
+        &mut read.failed,
+    )?;
+    let mut upstream = active_roots(&pca);
+    read.views.extend(pca);
     for kind in [MathKind::Kmeans, MathKind::Repness] {
-        let wanted: Vec<_> = upstream
+        let wanted: Vec<Wanted> = upstream
             .iter()
             .map(|(zid, root, up_key)| {
                 (
@@ -495,19 +758,28 @@ pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Vec<View>>
                 )
             })
             .collect();
-        let views = read_kind(&mut tx, settings, kind, &wanted)?;
+        let views = read_kind(&mut tx, settings, kind, &wanted, &mut read.failed)?;
         upstream = active_roots(&views);
-        all.extend(views);
+        read.views.extend(views);
     }
     tx.commit()?;
-    Ok(all)
+    Ok(read)
+}
+
+/// What is due, and the conversations skipped this pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DueRead {
+    pub due: Vec<Due>,
+    pub failed: Vec<Failure>,
 }
 
 /// The due query and the rule: every chain to be ended or started, oldest
 /// waiting update first (`math_main.modified`), PCA before k-means before
 /// representativeness within one conversation.
-pub fn due(db: &mut Client, settings: &MathSettings) -> Result<Vec<Due>> {
-    let mut due: Vec<Due> = read_views(db, settings)?
+pub fn due(db: &mut Client, settings: &MathSettings) -> Result<DueRead> {
+    let read = read_views(db, settings)?;
+    let mut due: Vec<Due> = read
+        .views
         .into_iter()
         .filter_map(|view| match decide(&view) {
             Decision::NotDue(_) => None,
@@ -515,7 +787,10 @@ pub fn due(db: &mut Client, settings: &MathSettings) -> Result<Vec<Due>> {
         })
         .collect();
     due.sort_by_key(|d| (d.view.modified.is_none(), d.view.modified, d.view.zid));
-    Ok(due)
+    Ok(DueRead {
+        due,
+        failed: read.failed,
+    })
 }
 
 fn newest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
@@ -889,5 +1164,41 @@ mod tests {
             Some(chain(ChainState::Active, Some((5, Some("running"))), None)),
         ));
         assert_eq!(refusal_home(&d, 2), None);
+    }
+    #[test]
+    fn a_succeeded_job_whose_result_is_gone_stops_its_chain() {
+        let mut c = chain(ChainState::Active, Some((5, Some("succeeded"))), None);
+        if let Some(t) = c.tail.as_mut() {
+            t.output_sha256 = None;
+        }
+        let d = decide(&view(MathKind::Pca, Some(5), Some(c.clone())));
+        assert!(
+            matches!(ends(&d), [End::Stop { reason, .. }] if reason.contains("result is gone")),
+            "{d:?}"
+        );
+        assert_eq!(start(&d), None);
+        let d = decide(&view(MathKind::Pca, Some(6), Some(c)));
+        assert!(matches!(ends(&d), [End::Stop { .. }]), "{d:?}");
+        assert_eq!(start(&d), Some(&Start::Root));
+    }
+
+    #[test]
+    fn a_captures_label_is_read_from_its_first_bytes() {
+        let capture = crate::math::capture::Capture::from_row(
+            12,
+            "prod",
+            41,
+            1_700_000_000_123,
+            -9,
+            None,
+            r#"{"mod-out":null,"meta-tids":null,"in-conv":[1],"tids":[3],"pca":{"center":[0.5],"comps":[[1.0]]},"base-clusters":null,"group-clusters":null,"user-vote-counts":null,"votes-base":null,"repness":null,"consensus":null,"comment-priorities":null}"#,
+        )
+        .unwrap();
+        let bytes = capture.canonical_bytes();
+        let head = &bytes[..bytes.len().min(HEAD_BYTES)];
+        assert_eq!(label_of_capture_head(head).as_deref(), Some("prod"));
+        assert_eq!(label_of_capture_head(&bytes[..40]), None);
+        assert_eq!(label_of_capture_head(b"{\"math_env\":\"prod\"}"), None);
+        assert_eq!(label_of_capture_head(b""), None);
     }
 }

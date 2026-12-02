@@ -14,7 +14,7 @@ use polis_queue_adapter::{
         config::{self, Load},
         math::{
             self, MathKind, Pass, Step, StepFailure, Steps,
-            admission::{self, Acted, Admitted, Manifest, Outcome, PassReport},
+            admission::{self, Acted, Admitted, CAPTURE_NOT_STORED, Manifest, Outcome, PassReport},
             due::{self, End, MathSettings},
             store::{self, ChainState, JobContext, Output},
         },
@@ -183,6 +183,14 @@ impl Db {
 
     fn chain(&mut self, root: Uuid) -> store::Chain {
         store::chain(&mut self.su, ENV, root).unwrap().unwrap()
+    }
+
+    /// The newest refused update recorded on a chain's record.
+    fn refused(&mut self, root: Uuid) -> Option<i64> {
+        self.scalar(
+            "SELECT refused_order_key FROM math_job_chains WHERE env=$1 AND root_job_id=$2",
+            &[&ENV, &root],
+        )
     }
 
     fn output_sha(&mut self, job: Uuid) -> String {
@@ -459,6 +467,7 @@ fn an_admission_never_lands_in_a_superseded_chain() {
     db.tick(1, 2);
     let d = due::due(&mut db.login(), &s)
         .unwrap()
+        .due
         .into_iter()
         .find(|d| d.view.kind == MathKind::Pca)
         .unwrap();
@@ -791,10 +800,20 @@ fn a_capture_over_the_limit_is_refused_once_and_never_read_twice() {
     let mut s = settings(&[1]);
     s.max_capture_bytes = 16;
     db.tick(1, 1);
-    let r = pass(&db, &s);
-    assert!(
-        matches!(&r.acted[0].outcome, Outcome::Refused(x) if x.math_tick == 1),
-        "{r:?}"
+    // Eight admitters refuse the same new root at once: one stopped chain,
+    // one queued job, one refusal recorded.
+    let reports = race(&db, &s, 8);
+    assert!(reports.iter().all(|r| r.failed.is_empty()), "{reports:?}");
+    let refusals: Vec<&Outcome> = reports
+        .iter()
+        .flat_map(|r| r.acted.iter().map(|a| &a.outcome))
+        .filter(|o| matches!(o, Outcome::Refused(x) if x.math_tick == 1))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{reports:?}");
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM polis_queue_jobs WHERE stage='math_compute'"),
+        1
     );
     assert!(
         pass(&db, &s).acted.is_empty(),
@@ -841,4 +860,366 @@ fn admission_does_not_wait_on_the_vote_paths_conversation_update() {
     );
     tx.rollback().unwrap();
     assert!(a.new);
+}
+
+/// Extends a chain by the jobs for ticks `first..=last` after the job
+/// `after`, each succeeded with a result, written straight into 000051's
+/// tables (no queue rows: the due query reads only the newest job's queue
+/// state, and a job with a result reads as succeeded). Each source id names
+/// a capture that is not stored. Returns the newest job.
+fn extend_chain(db: &mut Db, root: Uuid, after: Uuid, key: &str, first: i64, last: i64) -> Uuid {
+    db.su
+        .batch_execute(&format!(
+            "CREATE TEMP TABLE ext AS SELECT i, gen_random_uuid() AS job
+               FROM generate_series({first}::int8, {last}::int8) i;
+             INSERT INTO delphi_jobs(job_id, env, zid, kind, origin, status)
+               SELECT job, '{ENV}', 1, 'math_compute', 'queued', 'succeeded' FROM ext;
+             INSERT INTO math_job_admissions(env, job_id, zid, root_job_id, source_id, previous_job_id)
+               SELECT '{ENV}', e.job, 1, '{root}',
+                 'tick:' || e.i || ';capture:' || encode(sha256(convert_to('c' || e.i, 'UTF8')), 'hex'),
+                 COALESCE(p.job, '{after}'::uuid)
+               FROM ext e LEFT JOIN ext p ON p.i = e.i - 1;
+             INSERT INTO math_job_results(env, job_id, zid, root_job_id, chain_key, order_key,
+                 code_digest, output, output_sha256)
+               SELECT '{ENV}', e.job, 1, '{root}', '{key}', e.i, '{CODE}', convert_to('o' || e.i, 'UTF8'),
+                 encode(sha256(convert_to('o' || e.i, 'UTF8')), 'hex') FROM ext e;"
+        ))
+        .unwrap();
+    let tail: Uuid = db.scalar("SELECT job FROM ext ORDER BY i DESC LIMIT 1", &[]);
+    db.su.batch_execute("DROP TABLE ext").unwrap();
+    tail
+}
+
+#[test]
+fn a_chain_of_ten_thousand_admissions_is_read_well_inside_the_statement_timeout() {
+    let mut db = Db::new();
+    let s = settings(&[1]);
+    db.tick(1, 1);
+    let pca = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    let km = the_one(&pass(&db, &s), MathKind::Kmeans);
+    finish(&db, &[]);
+    the_one(&pass(&db, &s), MathKind::Repness);
+    finish(&db, &[]);
+    let tail = extend_chain(
+        &mut db,
+        pca.root_job_id,
+        pca.job_id,
+        pca.chain_key.as_str(),
+        2,
+        10_000,
+    );
+    let admissions: i64 = db.scalar(
+        "SELECT count(*) FROM math_job_admissions WHERE env=$1 AND root_job_id=$2",
+        &[&ENV, &pca.root_job_id],
+    );
+    assert_eq!(admissions, 10_000);
+    // Ten thousand ended chains on another conversation: the one read with
+    // no index (the newest ended chain of a key) reads past all of them.
+    db.su
+        .batch_execute(&format!(
+            "CREATE TEMP TABLE other AS SELECT i, gen_random_uuid() AS job FROM generate_series(1, 10000) i;
+             INSERT INTO delphi_jobs(job_id, env, zid, kind, origin, status)
+               SELECT job, '{ENV}', 2, 'math_compute', 'queued', 'cancelled' FROM other;
+             INSERT INTO math_job_chains(env, root_job_id, zid, kind, chain_key, state, state_reason)
+               SELECT '{ENV}', job, 2, 'math_pca', encode(sha256(convert_to('k' || i, 'UTF8')), 'hex'),
+                 'stopped', 'fixture' FROM other;
+             DROP TABLE other;"
+        ))
+        .unwrap();
+    db.tick(1, 10_001);
+    let mut c = db.login();
+    // The active chains: PCA continues from its 10,000th job.
+    let started = Instant::now();
+    let d = due::due(&mut c, &s).unwrap();
+    let active = started.elapsed();
+    assert!(d.failed.is_empty(), "{:?}", d.failed);
+    let p = d.due.iter().find(|d| d.view.kind == MathKind::Pca).unwrap();
+    assert!(
+        matches!(&p.start, Some(due::Start::After(prev)) if prev.job_id == tail && prev.tick == 10_000),
+        "{p:?}"
+    );
+    let k = d
+        .due
+        .iter()
+        .find(|d| d.view.kind == MathKind::Kmeans)
+        .unwrap();
+    let up = k.view.upstream.as_ref().unwrap();
+    assert_eq!((up.order_key, up.between), (10_000, 9_998));
+    let started = Instant::now();
+    let r = admission::pass(&mut c, &s).unwrap();
+    let pass_time = started.elapsed();
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    let next = the_one(&r, MathKind::Pca);
+    assert_eq!((next.math_tick, next.previous_job_id), (10_001, Some(tail)));
+    // The written jobs name captures that are not stored: k-means stops.
+    assert!(
+        acted(&r, MathKind::Kmeans)
+            .iter()
+            .any(|a| matches!(&a.outcome, Outcome::Refused(x) if x.reason == CAPTURE_NOT_STORED)),
+        "{r:?}"
+    );
+    assert_eq!(db.chain(km.root_job_id).state, ChainState::Stopped);
+    // An ended k-means chain is read, PCA in flight: nothing due.
+    let started = Instant::now();
+    let d = due::due(&mut c, &s).unwrap();
+    let ended_kmeans = started.elapsed();
+    assert!(d.failed.is_empty() && d.due.is_empty(), "{d:?}");
+    // PCA's newest job cancelled: the chain stops; then its ended chain is read.
+    cancel(&mut db, next.job_id);
+    let r = admission::pass(&mut c, &s).unwrap();
+    assert!(
+        matches!(
+            acted(&r, MathKind::Pca)[0].ended.as_slice(),
+            [End::Stop { .. }]
+        ),
+        "{r:?}"
+    );
+    let started = Instant::now();
+    let d = due::due(&mut c, &s).unwrap();
+    let ended_pca = started.elapsed();
+    assert!(d.failed.is_empty() && d.due.is_empty(), "{d:?}");
+    eprintln!(
+        "due read, a chain of 10,000 admissions and 10,000 ended chains: \
+         active chains {active:?}; whole pass with the admission {pass_time:?}; \
+         ended k-means chain {ended_kmeans:?}; ended PCA chain {ended_pca:?}"
+    );
+    for t in [active, pass_time, ended_kmeans, ended_pca] {
+        assert!(t < Duration::from_millis(500), "{t:?}");
+    }
+}
+
+#[test]
+fn a_missing_capture_stops_the_downstream_chain_with_its_reason() {
+    let mut db = Db::new();
+    let s = settings(&[1]);
+    db.tick(1, 1);
+    the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    let km1 = the_one(&pass(&db, &s), MathKind::Kmeans);
+    finish(&db, &[]);
+    let drop_capture = |db: &mut Db, digest: &str| {
+        let n = db
+            .su
+            .execute(
+                "DELETE FROM math_job_inputs WHERE env=$1 AND zid=1 AND digest=$2",
+                &[&ENV, &digest],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    };
+    // A continuation: the chain stops, with the reason on its record.
+    db.tick(1, 2);
+    let pca2 = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    drop_capture(&mut db, &pca2.capture_digest);
+    let r = pass(&db, &s);
+    let a = acted(&r, MathKind::Kmeans);
+    assert!(
+        matches!(&a[0].outcome, Outcome::Refused(x) if x.reason == CAPTURE_NOT_STORED && x.math_tick == 2),
+        "{r:?}"
+    );
+    let chain = db.chain(km1.root_job_id);
+    assert_eq!(chain.state, ChainState::Stopped);
+    assert_eq!(chain.state_reason.as_deref(), Some(CAPTURE_NOT_STORED));
+    assert_eq!(db.refused(km1.root_job_id), Some(2));
+    assert!(
+        acted(&pass(&db, &s), MathKind::Kmeans).is_empty(),
+        "not read twice"
+    );
+    // A new root: recorded on the stopped chain, no new chain.
+    db.tick(1, 3);
+    let pca3 = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    drop_capture(&mut db, &pca3.capture_digest);
+    let r = pass(&db, &s);
+    assert!(
+        matches!(&acted(&r, MathKind::Kmeans)[0].outcome, Outcome::Refused(x) if x.math_tick == 3 && x.root_job_id == km1.root_job_id),
+        "{r:?}"
+    );
+    assert_eq!(db.refused(km1.root_job_id), Some(3));
+    assert_eq!(db.jobs(MathKind::Kmeans), 1);
+    // A stored capture: a new chain from its seed.
+    db.tick(1, 4);
+    the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    let km4 = the_one(&pass(&db, &s), MathKind::Kmeans);
+    assert_eq!((km4.math_tick, km4.previous_job_id), (4, None));
+    assert_ne!(km4.root_job_id, km1.root_job_id);
+    db.assert_no_orphan();
+}
+
+#[test]
+fn a_succeeded_newest_job_whose_result_is_gone_stops_its_chain() {
+    let mut db = Db::new();
+    let s = settings(&[1]);
+    db.tick(1, 1);
+    let a = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    db.su
+        .execute(
+            "DELETE FROM math_job_results WHERE env=$1 AND job_id=$2",
+            &[&ENV, &a.job_id],
+        )
+        .unwrap();
+    let r = pass(&db, &s);
+    let acted_pca = acted(&r, MathKind::Pca);
+    assert!(
+        matches!(acted_pca[0].ended.as_slice(), [End::Stop { reason, .. }] if reason.contains("result is gone")),
+        "{r:?}"
+    );
+    assert_eq!(acted_pca[0].outcome, Outcome::Ended);
+    assert_eq!(db.chain(a.root_job_id).state, ChainState::Stopped);
+    db.tick(1, 2);
+    let b = the_one(&pass(&db, &s), MathKind::Pca);
+    assert_eq!((b.math_tick, b.previous_job_id), (2, None));
+    assert_ne!(b.root_job_id, a.root_job_id);
+}
+
+#[test]
+fn a_malformed_document_is_refused_at_the_captured_tick_and_only_while_due() {
+    let mut db = Db::new();
+    let s = settings(&[1, 2]);
+    let bad = |tick: i64| {
+        let mut d = document(tick);
+        d["mod-out"] = json!(["7"]);
+        d
+    };
+    // Conversation 1: due at tick 1; Python writes a malformed tick 2 before
+    // the admission reads it. The refusal names tick 2.
+    db.tick(1, 1);
+    let d = due::due(&mut db.login(), &settings(&[1]))
+        .unwrap()
+        .due
+        .into_iter()
+        .find(|d| d.view.kind == MathKind::Pca)
+        .unwrap();
+    assert_eq!(d.view.math_tick, Some(1));
+    let doc = bad(2);
+    db.math(1, LABEL, 2, 102, &doc);
+    let got = admission::act(&mut db.login(), &s, &d).unwrap();
+    assert!(
+        matches!(&got.outcome, Outcome::Refused(x) if x.math_tick == 2 && x.source_id == "tick:2;shape:mod-out"),
+        "{got:?}"
+    );
+    let root: Uuid = db.scalar("SELECT root_job_id FROM math_job_chains WHERE zid=1", &[]);
+    assert_eq!(db.refused(root), Some(2));
+    // Conversation 2: due to continue at tick 2; Python's row goes back to a
+    // malformed tick 1, which is not due for the chain: nothing is refused.
+    db.tick(2, 1);
+    the_one(&pass(&db, &settings(&[2])), MathKind::Pca);
+    finish(&db, &[]);
+    db.tick(2, 2);
+    let d = due::due(&mut db.login(), &settings(&[2]))
+        .unwrap()
+        .due
+        .into_iter()
+        .find(|d| d.view.kind == MathKind::Pca)
+        .unwrap();
+    assert!(matches!(d.start, Some(due::Start::After(_))), "{d:?}");
+    let doc = bad(1);
+    db.math(2, LABEL, 1, 201, &doc);
+    let got = admission::act(&mut db.login(), &s, &d).unwrap();
+    assert!(matches!(got.outcome, Outcome::Skipped(_)), "{got:?}");
+    let root: Uuid = db.scalar("SELECT root_job_id FROM math_job_chains WHERE zid=2", &[]);
+    let chain = db.chain(root);
+    assert_eq!((chain.state, db.refused(root)), (ChainState::Active, None));
+}
+
+#[test]
+fn chains_under_another_label_are_left_alone() {
+    let mut db = Db::new();
+    let ours = settings(&[1]);
+    let mut theirs = settings(&[1]);
+    theirs.math_env = "other".into();
+    db.tick(1, 1);
+    let doc = document(1);
+    db.math(1, "other", 1, 101, &doc);
+    let a = the_one(&pass(&db, &ours), MathKind::Pca);
+    let b = the_one(&pass(&db, &theirs), MathKind::Pca);
+    assert_ne!(a.root_job_id, b.root_job_id);
+    for _ in 0..3 {
+        finish(&db, &[]);
+        for s in [&ours, &theirs] {
+            let r = pass(&db, s);
+            assert!(r.acted.iter().all(|x| x.ended.is_empty()), "{r:?}");
+        }
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state <> 'active'"),
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state = 'active'"),
+        6
+    );
+    db.assert_no_orphan();
+}
+
+#[test]
+fn one_conversations_unreadable_chain_is_skipped_and_the_others_admitted() {
+    let mut db = Db::new();
+    let s = settings(&[1, 2]);
+    db.tick(1, 1);
+    db.tick(2, 1);
+    let r = pass(&db, &s);
+    let roots: Vec<Admitted> = admitted(&r, MathKind::Pca);
+    assert_eq!(roots.len(), 2);
+    finish(&db, &[]);
+    let two = roots.iter().find(|a| a.zid == 2).unwrap().clone();
+    // The statement fails for conversation 2 (its root's tick is not a
+    // number): read alone, it is skipped and reported; 1 goes on.
+    db.su
+        .execute(
+            "UPDATE math_job_admissions SET source_id = 'tick:x;broken' WHERE env=$1 AND job_id=$2",
+            &[&ENV, &two.job_id],
+        )
+        .unwrap();
+    db.tick(1, 2);
+    db.tick(2, 2);
+    let r = admission::pass(&mut db.login(), &s).unwrap();
+    assert!(
+        r.failed
+            .iter()
+            .any(|(k, zid, _)| *k == MathKind::Pca && *zid == 2),
+        "{r:?}"
+    );
+    assert!(r.acted.iter().all(|a| a.zid == 1), "{r:?}");
+    assert_eq!(the_one(&r, MathKind::Pca).math_tick, 2);
+    // Repaired, it is read again.
+    db.su
+        .execute(
+            "UPDATE math_job_admissions SET source_id = $3 WHERE env=$1 AND job_id=$2",
+            &[&ENV, &two.job_id, &two.source_id],
+        )
+        .unwrap();
+    let r = pass(&db, &s);
+    let b = admitted(&r, MathKind::Pca)
+        .into_iter()
+        .find(|a| a.zid == 2)
+        .unwrap();
+    finish(&db, &[]);
+    // A row that cannot be decoded (its newest job's source id names no
+    // tick) skips conversation 2 alone.
+    db.su
+        .execute(
+            "UPDATE math_job_admissions SET source_id = 'nonsense' WHERE env=$1 AND job_id=$2",
+            &[&ENV, &b.job_id],
+        )
+        .unwrap();
+    db.tick(1, 3);
+    db.tick(2, 3);
+    let r = admission::pass(&mut db.login(), &s).unwrap();
+    assert!(
+        r.failed.iter().any(|(k, zid, why)| *k == MathKind::Pca
+            && *zid == 2
+            && why.contains("math_source_id_without_tick")),
+        "{r:?}"
+    );
+    let one = admitted(&r, MathKind::Pca);
+    assert_eq!(
+        (one.len(), one[0].zid, one[0].math_tick),
+        (1, 1, 3),
+        "{r:?}"
+    );
 }

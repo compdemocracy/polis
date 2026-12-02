@@ -215,7 +215,12 @@ name that root, so a new upstream chain supersedes them. Admission is one
 transaction: the PCA job's capture is taken inside it, the k-means and
 representativeness jobs are bound to the upstream job's update, output
 digest and stored capture, and the manifest (`admission::Manifest`) names
-all of it. Tests: `tests/math_chains.rs`.
+all of it. A capture that is no longer stored stops the downstream chain
+with the reason `capture not stored`, on its record. A chain's newest job
+is found by index lookups, never by reading the chain; one conversation whose
+rows cannot be read in time is skipped for that pass and reported, never the
+others; active chains admitted under another label are left alone. Tests:
+`tests/math_chains.rs`.
 
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its

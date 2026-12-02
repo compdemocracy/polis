@@ -218,7 +218,8 @@ pub struct Acted {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
     pub acted: Vec<Acted>,
-    /// Chains whose action failed; the next pass reads them again.
+    /// Conversations the due query could not read, and chains whose action
+    /// failed; the next pass reads them again.
     pub failed: Vec<(MathKind, i32, String)>,
 }
 
@@ -235,11 +236,16 @@ impl PassReport {
 }
 
 /// One pass: the due query, then each due chain acted on, oldest waiting
-/// update first. A chain whose action fails is reported and the pass goes on.
+/// update first. A conversation the due query could not read, and a chain
+/// whose action fails, are reported (`PassReport::failed`) and the pass goes
+/// on.
 pub fn pass(db: &mut Client, settings: &MathSettings) -> Result<PassReport> {
-    let due = due::due(db, settings)?;
-    let mut report = PassReport::default();
-    for d in due {
+    let read = due::due(db, settings)?;
+    let mut report = PassReport {
+        acted: vec![],
+        failed: read.failed,
+    };
+    for d in read.due {
         match act(db, settings, &d) {
             Ok(acted) => report.acted.push(acted),
             Err(e) => report
@@ -286,7 +292,8 @@ pub fn act(db: &mut Client, settings: &MathSettings, due: &Due) -> Result<Acted>
 
 /// Ends a chain as the due query saw it. A stop or a supersede changes the
 /// record only if the chain is still active and its newest job is still the
-/// one read (for a stop, that job still dead, cancelled or gone); a chain of
+/// one read (for a stop, that job still dead, cancelled, gone, or succeeded
+/// with its result gone); a chain of
 /// a replaced upstream only if it is still active. The chain's queued jobs
 /// are cancelled by the math worker's ended-chain sweep; the claim never
 /// starts a job of a chain that is not active.
@@ -306,7 +313,9 @@ pub fn end_chain(db: &mut Client, env: &str, end: &End) -> Result<bool> {
             "stopped",
             reason,
             " AND NOT EXISTS (SELECT 1 FROM public.polis_queue_jobs q WHERE q.env = $1 \
-               AND q.job_id = $4 AND q.state NOT IN ('dead','cancelled'))",
+               AND q.job_id = $4 AND q.state NOT IN ('dead','cancelled') \
+               AND NOT (q.state = 'succeeded' AND NOT EXISTS (SELECT 1 \
+                 FROM public.math_job_results r WHERE r.env = $1 AND r.job_id = $4)))",
         ),
         End::Supersede {
             root_job_id,
@@ -436,7 +445,7 @@ fn admit_pca(
                 if !still_due(due, math_tick) {
                     return Ok(Outcome::Skipped(no_newer(math_tick)));
                 }
-                return refuse_pca(
+                return refuse(
                     db,
                     settings,
                     due,
@@ -444,13 +453,20 @@ fn admit_pca(
                     math_tick,
                     &format!("tick:{math_tick};too-large:{bytes}"),
                     &format!("capture_too_large: {bytes} bytes, limit {limit}"),
+                    OnActive::Record,
                 );
             }
-            Err(CaptureError::Shape(field)) => {
+            Err(CaptureError::Shape { field, math_tick }) => {
                 drop(tx);
-                // The capture's refusal carries no tick: the due query's.
-                let tick = view.math_tick.unwrap_or_default();
-                return refuse_pca(
+                // The refusal names the update the capture read, and is made
+                // only while that update is still due for this chain.
+                let Some(tick) = math_tick else {
+                    bail!("math_capture_shape_without_tick: {field}");
+                };
+                if !still_due(due, tick) {
+                    return Ok(Outcome::Skipped(no_newer(tick)));
+                }
+                return refuse(
                     db,
                     settings,
                     due,
@@ -458,6 +474,7 @@ fn admit_pca(
                     tick,
                     &format!("tick:{tick};shape:{field}"),
                     &format!("capture_shape: {field}"),
+                    OnActive::Record,
                 );
             }
             Err(e @ CaptureError::Database(_)) => return Err(anyhow!("{e}")),
@@ -594,9 +611,19 @@ fn admit_downstream(
             ));
         }
         let Some(stored) = store::input(&mut tx, env, view.zid, capture_digest)? else {
-            return Ok(Outcome::Skipped(
-                "the update's capture is not stored".into(),
-            ));
+            // Never a silent skip: the chain records it and stops, and is
+            // not due again before the next update.
+            drop(tx);
+            return refuse(
+                db,
+                settings,
+                due,
+                start,
+                up.order_key,
+                &up.source_id,
+                CAPTURE_NOT_STORED,
+                OnActive::Stop,
+            );
         };
         let capture = Capture::from_stored(&stored).map_err(|e| anyhow!("{e}"))?;
         ensure!(
@@ -679,13 +706,32 @@ fn admit_downstream(
     bail!("math_admission_contended")
 }
 
-/// Stores a refused PCA update: on the active chain's record when the job
-/// would have continued it; on the ended chain's record when that chain is
-/// due again only because the tick moved on (`due::refusal_home`); else as a
-/// new chain's root stopped from the start with the refusal on its record
-/// (its job is never claimed; the ended-chain sweep cancels it). The next
-/// due query reads it, so the same update is not read again.
-fn refuse_pca(
+/// The reason a downstream chain stops when the capture of the update it
+/// is to read is no longer stored.
+pub const CAPTURE_NOT_STORED: &str = "capture not stored";
+
+/// What a refusal does to the active chain it would have continued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnActive {
+    /// Records the refused update on it; it continues from its newest job
+    /// at the next update (a capture too large or malformed).
+    Record,
+    /// Records the refused update on it and stops it with the reason (a
+    /// capture no longer stored: nothing can continue from it).
+    Stop,
+}
+
+/// Stores a refused update: on the active chain's record when the job
+/// would have continued it (and stops that chain for `OnActive::Stop`); on
+/// the ended chain's record when that chain is due again only because the
+/// tick moved on (`due::refusal_home`); else as a new chain's root stopped
+/// from the start with the refusal on its record (its job is never claimed;
+/// the ended-chain sweep cancels it), made under a transaction-scoped
+/// advisory lock on the chain key, so two admitters refusing the same update
+/// leave one such chain. The next due query reads it, so the same update is
+/// not read again.
+#[allow(clippy::too_many_arguments)]
+fn refuse(
     db: &mut Client,
     settings: &MathSettings,
     due: &Due,
@@ -693,6 +739,7 @@ fn refuse_pca(
     tick: i64,
     source_id: &str,
     reason: &str,
+    on_active: OnActive,
 ) -> Result<Outcome> {
     let view = &due.view;
     let source_id: String = source_id.chars().take(256).collect();
@@ -707,13 +754,19 @@ fn refuse_pca(
         })
     };
     if let Start::After(p) = start {
+        let stop = match on_active {
+            OnActive::Record => "",
+            OnActive::Stop => ", state = 'stopped', state_reason = $5",
+        };
         let n = db.execute(
-            "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
-             refused_reason = $5, updated_at = clock_timestamp() \
-             WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
-             AND (refused_order_key IS NULL OR refused_order_key < $3) \
-             AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
-               WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $6)",
+            &format!(
+                "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
+                 refused_reason = $5, updated_at = clock_timestamp(){stop} \
+                 WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+                 AND (refused_order_key IS NULL OR refused_order_key < $3) \
+                 AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+                   WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $6)"
+            ),
             &[
                 &settings.env,
                 &p.root_job_id,
@@ -783,10 +836,59 @@ fn refuse_pca(
             reason: &reason,
         }),
     };
-    Ok(match store::admit(db, &settings.env, &req)? {
-        Admit::Admitted(a) => refused(a.root_job_id),
-        Admit::Stale(_) => Outcome::Skipped("a chain became active since the due query".into()),
-    })
+    let lock = format!(
+        "polis-math.refusal|{}|{}",
+        settings.env,
+        view.chain_key.as_str()
+    );
+    for _ in 0..ROUNDS {
+        let mut tx = bounded(db)?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&lock],
+        )?;
+        // Under the lock, an admitter that refused this same update first has
+        // committed: its chain is read here, and this one records nothing.
+        let taken: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.math_job_chains WHERE env = $1 AND zid = $2 \
+                 AND kind = $3 AND chain_key = $4 AND (state = 'active' \
+                 OR (refused_order_key = $5 AND refused_source_id = $6)))",
+                &[
+                    &settings.env,
+                    &view.zid,
+                    &view.kind.name(),
+                    &view.chain_key.as_str(),
+                    &tick,
+                    &source_id,
+                ],
+            )?
+            .try_get(0)?;
+        if taken {
+            tx.rollback()?;
+            return Ok(Outcome::Skipped(
+                "another admitter recorded this update first".into(),
+            ));
+        }
+        match store::admit_in_transaction(&mut tx, &settings.env, &req) {
+            Ok(Admit::Admitted(a)) => {
+                tx.commit()?;
+                return Ok(refused(a.root_job_id));
+            }
+            Ok(Admit::Stale(_)) => {
+                tx.rollback()?;
+                return Ok(Outcome::Skipped(
+                    "a chain became active since the due query".into(),
+                ));
+            }
+            Err(e) if store::is_admission_retry(&e) => {
+                drop(tx);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("math_admission_contended")
 }
 
 #[cfg(test)]

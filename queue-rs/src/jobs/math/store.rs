@@ -423,6 +423,19 @@ pub fn chain_tail(c: &mut impl GenericClient, env: &str, root: Uuid) -> Result<O
     rows.first().map(|r| Ok(r.try_get(0)?)).transpose()
 }
 
+/// Whether `job` is the newest job of the chain `root`: one of its jobs that
+/// no job names as previous. Index lookups only.
+pub fn is_tail(c: &mut impl GenericClient, env: &str, root: Uuid, job: Uuid) -> Result<bool> {
+    Ok(c.query_one(
+        "SELECT EXISTS(SELECT 1 FROM public.math_job_admissions a \
+           WHERE a.env=$1 AND a.root_job_id=$2 AND a.job_id=$3) \
+         AND NOT EXISTS(SELECT 1 FROM public.math_job_admissions b \
+           WHERE b.env=$1 AND b.root_job_id=$2 AND b.previous_job_id=$3)",
+        &[&env, &root, &job],
+    )?
+    .try_get(0)?)
+}
+
 /// What a caller asks to admit: one job of the chain (zid, kind, chain key),
 /// for one source.
 #[derive(Debug, Clone)]
@@ -691,15 +704,22 @@ fn admit_once(
             if state != ChainState::Active.name() {
                 return Err(ChainNotActive.into());
             }
-            let tail = chain_tail(tx, env, chain.root_job_id)?
-                .ok_or_else(|| anyhow!("math_chain_without_root"))?;
-            if req.expected_previous != Some(tail) {
-                return Ok(Admit::Stale(Stale {
-                    root_job_id: Some(chain.root_job_id),
-                    tail_job_id: Some(tail),
-                }));
-            }
-            (Some(chain.root_job_id), Some(tail))
+            // The job named as previous is the chain's newest exactly when it
+            // is one of the chain's jobs and no job names it as previous (each
+            // job has at most one successor: UNIQUE(env, root_job_id,
+            // previous_job_id)). Two index lookups, never a scan of the chain.
+            let previous = match req.expected_previous {
+                Some(p) if is_tail(tx, env, chain.root_job_id, p)? => p,
+                _ => {
+                    let tail = chain_tail(tx, env, chain.root_job_id)?
+                        .ok_or_else(|| anyhow!("math_chain_without_root"))?;
+                    return Ok(Admit::Stale(Stale {
+                        root_job_id: Some(chain.root_job_id),
+                        tail_job_id: Some(tail),
+                    }));
+                }
+            };
+            (Some(chain.root_job_id), Some(previous))
         }
         None if req.expected_previous.is_some() => {
             return Ok(Admit::Stale(Stale {
