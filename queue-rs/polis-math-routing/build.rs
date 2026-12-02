@@ -1,8 +1,8 @@
 //! Names this build's code identity as the environment value
 //! `POLIS_MATH_ROUTING_CODE_DIGEST` (`crate::CODE_DIGEST`): SHA-256, as 64
 //! lowercase hex, over the sources of the crates that decide what a routing
-//! job computes. For this crate, `polis-routing-plan` and
-//! `polis-routing-equation`, in that order: the `Cargo.toml`, the build
+//! job computes. For this crate, `polis-routing-plan`,
+//! `polis-routing-equation` and `polis-routing-draw`, in that order: the `Cargo.toml`, the build
 //! script if there is one, and every file under `src/`, in the order of
 //! their paths; each file as its path from the crate (with the crate's name
 //! first), a zero byte, its length as eight little-endian bytes, then its
@@ -15,10 +15,11 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-const CRATES: [(&str, &str); 3] = [
+const CRATES: [(&str, &str); 4] = [
     ("polis-math-routing", "."),
     ("polis-routing-plan", "../polis-routing-plan"),
     ("polis-routing-equation", "../polis-routing-equation"),
+    ("polis-routing-draw", "../polis-routing-draw"),
 ];
 
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
