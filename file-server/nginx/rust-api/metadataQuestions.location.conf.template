@@ -17,8 +17,9 @@ location = /api/v3/metadata/questions {
         return 418;
     }
     # The shared bound on every Rust route but votes, comments and the next
-    # comment (zone polis_api_others, in upstreams.conf): a request over it reaches neither polis-api nor
-    # Node; nginx answers it 503 with Retry-After (@polis_api_busy).
+    # comment (zone polis_api_others, in upstreams.conf): a request over it
+    # reaches neither polis-api nor Node; nginx answers it 503 with
+    # Retry-After (@polis_api_busy).
     limit_req zone=polis_api_others burst=100 nodelay;
     limit_req_status 429;
     limit_req_log_level info;

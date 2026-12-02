@@ -2461,28 +2461,32 @@ conf=$(included)
 [[ $(grep -c '^location @polis_api_busy {$' <<<"$conf") == 1 ]] || fail "shared bound: its busy answer is not rendered once"
 unbounded=$(awk '/^location /{loc=$0; bounded[loc]=0} /^    limit_req zone=polis_api_others burst=100 nodelay;$/{bounded[loc]=1}
   END {for (l in bounded) if (!bounded[l]) print l}' <<<"$conf" | sort)
-[[ $unbounded == $(printf '%s\n' 'location = /api/v3/comments {' 'location = /api/v3/nextComment {' \
+[[ $unbounded == "$(printf '%s\n' 'location = /api/v3/comments {' 'location = /api/v3/nextComment {' \
   'location = /api/v3/votes {' 'location = /api/v3/votes/me {' 'location @polis_api_busy {' \
   'location @polis_api_comment_handback {' 'location @polis_api_comment_write {' 'location @polis_api_vote_handback {' \
-  'location @polis_api_vote_write {' 'location @polis_node_api {' 'location @polis_topic_map_over_bound {' | sort) ]] \
+  'location @polis_api_vote_write {' 'location @polis_node_api {' 'location @polis_topic_map_over_bound {' | sort)" ]] \
   || fail "shared bound: the locations without it are not exactly the participation and named ones: $unbounded"
 heavy=$(awk '/^location /{loc=$0} /^    limit_req zone=polis_api_heavy burst=4 nodelay;$/{print loc}' <<<"$conf" | sort)
-[[ $heavy == $(printf '%s\n' 'location ~ ^/api/v3/delphi/runs/[^/]+$ {' 'location = /api/v3/delphi/run {' \
+[[ $heavy == "$(printf '%s\n' 'location ~ ^/api/v3/delphi/runs/[^/]+$ {' 'location = /api/v3/delphi/run {' \
   'location = /api/v3/treevite/myInvites/csv {' 'location = /api/v3/treevite/invites/csv {' 'location ~ ^/api/v3/xid/[^/]+$ {' \
-  'location ~ ^/api/v3/reportExport/[^/]+/(?:format[.]json|summary[.]csv|comments[.]csv|votes[.]csv|participant-votes[.]csv|participant-importance[.]csv|comment-groups[.]csv)$ {' | sort) ]] || fail "shared bound: the export zone is not in exactly the six locations: $heavy"
+  'location ~ ^/api/v3/reportExport/[^/]+/(?:format[.]json|summary[.]csv|comments[.]csv|votes[.]csv|participant-votes[.]csv|participant-importance[.]csv|comment-groups[.]csv)$ {' | sort)" ]] || fail "shared bound: the export zone is not in exactly the six locations: $heavy"
 start pca2,delphiTopicMap,votesRead,comments,nextComment
 expect '/api/v3/math/pca2?conversation_id=x' rust "shared bound: pca2 under the bound"
 expect '/api/v3/nextComment?conversation_id=x' rust "shared bound: the next comment"
-# 1000 requests at once, 16 at a time: the first 100 at least are polis-api's
-# (the burst); what exceeds the bound is nginx's busy 503, never Node's.
-burst() { docker exec "$p-proxy" sh -c "seq 1000 | xargs -P 16 -n 1 sh -c 'wget -qO- \"http://127.0.0.1$1\" 2>/dev/null || echo refused' _" | sort | uniq -c; }
+# 1000 requests at once, 16 at a time, one line each: the body (the stand-in's
+# name), or the status line of a refusal (BusyBox wget stops at a 4xx or 5xx
+# status line, so a refusal's headers and body are checked in
+# test-shadow-mirror.py, topic-map-rate). The first 100 at least are
+# polis-api's (the burst); what exceeds the bound is nginx's 503, never Node's.
+burst() { # path
+  docker exec -i "$p-proxy" sh -s "$1" <<'SH' | sort | uniq -c
+seq 1000 | xargs -P 16 -n 1 sh -c 'out=$(wget -S -qO- "http://127.0.0.1$1" 2>&1) && echo "$out" | tail -n 1 || echo "$out" | grep -o "HTTP/1.1 [0-9]*" | head -n 1' _ "$1"
+SH
+}
 answers=$(burst '/api/v3/math/pca2?conversation_id=x')
-rust=$(awk '$2 == "rust" { print $1 }' <<<"$answers"); refused=$(awk '$2 == "refused" { print $1 }' <<<"$answers")
+rust=$(awk '$2 == "rust" { print $1 }' <<<"$answers"); refused=$(awk '$2 == "HTTP/1.1" && $3 == "503" { print $1 }' <<<"$answers")
 [[ ${rust:-0} -ge 100 && ${refused:-0} -ge 1 && $(( ${rust:-0} + ${refused:-0} )) == 1000 ]] \
   || fail "shared bound: a burst of 1000 at pca2 answered: $answers"
-# The refusal itself, from a run of requests: the first one refused, whole.
-busy=$(docker exec "$p-proxy" sh -c 'for i in $(seq 400); do out=$(wget -S -O- "http://127.0.0.1/api/v3/math/pca2?conversation_id=x" 2>&1) || { echo "$out"; break; }; done' || true)
-grep -q 'HTTP/1.1 503' <<<"$busy" && grep -qi 'Retry-After: 1' <<<"$busy" && grep -qF 'polis_err_busy' <<<"$busy" || fail "shared bound: over the bound pca2 answered: $busy"
 # The participation routes carry no bound: the same burst at the next comment is polis-api's.
 sleep 2
 answers=$(burst '/api/v3/nextComment?conversation_id=x')
