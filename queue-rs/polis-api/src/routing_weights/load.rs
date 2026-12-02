@@ -33,8 +33,20 @@
 //!   SHA-256 is checked, the stored plan read with the draw crate's reader
 //!   (`StoredPlan::read`), and its rule checked against the chain's
 //!   configured rule; then it is held with its stated update and chain state.
-//! - **Reserve before work.** Each read reserves its rows' largest size
-//!   before it runs; each plan is held on a part of that reservation.
+//! - **Its own login, and nothing wider.** The connection logs in with the
+//!   loader's own password file (`POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE`;
+//!   absent, the DSN's own password), never the API's. On every connect,
+//!   before it listens, it asks the server whether its session can read any
+//!   of the participation tables (`PARTICIPATION_TABLES`); if it can, the
+//!   login is wider than the reader role, and the loader logs it, counts it
+//!   and ends the session without reading anything.
+//! - **Reserve before work.** Each read reserves, before it runs, its rows
+//!   at their largest and one plan's read at its peak
+//!   (`MAX_READ_PEAK_BYTES`), and keeps both until every row is gone; each
+//!   plan read is then held on a reservation of its own charge.
+//! - **One log line per connect, per read, and per configured chain with no
+//!   stored weights**, as JSON on standard error: internal ids and counts,
+//!   never a participant, a comment or a weight.
 //!
 //! What it never does: read `math_main` or any math result, parse a
 //! projection, compute or build a plan, read a vote, keep a clock that
@@ -44,16 +56,20 @@ use super::cache::{PlanRef, Poisoned, RoutingWeightsCache};
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::{HeldPlan, Refused, StatedUpdate, WeightsKey, retry_delay_ns};
 use polis_routing_draw::chain::{ChainKey, ChainState, NOTIFY_CHANNEL, Notice, routing_chain_key};
-use polis_routing_draw::{MAX_STORED_BYTES, StoredPlan};
+use polis_routing_draw::{MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, StoredPlan};
 use postgres::Client;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The loader's own database setting; absent or empty, it does not start.
 pub(crate) const ENV_DATABASE_URL: &str = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL";
+/// The loader's own password file; absent, the DSN's own password. Never
+/// the API's password file.
+pub(crate) const ENV_PASSWORD_FILE: &str = "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE";
 /// The cache's byte budget (default `DEFAULT_CACHE_BYTES`, 256 MiB).
 pub(crate) const ENV_CACHE_BYTES: &str = "POLIS_API_ROUTING_PLAN_CACHE_BYTES";
 /// The name the loader's connection gives the database.
@@ -73,6 +89,23 @@ pub(crate) const WAIT_SLICE: Duration = Duration::from_millis(500);
 pub(crate) const ROW_OVERHEAD: u64 = 4096;
 /// Reserved for the connection's own buffers while it is open.
 pub(crate) const CONNECTION_FIXED: u64 = 64 * 1024;
+
+/// Tables the loader's login must not be able to read: the participation
+/// path's. The API's own login can read them all; the reader role can read
+/// only the view. Asked by privilege, never read.
+pub(crate) const PARTICIPATION_TABLES: [&str; 4] = [
+    "public.votes",
+    "public.votes_latest_unique",
+    "public.comments",
+    "public.participants",
+];
+
+/// Whether this session can select from any of the tables named in `$1`
+/// (the whole table or any column); a table that does not exist counts as
+/// not readable. Reads only the catalog.
+pub(crate) const WIDE_LOGIN_STATEMENT: &str = "\
+SELECT coalesce(bool_or(has_any_column_privilege(c.oid, 'SELECT')), false) \
+FROM unnest($1::text[]) AS t(name) JOIN pg_catalog.pg_class c ON c.oid = to_regclass(t.name)";
 
 /// The one statement: for each wanted chain, the newest result among the
 /// chains of its key, the active chain's first, through the view; the
@@ -113,6 +146,7 @@ impl Chain {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) database_url: String,
+    pub(crate) password_file: Option<PathBuf>,
     pub(crate) cache_bytes: u64,
 }
 
@@ -131,15 +165,24 @@ impl Settings {
                 .parse()
                 .map_err(|_| anyhow::anyhow!("{ENV_CACHE_BYTES} is not a byte count"))?,
         };
+        let password_file = get(ENV_PASSWORD_FILE)
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
         Ok(Some(Self {
             database_url,
+            password_file,
             cache_bytes,
         }))
     }
 
-    /// The loader's own connector, under polis-api's transport settings.
+    /// The loader's own connector, under polis-api's transport settings and
+    /// with its own password file, never the API's.
     pub(crate) fn connector(&self) -> anyhow::Result<Connector> {
-        crate::config::connector_for_dsn(&self.database_url, APPLICATION_NAME)
+        crate::config::connector_for_dsn_with_password(
+            &self.database_url,
+            APPLICATION_NAME,
+            self.password_file.clone(),
+        )
     }
 }
 
@@ -154,6 +197,17 @@ pub(crate) struct Stats {
     pub(crate) installs: AtomicU64,
     pub(crate) refused: AtomicU64,
     pub(crate) backend: AtomicU64,
+    /// Configured chains a read found no stored weights for.
+    pub(crate) without_weights: AtomicU64,
+    /// Sessions ended because the login could read a participation table.
+    pub(crate) wide_login: AtomicU64,
+}
+
+/// Where the loader's log lines go: standard error in production.
+pub(crate) type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn to_stderr(line: &str) {
+    eprintln!("{line}");
 }
 
 /// Where the loader is, for a test to act between two steps.
@@ -202,6 +256,7 @@ pub(crate) struct Loader {
     stop: Arc<AtomicBool>,
     hooks: Box<dyn Hooks>,
     backoff: fn(u32) -> Duration,
+    log: LogSink,
 }
 
 /// The named backoff after a failed read, with this process's jitter.
@@ -228,6 +283,7 @@ impl Loader {
             stop: Arc::new(AtomicBool::new(false)),
             hooks: Box::new(NoHooks),
             backoff,
+            log: Arc::new(to_stderr),
         }
     }
 
@@ -240,6 +296,11 @@ impl Loader {
     #[cfg(test)]
     pub(crate) fn with_hooks(mut self, hooks: Box<dyn Hooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn with_log(mut self, log: LogSink) -> Self {
+        self.log = log;
         self
     }
     #[cfg(test)]
@@ -295,17 +356,40 @@ impl Loader {
         let backend: i32 = client
             .query_one("SELECT pg_backend_pid()", &[])?
             .try_get(0)?;
+        let tables: Vec<&str> = PARTICIPATION_TABLES.to_vec();
+        let wide: bool = client
+            .query_one(WIDE_LOGIN_STATEMENT, &[&tables])?
+            .try_get(0)?;
         client.set_deadline(None);
         self.stats.connects.fetch_add(1, Ordering::Relaxed);
         self.stats
             .backend
             .store(u64::try_from(backend).unwrap_or(0), Ordering::Relaxed);
+        if wide {
+            // A login that can read what the participation path writes is
+            // not the reader role: refuse to go on with it.
+            self.stats.wide_login.fetch_add(1, Ordering::Relaxed);
+            self.log(serde_json::json!({
+                "event": "routing_weights_login_too_wide",
+                "application_name": APPLICATION_NAME,
+                "backend_pid": backend,
+            }));
+            return Err(Ended::Database);
+        }
         // LISTEN first, then read: nothing that lands between is missed.
         client.batch_execute(&format!("LISTEN {NOTIFY_CHANNEL}"))?;
         self.stats.listens.fetch_add(1, Ordering::Relaxed);
+        self.log(serde_json::json!({
+            "event": "routing_weights_listening",
+            "application_name": APPLICATION_NAME,
+            "backend_pid": backend,
+            "channel": NOTIFY_CHANNEL,
+            "env": self.env,
+            "chains_configured": self.chains.len(),
+        }));
         self.hooks.at(Stage::Listening, backend);
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
-        self.read(client, &all)?;
+        self.read(client, &all, "connect")?;
         *failures = 0;
         self.hooks.at(Stage::ReadAll, backend);
         loop {
@@ -315,9 +399,25 @@ impl Loader {
             self.hooks.at(Stage::Waiting, backend);
             let mut pending = BTreeSet::new();
             {
+                // One slice, bounded by the clock: a stream of notices ends
+                // the wait when the slice is over, however close together
+                // they come, so the pending reads and the stop flag are
+                // always reached.
+                let until = Instant::now() + WAIT_SLICE;
                 let mut notes = client.notifications();
-                let mut it = notes.timeout_iter(WAIT_SLICE);
-                while let Some(n) = postgres::fallible_iterator::FallibleIterator::next(&mut it)? {
+                loop {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    let mut it = notes.timeout_iter(until - now);
+                    let Some(n) = postgres::fallible_iterator::FallibleIterator::next(&mut it)?
+                    else {
+                        break;
+                    };
                     self.stats.notices.fetch_add(1, Ordering::Relaxed);
                     if n.channel() != NOTIFY_CHANNEL {
                         continue;
@@ -338,27 +438,38 @@ impl Loader {
                 return Err(Ended::Database);
             }
             for key in pending {
-                self.read(client, &[key])?;
+                self.read(client, &[key], "notice")?;
             }
             self.cache.reclaim()?;
         }
     }
 
-    /// One statement for `keys`, then each row checked and held. A budget
-    /// that cannot take every row at once reads them one chain at a time.
-    fn read(&mut self, client: &mut Client, keys: &[WeightsKey]) -> Result<(), Ended> {
+    /// One statement for `keys`, then each row checked and held. Before the
+    /// statement runs it reserves every row at its largest and one plan's
+    /// read at its peak, and keeps both until every row is gone, so the rows
+    /// fetched and the plan being read are charged; each plan read is held
+    /// on a reservation of its own charge. A budget that cannot take every
+    /// row at once reads them one chain at a time.
+    fn read(
+        &mut self,
+        client: &mut Client,
+        keys: &[WeightsKey],
+        trigger: &str,
+    ) -> Result<(), Ended> {
         if keys.is_empty() {
             return Ok(());
         }
         let per_row = u64::try_from(MAX_STORED_BYTES)
             .unwrap_or(u64::MAX)
             .saturating_add(ROW_OVERHEAD);
-        let all = per_row.saturating_mul(u64::try_from(keys.len()).unwrap_or(u64::MAX));
+        let all = per_row
+            .saturating_mul(u64::try_from(keys.len()).unwrap_or(u64::MAX))
+            .saturating_add(MAX_READ_PEAK_BYTES);
         let cache = Arc::clone(&self.cache);
-        let Some(mut reserved) = cache.reserve(all)? else {
+        let Some(rows_and_read) = cache.reserve(all)? else {
             if keys.len() > 1 {
                 for key in keys {
-                    self.read(client, std::slice::from_ref(key))?;
+                    self.read(client, std::slice::from_ref(key), trigger)?;
                 }
             } else {
                 self.stats.refused.fetch_add(1, Ordering::Relaxed);
@@ -373,27 +484,64 @@ impl Loader {
         client.set_deadline(None);
         let rows = rows?;
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
-        for row in rows {
-            let Some(held) = self.held(&row) else {
-                self.stats.refused.fetch_add(1, Ordering::Relaxed);
+        let (mut found, mut installed, mut unchanged, mut refused) = (BTreeSet::new(), 0, 0, 0);
+        for row in &rows {
+            if let Some(key) = row_key(row) {
+                found.insert(key);
+            }
+            let Some(held) = self.held(row) else {
+                refused += 1;
                 continue;
             };
-            let charge = held.charge();
-            let Some(part) = cache.split(&mut reserved, charge)? else {
-                self.stats.refused.fetch_add(1, Ordering::Relaxed);
+            let Some(part) = cache.reserve(held.charge())? else {
+                refused += 1;
                 continue;
             };
             match cache.install(PlanRef::new(held), part)? {
-                Ok(_) => {
-                    self.stats.installs.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(Refused::Unchanged) => {}
-                Err(_) => {
-                    self.stats.refused.fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(_) => installed += 1,
+                Err(Refused::Unchanged) => unchanged += 1,
+                Err(_) => refused += 1,
             }
         }
+        drop(rows);
+        drop(rows_and_read);
+        self.stats.installs.fetch_add(installed, Ordering::Relaxed);
+        self.stats.refused.fetch_add(refused, Ordering::Relaxed);
+        let mut without = 0u64;
+        for key in keys.iter().filter(|k| !found.contains(*k)) {
+            without += 1;
+            let Some(chain) = self.chains.get(key) else {
+                continue;
+            };
+            self.log(serde_json::json!({
+                "event": "routing_weights_no_stored_weights",
+                "trigger": trigger,
+                "env": self.env,
+                "zid": key.zid,
+                "math_env": chain.math_env,
+                "rule_sha256": polis_routing_draw::chain::hex(&chain.rule_digest),
+                "chain_key": key.chain_key.to_hex(),
+            }));
+        }
+        self.stats
+            .without_weights
+            .fetch_add(without, Ordering::Relaxed);
+        self.log(serde_json::json!({
+            "event": "routing_weights_load",
+            "trigger": trigger,
+            "env": self.env,
+            "chains_asked": keys.len(),
+            "chains_with_weights": found.len(),
+            "chains_without_weights": without,
+            "installed": installed,
+            "unchanged": unchanged,
+            "refused": refused,
+        }));
         Ok(())
+    }
+
+    fn log(&self, line: serde_json::Value) {
+        (self.log)(&line.to_string());
     }
 
     /// One row as a held plan, or `None` when anything in it is not what
@@ -401,9 +549,7 @@ impl Loader {
     /// the reader's limit, a digest that is not the output's, bytes the
     /// reader refuses, or a plan of another rule than the chain's.
     fn held(&self, row: &postgres::Row) -> Option<HeldPlan> {
-        let zid: i32 = row.try_get("zid").ok()?;
-        let chain_key = ChainKey::parse_hex(row.try_get::<_, &str>("chain_key").ok()?)?;
-        let key = WeightsKey { zid, chain_key };
+        let key = row_key(row)?;
         let chain = self.chains.get(&key)?;
         let output: &[u8] = row.try_get::<_, Option<&[u8]>>("output").ok()??;
         let digest: [u8; 32] = Sha256::digest(output).into();
@@ -428,6 +574,14 @@ impl Loader {
         };
         Some(HeldPlan::new(key, update, plan))
     }
+}
+
+/// The chain a row names, if its two key columns read.
+fn row_key(row: &postgres::Row) -> Option<WeightsKey> {
+    Some(WeightsKey {
+        zid: row.try_get("zid").ok()?,
+        chain_key: ChainKey::parse_hex(row.try_get::<_, &str>("chain_key").ok()?)?,
+    })
 }
 
 /// Starts the loader on its own named OS thread. Nothing calls this yet.

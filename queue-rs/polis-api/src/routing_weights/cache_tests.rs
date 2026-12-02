@@ -3,7 +3,10 @@
 //! borrow another database setting.
 
 use super::cache::{PlanRef, RoutingWeightsCache};
-use super::load::{ENV_CACHE_BYTES, ENV_DATABASE_URL, Settings};
+use super::load::{
+    ENV_CACHE_BYTES, ENV_DATABASE_URL, ENV_PASSWORD_FILE, PARTICIPATION_TABLES, Settings,
+    WIDE_LOGIN_STATEMENT,
+};
 use polis_routing_draw::cache::{HeldPlan, Lookup, MissReason, StatedUpdate, WeightsKey};
 use polis_routing_draw::chain::{ChainState, routing_chain_key};
 use polis_routing_draw::{ParamSet, STORED_FORMAT, StoredPlan, rule_text_digest};
@@ -150,15 +153,23 @@ fn request_never_calls_note_seen() {
 }
 
 /// The loader never reads the math result: its statement names only the
-/// view, and the module names no math table.
+/// view, and the module names no math table. The one list of participation
+/// tables it names is asked about by privilege only: the statement that
+/// takes it reads the catalog and names no table of its own.
 #[test]
 fn loader_never_reads_math_main() {
     let load = include_str!("load.rs");
-    let code: String = load
+    let list_start = load.find("pub(crate) const PARTICIPATION_TABLES").unwrap();
+    let list_end = list_start + load[list_start..].find("];").unwrap();
+    let without_list = format!("{}{}", &load[..list_start], &load[list_end..]);
+    let code: String = without_list
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(PARTICIPATION_TABLES.contains(&"public.votes"));
+    assert!(WIDE_LOGIN_STATEMENT.contains("has_any_column_privilege"));
+    assert!(!WIDE_LOGIN_STATEMENT.contains("public."));
     for name in [
         "math_main",
         "math_ticks",
@@ -191,6 +202,7 @@ fn loader_uses_no_participation_pool() {
     let s = Settings::from(own).unwrap().unwrap();
     assert_eq!(s.database_url, "postgres://reader@127.0.0.1/polis");
     assert_eq!(s.cache_bytes, 1_048_576);
+    assert_eq!(s.password_file, None);
     let bad = |name: &str| match name {
         ENV_DATABASE_URL => Some("postgres://reader@127.0.0.1/polis".to_string()),
         ENV_CACHE_BYTES => Some("lots".to_string()),
@@ -213,4 +225,32 @@ fn loader_uses_no_participation_pool() {
             .join("\n");
         assert!(!code.contains(name), "load.rs names {name}");
     }
+}
+
+/// The loader's login has a password of its own: the API's password file
+/// never applies to it, and its own setting does.
+#[test]
+fn the_loader_password_file_is_its_own() {
+    let api_only = |name: &str| match name {
+        ENV_DATABASE_URL => Some("postgres://reader@127.0.0.1/polis".to_string()),
+        "POLIS_API_DB_PASSWORD_FILE" => Some("/run/secrets/api".to_string()),
+        _ => None,
+    };
+    let s = Settings::from(api_only).unwrap().unwrap();
+    assert_eq!(s.password_file, None);
+    let own = |name: &str| match name {
+        ENV_PASSWORD_FILE => Some("/run/secrets/routing-reader".to_string()),
+        _ => api_only(name),
+    };
+    let s = Settings::from(own).unwrap().unwrap();
+    assert_eq!(
+        s.password_file.as_deref(),
+        Some(std::path::Path::new("/run/secrets/routing-reader"))
+    );
+    // The loader builds its connector with its own password file, never
+    // through the API's.
+    let load = include_str!("load.rs");
+    assert!(load.contains("connector_for_dsn_with_password("));
+    assert!(!load.contains("POLIS_API_DB_PASSWORD_FILE"));
+    assert!(!load.contains("connector_for_dsn("));
 }

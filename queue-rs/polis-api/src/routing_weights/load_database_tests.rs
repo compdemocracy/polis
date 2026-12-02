@@ -14,7 +14,7 @@
 
 use super::cache::RoutingWeightsCache;
 use super::cache_tests::{stored_weights_bytes, stored_weights_digest};
-use super::load::{APPLICATION_NAME, Chain, Hooks, Loader, Stage, Stats, spawn};
+use super::load::{APPLICATION_NAME, Chain, Hooks, Loader, LogSink, Stage, Stats, spawn};
 use polis_queue_adapter::jobs::config::TransportKind;
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::{Lookup, WeightsKey};
@@ -36,6 +36,7 @@ struct Db {
     name: String,
     app: String,
     reader: String,
+    wide: String,
 }
 
 impl Db {
@@ -46,15 +47,17 @@ impl Db {
             .parse()
             .unwrap();
         let pid = std::process::id();
-        let (name, app, reader) = (
+        let (name, app, reader, wide) = (
             format!("routing_weights_{pid}"),
             format!("routing_weights_app_{pid}"),
             format!("routing_weights_reader_{pid}"),
+            format!("routing_weights_wide_{pid}"),
         );
         let mut su = admin.connect(NoTls).unwrap();
         for sql in [
             format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
             format!("DROP ROLE IF EXISTS {reader}"),
+            format!("DROP ROLE IF EXISTS {wide}"),
             format!("DROP ROLE IF EXISTS {app}"),
             format!("CREATE ROLE {app} LOGIN CREATEROLE"),
             format!("CREATE DATABASE {name} OWNER {app}"),
@@ -82,6 +85,7 @@ impl Db {
             name,
             app,
             reader,
+            wide,
         };
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../server/postgres/migrations");
@@ -131,8 +135,13 @@ impl Db {
 
     /// The loader's connector: the reader login, over loopback.
     fn connector(&self) -> Connector {
+        self.connector_as(&self.reader)
+    }
+
+    /// A loader connector for `user`, over loopback.
+    fn connector_as(&self, user: &str) -> Connector {
         Connector::from_parts(
-            &self.url(&self.reader),
+            &self.url(user),
             &TransportKind::Loopback,
             None,
             APPLICATION_NAME,
@@ -195,6 +204,7 @@ impl Drop for Db {
                 self.name
             ));
             let _ = su.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.reader));
+            let _ = su.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.wide));
             let _ = su.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.app));
         }
     }
@@ -222,7 +232,8 @@ fn send_notice(su: &mut Client) {
         zid: ZID,
         chain_key: chain().key().chain_key,
     }
-    .payload();
+    .payload()
+    .unwrap();
     su.execute("SELECT pg_notify($1, $2)", &[&NOTIFY_CHANNEL, &payload])
         .unwrap();
 }
@@ -260,12 +271,23 @@ struct Running {
 
 impl Running {
     fn start(db: &Db, hooks: Option<Box<dyn Hooks>>) -> Self {
+        Self::start_with(db.connector(), hooks, None)
+    }
+
+    fn start_with(
+        connector: Connector,
+        hooks: Option<Box<dyn Hooks>>,
+        log: Option<LogSink>,
+    ) -> Self {
         let key = chain().key();
         let cache = Arc::new(RoutingWeightsCache::new(64 * 1024 * 1024, [key]).unwrap());
-        let mut loader = Loader::new(db.connector(), ENV.into(), [chain()], Arc::clone(&cache))
-            .with_backoff(quick);
+        let mut loader =
+            Loader::new(connector, ENV.into(), [chain()], Arc::clone(&cache)).with_backoff(quick);
         if let Some(h) = hooks {
             loader = loader.with_hooks(h);
+        }
+        if let Some(l) = log {
+            loader = loader.with_log(l);
         }
         let stats = loader.stats();
         let stop = loader.stop_flag();
@@ -386,7 +408,8 @@ fn notify_loads_once_per_result() {
         zid: ZID,
         chain_key: key().chain_key,
     }
-    .payload();
+    .payload()
+    .unwrap();
     db.su()
         .execute("SELECT pg_notify($1, $2)", &[&NOTIFY_CHANNEL, &other])
         .unwrap();
@@ -552,4 +575,153 @@ fn the_reader_login_reads_only_the_view() {
             "{table} was readable"
         );
     }
+}
+
+/// A stream of notices for a chain this box does not hold, closer together
+/// than the wait slice, never starves the reads: a result notified once
+/// during the stream is held well within it, and a stop set during the
+/// stream ends the loader's thread.
+#[test]
+fn a_notice_flood_never_starves_the_reads() {
+    let db = Db::new();
+    db.chain(1, "active");
+    let mut run = Running::start(&db, None);
+    run.wait("the first read", |r| r.n(|s| &s.reads) == 1);
+    let flooding = Arc::new(AtomicBool::new(true));
+    let flood = {
+        let flooding = Arc::clone(&flooding);
+        let config = db.su_config();
+        std::thread::spawn(move || {
+            let mut su = config.connect(NoTls).unwrap();
+            let other = Notice {
+                env: ENV.into(),
+                zid: ZID + 1,
+                chain_key: polis_routing_draw::chain::routing_chain_key(
+                    ZID + 1,
+                    MATH_ENV,
+                    &stored_weights_digest(),
+                ),
+            }
+            .payload()
+            .unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            while flooding.load(Ordering::SeqCst) && Instant::now() < until {
+                su.execute("SELECT pg_notify($1, $2)", &[&NOTIFY_CHANNEL, &other])
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    run.wait("the flood", |r| r.n(|s| &s.notices) >= 3);
+    let sent = Instant::now();
+    db.result(1, 10, 1);
+    db.notify();
+    run.wait("the plan", |r| r.held().is_some());
+    let took = sent.elapsed();
+    assert!(took < Duration::from_millis(1500), "held after {took:?}");
+    assert_eq!(run.n(|s| &s.reads), 2);
+    // A stop during the flood ends the thread.
+    run.stop.store(true, Ordering::SeqCst);
+    let stopping = Instant::now();
+    run.thread.take().unwrap().join().unwrap();
+    let took = stopping.elapsed();
+    assert!(took < Duration::from_millis(1500), "stopped after {took:?}");
+    flooding.store(false, Ordering::SeqCst);
+    flood.join().unwrap();
+}
+
+/// A login that can read the votes table is not the reader role: the loader
+/// logs it, ends the session before it listens, and never holds a plan.
+#[test]
+fn a_login_that_can_read_votes_never_installs_a_plan() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    db.su()
+        .batch_execute(&format!(
+            "CREATE ROLE {w} LOGIN; GRANT polis_routing_reader TO {w}; \
+             GRANT SELECT ON public.votes TO {w};",
+            w = db.wide
+        ))
+        .unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink: LogSink = {
+        let lines = Arc::clone(&lines);
+        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_owned()))
+    };
+    let run = Running::start_with(db.connector_as(&db.wide), None, Some(sink));
+    run.wait("two refused sessions", |r| r.n(|s| &s.wide_login) >= 2);
+    assert_eq!(run.held(), None);
+    assert_eq!(run.n(|s| &s.installs), 0);
+    assert_eq!(run.n(|s| &s.listens), 0);
+    assert_eq!(run.n(|s| &s.reads), 0);
+    assert!(run.n(|s| &s.failures) >= 1);
+    let lines = lines.lock().unwrap().clone();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"event\":\"routing_weights_login_too_wide\"")),
+        "{lines:?}"
+    );
+    // The reader login, on the same database, loads the same result.
+    let reader = Running::start(&db, None);
+    reader.wait("the plan", |r| r.held().is_some());
+}
+
+/// The loader's lines: one when it listens (its backend and the chains
+/// configured), one per read, and one for each configured chain a read
+/// found no stored weights for; ids and counts only.
+#[test]
+fn the_loader_logs_its_listen_each_read_and_each_chain_without_weights() {
+    let db = Db::new();
+    db.chain(1, "active");
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink: LogSink = {
+        let lines = Arc::clone(&lines);
+        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_owned()))
+    };
+    let run = Running::start_with(db.connector(), None, Some(sink));
+    run.wait("the first read", |r| r.n(|s| &s.reads) == 1);
+    db.result(1, 10, 1);
+    db.notify();
+    run.wait("the plan", |r| r.held().is_some());
+    let until = Instant::now() + Duration::from_secs(15);
+    while lines.lock().unwrap().len() < 4 {
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for the read's line"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(run.n(|s| &s.without_weights), 1);
+    let lines: Vec<serde_json::Value> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        events,
+        [
+            "routing_weights_listening",
+            "routing_weights_no_stored_weights",
+            "routing_weights_load",
+            "routing_weights_load",
+        ],
+        "{lines:?}"
+    );
+    let backend = i64::try_from(run.n(|s| &s.backend)).unwrap();
+    assert_eq!(lines[0]["backend_pid"], backend);
+    assert_eq!(lines[0]["application_name"], APPLICATION_NAME);
+    assert_eq!(lines[0]["channel"], NOTIFY_CHANNEL);
+    assert_eq!(lines[0]["chains_configured"], 1);
+    assert_eq!(lines[1]["zid"], ZID);
+    assert_eq!(lines[1]["math_env"], MATH_ENV);
+    assert_eq!(lines[1]["chain_key"], key().chain_key.to_hex());
+    assert_eq!(lines[2]["trigger"], "connect");
+    assert_eq!(lines[2]["chains_without_weights"], 1);
+    assert_eq!(lines[3]["trigger"], "notice");
+    assert_eq!(lines[3]["chains_with_weights"], 1);
+    assert_eq!(lines[3]["installed"], 1);
 }
