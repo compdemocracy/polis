@@ -420,8 +420,9 @@ prefers the token's participant (`req.p.pid ?? req.p.not_voted_by_pid`); with
 no token it trusts the number as sent. Rust does not: a participant number is
 served only beside a verified participant token (`POLIS_API_PARTICIPANT_READS`)
 and only when it is that token's own participant, and is otherwise handed back
-as `pid_parameter`. So is any other spelling Node's `parseInt` would read
-(`01`, `1.5`, `5abc`, a repeat, an array).
+as `pid_parameter`. So is any other spelling: one Node's `parseInt` reads
+its own way (`01`, `1.5`, `5abc`, `-2`), and a repeat or an array, which
+Node reads as no number at all (the anonymous read).
 
 Normal weighted selection requires `TOPICAL_COMMENT_RATIO=0` in both Node and
 Rust. Preserve the same value when configuring the processes. Any other Rust
