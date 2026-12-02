@@ -5,7 +5,8 @@
 # environment, threads, processes, output or global state; the same list as
 # the routing equation crate's; build.rs, which runs at build time only and
 # reads the compiler's release, is outside it) and the dependency rule (it depends on
-# polis-routing-equation, serde, serde_json and sha2, and nothing else);
+# polis-routing-equation, polis-routing-draw, serde, serde_json and sha2, and
+# nothing else);
 # the fixture checksums are checked last. They
 # are review aids, not a proof: someone editing this script defeats them.
 . "$(dirname "$0")/runtime.sh"
@@ -70,14 +71,14 @@ PY
 echo 'source scan: nothing forbidden under src/'
 
 # The dependency rule, read from cargo metadata: the crate's direct
-# dependencies of every kind are exactly these four.
+# dependencies of every kind are exactly these five.
 METADATA="$(mktemp)"
 trap 'rm -f "$METADATA"' EXIT
 (cd "$CHECK_ROOT/queue-rs" && cargo metadata --format-version 1 --locked --all-features) > "$METADATA" \
   || fail 'cargo metadata failed'
 python3 -I - "$METADATA" "$CHECK_ROOT/queue-rs" <<'PY3' || fail 'the dependency rule failed'
 import json, os, sys
-ALLOWED = {"polis-routing-equation", "serde", "serde_json", "sha2"}
+ALLOWED = {"polis-routing-equation", "polis-routing-draw", "serde", "serde_json", "sha2"}
 meta = json.load(open(sys.argv[1]))
 pkgs = [p for p in meta["packages"] if p["name"] == "polis-routing-plan"]
 if len(pkgs) != 1:
@@ -100,9 +101,9 @@ for edge in nodes[0]["deps"]:
     name = target["name"]
     if name not in ALLOWED:
         sys.exit(f"unexpected resolved dependency: {name}")
-    if name == "polis-routing-equation":
+    if name in ("polis-routing-equation", "polis-routing-draw"):
         if os.path.realpath(os.path.dirname(target["manifest_path"])) != os.path.join(root, name):
-            sys.exit("equation dependency is outside its expected directory")
+            sys.exit(f"{name} dependency is outside its expected directory")
     elif target.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
         sys.exit(f"{name} is not the locked crates.io dependency")
 print("dependency rule: polis-routing-plan depends on " + ", ".join(sorted(deps)))

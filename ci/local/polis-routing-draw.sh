@@ -5,7 +5,7 @@
 # hold it to: the source scan (as the routing plan crate's: nothing under src/
 # reaches files, network, clock, environment, threads, processes, output or
 # global state), the name scan (no rule evaluation entry point under src/), and
-# the dependency rule (it depends on serde and serde_json, and on no
+# the dependency rule (it depends on serde, serde_json and sha2, and on no
 # polis-routing-* crate). They are review aids, not a proof: someone editing
 # this script defeats them.
 . "$(dirname "$0")/runtime.sh"
@@ -84,7 +84,8 @@ PY2
 echo 'name scan: no rule evaluation entry point under src/'
 
 # The dependency rule, read from cargo metadata: the crate's direct
-# dependencies of every kind are exactly serde and serde_json, resolved to
+# dependencies of every kind are exactly serde, serde_json and sha2 (the
+# stored form's rule digest), resolved to
 # crates.io, and nothing it resolves is a polis-routing-* crate.
 METADATA="$(mktemp)"
 trap 'rm -f "$METADATA"' EXIT
@@ -92,7 +93,7 @@ trap 'rm -f "$METADATA"' EXIT
   || fail 'cargo metadata failed'
 python3 -I - "$METADATA" <<'PY3' || fail 'the dependency rule failed'
 import json, sys
-ALLOWED = {"serde", "serde_json"}
+ALLOWED = {"serde", "serde_json", "sha2"}
 meta = json.load(open(sys.argv[1]))
 pkgs = [p for p in meta["packages"] if p["name"] == "polis-routing-draw"]
 if len(pkgs) != 1:

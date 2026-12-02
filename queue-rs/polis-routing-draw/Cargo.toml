@@ -18,6 +18,9 @@ serde = { version = "1", features = ["derive"] }
 # float_roundtrip: every number is read correctly rounded (stored weights and
 # receipts are compared bit for bit).
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The SHA-256 implementation the workspace already locks: the stored form's
+# rule digest.
+sha2 = "0.10"
 
 [lints.clippy]
 unwrap_used = "deny"
