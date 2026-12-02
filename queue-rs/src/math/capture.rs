@@ -27,9 +27,12 @@ pub const DEFAULT_PROJECTION_LIMIT: i32 = 4 * 1024 * 1024;
 
 /// The document fields the capture reads, by the names the Python engine
 /// writes (`delphi/polismath/conversation/conversation.py`, `to_dict`).
-/// `pca` is read as its two parts only (`center`, `comps`). `tids` is the
-/// column order `pca.center` and `pca.comps` are aligned to.
-pub const FIELDS: [&str; 12] = [
+/// `pca` is read as three parts only (`center`, `comps`,
+/// `comment-extremity`). `tids` is the column order `pca.center`,
+/// `pca.comps` and `pca.comment-extremity` are aligned to. `group-votes`
+/// and `pca.comment-extremity` are what the routing weights read beside the
+/// fields the math steps read, so one capture serves both.
+pub const FIELDS: [&str; 13] = [
     "mod-out",
     "meta-tids",
     "in-conv",
@@ -42,6 +45,7 @@ pub const FIELDS: [&str; 12] = [
     "repness",
     "consensus",
     "comment-priorities",
+    "group-votes",
 ];
 
 /// The fields Python stores on the served axis (it writes them through
@@ -71,14 +75,16 @@ CROSS JOIN LATERAL (SELECT json_build_object( \
     'tids', (m.data -> 'tids')::json, \
     'pca', json_build_object( \
         'center', (m.data -> 'pca' -> 'center')::json, \
-        'comps', (m.data -> 'pca' -> 'comps')::json), \
+        'comps', (m.data -> 'pca' -> 'comps')::json, \
+        'comment-extremity', (m.data -> 'pca' -> 'comment-extremity')::json), \
     'base-clusters', (m.data -> 'base-clusters')::json, \
     'group-clusters', (m.data -> 'group-clusters')::json, \
     'user-vote-counts', (m.data -> 'user-vote-counts')::json, \
     'votes-base', (m.data -> 'votes-base')::json, \
     'repness', (m.data -> 'repness')::json, \
     'consensus', (m.data -> 'consensus')::json, \
-    'comment-priorities', (m.data -> 'comment-priorities')::json \
+    'comment-priorities', (m.data -> 'comment-priorities')::json, \
+    'group-votes', (m.data -> 'group-votes')::json \
   )::text AS doc) p \
 WHERE m.zid = $1::integer AND m.math_env = $2::text";
 
@@ -109,10 +115,12 @@ pub enum CaptureError {
     Uncommitted {
         math_tick: i64,
     },
-    /// The projection is larger than the limit; only its length was read.
+    /// The projection is larger than the limit; only its length (and the
+    /// row's tick, so a caller can record which update it refused) was read.
     TooLarge {
         bytes: i64,
         limit: i32,
+        math_tick: i64,
     },
     /// A field is not the shape the capture reads (the field's name).
     Shape(&'static str),
@@ -126,8 +134,15 @@ impl fmt::Display for CaptureError {
             Self::Uncommitted { math_tick } => {
                 write!(f, "math_capture_uncommitted: math_tick {math_tick}")
             }
-            Self::TooLarge { bytes, limit } => {
-                write!(f, "math_capture_too_large: {bytes} bytes, limit {limit}")
+            Self::TooLarge {
+                bytes,
+                limit,
+                math_tick,
+            } => {
+                write!(
+                    f,
+                    "math_capture_too_large: {bytes} bytes, limit {limit}, math_tick {math_tick}"
+                )
             }
             Self::Shape(field) => write!(f, "math_capture_shape: {field}"),
             Self::Database(e) => write!(f, "math_capture_database: {e}"),
@@ -190,6 +205,7 @@ pub fn read_capture(
         return Err(CaptureError::TooLarge {
             bytes: doc_bytes,
             limit: limits.projection_bytes,
+            math_tick,
         });
     };
     Capture::from_row(
@@ -293,9 +309,10 @@ impl Capture {
 
     /// One field of the projection as read, by its name in `FIELDS`. A field
     /// the document lacks reads as JSON null, except `pca`, which is always
-    /// `{"center": ..., "comps": ...}` with each part null when absent (so a
-    /// document with no `pca` gives `{"center":null,"comps":null}`). `None`
-    /// only for a name not in `FIELDS`.
+    /// `{"center": ..., "comps": ..., "comment-extremity": ...}` with each
+    /// part null when absent (so a document with no `pca` gives
+    /// `{"center":null,"comment-extremity":null,"comps":null}`). `None` only
+    /// for a name not in `FIELDS`.
     /// Every value is as stored: the fields in `SERVED_AXIS` are on the
     /// served axis, not the engine's.
     pub fn field(&self, name: &str) -> Option<&Value> {
@@ -388,7 +405,7 @@ mod tests {
 
     /// A projection as the statement builds it from a jsonb column: keys in
     /// jsonb's order, a space after each colon and comma.
-    const PROJECTION: &str = r#"{"mod-out" : [7, 3], "meta-tids" : null, "in-conv" : [2, 1, 5], "tids" : [3, 7, 1], "pca" : {"center" : [0.25, -1.5e-05], "comps" : [[1.0, 0.0], [0.0, 1.0]]}, "base-clusters" : {"x": [0.5], "y": [-0.5], "id": [0], "count": [3], "members": [[1, 2, 5]]}, "group-clusters" : [{"id": 0, "members": [0], "center": [0.5, -0.5]}], "user-vote-counts" : {"1": 4, "2": 3, "5": 1}, "votes-base" : null, "repness" : {"0": []}, "consensus" : {"agree": [], "disagree": []}, "comment-priorities" : null}"#;
+    const PROJECTION: &str = r#"{"mod-out" : [7, 3], "meta-tids" : null, "in-conv" : [2, 1, 5], "tids" : [3, 7, 1], "pca" : {"center" : [0.25, -1.5e-05], "comps" : [[1.0, 0.0], [0.0, 1.0]], "comment-extremity" : [0.5, 0.0, 1.25]}, "base-clusters" : {"x": [0.5], "y": [-0.5], "id": [0], "count": [3], "members": [[1, 2, 5]]}, "group-clusters" : [{"id": 0, "members": [0], "center": [0.5, -0.5]}], "user-vote-counts" : {"1": 4, "2": 3, "5": 1}, "votes-base" : null, "repness" : {"0": []}, "consensus" : {"agree": [], "disagree": []}, "comment-priorities" : null, "group-votes" : {"0" : {"n-members" : 3, "votes" : {"3" : {"A" : 1, "D" : 0, "S" : 2}}}}}"#;
 
     fn capture(projection: &str) -> Capture {
         match Capture::from_row(
@@ -410,7 +427,7 @@ mod tests {
         let a = capture(PROJECTION);
         // The same document as a json column would give it: other key order,
         // no spaces, numbers spelled differently.
-        let reordered = r#"{"comment-priorities":null,"consensus":{"disagree":[],"agree":[]},"repness":{"0":[]},"votes-base":null,"user-vote-counts":{"5":1,"2":3,"1":4},"group-clusters":[{"center":[0.50,-0.5],"members":[0],"id":0}],"base-clusters":{"members":[[1,2,5]],"count":[3],"id":[0],"y":[-0.5],"x":[0.5]},"pca":{"comps":[[1.0,0.0],[0.0,1.0]],"center":[0.25,-0.000015]},"tids":[3,7,1],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3]}"#;
+        let reordered = r#"{"group-votes":{"0":{"votes":{"3":{"S":2,"D":0,"A":1}},"n-members":3}},"comment-priorities":null,"consensus":{"disagree":[],"agree":[]},"repness":{"0":[]},"votes-base":null,"user-vote-counts":{"5":1,"2":3,"1":4},"group-clusters":[{"center":[0.50,-0.5],"members":[0],"id":0}],"base-clusters":{"members":[[1,2,5]],"count":[3],"id":[0],"y":[-0.5],"x":[0.5]},"pca":{"comment-extremity":[0.50,0.0,1.25],"comps":[[1.0,0.0],[0.0,1.0]],"center":[0.25,-0.000015]},"tids":[3,7,1],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3]}"#;
         let b = capture(reordered);
         assert_eq!(a.canonical_bytes(), b.canonical_bytes());
         assert_eq!(a.digest(), b.digest());
@@ -418,7 +435,7 @@ mod tests {
         let text = String::from_utf8(a.canonical_bytes()).unwrap_or_default();
         assert_eq!(
             text,
-            r#"{"caching_tick":9,"last_vote_timestamp":1700000000123,"math_env":"prod","math_tick":41,"modified":1700000000456,"projection":{"base-clusters":{"count":[3],"id":[0],"members":[[1,2,5]],"x":[0.5],"y":[-0.5]},"comment-priorities":null,"consensus":{"agree":[],"disagree":[]},"group-clusters":[{"center":[0.5,-0.5],"id":0,"members":[0]}],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3],"pca":{"center":[0.25,-0.000015],"comps":[[1.0,0.0],[0.0,1.0]]},"repness":{"0":[]},"tids":[3,7,1],"user-vote-counts":{"1":4,"2":3,"5":1},"votes-base":null},"schema":"polis-math-capture/1","zid":12}"#
+            r#"{"caching_tick":9,"last_vote_timestamp":1700000000123,"math_env":"prod","math_tick":41,"modified":1700000000456,"projection":{"base-clusters":{"count":[3],"id":[0],"members":[[1,2,5]],"x":[0.5],"y":[-0.5]},"comment-priorities":null,"consensus":{"agree":[],"disagree":[]},"group-clusters":[{"center":[0.5,-0.5],"id":0,"members":[0]}],"group-votes":{"0":{"n-members":3,"votes":{"3":{"A":1,"D":0,"S":2}}}},"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3],"pca":{"center":[0.25,-0.000015],"comment-extremity":[0.5,0.0,1.25],"comps":[[1.0,0.0],[0.0,1.0]]},"repness":{"0":[]},"tids":[3,7,1],"user-vote-counts":{"1":4,"2":3,"5":1},"votes-base":null},"schema":"polis-math-capture/1","zid":12}"#
         );
         assert_eq!(a.digest(), sha256_hex(text.as_bytes()));
         assert_eq!(a.digest().len(), 64);
