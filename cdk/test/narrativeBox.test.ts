@@ -75,7 +75,7 @@ describe('enableNarrativeBox on', () => {
 
   test('the key policy allows Decrypt to the narrative role only, with OAEP SHA-256 only', () => {
     const allowsDecrypt = keyPolicy.filter((s) => s.Effect === 'Allow' &&
-      s.Action.some((a) => a === 'kms:Decrypt' || a === 'kms:*' || a === 'kms:Decrypt*'));
+      s.Action.some((a: string) => a === 'kms:Decrypt' || a === 'kms:*' || a === 'kms:Decrypt*'));
     expect(allowsDecrypt).toHaveLength(1);
     expect(allowsDecrypt[0].Principal).toEqual({ AWS: roleRef });
     expect(allowsDecrypt[0].Action).toEqual(['kms:Decrypt']);
@@ -115,12 +115,12 @@ describe('enableNarrativeBox on', () => {
   });
 
   test('the role decrypts with this key only, and reads one secret only', () => {
-    const kms = rolePolicy.filter((s) => s.Action.some((a) => a.startsWith('kms:')));
+    const kms = rolePolicy.filter((s) => s.Action.some((a: string) => a.startsWith('kms:')));
     expect(kms).toHaveLength(1);
     expect(kms[0].Action).toEqual(['kms:Decrypt']);
     expect(kms[0].Resource).toEqual(keyRef);
     expect(kms[0].Condition).toEqual({ StringEquals: { 'kms:EncryptionAlgorithm': NARRATIVE_SEALING_ALGORITHM } });
-    const sm = rolePolicy.filter((s) => s.Action.some((a) => a.startsWith('secretsmanager:')));
+    const sm = rolePolicy.filter((s) => s.Action.some((a: string) => a.startsWith('secretsmanager:')));
     expect(sm).toHaveLength(1);
     expect(sm[0].Action).toEqual(['secretsmanager:GetSecretValue']);
     expect(JSON.stringify(sm[0].Resource)).toContain(':secret:polis-narrative-login-*');
@@ -156,7 +156,7 @@ describe('enableNarrativeBox on', () => {
   test('nothing in the stack may pass the narrative role or launch with it', () => {
     for (const [, p] of byType(r, 'AWS::IAM::Policy', '')) {
       for (const s of statements(p.Properties.PolicyDocument)) {
-        if (s.Action.some((a) => a === 'iam:PassRole' || a === 'iam:*' || a === '*')) {
+        if (s.Action.some((a: string) => a === 'iam:PassRole' || a === 'iam:*' || a === '*')) {
           expect(JSON.stringify(s.Resource)).not.toContain(role.id);
           expect(s.Resource).not.toEqual('*');
         }
