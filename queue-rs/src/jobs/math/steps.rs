@@ -53,7 +53,7 @@
 //! neither the toolchain nor the platform can move a bit; a test
 //! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
 //! is lost. A comment change in a covered file changes the digest.
-use super::admission::Manifest;
+use super::admission::{Manifest, Reseed};
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
 use crate::math::canonical::canonical_json;
@@ -294,6 +294,9 @@ struct Bound {
     /// The capture's `in-conv` list: Python's row order restricted to the
     /// participants its k-means saw at this update.
     python_in_conv: Vec<Pid>,
+    /// A chain's first job after Python's state parted from the chain it
+    /// replaces: the class the admission bound (`Manifest::reseed`).
+    reseed: Option<Reseed>,
     votes: VotesRead,
     start: Start,
     upstream: Option<Got>,
@@ -464,7 +467,8 @@ impl MathStep {
             manifest_sha256: sha256_hex(&job.manifest),
             skipped_updates: m.skipped_updates,
             moderated_out: capture.moderated_out().clone(),
-            python_in_conv: capture.in_conv_order(),
+            python_in_conv: capture.in_conv_order().to_vec(),
+            reseed: m.reseed,
             votes,
             start,
             upstream,
@@ -534,6 +538,9 @@ impl MathStep {
                 };
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
                 let this = pca(&matrix, &previous.pca.comps);
+                if let Some(class) = b.reseed {
+                    facts["reseed"] = json!(class.name());
+                }
                 facts["rows"] = json!(matrix.n_rows());
                 facts["comments"] = json!(matrix.n_cols());
                 // Whether the k-means of this update takes its participants
@@ -556,9 +563,19 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_kmeans(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
-                    Start::Seed(_, seed) => seed.kmeans,
+                    // After a rebuild Python's smoother starts cold: the
+                    // seed counts the stored choice as it does. After a
+                    // parting, a pending switch the document cannot show
+                    // is lost (polis_pca_kmeans::seed, the module's notes).
+                    Start::Seed(_, seed) => match b.reseed {
+                        Some(Reseed::Rebuilt) => seed.after_rebuild().kmeans,
+                        _ => seed.kmeans,
+                    },
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
+                if let Some(class) = b.reseed {
+                    facts["reseed"] = json!(class.name());
+                }
                 let proj: Vec<(Pid, Point)> = matrix
                     .rows()
                     .iter()

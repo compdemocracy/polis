@@ -64,8 +64,10 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
       full-history read gives it (postgres.py, poll_votes(zid, None)). The
       engine's warm state that from_dict does not restore (the per-k group
       clusterings, the smoother, the in-conversation set and the row order)
-      starts again from what that read rebuilds. Every update also records
-      'document': the fields of the document the engine writes (to_dict,
+      starts again from what that read rebuilds. The moderation applied at
+      update R is the whole state, as the service's reload reads it: the
+      set the latest non-empty --moderation entry up to R gives. Every
+      update also records 'document': the fields of the document the engine writes (to_dict,
       through the same encoder) that the math steps' capture reads, as
       plain JSON numbers, exactly as the service stores them; the file
       records "restart_at": R.
@@ -327,6 +329,14 @@ def run(a):
                 conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': last},
                                          recompute=False)
             given = moderation.get(i + 1, [])
+            if a.restart_at and i + 1 == a.restart_at:
+                # The service's reload applies the whole moderation state
+                # (postgres.py, poll_moderation(zid, None)), not one update's
+                # poll: the set the latest non-empty poll up to this update
+                # gave, as update_moderation keeps it.
+                for j in range(1, i + 2):
+                    if moderation.get(j):
+                        given = moderation[j]
             conv = conv.update_moderation({'mod_out_tids': given}, recompute=False)
             prev_pca = conv.pca
             start = None

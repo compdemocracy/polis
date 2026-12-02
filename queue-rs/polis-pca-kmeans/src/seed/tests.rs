@@ -325,3 +325,41 @@ fn a_folds_rows_agree_with_pythons_list_only_when_restricted_they_are_it() {
     // A listed participant the rows do not hold.
     assert!(!row_order_agrees(&rows, &p(&[4, 1, 7, 8])));
 }
+
+#[test]
+fn an_in_conv_list_that_lost_a_participant_names_the_first_one_lost() {
+    let p = |v: &[i32]| v.iter().copied().map(Pid).collect::<Vec<_>>();
+    // The set grew, in any order: nothing lost.
+    assert_eq!(in_conv_lost(&p(&[3, 1, 2]), &p(&[1, 2, 3, 9])), None);
+    assert_eq!(in_conv_lost(&[], &p(&[4])), None);
+    // A rebuild dropped 1 and 2 while the order of the rest still agrees.
+    assert_eq!(in_conv_lost(&p(&[3, 1, 2]), &p(&[3, 9])), Some(Pid(1)));
+    assert_eq!(in_conv_lost(&p(&[3]), &[]), Some(Pid(3)));
+}
+
+#[test]
+fn a_seed_after_a_rebuild_counts_the_stored_choice_as_the_cold_smoother_does() {
+    let seed = seed_from_document(&document()).unwrap();
+    let k = seed.kmeans.chosen_k;
+    assert!(k.is_some());
+    assert_eq!(seed.kmeans.state.smoother.last_k_count, 1);
+    let rebuilt = seed.clone().after_rebuild();
+    assert_eq!(
+        rebuilt.kmeans.state.smoother,
+        SmootherState {
+            last_k: k,
+            last_k_count: 0,
+            smoothed_k: k,
+        }
+    );
+    // Re-running the update with the same best k gives the engine's count.
+    let scores: BTreeMap<usize, f64> = [(k.unwrap(), 0.9)].into_iter().collect();
+    let (state, chosen) =
+        crate::smoother::advance(&rebuilt.kmeans.state.smoother, &scores).unwrap();
+    assert_eq!((state.last_k_count, chosen), (1, k.unwrap()));
+    // A seed with no chosen k is unchanged.
+    let mut cold = document();
+    cold["group-clusters"] = json!([]);
+    let cold = seed_from_document(&cold).unwrap();
+    assert_eq!(cold.clone().after_rebuild(), cold);
+}

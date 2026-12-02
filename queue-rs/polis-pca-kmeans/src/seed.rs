@@ -49,6 +49,39 @@
 //! [`carried_order_agrees`] sees at the next admission (the chain is then
 //! seeded again).
 //!
+//! **When the chain is seeded again, and what it cannot see.** The math
+//! worker's PCA admission starts a new chain from an update's document when
+//! the engine's state is no longer one the chain can reach by folding:
+//! - the engine's `in-conv` list lost a participant the previous update's
+//!   list named ([`in_conv_lost`]). While the engine runs, its
+//!   in-conversation set only grows (it keeps every member that still has a
+//!   row, and it keeps every row), so a loss means the engine rebuilt its
+//!   state: a restart restores no in-conversation set. (A participant
+//!   moderated out also leaves it; participant moderation is obsolete, and
+//!   such an update is seeded again like a rebuild.)
+//! - its list no longer follows the chain's carried rows
+//!   ([`carried_order_agrees`]).
+//!
+//! The admission names the class of each new seed. "rebuilt": the engine
+//! rebuilt its state (its list lost a participant, or it is exactly the
+//! order a rebuild from the whole history gives, the read order restricted
+//! to it). Its smoother, its groupings of the k not chosen and its
+//! in-conversation set then start cold too, so the seed is exact from that
+//! update: [`Seed::after_rebuild`] takes the smoother's count as the cold
+//! smoother's (0 before the update's own step). "parted": the orders parted
+//! with no rebuild (polls folded together, an update the chain passed over,
+//! a vote committed late, a wrong guess of the unlisted participants'
+//! places). The engine's warm state was not reset, and a switch of k it had
+//! pending is not in the document, so it is lost: the seed takes the stored
+//! choice, seen once, and the chosen k is not certifiable for
+//! [`crate::smoother::GROUP_K_BUFFER`] updates after it.
+//!
+//! A restart that loses no in-conversation participant and leaves the order
+//! the chain carries is not seen at all: the engine's smoother and its
+//! groupings of the k not chosen start cold while the chain's stay warm, and
+//! nothing in the document shows it. Only a reload marker written by the
+//! engine would; that is a change to the engine's writer, not made here.
+//!
 //! **What the document does not hold, and what the seed takes instead.**
 //! The groupings for the k not
 //! chosen: absent, so those k start cold. The smoother's counter and its
@@ -113,6 +146,19 @@ impl Seed {
     /// bytes and the k-means output's, which a job keeps and binds.
     pub fn to_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), StateError> {
         Ok((write_pca(&self.pca)?, write_kmeans(&self.kmeans)?))
+    }
+
+    /// The seed of a chain started again at an update where the engine had
+    /// rebuilt its state ("rebuilt", see the module's notes): the smoother's
+    /// count as the engine's cold smoother leaves it before the update's own
+    /// step (`last_k_count` 0, the engine's `:or {last-k-count 0}`), so
+    /// the update's own step gives the engine's count, 1, exactly. A seed
+    /// with no chosen k is unchanged.
+    pub fn after_rebuild(mut self) -> Self {
+        if self.kmeans.state.smoother.last_k.is_some() {
+            self.kmeans.state.smoother.last_k_count = 0;
+        }
+        self
     }
 
     /// A seed from its two stored forms.
@@ -297,6 +343,14 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
     // The seed keeps every rule of the stored form, so a job can store it.
     seed.to_bytes().map_err(|e| SeedError(e.to_string()))?;
     Ok(seed)
+}
+
+/// The first participant of the engine's previous `in-conv` list that its
+/// next list no longer names, if any (see the module's notes: while the
+/// engine runs, its in-conversation set only grows).
+pub fn in_conv_lost(previous: &[Pid], next: &[Pid]) -> Option<Pid> {
+    let next: BTreeSet<Pid> = next.iter().copied().collect();
+    previous.iter().copied().find(|p| !next.contains(p))
 }
 
 /// Whether a chain's carried row order can still be the Python engine's,
