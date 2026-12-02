@@ -35,6 +35,7 @@ mod projection;
 mod refusal;
 mod reserve;
 mod scan;
+mod stored;
 
 pub use cache::{
     Arm, Budget, BundleKey, CACHE_FIXED, CachedPlan, ConfigCapture, DEFAULT_CACHE_BYTES,
@@ -59,6 +60,9 @@ pub use projection::{FrameCounts, FrameNeeds, Frames, Projection};
 pub use refusal::{Key, SourceRefusal};
 pub use reserve::{REVIEWED_RUSTC, ordered_maps_charge, std_bounds_reviewed};
 pub use scan::Tally;
+pub use stored::{
+    MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, STORED_FORMAT, StoredFloor, StoredPlan, StoredRefusal,
+};
 // What the vote shadow's routing comparison draws with: today's rule,
 // `stored-weights/1`, and its inputs. polis-api reaches the equation crate
 // only through this crate.

@@ -103,6 +103,12 @@ impl FloorPlan {
     pub fn weights(&self) -> &CorrectedWeights {
         &self.weights
     }
+    /// The meta comments the plan was built with, in ascending id: what a
+    /// stored form of the plan writes, so that a plan read back excludes
+    /// exactly what this one does. It only reads.
+    pub fn meta_ids(&self) -> impl Iterator<Item = crate::types::CommentId> + '_ {
+        self.meta.ids()
+    }
 
     /// Whether this plan refuses `id` as an excluded candidate
     /// (`ExcludedCandidate`): under `meta_policy = exclude`, an id in the meta
