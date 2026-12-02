@@ -135,8 +135,9 @@ class DeployHealthCheck(unittest.TestCase):
         from itertools import product
 
         # Every selector/switch combination, including connection and pca2.
-        # pca2 has no handler switch. The process-wide participant switch
-        # remains refused, with or without the comments selector.
+        # pca2 has no handler switch. The process-wide participant switch is
+        # optional at any selection here, because the participant keys are
+        # loaded (its refusals are in the test below).
         names = ('POLIS_API_VERSION_READS', 'POLIS_API_COMMENT_READS',
                  'POLIS_API_PARTICIPANT_READS', 'POLIS_API_CONNECTION_READS')
         for pca, version, comments, connection in product((False, True), repeat=4):
@@ -147,19 +148,28 @@ class DeployHealthCheck(unittest.TestCase):
                 switches = [name for name, enabled in zip(names, flags) if enabled]
                 ver_on, comment_on, participant_on, connection_on = flags
                 accepted = (ver_on == version and comment_on == comments and
-                            connection_on == connection and not participant_on)
+                            connection_on == connection)
                 with self.subTest(selected=selected, switches=switches):
                     self.check_comments_health(selected, switches, accepted)
 
-    def test_participant_switch_refused_with_or_without_comments(self):
-        for selected in ('pca2', 'pca2,comments'):
+    def test_participant_switch_optional_only_with_keys_loaded(self):
+        # The participant switch selects no route: it loads the token verifier
+        # every handler shares, so it is accepted on or off at any selection,
+        # but on only when /health reports participantKeysLoaded as exactly true.
+        for selected in ('', 'pca2', 'pca2,comments', 'nextComment', 'votesRead',
+                         'comments,nextComment,votesRead'):
             for keys in (None, False, True, 'true', 1, [], {}):
                 for participant in (False, True):
-                    switches = ['POLIS_API_COMMENT_READS'] if 'comments' in selected else []
+                    switches = [switch for name, switch in (
+                        ('comments', 'POLIS_API_COMMENT_READS'),
+                        ('nextComment', 'POLIS_API_NEXT_COMMENT_READS'),
+                        ('votesRead', 'POLIS_API_VOTES_READS'))
+                        if name in selected.split(',')]
                     if participant:
                         switches.append('POLIS_API_PARTICIPANT_READS')
                     with self.subTest(selected=selected, keys=keys, participant=participant):
-                        self.check_comments_health(selected, switches, not participant, keys=keys)
+                        self.check_comments_health(selected, switches,
+                                                   not participant or keys is True, keys=keys)
 
     def test_comments_exact_selector_and_unrelated_switches(self):
         comment = 'POLIS_API_COMMENT_READS'
@@ -231,7 +241,7 @@ class DeployHealthCheck(unittest.TestCase):
             with self.subTest(selected=selected):
                 self.check_comments_health(selected, [self.TOPIC_MAP], True)
         for extra in ('POLIS_API_DELPHI_NARRATIVE_READS', 'POLIS_API_TOPIC_SELECTION_WRITES',
-                      'POLIS_API_REPORT_EXPORT_READS', 'POLIS_API_PARTICIPANT_READS'):
+                      'POLIS_API_REPORT_EXPORT_READS', 'POLIS_API_TREEVITE_WRITE'):
             with self.subTest(extra=extra):
                 self.check_comments_health('delphiTopicMap', [self.TOPIC_MAP, extra], False)
 
@@ -276,7 +286,7 @@ class DeployHealthCheck(unittest.TestCase):
             with self.subTest(selected=selected):
                 self.check_comments_health(selected, [self.ENTITLEMENTS], True)
         for extra in ('POLIS_API_TOPIC_SELECTION_WRITES', 'POLIS_API_TREEVITE_CODE_WRITES',
-                      'POLIS_API_PARTICIPANT_READS'):
+                      'POLIS_API_MODERATION_COMMENTS_READS'):
             with self.subTest(extra=extra):
                 self.check_comments_health('delphiEntitlements', [self.ENTITLEMENTS, extra],
                                            False)
@@ -340,8 +350,8 @@ class DeployHealthCheck(unittest.TestCase):
         from itertools import product
 
         # Every combination of the write selector with comments, pca2 and the
-        # vote read selector. Only the writer's own switch is newly accepted;
-        # the vote read switch stays refused, with or without either selector.
+        # vote read selector: each switch is accepted exactly when its own
+        # selector is named.
         names = ('POLIS_API_POST_VOTES', 'POLIS_API_COMMENT_READS', 'POLIS_API_VOTES_READS')
         for pca, comments, post, reads in product((False, True), repeat=4):
             selected = ','.join(name for name, enabled in zip(
@@ -350,7 +360,7 @@ class DeployHealthCheck(unittest.TestCase):
             for flags in product((False, True), repeat=3):
                 switches = [name for name, enabled in zip(names, flags) if enabled]
                 post_on, comment_on, reads_on = flags
-                accepted = post_on == post and comment_on == comments and not reads_on
+                accepted = post_on == post and comment_on == comments and reads_on == reads
                 with self.subTest(selected=selected, switches=switches):
                     self.check_vote_health(selected, switches, accepted)
 
@@ -384,7 +394,7 @@ class DeployHealthCheck(unittest.TestCase):
     def test_vote_writer_exact_selector_and_unrelated_switches(self):
         post = 'POLIS_API_POST_VOTES'
         for selected in ('postvotes', 'PostVotes', 'votes', 'postVote', 'postVotesWrite',
-                         'xpostVotes', 'votesRead'):
+                         'xpostVotes', 'votesWrite'):
             for switches, accepted in (([], True), ([post], False)):
                 with self.subTest(selected=selected, switches=switches):
                     self.check_vote_health(selected, switches, accepted)
@@ -393,7 +403,7 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_vote_health(selected, [post], True)
         for extra in ('POLIS_API_VOTES_READS', 'POLIS_API_VOTES_WRITES',
                       'POLIS_API_NEXT_COMMENT_READS', 'POLIS_API_TOPIC_SELECTION_WRITES',
-                      'POLIS_API_POST_TREEVITE_WAVES', 'POLIS_API_PARTICIPANT_READS'):
+                      'POLIS_API_POST_TREEVITE_WAVES', 'POLIS_API_PARTICIPANT_COMMENTS_READS'):
             with self.subTest(extra=extra):
                 self.check_vote_health('postVotes', [post, extra], False)
 
@@ -466,6 +476,124 @@ class DeployHealthCheck(unittest.TestCase):
         for selected in (' postComments ', 'postComments,postComments', 'pca2,\tpostComments\n'):
             with self.subTest(selected=selected):
                 self.check_vote_health(selected, [self.COMMENT_HANDLER], True)
+
+    # The whole switch table: one line for every nginx route name that has a
+    # polis-api switch, read from the hook itself and checked against the
+    # renderer's location templates and polis-api's startup route catalog.
+    REPO = Path(__file__).resolve().parents[2]
+    # Switches that modify selected handlers and are optional (tested above).
+    OPTIONAL_SWITCHES = {'POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS', 'POLIS_API_PARTICIPANT_READS'}
+    # Switches whose routes nginx has no name for: refused at 1, whatever is
+    # selected, until a selector and a line arrive together.
+    UNROUTED_SWITCHES = ('POLIS_API_TREEVITE_WRITE', 'POLIS_API_TREEVITE_CODE_WRITES',
+                         'POLIS_API_POST_TREEVITE_WAVES', 'POLIS_API_TOPIC_SELECTION_WRITES',
+                         'POLIS_API_MODERATION_COMMENTS_READS',
+                         'POLIS_API_PARTICIPANT_COMMENTS_READS')
+    # Route names with no switch: pca2 has none, and the shadows run elsewhere.
+    NO_SWITCH_NAMES = {'pca2', 'votesShadow', 'commentsShadow', 'votesReadShadow',
+                       'commentsReadShadow', 'nextCommentShadow'}
+    # The settings script names the narrative key routes before nginx does.
+    NAMES_AHEAD_OF_NGINX = {'delphiNarrativeKeys'}
+
+    def switch_table(self):
+        import re
+        source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
+        script = source.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]
+        body = script.split('const switchFor = new Map([')[1].split(']);')[0]
+        pairs = re.findall(r'\["([A-Za-z-]+)", "([A-Z_]+)"\]', body)
+        self.assertEqual(len(pairs), body.count('['), 'every line of the table must parse')
+        names = [name for name, _ in pairs]
+        self.assertEqual(len(names), len(set(names)), 'a route name may have one line')
+        return dict(pairs)
+
+    def templates(self):
+        folder = self.REPO / 'file-server' / 'nginx' / 'rust-api'
+        return {path.name[:-len('.location.conf.template')]: path.read_text()
+                for path in folder.glob('*.location.conf.template')}
+
+    def catalog(self):
+        # (switch, kind, path or None) for every route in polis-api's startup
+        # catalog, resolving each exact route's path constant.
+        import re
+        src = self.REPO / 'queue-rs' / 'polis-api' / 'src'
+        contracts = self.REPO / 'queue-rs' / 'polis-contracts' / 'src'
+        text = (src / 'startup_routes.rs').read_text()
+
+        def const(module, name):
+            for folder in (src, contracts):
+                path = folder / (module + '.rs')
+                if path.exists():
+                    found = re.search(r'pub const ' + name + r': &str = "([^"]+)";', path.read_text())
+                    if found:
+                        return found.group(1)
+            return None
+        routes = []
+        for family, module, name, switches in re.findall(
+                r'exact!\(\s*(\w+),\s*\[[^\]]*\],\s*crate::(\w+)::(\w+),\s*\[([^\]]*)\]', text):
+            for switch in re.findall(r'"([A-Z_]+)"', switches):
+                routes.append((switch, 'exact', const(module, name)))
+        for family, switch in re.findall(
+                r'pattern!\(\s*(\w+),\s*"[^"]+",\s*"[^"]*",\s*"([A-Z_]+)"', text):
+            routes.append((switch, 'pattern', None))
+        self.assertTrue(routes, 'the startup route catalog must parse')
+        return routes
+
+    def test_switch_table_names_every_nginx_route_with_a_switch(self):
+        table, templates = self.switch_table(), self.templates()
+        named = set(templates) - {'node'}
+        self.assertEqual(set(table) - self.NAMES_AHEAD_OF_NGINX, named - self.NO_SWITCH_NAMES)
+        self.assertFalse(self.NAMES_AHEAD_OF_NGINX & named,
+                         'nginx now has this selector: drop it from NAMES_AHEAD_OF_NGINX')
+
+    def test_switch_table_matches_the_startup_route_catalog(self):
+        table, routes = self.switch_table(), self.catalog()
+        catalogued = {switch for switch, _, _ in routes}
+        main = (self.REPO / 'queue-rs' / 'polis-api' / 'src' / 'main.rs').read_text()
+        for switch in table.values():
+            with self.subTest(switch=switch):
+                self.assertIn(switch, catalogued)
+        self.assertIn('"POLIS_API_PARTICIPANT_READS"', main)
+        # Every switch polis-api catalogues has a line, or is optional, or is
+        # named here as having no route name.
+        self.assertEqual(catalogued - set(table.values()),
+                         (self.OPTIONAL_SWITCHES | set(self.UNROUTED_SWITCHES)) - {'POLIS_API_PARTICIPANT_READS'})
+
+    def test_each_line_pairs_the_nginx_location_with_its_rust_route(self):
+        import re
+        table, templates, routes = self.switch_table(), self.templates(), self.catalog()
+        for name, switch in table.items():
+            if name in self.NAMES_AHEAD_OF_NGINX:
+                continue
+            with self.subTest(name=name, switch=switch):
+                template = templates[name]
+                exact = re.search(r'^\s*location = (\S+) \{', template, re.M)
+                mine = [(kind, path) for s, kind, path in routes if s == switch]
+                if exact:
+                    self.assertIn(('exact', exact.group(1)), mine)
+                else:
+                    self.assertRegex(template, r'(?m)^\s*location (~|\^~) ')
+                    self.assertIn(('pattern', None), mine)
+
+    def test_every_line_accepts_its_switch_exactly_when_its_name_is_selected(self):
+        for name, switch in self.switch_table().items():
+            for selected, switches, accepted in (
+                    (name, [switch], True), (name, [], False), ('', [switch], False),
+                    ('pca2,' + name, [switch], True), (name + 'x', [switch], False)):
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_vote_health(selected, switches, accepted,
+                                           writer=None if switch != 'POLIS_API_POST_VOTES' else 'switch',
+                                           comments='switch')
+
+    def test_unrouted_switches_are_refused_whatever_is_selected(self):
+        everything = ','.join(name for name in self.switch_table()
+                              if name not in ('postVotes', 'postComments'))
+        switches = sorted({switch for name, switch in self.switch_table().items()
+                           if name not in ('postVotes', 'postComments')})
+        self.check_comments_health(everything, switches, True)
+        for extra in self.UNROUTED_SWITCHES:
+            with self.subTest(extra=extra):
+                self.check_comments_health(everything, switches + [extra], False)
+                self.check_comments_health('', [extra], False)
 
     # The vote shadow (votesShadow): its own service's /health, fetched from
     # the server container. Observe mode only, never enabled, two read-only

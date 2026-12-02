@@ -231,12 +231,14 @@ COPY --from=polis-jobs-test /polis-jobs-test /usr/local/bin/polis-jobs
 COPY --from=polis-jobs-test /polis-delphi-shadow-test /usr/local/bin/polis-delphi-shadow
 COPY tests/job_graph/graph_test_models.py tests/job_graph/job-test-models.json /app/scripts/
 
-# Install build tools needed for dev dependencies (e.g., line-profiler)
+# Install build tools needed for dev dependencies (e.g., line-profiler), and
+# jq: the deploy-hook tests run the hook's jq programs with the real jq.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         build-essential \
         gcc \
         g++ \
+        jq \
     && apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

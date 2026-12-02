@@ -109,20 +109,95 @@ polis_api_ready() {
           const h = await r.json(), p = h.pools?.common;
           const routes = value => value.split(/[,\s]+/).filter(Boolean).sort().join(",");
           const selected = routes(expected).split(",");
-          const expectedSwitches = [
-            ...(selected.includes("testConnection") ? ["POLIS_API_CONNECTION_READS"] : []),
-            ...(selected.includes("version") ? ["POLIS_API_VERSION_READS"] : []),
-            ...(selected.includes("comments") ? ["POLIS_API_COMMENT_READS"] : []),
-            ...(selected.includes("postVotes") ? ["POLIS_API_POST_VOTES"] : []),
-            ...(selected.includes("postComments") ? ["POLIS_API_POST_COMMENTS"] : []),
-            ...(selected.includes("delphiTopicMap") ? ["POLIS_API_DELPHI_TOPIC_MAP_READS"] : []),
-            ...(selected.includes("delphiEntitlements") ? ["POLIS_API_DELPHI_ENTITLEMENT_WRITES"] : [])
-          ].sort().join(",");
-          // Derived reads modify the selected topic map handler; they do not
-          // select another route and are optional when that handler is selected.
-          const enabledSwitches = (h.routing?.enabledSwitches ?? ["!"]).filter(key =>
-            !(selected.includes("delphiTopicMap") &&
-              key === "POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS"));
+          // Each nginx route name in RUST_API_ROUTES, and the one polis-api
+          // switch that answers it, written as /health lists it in
+          // routing.enabledSwitches (every switch at exactly 1). A selected
+          // name needs its switch at 1, and a switch at 1 needs its name
+          // selected. Names with no switch (pca2, the shadows) have no line.
+          // A switch whose route has no name here is refused at 1, because
+          // nginx would send it nothing: the treevite writes and login codes,
+          // the treevite wave writes, the topic selection writes, and the
+          // moderation and participant comment lists. delphiNarrativeKeys is
+          // the name the settings script gives the narrative key routes; the
+          // renderer refuses it until nginx has a selector by that name.
+          const switchFor = new Map([
+            ["adminPage", "POLIS_API_ADMIN_PAGE_READS"],
+            ["allConversations", "POLIS_API_ALL_CONVERSATIONS_READS"],
+            ["bid", "POLIS_API_BID_READS"],
+            ["bidToPid", "POLIS_API_BID_TO_PID_READS"],
+            ["collectiveStatement", "POLIS_API_COLLECTIVE_STATEMENT_READS"],
+            ["comments", "POLIS_API_COMMENT_READS"],
+            ["contexts", "POLIS_API_CONTEXTS_READS"],
+            ["conversationPage", "POLIS_API_CONVERSATION_PAGE_READS"],
+            ["conversationPreload", "POLIS_API_CONVERSATION_PRELOAD_READS"],
+            ["conversationStats", "POLIS_API_CONVERSATION_STATS_READS"],
+            ["delphiEntitlements", "POLIS_API_DELPHI_ENTITLEMENT_WRITES"],
+            ["delphiLogs", "POLIS_API_DELPHI_LOGS_READS"],
+            ["delphiNarrativeKeys", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES"],
+            ["delphiRead", "POLIS_API_DELPHI_READS"],
+            ["delphiReports", "POLIS_API_DELPHI_REPORTS_READS"],
+            ["delphiResult", "POLIS_API_DELPHI_RESULT_READS"],
+            ["delphiRun", "POLIS_API_DELPHI_RUN_READS"],
+            ["delphiTopicMap", "POLIS_API_DELPHI_TOPIC_MAP_READS"],
+            ["delphiVisualizations", "POLIS_API_DELPHI_VISUALIZATIONS_READS"],
+            ["domainWhitelist", "POLIS_API_DOMAIN_WHITELIST_READS"],
+            ["einvitesRead", "POLIS_API_EINVITES_READ_READS"],
+            ["integratePage", "POLIS_API_INTEGRATE_PAGE_READS"],
+            ["legacyConversations", "POLIS_API_LEGACY_CONVERSATIONS_READS"],
+            ["locations", "POLIS_API_LOCATIONS_READS"],
+            ["metadataAnswers", "POLIS_API_METADATA_ANSWERS_READS"],
+            ["metadataChoices", "POLIS_API_METADATA_CHOICES_READS"],
+            ["metadataQuery", "POLIS_API_METADATA_QUERY_READS"],
+            ["metadataQuestions", "POLIS_API_METADATA_QUESTIONS_READS"],
+            ["metadataRead", "POLIS_API_METADATA_READS"],
+            ["myInvitesCsv", "POLIS_API_MY_INVITES_CSV_READS"],
+            ["nextComment", "POLIS_API_NEXT_COMMENT_READS"],
+            ["opsCatchall", "POLIS_API_OPS_CATCHALL_READS"],
+            ["opsPage", "POLIS_API_OPS_PAGE_READS"],
+            ["opsWhoami", "POLIS_API_OPS_WHOAMI_READS"],
+            ["owner-conversations", "POLIS_API_OWNER_LIST"],
+            ["participantsRead", "POLIS_API_PARTICIPANTS_READS"],
+            ["participationRead", "POLIS_API_PARTICIPATION_READS"],
+            ["perfStats", "POLIS_API_PERF_STATS_READS"],
+            ["postComments", "POLIS_API_POST_COMMENTS"],
+            ["postVotes", "POLIS_API_POST_VOTES"],
+            ["ptptois", "POLIS_API_PTPTOIS_READS"],
+            ["recentActivity", "POLIS_API_RECENT_ACTIVITY_READS"],
+            ["recentStarted", "POLIS_API_RECENT_STARTED_READS"],
+            ["reportComments", "POLIS_API_REPORT_COMMENTS_READS"],
+            ["reportExportPg", "POLIS_API_REPORT_EXPORT_READS"],
+            ["reportsRead", "POLIS_API_REPORTS_READ_READS"],
+            ["robots", "POLIS_API_ROBOTS_READS"],
+            ["statementImportance", "POLIS_API_STATEMENT_IMPORTANCE_READS"],
+            ["testConnection", "POLIS_API_CONNECTION_READS"],
+            ["testDatabase", "POLIS_API_DATABASE_READS"],
+            ["topicPrioritize", "POLIS_API_TOPIC_PRIORITIZE_READS"],
+            ["topicSelections", "POLIS_API_TOPIC_SELECTIONS_READS"],
+            ["topicStats", "POLIS_API_TOPIC_STATS_READS"],
+            ["treeviteCsv", "POLIS_API_TREEVITE_CSV_READS"],
+            ["treeviteInvites", "POLIS_API_TREEVITE_INVITES_READS"],
+            ["treeviteMe", "POLIS_API_TREEVITE_ME_READS"],
+            ["treeviteMyInvites", "POLIS_API_TREEVITE_MY_INVITES_READS"],
+            ["treeviteWaves", "POLIS_API_TREEVITE_WAVES_READS"],
+            ["version", "POLIS_API_VERSION_READS"],
+            ["votesFamous", "POLIS_API_VOTES_FAMOUS_READS"],
+            ["votesRead", "POLIS_API_VOTES_READS"],
+            ["xidReport", "POLIS_API_XID_REPORT_READS"]
+          ]);
+          const expectedSwitches = [...new Set(selected.filter(name => switchFor.has(name))
+            .map(name => switchFor.get(name)))].sort().join(",");
+          // Two switches modify handlers rather than select a route, and are
+          // optional. Derived reads modify the topic map handler, so only with
+          // delphiTopicMap selected. Participant reads load the participant
+          // token verifier that the handlers share: the participation reads
+          // (the comment list, the next comment, the votes read) and also
+          // routes that may already be served, such as pca2 and the moderator
+          // check of the topic map. So they are accepted at any selection, but
+          // only when /health says the participant keys are loaded.
+          const optional = key =>
+            (key === "POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS" && selected.includes("delphiTopicMap")) ||
+            (key === "POLIS_API_PARTICIPANT_READS" && h.participantKeysLoaded === true);
+          const enabledSwitches = (h.routing?.enabledSwitches ?? ["!"]).filter(key => !optional(key));
           // The vote writer reports itself enabled, with its counters, exactly
           // when its route is selected.
           const writer = h.postVotes;

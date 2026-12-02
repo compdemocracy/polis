@@ -144,6 +144,18 @@ pub fn db_connector() -> Result<Connector> {
 
 pub fn connector_for_dsn(dsn: &str, name: &str) -> Result<Connector> {
     let password_file = env("POLIS_API_DB_PASSWORD_FILE").map(PathBuf::from);
+    connector_for_dsn_with_password(dsn, name, password_file)
+}
+
+/// As `connector_for_dsn`, under the same transport settings, with the
+/// password file given by the caller (absent: the DSN's own password, if
+/// any) instead of the API's own `POLIS_API_DB_PASSWORD_FILE`. For a
+/// connection that logs in as a login of its own.
+pub fn connector_for_dsn_with_password(
+    dsn: &str,
+    name: &str,
+    password_file: Option<PathBuf>,
+) -> Result<Connector> {
     let list = |var: &str| -> Vec<String> {
         env(var)
             .unwrap_or_default()
