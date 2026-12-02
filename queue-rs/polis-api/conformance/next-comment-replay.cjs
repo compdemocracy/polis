@@ -102,7 +102,21 @@ async function reset(seed,id) {
   const r=await fetch(`http://server:5001/begin?seed=${seed}&case=${encodeURIComponent(id)}`);
   if (!r.ok) throw Error("entropy reset failed");
 }
+function etagOf(buf) {
+  const head=buf.subarray(0,Math.max(0,buf.indexOf("\r\n\r\n"))).toString("latin1");
+  const line=head.split("\r\n").find(l=>l.toLowerCase().startsWith("etag:"));
+  return line===undefined?undefined:line.slice(5).trim();
+}
 async function compare(c) {
+  // A conditional case first asks Node for the same answer and sends its ETag
+  // back in If-None-Match: Node's 304 and Rust's must be the same bytes.
+  if(c.conditional){
+    await reset(c.seed,c.id);
+    const first=await exchange(NODE,requestBytes(c.method||"GET",c.target,c.headers,Buffer.alloc(0)),c.method==="HEAD");
+    const tag=etagOf(first);
+    if(!tag) throw Error(`${c.id}: Node sent no ETag`);
+    c={...c,headers:[...c.headers,["If-None-Match",tag]]};
+  }
   const bytes=requestBytes(c.method||"GET",c.target,c.headers,c.body||Buffer.alloc(0));
   for(let attempt=0;attempt<5;attempt++) {
     await reset(c.seed,c.id);
@@ -131,11 +145,19 @@ async function main(){
   for(const f of fixtures){
     for(const [name,suffix] of [["plain",""],["without","&without=0,1,2"],["initial","&initial_tid=0"],["unavailable","&initial_tid=2147483647"],["initial-without","&initial_tid=0&without=0"]]) add(`${f.key}/${name}`,f.capability,suffix);
     add(`${f.key}/head`,f.capability,"",{method:"HEAD"});
+    // Every participation client names its language; with the provider off
+    // Node answers it from the stored translations.
+    for (const [name,suffix] of [["lang","&lang=en"],["lang-other","&lang=fr"],["initial-lang","&initial_tid=0&lang=pt-BR"]]) add(`${f.key}/${name}`,f.capability,suffix);
+    // Node's 304 to a client holding the answer (most of its nextComment
+    // answers in production), and a stale tag answered in full.
+    for (const [name,suffix] of [["plain-304",""],["lang-304","&lang=en"],["unavailable-304","&initial_tid=2147483647"],["without-304","&without=0,1,2"]]) add(`${f.key}/${name}`,f.capability,suffix,{conditional:true});
+    add(`${f.key}/head-304`,f.capability,"",{method:"HEAD",conditional:true});
+    add(`${f.key}/stale-tag`,f.capability,"");cases[cases.length - 1].headers.push(["If-None-Match",'W/"0-stale"']);
   }
   // Real engine outputs, including generation zero and non-uniform priorities.
   for(const f of math) add(`math/${f.zid}/${f.shape}`,f.capability);
   const cid=fixtures.find(f=>f.shape==="content-edges").capability;
-  for(const suffix of ["&lang=en","&pid=1","&not_voted_by_pid=0","&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
+  for(const suffix of ["&lang=","&lang=abcdefghijk","&lang=+","&pid=1","&not_voted_by_pid=0","&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
   for(const [name,value] of [["Authorization",`Bearer ${tokens['comments-owner-1']}`],["Cookie","polis=invalid"],["Content-Length","0"]]) {
     add(`boundary/${name}`,cid,"",{served:false});cases[cases.length - 1].headers.push([name,value]);
   }
