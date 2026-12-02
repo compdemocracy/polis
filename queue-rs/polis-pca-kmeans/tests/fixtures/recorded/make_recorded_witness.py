@@ -43,6 +43,17 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
       candidates (the engine's consensus_stats_df, in the order conv_repness
       gives it) with their exact ties; and any line the engine printed.
   ... --cuts 585,1171,... : explicit cumulative vote counts in place of --ticks.
+  ... --order production : replay each update's votes as the production
+      service hands them to update_votes. The cuts stay the time cuts above;
+      each update's batch is then sorted by (tid, pid, created), stably, as
+      the service's vote read orders its rows (delphi/polismath/database/
+      postgres.py, _vote_rows: ORDER BY zid, tid, pid, created), and its
+      lastVoteTimestamp is the batch's largest created (once the batch is
+      sorted its last vote is no longer the latest). Each update also
+      records the engine's row and column order (raw_rating_mat's index and
+      columns) as 'rows' and 'cols', and the file records "order":
+      "production". --order time (the default) is the replay every file
+      recorded before this option was added used, unchanged.
   ... --pca-only --out <file.json> : per update only the PCA (center, comps,
       components in full, digests of the centre and projections, start vectors,
       row and column order), for the ordered-arithmetic comparison (run on the
@@ -262,7 +273,12 @@ def run(a):
         chosen = []
         for i in range(ticks_n):
             batch = votes[cuts[i]:cuts[i + 1]]
-            conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': batch[-1]['created']},
+            if a.order == 'production':
+                batch = sorted(batch, key=lambda v: (v['tid'], v['pid'], v['created']))
+                last = max(v['created'] for v in batch)
+            else:
+                last = batch[-1]['created']
+            conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': last},
                                      recompute=False)
             given = moderation.get(i + 1, [])
             conv = conv.update_moderation({'mod_out_tids': given}, recompute=False)
@@ -316,6 +332,9 @@ def run(a):
                 'smoother': sm,
                 'group_clusters': clusters(conv.group_clusters),
             })
+            if a.order == 'production':
+                tick['rows'] = [int(p) for p in conv.raw_rating_mat.index]
+                tick['cols'] = [int(c) for c in conv.raw_rating_mat.columns]
             if recorder:
                 tick['kmeans_calls'] = recorder.calls
             if a.repness:
@@ -330,6 +349,8 @@ def run(a):
         doc = {'votes_csv_sha256': csv_sha, 'n_votes': n, 'ticks_requested': ticks_n,
                'moderation_spec': a.moderation or '', 'numpy': np.__version__,
                'sklearn': sklearn.__version__, 'ticks': ticks}
+        if a.order == 'production':
+            doc['order'] = 'production'
         if a.repness:
             doc.update({'pandas': pandas.__version__, 'python': sys.version.split()[0],
                         'machine': platform.machine(), 'cuts': cuts[1:]})
@@ -348,6 +369,7 @@ def main():
     ap.add_argument('--pca-only', action='store_true')
     ap.add_argument('--repness', action='store_true')
     ap.add_argument('--cuts')
+    ap.add_argument('--order', choices=['time', 'production'], default='time')
     ap.add_argument('--out')
     run(ap.parse_args())
 

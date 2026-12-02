@@ -40,11 +40,19 @@
 //! **The code identity** ([`code_digest`]): the SHA-256 over the source of
 //! everything that decides a stored byte: the library's computation and
 //! stored forms, polis-contracts' vote module, the votes reader, the
-//! capture, the canonical JSON and this file. Not covered: the worker loop,
-//! admission, the due query, the Rust toolchain and the dependencies'
-//! versions (the library's arithmetic is fixed-order and serde_json reads
-//! floats exactly, so neither is expected to change a bit). A comment
-//! change in a covered file changes the digest.
+//! capture, the canonical JSON and this file; and the `serde_json`
+//! dependency line of each Cargo.toml in the steps' build that sets
+//! `float_roundtrip` (this package's, polis-pca-kmeans' and
+//! polis-contracts'): the seed's and the capture's floats are exact only
+//! because serde_json reads every number correctly rounded, and a feature
+//! is unified across the build, so any one of those lines keeps it on. Not
+//! covered: the worker loop, admission, the due query, the Rust toolchain
+//! and the dependencies' versions. The library's arithmetic is fixed-order
+//! and uses no transcendental function: only `+`, `-`, `*`, `/`, `sqrt`
+//! and `f64` to `f32` casts, each correctly rounded under IEEE 754, so
+//! neither the toolchain nor the platform can move a bit; a test
+//! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
+//! is lost. A comment change in a covered file changes the digest.
 use super::admission::Manifest;
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
@@ -135,18 +143,52 @@ const CODE: [(&str, &[u8]); 17] = [
     ("src/jobs/math/steps.rs", include_bytes!("steps.rs")),
 ];
 
+/// The manifests whose `serde_json` line the code identity covers: the
+/// packages of the steps' build that turn on `float_roundtrip`.
+const MANIFESTS: [(&str, &str); 3] = [
+    ("Cargo.toml", include_str!("../../../Cargo.toml")),
+    (
+        "polis-pca-kmeans/Cargo.toml",
+        include_str!("../../../polis-pca-kmeans/Cargo.toml"),
+    ),
+    (
+        "polis-contracts/Cargo.toml",
+        include_str!("../../../polis-contracts/Cargo.toml"),
+    ),
+];
+
+/// A manifest's `serde_json` dependency line, trimmed (its features).
+fn serde_json_line(manifest: &str) -> &str {
+    manifest
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("serde_json"))
+        .unwrap_or("")
+}
+
 /// The steps' code identity, stored in every result's `code_digest`: the
-/// SHA-256 over each covered file's name, length and bytes, in order.
+/// SHA-256 over each covered file's name, length and bytes, in order, then
+/// over each manifest's name (with `#serde_json`), length and `serde_json`
+/// line, in order.
 pub fn code_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
         let mut all = Vec::new();
-        for (name, bytes) in CODE {
+        let mut add = |name: &str, bytes: &[u8]| {
             all.extend_from_slice(name.as_bytes());
             all.push(0);
             all.extend_from_slice(bytes.len().to_string().as_bytes());
             all.push(0);
             all.extend_from_slice(bytes);
+        };
+        for (name, bytes) in CODE {
+            add(name, bytes);
+        }
+        for (name, manifest) in MANIFESTS {
+            add(
+                &format!("{name}#serde_json"),
+                serde_json_line(manifest).as_bytes(),
+            );
         }
         sha256_hex(&all)
     })
@@ -459,9 +501,12 @@ impl MathStep {
                 let p = read_pca(&g.output).map_err(|_| permanent("math_upstream_unreadable"))?;
                 let matrix = fold(&p.order, votes, &b.moderated_out);
                 // The same votes in the PCA's own order give the PCA's matrix:
-                // nothing new is appended.
+                // nothing new is appended. The votes identity was checked
+                // equal in the read, so this is a broken invariant (a PCA
+                // result whose order does not cover its own votes), never a
+                // late vote: its own code.
                 if matrix.order() != &p.order {
-                    return Err(permanent("math_votes_identity_differs"));
+                    return Err(permanent("math_fold_order_differs"));
                 }
                 Ok((p, matrix))
             };
@@ -573,6 +618,51 @@ mod tests {
                 .any(|(name, _)| *name == "src/jobs/math/steps.rs")
         );
         assert!(CODE.iter().all(|(_, bytes)| !bytes.is_empty()));
+    }
+
+    #[test]
+    fn the_code_digest_covers_each_manifests_float_roundtrip_line() {
+        for (name, manifest) in MANIFESTS {
+            let line = serde_json_line(manifest);
+            assert!(line.contains("float_roundtrip"), "{name}: {line:?}");
+        }
+    }
+
+    /// The seed's and the capture's floats are exact only if serde_json
+    /// reads every number correctly rounded (`float_roundtrip`); without it
+    /// a share of seventeen-digit numbers comes back one unit in the last
+    /// place off. Twenty thousand bit patterns from a fixed generator, each
+    /// written as Python writes a float (the shortest text that reads back
+    /// to it) and with seventeen significant digits, must read back to
+    /// their own bits through `Value`, the way the seed reads them.
+    #[test]
+    fn serde_json_reads_every_float_correctly_rounded() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut checked = 0;
+        while checked < 20_000 {
+            let x = f64::from_bits(next());
+            if !x.is_finite() {
+                continue;
+            }
+            for text in [format!("{x:?}"), format!("{x:.16e}")] {
+                let back = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.as_f64());
+                assert_eq!(
+                    back.map(f64::to_bits),
+                    Some(x.to_bits()),
+                    "{text} read back as {back:?}"
+                );
+            }
+            checked += 1;
+        }
     }
 
     #[test]

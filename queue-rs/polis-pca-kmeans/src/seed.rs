@@ -179,8 +179,12 @@ fn strictly_ascending(ids: &[ClusterId], what: &str) -> Seeded<()> {
 /// the engine's axis through [`crate::axis::restore_axis`], the components
 /// as stored. See the module's notes for what the document does not hold.
 ///
+/// A `pca` that is absent or null, or whose `center` and `comps` are both
+/// absent or null (the capture's form of a document with no PCA yet), is
+/// nothing computed yet: the PCA starts cold, from the engine's cold start.
+///
 /// Refused, never guessed: a document that is not an object; `tids` or
-/// `in-conv` missing; a centre or component whose length is not the number
+/// `in-conv` missing; only one of `pca.center` and `pca.comps` null; a centre or component whose length is not the number
 /// of comments; a base cluster whose `count` is not its number of members,
 /// or a participant in two; cluster ids out of order; a group member that
 /// is not a base cluster id.
@@ -193,7 +197,12 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
         .map(|v| int32(v, "tids").map(Tid))
         .collect::<Seeded<_>>()?;
 
-    let pca = match optional(doc, "pca") {
+    // The capture keeps `pca` as its two parts only, so a document with no
+    // PCA comes back as {"center": null, "comps": null}: read like no `pca`.
+    let blank = |v: Option<&Value>| matches!(v, None | Some(Value::Null));
+    let computed =
+        optional(doc, "pca").filter(|p| !(blank(p.get("center")) && blank(p.get("comps"))));
+    let pca = match computed {
         None => Pca {
             center: Vec::new(),
             comps: Vec::new(),

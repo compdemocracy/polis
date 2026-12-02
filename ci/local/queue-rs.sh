@@ -33,4 +33,15 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   # The topic map a run stores: the backfill command reads a run stored
   # through the release's writer functions and writes the step's bytes.
   cargo test --locked -p polis-topic-map --features db-tests --test from_run_database
+  # The math worker: the stored math state, the due query and admission, the
+  # worker mode and the three math steps. The steps' tests compare each
+  # stored result with the crate's math-chain binary, run as a process; a
+  # test can only find its own package's binaries, so it is built here and
+  # named from cargo's own target directory (CARGO_TARGET_DIR, when set,
+  # included).
+  cargo build --locked -p polis-pca-kmeans --bin math-chain
+  TARGET_DIR="$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+  export POLIS_MATH_CHAIN_BIN="$TARGET_DIR/debug/math-chain"
+  cargo test --locked --features jobs-integration,graph-test-models \
+    --test math_capture --test math_chains --test math_worker --test math_steps -- --test-threads 4
 )

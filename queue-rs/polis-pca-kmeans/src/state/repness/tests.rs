@@ -201,3 +201,13 @@ fn rows_or_consensus_that_do_not_fit_the_groups_are_refused() {
     });
     refused_both_ways(&value);
 }
+
+#[test]
+fn a_repeated_row_for_one_group_and_comment_is_refused() {
+    let mut value = computed();
+    let rows = value.comment_repness.as_mut().unwrap();
+    assert!(!rows.is_empty());
+    let again = rows[0];
+    rows.push(again);
+    refused_both_ways(&value);
+}

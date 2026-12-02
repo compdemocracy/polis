@@ -122,7 +122,8 @@ fn side(name: &str) -> Result<Side, StateError> {
 /// each entry belongs to its group, names a comment of the order once in
 /// its group, and a group has at most `REP_CAP` entries and one best-agree
 /// entry; the rows per group and comment exist exactly when there are
-/// groups and name a group and a comment that are there; consensus lists
+/// groups, name a group and a comment that are there, and name each (group,
+/// comment) pair once; consensus lists
 /// hold at most `CONSENSUS_CAP` comments of the order, each once, and are
 /// empty when there are no groups.
 fn check_repness(out: &Repness) -> Result<(), StateError> {
@@ -166,10 +167,17 @@ fn check_repness(out: &Repness) -> Result<(), StateError> {
         }
         _ => {}
     }
+    let mut pairs = BTreeSet::new();
     for row in out.comment_repness.iter().flatten() {
         if !ids.contains(&row.gid) || !comments.contains(&row.tid) {
             return Err(malformed(format!(
                 "a row for group {} and comment {}, which are not both there",
+                row.gid, row.tid.0
+            )));
+        }
+        if !pairs.insert((row.gid, row.tid)) {
+            return Err(malformed(format!(
+                "two rows for group {} and comment {}",
                 row.gid, row.tid.0
             )));
         }

@@ -58,14 +58,14 @@ const LOGIN: &str = "polis_math_steps_test";
 const TEMPLATE: &str = "math_steps_release";
 /// The public vw export (agree = +1 in the export).
 const VW_VOTES: &str = include_str!("../polis-pca-kmeans/tests/fixtures/vw/votes.csv");
-/// The Python engine's recording of the same five updates (the cut and
-/// moderation below), every float as its bits.
+/// The Python engine's recordings of the same export, replayed in
+/// production's order (`make_recorded_witness.py --order production`, see
+/// the folder's PROVENANCE.txt), every float as its bits: five updates with
+/// moderation, and ten updates across which the chosen k moves from 2 to 3.
 const VW_MODERATION: &str =
-    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-moderation.json");
-/// The moderated-out set the Python engine held at each of the five
-/// updates (the recording's `mod_out_effective`), which its document's
-/// `mod-out` carries.
-const HELD: [&[i32]; 5] = [&[], &[5, 19], &[19], &[19], &[19]];
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-moderation-production.json");
+const VW_KSWITCH: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-kswitch-production.json");
 /// Votes get distinct `created` values from here, one millisecond apart in
 /// the export's time order, so each update's T is exact.
 const EPOCH_MS: i64 = 1_700_000_000_000;
@@ -251,6 +251,11 @@ impl Db {
             "pca": {"center": [], "comps": []},
             "base-clusters": {}, "group-clusters": [],
         });
+        self.python_document(tick, t, &data);
+    }
+
+    /// Python's update `tick` with the document `data` as written.
+    fn python_document(&mut self, tick: i64, t: i64, data: &Value) {
         self.su
             .execute(
                 "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
@@ -258,7 +263,7 @@ impl Db {
                  ON CONFLICT (zid,math_env) DO UPDATE SET data=EXCLUDED.data,
                    last_vote_timestamp=EXCLUDED.last_vote_timestamp, math_tick=EXCLUDED.math_tick,
                    modified=EXCLUDED.modified",
-                &[&ZID, &LABEL, &data, &t, &tick, &(100 + tick)],
+                &[&ZID, &LABEL, data, &t, &tick, &(100 + tick)],
             )
             .unwrap();
     }
@@ -362,7 +367,7 @@ fn votes_up_to(db: &Db, t: i64) -> Vec<Vote> {
 /// wrote (null for the engine's cold start). Returns its whole output.
 fn math_chain(votes: &[Vote], moderated_out: &[i32], state: &Value) -> Value {
     let bin = std::env::var("POLIS_MATH_CHAIN_BIN").expect(
-        "POLIS_MATH_CHAIN_BIN is required: cargo build -p polis-pca-kmeans --bin math-chain",
+        "POLIS_MATH_CHAIN_BIN is required (make check-queue-rs builds math-chain and sets it): cargo build -p polis-pca-kmeans --bin math-chain",
     );
     let rows: Vec<Value> = votes
         .iter()
@@ -473,6 +478,39 @@ fn one_update_through_the_three_steps_equals_the_math_chain_binary_bit_for_bit()
 }
 
 #[test]
+fn a_document_with_no_pca_yet_starts_the_chain_cold() {
+    // Python's document has no `pca` yet: the capture keeps it as
+    // {"center": null, "comps": null}, and the chain's first PCA job starts
+    // from the engine's cold start instead of stopping.
+    let mut db = Db::new();
+    let votes = export_votes();
+    db.store_votes(&votes);
+    let t = votes.last().unwrap().created;
+    let data = json!({
+        "zid": ZID, "math_tick": 1, "n": 0,
+        "tids": [], "in-conv": [], "mod-out": null, "meta-tids": [],
+        "base-clusters": {}, "group-clusters": [],
+    });
+    db.python_document(1, t, &data);
+    let mut w = db.worker();
+    assert_eq!(drive(&mut w, &settings(&[ZID])), 3);
+    let read = votes_up_to(&db, t);
+    let expected = certified(&read, &[], &math_chain(&read, &[], &Value::Null));
+    for (kind, want) in KINDS.into_iter().zip(&expected) {
+        assert_eq!(
+            &db.result(kind, 1).output,
+            want,
+            "{} differs from the certified path",
+            kind.name()
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state <> 'active'"),
+        0
+    );
+}
+
+#[test]
 fn a_rerun_of_each_job_gives_equal_stored_bytes() {
     let mut db = Db::new();
     let votes = export_votes();
@@ -505,43 +543,49 @@ fn a_rerun_of_each_job_gives_equal_stored_bytes() {
     }
 }
 
-/// One update compared with the Python engine's recording: discrete values
-/// exactly, floats within the crate's tolerance
-/// (`1e-6 + 1e-4 * max(|rust|, |python|)`). Returns the differences in what
-/// the matrix's row and column order cannot decide (the comment count, each
+/// One update compared with the Python engine's recording, made in
+/// production's replay order (`make_recorded_witness.py --order
+/// production`: the time cuts, each update's votes in (comment, participant,
+/// created) order, as the service's vote read gives them). Discrete values
+/// exactly: the comment count, the column order, the row order, each
 /// participant's vote count, the in-conversation set, the base clusters'
-/// participants, and the projections once the PCA starts warm), then the
-/// differences in what it can (the projections of a cold start, the chosen
-/// k and the chosen groups' participants).
+/// participants, the chosen k and the chosen groups' participants. Floats
+/// (the projections) within the crate's tolerance
+/// (`1e-6 + 1e-4 * max(|rust|, |python|)`). Returns the differences.
 ///
-/// The votes reader reads in (comment, participant, created) order, so the
-/// fold appends participants and comments in that order; the recording
-/// replayed the export in time order. The Python engine's own notes
-/// (`conversation.py`, `update_votes`) name that order as what decides
-/// group k-means' first centres and so k on this conversation.
-fn witness(
-    tick: &Value,
-    votes: &[Vote],
-    pca: &[u8],
-    km: &[u8],
-    cold: bool,
-    at: &str,
-) -> (Vec<String>, Vec<String>) {
+/// The votes reader reads every vote up to T in (comment, participant,
+/// created) order and the fold appends new participants and comments in
+/// that order. A participant new at an update cast every one of their votes
+/// up to T within that update, so the fold over the whole history appends
+/// them exactly as the Python engine appends that update's batch.
+fn witness(tick: &Value, votes: &[Vote], pca: &[u8], km: &[u8], at: &str) -> Vec<String> {
     let mut differ = Vec::new();
-    let mut decided = Vec::new();
     let bits = |v: &Value| f64::from_bits(v.as_u64().unwrap());
     let int = |v: &Value| v.as_i64().unwrap();
+    let ints = |v: &Value| -> Vec<i32> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap() as i32)
+            .collect()
+    };
     let pca = read_pca(pca).unwrap();
     let km = read_kmeans(km).unwrap();
-    let held: BTreeSet<Tid> = tick["mod_out_effective"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Tid(int(t) as i32))
+    let held: BTreeSet<Tid> = ints(&tick["mod_out_effective"])
+        .into_iter()
+        .map(Tid)
         .collect();
     let matrix = fold(&pca.order, votes, &held);
     if matrix.n_cols() as i64 != int(&tick["n_comments"]) {
         differ.push(format!("{at}: comment count {}", matrix.n_cols()));
+    }
+    let cols: Vec<i32> = pca.order.cols.iter().map(|t| t.0).collect();
+    if cols != ints(&tick["cols"]) {
+        differ.push(format!("{at}: the column order"));
+    }
+    let rows: Vec<i32> = pca.order.rows.iter().map(|p| p.0).collect();
+    if rows != ints(&tick["rows"]) {
+        differ.push(format!("{at}: the row order"));
     }
     let counts: BTreeMap<i32, u64> = vote_counts_before_moderation(matrix.rows(), votes)
         .as_slice()
@@ -558,12 +602,7 @@ fn witness(
         differ.push(format!("{at}: vote counts"));
     }
     let in_conv: BTreeSet<i32> = km.state.in_conv.iter().map(|p| p.0).collect();
-    let py_in: BTreeSet<i32> = tick["in_conv"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| int(p) as i32)
-        .collect();
+    let py_in: BTreeSet<i32> = ints(&tick["in_conv"]).into_iter().collect();
     if in_conv != py_in {
         differ.push(format!("{at}: in-conversation set"));
     }
@@ -583,8 +622,7 @@ fn witness(
         for i in 0..2 {
             let py = bits(&xy[i]);
             if (rust[i] - py).abs() > 1e-6 + 1e-4 * rust[i].abs().max(py.abs()) {
-                let to = if cold { &mut decided } else { &mut differ };
-                to.push(format!(
+                differ.push(format!(
                     "{at}: projection of {p} [{i}]: rust {} python {py}",
                     rust[i]
                 ));
@@ -592,10 +630,13 @@ fn witness(
         }
     }
     if km.chosen_k.map(|k| k as i64) != tick["smoother"]["smoothed_k"].as_i64() {
-        decided.push(format!("{at}: chosen k {:?}", km.chosen_k));
+        differ.push(format!(
+            "{at}: chosen k {:?}, python {}",
+            km.chosen_k, tick["smoother"]["smoothed_k"]
+        ));
     }
-    // The chosen groups as sets of participants, and the base clusters as
-    // sets of participants: what does not depend on the matrix's row order.
+    // The chosen groups and the base clusters, each as a set of sets of
+    // participants.
     let partition = |groups: Vec<BTreeSet<i32>>| groups.into_iter().collect::<BTreeSet<_>>();
     let groups = unfold_groups(&km.group_clusters, &km.state.base_clusters).unwrap();
     let rust_groups = partition(
@@ -608,17 +649,7 @@ fn witness(
         .as_array()
         .unwrap()
         .iter()
-        .map(|c| {
-            (
-                int(&c["id"]),
-                c["members"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|p| int(p) as i32)
-                    .collect(),
-            )
-        })
+        .map(|c| (int(&c["id"]), ints(&c["members"]).into_iter().collect()))
         .collect();
     let py_groups = partition(
         tick["group_clusters"]
@@ -636,7 +667,7 @@ fn witness(
             .collect(),
     );
     if rust_groups != py_groups {
-        decided.push(format!("{at}: the chosen groups' participants"));
+        differ.push(format!("{at}: the chosen groups' participants"));
     }
     let rust_base = partition(
         km.state
@@ -648,33 +679,43 @@ fn witness(
     if rust_base != partition(py_base.values().cloned().collect()) {
         differ.push(format!("{at}: the base clusters' participants"));
     }
-    (differ, decided)
+    differ
 }
 
-#[test]
-fn a_chain_across_five_updates_equals_the_certified_path_and_the_order_free_recorded_witnesses() {
+/// A chain across every update of a production-order recording: each
+/// update's three stored results equal the certified path bit for bit, each
+/// job continues from its own chain's previous result, and the PCA and
+/// k-means results equal the recording (see `witness`). Python's document
+/// at each update carries the moderated-out set the engine held.
+fn chain_against_recording(recording: &str, updates: usize) {
     let mut db = Db::new();
     let votes = export_votes();
     db.store_votes(&votes);
-    let recording: Value = serde_json::from_str(VW_MODERATION).unwrap();
+    let recording: Value = serde_json::from_str(recording).unwrap();
+    assert_eq!(recording["order"], "production");
     let ticks = recording["ticks"].as_array().unwrap();
-    assert_eq!(ticks.len(), 5);
+    assert_eq!(ticks.len(), updates);
     let mut w = db.worker();
     let s = settings(&[ZID]);
     let mut state = Value::Null;
-    let (mut differ, mut decided) = (Vec::new(), Vec::new());
-    for (i, t) in cuts(&votes, 5).into_iter().enumerate() {
+    let mut differ = Vec::new();
+    for (i, t) in cuts(&votes, updates).into_iter().enumerate() {
         let tick = i as i64 + 1;
-        let held = HELD[i];
-        db.python_update(tick, t, held);
+        let held: Vec<i32> = ticks[i]["mod_out_effective"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_i64().unwrap() as i32)
+            .collect();
+        db.python_update(tick, t, &held);
         assert_eq!(drive(&mut w, &s), 3, "update {tick}");
         let read = votes_up_to(&db, t);
         assert_eq!(
             read.len() as i64,
             ticks[i]["n_votes_so_far"].as_i64().unwrap()
         );
-        let out = math_chain(&read, held, &state);
-        let expected = certified(&read, held, &out);
+        let out = math_chain(&read, &held, &state);
+        let expected = certified(&read, &held, &out);
         let got: Vec<Vec<u8>> = KINDS.iter().map(|k| db.result(*k, tick).output).collect();
         for (k, (g, e)) in KINDS.iter().zip(got.iter().zip(&expected)) {
             assert_eq!(
@@ -704,25 +745,17 @@ fn a_chain_across_five_updates_equals_the_certified_path_and_the_order_free_reco
                 }
             }
         }
-        let (free, order) = witness(
+        differ.extend(witness(
             &ticks[i],
             &read,
             &got[0],
             &got[1],
-            tick == 1,
             &format!("update {tick}"),
-        );
-        differ.extend(free);
-        decided.extend(order);
+        ));
         state = out["state"].clone();
     }
     for d in &differ {
         println!("WITNESS DIFFERENCE {d}");
-    }
-    // Printed, not asserted: what the reader's row and column order
-    // decides (see `witness`).
-    for d in &decided {
-        println!("DECIDED BY THE ORDER {d}");
     }
     assert!(
         differ.is_empty(),
@@ -730,6 +763,18 @@ fn a_chain_across_five_updates_equals_the_certified_path_and_the_order_free_reco
         differ.len()
     );
     assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 3);
+}
+
+#[test]
+fn a_chain_across_five_updates_with_moderation_equals_the_certified_path_and_the_production_order_witness()
+ {
+    chain_against_recording(VW_MODERATION, 5);
+}
+
+#[test]
+fn a_chain_across_ten_updates_where_k_switches_equals_the_certified_path_and_the_production_order_witness()
+ {
+    chain_against_recording(VW_KSWITCH, 10);
 }
 
 #[test]
