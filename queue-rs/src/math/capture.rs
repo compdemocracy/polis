@@ -291,8 +291,11 @@ impl Capture {
         &self.in_conv
     }
 
-    /// One field of the projection as read, by its name in `FIELDS`
-    /// (`pca` is `{"center": ..., "comps": ...}`); null when the document has none.
+    /// One field of the projection as read, by its name in `FIELDS`. A field
+    /// the document lacks reads as JSON null, except `pca`, which is always
+    /// `{"center": ..., "comps": ...}` with each part null when absent (so a
+    /// document with no `pca` gives `{"center":null,"comps":null}`). `None`
+    /// only for a name not in `FIELDS`.
     /// Every value is as stored: the fields in `SERVED_AXIS` are on the
     /// served axis, not the engine's.
     pub fn field(&self, name: &str) -> Option<&Value> {

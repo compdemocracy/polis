@@ -10,9 +10,11 @@
 //! the Python poller reads them (`ORDER BY zid, tid, pid, created`), which
 //! fixes the fold's row and column order, with the stored value last so two
 //! votes of one participant on one comment at the same millisecond always
-//! come in the same order. The read's identity is T, the row count, the count
-//! of exact duplicates, and a SHA-256 over every row in that order (each
-//! duplicate hashed again).
+//! come in the same order. The read's identity is T, the storage convention
+//! the rows were decoded under, the row count, the count of exact duplicates,
+//! and a SHA-256 over the convention and every row in that order (each
+//! duplicate hashed again), so two reads of the same stored rows under
+//! different conventions never share an identity.
 //!
 //! A NULL or out-of-range stored value refuses the whole read, with the
 //! count of each: NULL as the Python poller refuses it (its `int(None)`
@@ -54,7 +56,10 @@ impl Default for ReadLimits {
     fn default() -> Self {
         Self {
             statement_timeout: Duration::from_secs(2),
-            deadline: Duration::from_secs(120),
+            // The sort runs in the first fetch; later pages take milliseconds,
+            // so a real read is seconds long. This bounds how long the read's
+            // snapshot holds ACCESS SHARE on `votes`.
+            deadline: Duration::from_secs(30),
         }
     }
 }
@@ -64,11 +69,15 @@ impl Default for ReadLimits {
 pub struct VotesIdentity {
     /// T: the latest `created` included.
     pub t: i64,
+    /// The value agree takes in storage under the convention the rows were
+    /// decoded with (`StorageConvention::agree`). It is also in the hash.
+    pub storage_agree: i32,
     /// Rows read, every exact duplicate counted.
     pub rows: u64,
     /// Rows equal in every column read to the row before them.
     pub exact_duplicates: u64,
-    /// SHA-256 (lowercase hex) of `VOTES_SCHEMA`, a newline, then each row as
+    /// SHA-256 (lowercase hex) of `VOTES_SCHEMA`, a newline,
+    /// `storage-agree=<storage_agree>` (decimal), a newline, then each row as
     /// zid, tid, pid (4 bytes each), created (8 bytes), the stored value
     /// (2 bytes), all big-endian, in the read's order.
     pub sha256: String,
@@ -147,6 +156,7 @@ impl Reader {
         let mut hash = Sha256::new();
         hash.update(VOTES_SCHEMA.as_bytes());
         hash.update(b"\n");
+        hash.update(format!("storage-agree={}\n", convention.agree).as_bytes());
         Self {
             convention,
             hash,
@@ -195,6 +205,7 @@ impl Reader {
         Ok(VotesRead {
             identity: VotesIdentity {
                 t,
+                storage_agree: self.convention.agree,
                 rows: self.rows,
                 exact_duplicates: self.exact_duplicates,
                 sha256: self
@@ -266,11 +277,48 @@ mod tests {
     }
 
     fn read(rows: &[Stored]) -> Result<VotesRead, VotesError> {
-        let mut reader = Reader::new(StorageConvention::CURRENT);
+        read_under(StorageConvention::CURRENT, rows)
+    }
+
+    fn read_under(convention: StorageConvention, rows: &[Stored]) -> Result<VotesRead, VotesError> {
+        let mut reader = Reader::new(convention);
         for row in rows {
             reader.push(*row);
         }
         reader.finish(100)
+    }
+
+    #[test]
+    fn identity_records_the_storage_convention_it_decoded_under() {
+        // The opposite convention, named through the module: its agree is
+        // the value the current convention stores for disagree.
+        let opposite = StorageConvention {
+            agree: StorageConvention::CURRENT.encode(VoteChoice::Disagree),
+        };
+        let rows = [
+            stored(1, 1, 10, Some(VoteChoice::Agree)),
+            stored(1, 2, 10, Some(VoteChoice::Disagree)),
+            stored(1, 3, 10, Some(VoteChoice::Pass)),
+        ];
+        let (Ok(current), Ok(flipped)) = (read(&rows), read_under(opposite, &rows)) else {
+            panic!("decodable rows refused");
+        };
+        assert_eq!(
+            current.identity.storage_agree,
+            StorageConvention::CURRENT.agree
+        );
+        assert_eq!(flipped.identity.storage_agree, opposite.agree);
+        assert_ne!(current.identity.sha256, flipped.identity.sha256);
+        assert_eq!((current.identity.rows, flipped.identity.rows), (3, 3));
+        let choices = |read: &VotesRead| read.votes.iter().map(|v| v.choice).collect::<Vec<_>>();
+        assert_eq!(
+            choices(&current),
+            [VoteChoice::Agree, VoteChoice::Disagree, VoteChoice::Pass]
+        );
+        assert_eq!(
+            choices(&flipped),
+            [VoteChoice::Disagree, VoteChoice::Agree, VoteChoice::Pass]
+        );
     }
 
     #[test]

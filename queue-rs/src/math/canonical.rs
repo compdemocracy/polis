@@ -1,9 +1,14 @@
 //! Canonical JSON bytes, so a digest names content rather than formatting:
 //! objects with their keys sorted by their UTF-8 bytes, no whitespace, arrays
 //! in their order, numbers as `serde_json` writes them (integers in decimal,
-//! floats as the shortest form that reads back to the same bits), strings
-//! with only the escapes JSON requires. The same value always gives the same
-//! bytes, whichever column type (json or jsonb) or key order it was read from.
+//! floats as the shortest form that reads back to the same bits; the parse is
+//! exact because the root package enables serde_json's `float_roundtrip`),
+//! strings with only the escapes JSON requires. The same parsed value always
+//! gives the same bytes, whatever key order it was read in. The capture reads
+//! a `jsonb` column, whose numbers are stored as `numeric`, so its bytes are
+//! stable; the same document read from a `json` column could give other
+//! bytes, since `numeric` turns `-0.0` into `0.0` and `1e+16` into an integer
+//! and `json` keeps the text as written.
 use serde_json::Value;
 
 /// The canonical bytes of `value`.
