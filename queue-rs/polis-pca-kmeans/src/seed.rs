@@ -1,0 +1,348 @@
+//! A chain's starting state (the seed): the Python engine's stored result,
+//! put back on the engine's axis, as the previous outputs of the PCA and
+//! k-means steps.
+//!
+//! Each step starts from its own previous result; a chain's first step has
+//! none, so it starts from what the Python engine stored for the
+//! conversation (its `math_main` document, the served shape). This module
+//! reads the parts of that document the steps carry and nothing else:
+//!
+//! - `tids`: the column order. The document writes the comments in the
+//!   engine's column order (first vote first), and its `pca` arrays are in
+//!   the same order.
+//! - `pca.center` and `pca.comps`. The centre is written on the served
+//!   axis and comes back through [`crate::axis::restore_axis`]; the
+//!   components are written as computed and are taken as stored, never
+//!   flipped (they are the next PCA's start vectors).
+//! - `in-conv`: the in-conversation set.
+//! - `base-clusters`: the folded form (`id`, `members`, `x`, `y`,
+//!   `count`), each centre `[x, y]` back through the same function.
+//! - `group-clusters`: the chosen groups, members as base cluster ids
+//!   (the served form), each centre back through the same function.
+//!
+//! This is the Python engine's own reading (`Conversation.from_dict`:
+//! `restore_axis` on the centre and on the base clusters), and one step
+//! more: it also restores the group centres, which `from_dict` leaves as
+//! served when the document has only the served spelling of the groups (its
+//! own comment calls that an open question). The group centres here are the
+//! next update's start, so they go on the axis they are computed on.
+//!
+//! **What the document does not hold, and what the seed takes instead.**
+//! The fold's row order: the seed's row order is empty, and the first fold
+//! appends participants in the order the votes are read, as the Python
+//! engine's matrix is rebuilt after a restart. The groupings for the k not
+//! chosen: absent, so those k start cold. The smoother's counter and its
+//! last best k: the seed takes the chosen k as both the last best and the
+//! choice, seen once (`last_k` and `smoothed_k` the chosen k,
+//! `last_k_count` 1), so the next update keeps the stored choice unless
+//! the smoother's own rule moves it; the Python engine's choice at the next
+//! update is the same unless it was part of the way through a switch, which
+//! the document cannot show. The silhouettes: none.
+//!
+//! The document is read as Postgres gives back `math_main.data` (jsonb):
+//! numbers come back as the decimal text the Python engine wrote, which is
+//! the shortest text that reads back to the same float, so every value is
+//! exact, except that jsonb keeps no negative zero (a served -0.0 comes back
+//! as 0.0, so a value of exactly zero can come back with the other sign of
+//! zero).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+use crate::axis::{restore_axis, restore_point};
+use crate::kmeans::{BaseCluster, Cluster, ClusterId, GroupCluster, KmeansOutput, KmeansState};
+use crate::smoother::SmootherState;
+use crate::state::{
+    PcaOutput, StateError, cold_kmeans, read_kmeans, read_pca, write_kmeans, write_pca,
+};
+use crate::{Order, Pca, Pid, Tid};
+
+/// A chain's starting state: what the PCA chain's first step and the
+/// k-means chain's first step read as their previous output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seed {
+    pub pca: PcaOutput,
+    pub kmeans: KmeansOutput,
+}
+
+impl Seed {
+    /// The seed's two stored forms ([`crate::state`]): the PCA output's
+    /// bytes and the k-means output's, which a job keeps and binds.
+    pub fn to_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), StateError> {
+        Ok((write_pca(&self.pca)?, write_kmeans(&self.kmeans)?))
+    }
+
+    /// A seed from its two stored forms.
+    pub fn from_bytes(pca: &[u8], kmeans: &[u8]) -> Result<Self, StateError> {
+        Ok(Self {
+            pca: read_pca(pca)?,
+            kmeans: read_kmeans(kmeans)?,
+        })
+    }
+}
+
+/// Why a stored document could not be a seed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedError(pub String);
+
+impl fmt::Display for SeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the stored document cannot seed a chain: {}", self.0)
+    }
+}
+
+impl std::error::Error for SeedError {}
+
+type Seeded<T> = Result<T, SeedError>;
+
+fn refuse<T>(what: impl Into<String>) -> Seeded<T> {
+    Err(SeedError(what.into()))
+}
+
+fn number(v: &Value, what: &str) -> Seeded<f64> {
+    match v.as_f64() {
+        Some(x) => Ok(x),
+        None => refuse(format!("{what}: {v} is not a number")),
+    }
+}
+
+fn numbers(v: &Value, what: &str) -> Seeded<Vec<f64>> {
+    list(v, what)?.iter().map(|x| number(x, what)).collect()
+}
+
+fn int32(v: &Value, what: &str) -> Seeded<i32> {
+    match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+        Some(n) => Ok(n),
+        None => refuse(format!("{what}: {v} is not a 32-bit integer")),
+    }
+}
+
+fn int64(v: &Value, what: &str) -> Seeded<i64> {
+    match v.as_i64() {
+        Some(n) => Ok(n),
+        None => refuse(format!("{what}: {v} is not an integer")),
+    }
+}
+
+fn list<'a>(v: &'a Value, what: &str) -> Seeded<&'a Vec<Value>> {
+    match v.as_array() {
+        Some(a) => Ok(a),
+        None => refuse(format!("{what} is not a list")),
+    }
+}
+
+/// A field that may be absent or null (nothing computed yet).
+fn optional<'a>(doc: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    doc.get(key).filter(|v| !v.is_null())
+}
+
+fn required<'a>(doc: &'a Map<String, Value>, key: &str) -> Seeded<&'a Value> {
+    match optional(doc, key) {
+        Some(v) => Ok(v),
+        None => refuse(format!("{key:?} is missing")),
+    }
+}
+
+fn strictly_ascending(ids: &[ClusterId], what: &str) -> Seeded<()> {
+    if ids.windows(2).all(|w| w[0] < w[1]) {
+        Ok(())
+    } else {
+        refuse(format!("{what} ids are not in ascending order: {ids:?}"))
+    }
+}
+
+/// The seed from the Python engine's stored document (`math_main.data`,
+/// the served shape): its PCA, base clusters and group clusters put back on
+/// the engine's axis through [`crate::axis::restore_axis`], the components
+/// as stored. See the module's notes for what the document does not hold.
+///
+/// Refused, never guessed: a document that is not an object; `tids` or
+/// `in-conv` missing; a centre or component whose length is not the number
+/// of comments; a base cluster whose `count` is not its number of members,
+/// or a participant in two; cluster ids out of order; a group member that
+/// is not a base cluster id.
+pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
+    let Some(doc) = doc.as_object() else {
+        return refuse("it is not a JSON object");
+    };
+    let tids: Vec<Tid> = list(required(doc, "tids")?, "tids")?
+        .iter()
+        .map(|v| int32(v, "tids").map(Tid))
+        .collect::<Seeded<_>>()?;
+
+    let pca = match optional(doc, "pca") {
+        None => Pca {
+            center: Vec::new(),
+            comps: Vec::new(),
+        },
+        Some(p) => {
+            let center: Vec<f64> = numbers(p.get("center").unwrap_or(&Value::Null), "pca.center")?
+                .into_iter()
+                .map(restore_axis)
+                .collect();
+            let comps: Vec<Vec<f64>> = list(p.get("comps").unwrap_or(&Value::Null), "pca.comps")?
+                .iter()
+                .map(|c| numbers(c, "pca.comps"))
+                .collect::<Seeded<_>>()?;
+            if !tids.is_empty() && center.len() != tids.len() {
+                return refuse(format!(
+                    "pca.center has {} values for {} comments",
+                    center.len(),
+                    tids.len()
+                ));
+            }
+            Pca { center, comps }
+        }
+    };
+
+    let in_conv: BTreeSet<Pid> = list(required(doc, "in-conv")?, "in-conv")?
+        .iter()
+        .map(|v| int32(v, "in-conv").map(Pid))
+        .collect::<Seeded<_>>()?;
+
+    let base_clusters = base_clusters(optional(doc, "base-clusters"))?;
+    let base_ids: BTreeSet<ClusterId> = base_clusters.iter().map(|c| c.id).collect();
+    let groups = group_clusters(optional(doc, "group-clusters"), &base_ids)?;
+
+    let mut kmeans = cold_kmeans();
+    kmeans.state = KmeansState {
+        in_conv,
+        base_clusters,
+        group_clusterings: BTreeMap::new(),
+        smoother: SmootherState::default(),
+    };
+    if !groups.is_empty() {
+        let k = groups.len();
+        kmeans.state.group_clusterings.insert(k, groups.clone());
+        kmeans.state.smoother = SmootherState {
+            last_k: Some(k),
+            last_k_count: 1,
+            smoothed_k: Some(k),
+        };
+        kmeans.chosen_k = Some(k);
+        kmeans.group_clusters = groups;
+    }
+    let seed = Seed {
+        pca: PcaOutput {
+            pca,
+            order: Order {
+                rows: Vec::new(),
+                cols: tids,
+            },
+        },
+        kmeans,
+    };
+    // The seed keeps every rule of the stored form, so a job can store it.
+    seed.to_bytes().map_err(|e| SeedError(e.to_string()))?;
+    Ok(seed)
+}
+
+/// The folded base clusters (`id`, `members`, `x`, `y`, `count`, one
+/// entry per cluster in each), unfolded, each centre back on the engine's
+/// axis. Absent, null or an empty object: none.
+fn base_clusters(folded: Option<&Value>) -> Seeded<Vec<BaseCluster>> {
+    let Some(folded) = folded else {
+        return Ok(Vec::new());
+    };
+    let Some(folded) = folded.as_object() else {
+        return refuse("base-clusters is not an object");
+    };
+    if folded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let column = |key: &str| -> Seeded<&Vec<Value>> {
+        list(
+            folded.get(key).unwrap_or(&Value::Null),
+            &format!("base-clusters.{key}"),
+        )
+    };
+    let (ids, members, xs, ys, counts) = (
+        column("id")?,
+        column("members")?,
+        column("x")?,
+        column("y")?,
+        column("count")?,
+    );
+    let n = ids.len();
+    if [members.len(), xs.len(), ys.len(), counts.len()]
+        .iter()
+        .any(|len| *len != n)
+    {
+        return refuse("base-clusters' columns differ in length");
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let id = int64(&ids[i], "base-clusters.id")?;
+        let these: Vec<Pid> = list(&members[i], "base-clusters.members")?
+            .iter()
+            .map(|v| int32(v, "base-clusters.members").map(Pid))
+            .collect::<Seeded<_>>()?;
+        let count = int64(&counts[i], "base-clusters.count")?;
+        if usize::try_from(count).ok() != Some(these.len()) {
+            return refuse(format!(
+                "base cluster {id} counts {count} members and lists {}",
+                these.len()
+            ));
+        }
+        let served = [
+            number(&xs[i], "base-clusters.x")?,
+            number(&ys[i], "base-clusters.y")?,
+        ];
+        out.push(Cluster {
+            id,
+            members: these,
+            center: restore_point(served),
+        });
+    }
+    strictly_ascending(
+        &out.iter().map(|c| c.id).collect::<Vec<_>>(),
+        "base cluster",
+    )?;
+    Ok(out)
+}
+
+/// The chosen groups (`[{id, members, center}]`, members as base cluster
+/// ids), each centre back on the engine's axis. Absent or null: none.
+fn group_clusters(
+    groups: Option<&Value>,
+    base_ids: &BTreeSet<ClusterId>,
+) -> Seeded<Vec<GroupCluster>> {
+    let Some(groups) = groups else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for g in list(groups, "group-clusters")? {
+        let id = int64(g.get("id").unwrap_or(&Value::Null), "group-clusters.id")?;
+        let members: Vec<ClusterId> = list(
+            g.get("members").unwrap_or(&Value::Null),
+            "group-clusters.members",
+        )?
+        .iter()
+        .map(|v| int64(v, "group-clusters.members"))
+        .collect::<Seeded<_>>()?;
+        if let Some(m) = members.iter().find(|m| !base_ids.contains(m)) {
+            return refuse(format!(
+                "group {id} names {m}, which is not a base cluster id (the served groups list base clusters)"
+            ));
+        }
+        let center = numbers(
+            g.get("center").unwrap_or(&Value::Null),
+            "group-clusters.center",
+        )?;
+        let [x, y] = center[..] else {
+            return refuse(format!("group {id}'s centre is not two numbers"));
+        };
+        out.push(Cluster {
+            id,
+            members,
+            center: restore_point([x, y]),
+        });
+    }
+    strictly_ascending(&out.iter().map(|c| c.id).collect::<Vec<_>>(), "group")?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;
