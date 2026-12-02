@@ -15,6 +15,9 @@ path = "src/lib.rs"
 
 [dependencies]
 polis-routing-equation = { path = "../polis-routing-equation" }
+# The stored form's reader, which the draw crate holds so that a program that
+# only draws can read it; this crate keeps the writer and wraps the reader.
+polis-routing-draw = { path = "../polis-routing-draw" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: every number is read correctly rounded, as the equation
 # crate reads its own. raw_value: each top-level key is kept as its own text

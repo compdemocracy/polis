@@ -113,6 +113,7 @@ case "$SERVICE_FROM_FILE" in
 esac
 
 POLIS_API_IMAGE_AVAILABLE=1
+JWKS_SWITCHES_ON=""
 SHADOW_SELECTED=0
 COMMENTS_SHADOW_SELECTED=0
 READS_SHADOW_SELECTED=0
@@ -183,6 +184,66 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     if [ "$POLIS_API_TRANSPORT" != tls ]; then
       echo "The web deployment requires verified TLS for polis-api" >&2
       exit 1
+    fi
+    # The signing keys that verify a signed-in account's OIDC access token, for
+    # the main polis-api only, and only when a switch whose routes require them
+    # is on (polis-api stops at startup without them). They are the identity
+    # tenant's public keys, fetched from the env document's JWKS_URI, the
+    # endpoint Node verifies the same tokens against, written beside .env and
+    # mounted read-only by the image override below. The env document never
+    # names the file: every polis-api process reads that document, and the
+    # read shadow service, which has no mount, would stop at startup on a path
+    # it cannot read. Every Rust route that is on also recognises signed-in
+    # accounts once polis-api holds the keys. With no such switch on, nothing
+    # is fetched or mounted and polis-api starts as before. jq prints the
+    # names of the switches that are on, never a value.
+    JWKS_SWITCHES_ON=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment as $e | ["POLIS_API_DELPHI_ENTITLEMENT_WRITES", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES", "POLIS_API_TREEVITE_CODE_WRITES"] | map(select(($e[.] // "") == "1")) | join(" ")')
+    if [ -n "$JWKS_SWITCHES_ON" ]; then
+      # polis-api also needs the issuer and audience the keys are checked
+      # against; jq prints the names of the settings that are empty.
+      JWKS_SETTINGS_MISSING=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment as $e | ["JWKS_URI", "AUTH_ISSUER", "AUTH_AUDIENCE"] | map(select(($e[.] // "") == "")) | join(" ")')
+      if [ -n "$JWKS_SETTINGS_MISSING" ]; then
+        echo "$JWKS_SWITCHES_ON require the signing keys, and the env document leaves $JWKS_SETTINGS_MISSING empty; refusing service replacement" >&2
+        exit 1
+      fi
+      JWKS_URI_SET=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.JWKS_URI // ""')
+      # Signing keys polis-api's loader accepts, on purpose a little stricter
+      # than the loader (no encryption or symmetric keys): at most 64 KiB, 1 to
+      # 32 keys, each with its own nonempty key id and a type it can load.
+      jwks_usable() {
+        [ "$(printf '%s' "$1" | wc -c)" -le 65536 ] &&
+          printf '%s' "$1" | jq -e '(.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= 32 and ([.keys[].kid] | unique | length) == (.keys | length) and all(.keys[]; (.kid | type) == "string" and (.kid | length) > 0 and ((.alg // "RS256") as $a | ["HS256", "HS384", "HS512", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"] | any(. == $a)) and ((.kty == "RSA" and (.n | type) == "string" and (.e | type) == "string") or (.kty == "EC" and (.crv as $c | ["P-256", "P-384", "P-521"] | any(. == $c)) and (.x | type) == "string" and (.y | type) == "string") or (.kty == "OKP" and .crv == "Ed25519" and (.x | type) == "string")))' > /dev/null 2>&1
+      }
+      # Three tries a few seconds apart. If all fail, the keys an earlier
+      # deploy wrote on this box are kept when they still load, so a short
+      # outage at the identity tenant does not stop a deploy; a box with none
+      # refuses, before anything is pulled or replaced.
+      JWKS_FETCHED=0
+      JWKS_WHY=""
+      for JWKS_TRY in 1 2 3; do
+        if ! JWKS_BODY=$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 10 --max-filesize 65536 "$JWKS_URI_SET"); then
+          JWKS_WHY="fetching JWKS_URI failed"
+        elif ! jwks_usable "$JWKS_BODY"; then
+          JWKS_WHY="what JWKS_URI answered is not a key set polis-api loads"
+        else
+          JWKS_FETCHED=1
+          break
+        fi
+        [ "$JWKS_TRY" = 3 ] || sleep $((JWKS_TRY * 2))
+      done
+      if [ "$JWKS_FETCHED" = 1 ]; then
+        printf '%s' "$JWKS_BODY" | sudo tee polis-api-read-jwks.json.new > /dev/null
+        sudo chmod 0644 polis-api-read-jwks.json.new
+        # A directory Docker made at a missing mount source is replaced too.
+        sudo rm -rf polis-api-read-jwks.json
+        sudo mv -f polis-api-read-jwks.json.new polis-api-read-jwks.json
+        echo "Wrote the signing keys polis-api verifies accounts with, for $JWKS_SWITCHES_ON"
+      elif [ -f polis-api-read-jwks.json ] && jwks_usable "$(cat polis-api-read-jwks.json)"; then
+        echo "Warning: $JWKS_WHY (3 tries); keeping the signing keys an earlier deploy wrote on this box, for $JWKS_SWITCHES_ON" >&2
+      else
+        echo "$JWKS_SWITCHES_ON require the signing keys: $JWKS_WHY (3 tries), and this box holds no keys from an earlier deploy that still load; refusing service replacement" >&2
+        exit 1
+      fi
     fi
   fi
   if [ "$SHADOW_SELECTED" = 1 ]; then
@@ -329,7 +390,13 @@ fi
 # every `up` below passes --no-build, so nothing is built on this box.
 if [ -n "$ROLE_IMAGES" ]; then
   { echo "services:"
-    for image in $ROLE_IMAGES; do printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"; done
+    for image in $ROLE_IMAGES; do
+      printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"
+      # The signing keys written above, for the main polis-api alone.
+      if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
+        printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
+      fi
+    done
     if [ "$DELPHI_SHADOW_SELECTED" = 1 ]; then
       SHADOW_IMAGES="delphi-shadow delphi-shadow-scheduler"
       if [ "$DELPHI_SHADOW_GRAPH_SELECTED" = 1 ]; then SHADOW_IMAGES="$SHADOW_IMAGES delphi-shadow-graph"; fi
@@ -378,6 +445,21 @@ DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml 
 # only this Compose project below; never remove unrelated containers or prune here.
 "${COMPOSE[@]}" config --quiet
 
+# The signing keys: no file is left from an earlier deploy when no switch needs
+# one, and when one does, what starts must be the main polis-api with the file
+# mounted read-only where the path names it (its own settings intact) while
+# the read shadow service names no path. jq prints the names of the settings
+# that are not so, never a value. Never print config.
+if [ -z "$JWKS_SWITCHES_ON" ]; then
+  sudo rm -rf polis-api-read-jwks.json polis-api-read-jwks.json.new
+else
+  JWKS_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services as $s | [(if ($s["polis-api"].environment.POLIS_API_READ_JWKS_FILE // "") == "/etc/polis/read-jwks.json" then empty else "polis-api.POLIS_API_READ_JWKS_FILE" end), (if ($s["polis-api"].environment.POLIS_API_LISTEN // "") == "0.0.0.0:5100" then empty else "polis-api.POLIS_API_LISTEN" end), (if ([($s["polis-api"].volumes // [])[] | select(.target == "/etc/polis/read-jwks.json")] | length == 1 and all(.[]; .type == "bind" and .read_only == true and (.source | endswith("/polis-api-read-jwks.json")))) then empty else "polis-api.volumes" end), (if ($s["polis-api-shadow-reads"].environment.POLIS_API_READ_JWKS_FILE // "") == "" then empty else "polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE" end)] | join(" ")')
+  if [ -n "$JWKS_SETTINGS_WRONG" ]; then
+    echo "The signing keys' composed settings are not polis-api's alone ($JWKS_SETTINGS_WRONG); refusing service replacement" >&2
+    exit 1
+  fi
+fi
+
 # The shadow service is about to start: the comment observer's switch that the
 # composed configuration gives it must be the one the route list calls for,
 # observe with commentsShadow and empty without. Never print config.
@@ -423,7 +505,7 @@ if [ "$READS_SHADOW_SELECTED" = 1 ]; then
     echo "polis-api-shadow-reads's read lane switches do not follow RUST_API_ROUTES ($READS_SHADOW_SWITCHES_WRONG); refusing service replacement" >&2
     exit 1
   fi
-  READS_SHADOW_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services["polis-api-shadow-reads"].environment as $e | [(if ($e.POLIS_API_ROLE // "") == "shadow" then empty else "POLIS_API_ROLE" end), (if ($e.POLIS_API_SHADOW_LISTEN // "") == "0.0.0.0:5102" then empty else "POLIS_API_SHADOW_LISTEN" end), (if ($e.POLIS_API_POST_VOTES // "") == "" then empty else "POLIS_API_POST_VOTES" end), (if ($e.POLIS_API_POST_VOTES_IDENTITY // "") == "" then empty else "POLIS_API_POST_VOTES_IDENTITY" end), (if ($e.POLIS_API_POST_COMMENTS // "") == "" then empty else "POLIS_API_POST_COMMENTS" end), (if ($e.POLIS_API_PARTICIPANT_READS // "") == "observe" then empty else "POLIS_API_PARTICIPANT_READS" end), (if ($e.JWT_PRIVATE_KEY // "") == "" then empty else "JWT_PRIVATE_KEY" end), (if ($e.JWT_PRIVATE_KEY_PATH // "") == "" then empty else "JWT_PRIVATE_KEY_PATH" end)] | join(" ")')
+  READS_SHADOW_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services["polis-api-shadow-reads"].environment as $e | [(if ($e.POLIS_API_ROLE // "") == "shadow" then empty else "POLIS_API_ROLE" end), (if ($e.POLIS_API_SHADOW_LISTEN // "") == "0.0.0.0:5102" then empty else "POLIS_API_SHADOW_LISTEN" end), (if ($e.POLIS_API_POST_VOTES // "") == "" then empty else "POLIS_API_POST_VOTES" end), (if ($e.POLIS_API_POST_VOTES_IDENTITY // "") == "" then empty else "POLIS_API_POST_VOTES_IDENTITY" end), (if ($e.POLIS_API_POST_COMMENTS // "") == "" then empty else "POLIS_API_POST_COMMENTS" end), (if ($e.POLIS_API_PARTICIPANT_READS // "") == "observe" then empty else "POLIS_API_PARTICIPANT_READS" end), (if ($e.JWT_PRIVATE_KEY // "") == "" then empty else "JWT_PRIVATE_KEY" end), (if ($e.JWT_PRIVATE_KEY_PATH // "") == "" then empty else "JWT_PRIVATE_KEY_PATH" end), (if ($e.POLIS_API_READ_JWKS_FILE // "") == "" then empty else "POLIS_API_READ_JWKS_FILE" end)] | join(" ")')
   if [ -n "$READS_SHADOW_SETTINGS_WRONG" ]; then
     echo "polis-api-shadow-reads's composed settings are not the read shadow service's ($READS_SHADOW_SETTINGS_WRONG); refusing service replacement" >&2
     exit 1

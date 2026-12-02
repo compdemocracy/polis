@@ -20,18 +20,13 @@ use polis_routing_equation::{
     MetaPolicy, ParamSet, Scored, SourceId, StoredWeight, StoredWeights, Unit, ZERO_MASS_DONATION,
     resolve, stored_weights_1, symmetric_gic_2, symmetric_gic_floor_2, uniform_1,
 };
-use sha2::{Digest as _, Sha256};
 use std::mem::size_of;
 
-/// The most candidates any plan draws over: the default comment limit of a
-/// projection. A longer list is today's draw, refused before any copy.
-pub const MAX_PLAN_CANDIDATES: usize = 40_000;
-
-/// The most comments, and the most candidates, a floor plan with
-/// `meta_policy = exclude` is built for or draws over. An upper refusal
-/// bound while the exclude-meta cost is open, not a measured serving
-/// envelope: a conversation over it keeps today's draw.
-pub const MAX_EXCLUDE_META_COMMENTS: usize = 10_000;
+/// The most candidates any plan draws over, and the most comments a floor
+/// plan with `meta_policy = exclude` is built for or draws over: defined
+/// beside the stored form's reader in the draw crate, which bounds what it
+/// reads by them.
+pub use polis_routing_draw::stored::{MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES};
 
 /// The longest source id the library admits (`SourceId::new`), charged for
 /// every source id a plan or a receipt holds.
@@ -898,5 +893,5 @@ fn floor_terms(c: &FloorCounts, term: &mut dyn FnMut(&'static str, u64)) -> Opti
 /// `RuleConfig::digest`, from the canonical text: the reader checks a stored
 /// digest against its text before parsing it.
 pub(crate) fn rule_text_digest(plain: &str) -> [u8; 32] {
-    Sha256::digest(plain.as_bytes()).into()
+    polis_routing_draw::stored::rule_text_digest(plain)
 }

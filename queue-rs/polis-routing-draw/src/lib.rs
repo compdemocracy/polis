@@ -6,8 +6,11 @@
 //! today's draw over the math engine's stored `comment-priorities`;
 //! `uniform/1`; the floor's draw over stored parts), the receipt every draw
 //! writes, and the parameter and provenance types a receipt names, as plain
-//! data with their canonical text. It evaluates no rule: the functions that
-//! compute weights from frames and counts are in `polis-routing-equation`,
+//! data with their canonical text; and the reader of a plan's stored form
+//! (`stored`: the bytes a routing job stores, validated and held for the
+//! draw; the writer is in `polis-routing-plan`). It evaluates no rule: the
+//! functions that compute weights from frames and counts are in
+//! `polis-routing-equation`,
 //! which depends on this crate, never the reverse.
 //!
 //! Called only by polis-api's vote shadow comparison (observe mode, shadow
@@ -16,12 +19,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
+pub mod chain;
 pub mod draw;
 mod dupkeys;
 pub mod floor;
 pub mod params;
 mod receipt;
 pub mod registry;
+pub mod stored;
 pub mod types;
 
 pub use draw::{
@@ -38,6 +44,11 @@ pub use params::{
     SymmetricGicParams, SymmetricParams, TermParams,
 };
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};
+pub use stored::{
+    MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES,
+    MAX_STORED_RULE_TEXT, STORED_FORMAT, StoredBody, StoredFloor, StoredPlan, StoredRefusal,
+    StoredRule, rule_text_digest,
+};
 pub use types::{
     CommentId, DrawRefusal, GroupId, MAX_CANDIDATES, ParamError, Refusal, SourceId, WEIGHT_CEILING,
 };

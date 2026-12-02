@@ -1191,7 +1191,7 @@ mod tests {
             1_700_000_000_123,
             -9,
             None,
-            r#"{"mod-out":null,"meta-tids":null,"in-conv":[1],"tids":[3],"pca":{"center":[0.5],"comps":[[1.0]]},"base-clusters":null,"group-clusters":null,"user-vote-counts":null,"votes-base":null,"repness":null,"consensus":null,"comment-priorities":null}"#,
+            r#"{"mod-out":null,"meta-tids":null,"in-conv":[1],"tids":[3],"pca":{"center":[0.5],"comps":[[1.0]]},"base-clusters":null,"group-clusters":null,"repness":null,"consensus":null}"#,
         )
         .unwrap();
         let bytes = capture.canonical_bytes();

@@ -2,6 +2,8 @@
 //! update's tick, the moment its votes run up to (T, `last_vote_timestamp`),
 //! `caching_tick`, `modified`, and the fields of the Python engine's document
 //! (`math_main.data`) that the math steps read or compare with, each named.
+//! The document's other fields are not read (`LEFT_OUT` names the large ones
+//! an earlier form of the capture copied).
 //!
 //! Every value is taken by name and cast to `json` in the statement, so the
 //! read is the same on a `json` or a `jsonb` column. The projection's size is
@@ -20,7 +22,10 @@ use super::canonical::canonical_json;
 use super::sha256_hex;
 
 /// The version of the capture's canonical byte form and of its source id.
-pub const CAPTURE_SCHEMA: &str = "polis-math-capture/1";
+/// `/2` leaves out the fields in `LEFT_OUT`, which `/1` copied; a capture of
+/// one form is never read as the other (`from_row` refuses a projection
+/// with a field more or less, and the schema is in the digest).
+pub const CAPTURE_SCHEMA: &str = "polis-math-capture/2";
 
 /// The default limit on the projection's size, in bytes of its JSON text.
 pub const DEFAULT_PROJECTION_LIMIT: i32 = 4 * 1024 * 1024;
@@ -29,7 +34,12 @@ pub const DEFAULT_PROJECTION_LIMIT: i32 = 4 * 1024 * 1024;
 /// writes (`delphi/polismath/conversation/conversation.py`, `to_dict`).
 /// `pca` is read as its two parts only (`center`, `comps`). `tids` is the
 /// column order `pca.center` and `pca.comps` are aligned to.
-pub const FIELDS: [&str; 12] = [
+///
+/// Who reads each: the steps fold with `mod-out`; a chain's seed takes
+/// `tids`, `in-conv`, `pca`, `base-clusters` and `group-clusters`; the
+/// comparison with Python reads those and `meta-tids`, `repness` and
+/// `consensus`.
+pub const FIELDS: [&str; 9] = [
     "mod-out",
     "meta-tids",
     "in-conv",
@@ -37,12 +47,17 @@ pub const FIELDS: [&str; 12] = [
     "pca",
     "base-clusters",
     "group-clusters",
-    "user-vote-counts",
-    "votes-base",
     "repness",
     "consensus",
-    "comment-priorities",
 ];
+
+/// Fields of the document the capture does not copy, though `/1` did:
+/// nothing that reads a capture reads them, and `votes-base` (a count of
+/// agrees, disagrees and votes per comment per base cluster) grows as
+/// comments times base clusters, so on the largest conversations it alone
+/// passed the projection limit. A step that needs one reads it from its own
+/// source.
+pub const LEFT_OUT: [&str; 3] = ["user-vote-counts", "votes-base", "comment-priorities"];
 
 /// The fields Python stores on the served axis (it writes them through
 /// `emit_axis`, `delphi/polismath/conversation/conversation.py`,
@@ -74,11 +89,8 @@ CROSS JOIN LATERAL (SELECT json_build_object( \
         'comps', (m.data -> 'pca' -> 'comps')::json), \
     'base-clusters', (m.data -> 'base-clusters')::json, \
     'group-clusters', (m.data -> 'group-clusters')::json, \
-    'user-vote-counts', (m.data -> 'user-vote-counts')::json, \
-    'votes-base', (m.data -> 'votes-base')::json, \
     'repness', (m.data -> 'repness')::json, \
-    'consensus', (m.data -> 'consensus')::json, \
-    'comment-priorities', (m.data -> 'comment-priorities')::json \
+    'consensus', (m.data -> 'consensus')::json \
   )::text AS doc) p \
 WHERE m.zid = $1::integer AND m.math_env = $2::text";
 
@@ -490,7 +502,13 @@ mod tests {
 
     /// A projection as the statement builds it from a jsonb column: keys in
     /// jsonb's order, a space after each colon and comma.
-    const PROJECTION: &str = r#"{"mod-out" : [7, 3], "meta-tids" : null, "in-conv" : [2, 1, 5], "tids" : [3, 7, 1], "pca" : {"center" : [0.25, -1.5e-05], "comps" : [[1.0, 0.0], [0.0, 1.0]]}, "base-clusters" : {"x": [0.5], "y": [-0.5], "id": [0], "count": [3], "members": [[1, 2, 5]]}, "group-clusters" : [{"id": 0, "members": [0], "center": [0.5, -0.5]}], "user-vote-counts" : {"1": 4, "2": 3, "5": 1}, "votes-base" : null, "repness" : {"0": []}, "consensus" : {"agree": [], "disagree": []}, "comment-priorities" : null}"#;
+    const PROJECTION: &str = r#"{"mod-out" : [7, 3], "meta-tids" : null, "in-conv" : [2, 1, 5], "tids" : [3, 7, 1], "pca" : {"center" : [0.25, -1.5e-05], "comps" : [[1.0, 0.0], [0.0, 1.0]]}, "base-clusters" : {"x": [0.5], "y": [-0.5], "id": [0], "count": [3], "members": [[1, 2, 5]]}, "group-clusters" : [{"id": 0, "members": [0], "center": [0.5, -0.5]}], "repness" : {"0": []}, "consensus" : {"agree": [], "disagree": []}}"#;
+
+    /// The same document as the `/1` statement projected it, with the fields
+    /// `LEFT_OUT` names, and the `/1` canonical bytes of it (pinned before
+    /// `/2`).
+    const PROJECTION_1: &str = r#"{"mod-out" : [7, 3], "meta-tids" : null, "in-conv" : [2, 1, 5], "tids" : [3, 7, 1], "pca" : {"center" : [0.25, -1.5e-05], "comps" : [[1.0, 0.0], [0.0, 1.0]]}, "base-clusters" : {"x": [0.5], "y": [-0.5], "id": [0], "count": [3], "members": [[1, 2, 5]]}, "group-clusters" : [{"id": 0, "members": [0], "center": [0.5, -0.5]}], "user-vote-counts" : {"1": 4, "2": 3, "5": 1}, "votes-base" : null, "repness" : {"0": []}, "consensus" : {"agree": [], "disagree": []}, "comment-priorities" : null}"#;
+    const CANONICAL_1: &str = r#"{"caching_tick":9,"last_vote_timestamp":1700000000123,"math_env":"prod","math_tick":41,"modified":1700000000456,"projection":{"base-clusters":{"count":[3],"id":[0],"members":[[1,2,5]],"x":[0.5],"y":[-0.5]},"comment-priorities":null,"consensus":{"agree":[],"disagree":[]},"group-clusters":[{"center":[0.5,-0.5],"id":0,"members":[0]}],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3],"pca":{"center":[0.25,-0.000015],"comps":[[1.0,0.0],[0.0,1.0]]},"repness":{"0":[]},"tids":[3,7,1],"user-vote-counts":{"1":4,"2":3,"5":1},"votes-base":null},"schema":"polis-math-capture/1","zid":12}"#;
 
     fn capture(projection: &str) -> Capture {
         match Capture::from_row(
@@ -512,7 +530,7 @@ mod tests {
         let a = capture(PROJECTION);
         // The same document as a json column would give it: other key order,
         // no spaces, numbers spelled differently.
-        let reordered = r#"{"comment-priorities":null,"consensus":{"disagree":[],"agree":[]},"repness":{"0":[]},"votes-base":null,"user-vote-counts":{"5":1,"2":3,"1":4},"group-clusters":[{"center":[0.50,-0.5],"members":[0],"id":0}],"base-clusters":{"members":[[1,2,5]],"count":[3],"id":[0],"y":[-0.5],"x":[0.5]},"pca":{"comps":[[1.0,0.0],[0.0,1.0]],"center":[0.25,-0.000015]},"tids":[3,7,1],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3]}"#;
+        let reordered = r#"{"consensus":{"disagree":[],"agree":[]},"repness":{"0":[]},"group-clusters":[{"center":[0.50,-0.5],"members":[0],"id":0}],"base-clusters":{"members":[[1,2,5]],"count":[3],"id":[0],"y":[-0.5],"x":[0.5]},"pca":{"comps":[[1.0,0.0],[0.0,1.0]],"center":[0.25,-0.000015]},"tids":[3,7,1],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3]}"#;
         let b = capture(reordered);
         assert_eq!(a.canonical_bytes(), b.canonical_bytes());
         assert_eq!(a.digest(), b.digest());
@@ -520,7 +538,7 @@ mod tests {
         let text = String::from_utf8(a.canonical_bytes()).unwrap_or_default();
         assert_eq!(
             text,
-            r#"{"caching_tick":9,"last_vote_timestamp":1700000000123,"math_env":"prod","math_tick":41,"modified":1700000000456,"projection":{"base-clusters":{"count":[3],"id":[0],"members":[[1,2,5]],"x":[0.5],"y":[-0.5]},"comment-priorities":null,"consensus":{"agree":[],"disagree":[]},"group-clusters":[{"center":[0.5,-0.5],"id":0,"members":[0]}],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3],"pca":{"center":[0.25,-0.000015],"comps":[[1.0,0.0],[0.0,1.0]]},"repness":{"0":[]},"tids":[3,7,1],"user-vote-counts":{"1":4,"2":3,"5":1},"votes-base":null},"schema":"polis-math-capture/1","zid":12}"#
+            r#"{"caching_tick":9,"last_vote_timestamp":1700000000123,"math_env":"prod","math_tick":41,"modified":1700000000456,"projection":{"base-clusters":{"count":[3],"id":[0],"members":[[1,2,5]],"x":[0.5],"y":[-0.5]},"consensus":{"agree":[],"disagree":[]},"group-clusters":[{"center":[0.5,-0.5],"id":0,"members":[0]}],"in-conv":[2,1,5],"meta-tids":null,"mod-out":[7,3],"pca":{"center":[0.25,-0.000015],"comps":[[1.0,0.0],[0.0,1.0]]},"repness":{"0":[]},"tids":[3,7,1]},"schema":"polis-math-capture/2","zid":12}"#
         );
         assert_eq!(a.digest(), sha256_hex(text.as_bytes()));
         assert_eq!(a.digest().len(), 64);
@@ -590,7 +608,7 @@ mod tests {
             capture(PROJECTION).in_conv_order(),
             &[Pid(2), Pid(1), Pid(5)]
         );
-        let missing = PROJECTION.replace(r#""votes-base" : null, "#, "");
+        let missing = PROJECTION.replace(r#""repness" : {"0": []}, "#, "");
         assert!(matches!(
             Capture::from_row(1, "prod", 1, 0, 0, None, &missing),
             Err(CaptureError::Shape {
@@ -605,5 +623,59 @@ mod tests {
         for field in FIELDS {
             assert!(CAPTURE_SQL.contains(&format!("'{field}'")), "{field}");
         }
+        for field in LEFT_OUT {
+            assert!(!CAPTURE_SQL.contains(&format!("'{field}'")), "{field}");
+            assert!(!FIELDS.contains(&field), "{field}");
+        }
+    }
+
+    #[test]
+    fn the_kept_fields_are_byte_for_byte_the_first_forms() {
+        let a = capture(PROJECTION);
+        // The `/1` bytes with the left-out fields taken away and the schema
+        // renamed are exactly the `/2` bytes: nothing kept changed.
+        let Ok(Value::Object(mut first)) = serde_json::from_str::<Value>(CANONICAL_1) else {
+            panic!("CANONICAL_1");
+        };
+        let Some(Value::Object(projection)) = first.get_mut("projection") else {
+            panic!("projection");
+        };
+        for field in LEFT_OUT {
+            assert!(projection.remove(field).is_some(), "{field}");
+        }
+        first.insert("schema".into(), json!(CAPTURE_SCHEMA));
+        assert_eq!(
+            canonical_json(&Value::Object(first.clone())),
+            a.canonical_bytes()
+        );
+        // Field by field, against the projection the `/1` statement gave.
+        let Ok(Value::Object(projection_1)) = serde_json::from_str::<Value>(PROJECTION_1) else {
+            panic!("PROJECTION_1");
+        };
+        for field in FIELDS {
+            assert_eq!(
+                a.field(field).map(canonical_json),
+                projection_1.get(field).map(canonical_json),
+                "{field}"
+            );
+        }
+        for field in LEFT_OUT {
+            assert!(a.field(field).is_none(), "{field}");
+        }
+        // A `/1` projection is not a `/2` one, and the same kept fields under
+        // the two schema names are two digests.
+        assert!(matches!(
+            Capture::from_row(12, "prod", 41, 1, 9, None, PROJECTION_1),
+            Err(CaptureError::Shape {
+                field: "projection",
+                math_tick: Some(41)
+            })
+        ));
+        assert_ne!(a.digest(), sha256_hex(CANONICAL_1.as_bytes()));
+        first.insert("schema".into(), json!("polis-math-capture/1"));
+        assert_ne!(
+            sha256_hex(&canonical_json(&Value::Object(first))),
+            a.digest()
+        );
     }
 }
