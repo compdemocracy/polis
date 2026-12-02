@@ -186,12 +186,14 @@ polis_api_ready() {
           ]);
           const expectedSwitches = [...new Set(selected.filter(name => switchFor.has(name))
             .map(name => switchFor.get(name)))].sort().join(",");
-          // Two switches modify selected handlers rather than select a route,
-          // and are optional. Derived reads modify the topic map handler, so
-          // only with delphiTopicMap selected. Participant reads verify
-          // participant tokens for the comment list, the next comment and the
-          // votes of a participant, at any selection, but only when /health
-          // says the participant keys are loaded.
+          // Two switches modify handlers rather than select a route, and are
+          // optional. Derived reads modify the topic map handler, so only with
+          // delphiTopicMap selected. Participant reads load the participant
+          // token verifier that the handlers share: the participation reads
+          // (the comment list, the next comment, the votes read) and also
+          // routes that may already be served, such as pca2 and the moderator
+          // check of the topic map. So they are accepted at any selection, but
+          // only when /health says the participant keys are loaded.
           const optional = key =>
             (key === "POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS" && selected.includes("delphiTopicMap")) ||
             (key === "POLIS_API_PARTICIPANT_READS" && h.participantKeysLoaded === true);

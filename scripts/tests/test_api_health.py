@@ -153,9 +153,9 @@ class DeployHealthCheck(unittest.TestCase):
                     self.check_comments_health(selected, switches, accepted)
 
     def test_participant_switch_optional_only_with_keys_loaded(self):
-        # The participant switch selects no route: it is accepted on or off at
-        # any selection, but on only when /health reports participantKeysLoaded
-        # as exactly true.
+        # The participant switch selects no route: it loads the token verifier
+        # every handler shares, so it is accepted on or off at any selection,
+        # but on only when /health reports participantKeysLoaded as exactly true.
         for selected in ('', 'pca2', 'pca2,comments', 'nextComment', 'votesRead',
                          'comments,nextComment,votesRead'):
             for keys in (None, False, True, 'true', 1, [], {}):
@@ -403,7 +403,7 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_vote_health(selected, [post], True)
         for extra in ('POLIS_API_VOTES_READS', 'POLIS_API_VOTES_WRITES',
                       'POLIS_API_NEXT_COMMENT_READS', 'POLIS_API_TOPIC_SELECTION_WRITES',
-                      'POLIS_API_POST_TREEVITE_WAVES', 'POLIS_API_PARTICIPANT_READS'):
+                      'POLIS_API_POST_TREEVITE_WAVES', 'POLIS_API_PARTICIPANT_COMMENTS_READS'):
             with self.subTest(extra=extra):
                 self.check_vote_health('postVotes', [post, extra], False)
 
