@@ -505,21 +505,20 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   if [ -n "$rust_api_read_shadows" ]; then
     cat /etc/nginx/rust-api-templates/shadow-read-http.conf.template >>${1}/upstreams.conf
   fi
-  # The topic map's rate zone, used by its location alone.
-  case " $rust_api_locations " in
-    *" delphiTopicMap "*)
-      cat /etc/nginx/rust-api-templates/delphiTopicMap-rate.conf.template >>${1}/upstreams.conf ;;
-  esac
-  # The rate zone every route but the participation routes shares (each of
-  # their locations names it), when at least one of them is selected.
+  # The rate zones every route but the participation routes counts against
+  # (each of their locations names them), and nginx's busy answer over them,
+  # when at least one of those routes is selected.
+  rust_api_bounded=0
   for route in $rust_api_locations; do
     case "$route" in
       votesRead|comments|nextComment|postVotes|postComments) ;;
-      *)
-        cat /etc/nginx/rust-api-templates/others-rate.conf.template >>${1}/upstreams.conf
-        break ;;
+      *) rust_api_bounded=1 ;;
     esac
   done
+  if [ "$rust_api_bounded" = 1 ]; then
+    cat /etc/nginx/rust-api-templates/others-rate.conf.template >>${1}/upstreams.conf
+    cat /etc/nginx/rust-api-templates/others-busy.conf.template >>${1}/locations.conf
+  fi
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in
     *" postComments "*)

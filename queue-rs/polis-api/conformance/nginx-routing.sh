@@ -2439,39 +2439,52 @@ echo "ok access line: no query string and no Referer query string or fragment, w
 
 # The bound every Rust route but votes, comments and the next comment shares
 # (file-server/nginx/rust-api/others-rate.conf.template): never rendered with
-# the participation routes or the shadows alone; rendered once beside them
-# with any other route; in every other route's location and in no
-# participation location; and a burst over it at one route is answered by
-# Node, never by polis-api.
+# the participation routes or the shadows alone; with every route selected,
+# in every location but the participation routes' and the named ones, and the
+# tighter export zone in exactly the six export and run locations; a burst
+# over it at one route is answered by nginx's busy 503, never by polis-api or
+# Node; the same burst at the next comment is all polis-api's.
 docker rm -f "$p-node" "$p-rust" >/dev/null
 stub "$p-node" server 5000 200 node
 stub "$p-rust" polis-api 5100 200 rust
 for routes in votesRead,comments,nextComment postVotes,postComments \
   votesShadow,commentsShadow,votesReadShadow,commentsReadShadow,nextCommentShadow; do
   start "$routes"
-  ! included | grep -q 'polis_api_others' || fail "$routes: the shared bound rendered with participation routes alone"
+  ! included | grep -q 'polis_api_' || fail "$routes: the shared bound rendered with participation routes alone"
 done
-start pca2,delphiTopicMap,conversationStats,votesRead,comments,nextComment
+start pca2,owner-conversations,comments,reportComments,nextComment,reportExportPg,metadataQuery,testConnection,perfStats,testDatabase,contexts,domainWhitelist,metadataQuestions,metadataAnswers,conversationPage,locations,bid,myInvitesCsv,participantsRead,ptptois,votesRead,votesFamous,postVotes,postComments,metadataRead,metadataChoices,recentStarted,recentActivity,treeviteWaves,treeviteInvites,treeviteCsv,conversationPreload,participationRead,allConversations,reportsRead,bidToPid,conversationStats,statementImportance,topicSelections,treeviteMyInvites,treeviteMe,topicPrioritize,xidReport,opsCatchall,opsPage,opsWhoami,collectiveStatement,topicStats,delphiLogs,delphiRun,delphiResult,delphiTopicMap,delphiVisualizations,delphiReports,delphiRead,integratePage,adminPage,einvitesRead,legacyConversations,robots,delphiEntitlements
 conf=$(included)
 [[ $(grep -cxF -- 'limit_req_zone polis_api_others zone=polis_api_others:1m rate=100r/s;' <<<"$conf") == 1 ]] \
   || fail "shared bound: its zone is not rendered once at 100 a second"
-for path in '= \/api\/v3\/math\/pca2' '= \/api\/v3\/delphi\/topicMap' '= \/api\/v3\/conversationStats'; do
-  grep -qxF -- '    limit_req zone=polis_api_others burst=100 nodelay;' <<<"$(block "$path")" || fail "shared bound: missing in $path"
-done
-for path in '= \/api\/v3\/votes' '= \/api\/v3\/votes\/me' '= \/api\/v3\/comments' '= \/api\/v3\/nextComment'; do
-  [[ -n $(block "$path") ]] || fail "shared bound: $path not rendered"
-  ! grep -q 'limit_' <<<"$(block "$path")" || fail "shared bound: a limit on the participation location $path"
-done
+[[ $(grep -cxF -- 'limit_req_zone polis_api_heavy zone=polis_api_heavy:1m rate=2r/s;' <<<"$conf") == 1 ]] \
+  || fail "shared bound: the export zone is not rendered once at 2 a second"
+[[ $(grep -c '^location @polis_api_busy {$' <<<"$conf") == 1 ]] || fail "shared bound: its busy answer is not rendered once"
+unbounded=$(awk '/^location /{loc=$0; bounded[loc]=0} /^    limit_req zone=polis_api_others burst=100 nodelay;$/{bounded[loc]=1}
+  END {for (l in bounded) if (!bounded[l]) print l}' <<<"$conf" | sort)
+[[ $unbounded == $(printf '%s\n' 'location = /api/v3/comments {' 'location = /api/v3/nextComment {' \
+  'location = /api/v3/votes {' 'location = /api/v3/votes/me {' 'location @polis_api_busy {' \
+  'location @polis_api_comment_handback {' 'location @polis_api_comment_write {' 'location @polis_api_vote_handback {' \
+  'location @polis_api_vote_write {' 'location @polis_node_api {' 'location @polis_topic_map_over_bound {' | sort) ]] \
+  || fail "shared bound: the locations without it are not exactly the participation and named ones: $unbounded"
+heavy=$(awk '/^location /{loc=$0} /^    limit_req zone=polis_api_heavy burst=4 nodelay;$/{print loc}' <<<"$conf" | sort)
+[[ $heavy == $(printf '%s\n' 'location ~ ^/api/v3/delphi/runs/[^/]+$ {' 'location = /api/v3/delphi/run {' \
+  'location = /api/v3/treevite/myInvites/csv {' 'location = /api/v3/treevite/invites/csv {' 'location ~ ^/api/v3/xid/[^/]+$ {' \
+  'location ~ ^/api/v3/reportExport/[^/]+/(?:format[.]json|summary[.]csv|comments[.]csv|votes[.]csv|participant-votes[.]csv|participant-importance[.]csv|comment-groups[.]csv)$ {' | sort) ]] || fail "shared bound: the export zone is not in exactly the six locations: $heavy"
+start pca2,delphiTopicMap,votesRead,comments,nextComment
 expect '/api/v3/math/pca2?conversation_id=x' rust "shared bound: pca2 under the bound"
 expect '/api/v3/nextComment?conversation_id=x' rust "shared bound: the next comment"
-# 300 requests at once, 16 at a time: the first 100 at least are polis-api's
-# (the burst), and whatever exceeds the bound is Node's, as polis-api's own
-# 503 would be. Nothing else answers.
-answers=$(docker exec "$p-proxy" sh -c 'seq 300 | xargs -P 16 -n 1 sh -c "wget -qO- \"http://127.0.0.1/api/v3/math/pca2?conversation_id=x\"" _' | sort | uniq -c)
-rust=$(awk '$2 == "rust" { print $1 }' <<<"$answers"); node=$(awk '$2 == "node" { print $1 }' <<<"$answers")
-[[ ${rust:-0} -ge 100 && ${node:-0} -ge 1 && $(( ${rust:-0} + ${node:-0} )) == 300 ]] \
-  || fail "shared bound: a burst of 300 at pca2 answered: $answers"
+# 1000 requests at once, 16 at a time: the first 100 at least are polis-api's
+# (the burst); what exceeds the bound is nginx's busy 503, never Node's.
+burst() { docker exec "$p-proxy" sh -c "seq 1000 | xargs -P 16 -n 1 sh -c 'wget -qO- \"http://127.0.0.1$1\" 2>/dev/null || echo refused' _" | sort | uniq -c; }
+answers=$(burst '/api/v3/math/pca2?conversation_id=x')
+rust=$(awk '$2 == "rust" { print $1 }' <<<"$answers"); refused=$(awk '$2 == "refused" { print $1 }' <<<"$answers")
+[[ ${rust:-0} -ge 100 && ${refused:-0} -ge 1 && $(( ${rust:-0} + ${refused:-0} )) == 1000 ]] \
+  || fail "shared bound: a burst of 1000 at pca2 answered: $answers"
+# The refusal itself, from a run of requests: the first one refused, whole.
+busy=$(docker exec "$p-proxy" sh -c 'for i in $(seq 400); do out=$(wget -S -O- "http://127.0.0.1/api/v3/math/pca2?conversation_id=x" 2>&1) || { echo "$out"; break; }; done' || true)
+grep -q 'HTTP/1.1 503' <<<"$busy" && grep -qi 'Retry-After: 1' <<<"$busy" && grep -qF 'polis_err_busy' <<<"$busy" || fail "shared bound: over the bound pca2 answered: $busy"
 # The participation routes carry no bound: the same burst at the next comment is polis-api's.
-answers=$(docker exec "$p-proxy" sh -c 'seq 300 | xargs -P 16 -n 1 sh -c "wget -qO- \"http://127.0.0.1/api/v3/nextComment?conversation_id=x\"" _' | sort | uniq -c)
-[[ $(awk '$2 == "rust" { print $1 }' <<<"$answers") == 300 ]] || fail "shared bound: a burst at the next comment answered: $answers"
-echo "ok shared bound: absent with participation routes or shadows alone; one zone at 100 a second; in every other route's location and no participation location; a burst over it at pca2 goes to Node; the next comment unbounded"
+sleep 2
+answers=$(burst '/api/v3/nextComment?conversation_id=x')
+[[ $(awk '$2 == "rust" { print $1 }' <<<"$answers") == 1000 ]] || fail "shared bound: a burst at the next comment answered: $answers"
+echo "ok shared bound: absent with participation routes or shadows alone; its zones and busy answer rendered once; in every location but the participation and named ones, the export zone in exactly six; a burst over it at pca2 answered 503 by nginx, never Node; the next comment unbounded"

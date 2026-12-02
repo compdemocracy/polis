@@ -2,12 +2,17 @@
 # Every Rust route but the participation routes (votes, comments and the next
 # comment): how many of their requests this box sends to polis-api, all such
 # routes together: 100 a second, and 100 more at once (burst 100, nodelay, in
-# each of their locations). The key is a constant, so the zone holds one state
-# for the box, whoever asks and whichever route: behind the load balancer every
-# client arrives from a few addresses. A request over the bound is answered
-# 503 by nginx and never reaches polis-api, so a flood of any of these routes
-# cannot spend the CPU polis-api's participation routes need; where a route's
-# location hands a 503 to Node, Node answers it, as it did before the route
-# was selected. The participation routes' locations carry no limit. Rendered
-# only when RUST_API_ROUTES names at least one route this bounds.
+# each of their locations). The routes that build a whole export or walk a
+# Delphi run's history (reportExportPg, treeviteCsv, myInvitesCsv, xidReport,
+# delphiRun, delphiResult) also count against a tighter zone: 2 a second, and
+# 4 more at once. Each key is a constant, so a zone holds one state for the
+# box, whoever asks and whichever route: behind the load balancer every client
+# arrives from a few addresses. A request over a bound is answered 503 by
+# nginx (@polis_api_busy, or the topic map's own busy answer) and reaches
+# neither polis-api nor Node, so a flood of these routes cannot spend the CPU
+# polis-api's participation routes need, and is not moved onto Node, which
+# serves them when they are not selected. The participation routes' locations
+# carry no limit. Rendered only when RUST_API_ROUTES names at least one route
+# these bound.
 limit_req_zone polis_api_others zone=polis_api_others:1m rate=100r/s;
+limit_req_zone polis_api_heavy zone=polis_api_heavy:1m rate=2r/s;

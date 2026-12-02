@@ -18,11 +18,12 @@ location = /api/v3/votes/famous {
         return 418;
     }
     # The shared bound on every Rust route but votes, comments and the next
-    # comment (zone polis_api_others, in upstreams.conf): a request over it
-    # never reaches polis-api; nginx answers it 503, and a 503 goes where this
-    # location sends one.
+    # comment (zone polis_api_others, in upstreams.conf): a request over it reaches neither polis-api nor
+    # Node; nginx answers it 503 with Retry-After (@polis_api_busy).
     limit_req zone=polis_api_others burst=100 nodelay;
+    limit_req_status 429;
     limit_req_log_level info;
+    error_page 429 = @polis_api_busy;
     proxy_pass http://$polis_api_target;
     proxy_intercept_errors on;
     error_page 502 503 504 = @polis_node_api;
