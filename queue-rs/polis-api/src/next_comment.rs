@@ -913,6 +913,19 @@ mod tests {
             Connector::Plain(Box::new(pg.clone())),
             crate::votes_famous::auth_pool_limits(),
         ));
+        // The narrative key routes' own pool (a writer: they add and revoke
+        // keys) and their identity pool, sized as in production.
+        app.delphi_narrative_keys = Some(crate::delphi_narrative_keys::NarrativeKeys::new(
+            db::Pool::writer(
+                Connector::Plain(Box::new(pg.clone())),
+                crate::delphi_narrative_keys::pool_limits(),
+            ),
+            db::Pool::new(
+                Connector::Plain(Box::new(pg.clone())),
+                crate::delphi_narrative_keys::auth_pool_limits(),
+            ),
+            vec!["generated-sealing-key".into()],
+        ));
         let app = Arc::new(app);
         async fn park(
             pool: Arc<db::Pool>,
@@ -1028,7 +1041,7 @@ mod tests {
         ] {
             assert_eq!(answered(&control, headers).await.status, 200, "{headers:?}");
         }
-        // Each of the 20 pools this test saturates stays full through all loaded
+        // Each of the 22 pools this test saturates stays full through all loaded
         // reads. Counters and available permits witness occupancy directly;
         // a task handle alone could still be pending after releasing its slot.
         let slower = [
@@ -1072,6 +1085,14 @@ mod tests {
             (
                 "featured participants identity",
                 app.votes_famous_auth_db.as_ref().unwrap(),
+            ),
+            (
+                "narrative keys",
+                &app.delphi_narrative_keys.as_ref().unwrap().pool,
+            ),
+            (
+                "narrative keys identity",
+                &app.delphi_narrative_keys.as_ref().unwrap().auth,
             ),
         ]
         .map(|(name, pool)| (name, pool, size(pool)));
