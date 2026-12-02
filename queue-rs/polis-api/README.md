@@ -373,7 +373,8 @@ Plain lists retain their existing participant-token admission. Moderation lists
 also admit already-mapped OIDC users through the existing static JWKS verifier
 (`POLIS_API_READ_JWKS_FILE`, `AUTH_ISSUER`, `AUTH_AUDIENCE`, `AUTH_NAMESPACE`).
 Verified users use Node's site-moderator predicate and configured `ADMIN_UIDS`.
-No identity claims from query parameters confer authority. Cookies, unsupported
+No identity claims from query parameters confer authority. A Cookie header is
+ignored, as Node ignores it: Node reads no cookie. Unsupported
 credentials, absent mappings, report enrichment, provider-dependent `mod_gt`
 values and failures retain the 502 handoff to Node; no user or membership is created.
 
@@ -406,8 +407,9 @@ fixture conformance, not production-load or activation approval.
 are separate gates, both off by default. The process requires an explicit
 `POLIS_API_NEXT_COMMENT_DATABASE_URL` primary read DSN. Bodyless GET/HEAD
 requests may carry only `conversation_id`, `without`, and `initial_tid`.
-Authorization, cookies, language and identity parameters, unknown parameters,
-other methods and request bodies stay with Node. No participant resolution,
+Authorization, language and identity parameters, unknown parameters,
+other methods and request bodies stay with Node; a Cookie header is ignored, as
+Node ignores it. No participant resolution,
 translation, topical-storage call or write is performed by this Rust branch.
 
 The legacy participation client's form is read too. It sends
@@ -489,7 +491,7 @@ is no longer read.
 
 The shared polis-auth verifier requires an exact conversation-code binding and
 an existing matching `(zid, uid, pid)` membership. PID zero is supported. XID,
-provider bearer tokens, cookies, identity query overrides, missing participants,
+provider bearer tokens, identity query overrides, missing participants,
 other-conversation tokens, Treevite and unsupported shapes return the counted
 502 handoff to Node. An already-voted `initial_tid` also hands back to Node;
 ordinary selection excludes existing votes and returns currentPid. No participant,
@@ -2116,9 +2118,10 @@ web deploy and its validation refuse either service composed otherwise.
 Each of the three handlers records why it hands a request back to Node: one
 word of a closed set. A live request's answer is unchanged by this, byte for
 byte: the hand-back is the same 502, and the reason goes only to a copy's
-record. The reasons:
+record. A Cookie header is never a reason: Node reads no cookie, so none of
+the three does either. The reasons:
 
-- Any of the three: `unconfigured`, `shape_method`, `shape_body`, `cookie`,
+- Any of the three: `unconfigured`, `shape_method`, `shape_body`,
   `no_conversation_id`, `shape_conversation_id`, `unknown_conversation`,
   `not_a_participant`, `pool_busy` (no connection came free within the pool's
   acquire timeout), `database` (a connection or a statement failed), `deadline`.

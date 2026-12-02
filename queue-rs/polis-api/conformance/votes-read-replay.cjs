@@ -183,7 +183,8 @@ async function main(){
     for(const name of ["missing","wrongPid","expired","future","wrongIssuer","wrongAudience","tampered"]) await run(label+"/"+name,zero,mine,`Bearer ${tokens[name]}`,"",false);
     await run(label+"/foreign-conversation",zero,mine,`Bearer ${tokens[`anonymous-${nonzero.zid}`]}`,"",false);
     await run(label+"/bad-token",zero,mine,"Bearer invalid","",false);
-    await run(label+"/cookie",zero,mine,null,"",false,"GET",[["Cookie","fixture=1"]]);
+    // Node reads no cookie: the analytics cookies a browser sends change nothing.
+    await run(label+"/cookie",zero,mine,null,"",!mine,"GET",[["Cookie","_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0"]]);
     await run(label+"/body",zero,mine,null,"",false,"GET",[["Content-Type","application/json"],["Content-Length","2"]],"{}");
     await run(label+"/unknown-conversation",{...zero,capability:"absentfixture"},mine,null,"",false);
     const c=add(label+"/missing-conversation",zero,mine,null,"",false);c.target=`/api/v3/votes${mine?"/me":""}`;results.push(await compare(c));

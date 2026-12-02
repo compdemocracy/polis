@@ -169,8 +169,20 @@ async function main(){
   for(const f of math) add(`math/${f.zid}/${f.shape}`,f.capability);
   const cid=fixtures.find(f=>f.shape==="content-edges").capability;
   for(const suffix of ["&lang=","&lang=abcdefghijk","&lang=+","&pid=1","&not_voted_by_pid=0","&not_voted_by_pid=7&limit=1","&not_voted_by_pid=01","&not_voted_by_pid=1.5","&not_voted_by_pid=5abc","&not_voted_by_pid=-2",`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}`,`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1&pid=1`,`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1&xid=demo`,"&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
-  for(const [name,value] of [["Authorization",`Bearer ${tokens['comments-owner-1']}`],["Cookie","polis=invalid"],["Content-Length","0"]]) {
+  for(const [name,value] of [["Authorization",`Bearer ${tokens['comments-owner-1']}`],["Content-Length","0"]]) {
     add(`boundary/${name}`,cid,"",{served:false});cases[cases.length - 1].headers.push([name,value]);
+  }
+  // Node reads no cookie: a request carrying the analytics cookies a browser
+  // sends is served, with the bytes Node answers.
+  const analytics="_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+  for(const [name,suffix] of [["plain",""],["initial","&initial_tid=0"]]) {
+    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cookie",analytics]);
+  }
+  // The legacy client's own request as its browser sends it: its form, its
+  // Cache-Control and the analytics cookies.
+  const legacyForm=`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1`;
+  for(const [name,suffix] of [["legacy",legacyForm],["legacy-lang",`${legacyForm}&lang=en`],["legacy-initial",`${legacyForm}&initial_tid=0`]]) {
+    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cache-Control","max-age=0"],["Cookie",analytics]);
   }
   for(const method of ["POST","OPTIONS"])add(`boundary/${method}`,cid,"",{served:false,method});
   add("boundary/missing","missing-capability","",{served:false});

@@ -104,7 +104,6 @@ async function main(){
   const cid=fixtures.find(f=>f.shape==="content-edges").capability;
   const tokens=await fetch("http://server:5001/tokens").then(r=>r.json());
   const scenarios=[
-    {name:"cookie",suffix:"",headers:[["Cookie","polis=invalid"]]},
     {name:"authorization",suffix:"",headers:[["Authorization",`Bearer ${tokens['comments-owner-1']}`]]},
     {name:"translation",suffix:"&lang=en",headers:[]},
     {name:"unknown-parameter",suffix:"&unknown=1",headers:[]},
