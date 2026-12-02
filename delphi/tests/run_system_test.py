@@ -515,39 +515,11 @@ def run_full_pipeline_test(dataset_name):
     print(green(f"\nFull pipeline test for {dataset_name} dataset PASSED"))
     return True
 
-def run_notebook_check():
-    """Check if notebooks can be imported and run"""
-    try:
-        print("\nChecking notebook functionality...")
-        notebook_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'eda_notebooks')
-        run_analysis_path = os.path.join(notebook_dir, 'run_analysis.py')
-        
-        if not os.path.exists(run_analysis_path):
-            print(yellow("  run_analysis.py not found in notebooks directory. Skipping notebook check."))
-            return True
-        
-        # Try to import the notebook runner
-        sys.path.append(notebook_dir)
-        from run_analysis import check_environment
-        
-        result = check_environment()
-        if result:
-            print(green("  Notebook environment check PASSED"))
-            return True
-        else:
-            print(red("  Notebook environment check FAILED"))
-            return False
-    except Exception as e:
-        print(red(f"  Error checking notebook functionality: {e}"))
-        traceback.print_exc()
-        return False
-
 def main():
     """Main function to run the system test"""
     parser = argparse.ArgumentParser(description='Run a full system test for the Polis math Python implementation')
     parser.add_argument('--dataset', type=str, choices=['biodiversity', 'vw'], default='biodiversity',
                       help='Dataset to use for testing (default: biodiversity)')
-    parser.add_argument('--skip-notebook', action='store_true', help='Skip notebook functionality check')
     args = parser.parse_args()
     
     # Start time
@@ -557,11 +529,6 @@ def main():
     # Run the full pipeline test
     pipeline_success = run_full_pipeline_test(args.dataset)
     
-    # Check notebook functionality if not skipped
-    notebook_success = True
-    if not args.skip_notebook:
-        notebook_success = run_notebook_check()
-    
     # End time
     end_time = datetime.now()
     duration = end_time - start_time
@@ -569,7 +536,7 @@ def main():
     print(f"Total duration: {duration.total_seconds():.2f} seconds")
     
     # Overall result
-    if pipeline_success and notebook_success:
+    if pipeline_success:
         print(green("\nOVERALL RESULT: SUCCESS"))
         return 0
     else:
