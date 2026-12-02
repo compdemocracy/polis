@@ -275,6 +275,94 @@ fn a_copys_line_reports_the_answer_as_classes_and_counts() {
     drop(app);
 }
 
+/// Node reads no cookie, so a request that carries the analytics cookies a
+/// browser sends with every request is answered exactly as the same request
+/// without them: served live by the read, with the same status, headers and
+/// bytes, and a copy's line says the same of it. Nothing is written.
+#[test]
+fn an_analytics_cookie_is_answered_as_without_it() {
+    const ANALYTICS: &str =
+        "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+    let fixture = Fixture::new("analytics_cookie");
+    let before = fixture.digest();
+    let app = Arc::new(lanes_app(fixture.connector(), &Route::ALL, 1000, None));
+    let rt = runtime();
+    rt.block_on(async {
+        let base = format!("conversation_id={CODE}");
+        let live = |route: Route, query: String, cookie: bool| {
+            let app = app.clone();
+            async move {
+                let mut req = copy(route, Some(&query), &[], "");
+                let mut headers = vec![("host", "localhost"), ("x-forwarded-proto", "https")];
+                if cookie {
+                    headers.push(("cookie", ANALYTICS));
+                }
+                req.headers = Headers::from_raw(headers);
+                route::handle(app, req).await
+            }
+        };
+        // Answers with no draw in them: the same bytes every time.
+        for (route, query) in [
+            (Route::Votes, format!("{base}&pid={ONE}")),
+            (Route::Votes, format!("{base}&pid={NOBODY}")),
+            (Route::Comments, base.clone()),
+            (Route::Comments, format!("{base}&tids=3")),
+            (Route::Comments, format!("{base}&limit=2")),
+            (Route::NextComment, format!("{base}&initial_tid=2")),
+            (Route::NextComment, format!("{base}&without=0,1,2,3,4")),
+        ] {
+            let case = format!("{} {query}", route.name());
+            let bare = live(route, query.clone(), false).await;
+            let with = live(route, query, true).await;
+            assert_eq!(bare.status, 200, "{case}");
+            assert_eq!(with.status, bare.status, "{case}");
+            assert_eq!(with.headers, bare.headers, "{case}");
+            assert_eq!(with.close, bare.close, "{case}");
+            let (crate::http::Body::Fixed(with), crate::http::Body::Fixed(bare)) =
+                (with.body, bare.body)
+            else {
+                panic!("a fixed body expected: {case}")
+            };
+            assert_eq!(with, bare, "{case}");
+        }
+        // A copy's line, with and without them, a drawn next comment among
+        // them.
+        let votes = shadow::Lane::new(1000);
+        for (route, query) in [
+            (Route::Votes, format!("{base}&pid={ONE}")),
+            (Route::Comments, base.clone()),
+            (Route::NextComment, base.clone()),
+        ] {
+            let mut lines = vec![];
+            for extra in [&[][..], &[("cookie", ANALYTICS)][..]] {
+                let id = request_id();
+                let req = copy(route, Some(&query), extra, &id);
+                assert_eq!(accept_copy(&app, &votes, req).await, 204);
+                let line = observation(&id).await;
+                lines.push(
+                    [
+                        "outcome",
+                        "status",
+                        "reason",
+                        "zid",
+                        "rows",
+                        "selected",
+                        "remaining",
+                        "total",
+                        "weights_tick",
+                    ]
+                    .map(|key| line[key].clone()),
+                );
+            }
+            assert_eq!(lines[0], lines[1], "{}", route.name());
+            assert_eq!(lines[0][0], "would_serve", "{}", route.name());
+        }
+    });
+    assert_eq!(fixture.digest(), before, "a read changed a row");
+    drop(rt);
+    drop(app);
+}
+
 /// Every session a lane holds is read-only: each pool of each lane refuses a
 /// write, and so does the pool the handler reads from, which is the same one.
 #[test]

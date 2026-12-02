@@ -69,9 +69,10 @@ impl Query {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
             return Err("shape_method");
         }
-        if req.headers.get("cookie").is_some() {
-            return Err("cookie");
-        }
+        // Node's API reads no cookie: it authenticates with the Authorization
+        // header alone. A Cookie header (the analytics cookies a browser sends
+        // with every request, among them) changes nothing here, as it changes
+        // nothing on Node.
         if ["content-length", "transfer-encoding"]
             .iter()
             .any(|h| req.headers.get(h).is_some())
@@ -548,7 +549,7 @@ mod tests {
         ] {
             assert!(Query::parse(&request(q)).is_none(), "{q}");
         }
-        for h in ["cookie", "content-length", "transfer-encoding"] {
+        for h in ["content-length", "transfer-encoding"] {
             let mut r = request("conversation_id=a");
             r.headers = Headers::from_raw([(h, "value")]);
             assert!(Query::parse(&r).is_none());
@@ -581,6 +582,32 @@ mod tests {
             Query::parse_reasoned(&request("conversation_id=a&lang=en&pid=1"), true).err(),
             Some("pid_parameter")
         );
+    }
+    /// Node reads no cookie, so the analytics cookies a browser sends with
+    /// every request change nothing: the same query, or the same reason to
+    /// hand back, as the request without them, whatever the translation
+    /// setting.
+    #[test]
+    fn an_analytics_cookie_is_read_as_no_cookie() {
+        for query in [
+            "conversation_id=a",
+            "conversation_id=a&without=1,2",
+            "conversation_id=a&initial_tid=0",
+            "conversation_id=a&lang=en",
+            "conversation_id=a&not_voted_by_pid=-1&limit=1",
+        ] {
+            for translation_off in [true, false] {
+                let bare = Query::parse_reasoned(&request(query), translation_off);
+                let mut r = request(query);
+                r.headers = Headers::from_raw([(
+                    "cookie",
+                    "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0",
+                )]);
+                let with = Query::parse_reasoned(&r, translation_off);
+                assert_eq!(format!("{with:?}"), format!("{bare:?}"), "{query}");
+            }
+        }
+        assert!(Query::parse_reasoned(&request("conversation_id=a"), true).is_ok());
     }
     #[test]
     fn weighted_selection_preserves_zero_fallback_and_random_value() {
