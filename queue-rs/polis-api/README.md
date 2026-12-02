@@ -2402,8 +2402,52 @@ back because this route serves one moderation state per request. Omitted
 
 The dormant plan cache and source loader that were under `src/routing_plan/`
 (and their two tests) left polis-api when the draw moved into its own crate,
-`polis-routing-draw`; load-and-draw is rebuilt over `polis_routing_draw` in a
-later piece. polis-api depends on the draw crate alone: `ci/local/polis-api.sh`
+`polis-routing-draw`. Their replacement, `src/routing_weights/`, only loads
+and holds weights a routing-weights job stored; it computes nothing and reads
+no math result. Dormant: nothing calls it yet.
+
+- **Its own connection.** `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` (a login
+  granted only `polis_routing_reader`, which reads the view
+  `math_routing_weights` and nothing else); absent, the loader does not start,
+  and it never falls back to another database setting. Its password comes
+  from its own `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` (absent: the
+  DSN's own password), never from `POLIS_API_DB_PASSWORD_FILE`. On every
+  connect, before it listens, it asks whether its session can select from
+  `votes`, `votes_latest_unique`, `comments` or `participants` (by
+  privilege; nothing is read); if it can, it logs
+  `routing_weights_login_too_wide` and ends the session, holding nothing.
+  One OS thread, one connection, shared with no pool a vote, a comment or a
+  next-comment request uses; autocommit, TCP keepalives, a 5 s statement
+  timeout.
+- **An event or a connect, nothing else.** On each connect it `LISTEN`s on
+  `polis_routing_weights_v1`, then reads every configured chain once in one
+  statement; afterwards each notification for a configured chain reads that
+  chain once. Each wait for notifications is bounded by the clock (500 ms),
+  so a stream of notifications never holds back the pending reads or the
+  stop flag. No timer and no request triggers a read. After a failed read
+  the next connect waits the named backoff (30 s, doubling to 30 minutes);
+  meanwhile the plans held keep serving with the update they state.
+- **The request path gains a memory lookup only**
+  (`routing_weights::cache::RoutingWeightsCache::lookup`): `try_lock`, so a
+  held lock is a miss (`lock_busy`), and every miss is today's draw.
+- **Budget.** `POLIS_API_ROUTING_PLAN_CACHE_BYTES` (default 256 MiB): every
+  held and retired plan, every chain's slot and every read's reservation is
+  charged; one chain may take at most a quarter. A read reserves its rows at
+  their largest and one plan's read at its peak (`MAX_READ_PEAK_BYTES`) and
+  keeps both until its rows are gone, so a read in progress is charged too.
+- **Log lines** (JSON on standard error; internal ids and counts only):
+  `routing_weights_listening` once per connect, after `LISTEN` succeeded
+  (application name, backend pid, channel, env, chains configured);
+  `routing_weights_load` once per read (connect or notice; chains asked, with
+  and without weights, installed, unchanged, refused); and
+  `routing_weights_no_stored_weights` for each configured chain a read found
+  no row for (zid, math label, rule digest, chain key), so a chain whose key
+  never matches a stored row is visible.
+
+Tests: `cargo test -p polis-api routing_weights` (no database), and with
+`--features db-tests` and `POLIS_API_TEST_DATABASE_URL` the loader against a
+database built by the release migrations, reading as a `polis_routing_reader`
+login. polis-api depends on the draw crate alone: `ci/local/polis-api.sh`
 and `tests/no_rule_evaluation_crate.rs` refuse a build that reaches
 `polis-routing-equation` or `polis-routing-plan`, and the script refuses a
 polis-api source that calls the draw crate's hidden constructors (its README,
