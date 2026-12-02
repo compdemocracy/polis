@@ -589,12 +589,14 @@ mod tests {
     /// setting.
     #[test]
     fn an_analytics_cookie_is_read_as_no_cookie() {
+        let legacy_query =
+            format!("conversation_id=a&not_voted_by_pid={REJECTED_PARAMETER_ID}&limit=1");
         for query in [
             "conversation_id=a",
             "conversation_id=a&without=1,2",
             "conversation_id=a&initial_tid=0",
             "conversation_id=a&lang=en",
-            "conversation_id=a&not_voted_by_pid=-1&limit=1",
+            legacy_query.as_str(),
         ] {
             for translation_off in [true, false] {
                 let bare = Query::parse_reasoned(&request(query), translation_off);
