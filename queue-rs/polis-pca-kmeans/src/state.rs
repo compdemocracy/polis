@@ -3,8 +3,9 @@
 //! read back exactly.
 //!
 //! **Versioned.** Every stored form names its schema, [`SCHEMA`]
-//! (`polis-math-state/1`), and its step (`"pca"` or `"kmeans"`), in its
-//! bytes. A reader refuses any other schema, the other step, an unknown
+//! (`polis-math-state/1`), and its step (`"pca"`, `"kmeans"` or
+//! `"repness"`, the representativeness output, in `state/repness.rs`), in
+//! its bytes. A reader refuses any other schema, the other step, an unknown
 //! field and a missing one: a change of layout is a new schema, never a
 //! silent reading of old bytes. A stored form is read whole or refused.
 //!
@@ -52,6 +53,9 @@ use crate::kmeans::{BaseCluster, Cluster, ClusterId, GroupCluster, KmeansOutput,
 use crate::pca::N_COMPS;
 use crate::smoother::SmootherState;
 use crate::{Order, Pca, Pid, Tid};
+
+mod repness;
+pub use repness::{STEP_REPNESS, read_repness, write_repness};
 
 /// The schema every stored form names in its bytes.
 pub const SCHEMA: &str = "polis-math-state/1";
@@ -231,8 +235,10 @@ fn probe(bytes: &[u8], expected: &'static str) -> Result<(), StateError> {
     }
     let fields: &[&str] = if expected == STEP_PCA {
         &PCA_FIELDS
-    } else {
+    } else if expected == STEP_KMEANS {
         &KMEANS_FIELDS
+    } else {
+        &repness::FIELDS
     };
     if let Some(missing) = fields.iter().find(|f| !object.contains_key(**f)) {
         return Err(malformed(format!("the field {missing:?} is missing")));

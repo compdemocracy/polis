@@ -90,6 +90,28 @@ fn a_document_with_nothing_computed_seeds_a_cold_chain() {
     assert_eq!(seed_from_document(&absent).unwrap(), seed);
 }
 
+#[test]
+fn a_captured_document_with_no_pca_yet_seeds_a_cold_pca() {
+    // The capture keeps `pca` as its two parts, so a document with no PCA
+    // comes back with both null: the same seed as no `pca` at all.
+    let captured = json!({"tids": [], "pca": {"center": null, "comps": null}, "in-conv": [],
+        "base-clusters": {}, "group-clusters": []});
+    let seed = seed_from_document(&captured).unwrap();
+    assert_eq!(seed.pca, PcaOutput::cold());
+    assert_eq!(seed.kmeans, cold_kmeans());
+    let mut with_comments = document();
+    with_comments["pca"] = json!({"center": null, "comps": null});
+    let mut without = document();
+    without.as_object_mut().unwrap().remove("pca");
+    let seed = seed_from_document(&with_comments).unwrap();
+    assert_eq!(seed, seed_from_document(&without).unwrap());
+    assert!(seed.pca.pca.center.is_empty() && seed.pca.pca.comps.is_empty());
+    assert_eq!(seed.pca.order.cols, vec![Tid(5), Tid(7)]);
+    // Only one of the two null is not "nothing computed": refused.
+    assert!(refused(|d| d["pca"]["center"] = Value::Null).contains("pca.center"));
+    assert!(refused(|d| d["pca"]["comps"] = Value::Null).contains("pca.comps"));
+}
+
 fn refused(change: impl Fn(&mut Value)) -> String {
     let mut doc = document();
     change(&mut doc);

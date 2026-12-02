@@ -287,7 +287,11 @@ impl Step for Fixed {
         MathKind::RoutingWeights
     }
 
-    fn run(&self, job: &JobContext) -> Result<Output, StepFailure> {
+    fn run(
+        &self,
+        job: &JobContext,
+        _read: polis_queue_adapter::jobs::math::Read,
+    ) -> Result<Output, StepFailure> {
         if let Some(f) = &self.fail {
             return Err(f.clone());
         }

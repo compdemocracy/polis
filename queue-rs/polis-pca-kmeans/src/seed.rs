@@ -49,8 +49,12 @@
 //! and with it the chosen groups, is not certifiable for
 //! [`crate::smoother::GROUP_K_BUFFER`] (4) updates after a seed; the same
 //! holds after the Python engine restarts (its `from_dict` restores no
-//! smoother and no groupings), and a comparison treats the updates after
-//! either alike.
+//! smoother, no groupings and no in-conversation set), and a comparison
+//! treats the updates after either alike. With no in-conversation set
+//! carried, a restarted Python rebuilds it from the vote threshold and the
+//! greedy floor alone, so for a conversation with fewer than 15
+//! participants over the threshold its in-conversation set and base
+//! clusters can also differ from a chain that kept going.
 //!
 //! The document is read as Postgres gives back `math_main.data` (jsonb):
 //! numbers come back as decimal text that reads back to the float the
@@ -175,8 +179,12 @@ fn strictly_ascending(ids: &[ClusterId], what: &str) -> Seeded<()> {
 /// the engine's axis through [`crate::axis::restore_axis`], the components
 /// as stored. See the module's notes for what the document does not hold.
 ///
+/// A `pca` that is absent or null, or whose `center` and `comps` are both
+/// absent or null (the capture's form of a document with no PCA yet), is
+/// nothing computed yet: the PCA starts cold, from the engine's cold start.
+///
 /// Refused, never guessed: a document that is not an object; `tids` or
-/// `in-conv` missing; a centre or component whose length is not the number
+/// `in-conv` missing; only one of `pca.center` and `pca.comps` null; a centre or component whose length is not the number
 /// of comments; a base cluster whose `count` is not its number of members,
 /// or a participant in two; cluster ids out of order; a group member that
 /// is not a base cluster id.
@@ -189,7 +197,12 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
         .map(|v| int32(v, "tids").map(Tid))
         .collect::<Seeded<_>>()?;
 
-    let pca = match optional(doc, "pca") {
+    // The capture keeps `pca` as its two parts only, so a document with no
+    // PCA comes back as {"center": null, "comps": null}: read like no `pca`.
+    let blank = |v: Option<&Value>| matches!(v, None | Some(Value::Null));
+    let computed =
+        optional(doc, "pca").filter(|p| !(blank(p.get("center")) && blank(p.get("comps"))));
+    let pca = match computed {
         None => Pca {
             center: Vec::new(),
             comps: Vec::new(),

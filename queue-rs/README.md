@@ -196,13 +196,34 @@ and nothing is written. Every statement on the worker's math connection
 carries the session's statement, lock and idle timeouts, and a connection
 the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
 and `polis_math_worker`; it refuses any other. No step is built into the
-binary yet, so with the switch on it refuses to start (exit 2) until the
-kinds it is given have steps. Tests: `tests/math_worker.rs` (with
+binary for `routing_weights` yet, so a worker given that kind refuses to
+start (exit 2). Tests: `tests/math_worker.rs` (with
 `--features jobs-integration`, as below).
 
+**The PCA, k-means and representativeness steps** (`src/jobs/math/steps.rs`,
+with `polis-pca-kmeans`). Each pass of the math mode runs the due query and
+admission (`admission::pass`), then claims and runs one job. A step reads
+only what its admission manifest binds (the update's stored capture, the
+chain's previous result or the seed from Python's stored document, the
+upstream job's result, each checked against its output digest) and the
+votes up to T through the one votes reader, on the worker's connection in
+bounded read-only transactions; then it computes on its own thread with no
+connection: the PCA from the previous PCA's order and components; k-means
+from the same update's PCA (the votes folded in its order) and its previous
+state; representativeness from the same update's k-means, folded in the
+PCA's order, with the update's moderated-out set (null as empty). k-means
+and representativeness refuse (the job dead, the chain stopped) when their
+votes identity differs from the upstream job's. Each output is the library's
+stored form (`polis-math-state/1`, kept as `bytea`), and its input row is a
+run record (`polis-math.step-run/1`) naming what it read, the votes identity
+and the code digest (`steps::code_digest`: the SHA-256 of the source that
+decides a stored byte). A rerun of a job gives equal bytes. Tests:
+`tests/math_steps.rs` (also needs `POLIS_MATH_CHAIN_BIN`, the crate's
+`math-chain` binary, which each step's bytes must equal).
+
 **When the PCA, k-means and representativeness chains are due**
-(`src/jobs/math/due.rs`, `src/jobs/math/admission.rs`; called by nothing
-yet). Only the conversations listed in `POLIS_JOBS_MATH_CONVERSATIONS` (empty
+(`src/jobs/math/due.rs`, `src/jobs/math/admission.rs`; called by the math
+mode's loop on every pass). Only the conversations listed in `POLIS_JOBS_MATH_CONVERSATIONS` (empty
 or unset: none, never all), under the served label `POLIS_JOBS_MATH_ENV`.
 One read-only snapshot over stored rows decides what is due: PCA when
 `math_main.math_tick` is above the chain's newest admitted or refused tick

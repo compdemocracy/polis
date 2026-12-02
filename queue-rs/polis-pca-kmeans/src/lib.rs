@@ -18,7 +18,10 @@
 //! stored document through [`seed`], which puts its geometry back on the
 //! engine's axis through the one axis function in [`axis`].
 //!
-//! Nothing calls this crate yet.
+//! The math worker of `polis-jobs` (class `math_compute`, off unless
+//! switched on) runs the PCA, k-means and representativeness steps with it,
+//! one job each, keeping their outputs in these stored forms; the
+//! `math-chain` binary is the certification harness's one-update path.
 
 pub mod axis;
 pub mod fold;

@@ -7,9 +7,11 @@ how many groups there are. It is the same math the Python engine
 (`delphi/polismath`) runs on every math update, written so that it can run as
 a job with an id and give the same answer on every machine.
 
-**Nothing calls this crate.** It is a library with no database, no network,
-no files, no clock, no threads and no randomness from the operating system.
-Adding it changes nothing that any service does. It keeps no state: whatever
+**Called by the math worker only** (`polis-jobs`, class `math_compute`,
+off unless switched on), which runs its PCA, k-means and representativeness
+as three jobs and keeps their outputs in the stored forms below. It is a
+library with no database, no network, no files, no clock, no threads and no
+randomness from the operating system. It keeps no state: whatever
 one update hands the next is an argument going in and part of the result
 coming out, so the job that uses it will keep that state in Postgres, never
 on a machine's disk.
@@ -100,7 +102,13 @@ exactly this, update after update, on two public conversations.
 ## The stored form (`polis-math-state/1`)
 
 Each step's output is stored as compact JSON whose first two fields are
-`"schema":"polis-math-state/1"` and `"step":"pca"` or `"step":"kmeans"`.
+`"schema":"polis-math-state/1"` and `"step":"pca"`, `"step":"kmeans"` or
+`"step":"repness"` (what `repness` returns, in `src/state/repness.rs`:
+each group's list, the rows per group and comment, the consensus lists and
+the comment order; refused when a group or comment is named twice, an entry
+is outside its group or the comment order, a group has more than five
+entries or two best-agree entries, or the rows and consensus do not fit the
+groups).
 A reader refuses another schema, the other step, an unknown field and a
 missing one, and values that break the form's rules (a participant or
 comment twice, ids out of order, a centre and components of different
@@ -162,7 +170,11 @@ output.
   [0, 2] seed k = 3). A dropped highest id cannot be seen: the chosen k and
   the chosen groups are not certifiable for 4 updates (`GROUP_K_BUFFER`)
   after a seed, nor after the Python engine restarts (its `from_dict`
-  restores no smoother and no groupings).
+  restores no smoother, no groupings and no in-conversation set). With no
+  in-conversation set carried, a restarted Python rebuilds it from the vote
+  threshold and the greedy floor alone, so for a conversation with fewer
+  than 15 participants over the threshold the in-conversation set and the
+  base clusters can differ too.
 - **Checked against the recordings** (`tests/seed_witness.rs`):
   `a_seed_from_a_stored_document_puts_a_known_agree_on_pythons_side`
   reads the public vw conversation's stored document
@@ -478,11 +490,9 @@ engine's set asserts the set it held equals the polled set.
 ## What is not here
 
 - No database: nothing here reads votes or moderation from Postgres or
-  writes a result. The stored form of the carried state and the seed are
-  here; the reader of a conversation's votes, the job that runs the steps
+  writes a result. The stored forms and the seed are here; the reader of a
+  conversation's votes, the jobs that run the steps (`queue-rs/src/jobs/math`)
   and the tables that keep their bytes are not.
-- No job and no service: nothing calls this crate, and no build of any
-  service changes because of it.
 - The comparisons with moderated-out comments and with a change in the
   chosen number of groups are on one conversation (vw) only, and none has
   run on real x86 hardware (the x86_64 runs so far were emulated; the
