@@ -235,12 +235,35 @@ fn insert_chain(
     zid: i32,
     kind: MathKind,
     key: &ChainKey,
+    refused: Option<&RefusedInput<'_>>,
 ) -> Result<()> {
-    c.execute(
-        "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state) \
-         VALUES($1,$2,$3,$4,$5,'active')",
-        &[&env, &root, &zid, &kind.name(), &key.as_str()],
-    )?;
+    match refused {
+        None => c.execute(
+            "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state) \
+             VALUES($1,$2,$3,$4,$5,'active')",
+            &[&env, &root, &zid, &kind.name(), &key.as_str()],
+        )?,
+        Some(r) => {
+            check_source_id(r.source_id)?;
+            let reason = reason_text(r.reason);
+            c.execute(
+                "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state,\
+                 state_reason,refused_order_key,refused_source_id,refused_reason) \
+                 VALUES($1,$2,$3,$4,$5,'stopped',$6,$7,$8,$9)",
+                &[
+                    &env,
+                    &root,
+                    &zid,
+                    &kind.name(),
+                    &key.as_str(),
+                    &reason_text(&format!("input refused: {reason}")),
+                    &r.order_key,
+                    &r.source_id,
+                    &reason,
+                ],
+            )?
+        }
+    };
     Ok(())
 }
 
@@ -426,6 +449,26 @@ pub struct AdmitRequest<'a> {
     /// Admission refuses with `Admit::Stale` when the chain is not in that
     /// state any more, and the caller builds its manifest again.
     pub expected_previous: Option<Uuid>,
+    /// Further inputs the manifest names by digest (a capture), stored by
+    /// content in the admitting transaction, so they are kept exactly when
+    /// the job is admitted.
+    pub inputs: &'a [&'a [u8]],
+    /// A refused input, recorded by admitting a new chain's root whose chain
+    /// is stopped from the start with the refusal on its record: the claim
+    /// never starts a stopped chain's job (the ended-chain sweep cancels
+    /// it), and the refusal is a stored row any worker reads, so the same
+    /// update is never read twice. Only for a new chain (`expected_previous`
+    /// none); with a chain active the admission is stale.
+    pub refused: Option<RefusedInput<'a>>,
+}
+
+/// An input update refused at admission: its order key, source id and the
+/// refusal's name, as the chain record's `refused_*` columns hold them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedInput<'a> {
+    pub order_key: i64,
+    pub source_id: &'a str,
+    pub reason: &'a str,
 }
 
 /// What an admission did.
@@ -551,6 +594,10 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
     check_code_digest(req.code_digest)?;
     ensure!((0..=2).contains(&req.priority), "math_priority");
     ensure!((1..=100).contains(&req.max_attempts), "math_max_attempts");
+    ensure!(
+        req.refused.is_none() || req.expected_previous.is_none(),
+        "math_refused_input_continues_a_chain"
+    );
     let frame = AdmissionFrame::of(req);
     let frame_bytes = serde_json::to_vec(&frame)?;
     let frame_value = serde_json::to_value(&frame)?;
@@ -589,6 +636,14 @@ fn admit_once(
     frame_value: &Value,
 ) -> Result<Admit> {
     let (root, previous) = match active_chain(tx, env, req.zid, req.kind, req.chain_key)? {
+        // A refusal is recorded as a new, stopped chain only where none is
+        // active; the caller records it on the active chain otherwise.
+        Some(chain) if req.refused.is_some() => {
+            return Ok(Admit::Stale(Stale {
+                root_job_id: Some(chain.root_job_id),
+                tail_job_id: chain_tail(tx, env, chain.root_job_id)?,
+            }));
+        }
         Some(chain) => {
             if let Some(a) = admission_for_source(tx, env, chain.root_job_id, req.source_id)? {
                 return Ok(Admit::Admitted(Admitted {
@@ -630,6 +685,9 @@ fn admit_once(
     };
     let job = Uuid::new_v4();
     let run = Uuid::new_v4();
+    for body in req.inputs {
+        put_input(tx, env, req.zid, body)?;
+    }
     let manifest_digest = put_input(tx, env, req.zid, req.manifest)?;
     let frame_digest = put_input(tx, env, req.zid, frame_bytes)?;
     let product = format!("math:{job}");
@@ -666,7 +724,15 @@ fn admit_once(
     );
     let root = root.unwrap_or(job);
     if previous.is_none() {
-        insert_chain(tx, env, job, req.zid, req.kind, req.chain_key)?;
+        insert_chain(
+            tx,
+            env,
+            job,
+            req.zid,
+            req.kind,
+            req.chain_key,
+            req.refused.as_ref(),
+        )?;
     }
     tx.execute(
         "INSERT INTO public.math_job_admissions(env,job_id,zid,root_job_id,source_id,previous_job_id) \

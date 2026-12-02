@@ -109,10 +109,12 @@ pub enum CaptureError {
     Uncommitted {
         math_tick: i64,
     },
-    /// The projection is larger than the limit; only its length was read.
+    /// The projection is larger than the limit; only its length (and the
+    /// row's tick, so a caller can record which update it refused) was read.
     TooLarge {
         bytes: i64,
         limit: i32,
+        math_tick: i64,
     },
     /// A field is not the shape the capture reads (the field's name).
     Shape(&'static str),
@@ -126,8 +128,15 @@ impl fmt::Display for CaptureError {
             Self::Uncommitted { math_tick } => {
                 write!(f, "math_capture_uncommitted: math_tick {math_tick}")
             }
-            Self::TooLarge { bytes, limit } => {
-                write!(f, "math_capture_too_large: {bytes} bytes, limit {limit}")
+            Self::TooLarge {
+                bytes,
+                limit,
+                math_tick,
+            } => {
+                write!(
+                    f,
+                    "math_capture_too_large: {bytes} bytes, limit {limit}, math_tick {math_tick}"
+                )
             }
             Self::Shape(field) => write!(f, "math_capture_shape: {field}"),
             Self::Database(e) => write!(f, "math_capture_database: {e}"),
@@ -190,6 +199,7 @@ pub fn read_capture(
         return Err(CaptureError::TooLarge {
             bytes: doc_bytes,
             limit: limits.projection_bytes,
+            math_tick,
         });
     };
     Capture::from_row(

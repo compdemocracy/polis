@@ -280,7 +280,11 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
         ..CaptureLimits::default()
     };
     match read_capture(&mut db.reader(), ZID, ENV, &tiny) {
-        Err(CaptureError::TooLarge { bytes, limit: 64 }) => assert!(bytes > 64),
+        Err(CaptureError::TooLarge {
+            bytes,
+            limit: 64,
+            math_tick,
+        }) => assert!(bytes > 64 && math_tick >= 1),
         other => panic!("{other:?}"),
     }
 }

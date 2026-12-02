@@ -1,0 +1,1216 @@
+//! The routing weights job's due query and admission against a throwaway
+//! PostgreSQL 17 holding the repository's whole release chain, applied by the
+//! migration runner. The worker's login is one role granted both
+//! `polis_queue_executor` and `polis_math_worker`, as migration 000051's own
+//! test grants it; the read pool's sessions read as `polis_math_worker`. Jobs are
+//! finished (or failed) by the math worker mode itself with a stand-in step,
+//! as the run is not built here. Run with `--features jobs-integration` and
+//! `POLIS_JOBS_TEST_DATABASE_URL` (a superuser DSN on a loopback port).
+#![cfg(feature = "jobs-integration")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use polis_math_routing::{
+    admission::{self, Outcome, PassReport},
+    due::{self, End, Start},
+    read_pool::{ReadPool, Session},
+    settings::RoutingSettings,
+};
+use polis_queue_adapter::jobs::{
+    config::{self, Load},
+    math::{
+        self, MathKind, Pass, Step, StepFailure, Steps,
+        store::{self, ChainState, JobContext, Output},
+    },
+};
+use polis_routing_plan::{RuleConfig, SourceLimits};
+use postgres::{Client, NoTls};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::{Arc, Barrier, Mutex},
+    time::Duration,
+};
+use uuid::Uuid;
+
+const ENV: &str = "test";
+const LABEL: &str = "prod";
+const LOGIN: &str = "polis_routing_worker_test";
+const TEMPLATE: &str = "routing_release";
+/// This build's code identity: what the admission records and the run reports.
+const CODE: &str = polis_math_routing::CODE_DIGEST;
+/// An earlier build's code identity.
+const OTHER_CODE: &str = "fedcba9876543210fedcba9876543210fedcba98";
+static BUILT: Mutex<bool> = Mutex::new(false);
+
+fn admin_url() -> String {
+    std::env::var("POLIS_JOBS_TEST_DATABASE_URL")
+        .expect("POLIS_JOBS_TEST_DATABASE_URL is required with --features jobs-integration")
+}
+
+fn url_for(db: &str, user: &str) -> String {
+    let base = admin_url();
+    let rest = base.split_once('@').map(|x| x.1).unwrap();
+    let host = rest.split('/').next().unwrap();
+    format!("postgresql://{user}@{host}/{db}")
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// The template: the release chain applied by the runner, two conversations
+/// and the worker's login (a cluster-wide role).
+fn ensure_template() {
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if *built {
+        return;
+    }
+    let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {TEMPLATE} WITH (FORCE)"))
+        .unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {TEMPLATE}"))
+        .unwrap();
+    let dsn = url_for(TEMPLATE, "postgres");
+    let release = polis_migrate::load(&root().join("../server/postgres/migrations")).unwrap();
+    let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
+    polis_migrate::apply(&mut runner, &release).unwrap();
+    drop(runner);
+    let mut t = Client::connect(&dsn, NoTls).unwrap();
+    t.batch_execute(
+        "INSERT INTO users DEFAULT VALUES;
+         INSERT INTO conversations(zid,owner,topic) SELECT 1,max(uid),'fixture one' FROM users;
+         INSERT INTO conversations(zid,owner,topic) SELECT 2,max(uid),'fixture two' FROM users;",
+    )
+    .unwrap();
+    drop(t);
+    admin
+        .batch_execute(&format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{LOGIN}') THEN
+                 CREATE ROLE {LOGIN} LOGIN; END IF;
+             END $$;
+             GRANT polis_queue_executor, polis_math_worker TO {LOGIN};"
+        ))
+        .unwrap();
+    *built = true;
+}
+
+struct Db {
+    name: String,
+    su: Client,
+}
+
+impl Db {
+    fn new() -> Self {
+        ensure_template();
+        let name = format!("r_{}", Uuid::new_v4().simple());
+        {
+            let _serial = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+            let mut tries = 0;
+            while let Err(e) =
+                admin.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}"))
+            {
+                tries += 1;
+                assert!(tries < 100, "{e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let su = Client::connect(&url_for(&name, "postgres"), NoTls).unwrap();
+        Db { name, su }
+    }
+
+    /// The worker's own connection (the admitting transactions).
+    fn login(&self) -> Client {
+        Client::connect(&url_for(&self.name, LOGIN), NoTls).unwrap()
+    }
+
+    /// A fresh read pool, as a worker that just started would open (one
+    /// database here: the due session's primary and the capture session's
+    /// replica are the same).
+    fn pool(&self) -> ReadPool {
+        let (due, capture) = (url_for(&self.name, LOGIN), url_for(&self.name, LOGIN));
+        ReadPool::new(
+            move || Ok(Client::connect(&due, NoTls)?),
+            move || Ok(Client::connect(&capture, NoTls)?),
+        )
+    }
+
+    /// The math worker mode, running routing weights jobs with `step`.
+    fn worker(&self, step: Fixed) -> math::Worker {
+        let m: HashMap<String, String> = [
+            ("POLIS_JOBS_ENABLED", "1".to_owned()),
+            ("QUEUE_DATABASE_URL", url_for(&self.name, LOGIN)),
+            ("QUEUE_ENV", ENV.to_owned()),
+            ("POLIS_JOBS_TRANSPORT", "loopback".to_owned()),
+            ("POLIS_JOBS_WORKER_CLASS", "math_compute".to_owned()),
+            ("POLIS_JOBS_MATH_WORKER", "1".to_owned()),
+            ("POLIS_JOBS_MATH_KINDS", "routing_weights".to_owned()),
+            ("POLIS_JOBS_LEASE_SECONDS", "30".to_owned()),
+            ("POLIS_JOBS_HEARTBEAT_SECONDS", "5".to_owned()),
+            ("POLIS_JOBS_POLL_SECONDS", "1".to_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let cfg = match config::load(|k| m.get(k).cloned()).unwrap() {
+            Load::Ready(c) => *c,
+            Load::Disabled => panic!("disabled"),
+        };
+        math::start(&cfg, Steps::new().with(Box::new(step))).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// Python's update of one conversation under a label: the row is
+    /// written whole, as the engine's writer does.
+    fn math(&mut self, zid: i32, label: &str, tick: i64, modified: i64, data: &Value) {
+        self.su
+            .execute(
+                "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
+                 VALUES($1,$2,$3,$4,$5,7,$6)
+                 ON CONFLICT (zid,math_env) DO UPDATE SET data=EXCLUDED.data,
+                   last_vote_timestamp=EXCLUDED.last_vote_timestamp, math_tick=EXCLUDED.math_tick,
+                   modified=EXCLUDED.modified",
+                &[&zid, &label, data, &(1000 + tick), &tick, &modified],
+            )
+            .unwrap();
+    }
+
+    fn tick(&mut self, zid: i32, tick: i64) {
+        let data = document(tick);
+        self.math(zid, LABEL, tick, 100 + tick, &data);
+    }
+
+    fn scalar<T: for<'a> postgres::types::FromSql<'a>>(
+        &mut self,
+        sql: &str,
+        args: &[&(dyn postgres::types::ToSql + Sync)],
+    ) -> T {
+        self.su.query_one(sql, args).unwrap().get(0)
+    }
+
+    fn job_state(&mut self, job: Uuid) -> String {
+        self.scalar(
+            "SELECT state FROM polis_queue_jobs WHERE env=$1 AND job_id=$2",
+            &[&ENV, &job],
+        )
+    }
+
+    fn jobs(&mut self) -> i64 {
+        self.scalar(
+            "SELECT count(*) FROM polis_queue_jobs WHERE env=$1 AND stage='math_compute'",
+            &[&ENV],
+        )
+    }
+
+    fn chain(&mut self, root: Uuid) -> store::Chain {
+        store::chain(&mut self.su, ENV, root).unwrap().unwrap()
+    }
+
+    fn manifest(&mut self, job: Uuid) -> Value {
+        // The manifest is the run's input, named by its digest.
+        let digest: String = self.scalar(
+            "SELECT r.input_sha256 FROM polis_queue_runs r JOIN polis_queue_jobs q
+             ON q.env=r.env AND q.run_id=r.run_id WHERE q.env=$1 AND q.job_id=$2",
+            &[&ENV, &job],
+        );
+        let body: Vec<u8> = self.scalar(
+            "SELECT body FROM math_job_inputs WHERE env=$1 AND digest=$2",
+            &[&ENV, &digest],
+        );
+        serde_json::from_slice(&body).unwrap()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
+            let _ = admin.batch_execute(&format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.name
+            ));
+        }
+    }
+}
+
+/// A document as the Python engine writes it, every field consistent: one
+/// group of three participants in one base cluster, three comments.
+fn document(tick: i64) -> Value {
+    json!({
+        "zid": 1, "math_tick": tick, "n": 3,
+        "tids": [3, 7, 1],
+        "mod-out": [7], "mod-in": [], "meta-tids": [1],
+        "in-conv": [11, 12, 15],
+        "pca": {"center": [0.25, 0.5], "comps": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                "comment-projection": [[0.0]], "comment-extremity": [0.5, 0.0, 1.25]},
+        "base-clusters": {"x": [0.5], "y": [-0.5], "id": [0], "count": [3], "members": [[11, 12, 15]]},
+        "group-clusters": [{"id": 0, "members": [0], "center": [0.5, -0.5]}],
+        "user-vote-counts": {"11": 2, "12": 1, "15": tick},
+        "votes-base": null,
+        "repness": {"0": []},
+        "consensus": {"agree": [], "disagree": []},
+        "comment-priorities": {"3": 1.5, "7": 0.25, "1": 2.0},
+        "group-votes": {"0": {"n-members": 3, "votes": {
+            "3": {"A": 1, "D": 1, "S": 3}, "7": {"A": 0, "D": 0, "S": 1},
+            "1": {"A": 2, "D": 0, "S": 2}}}}
+    })
+}
+
+fn settings(zids: &[i32], rules: &[RuleConfig], k: u32) -> RoutingSettings {
+    let s = RoutingSettings {
+        env: ENV.into(),
+        math_env: LABEL.into(),
+        conversations: zids.iter().copied().collect(),
+        rules: rules.to_vec(),
+        every_updates: k,
+        max_capture_bytes: 4 * 1024 * 1024,
+        source_limits: SourceLimits::default(),
+    };
+    s.check().unwrap();
+    s
+}
+
+fn one() -> RoutingSettings {
+    settings(&[1], &[RuleConfig::StoredWeights1], 1)
+}
+
+/// A stand-in for the run: a fixed output, or a failure.
+struct Fixed {
+    fail: Option<StepFailure>,
+    code: &'static str,
+}
+
+impl Step for Fixed {
+    fn kind(&self) -> MathKind {
+        MathKind::RoutingWeights
+    }
+
+    fn run(&self, job: &JobContext) -> Result<Output, StepFailure> {
+        if let Some(f) = &self.fail {
+            return Err(f.clone());
+        }
+        Ok(Output {
+            output: format!("weights for {}", job.source_id).into_bytes(),
+            input: Some(job.manifest.clone()),
+            facts: json!({"order_key": job.order_key}),
+            code_digest: self.code.into(),
+        })
+    }
+}
+
+fn ok_step() -> Fixed {
+    Fixed {
+        fail: None,
+        code: CODE,
+    }
+}
+
+/// Runs the math worker until no routing job is ready.
+fn finish_all(db: &Db, step: Fixed) -> usize {
+    let mut w = db.worker(step);
+    let mut n = 0;
+    loop {
+        match w.pass().unwrap() {
+            Pass::Idle => return n,
+            Pass::Ran { .. } => n += 1,
+        }
+    }
+}
+
+fn pass(db: &Db, s: &RoutingSettings) -> PassReport {
+    let report = admission::pass(&mut db.login(), &mut db.pool(), s).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    report
+}
+
+fn the_one_admitted(r: &PassReport) -> admission::Admitted {
+    let a = r.admitted();
+    assert_eq!(a.len(), 1, "{r:?}");
+    a[0].clone()
+}
+
+#[test]
+fn due_admits_when_math_tick_moved() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    assert_eq!(
+        (
+            first.math_tick,
+            first.previous_job_id,
+            first.skipped_updates,
+            first.new
+        ),
+        (1, None, 0, true)
+    );
+    assert_eq!(first.root_job_id, first.job_id);
+    // The source id names the tick and the stored capture.
+    assert_eq!(
+        first.source_id,
+        format!("tick:1;capture:{}", first.capture_digest)
+    );
+    let stored: Vec<u8> = db.scalar(
+        "SELECT body FROM math_job_inputs WHERE env=$1 AND zid=1 AND digest=$2",
+        &[&ENV, &first.capture_digest],
+    );
+    let stored: Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        (stored["math_tick"].clone(), stored["schema"].clone()),
+        (json!(1), json!("polis-math.routing-capture/1"))
+    );
+    assert!(stored["projection"]["group-votes"].is_object());
+    // The manifest names the capture, the rule, the code and no previous job.
+    let m = db.manifest(first.job_id);
+    assert_eq!(m["capture"]["sha256"], json!(first.capture_digest));
+    assert_eq!(m["capture"]["math_tick"], json!(1));
+    assert_eq!(m["capture"]["t"], json!(1001));
+    assert_eq!(m["previous"], Value::Null);
+    assert_eq!(m["code_digest"], json!(CODE));
+    assert_eq!(
+        m["rule"]["text"],
+        json!(RuleConfig::StoredWeights1.to_plain())
+    );
+    assert_eq!(m["kind"], json!("routing_weights"));
+    // Finished, then Python moves: the next job continues from the first.
+    assert_eq!(finish_all(&db, ok_step()), 1);
+    db.tick(1, 2);
+    let second = the_one_admitted(&pass(&db, &s));
+    assert_eq!(
+        (second.math_tick, second.previous_job_id, second.root_job_id),
+        (2, Some(first.job_id), first.job_id)
+    );
+    let m = db.manifest(second.job_id);
+    let out: String = db.scalar(
+        "SELECT output_sha256 FROM math_job_results WHERE env=$1 AND job_id=$2",
+        &[&ENV, &first.job_id],
+    );
+    assert_eq!(
+        m["previous"],
+        json!({"job_id": first.job_id.to_string(), "output_sha256": out, "math_tick": 1})
+    );
+    assert_eq!(m["skipped_updates"], json!(0));
+}
+
+#[test]
+fn due_admits_nothing_when_tick_unchanged() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    let r = pass(&db, &s);
+    assert!(r.acted.is_empty(), "{r:?}");
+    // Python rewrote the row with the same tick (a new modified): still nothing.
+    let data = document(1);
+    db.math(1, LABEL, 1, 999, &data);
+    assert!(pass(&db, &s).acted.is_empty());
+    assert_eq!(db.jobs(), 1);
+}
+
+#[test]
+fn due_ignores_math_tick_minus_one() {
+    let mut db = Db::new();
+    let s = one();
+    // No row at all.
+    assert!(pass(&db, &s).acted.is_empty());
+    // A row before any math committed (the column's default).
+    db.su
+        .execute(
+            "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp) VALUES(1,$1,$2,1000)",
+            &[&LABEL, &document(0)],
+        )
+        .unwrap();
+    assert!(pass(&db, &s).acted.is_empty());
+    assert_eq!(db.jobs(), 0);
+}
+
+#[test]
+fn due_reads_only_the_served_label() {
+    let mut db = Db::new();
+    let s = one();
+    let data = document(9);
+    db.math(1, "staging", 9, 109, &data);
+    assert!(pass(&db, &s).acted.is_empty());
+    db.tick(1, 2);
+    let a = the_one_admitted(&pass(&db, &s));
+    assert_eq!(a.math_tick, 2);
+}
+
+#[test]
+fn due_admits_one_job_in_flight_per_chain() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    for t in 2..5 {
+        db.tick(1, t);
+        let r = pass(&db, &s);
+        assert!(r.acted.is_empty(), "tick {t}: {r:?}");
+    }
+    assert_eq!(db.jobs(), 1);
+    assert_eq!(db.job_state(first.job_id), "queued");
+}
+
+#[test]
+fn due_coalesces_a_burst_into_one_job_on_the_newest_tick_and_records_the_skipped() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    for t in 2..=6 {
+        db.tick(1, t);
+        pass(&db, &s);
+    }
+    finish_all(&db, ok_step());
+    let next = the_one_admitted(&pass(&db, &s));
+    assert_eq!(
+        (next.math_tick, next.skipped_updates, next.previous_job_id),
+        (6, 4, Some(first.job_id))
+    );
+    assert_eq!(db.manifest(next.job_id)["skipped_updates"], json!(4));
+    assert_eq!(db.jobs(), 2);
+}
+
+#[test]
+fn due_waits_for_k_updates() {
+    let mut db = Db::new();
+    let s = settings(&[1], &[RuleConfig::StoredWeights1], 3);
+    db.tick(1, 1);
+    the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    for t in 2..=3 {
+        db.tick(1, t);
+        assert!(pass(&db, &s).acted.is_empty(), "tick {t}");
+    }
+    db.tick(1, 4);
+    let a = the_one_admitted(&pass(&db, &s));
+    assert_eq!((a.math_tick, a.skipped_updates), (4, 2));
+    assert_eq!(db.manifest(a.job_id)["every_updates"], json!(3));
+}
+
+#[test]
+fn due_orders_chains_by_oldest_captured_input() {
+    let mut db = Db::new();
+    let s = settings(&[1, 2], &[RuleConfig::StoredWeights1], 1);
+    let (d1, d2) = (document(1), document(1));
+    db.math(1, LABEL, 1, 500, &d1);
+    db.math(2, LABEL, 1, 200, &d2);
+    let order: Vec<i32> = due::due(db.pool().session(Session::Due).unwrap(), &s)
+        .unwrap()
+        .iter()
+        .map(|d| d.view.zid)
+        .collect();
+    assert_eq!(order, vec![2, 1]);
+    let r = pass(&db, &s);
+    let zids: Vec<i32> = r.admitted().iter().map(|a| a.zid).collect();
+    assert_eq!(zids, vec![2, 1]);
+}
+
+#[test]
+fn due_supersedes_a_chain_when_tick_goes_down() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 5);
+    let old = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    // The database was refreshed: Python's tick starts again lower.
+    db.tick(1, 2);
+    let r = pass(&db, &s);
+    let acted = &r.acted[0];
+    assert!(
+        matches!(&acted.ended, Some(End::Supersede { reason, .. }) if reason.contains("went down from 5 to 2")),
+        "{r:?}"
+    );
+    let new = the_one_admitted(&r);
+    assert_eq!((new.math_tick, new.previous_job_id), (2, None));
+    assert_ne!(new.root_job_id, old.root_job_id);
+    let c = db.chain(old.root_job_id);
+    assert_eq!(c.state, ChainState::Superseded);
+    assert_eq!(db.chain(new.root_job_id).state, ChainState::Active);
+}
+
+#[test]
+fn a_superseded_chains_queued_job_is_never_started() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 5);
+    let old = the_one_admitted(&pass(&db, &s));
+    // Python's tick went down while the job waited.
+    db.tick(1, 1);
+    let r = pass(&db, &s);
+    let new = the_one_admitted(&r);
+    assert_eq!(db.chain(old.root_job_id).state, ChainState::Superseded);
+    // Only the new chain's job runs; the old one is cancelled by the sweep.
+    let mut w = db.worker(ok_step());
+    let Pass::Ran { job_id, .. } = w.pass().unwrap() else {
+        panic!("idle")
+    };
+    assert_eq!(job_id, new.job_id);
+    w.reap().unwrap();
+    assert_eq!(db.job_state(old.job_id), "cancelled");
+}
+
+#[test]
+fn failed_routing_job_starts_a_new_chain_at_the_next_input_change() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    let failing = Fixed {
+        fail: Some(StepFailure::permanent("routing_plan_refused")),
+        code: CODE,
+    };
+    finish_all(&db, failing);
+    assert_eq!(db.job_state(first.job_id), "dead");
+    let c = db.chain(first.root_job_id);
+    assert_eq!(c.state, ChainState::Stopped);
+    assert!(c.state_reason.unwrap().contains("routing_plan_refused"));
+    // No input changed: nothing, however often it is asked.
+    for _ in 0..3 {
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    // The next update starts a new chain.
+    db.tick(1, 2);
+    let next = the_one_admitted(&pass(&db, &s));
+    assert_eq!((next.math_tick, next.previous_job_id), (2, None));
+    assert_ne!(next.root_job_id, first.root_job_id);
+    // And once again after another failure: no count of failures holds it back.
+    finish_all(
+        &db,
+        Fixed {
+            fail: Some(StepFailure::permanent("routing_plan_refused")),
+            code: CODE,
+        },
+    );
+    db.tick(1, 3);
+    let third = the_one_admitted(&pass(&db, &s));
+    assert_ne!(third.root_job_id, next.root_job_id);
+}
+
+#[test]
+fn a_cancelled_or_reaped_newest_job_ends_its_chain_in_the_due_query() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    // Cancelled from outside the worker (an operator): the chain record
+    // still says active; the due query reads the job's state.
+    let v: Value = db.scalar("SELECT pd_job_view($1,$2::uuid)", &[&ENV, &first.job_id]);
+    let version: i64 = v["mgmt_version"]
+        .as_i64()
+        .or_else(|| v["mgmt_version"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap();
+    let reply: Value = db.scalar(
+        "SELECT pq_cancel($1,$2::uuid,$3::bigint)",
+        &[&ENV, &first.job_id, &version],
+    );
+    assert_eq!(reply["outcome"], json!("cancelled"), "{reply}");
+    assert_eq!(db.chain(first.root_job_id).state, ChainState::Active);
+    let r = pass(&db, &s);
+    assert!(
+        matches!(&r.acted[0].ended, Some(End::Stop { reason, .. }) if reason.contains("cancelled")),
+        "{r:?}"
+    );
+    assert!(matches!(r.acted[0].outcome, Outcome::Ended));
+    let c = db.chain(first.root_job_id);
+    assert_eq!(c.state, ChainState::Stopped);
+    // A new chain at the next update.
+    db.tick(1, 2);
+    let next = the_one_admitted(&pass(&db, &s));
+    assert_ne!(next.root_job_id, first.root_job_id);
+}
+
+#[test]
+fn a_new_code_identity_makes_every_chain_due_once_and_a_new_chain_admits_the_same_capture_once() {
+    let mut db = Db::new();
+    let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
+    db.tick(1, 5);
+    let first = pass(&db, &s);
+    assert_eq!(first.admitted().len(), 2);
+    // The jobs were run by an earlier build of the routing code: their
+    // results name its code identity.
+    finish_all(
+        &db,
+        Fixed {
+            fail: None,
+            code: OTHER_CODE,
+        },
+    );
+    // This build: every chain starts again, once, on the same update.
+    let r = pass(&db, &s);
+    assert_eq!(r.admitted().len(), 2, "{r:?}");
+    for a in r.admitted() {
+        assert!(
+            matches!(&r.acted.iter().find(|x| x.chain_key == a.chain_key).unwrap().ended,
+            Some(End::Supersede { reason, .. }) if reason.contains("code"))
+        );
+        let old = first
+            .admitted()
+            .into_iter()
+            .find(|o| o.chain_key == a.chain_key)
+            .unwrap()
+            .clone();
+        // The same capture, admitted again in the new chain.
+        assert_eq!(
+            (a.source_id.clone(), a.previous_job_id),
+            (old.source_id.clone(), None)
+        );
+        assert_ne!(a.root_job_id, old.root_job_id);
+        assert_eq!(db.chain(old.root_job_id).state, ChainState::Superseded);
+    }
+    // Once: the new chains' jobs are in flight, then succeed under this
+    // build's code, the constant the due rule compares with.
+    assert!(pass(&db, &s).acted.is_empty());
+    finish_all(&db, ok_step());
+    assert!(pass(&db, &s).acted.is_empty());
+}
+
+#[test]
+fn the_due_query_reads_only_the_newest_chain_of_a_key() {
+    // Retention (which deletes older stopped chains) is the run's piece; the
+    // due query never reads past the newest chain of a key.
+    let mut db = Db::new();
+    let s = one();
+    let fail = || Fixed {
+        fail: Some(StepFailure::permanent("routing_plan_refused")),
+        code: CODE,
+    };
+    db.tick(1, 4);
+    let older = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, fail());
+    db.tick(1, 5);
+    let newer = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, fail());
+    assert_eq!(db.chain(older.root_job_id).state, ChainState::Stopped);
+    assert_eq!(db.chain(newer.root_job_id).state, ChainState::Stopped);
+    // Tick 5: due by the older stopped chain (4), not by the newer (5).
+    let views = due::read_views(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    assert_eq!(
+        views[0].chain.as_ref().unwrap().root_job_id,
+        newer.root_job_id
+    );
+    assert!(pass(&db, &s).acted.is_empty());
+}
+
+#[test]
+fn no_stop_ends_because_time_passed() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    finish_all(
+        &db,
+        Fixed {
+            fail: Some(StepFailure::permanent("routing_plan_refused")),
+            code: CODE,
+        },
+    );
+    // A day passes on every stored time.
+    db.su
+        .batch_execute(
+            "UPDATE math_job_chains SET created_at=created_at-interval '1 day', updated_at=updated_at-interval '1 day';
+             UPDATE math_job_admissions SET created_at=created_at-interval '1 day';",
+        )
+        .unwrap();
+    assert!(pass(&db, &s).acted.is_empty());
+    assert_eq!(db.chain(first.root_job_id).state, ChainState::Stopped);
+    // An in-flight job, a day old, still holds its chain.
+    db.tick(1, 2);
+    let second = the_one_admitted(&pass(&db, &s));
+    db.su
+        .batch_execute("UPDATE math_job_admissions SET created_at=created_at-interval '1 day';")
+        .unwrap();
+    db.tick(1, 3);
+    assert!(pass(&db, &s).acted.is_empty());
+    assert_eq!(db.job_state(second.job_id), "queued");
+}
+
+#[test]
+fn capture_shared_by_two_chains_is_stored_once_and_is_the_same_for_every_rule() {
+    let mut db = Db::new();
+    let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
+    db.tick(1, 3);
+    let r = pass(&db, &s);
+    let a = r.admitted();
+    assert_eq!(a.len(), 2);
+    assert_ne!(a[0].chain_key, a[1].chain_key);
+    assert_eq!(a[0].capture_digest, a[1].capture_digest);
+    assert_eq!(a[0].source_id, a[1].source_id);
+    let n: i64 = db.scalar(
+        "SELECT count(*) FROM math_job_inputs WHERE env=$1 AND digest=$2",
+        &[&ENV, &a[0].capture_digest],
+    );
+    assert_eq!(n, 1);
+    assert_ne!(
+        db.manifest(a[0].job_id)["rule"],
+        db.manifest(a[1].job_id)["rule"]
+    );
+}
+
+#[test]
+fn capture_newer_than_due_tick_admits_the_captured_tick() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    db.tick(1, 2);
+    let due = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    assert_eq!(due[0].view.math_tick, Some(2));
+    // Python writes between the due query and the capture.
+    db.tick(1, 4);
+    let acted = admission::act(&mut db.login(), &mut db.pool(), &s, &due[0]).unwrap();
+    let Outcome::Admitted(a) = acted.outcome else {
+        panic!("{acted:?}")
+    };
+    assert_eq!(
+        (a.math_tick, a.skipped_updates, a.previous_job_id),
+        (4, 2, Some(first.job_id))
+    );
+}
+
+#[test]
+fn replica_capture_no_newer_than_last_is_refused() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 3);
+    the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    db.tick(1, 4);
+    let due = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    // The capture reads a row no newer than the chain's newest job (a
+    // replica behind the due query's view).
+    db.tick(1, 3);
+    let acted = admission::act(&mut db.login(), &mut db.pool(), &s, &due[0]).unwrap();
+    assert!(matches!(acted.outcome, Outcome::Skipped(_)), "{acted:?}");
+    assert_eq!(db.jobs(), 1);
+    let refused: i64 = db.scalar(
+        "SELECT count(*) FROM math_job_chains WHERE refused_order_key IS NOT NULL",
+        &[],
+    );
+    assert_eq!(refused, 0);
+}
+
+#[test]
+fn refused_capture_is_stored_and_never_read_twice() {
+    let mut db = Db::new();
+    let s = one();
+    // The stored map is in the legacy array shape, which the plan crate refuses.
+    let mut bad = document(1);
+    bad["comment-priorities"] = json!([1.5, 0.25, 2.0]);
+    db.math(1, LABEL, 1, 101, &bad);
+    let r = pass(&db, &s);
+    let refused = r.refused();
+    assert_eq!(refused.len(), 1, "{r:?}");
+    assert_eq!(refused[0].reason, "capture_refused: array_priorities");
+    // With no chain, the refusal is a new chain stopped from the start.
+    let c = db.chain(refused[0].root_job_id);
+    assert_eq!(c.state, ChainState::Stopped);
+    let (tick, reason): (Option<i64>, Option<String>) = {
+        let row = db.su.query_one("SELECT refused_order_key, refused_reason FROM math_job_chains WHERE env=$1 AND root_job_id=$2", &[&ENV, &refused[0].root_job_id]).unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(
+        (tick, reason.as_deref()),
+        (Some(1), Some("capture_refused: array_priorities"))
+    );
+    // Its job is never started, and the sweep cancels it.
+    let mut w = db.worker(ok_step());
+    assert_eq!(w.pass().unwrap(), Pass::Idle);
+    w.reap().unwrap();
+    // Read again: nothing, by the stored refusal.
+    for _ in 0..3 {
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    let chains: i64 = db.scalar("SELECT count(*) FROM math_job_chains", &[]);
+    assert_eq!(chains, 1);
+    // A good update starts the chain; a bad one after it is stored on the
+    // active chain's record; the next good one continues past it.
+    db.tick(1, 2);
+    let root = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    let mut bad3 = document(3);
+    bad3["comment-priorities"] = json!([1.0]);
+    db.math(1, LABEL, 3, 103, &bad3);
+    let r = pass(&db, &s);
+    assert_eq!(r.refused().len(), 1, "{r:?}");
+    assert_eq!(r.refused()[0].root_job_id, root.root_job_id);
+    assert_eq!(db.chain(root.root_job_id).state, ChainState::Active);
+    assert!(pass(&db, &s).acted.is_empty());
+    db.tick(1, 4);
+    let next = the_one_admitted(&pass(&db, &s));
+    assert_eq!(
+        (next.previous_job_id, next.skipped_updates),
+        (Some(root.job_id), 1)
+    );
+}
+
+#[test]
+fn capture_over_the_size_limit_is_a_refused_capture() {
+    let mut db = Db::new();
+    let mut s = one();
+    s.max_capture_bytes = 64;
+    db.tick(1, 1);
+    let r = pass(&db, &s);
+    let refused = r.refused();
+    assert_eq!(refused.len(), 1, "{r:?}");
+    assert!(
+        refused[0].reason.starts_with("capture_too_large"),
+        "{}",
+        refused[0].reason
+    );
+    assert_eq!(refused[0].math_tick, 1);
+    assert!(pass(&db, &s).acted.is_empty());
+    // A larger limit is picked up at the next update.
+    s.max_capture_bytes = 4 * 1024 * 1024;
+    assert!(pass(&db, &s).acted.is_empty());
+    db.tick(1, 2);
+    assert_eq!(the_one_admitted(&pass(&db, &s)).math_tick, 2);
+}
+
+#[test]
+fn capture_casts_every_value_to_json_and_names_every_column() {
+    // The same update on a jsonb column and on a json column of a table
+    // whose columns are in another order gives the same capture.
+    let mut a = Db::new();
+    a.tick(1, 3);
+    let on_jsonb = the_one_admitted(&pass(&a, &one()));
+    let mut b = Db::new();
+    b.su.batch_execute(
+        "ALTER TABLE math_main RENAME TO math_main_before;
+             CREATE TABLE math_main(modified bigint, data json NOT NULL, math_tick bigint NOT NULL,
+               caching_tick bigint, last_vote_timestamp bigint NOT NULL, math_env text NOT NULL,
+               zid integer NOT NULL, PRIMARY KEY (zid, math_env));
+             GRANT SELECT ON math_main TO polis_math_worker;",
+    )
+    .unwrap();
+    b.tick(1, 3);
+    let on_json = the_one_admitted(&pass(&b, &one()));
+    assert_eq!(on_json.capture_digest, on_jsonb.capture_digest);
+    assert_eq!(on_json.source_id, on_jsonb.source_id);
+}
+
+#[test]
+fn two_admitters_of_one_update_leave_one_queued_job_and_no_orphan() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let (url, barrier, s) = (url_for(&db.name, LOGIN), barrier.clone(), s.clone());
+            std::thread::spawn(move || {
+                let mut c = Client::connect(&url, NoTls).unwrap();
+                let (due_url, capture_url) = (url.clone(), url.clone());
+                let mut pool = ReadPool::new(
+                    move || Ok(Client::connect(&due_url, NoTls)?),
+                    move || Ok(Client::connect(&capture_url, NoTls)?),
+                );
+                let due = due::due(pool.session(Session::Due).unwrap(), &s).unwrap();
+                barrier.wait();
+                admission::act(&mut c, &mut pool, &s, &due[0]).unwrap()
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().outcome)
+        .collect();
+    let jobs: BTreeSet<Uuid> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            Outcome::Admitted(a) => Some(a.job_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs.len(), 1, "{outcomes:?}");
+    assert_eq!(db.jobs(), 1);
+    let admissions: i64 = db.scalar("SELECT count(*) FROM math_job_admissions", &[]);
+    assert_eq!(admissions, 1);
+    // Every stored input is named by the one job's manifest or is its capture.
+    let inputs: i64 = db.scalar("SELECT count(*) FROM math_job_inputs", &[]);
+    assert_eq!(inputs, 3, "capture, manifest, admission frame");
+}
+
+#[test]
+fn an_admission_never_lands_in_a_superseded_chain() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    db.tick(1, 2);
+    let due = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    assert!(matches!(due[0].start, Some(Start::After(_))));
+    // Another worker supersedes the chain between the due query and the admission.
+    let end = End::Supersede {
+        root_job_id: first.root_job_id,
+        tail_job_id: first.job_id,
+        reason: "superseded by another worker".into(),
+    };
+    assert!(admission::end_chain(&mut db.login(), ENV, &end).unwrap());
+    let acted = admission::act(&mut db.login(), &mut db.pool(), &s, &due[0]).unwrap();
+    assert!(matches!(acted.outcome, Outcome::Skipped(_)), "{acted:?}");
+    let in_old: i64 = db.scalar(
+        "SELECT count(*) FROM math_job_admissions WHERE root_job_id=$1",
+        &[&first.root_job_id],
+    );
+    assert_eq!(in_old, 1);
+}
+
+#[test]
+fn second_successor_of_a_job_is_refused() {
+    let mut db = Db::new();
+    let s = one();
+    db.tick(1, 1);
+    let first = the_one_admitted(&pass(&db, &s));
+    finish_all(&db, ok_step());
+    db.tick(1, 2);
+    let due_two = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    let a = admission::act(&mut db.login(), &mut db.pool(), &s, &due_two[0]).unwrap();
+    assert!(matches!(a.outcome, Outcome::Admitted(_)));
+    // The same view, acted on again after Python moved: a second job after
+    // the same previous job is refused by the chain link's key.
+    db.tick(1, 3);
+    let b = admission::act(&mut db.login(), &mut db.pool(), &s, &due_two[0]).unwrap();
+    assert!(matches!(b.outcome, Outcome::Skipped(_)), "{b:?}");
+    let successors: i64 = db.scalar(
+        "SELECT count(*) FROM math_job_admissions WHERE previous_job_id=$1",
+        &[&first.job_id],
+    );
+    assert_eq!(successors, 1);
+}
+
+#[test]
+fn due_gives_the_same_answer_after_a_worker_restart() {
+    let mut db = Db::new();
+    let s = settings(
+        &[1, 2],
+        &[RuleConfig::StoredWeights1, RuleConfig::Uniform1],
+        2,
+    );
+    db.tick(1, 1);
+    db.tick(2, 4);
+    let before = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    // A different worker, fresh connections: the same answer.
+    let after = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    assert_eq!(before, after);
+    assert_eq!(before.len(), 4);
+    pass(&db, &s);
+    finish_all(&db, ok_step());
+    db.tick(1, 2);
+    db.tick(2, 6);
+    let one_pool = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    let other_pool = due::due(db.pool().session(Session::Due).unwrap(), &s).unwrap();
+    assert_eq!(one_pool, other_pool);
+    // Conversation 1 moved one update (k is 2): only conversation 2's chains.
+    assert_eq!(
+        one_pool.iter().map(|d| d.view.zid).collect::<Vec<_>>(),
+        vec![2, 2]
+    );
+}
+
+#[test]
+fn the_read_pool_reads_as_the_math_worker_and_writes_nothing() {
+    let db = Db::new();
+    let mut pool = db.pool();
+    let c = pool.session(Session::Capture).unwrap();
+    let user: String = c
+        .query_one("SELECT current_user::text", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(user, "polis_math_worker");
+    let err = c
+        .batch_execute(
+            "INSERT INTO math_job_inputs(env,zid,digest,body) VALUES('x',1,repeat('0',64),'')",
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION),
+        "{err:?}"
+    );
+    // A session the server ended is opened again.
+    let pid: i32 = pool
+        .session(Session::Due)
+        .unwrap()
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut su = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+    su.execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let again: i32 = pool
+        .session(Session::Due)
+        .unwrap()
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    assert_ne!(again, pid);
+}
+
+#[test]
+fn capture_stores_no_participant_id() {
+    // The document carries participant ids (`in-conv`, the base clusters'
+    // members, `user-vote-counts`); nothing a routing admission stores does.
+    let mut db = Db::new();
+    let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
+    db.tick(1, 1);
+    assert_eq!(pass(&db, &s).admitted().len(), 2);
+    // A refused update with no chain is stored too (a stopped root's manifest).
+    let mut bad = document(1);
+    bad["comment-priorities"] = json!([1.0]);
+    db.math(2, LABEL, 1, 101, &bad);
+    let s2 = settings(&[2], &[RuleConfig::StoredWeights1], 1);
+    assert_eq!(pass(&db, &s2).refused().len(), 1);
+    let rows = db
+        .su
+        .query("SELECT body FROM math_job_inputs WHERE env=$1", &[&ENV])
+        .unwrap();
+    assert!(rows.len() >= 4, "{}", rows.len());
+    let mut captures = 0;
+    for row in rows {
+        let body: Vec<u8> = row.get(0);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        for key in [
+            "in-conv",
+            "user-vote-counts",
+            "votes-base",
+            "repness",
+            "consensus",
+            "mod-out",
+            "comps",
+        ] {
+            assert!(!text.contains(&format!("\"{key}\"")), "{key} in {text}");
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+            continue;
+        };
+        if v["schema"] == json!("polis-math.routing-capture/1") {
+            captures += 1;
+            // The members are counted, never named: three participants.
+            assert_eq!(
+                v["projection"]["base-clusters"],
+                json!({"id": [0], "members": [[0, 0, 0]]})
+            );
+            assert_eq!(
+                v["projection"]["pca"],
+                json!({"comment-extremity": [0.5, 0.0, 1.25]})
+            );
+            let mut keys: Vec<&str> = v["projection"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let mut want = polis_math_routing::capture::ROUTING_KEYS.to_vec();
+            want.sort_unstable();
+            assert_eq!(keys, want);
+        }
+    }
+    // One capture, shared by the two chains of conversation 1.
+    assert_eq!(captures, 1);
+}
+
+#[test]
+fn repeated_refusals_after_an_ended_chain_add_no_chain_and_no_queue_job() {
+    let mut db = Db::new();
+    let mut s = one();
+    s.max_capture_bytes = 64;
+    let chains = |db: &mut Db| -> i64 { db.scalar("SELECT count(*) FROM math_job_chains", &[]) };
+    let refused_key = |db: &mut Db, root: Uuid| -> Option<i64> {
+        db.scalar(
+            "SELECT refused_order_key FROM math_job_chains WHERE env=$1 AND root_job_id=$2",
+            &[&ENV, &root],
+        )
+    };
+    // With no chain, the first refusal is a stopped root.
+    db.tick(1, 1);
+    let r = pass(&db, &s);
+    assert_eq!(r.refused().len(), 1, "{r:?}");
+    let root = r.refused()[0].root_job_id;
+    assert_eq!((chains(&mut db), db.jobs()), (1, 1));
+    // Every later refusal is recorded on that chain's own record.
+    for tick in 2..=4 {
+        db.tick(1, tick);
+        let r = pass(&db, &s);
+        let refused = r.refused();
+        assert_eq!(refused.len(), 1, "{r:?}");
+        assert_eq!((refused[0].root_job_id, refused[0].math_tick), (root, tick));
+        assert_eq!((chains(&mut db), db.jobs()), (1, 1));
+        assert_eq!(refused_key(&mut db, root), Some(tick));
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    assert_eq!(db.chain(root).state, ChainState::Stopped);
+    // After a chain whose job died, the same.
+    s.max_capture_bytes = 4 * 1024 * 1024;
+    db.tick(1, 5);
+    let second = the_one_admitted(&pass(&db, &s));
+    assert_ne!(second.root_job_id, root);
+    finish_all(
+        &db,
+        Fixed {
+            fail: Some(StepFailure::permanent("routing_plan_refused")),
+            code: CODE,
+        },
+    );
+    assert_eq!(db.chain(second.root_job_id).state, ChainState::Stopped);
+    s.max_capture_bytes = 64;
+    for tick in 6..=7 {
+        db.tick(1, tick);
+        let r = pass(&db, &s);
+        let refused = r.refused();
+        assert_eq!(refused.len(), 1, "{r:?}");
+        assert_eq!(refused[0].root_job_id, second.root_job_id);
+        assert_eq!(refused_key(&mut db, second.root_job_id), Some(tick));
+    }
+    assert_eq!((chains(&mut db), db.jobs()), (2, 2));
+    // A good update after them starts a new chain.
+    s.max_capture_bytes = 4 * 1024 * 1024;
+    db.tick(1, 8);
+    let third = the_one_admitted(&pass(&db, &s));
+    assert_eq!((third.math_tick, third.previous_job_id), (8, None));
+}
+
+#[test]
+fn a_completed_chain_is_not_due_again_on_the_same_tick() {
+    let mut db = Db::new();
+    let s = settings(
+        &[1, 2],
+        &[RuleConfig::StoredWeights1, RuleConfig::Uniform1],
+        1,
+    );
+    db.tick(1, 3);
+    db.tick(2, 8);
+    assert_eq!(pass(&db, &s).admitted().len(), 4);
+    // The run reports the build's code identity, the constant the admission
+    // recorded and the due rule compares with.
+    assert_eq!(finish_all(&db, ok_step()), 4);
+    let recorded: Vec<String> = db
+        .su
+        .query(
+            "SELECT DISTINCT code_digest FROM math_job_results WHERE env=$1",
+            &[&ENV],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(recorded, vec![CODE.to_owned()]);
+    assert!(
+        CODE.len() == 64
+            && CODE
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    // However often it is asked on the same updates: nothing.
+    for _ in 0..3 {
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    assert_eq!(db.jobs(), 4);
+}

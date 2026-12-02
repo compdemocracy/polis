@@ -1519,6 +1519,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-math-routing"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "polis-migrate",
+ "polis-pca-kmeans",
+ "polis-queue-adapter",
+ "polis-routing-plan",
+ "postgres",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
 name = "polis-migrate"
 version = "0.1.0"
 dependencies = [
