@@ -13,7 +13,7 @@ use std::fmt;
 use std::time::Duration;
 
 use polis_pca_kmeans::{Pid, Tid};
-use postgres::{Client, IsolationLevel};
+use postgres::{Client, GenericClient, IsolationLevel, Row};
 use serde_json::{Map, Value, json};
 
 use super::canonical::canonical_json;
@@ -116,8 +116,13 @@ pub enum CaptureError {
         limit: i32,
         math_tick: i64,
     },
-    /// A field is not the shape the capture reads (the field's name).
-    Shape(&'static str),
+    /// A field is not the shape the capture reads (the field's name), with
+    /// the row's `math_tick` when the row was read (so a caller records the
+    /// update it refused); none for stored bytes that do not parse.
+    Shape {
+        field: &'static str,
+        math_tick: Option<i64>,
+    },
     Database(postgres::Error),
 }
 
@@ -138,13 +143,26 @@ impl fmt::Display for CaptureError {
                     "math_capture_too_large: {bytes} bytes, limit {limit}, math_tick {math_tick}"
                 )
             }
-            Self::Shape(field) => write!(f, "math_capture_shape: {field}"),
+            Self::Shape {
+                field,
+                math_tick: Some(t),
+            } => write!(f, "math_capture_shape: {field}, math_tick {t}"),
+            Self::Shape {
+                field,
+                math_tick: None,
+            } => write!(f, "math_capture_shape: {field}"),
             Self::Database(e) => write!(f, "math_capture_database: {e}"),
         }
     }
 }
 
 impl std::error::Error for CaptureError {}
+
+/// Stored bytes that are not a capture's canonical form.
+const STORED: CaptureError = CaptureError::Shape {
+    field: "stored",
+    math_tick: None,
+};
 
 impl From<postgres::Error> for CaptureError {
     fn from(e: postgres::Error) -> Self {
@@ -183,6 +201,29 @@ pub fn read_capture(
     )?;
     let row = tx.query_opt(CAPTURE_SQL, &[&zid, &math_env, &limits.projection_bytes])?;
     tx.commit()?;
+    capture_of_row(row, zid, math_env, limits.projection_bytes)
+}
+
+/// Reads the capture of (`zid`, `math_env`) with the one statement, in a
+/// transaction the caller holds (the admitting transaction of a math job,
+/// whose bounds the caller sets), so the update a job is bound to is the one
+/// committed when it was admitted.
+pub fn read_capture_in(
+    c: &mut impl GenericClient,
+    zid: i32,
+    math_env: &str,
+    projection_bytes: i32,
+) -> Result<Capture, CaptureError> {
+    let row = c.query_opt(CAPTURE_SQL, &[&zid, &math_env, &projection_bytes])?;
+    capture_of_row(row, zid, math_env, projection_bytes)
+}
+
+fn capture_of_row(
+    row: Option<Row>,
+    zid: i32,
+    math_env: &str,
+    projection_bytes: i32,
+) -> Result<Capture, CaptureError> {
     let Some(row) = row else {
         return Err(CaptureError::Absent);
     };
@@ -198,7 +239,7 @@ pub fn read_capture(
     let Some(doc) = doc else {
         return Err(CaptureError::TooLarge {
             bytes: doc_bytes,
-            limit: limits.projection_bytes,
+            limit: projection_bytes,
             math_tick,
         });
     };
@@ -214,6 +255,42 @@ pub fn read_capture(
 }
 
 impl Capture {
+    /// A stored capture read back from its canonical bytes
+    /// (`canonical_bytes`), refused unless the bytes are exactly that form.
+    pub fn from_stored(bytes: &[u8]) -> Result<Self, CaptureError> {
+        let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(bytes) else {
+            return Err(STORED);
+        };
+        let int = |k: &str| o.get(k).and_then(Value::as_i64).ok_or(STORED);
+        if o.get("schema").and_then(Value::as_str) != Some(CAPTURE_SCHEMA) {
+            return Err(STORED);
+        }
+        let zid = i32::try_from(int("zid")?).map_err(|_| STORED)?;
+        let math_env = o.get("math_env").and_then(Value::as_str).ok_or(STORED)?;
+        let modified = match o.get("modified") {
+            Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().ok_or(STORED)?),
+            None => return Err(STORED),
+        };
+        let projection = match o.get("projection") {
+            Some(p @ Value::Object(_)) => p.to_string(),
+            _ => return Err(STORED),
+        };
+        let capture = Self::from_row(
+            zid,
+            math_env,
+            int("math_tick")?,
+            int("last_vote_timestamp")?,
+            int("caching_tick")?,
+            modified,
+            &projection,
+        )?;
+        if capture.canonical_bytes() != bytes {
+            return Err(STORED);
+        }
+        Ok(capture)
+    }
+
     /// The capture from one row's columns and its projection's JSON text, as
     /// the statement returns them.
     pub fn from_row(
@@ -228,24 +305,20 @@ impl Capture {
         if math_tick < 0 {
             return Err(CaptureError::Uncommitted { math_tick });
         }
+        let shape = |field| CaptureError::Shape {
+            field,
+            math_tick: Some(math_tick),
+        };
         let Ok(Value::Object(projection)) = serde_json::from_str::<Value>(projection) else {
-            return Err(CaptureError::Shape("projection"));
+            return Err(shape("projection"));
         };
         if projection.len() != FIELDS.len() || FIELDS.iter().any(|k| !projection.contains_key(*k)) {
-            return Err(CaptureError::Shape("projection"));
+            return Err(shape("projection"));
         }
-        let moderated_out = id_set(&projection, "mod-out")?
-            .into_iter()
-            .map(Tid)
-            .collect();
-        let meta_tids = id_set(&projection, "meta-tids")?
-            .into_iter()
-            .map(Tid)
-            .collect();
-        let in_conv = id_set(&projection, "in-conv")?
-            .into_iter()
-            .map(Pid)
-            .collect();
+        let ids = |field| id_set(&projection, field).ok_or_else(|| shape(field));
+        let moderated_out = ids("mod-out")?.into_iter().map(Tid).collect();
+        let meta_tids = ids("meta-tids")?.into_iter().map(Tid).collect();
+        let in_conv = ids("in-conv")?.into_iter().map(Pid).collect();
         Ok(Self {
             zid,
             math_env: math_env.to_owned(),
@@ -373,22 +446,16 @@ impl Capture {
     }
 }
 
-/// A list of integer ids, or null (the empty set). Anything else is refused.
-fn id_set(
-    projection: &Map<String, Value>,
-    field: &'static str,
-) -> Result<BTreeSet<i32>, CaptureError> {
+/// A list of integer ids, or null (the empty set). Anything else is refused
+/// (none).
+fn id_set(projection: &Map<String, Value>, field: &str) -> Option<BTreeSet<i32>> {
     match projection.get(field) {
-        None | Some(Value::Null) => Ok(BTreeSet::new()),
+        None | Some(Value::Null) => Some(BTreeSet::new()),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|v| {
-                v.as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or(CaptureError::Shape(field))
-            })
+            .map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
             .collect(),
-        Some(_) => Err(CaptureError::Shape(field)),
+        Some(_) => None,
     }
 }
 
@@ -433,6 +500,10 @@ mod tests {
         assert_eq!(a.digest(), sha256_hex(text.as_bytes()));
         assert_eq!(a.digest().len(), 64);
         assert_eq!(a.source_id(), format!("tick:41;capture:{}", a.digest()));
+        // Read back from its stored bytes, and only from exactly those.
+        let back = Capture::from_stored(&a.canonical_bytes());
+        assert!(back.as_ref().is_ok_and(|b| b == &a), "{back:?}");
+        assert!(Capture::from_stored(text.replace(':', ": ").as_bytes()).is_err());
         // Every column is in the digest.
         let other = Capture::from_row(
             12,
@@ -467,12 +538,18 @@ mod tests {
         let bad = PROJECTION.replace(r#""mod-out" : [7, 3]"#, r#""mod-out" : ["7"]"#);
         assert!(matches!(
             Capture::from_row(1, "prod", 1, 0, 0, None, &bad),
-            Err(CaptureError::Shape("mod-out"))
+            Err(CaptureError::Shape {
+                field: "mod-out",
+                math_tick: Some(1)
+            })
         ));
         let missing = PROJECTION.replace(r#""votes-base" : null, "#, "");
         assert!(matches!(
             Capture::from_row(1, "prod", 1, 0, 0, None, &missing),
-            Err(CaptureError::Shape("projection"))
+            Err(CaptureError::Shape {
+                field: "projection",
+                math_tick: Some(1)
+            })
         ));
     }
 

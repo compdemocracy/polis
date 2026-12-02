@@ -200,6 +200,28 @@ binary yet, so with the switch on it refuses to start (exit 2) until the
 kinds it is given have steps. Tests: `tests/math_worker.rs` (with
 `--features jobs-integration`, as below).
 
+**When the PCA, k-means and representativeness chains are due**
+(`src/jobs/math/due.rs`, `src/jobs/math/admission.rs`; called by nothing
+yet). Only the conversations listed in `POLIS_JOBS_MATH_CONVERSATIONS` (empty
+or unset: none, never all), under the served label `POLIS_JOBS_MATH_ENV`.
+One read-only snapshot over stored rows decides what is due: PCA when
+`math_main.math_tick` is above the chain's newest admitted or refused tick
+and its newest job has succeeded (so a surge leaves one job in flight and
+the job records how many updates it skipped); a dead or cancelled newest job
+stops the chain and the next tick starts a new one from that update's seed;
+a lower tick supersedes the chain. k-means and representativeness follow the
+newest result under the active upstream chain's root, and their chain keys
+name that root, so a new upstream chain supersedes them. Admission is one
+transaction: the PCA job's capture is taken inside it, the k-means and
+representativeness jobs are bound to the upstream job's update, output
+digest and stored capture, and the manifest (`admission::Manifest`) names
+all of it. A capture that is no longer stored stops the downstream chain
+with the reason `capture not stored`, on its record. A chain's newest job
+is found by index lookups, never by reading the chain; one conversation whose
+rows cannot be read in time is skipped for that pass and reported, never the
+others; active chains admitted under another label are left alone. Tests:
+`tests/math_chains.rs`.
+
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its
 conversation forever. The daemon now releases it: after a terminal reply

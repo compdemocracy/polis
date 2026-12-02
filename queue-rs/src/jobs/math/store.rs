@@ -35,7 +35,7 @@ pub const ADMISSION_SCHEMA: &str = "polis-math.admission/1";
 pub const MANIFEST_SCHEMA: &str = "polis-jobs.output-manifest/1";
 
 /// Bounds on every transaction of the math worker's connection.
-const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
+pub(crate) const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
      SET LOCAL idle_in_transaction_session_timeout='30s'; SET LOCAL TimeZone='UTC'";
 
 /// The same bounds for the whole session of the math worker's own
@@ -423,6 +423,19 @@ pub fn chain_tail(c: &mut impl GenericClient, env: &str, root: Uuid) -> Result<O
     rows.first().map(|r| Ok(r.try_get(0)?)).transpose()
 }
 
+/// Whether `job` is the newest job of the chain `root`: one of its jobs that
+/// no job names as previous. Index lookups only.
+pub fn is_tail(c: &mut impl GenericClient, env: &str, root: Uuid, job: Uuid) -> Result<bool> {
+    Ok(c.query_one(
+        "SELECT EXISTS(SELECT 1 FROM public.math_job_admissions a \
+           WHERE a.env=$1 AND a.root_job_id=$2 AND a.job_id=$3) \
+         AND NOT EXISTS(SELECT 1 FROM public.math_job_admissions b \
+           WHERE b.env=$1 AND b.root_job_id=$2 AND b.previous_job_id=$3)",
+        &[&env, &root, &job],
+    )?
+    .try_get(0)?)
+}
+
 /// What a caller asks to admit: one job of the chain (zid, kind, chain key),
 /// for one source.
 #[derive(Debug, Clone)]
@@ -590,24 +603,14 @@ fn is_unique_violation(e: &anyhow::Error) -> bool {
 /// job are ordered by the same keys: the first is admitted, the second reads
 /// again and is stale.
 pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit> {
-    check_source_id(req.source_id)?;
-    check_code_digest(req.code_digest)?;
-    ensure!((0..=2).contains(&req.priority), "math_priority");
-    ensure!((1..=100).contains(&req.max_attempts), "math_max_attempts");
-    ensure!(
-        req.refused.is_none() || req.expected_previous.is_none(),
-        "math_refused_input_continues_a_chain"
-    );
-    let frame = AdmissionFrame::of(req);
-    let frame_bytes = serde_json::to_vec(&frame)?;
-    let frame_value = serde_json::to_value(&frame)?;
+    check_request(req)?;
     for _ in 0..8 {
         let mut tx = db
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         tx.batch_execute(BOUNDS)?;
-        match admit_once(&mut tx, env, req, &frame_bytes, &frame_value) {
+        match admit_in_transaction(&mut tx, env, req) {
             Ok(Admit::Stale(stale)) => {
                 tx.rollback()?;
                 return Ok(Admit::Stale(stale));
@@ -618,7 +621,7 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
             }
             // Another caller admitted first, or the chain ended while this
             // one waited for its lock: read again what was committed.
-            Err(e) if is_unique_violation(&e) || e.downcast_ref::<ChainNotActive>().is_some() => {
+            Err(e) if is_admission_retry(&e) => {
                 drop(tx);
                 continue;
             }
@@ -626,6 +629,42 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
         }
     }
     bail!("math_admission_contended")
+}
+
+fn check_request(req: &AdmitRequest<'_>) -> Result<()> {
+    check_source_id(req.source_id)?;
+    check_code_digest(req.code_digest)?;
+    ensure!((0..=2).contains(&req.priority), "math_priority");
+    ensure!((1..=100).contains(&req.max_attempts), "math_max_attempts");
+    ensure!(
+        req.refused.is_none() || req.expected_previous.is_none(),
+        "math_refused_input_continues_a_chain"
+    );
+    Ok(())
+}
+
+/// Whether an admission's error means another caller admitted first, or the
+/// chain ended while this one waited for its lock: the transaction is to be
+/// rolled back whole and the admission made again from what was committed.
+pub fn is_admission_retry(e: &anyhow::Error) -> bool {
+    is_unique_violation(e) || e.downcast_ref::<ChainNotActive>().is_some()
+}
+
+/// `admit`'s work inside a transaction the caller opened (with `BOUNDS`)
+/// and ends, so the caller can read what the job is bound to (a capture) in
+/// the same transaction. On an error for which `is_admission_retry` holds,
+/// the caller rolls the transaction back and admits again; on
+/// `Admit::Stale` it rolls back; on `Admit::Admitted` it commits.
+pub fn admit_in_transaction(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    req: &AdmitRequest<'_>,
+) -> Result<Admit> {
+    check_request(req)?;
+    let frame = AdmissionFrame::of(req);
+    let frame_bytes = serde_json::to_vec(&frame)?;
+    let frame_value = serde_json::to_value(&frame)?;
+    admit_once(tx, env, req, &frame_bytes, &frame_value)
 }
 
 fn admit_once(
@@ -665,15 +704,22 @@ fn admit_once(
             if state != ChainState::Active.name() {
                 return Err(ChainNotActive.into());
             }
-            let tail = chain_tail(tx, env, chain.root_job_id)?
-                .ok_or_else(|| anyhow!("math_chain_without_root"))?;
-            if req.expected_previous != Some(tail) {
-                return Ok(Admit::Stale(Stale {
-                    root_job_id: Some(chain.root_job_id),
-                    tail_job_id: Some(tail),
-                }));
-            }
-            (Some(chain.root_job_id), Some(tail))
+            // The job named as previous is the chain's newest exactly when it
+            // is one of the chain's jobs and no job names it as previous (each
+            // job has at most one successor: UNIQUE(env, root_job_id,
+            // previous_job_id)). Two index lookups, never a scan of the chain.
+            let previous = match req.expected_previous {
+                Some(p) if is_tail(tx, env, chain.root_job_id, p)? => p,
+                _ => {
+                    let tail = chain_tail(tx, env, chain.root_job_id)?
+                        .ok_or_else(|| anyhow!("math_chain_without_root"))?;
+                    return Ok(Admit::Stale(Stale {
+                        root_job_id: Some(chain.root_job_id),
+                        tail_job_id: Some(tail),
+                    }));
+                }
+            };
+            (Some(chain.root_job_id), Some(previous))
         }
         None if req.expected_previous.is_some() => {
             return Ok(Admit::Stale(Stale {
