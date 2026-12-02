@@ -97,7 +97,7 @@ CREATE FUNCTION pg_temp.privs(r text) RETURNS SETOF text LANGUAGE sql AS $$
  SELECT 'sequence '||c.relname||' '||p FROM pg_class c, unnest(ARRAY['USAGE','SELECT','UPDATE']) p
   WHERE c.relnamespace='public'::regnamespace AND c.relkind='S' AND has_sequence_privilege(r,c.oid,p)
 $$;
-SELECT x FROM pg_temp.privs(:'r') x EXCEPT SELECT x FROM pg_temp.privs('t_none') x ORDER BY 1 COLLATE "C";
+SELECT x FROM (SELECT x FROM pg_temp.privs(:'r') x EXCEPT SELECT x FROM pg_temp.privs('t_none') x) s ORDER BY x COLLATE "C";
 SQL
 privs() { psql_su -d "$1" -At -v r="$2" -f - < "$WORK/privs.sql"; }
 psql_su -d postgres -c "CREATE ROLE t_none NOLOGIN" >/dev/null
