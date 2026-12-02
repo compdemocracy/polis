@@ -79,7 +79,8 @@ FAKES = {
     # that line stays last.
     "docker-compose": RECORD + 'case "$*" in *" ps -a --services") [ "${FAKE_COMPOSE_PS_FAILURE:-0}" != 1 ] || exit 1; printf "%s\\n" ${FAKE_COMPOSE_PS-}; exit 0;; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow-reads"*) [ "${FAKE_READS_START_FAILURE:-0}" != 1 ]; exit $?;; esac\n' + 'case "$*" in *"--profile rust-api down"*) rm -f "$HOME/rust-running";; *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" = 1 ] || touch "$HOME/rust-running";; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow"*) [ "${FAKE_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"up -d delphi-shadow delphi-shadow-scheduler "*) [ "${FAKE_DELPHI_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"shadow-graph-off.yml --profile delphi-shadow config"*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __compose_fail__ ] || exit 1;; esac\n'                      + 'case "$*" in *"up -d delphi-derived-worker "*) [ "${FAKE_DERIVED_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n'
                       + 'case "$*" in *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" != 1 ];; esac\n',
-    "curl": RECORD + 'case "$*" in *instance-id*) echo i-0123456789abcdef0;; *) echo token;; esac\n',
+    # JWKS_URI answers FAKE_JWKS_BODY, or fails as curl -f does on an error.
+    "curl": RECORD + 'case "$*" in *instance-id*) echo i-0123456789abcdef0;; *jwks*) [ "${FAKE_JWKS_FETCH_FAILURE:-0}" != 1 ] || exit 22; printf "%s" "$FAKE_JWKS_BODY";; *) echo token;; esac\n',
     # Real jq consumes its input; the fake must too, or pipefail can report
     # SIGPIPE from the producer when this reader exits before it writes.
     # The hook reads RUST_API_ROUTES from the composed config with jq.
@@ -89,6 +90,10 @@ FAKES = {
     # The read-back of the shadow service's own settings prints the names of
     # the ones that are wrong: none, unless a test says which. So do the read
     # shadow service's two read-backs: its lanes' switches and its settings.
+    # The signing keys: the switches that need them (none unless a test says),
+    # the composed JWKS_URI, their read-back (nothing wrong unless a test
+    # says) and the check of what JWKS_URI answered (a key set unless a test
+    # says it is not).
     # The Delphi shadow's read-back prints the names of its wrong settings:
     # none, unless a test says which (or __fail__: jq itself fails).
     # The scheduler's graph list, read back after a refused graph executor,
@@ -96,7 +101,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'cat >/dev/null\n' + 'case "$*" in *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'cat >/dev/null\n' + 'case "$*" in *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; echo true;; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -149,6 +154,10 @@ def _rewrite(text, root, rules):
     return text
 
 
+# What the identity tenant's JWKS_URI answers: its public signing keys.
+JWKS_BODY = '{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"tenant-key-1","n":"0vx7agoebGcQ","e":"AQAB"}]}'
+
+
 def _box(tmp_path, service_type, worker_class=None, unit=True):
     root = tmp_path / "root"
     (root / "etc/app-info").mkdir(parents=True)
@@ -168,7 +177,8 @@ def _box(tmp_path, service_type, worker_class=None, unit=True):
     containers = tmp_path / "containers"
     containers.write_text("".join(f"{i} {n}\n" for i, n in CONTAINERS))
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path),
-           "FAKE_LOG": str(tmp_path / "log"), "FAKE_CONTAINERS": str(containers)}
+           "FAKE_LOG": str(tmp_path / "log"), "FAKE_CONTAINERS": str(containers),
+           "FAKE_JWKS_BODY": JWKS_BODY}
     return root, env
 
 
@@ -213,8 +223,20 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             reads_start_failure=False, reads_switches_wrong=None, reads_settings_wrong=None,
             env_extra=None, delphi_shadow_settings_wrong=None, delphi_shadow_start_failure=False,
             compose_ps="math-python", compose_ps_failure=False, hook_rules=(), graph_list_composed=None,
-            derived_worker_wrong=None, derived_worker_start_failure=False, **kw):
+            derived_worker_wrong=None, derived_worker_start_failure=False,
+            jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
+            jwks_settings_wrong=None, jwks_stale=False, **kw):
     root, env = _box(tmp_path, service_type, **kw)
+    if jwks_switches_on is not None:
+        env["FAKE_JWKS_SWITCHES_ON"] = jwks_switches_on
+    if jwks_uri is not None:
+        env["FAKE_JWKS_URI"] = jwks_uri
+    if jwks_body is not None:
+        env["FAKE_JWKS_BODY"] = jwks_body
+    env["FAKE_JWKS_FETCH_FAILURE"] = "1" if jwks_fetch_failure else "0"
+    env["FAKE_JWKS_INVALID"] = "1" if jwks_invalid else "0"
+    if jwks_settings_wrong is not None:
+        env["FAKE_JWKS_SETTINGS_WRONG"] = jwks_settings_wrong
     if derived_worker_wrong is not None:
         env["FAKE_DERIVED_WORKER_WRONG"] = derived_worker_wrong
     env["FAKE_DERIVED_WORKER_START_FAILURE"] = "1" if derived_worker_start_failure else "0"
@@ -254,6 +276,9 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if previous is not None:
         (root / "opt/polis").mkdir()
         (root / "opt/polis/deployed-images.txt").write_text(previous)
+    if jwks_stale:
+        (root / "opt/polis/polis").mkdir(parents=True, exist_ok=True)
+        (root / "opt/polis/polis/polis-api-read-jwks.json").write_text('{"keys":[]}')
     rules = [("/usr/local/bin/docker-compose", "docker-compose", 2),
              ("/etc/app-info/", f"{root}/etc/app-info/", 2),
              ("/etc/systemd/system/", f"{root}/etc/systemd/system/", 0),
@@ -1011,7 +1036,8 @@ READ_SWITCHES = {"votesReadShadow": "POLIS_API_VOTES_READS", "commentsReadShadow
                  "nextCommentShadow": "POLIS_API_NEXT_COMMENT_READS"}
 READS_SETTINGS = {"POLIS_API_ROLE": "shadow", "POLIS_API_SHADOW_LISTEN": "0.0.0.0:5102", "POLIS_API_POST_VOTES": "",
                   "POLIS_API_POST_VOTES_IDENTITY": "", "POLIS_API_POST_COMMENTS": "",
-                  "POLIS_API_PARTICIPANT_READS": "observe", "JWT_PRIVATE_KEY": "", "JWT_PRIVATE_KEY_PATH": ""}
+                  "POLIS_API_PARTICIPANT_READS": "observe", "JWT_PRIVATE_KEY": "", "JWT_PRIVATE_KEY_PATH": "",
+                  "POLIS_API_READ_JWKS_FILE": ""}
 
 
 def _named_reads(routes):
@@ -1867,3 +1893,228 @@ def test_switched_on_a_worker_left_running_is_removed_and_started_again(tmp_path
     assert proc.returncode == 0, proc.stdout + proc.stderr
     compose = _compose(log)
     assert compose.index(DERIVED_WORKER_RM) < compose.index(UNCHANGED["delphi"][0]) < compose.index(DERIVED_WORKER_UP)
+
+
+# --- The signing keys: fetched and mounted into the main polis-api alone ------
+
+JWKS_SWITCHES = ("POLIS_API_DELPHI_ENTITLEMENT_WRITES", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES",
+                 "POLIS_API_TREEVITE_CODE_WRITES")
+JWKS_FETCH = ("-fsS --proto =https --proto-redir =https --max-time 10 --max-filesize 65536 "
+              "https://tenant.example.invalid/.well-known/jwks.json")
+JWKS_MOUNT_LINES = ("    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n"
+                    "    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n")
+
+
+def _jwks_file(tmp_path):
+    return tmp_path / "root/opt/polis/polis/polis-api-read-jwks.json"
+
+
+def _early_program(name):
+    """The jq program of the hook's line NAME=$(... -f docker-compose.yml --profile rust-api config ... | jq -r '...')."""
+    (line,) = [line for line in HOOK_PATH.read_text().splitlines() if line.lstrip().startswith(f"{name}=$(")]
+    assert line.count("'") == 2, f"{name}: the jq program is not one single-quoted argument"
+    command, program, closing = line.split("'")
+    assert command.lstrip().startswith(f"{name}=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml "
+                                       "--profile rust-api config --format json | jq -r")
+    assert closing == ")"
+    return program
+
+
+def _jwks_check_program():
+    """The jq -e program the hook checks what JWKS_URI answered with."""
+    (line,) = [line for line in HOOK_PATH.read_text().splitlines() if "\"$JWKS_BODY\" | jq -e '" in line]
+    return line.split("jq -e '", 1)[1].split("'", 1)[0]
+
+
+def _jwks_fetches(log):
+    return [c for c in _calls(log, "curl") if "jwks" in c]
+
+
+@pytest.mark.parametrize("routes,start", [("", "0"), ("", "1"), ("pca2", "0"),
+                                          ("pca2,votesShadow,commentsShadow,delphiTopicMap,commentsReadShadow,"
+                                           "nextCommentShadow", "0")])
+def test_no_switch_that_needs_the_signing_keys_fetches_or_mounts_any(tmp_path, routes, start):
+    # Production today: polis-api starts as it did, with no file and no path,
+    # and a file an earlier deploy left is removed.
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, polis_api_start=start, jwks_stale=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _jwks_fetches(log) == []
+    assert "read-jwks" not in _override(tmp_path)
+    assert not _jwks_file(tmp_path).exists()
+    assert not [c for c in _calls(log, "jq") if "read-jwks.json" in c]
+    assert not [c for c in _calls(log, "jq") if "environment.JWKS_URI" in c]
+
+
+def test_a_switch_is_not_asked_for_when_polis_api_does_not_start(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="", polis_api_start="0",
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _jwks_fetches(log) == []
+    assert not [c for c in _calls(log, "jq") if "POLIS_API_TREEVITE_CODE_WRITES" in c]
+    assert "read-jwks" not in _override(tmp_path)
+
+
+@pytest.mark.parametrize("switches", ["POLIS_API_DELPHI_ENTITLEMENT_WRITES",
+                                      "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES POLIS_API_TREEVITE_CODE_WRITES"])
+@pytest.mark.parametrize("routes", ["pca2,delphiTopicMap",
+                                    "pca2,votesShadow,commentsShadow,delphiTopicMap,commentsReadShadow,"
+                                    "nextCommentShadow,delphiEntitlements"])
+def test_a_switch_that_needs_the_signing_keys_mounts_them_into_the_main_api_alone(tmp_path, switches, routes):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, jwks_switches_on=switches)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # Fetched once, HTTPS only, bounded, from the env document's JWKS_URI,
+    # and written as fetched, readable by the image's unprivileged user.
+    assert _jwks_fetches(log) == [JWKS_FETCH]
+    keys = _jwks_file(tmp_path)
+    assert keys.read_text() == JWKS_BODY
+    assert keys.stat().st_mode & 0o777 == 0o644
+    assert not (keys.parent / "polis-api-read-jwks.json.new").exists()
+    # The override mounts it into polis-api and names the path there, and
+    # nowhere else: the shadows' parts are what they were.
+    override = _override(tmp_path)
+    assert f"  polis-api:\n    image: {IMAGES['polis-api']}\n" + JWKS_MOUNT_LINES in override
+    assert override.count(JWKS_MOUNT_LINES) == 1
+    assert "jwks" not in override.replace(JWKS_MOUNT_LINES, "").lower()
+    # Every check runs before anything is pulled or replaced: the switches
+    # and the fetch before the first pull, the read-back before the teardown.
+    first_pull = log.index(f"docker pull {IMAGES['migrate']}")
+    (fetch,) = [i for i, line in enumerate(log) if line.startswith("curl ") and "jwks" in line]
+    assert fetch < first_pull
+    (read_back,) = [i for i, line in enumerate(log) if line.startswith("jq ") and "read-jwks.json" in line]
+    assert read_back < log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api down")
+    assert POLIS_API_UP in _compose(log)
+    assert "for " + switches in proc.stdout
+
+
+@pytest.mark.parametrize("case,message", [
+    (dict(jwks_uri=""), "names no JWKS_URI"),
+    (dict(jwks_fetch_failure=True), "fetching JWKS_URI failed"),
+    (dict(jwks_body="x" * 65537), "exceed 64 KiB"),
+    (dict(jwks_invalid=True), "not a key set"),
+])
+def test_signing_keys_that_cannot_be_had_refuse_before_anything_is_pulled_or_replaced(tmp_path, case, message):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2,delphiTopicMap",
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES", **case)
+    assert proc.returncode != 0
+    assert message in proc.stderr and "refusing service replacement" in proc.stderr
+    assert not [c for c in _calls(log, "docker") if c.startswith(("pull ", "run "))]
+    assert not [c for c in _compose(log) if c.startswith("up") or c.endswith(" down")]
+    assert not _jwks_file(tmp_path).exists()
+
+
+def test_a_composed_mount_that_is_not_polis_apis_alone_is_refused_before_replacement(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2,delphiTopicMap",
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES",
+                        jwks_settings_wrong="polis-api.volumes polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE")
+    assert proc.returncode != 0
+    assert "(polis-api.volumes polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE)" in proc.stderr
+    assert not [c for c in _compose(log) if c.startswith("up") or c.endswith(" down")]
+
+
+@pytest.mark.parametrize("service_type,worker_class", [("delphi", None), ("delphi-large", "large"),
+                                                       ("delphi-worker", "delphi")])
+def test_other_roles_never_fetch_or_mount_the_signing_keys(tmp_path, service_type, worker_class):
+    proc, log = _deploy(tmp_path, service_type, worker_class=worker_class,
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _jwks_fetches(log) == []
+    assert not [c for c in _calls(log, "jq") if "POLIS_API_TREEVITE_CODE_WRITES" in c or "read-jwks.json" in c]
+
+
+def test_compose_gives_no_service_a_signing_key_path_and_blanks_the_read_shadows():
+    compose = _find(Path("docker-compose.yml")).read_text()
+    api = compose.split("\n  polis-api:\n", 1)[1].split("\n\n", 1)[0]
+    assert "POLIS_API_READ_JWKS_FILE" not in api
+    assert "volumes:" not in api
+    reads = compose.split("\n  polis-api-shadow-reads:\n", 1)[1].split("\n\n", 1)[0]
+    assert [line.strip() for line in reads.splitlines() if "POLIS_API_READ_JWKS_FILE" in line] == [
+        "- POLIS_API_READ_JWKS_FILE="]
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="runs the hook's jq programs with the real jq")
+@pytest.mark.parametrize("environment,named", [
+    ({}, ""),
+    (None, ""),
+    ({"POLIS_API_DELPHI_ENTITLEMENT_WRITES": "0", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES": ""}, ""),
+    ({"POLIS_API_DELPHI_ENTITLEMENT_WRITES": "1"}, "POLIS_API_DELPHI_ENTITLEMENT_WRITES"),
+    ({"POLIS_API_DELPHI_ENTITLEMENT_WRITES": "true", "POLIS_API_TREEVITE_CODE_WRITES": "1 "}, ""),
+    ({"POLIS_API_TREEVITE_CODE_WRITES": "1", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES": "1",
+      "POLIS_API_DELPHI_ENTITLEMENT_WRITES": "1", "POLIS_API_DELPHI_TOPIC_MAP_READS": "1",
+      "JWKS_URI": "https://not-printed.example.invalid/jwks"}, " ".join(JWKS_SWITCHES)),
+    ({"POLIS_API_DELPHI_TOPIC_MAP_READS": "1", "POLIS_API_COMMENT_READS": "1"}, ""),
+])
+def test_the_real_jq_names_exactly_the_switches_that_need_the_signing_keys(environment, named):
+    composed = {"services": {"polis-api": {"environment": environment}}}
+    if environment is None:
+        del composed["services"]["polis-api"]
+    proc = subprocess.run(["jq", "-r", _early_program("JWKS_SWITCHES_ON")], input=json.dumps(composed),
+                          text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == named + "\n"
+    assert "not-printed" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="runs the hook's jq programs with the real jq")
+@pytest.mark.parametrize("body,accepted", [
+    (JWKS_BODY, True),
+    ('{"keys":[{"kty":"RSA","kid":"a","n":"x","e":"AQAB"},{"kty":"EC","kid":"b","crv":"P-256","x":"x","y":"y"}]}', True),
+    ('{"keys":[]}', False),
+    ('{}', False),
+    ('{"keys":{}}', False),
+    ('{"keys":[{"kty":"RSA","n":"x","e":"AQAB"}]}', False),
+    ('{"keys":[{"kty":"RSA","kid":"","n":"x","e":"AQAB"}]}', False),
+    ('{"keys":[{"kid":"a","n":"x","e":"AQAB"}]}', False),
+    ('{"keys":[{"kty":"RSA","kid":"a"},{"kty":"RSA","kid":7}]}', False),
+    ('[]', False),
+    ('not json', False),
+    ('', False),
+])
+def test_the_real_jq_accepts_only_a_key_set_with_a_key_id_on_every_key(body, accepted):
+    proc = subprocess.run(["jq", "-e", _jwks_check_program()], input=body, text=True, capture_output=True)
+    assert (proc.returncode == 0) == accepted, (body, proc.returncode, proc.stderr)
+
+
+def _jwks_composed(**changes):
+    api = {"environment": {"POLIS_API_LISTEN": "0.0.0.0:5100", "POLIS_API_READ_JWKS_FILE": "/etc/polis/read-jwks.json",
+                           "DATABASE_URL": "postgres://u:not-printed@db/polis"},
+           "volumes": [{"type": "bind", "source": "/opt/polis/polis/polis-api-read-jwks.json",
+                        "target": "/etc/polis/read-jwks.json", "read_only": True, "bind": {"create_host_path": True}}]}
+    reads = {"environment": {"POLIS_API_READ_JWKS_FILE": "", "POLIS_API_ROLE": "shadow"}}
+    services = {"polis-api": api, "polis-api-shadow-reads": reads}
+    for path, value in changes.items():
+        service, key = path.split(".", 1)
+        target = services[service]
+        if key == "volumes":
+            target["volumes"] = value
+        elif value is None:
+            target["environment"].pop(key, None)
+        else:
+            target["environment"][key] = value
+    return {"services": services}
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="runs the hook's jq programs with the real jq")
+@pytest.mark.parametrize("changes,named", [
+    ({}, ""),
+    ({"polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE": None}, ""),
+    ({"polis-api.POLIS_API_READ_JWKS_FILE": None}, "polis-api.POLIS_API_READ_JWKS_FILE"),
+    ({"polis-api.POLIS_API_READ_JWKS_FILE": "/etc/polis/other.json"}, "polis-api.POLIS_API_READ_JWKS_FILE"),
+    ({"polis-api.POLIS_API_LISTEN": None}, "polis-api.POLIS_API_LISTEN"),
+    ({"polis-api.volumes": []}, "polis-api.volumes"),
+    ({"polis-api.volumes": [{"type": "bind", "source": "/opt/polis/polis/polis-api-read-jwks.json",
+                             "target": "/etc/polis/read-jwks.json"}]}, "polis-api.volumes"),
+    ({"polis-api.volumes": [{"type": "volume", "source": "keys", "target": "/etc/polis/read-jwks.json",
+                             "read_only": True}]}, "polis-api.volumes"),
+    ({"polis-api.volumes": [{"type": "bind", "source": "/tmp/elsewhere.json", "target": "/etc/polis/read-jwks.json",
+                             "read_only": True}]}, "polis-api.volumes"),
+    ({"polis-api.volumes": [{"type": "bind", "source": "/opt/polis/polis/polis-api-read-jwks.json",
+                             "target": "/etc/polis/read-jwks.json", "read_only": True}] * 2}, "polis-api.volumes"),
+    ({"polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE": "/etc/polis/read-jwks.json"},
+     "polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE"),
+])
+def test_the_real_jq_names_exactly_the_signing_keys_wrong_settings(changes, named):
+    proc = subprocess.run(["jq", "-r", _program("JWKS_SETTINGS_WRONG")], input=json.dumps(_jwks_composed(**changes)),
+                          text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == named + "\n"
+    assert "not-printed" not in proc.stdout + proc.stderr
