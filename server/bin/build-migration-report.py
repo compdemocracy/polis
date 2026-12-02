@@ -93,7 +93,8 @@ def build():
                '000049_add_topic_map_document_family.sql',
                '000050_add_derived_jobs.sql',
                '000051_add_computed_jobs.sql',
-               '000052_add_narrative_api_role_and_prompt_pack_family.sql'}
+               '000052_add_narrative_api_role_and_prompt_pack_family.sql',
+               '000054_add_narrative_credentials.sql'}
     assert selected == {p.name for p in files} | pending, 'report scope differs from release selection'
     assert held == {'000021_create_polis_coordinator.sql'}, 'review changed hold policy'
     numbered = sorted(MIG.glob('*.sql'))
