@@ -316,7 +316,7 @@ INSERT INTO public.t_out SELECT 'refused worker '||q, public.t_refused(q)::text 
  'LOCK TABLE votes IN ROW EXCLUSIVE MODE'
 ]) q;
 RESET ROLE;
-INSERT INTO public.t_out SELECT 'after', string_agg(status||' '||COALESCE(encode(sealed,'hex'),'null'),';' ORDER BY credential_id) FROM narrative_credentials;
+INSERT INTO public.t_out SELECT 'after', string_agg(status||' '||COALESCE(encode(sealed,'hex'),'null'),';' ORDER BY credential_id) FROM narrative_credentials WHERE owner_uid=:u;
 INSERT INTO public.t_out SELECT 'events', string_agg(credential_id::text||' '||event||' '||actor||' '||COALESCE(job_id::text,'-')||' '||COALESCE(provider_request_id,'-'),';' ORDER BY event_id) FROM narrative_credential_events;
 -- Deleting the account deletes its keys and keeps its events, with no account named.
 DELETE FROM conversations WHERE owner=:u;
