@@ -619,7 +619,10 @@ mod tests {
         // the two schema names are two digests.
         assert!(matches!(
             Capture::from_row(12, "prod", 41, 1, 9, None, PROJECTION_1),
-            Err(CaptureError::Shape("projection"))
+            Err(CaptureError::Shape {
+                field: "projection",
+                math_tick: Some(41)
+            })
         ));
         assert_ne!(a.digest(), sha256_hex(CANONICAL_1.as_bytes()));
         first.insert("schema".into(), json!("polis-math-capture/1"));
