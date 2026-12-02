@@ -208,6 +208,32 @@ fn every_closed_set_is_the_executor_s_own() {
         );
         families.push((*family).to_owned());
     }
+    // A catalog family no contract type names yet: the prompt pack, stored
+    // by its own derived job (000052). Its type comes with the pack's
+    // contract; until then it is listed here, apart from the run and legacy
+    // families.
+    const UNTYPED: &[(&str, &str)] = &[(
+        "000052_add_narrative_api_role_and_prompt_pack_family.sql",
+        "Delphi_NarrativePromptPack",
+    )];
+    for (file, family) in UNTYPED {
+        let sql = read(&format!("server/postgres/migrations/{file}"));
+        let inserts: Vec<&str> = sql
+            .lines()
+            .filter(|l| l.starts_with("INSERT INTO public.delphi_result_catalog VALUES('"))
+            .collect();
+        assert_eq!(inserts.len(), 1, "{file}");
+        assert!(
+            inserts[0].starts_with(&format!(
+                "INSERT INTO public.delphi_result_catalog VALUES('{family}',"
+            )),
+            "{file}"
+        );
+        assert!(
+            ResultFamily::parse(family).is_none(),
+            "{family} is typed now; list it with the later families"
+        );
+    }
     families.sort();
     let mut ours: Vec<String> = ResultFamily::all()
         .filter(|f| f.in_catalog())

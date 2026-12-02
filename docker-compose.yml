@@ -897,6 +897,23 @@ services:
       # appends it to the project .env), the login that applied the
       # migrations and so can read the result store.
       - POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL:-${DATABASE_URL:-}}
+      # The comment list's own read-only pools (GET /api/v3/comments: two
+      # connections for rows, one for totals and moderator checks; they read
+      # nothing unless POLIS_API_COMMENT_READS=1, which only the env file
+      # sets): a dedicated login when the key is set, otherwise the box's own
+      # DATABASE_URL (the deploy appends it to the project .env), the primary
+      # Node reads the list from. Totals and moderator checks use the env
+      # file's READ_ONLY_DATABASE_URL when it sets one.
+      - POLIS_API_COMMENTS_DATABASE_URL=${POLIS_API_COMMENTS_DATABASE_URL:-${DATABASE_URL:-}}
+      # The Polis 2 permission route (list, give, remove rows of
+      # delphi_entitlements, for site administrators in ADMIN_UIDS, which
+      # reaches this service through the env file above). Off unless 1, and
+      # nginx sends it nothing unless RUST_API_ROUTES names delphiEntitlements.
+      # Its three one-connection pools use the primary (the login that applied
+      # the migrations and owns the table), never the read replica, so a change
+      # is seen at once; they share nothing with the participation path.
+      - POLIS_API_DELPHI_ENTITLEMENT_WRITES=${POLIS_API_DELPHI_ENTITLEMENT_WRITES:-0}
+      - POLIS_API_DELPHI_ENTITLEMENT_DATABASE_URL=${POLIS_API_DELPHI_ENTITLEMENT_DATABASE_URL:-${DATABASE_URL:-}}
       - POLIS_API_DB_POOL=8
       - POLIS_API_DB_ACQUIRE_TIMEOUT_MS=2000
       - POLIS_API_DB_STATEMENT_TIMEOUT_MS=3000
@@ -910,6 +927,11 @@ services:
     networks:
       - "polis-net"
     restart: unless-stopped
+    # SIGKILL 16 s after SIGTERM (Compose's default is 10 s): the process's
+    # drain waits up to 14.5 s for a dispatched vote to resolve on its writer,
+    # then 0.5 s for blocking work (queue-rs/polis-api/src/shutdown.rs). The
+    # web deploy's teardown (`--profile rust-api down`, no `-t`) uses it.
+    stop_grace_period: 16s
 
   # The vote writer's shadow (queue-rs/polis-api/README.md, "Vote writer: the
   # shadow role and observe mode"): the polis-api image in its shadow role, in

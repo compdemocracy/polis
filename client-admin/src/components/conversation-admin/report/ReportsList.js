@@ -6,7 +6,14 @@ import { useParams } from 'react-router'
 import { useState, useEffect } from 'react'
 import PropTypes from 'prop-types'
 
-import { hasDelphiEnabled, isAdminOrMod, useUser } from '../../../util/auth'
+import { isAdminOrMod, useUser } from '../../../util/auth'
+import {
+  POLIS2_NO,
+  POLIS2_UNKNOWN,
+  POLIS2_UNKNOWN_TEXT,
+  POLIS2_YES,
+  usePolis2Access
+} from '../../../util/polis2Access'
 import { useConversationData } from '../../../util/conversation_data'
 import PolisNet from '../../../util/net'
 import Url from '../../../util/url'
@@ -84,7 +91,8 @@ ReportLink.propTypes = {
 
 const ReportsList = () => {
   const params = useParams()
-  const { isAuthenticated, user: authUser } = useAuth()
+  const { isAuthenticated } = useAuth()
+  const polis2Access = usePolis2Access()
   const userContext = useUser()
   const conversationData = useConversationData()
   const [mod_level, setModLevel] = useState(-2)
@@ -154,7 +162,7 @@ const ReportsList = () => {
         Reports
       </Heading>
       <Box sx={{ mb: [3, null, 4] }}>
-        {hasDelphiEnabled(authUser) && (
+        {polis2Access === POLIS2_YES && (
           <Box>
             Select which comments will be visible in this report:
             <select
@@ -211,7 +219,7 @@ const ReportsList = () => {
                   </Text>
                 </Flex>
 
-                {hasDelphiEnabled(authUser) && (
+                {polis2Access === POLIS2_YES && (
                   <Box sx={{ mt: [2] }}>
                     <Text
                       sx={{
@@ -265,7 +273,7 @@ const ReportsList = () => {
                     href={`${Url.reportUrlPrefix}exportReport/${report.report_id}`}
                     urlPrefix={`${Url.reportUrlPrefix}exportReport/${report.report_id}`}
                   />
-                  {hasDelphiEnabled(authUser) ? (
+                  {polis2Access === POLIS2_YES && (
                     <>
                       <ReportLink
                         title="Topic"
@@ -288,12 +296,16 @@ const ReportsList = () => {
                         urlPrefix={`${Url.reportUrlPrefix}topicMapNarrativeReport/${report.report_id}`}
                       />
                     </>
-                  ) : (
+                  )}
+                  {polis2Access === POLIS2_NO && (
                     <ReportLink
                       title="Analysis & Insights"
                       href="https://pro.pol.is/"
                       urlPrefix="Discover more with Delphi - advanced data analysis and AI"
                     />
+                  )}
+                  {polis2Access === POLIS2_UNKNOWN && (
+                    <Text sx={{ fontSize: [1], color: 'textSecondary' }}>{POLIS2_UNKNOWN_TEXT}</Text>
                   )}
                 </Box>
               )}

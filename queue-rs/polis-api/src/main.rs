@@ -35,6 +35,7 @@ mod delphi_job_result;
 #[rustfmt::skip]
 #[path = "../../polis-contracts/src/delphi_run.rs"]
 mod delphi_run;
+mod delphi_entitlements;
 mod delphi_logs;
 mod delphi_narratives;
 mod delphi_read;
@@ -108,9 +109,6 @@ mod report_export;
 mod reports_read;
 mod robots;
 mod route;
-// Dormant: nothing calls the routing plan cache until its switch is built.
-#[allow(dead_code)]
-mod routing_plan;
 mod shadow;
 mod shutdown;
 mod startup_routes;
@@ -786,6 +784,7 @@ async fn dispatch_at_clock(
         | votes_read::ME_PATH
         | votes_famous::PATH
         | delphi_topic_map::PATH
+        | delphi_entitlements::PATH
         | metadata_answers::PATH => route::handle(app, req).await,
         path if treevite_write::matches(path) => route::handle(app, req).await,
         path if conversation_pages::matches(path) => route::handle(app, req).await,
@@ -2013,6 +2012,15 @@ async fn startup() -> Result<Startup> {
         admin_page::Client::from_env_for("POLIS_API_INTEGRATE_PAGE_READS").await?;
     state.admin_page = admin_page::Client::from_env().await?;
     state.treevite_codes = treevite_codes::Writer::from_env()?;
+    state.delphi_entitlements = delphi_entitlements::Entitlements::from_env()?;
+    if state.delphi_entitlements.is_some() {
+        state.read_oidc = hybrid_read::Oidc::from_env()?;
+        let admins = std::env::var("ADMIN_UIDS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "[]".into());
+        state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+    }
     let refresh_task = revocation::configure(&mut state).await?;
     let app = Arc::new(state);
     let owner = owner::App::from_env()?;

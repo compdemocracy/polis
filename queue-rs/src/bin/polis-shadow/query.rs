@@ -392,6 +392,7 @@ pub const GROUP_ALLOWLIST: &[&str] = &[
     // set (docs/post-comments-rust-handler.md, "Observe mode").
     "strict",
     "after_insert",
+    "seed",
     "vote_present",
     "seed_present",
     "body_class",

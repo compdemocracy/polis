@@ -32,9 +32,13 @@
 //!
 //! Which map:
 //!
-//! - Without `job_id`: the map of the run the conversation's results are
-//!   served from under `selection` (what participants are shown,
-//!   `participant_visible/1`, when absent).
+//! - Without `job_id`: the map of the newest run under `selection` (what
+//!   participants are shown, `participant_visible/1`, when absent) whose map
+//!   is stored, named or not: the run published in the rule's scope
+//!   ([`Selection::scope`]) or a run whose topics a model named, published in
+//!   one of the rule's named scopes (`<scope>:names:<namer>`). A run with no
+//!   stored map is never the current map while an older run's map is stored;
+//!   when no run's map is stored, the answer is the rule's own scope's.
 //! - `job_id`: that one stored run of the report's conversation, whichever
 //!   comment rule it ran under; a past run's map may later be removed to save
 //!   storage, and then answers `not_stored`, as a run that never stored one
@@ -166,8 +170,9 @@ impl Source {
 }
 
 /// The comment rule a run laid out, clustered and named. Each publishes in
-/// its own scope ([`Selection::scope`]), so a reader names the one it reads
-/// and never merges two.
+/// its own scope ([`Selection::scope`]), and its named runs in that scope's
+/// named scopes, so a reader names the rule it reads and never merges two
+/// rules.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Selection {
@@ -208,8 +213,8 @@ impl Selection {
     }
 }
 
-/// The query. Without `job_id`, the run the conversation's results are
-/// served from under `selection` (what participants are shown when absent).
+/// The query. Without `job_id`, the newest run under `selection` (what
+/// participants are shown when absent) whose map is stored, named or not.
 /// Without `source`, the served side and then the shadow's (module docs).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

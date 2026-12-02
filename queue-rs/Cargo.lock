@@ -1470,6 +1470,10 @@ name = "polis-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sigv4",
+ "aws-smithy-runtime-api",
  "base64 0.22.1",
  "bcrypt",
  "cc",
@@ -1481,10 +1485,11 @@ dependencies = [
  "polis-auth",
  "polis-migrate",
  "polis-queue-adapter",
- "polis-routing-plan",
+ "polis-routing-draw",
  "polis-topic-map",
  "postgres",
  "rand",
+ "reqwest",
  "ryu-js",
  "serde",
  "serde_json",
@@ -1551,9 +1556,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-routing-draw"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "polis-routing-equation"
 version = "0.1.0"
 dependencies = [
+ "polis-routing-draw",
  "serde",
  "serde_json",
 ]

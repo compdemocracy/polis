@@ -307,6 +307,57 @@ fn the_switch_has_three_values_and_each_role_refuses_the_others_mode() {
     }
 }
 
+/// The seed switch: off unless `1`, a startup error for any other value, and
+/// refused beside `observe`, where seeds are observed without it.
+#[test]
+fn the_seed_switch_is_the_live_handlers_and_has_two_values() {
+    for (value, expected) in [
+        (None, Some(false)),
+        (Some(""), Some(false)),
+        (Some("0"), Some(false)),
+        (Some("1"), Some(true)),
+        (Some("true"), None),
+        (Some("on"), None),
+        (Some(" 1"), None),
+        (Some("observe"), None),
+    ] {
+        assert_eq!(parse_seeds(value).ok(), expected, "{value:?}");
+    }
+    for (switch, seeds, expected) in [
+        (Switch::Live, false, Some(false)),
+        (Switch::Live, true, Some(true)),
+        (Switch::Observe, false, Some(false)),
+        (Switch::Observe, true, None),
+    ] {
+        assert_eq!(
+            seeds_mode(switch, seeds).ok(),
+            expected,
+            "{switch:?} {seeds}"
+        );
+    }
+}
+
+/// A seed flag reaches admission only where seeds are accepted; elsewhere it
+/// is handed back at the shape, as before.
+#[test]
+fn the_seed_flag_passes_the_shape_only_where_seeds_are_accepted() {
+    let body = comment(json!({"is_seed": true}));
+    assert_eq!(
+        request_reasoned_with(&req(&body), false).err(),
+        Some("is_seed")
+    );
+    let (_, parsed) = request_reasoned_with(&req(&body), true).unwrap();
+    assert!(parsed.seed);
+    let (_, plain) =
+        request_reasoned_with(&req(&comment(json!({"is_seed": false}))), true).unwrap();
+    assert!(!plain.seed);
+    // The checks before it keep their order.
+    assert_eq!(
+        request_reasoned_with(&req(&comment(json!({"txt": "", "is_seed": true}))), true).err(),
+        Some("txt_empty")
+    );
+}
+
 /// `configure` in a process of its own, for each role and switch value: what
 /// it builds, and that the shadow role's `observe` builds the observer, with
 /// no pool that can write, under the live handler's own startup conditions
@@ -532,6 +583,7 @@ fn nothing_the_handler_holds_formats_the_text() {
     let body = comment(json!({"txt": MARKER, "vote": crate::votes::WIRE_AGREE}));
     let (_, parsed) = request_reasoned(&req(&body)).unwrap();
     let admitted = Admitted {
+        seed: false,
         zid: 1,
         pid: 2,
         uid: 3,
@@ -543,6 +595,7 @@ fn nothing_the_handler_holds_formats_the_text() {
     for strict in [false, true] {
         let decision = decide(
             &Admitted {
+                seed: false,
                 strict,
                 ..admitted.clone()
             },
@@ -754,6 +807,8 @@ pub(crate) mod database {
             background: Background::new(db::Pool::writer(connector(), background_limits())),
             verifier: participant::Verifier::new(public_pem, "fixture", "fixture").unwrap(),
             admins,
+            seeds: false,
+            email: None,
             reasons: Mutex::default(),
         }
     }
@@ -932,6 +987,163 @@ pub(crate) mod database {
     /// Handed back after the database refused the write: nothing is stored.
     fn refused_by_database(out: &Outgoing) -> bool {
         marked(out, "refused")
+    }
+
+    /// A moderator's seed with the seed switch on: Node's reply and Node's row
+    /// (approved on arrival and marked a seed), the notification task, and
+    /// the author's vote only when the request carries one. A member's seed
+    /// flag is ignored, as Node ignores it. A moderator's comment without the
+    /// flag, and a seed in a conversation with strict moderation, are handed
+    /// back with nothing written; with the switch off, so is every seed.
+    #[test]
+    fn a_moderators_seed_is_stored_as_node_stores_it_behind_its_switch() {
+        let db = Database::new("seeds");
+        let mut c = db.connect();
+        let rt = runtime();
+        let (mut seeding, key) = writer(&db, vec![]);
+        seeding.seeds = true;
+        let fixture = fixture_of(&db, seeding, key);
+        let mut owner = member();
+        owner["uid"] = json!(1);
+        owner["pid"] = json!(0);
+        owner["sub"] = json!("anon:1");
+        let columns = |c: &mut Client, tid: i32| {
+            let row = c
+                .query_one(
+                    "select pid, uid, mod, active, is_seed, velocity, anon, lang
+                     from comments where zid = 1 and tid = $1",
+                    &[&tid],
+                )
+                .unwrap();
+            (
+                row.get::<_, i32>(0),
+                row.get::<_, i32>(1),
+                row.get::<_, i32>(2),
+                row.get::<_, bool>(3),
+                row.get::<_, bool>(4),
+                row.get::<_, Option<f32>>(5),
+                row.get::<_, bool>(6),
+                row.get::<_, Option<String>>(7),
+            )
+        };
+        // The owner's seed, with no vote: none is stored.
+        let out = send(
+            &rt,
+            &fixture,
+            &owner,
+            &comment(json!({"txt": "Generated seed", "is_seed": true})),
+        );
+        assert_eq!(out.status, 200);
+        assert_eq!(body_of(&out), r#"{"tid":2,"currentPid":0}"#);
+        assert_eq!(
+            columns(&mut c, 2),
+            (0, 1, 1, true, true, Some(1.0), false, None)
+        );
+        assert_eq!(count(&mut c, "select count(*) from votes"), 0);
+        assert_eq!(
+            count(
+                &mut c,
+                "select count(*) from notification_tasks where zid = 1 and modified = 1700000000000"
+            ),
+            1
+        );
+        // A user on the owner's site moderates too; the vote it carries is
+        // stored through the convention, as for any comment.
+        let out = send(
+            &rt,
+            &fixture,
+            &standard(100004, 3),
+            &comment(
+                json!({"txt": "Generated seed with a vote", "is_seed": true, "vote": crate::votes::WIRE_AGREE}),
+            ),
+        );
+        assert_eq!(out.status, 200);
+        assert_eq!(body_of(&out), r#"{"tid":3,"currentPid":3}"#);
+        assert_eq!(
+            columns(&mut c, 3),
+            (3, 100004, 1, true, true, Some(1.0), false, None)
+        );
+        let stored: Vec<Option<VoteChoice>> = c
+            .query(
+                "select vote from votes where zid = 1 and pid = 3 and tid = 3",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| {
+                StorageConvention::CURRENT.decode(row.get::<_, Option<i16>>(0).map(i32::from))
+            })
+            .collect();
+        assert_eq!(stored, [Some(VoteChoice::Agree)]);
+        // A member's flag is ignored: an ordinary comment.
+        let out = send(
+            &rt,
+            &fixture,
+            &member(),
+            &comment(json!({"txt": "Generated ignored flag", "is_seed": true})),
+        );
+        assert_eq!(out.status, 200);
+        assert_eq!(
+            columns(&mut c, 4),
+            (2, 3, 0, true, false, Some(1.0), false, None)
+        );
+        // A seed's text already stored is Node's 409, as for any comment.
+        let again = send(
+            &rt,
+            &fixture,
+            &owner,
+            &comment(json!({"txt": "Generated seed", "is_seed": true})),
+        );
+        assert_eq!(again.status, 409);
+        // Nothing written for what stays Node's.
+        let before = snapshot(&mut c);
+        let writer = fixture.app.post_comments.as_ref().unwrap();
+        let out = rt.block_on(route::handle(
+            fixture.app.clone(),
+            signed(
+                &fixture.key,
+                &owner,
+                &comment(json!({"txt": "Generated moderator comment"})),
+            ),
+        ));
+        assert!(handed_back(&out));
+        assert_eq!(writer.counted("moderator"), 1);
+        c.batch_execute("UPDATE conversations SET strict_moderation = true WHERE zid = 1")
+            .unwrap();
+        let before_strict = snapshot(&mut c);
+        let out = rt.block_on(route::handle(
+            fixture.app.clone(),
+            signed(
+                &fixture.key,
+                &owner,
+                &comment(json!({"txt": "Generated strict seed", "is_seed": true})),
+            ),
+        ));
+        assert!(handed_back(&out));
+        assert_eq!(writer.counted("strict_moderation"), 1);
+        assert_eq!(snapshot(&mut c), before_strict);
+        c.batch_execute("UPDATE conversations SET strict_moderation = false WHERE zid = 1")
+            .unwrap();
+        assert_eq!(snapshot(&mut c), before);
+        // The switch off: the owner's seed is handed back at its shape.
+        let off = setup(&db);
+        let out = rt.block_on(route::handle(
+            off.app.clone(),
+            signed(
+                &off.key,
+                &owner,
+                &comment(json!({"txt": "Generated seed with the switch off", "is_seed": true})),
+            ),
+        ));
+        assert!(handed_back(&out));
+        assert_eq!(
+            off.app.post_comments.as_ref().unwrap().counted("is_seed"),
+            1
+        );
+        assert_eq!(snapshot(&mut c), before);
+        drop(off);
+        drop(fixture);
+        drop(rt);
     }
 
     /// An ordinary comment by a member: Node's reply, Node's row, Node's two
@@ -1144,6 +1356,7 @@ pub(crate) mod database {
         // conversation that is not strict.
         let Live::Write(row) = decide(
             &Admitted {
+                seed: false,
                 zid: 1,
                 pid: 2,
                 uid: 3,
@@ -1425,6 +1638,110 @@ pub(crate) mod database {
         );
         assert_eq!(out.status, 200);
         drop(fixture);
+        drop(rt);
+    }
+
+    /// A strict conversation's comment through the handler. With the
+    /// moderators' email switched off it is handed back to Node with nothing
+    /// written. With it on it is stored as Node stores it and answered with
+    /// Node's reply, no notification task is written (Node's strict branch),
+    /// the author's last interaction is updated, and exactly one email is
+    /// scheduled, which sends once to each moderator.
+    #[test]
+    fn a_strict_comment_with_the_email_switch_is_stored_and_emails_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct Counting(AtomicUsize);
+        impl email::Transport for Counting {
+            fn send<'a>(
+                &'a self,
+                _from: &'a str,
+                _message: &'a email::Message,
+            ) -> email::Sending<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+        let db = Database::new("strict_email");
+        let mut c = db.connect();
+        let rt = runtime();
+        c.batch_execute(
+            "UPDATE conversations SET strict_moderation = true WHERE zid = 1;
+             UPDATE participants SET last_interaction = 5, nsli = 3 WHERE uid = 3;",
+        )
+        .unwrap();
+        let body = comment(json!({"txt": "Generated strict emailed comment"}));
+        // Off: handed back, nothing written.
+        let off = setup(&db);
+        let before = snapshot(&mut c);
+        let out = send(&rt, &off, &member(), &body);
+        assert!(handed_back(&out), "{}", out.status);
+        let writer_off = off.app.post_comments.as_ref().unwrap();
+        assert_eq!(writer_off.counted("strict_moderation"), 1);
+        assert_eq!(snapshot(&mut c), before);
+        drop(off);
+        // On.
+        let transport = Arc::new(Counting(AtomicUsize::new(0)));
+        let mailer = email::Mailer::new(
+            email::Source::Fixed(Some(email::Pending {
+                count: 1,
+                zinvite: Some("2p027generated".into()),
+                moderators: vec![email::Moderator {
+                    hname: Some("Owner".into()),
+                    email: Some("owner@example.invalid".into()),
+                }],
+            })),
+            "Example <team@example.invalid>".into(),
+            transport.clone(),
+            Duration::from_secs(2),
+        );
+        let (writer, key) = writer(&db, vec![]);
+        let on = fixture_of(&db, writer.with_email(mailer.clone()), key);
+        let out = send(&rt, &on, &member(), &body);
+        assert_eq!(out.status, 200);
+        assert_eq!(body_of(&out), r#"{"tid":2,"currentPid":2}"#);
+        let row = c
+            .query_one(
+                "select pid, uid, txt, velocity, active, mod, anon, is_seed
+                 from comments where zid = 1 and tid = 2",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 2);
+        assert_eq!(row.get::<_, i32>(1), 3);
+        assert_eq!(row.get::<_, String>(2), "Generated strict emailed comment");
+        assert_eq!(row.get::<_, Option<f32>>(3), Some(1.0));
+        assert!(row.get::<_, bool>(4));
+        assert_eq!(row.get::<_, i32>(5), 0);
+        assert!(!row.get::<_, bool>(6));
+        assert!(!row.get::<_, bool>(7));
+        assert_eq!(count(&mut c, "select count(*) from notification_tasks"), 0);
+        let touched = c
+            .query_one(
+                "select last_interaction, nsli from participants where zid = 1 and uid = 3",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(touched.get::<_, i64>(0), 1700000000000);
+        assert_eq!(touched.get::<_, i16>(1), 0);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while transport.0.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the moderators' email was not sent");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        assert_eq!(mailer.counts.scheduled.load(Ordering::SeqCst), 1);
+        assert_eq!(mailer.counts.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(mailer.counts.dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+        let writer_on = on.app.post_comments.as_ref().unwrap();
+        assert_eq!(writer_on.counted("strict_moderation"), 0);
+        drop(on);
         drop(rt);
     }
 
@@ -1924,6 +2241,7 @@ pub(crate) mod database {
         let writable = |text: &str| {
             let Live::Write(writable) = decide(
                 &Admitted {
+                    seed: false,
                     zid: 1,
                     pid: 2,
                     uid: 3,

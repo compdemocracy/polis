@@ -76,6 +76,9 @@ pub(crate) struct Record {
     pub(crate) text_row: Option<TextRow>,
     /// The would-be answer cannot be told: a text match with no anchor.
     pub(crate) unknown: bool,
+    /// For an admitted copy carrying the seed flag: a moderator's seed, or a
+    /// flag Node ignores (`observe::seed_word`).
+    pub(crate) seed: Option<&'static str>,
     pub(crate) subject: Option<Subject>,
 }
 
@@ -194,6 +197,7 @@ struct Line<'a> {
     strict: Option<bool>,
     after_insert: Option<AfterInsert>,
     facts: (bool, bool),
+    seed: Option<&'static str>,
     body_class: &'static str,
     text_row: Option<TextRow>,
     stored: Stored,
@@ -222,6 +226,7 @@ impl<'a> Line<'a> {
             strict: None,
             after_insert: None,
             facts,
+            seed: None,
             body_class: body_class(req.body.len()),
             text_row: None,
             stored: Stored::of(NodeComment::NotChecked),
@@ -246,6 +251,7 @@ impl<'a> Line<'a> {
             strict: None,
             after_insert: None,
             facts,
+            seed: None,
             body_class,
             text_row: None,
             stored: Stored::of(NodeComment::NotChecked),
@@ -299,6 +305,7 @@ impl<'a> Line<'a> {
         );
         line.set("vote_present", Js::Bool(vote_present));
         line.set("seed_present", Js::Bool(seed_present));
+        line.set("seed", word(self.seed));
         line.set("body_class", Js::Str(self.body_class.into()));
         line.set("write", Js::Str("not_modelled".into()));
         line.set("text_row", word(self.text_row.map(TextRow::as_str)));
@@ -536,6 +543,7 @@ async fn observe(
         strict: taken.strict,
         after_insert: taken.after_insert,
         facts,
+        seed: taken.seed,
         body_class,
         text_row: taken.text_row,
         stored,

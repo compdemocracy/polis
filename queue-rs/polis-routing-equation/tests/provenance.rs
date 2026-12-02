@@ -11,8 +11,8 @@ mod support;
 
 use polis_routing_equation::{
     Candidates, CommentId, Counts, Drawn, Extremity, ExtremityFrame, HistoricalCountFrame,
-    HistoricalParams, MetaComments, ParamSet, RuleId, StoredWeight, StoredWeights, Unit,
-    WeightProvenance, WeightsUsed, historical_1, stored_weights_1,
+    HistoricalParams, MetaComments, ParamSet, RuleId, StoredWeight, StoredWeights,
+    StoredWeightsFrom, Unit, WeightProvenance, WeightsUsed, historical_1, stored_weights_1,
 };
 use support::src;
 

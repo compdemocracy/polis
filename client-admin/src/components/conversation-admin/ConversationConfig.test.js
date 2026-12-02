@@ -1,11 +1,14 @@
 import { configureStore } from '@reduxjs/toolkit'
 import { Provider } from 'react-redux'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { ThemeUIProvider } from 'theme-ui'
 
 import { ConversationDataProvider } from '../../util/conversation_data'
 import { mockAuth } from '../../test-utils'
 import * as actions from '../../actions'
+import * as authUtils from '../../util/auth'
+import PolisNet from '../../util/net'
+import { Polis2AccessProvider } from '../../util/polis2Access'
 import ConversationConfig from './ConversationConfig'
 import theme from '../../theme'
 
@@ -349,5 +352,63 @@ describe('ConversationConfig', () => {
       expect(screen.getByTestId('topic')).toBeInTheDocument()
       expect(screen.getByTestId('description')).toBeInTheDocument()
     })
+  })
+})
+
+describe('ConversationConfig: the Topics Enabled checkbox follows the server answer', () => {
+  let originalFetch
+  let pending
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    originalFetch = global.fetch
+    pending = []
+    global.fetch = jest.fn(
+      () => new Promise((resolve, reject) => pending.push({ resolve, reject }))
+    )
+    jest.spyOn(authUtils, 'useUser').mockReturnValue({ user: { uid: 4242 } })
+    jest.spyOn(PolisNet, 'getAccessTokenSilentlySPA').mockResolvedValue('made-up-access-token')
+  })
+
+  afterEach(() => {
+    global.fetch = originalFetch
+    jest.restoreAllMocks()
+  })
+
+  const renderAndAsk = async () => {
+    renderWithProviders(
+      <Polis2AccessProvider>
+        <ConversationConfig />
+      </Polis2AccessProvider>
+    )
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1))
+  }
+
+  const answer = (entitled) =>
+    act(async () =>
+      pending[0].resolve({ status: 200, json: () => Promise.resolve({ delphi_entitled: entitled }) })
+    )
+
+  it('is hidden while the answer loads', async () => {
+    await renderAndAsk()
+    expect(screen.queryByTestId('checkbox-topics_enabled')).not.toBeInTheDocument()
+  })
+
+  it("is shown on 'yes'", async () => {
+    await renderAndAsk()
+    await answer(true)
+    expect(screen.getByTestId('checkbox-topics_enabled')).toBeInTheDocument()
+  })
+
+  it("is hidden on 'no'", async () => {
+    await renderAndAsk()
+    await answer(false)
+    expect(screen.queryByTestId('checkbox-topics_enabled')).not.toBeInTheDocument()
+  })
+
+  it("is hidden on 'unknown'", async () => {
+    await renderAndAsk()
+    await act(async () => pending[0].reject(new TypeError('Failed to fetch')))
+    expect(screen.queryByTestId('checkbox-topics_enabled')).not.toBeInTheDocument()
   })
 })

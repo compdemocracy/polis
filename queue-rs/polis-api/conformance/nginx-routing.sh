@@ -1259,6 +1259,69 @@ sleep 6
 expect /api/v3/delphi/logs node "Logs handoff"
 echo "ok 62 Logs off/on/deduplicated; method/body guards; 502 hands back to Node"
 
+# The Polis 2 permission route (delphiEntitlements). Node has no handler for
+# this path, so with the route off every method gets Node's own 404, and with
+# the route selected but its handler not built (polis-api answers 502) the
+# caller gets that same 404 from Node: the off state cannot be told apart from
+# the route not existing. Selected, every method goes to polis-api and the
+# route's own refusals and its 503 reach the caller.
+# start() waits for nginx to answer / with a success, and / goes to Node, so
+# Node's stub answers 200 whenever start() runs; its 404 is swapped in (and
+# nginx given time to re-resolve) only where Node's 404 is what is checked.
+docker rm -f "$p-rust" >/dev/null
+stub "$p-rust" polis-api 5100 200 rust
+start ""
+for m in GET POST DELETE; do expect_upstream server "$m" /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'; done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
+sleep 6
+off=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+[[ $off == "HTTP/1.1 404" ]] || fail "Permission route off answered '$off', expected Node's 404"
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
+start delphiRead,delphiReports,delphiTopicMap,delphiRun
+! included | grep -q 'delphi/entitlements' || fail "permission route: rendered without its selector"
+expect_upstream server GET /api/v3/delphi/entitlements
+start delphiEntitlements,delphiEntitlements
+[[ $(included | grep -c 'location = /api/v3/delphi/entitlements {') == 1 ]] || fail "Permission route duplicated"
+entitlements=$(docker exec "$p-proxy" sed -n '/^location = \/api\/v3\/delphi\/entitlements {$/,/^}$/p' /etc/nginx/rust-api-templates/delphiEntitlements.location.conf.template)
+[[ -n $entitlements && $(included | sed -n '/^location = \/api\/v3\/delphi\/entitlements {$/,/^}$/p') == "$entitlements" ]] || fail "permission route: rendered location differs from its template"
+expect_upstream polis-api GET /api/v3/delphi/entitlements
+expect_upstream polis-api POST /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
+expect_upstream polis-api DELETE /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
+expect_upstream server GET /api/v3/delphi/entitlementsx
+expect_upstream server GET /api/v3/delphi/me
+expect_upstream server GET /api/v3/delphi
+expect_upstream server POST /api/v3/votes $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
+expect_upstream server POST /api/v3/comments $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
+expect_upstream server GET /api/v3/nextComment
+# Selected, but polis-api's handler is not built: its 502 falls to Node's 404,
+# for a write too (the buffered body is handed over).
+docker rm -f "$p-rust" "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/entitlements"
+stub "$p-rust" polis-api 5100 502 "handoff"
+sleep 6
+expect_upstream server GET /api/v3/delphi/entitlements
+expect_upstream server POST /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
+handback=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+[[ $handback == "HTTP/1.1 404" ]] || fail "Permission route with no handler answered '$handback', expected Node's 404"
+# polis-api gone: Node's 404 again.
+docker rm -f "$p-rust" >/dev/null
+sleep 6
+expect_upstream server GET /api/v3/delphi/entitlements
+# The route's own refusal and its 503 reach the caller, not Node.
+for code in 403 503; do
+  stub "$p-rust" polis-api 5100 "$code" "route"
+  sleep 6
+  own=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/entitlements 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+  [[ $own == "HTTP/1.1 $code" ]] || fail "Permission route's own $code answered '$own'"
+  docker rm -f "$p-rust" >/dev/null
+done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
+stub "$p-rust" polis-api 5100 200 rust
+echo "ok 63 Polis 2 permission route: off gives Node's 404 on every method; on/deduplicated, its template to the byte; GET, POST and DELETE reach polis-api; votes, comments, next comment and /delphi/me stay on Node; its 502 and an absent polis-api give Node's 404; its own 403 and 503 reach the caller"
+
 # Both vote read paths share a selector; POST remains entirely on Node.
 docker rm -f "$p-rust" >/dev/null
 stub "$p-rust" polis-api 5100 200 rust
@@ -1296,7 +1359,7 @@ echo_node() {
   docker run -d --name "$p-node" --network "$net" --network-alias server --entrypoint sh nginx:1.21.5-alpine -c '
     sed -i "1i load_module /usr/lib/nginx/modules/ngx_http_js_module.so;" /etc/nginx/nginx.conf
     printf "%s\n" "function echo(r) { r.return(200, r.method + \" \" + (r.requestText || \"\")); }" "export default {echo};" >/etc/nginx/echo.js
-    printf "%s\n" "js_import echo from /etc/nginx/echo.js;" "server { listen 5000; client_body_buffer_size 64k; client_body_in_single_buffer on; location / { add_header X-Upstream server always; js_content echo.echo; } }" >/etc/nginx/conf.d/default.conf
+    printf "%s\n" "js_import echo from /etc/nginx/echo.js;" "server { listen 5000; client_body_buffer_size 128k; client_body_in_single_buffer on; location / { add_header X-Upstream server always; js_content echo.echo; } }" >/etc/nginx/conf.d/default.conf
     exec nginx -g "daemon off;"' >/dev/null
 }
 vote_rust() { # reads the whole body, as polis-api does, before it answers
@@ -1306,7 +1369,9 @@ vote_rust() { # reads the whole body, as polis-api does, before it answers
     printf "%s\n" "function reply(r) {" \
       "  var stub = r.headersIn[\"X-Stub\"] || \"\";" \
       "  if (stub === \"marked\") r.headersOut[\"X-Polis-Vote-Dispatch\"] = \"not-started\";" \
-      "  var status = {marked: 502, unmarked: 502, \"202\": 202, \"403\": 403, \"500\": 500}[stub] || 200;" \
+      "  if (stub === \"comment-marked\") r.headersOut[\"X-Polis-Comment-Dispatch\"] = \"not-started\";" \
+      "  if (stub === \"comment-refused\") r.headersOut[\"X-Polis-Comment-Dispatch\"] = \"refused\";" \
+      "  var status = {marked: 502, unmarked: 502, \"comment-marked\": 502, \"comment-refused\": 502, \"202\": 202, \"403\": 403, \"500\": 500}[stub] || 200;" \
       "  r.return(status, stub ? stub : \"writer\");" \
       "}" "export default {reply};" >/etc/nginx/reply.js
     printf "%s\n" "js_import reply from /etc/nginx/reply.js;" "server { listen 5100; client_body_buffer_size 64k; client_body_in_single_buffer on; location / { add_header X-Upstream polis-api always; if (\$http_x_stub = closed) { return 444; } js_content reply.reply; } }" >/etc/nginx/conf.d/default.conf
@@ -1319,16 +1384,16 @@ node_posts() { # POSTs to the vote path that reached Node
 }
 vote_request() { # method [header lines] [body]: one HTTP/1.1 request; prints status, X-Upstream, body
   # With vote_split=1 the body is sent in two parts, 0.5 s apart.
-  python3 - "$p-proxy" "${vote_split:-0}" "$@" <<'PYTHON'
+  python3 - "$p-proxy" "${vote_split:-0}" "${vote_path:-/api/v3/votes}" "$@" <<'PYTHON'
 import http.client
 import socket
 import subprocess
 import sys
 import time
 
-proxy, split, method, *rest = sys.argv[1:]
+proxy, split, path, method, *rest = sys.argv[1:]
 headers, body = (rest + ["", ""])[:2]
-request = (f"{method} /api/v3/votes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+request = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
            f"{headers}\r\n").encode()
 body = body.encode()
 address = subprocess.check_output(["docker", "port", proxy, "80/tcp"], text=True).strip()
@@ -1446,6 +1511,96 @@ docker rm -f "$p-rust" >/dev/null
 start postVotes
 expect_vote "polis-api absent" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 echo "ok vote write hand-back: no reply is answered 504 without Node; refused and absent polis-api hand the whole vote to Node"
+
+# The comment write has its own default-off selector, postComments, built as
+# postVotes is: only a POST whose body is of known length and at most what
+# the comment handler admits (65,536 bytes) reaches polis-api; GET and HEAD
+# keep the comments selection. Node takes a POST back, with its whole body,
+# only when nothing can have been stored: polis-api marked its 502
+# (X-Polis-Comment-Dispatch: not-started or refused) or no byte of the request
+# reached polis-api. Any other failure may follow a stored comment, so nginx
+# answers it and Node is not called. A vote's mark on the comment path is
+# not a comment's.
+comment_posts() { # POSTs to the comment path that reached Node
+  local logs
+  logs=$(docker logs "$p-node" 2>&1)
+  grep -c '"POST /api/v3/comments HTTP' <<<"$logs" || true
+}
+comment_body='{"conversation_id":"2fixture","txt":"a comment","is_seed":false}'
+comment_json=$'Content-Type: application/json\r\nContent-Length: '"${#comment_body}"$'\r\n'
+largest_comment=$(printf '%065536d' 0)
+vote_rust
+vote_path=/api/v3/comments
+start ""
+expect_vote "comment write off" 200 server "POST $comment_body" POST "$comment_json" "$comment_body"
+start postComments,postComments
+[[ $(included | grep -c 'location = /api/v3/comments {') == 1 ]] || fail "comment write duplicated"
+[[ $(included | grep -c 'location @polis_api_comment_write {') == 1 ]] || fail "comment writer not rendered once"
+expect_vote "comment write on" 200 polis-api writer POST "$comment_json" "$comment_body"
+expect_vote "largest admitted comment body" 200 polis-api writer POST $'Content-Length: 65536\r\n' "$largest_comment"
+expect_vote "comment body of unknown length" 200 server "POST $comment_body" POST $'Transfer-Encoding: chunked\r\n' \
+  "$(printf '%x' "${#comment_body}")"$'\r\n'"$comment_body"$'\r\n0\r\n\r\n'
+expect_vote "larger comment body" 200 server "POST ${largest_comment}0" POST $'Content-Length: 65537\r\n' "${largest_comment}0"
+expect_vote "empty comment body" 200 server "POST " POST $'Content-Length: 0\r\n'
+expect_upstream server GET /api/v3/comments
+expect_upstream server HEAD /api/v3/comments
+expect_upstream server OPTIONS /api/v3/comments
+expect_upstream server PUT /api/v3/comments $'Content-Length: 2\r\n' '{}'
+expect_upstream server POST /api/v3/votes $'Content-Length: 2\r\n' '{}'
+for status in 202 403 500; do
+  expect_vote "comment writer $status passes through" "$status" polis-api '*' POST "$comment_json"$'X-Stub: '"$status"$'\r\n' "$comment_body"
+done
+before=$(comment_posts)
+expect_vote "comment hand-back, not started" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
+expect_vote "comment hand-back, refused before commit" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-refused\r\n' "$comment_body"
+expect_vote "comment hand-back of the largest body" 200 server "POST $largest_comment" POST $'Content-Length: 65536\r\nX-Stub: comment-marked\r\n' "$largest_comment"
+vote_split=1
+expect_vote "comment hand-back of a body that arrives in two parts" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
+vote_split=0
+[[ $(comment_posts) == $((before + 4)) ]] || fail "comment hand-back: Node saw $(( $(comment_posts) - before )) of 4 POSTs"
+before=$(comment_posts)
+expect_vote "unmarked comment 502" 502 "" '*' POST "$comment_json"$'X-Stub: unmarked\r\n' "$comment_body"
+expect_vote "a vote's mark on a comment" 502 "" '*' POST "$comment_json"$'X-Stub: marked\r\n' "$comment_body"
+expect_vote "comment closed without a reply" 502 "" '*' POST "$comment_json"$'X-Stub: closed\r\n' "$comment_body"
+[[ $(comment_posts) == "$before" ]] || fail "a possibly stored comment was replayed to Node"
+for routes in comments,postComments postComments,comments; do
+  start "$routes"
+  [[ $(included | grep -c 'location = /api/v3/comments {') == 1 ]] || fail "$routes: comment path rendered more than once"
+  # The shared location's GET and HEAD branch keeps every comment read directive.
+  reads=$(docker exec "$p-proxy" sed -n '/^location = \/api\/v3\/comments {$/,/^}$/p' /etc/nginx/rust-api-templates/comments.location.conf.template)
+  shared=$(included | sed -n '/^location = \/api\/v3\/comments {$/,/^}$/p')
+  [[ -n $reads ]] || fail "$routes: no comment read location in its template"
+  while IFS= read -r line; do
+    grep -qxF -- "$line" <<<"$shared" || fail "$routes: shared comment location lacks the read directive '$line'"
+  done <<<"$reads"
+  expect_vote "$routes: comment write" 200 polis-api writer POST "$comment_json" "$comment_body"
+  expect_upstream polis-api GET /api/v3/comments
+  expect_upstream polis-api HEAD /api/v3/comments
+  expect_upstream server OPTIONS /api/v3/comments
+  expect_upstream server GET /api/v3/comments $'X-Stub: unmarked\r\n'
+  expect_vote "$routes: comment hand-back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
+done
+start postComments,postVotes
+expect_vote "comment write beside the vote write" 200 polis-api writer POST "$comment_json" "$comment_body"
+vote_path=/api/v3/votes expect_vote "vote write beside the comment write" 200 polis-api writer POST "$vote_json" "$vote_body"
+# polis-api received the comment and has not answered by the 5 s read timeout.
+docker rm -f "$p-rust" >/dev/null
+docker run -d --name "$p-rust" --network "$net" --network-alias polis-api --entrypoint sh nginx:1.21.5-alpine -c \
+  'sleep 3600 | nc -l -p 5100 >/dev/null' >/dev/null
+start postComments
+before=$(comment_posts)
+expect_vote "comment: no reply within the read timeout" 504 "" '*' POST "$comment_json" "$comment_body"
+[[ $(comment_posts) == "$before" ]] || fail "a comment without a reply was replayed to Node"
+# Nothing reached polis-api: refused, then no such host.
+docker rm -f "$p-rust" >/dev/null
+docker run -d --name "$p-rust" --network "$net" --network-alias polis-api --entrypoint sleep nginx:1.21.5-alpine 3600 >/dev/null
+start postComments
+expect_vote "comment: connection refused" 200 server "POST $comment_body" POST "$comment_json" "$comment_body"
+docker rm -f "$p-rust" >/dev/null
+start postComments
+expect_vote "comment: polis-api absent" 200 server "POST $comment_body" POST "$comment_json" "$comment_body"
+vote_path=/api/v3/votes
+echo "ok comment write: off by default, deduplicated, body and method checks, replies pass through, marked hand-backs (not started, refused) replay the whole body, other failures and a vote's mark are not replayed; shares its path with the comment read; no reply 504, refused and absent hand back"
 docker rm -f "$p-node" >/dev/null
 stub "$p-node" server 5000 200 node
 stub "$p-rust" polis-api 5100 200 rust

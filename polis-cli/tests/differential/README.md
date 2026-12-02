@@ -101,7 +101,10 @@ from Rust, then requires a Node handoff for each multi-row read. `postVotes`
 shares the `/api/v3/votes` path and names its one method, POST. Its writer is
 off in this fixture, so each vote POST reaches polis-api and hands back to Node
 with its marked 502: both selectors count those handoffs, and neither claims
-a Rust write. `votesFamous` counts the participant's `vote famous` read: Node
+a Rust write. `postComments` does the same for `/api/v3/comments`: its writer
+is off in this fixture, so the participant's comment POST hands back to Node,
+and both it and `comments` count that handoff. Seeds use
+`/api/v3/comments-bulk` and are not counted on either. `votesFamous` counts the participant's `vote famous` read: Node
 answers it with the selector off; with the selector and its handler switch on it
 reaches polis-api and hands back to Node, because the fixture's math has no
 participant statistics or tick rows beside its main and mapping rows. The two

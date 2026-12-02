@@ -1,0 +1,103 @@
+Representativeness and consensus as the Python engine computes them, run
+on public fixtures from delphi/real_data, the reference the Rust port of
+representativeness and consensus is certified against.
+
+Made by ../recorded/make_recorded_witness.py with --repness: the same
+updates, cuts and k-means as the recordings in ../recorded (vw-10.json has
+the groups of ../recorded/vw-kswitch.json, update for update;
+vw-moderation-5.json those of ../recorded/vw-moderation.json), then per
+update the engine's own Conversation._compute_repness and to_dict().
+Nothing in the engine is changed. Votes are read by the replay package's
+sign-aware reader (export convention: agree = +1); no vote is written
+anywhere. Public fixture data only.
+
+Engine: delphi/polismath at 5c4762396, Python 3.12.15, numpy 1.26.4,
+pandas 2.3.3, scipy 1.16.3, scikit-learn 1.7.2 (the versions
+delphi/requirements.lock pins), one BLAS thread, on an Apple M4 (arm64).
+Recorded on arm64 on purpose: with 5 or fewer qualifying consensus rows,
+pandas' nlargest sorts with numpy's quicksort, whose tie order is stable
+for short arrays on this machine but is not promised on every x86 host.
+
+Sources:
+  vw: delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/
+      2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  biodiversity: delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/
+      2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+Each recording names its source's SHA-256 (votes_csv_sha256).
+
+The recordings:
+  vw-10.json                 vw, 10 equal cuts (k = 2, then 3 from update 6)
+  vw-moderation-5.json       vw, 5 equal cuts, moderated-out lists given
+                             [], [5, 19], [19], [], [] (held: [], [5, 19],
+                             [19], [19], [19])
+  biodiversity-6.json        biodiversity, 6 equal cuts
+  battery-vw-uniform8.json   the public battery's vw uniform 8 cuts
+  battery-vw-front-loaded6.json  the battery's vw front-loaded 6 cuts
+  battery-vw-single-cut.json the battery's vw single cut (all 4683 votes)
+  battery-vw-every-vote-56.json  the battery's vw every-vote prefix (56 cuts;
+                             the early updates have one participant and
+                             one group)
+  battery-biodiversity-uniform8.json  the battery's biodiversity uniform 8
+The battery's cuts are the vote counts its own schedule resolver gives
+(polismath.replay.schedule.resolve_cut_slots over certify.load_battery's
+public entries); the harness's vote order is the same as the recorder's
+on both exports (checked). These recordings take the recorder's path (one
+batch per cut, warm from the update before), not the harness's documents.
+The battery's restart entry (vw uniform 8 with a reload after update 4) is
+not recorded here: a reload needs the full vote history, which this
+recorder does not replay.
+
+Per update, under "repness" (beside the recorder's usual fields:
+group_clusters, base_clusters, mod_out_effective and the rest):
+  tid_arrival_order   the engine's tid_order for ties
+  matrix              rows (pids), cols (tids), and an FNV-1a 64 digest of
+                      every cell's bits, row-major (NaN for no vote)
+  groups_unfolded     each group's participant ids, as conv_repness gets them
+  mod_out             the moderated-out set conv_repness gets
+  consensus_evaluated whether consensus was evaluated, that is whether the
+                      engine's comment_repness is non-empty (false on its
+                      "votes but no groups" path, where it is absent, and on
+                      its "groups but no clustered vote" path, where it is
+                      empty); true in every recording, as no recording has
+                      an update of either shape
+  printed             any line the engine printed (its caught-error messages
+                      print here); empty in every recording
+  group_order         the order of group_repness's keys
+  served.repness      to_dict()['repness'], the served shape
+  served.consensus    to_dict()['consensus']
+  served.repness_full to_dict()['repness_full'], the engine's internal dict
+  consensus_candidates  per side: every qualifying row (pa > 0.5 and
+                      pat > Z_90, or the disagree pair) in the order
+                      conv_repness gives nlargest, with its metric; the
+                      groups of rows whose metric is exactly equal; whether
+                      a tie touches the kept five or straddles the cap;
+                      kept_by_rule (descending, exact ties in row order, the
+                      first five) and served_matches_rule (true in every
+                      recording)
+
+Every float is {"f64": the 16 hex digits of its IEEE-754 bits, "dec": its
+Python repr}. JSON object keys are strings (group ids included); integers
+are integers. repness-test is the float64 of a float32, as served.
+
+Ties: the every-vote prefix has an exact consensus tie among 2, 3, 4 and 5
+qualifying agree rows (updates 2 to 5, all of them tied, in arrival order
+24, 19, 47, 57, 27) and among 6 and more qualifying rows with the tie
+straddling the cap of five (updates 6 to 56). Every other recording has
+exact ties among more than five qualifying agree rows, several touching or
+straddling the cap; biodiversity also has them on the disagree side.
+
+Regenerate (from the repository root, in a venv of the pinned versions;
+every line pasted in the same shell, the last one checks the bytes):
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  R=queue-rs/polis-pca-kmeans/tests/fixtures
+  VW=delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/2025-11-11-1704-r6vbnhffkxbd7ifmfbdrd-votes.csv
+  BIO=delphi/real_data/r4tykwac8thvzv35jrn53-biodiversity/2025-11-11-1704-r4tykwac8thvzv35jrn53-votes.csv
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --ticks 10 --repness --out $R/repness/vw-10.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --ticks 5 --moderation '2:19,5;3:19;4:' --repness --out $R/repness/vw-moderation-5.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $BIO --ticks 6 --repness --out $R/repness/biodiversity-6.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 585,1171,1756,2342,2927,3512,4098,4683 --repness --out $R/repness/battery-vw-uniform8.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 130,520,1171,2081,3252,4683 --repness --out $R/repness/battery-vw-front-loaded6.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 4683 --repness --out $R/repness/battery-vw-single-cut.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $VW --cuts 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56 --repness --out $R/repness/battery-vw-every-vote-56.json
+  python -I $R/recorded/make_recorded_witness.py --delphi delphi --votes-csv $BIO --cuts 3725,7450,11176,14901,18626,22352,26077,29802 --repness --out $R/repness/battery-biodiversity-uniform8.json
+  (cd $R/repness && shasum -a 256 -c SHA256SUMS)
