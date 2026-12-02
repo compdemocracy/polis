@@ -72,6 +72,8 @@ RECORD = '#!/bin/bash\necho "$(basename "$0") $*" >> "$FAKE_LOG"\n'
 FAKES = {
     "sudo": '#!/bin/bash\nexec "$@"\n',
     "yum": RECORD,
+    # The fetch of the signing keys waits between tries; the tests do not.
+    "sleep": RECORD,
     "systemctl": RECORD,
     # `ps -a --services` names the services that still have a container in
     # this project (on the Delphi box, after `down`: the profile-gated ones).
@@ -91,9 +93,10 @@ FAKES = {
     # the ones that are wrong: none, unless a test says which. So do the read
     # shadow service's two read-backs: its lanes' switches and its settings.
     # The signing keys: the switches that need them (none unless a test says),
-    # the composed JWKS_URI, their read-back (nothing wrong unless a test
-    # says) and the check of what JWKS_URI answered (a key set unless a test
-    # says it is not).
+    # the settings they need that are empty (none unless a test says), the
+    # composed JWKS_URI, their read-back (nothing wrong unless a test says)
+    # and the check of a key set (one that names a kid passes, unless a test
+    # says none does).
     # The Delphi shadow's read-back prints the names of its wrong settings:
     # none, unless a test says which (or __fail__: jq itself fails).
     # The scheduler's graph list, read back after a refused graph executor,
@@ -101,7 +104,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'cat >/dev/null\n' + 'case "$*" in *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; echo true;; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -225,7 +228,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             compose_ps="math-python", compose_ps_failure=False, hook_rules=(), graph_list_composed=None,
             derived_worker_wrong=None, derived_worker_start_failure=False,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
-            jwks_settings_wrong=None, jwks_stale=False, **kw):
+            jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
     if jwks_switches_on is not None:
         env["FAKE_JWKS_SWITCHES_ON"] = jwks_switches_on
@@ -237,6 +240,8 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     env["FAKE_JWKS_INVALID"] = "1" if jwks_invalid else "0"
     if jwks_settings_wrong is not None:
         env["FAKE_JWKS_SETTINGS_WRONG"] = jwks_settings_wrong
+    if jwks_settings_missing is not None:
+        env["FAKE_JWKS_SETTINGS_MISSING"] = jwks_settings_missing
     if derived_worker_wrong is not None:
         env["FAKE_DERIVED_WORKER_WRONG"] = derived_worker_wrong
     env["FAKE_DERIVED_WORKER_START_FAILURE"] = "1" if derived_worker_start_failure else "0"
@@ -276,9 +281,14 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if previous is not None:
         (root / "opt/polis").mkdir()
         (root / "opt/polis/deployed-images.txt").write_text(previous)
-    if jwks_stale:
+    # What an earlier deploy left at the keys' path: file text, or "dir".
+    if jwks_stale is not None:
         (root / "opt/polis/polis").mkdir(parents=True, exist_ok=True)
-        (root / "opt/polis/polis/polis-api-read-jwks.json").write_text('{"keys":[]}')
+        stale = root / "opt/polis/polis/polis-api-read-jwks.json"
+        if jwks_stale == "dir":
+            stale.mkdir()
+        else:
+            stale.write_text(jwks_stale)
     rules = [("/usr/local/bin/docker-compose", "docker-compose", 2),
              ("/etc/app-info/", f"{root}/etc/app-info/", 2),
              ("/etc/systemd/system/", f"{root}/etc/systemd/system/", 0),
@@ -1922,7 +1932,7 @@ def _early_program(name):
 
 def _jwks_check_program():
     """The jq -e program the hook checks what JWKS_URI answered with."""
-    (line,) = [line for line in HOOK_PATH.read_text().splitlines() if "\"$JWKS_BODY\" | jq -e '" in line]
+    (line,) = [line for line in HOOK_PATH.read_text().splitlines() if "| jq -e '" in line]
     return line.split("jq -e '", 1)[1].split("'", 1)[0]
 
 
@@ -1936,13 +1946,19 @@ def _jwks_fetches(log):
 def test_no_switch_that_needs_the_signing_keys_fetches_or_mounts_any(tmp_path, routes, start):
     # Production today: polis-api starts as it did, with no file and no path,
     # and a file an earlier deploy left is removed.
-    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, polis_api_start=start, jwks_stale=True)
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, polis_api_start=start, jwks_stale=JWKS_BODY)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _jwks_fetches(log) == []
     assert "read-jwks" not in _override(tmp_path)
     assert not _jwks_file(tmp_path).exists()
     assert not [c for c in _calls(log, "jq") if "read-jwks.json" in c]
     assert not [c for c in _calls(log, "jq") if "environment.JWKS_URI" in c]
+
+
+def test_a_directory_left_at_the_keys_path_is_removed_with_no_switch_on(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2", jwks_stale="dir")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not _jwks_file(tmp_path).exists()
 
 
 def test_a_switch_is_not_asked_for_when_polis_api_does_not_start(tmp_path):
@@ -1965,6 +1981,7 @@ def test_a_switch_that_needs_the_signing_keys_mounts_them_into_the_main_api_alon
     # Fetched once, HTTPS only, bounded, from the env document's JWKS_URI,
     # and written as fetched, readable by the image's unprivileged user.
     assert _jwks_fetches(log) == [JWKS_FETCH]
+    assert _calls(log, "sleep") == []
     keys = _jwks_file(tmp_path)
     assert keys.read_text() == JWKS_BODY
     assert keys.stat().st_mode & 0o777 == 0o644
@@ -1986,20 +2003,50 @@ def test_a_switch_that_needs_the_signing_keys_mounts_them_into_the_main_api_alon
     assert "for " + switches in proc.stdout
 
 
-@pytest.mark.parametrize("case,message", [
-    (dict(jwks_uri=""), "names no JWKS_URI"),
-    (dict(jwks_fetch_failure=True), "fetching JWKS_URI failed"),
-    (dict(jwks_body="x" * 65537), "exceed 64 KiB"),
-    (dict(jwks_invalid=True), "not a key set"),
+@pytest.mark.parametrize("case,message,tries", [
+    (dict(jwks_settings_missing="AUTH_AUDIENCE"), "leaves AUTH_AUDIENCE empty", 0),
+    (dict(jwks_settings_missing="JWKS_URI AUTH_ISSUER"), "leaves JWKS_URI AUTH_ISSUER empty", 0),
+    (dict(jwks_fetch_failure=True), "fetching JWKS_URI failed (3 tries), and this box holds none", 3),
+    (dict(jwks_body="x" * 65537), "not a key set polis-api loads (3 tries)", 3),
+    (dict(jwks_invalid=True), "not a key set polis-api loads (3 tries)", 3),
+    (dict(jwks_fetch_failure=True, jwks_stale='{"keys":[]}'), "fetching JWKS_URI failed (3 tries)", 3),
+    (dict(jwks_fetch_failure=True, jwks_stale="dir"), "fetching JWKS_URI failed (3 tries)", 3),
 ])
-def test_signing_keys_that_cannot_be_had_refuse_before_anything_is_pulled_or_replaced(tmp_path, case, message):
+def test_signing_keys_that_cannot_be_had_refuse_before_anything_is_pulled_or_replaced(tmp_path, case, message, tries):
     proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2,delphiTopicMap",
                         jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES", **case)
     assert proc.returncode != 0
     assert message in proc.stderr and "refusing service replacement" in proc.stderr
+    assert len(_jwks_fetches(log)) == tries
+    assert _calls(log, "sleep") == (["2", "4"] if tries else [])
     assert not [c for c in _calls(log, "docker") if c.startswith(("pull ", "run "))]
     assert not [c for c in _compose(log) if c.startswith("up") or c.endswith(" down")]
-    assert not _jwks_file(tmp_path).exists()
+    # Nothing is written: a file an earlier deploy left stays as it was.
+    stale = case.get("jwks_stale")
+    if stale is None or stale == "dir":
+        assert not _jwks_file(tmp_path).is_file()
+    else:
+        assert _jwks_file(tmp_path).read_text() == stale
+
+
+def test_a_failed_fetch_keeps_keys_an_earlier_deploy_wrote_when_they_still_load(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2,delphiTopicMap",
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES", jwks_fetch_failure=True,
+                        jwks_stale=JWKS_BODY)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(_jwks_fetches(log)) == 3
+    assert "keeping the signing keys an earlier deploy wrote" in proc.stderr
+    assert _jwks_file(tmp_path).read_text() == JWKS_BODY
+    assert JWKS_MOUNT_LINES in _override(tmp_path)
+    assert POLIS_API_UP in _compose(log)
+
+
+def test_a_directory_left_at_the_keys_path_is_replaced_by_the_fetched_keys(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2,delphiTopicMap",
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES", jwks_stale="dir")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _jwks_file(tmp_path).is_file()
+    assert _jwks_file(tmp_path).read_text() == JWKS_BODY
 
 
 def test_a_composed_mount_that_is_not_polis_apis_alone_is_refused_before_replacement(tmp_path):
@@ -2065,6 +2112,17 @@ def test_the_real_jq_names_exactly_the_switches_that_need_the_signing_keys(envir
     ('{"keys":[{"kty":"RSA","kid":"","n":"x","e":"AQAB"}]}', False),
     ('{"keys":[{"kid":"a","n":"x","e":"AQAB"}]}', False),
     ('{"keys":[{"kty":"RSA","kid":"a"},{"kty":"RSA","kid":7}]}', False),
+    ('{"keys":[{"kty":"RSA","kid":"a"}]}', False),
+    ('{"keys":[{"kty":"RSA","kid":"a","n":"x","e":"AQAB"},{"kty":"RSA","kid":"a","n":"y","e":"AQAB"}]}', False),
+    ('{"keys":[' + ",".join('{"kty":"RSA","kid":"k%d","n":"x","e":"AQAB"}' % i for i in range(32)) + ']}', True),
+    ('{"keys":[' + ",".join('{"kty":"RSA","kid":"k%d","n":"x","e":"AQAB"}' % i for i in range(33)) + ']}', False),
+    ('{"keys":[{"kty":"RSA","kid":"a","alg":"RSA-OAEP","n":"x","e":"AQAB"}]}', False),
+    ('{"keys":[{"kty":"EC","kid":"a","crv":"secp256k1","x":"x","y":"y"}]}', False),
+    ('{"keys":[{"kty":"OKP","kid":"a","crv":"Ed25519","x":"x"}]}', True),
+    ('{"keys":[{"kty":"oct","kid":"a","k":"secret"}]}', False),
+    ('{"keys":[{"alg":"RS256","kty":"RSA","use":"sig","n":"0vx7","e":"AQAB","kid":"auth0-1",'
+     '"x5t":"abc","x5c":["MIIC"]},{"alg":"RS256","kty":"RSA","use":"sig","n":"1abc","e":"AQAB","kid":"auth0-2",'
+     '"x5t":"def","x5c":["MIID"]}]}', True),
     ('[]', False),
     ('not json', False),
     ('', False),
@@ -2114,6 +2172,25 @@ def _jwks_composed(**changes):
 ])
 def test_the_real_jq_names_exactly_the_signing_keys_wrong_settings(changes, named):
     proc = subprocess.run(["jq", "-r", _program("JWKS_SETTINGS_WRONG")], input=json.dumps(_jwks_composed(**changes)),
+                          text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == named + "\n"
+    assert "not-printed" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="runs the hook's jq programs with the real jq")
+@pytest.mark.parametrize("environment,named", [
+    ({"JWKS_URI": "https://t.example.invalid/jwks", "AUTH_ISSUER": "i", "AUTH_AUDIENCE": "a"}, ""),
+    ({"JWKS_URI": "https://t.example.invalid/jwks", "AUTH_ISSUER": "", "AUTH_AUDIENCE": "a"}, "AUTH_ISSUER"),
+    ({"AUTH_ISSUER": "not-printed"}, "JWKS_URI AUTH_AUDIENCE"),
+    ({}, "JWKS_URI AUTH_ISSUER AUTH_AUDIENCE"),
+    (None, "JWKS_URI AUTH_ISSUER AUTH_AUDIENCE"),
+])
+def test_the_real_jq_names_exactly_the_empty_settings_the_signing_keys_need(environment, named):
+    composed = {"services": {"polis-api": {"environment": environment}}}
+    if environment is None:
+        del composed["services"]["polis-api"]
+    proc = subprocess.run(["jq", "-r", _early_program("JWKS_SETTINGS_MISSING")], input=json.dumps(composed),
                           text=True, capture_output=True)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == named + "\n"

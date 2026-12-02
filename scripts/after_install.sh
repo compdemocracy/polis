@@ -199,28 +199,50 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     # names of the switches that are on, never a value.
     JWKS_SWITCHES_ON=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment as $e | ["POLIS_API_DELPHI_ENTITLEMENT_WRITES", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES", "POLIS_API_TREEVITE_CODE_WRITES"] | map(select(($e[.] // "") == "1")) | join(" ")')
     if [ -n "$JWKS_SWITCHES_ON" ]; then
+      # polis-api also needs the issuer and audience the keys are checked
+      # against; jq prints the names of the settings that are empty.
+      JWKS_SETTINGS_MISSING=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment as $e | ["JWKS_URI", "AUTH_ISSUER", "AUTH_AUDIENCE"] | map(select(($e[.] // "") == "")) | join(" ")')
+      if [ -n "$JWKS_SETTINGS_MISSING" ]; then
+        echo "$JWKS_SWITCHES_ON require the signing keys, and the env document leaves $JWKS_SETTINGS_MISSING empty; refusing service replacement" >&2
+        exit 1
+      fi
       JWKS_URI_SET=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.JWKS_URI // ""')
-      if [ -z "$JWKS_URI_SET" ]; then
-        echo "$JWKS_SWITCHES_ON require the signing keys, and the env document names no JWKS_URI; refusing service replacement" >&2
+      # What polis-api's loader accepts: at most 64 KiB, 1 to 32 keys, each
+      # with its own nonempty key id, of a type and algorithm it can load.
+      jwks_usable() {
+        [ "$(printf '%s' "$1" | wc -c)" -le 65536 ] &&
+          printf '%s' "$1" | jq -e '(.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= 32 and ([.keys[].kid] | unique | length) == (.keys | length) and all(.keys[]; (.kid | type) == "string" and (.kid | length) > 0 and ((.alg // "RS256") | IN("HS256", "HS384", "HS512", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA")) and ((.kty == "RSA" and (.n | type) == "string" and (.e | type) == "string") or (.kty == "EC" and (.crv | IN("P-256", "P-384", "P-521")) and (.x | type) == "string" and (.y | type) == "string") or (.kty == "OKP" and .crv == "Ed25519" and (.x | type) == "string")))' > /dev/null 2>&1
+      }
+      # Three tries a few seconds apart. If all fail, the keys an earlier
+      # deploy wrote on this box are kept when they still load, so a short
+      # outage at the identity tenant does not stop a deploy; a box with none
+      # refuses, before anything is pulled or replaced.
+      JWKS_FETCHED=0
+      JWKS_WHY=""
+      for JWKS_TRY in 1 2 3; do
+        if ! JWKS_BODY=$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 10 --max-filesize 65536 "$JWKS_URI_SET"); then
+          JWKS_WHY="fetching JWKS_URI failed"
+        elif ! jwks_usable "$JWKS_BODY"; then
+          JWKS_WHY="what JWKS_URI answered is not a key set polis-api loads"
+        else
+          JWKS_FETCHED=1
+          break
+        fi
+        [ "$JWKS_TRY" = 3 ] || sleep $((JWKS_TRY * 2))
+      done
+      if [ "$JWKS_FETCHED" = 1 ]; then
+        printf '%s' "$JWKS_BODY" | sudo tee polis-api-read-jwks.json.new > /dev/null
+        sudo chmod 0644 polis-api-read-jwks.json.new
+        # A directory Docker made at a missing mount source is replaced too.
+        sudo rm -rf polis-api-read-jwks.json
+        sudo mv -f polis-api-read-jwks.json.new polis-api-read-jwks.json
+        echo "Wrote the signing keys polis-api verifies accounts with, for $JWKS_SWITCHES_ON"
+      elif [ -f polis-api-read-jwks.json ] && jwks_usable "$(cat polis-api-read-jwks.json)"; then
+        echo "Warning: $JWKS_WHY (3 tries); keeping the signing keys an earlier deploy wrote on this box, for $JWKS_SWITCHES_ON" >&2
+      else
+        echo "$JWKS_SWITCHES_ON require the signing keys: $JWKS_WHY (3 tries), and this box holds none from an earlier deploy; refusing service replacement" >&2
         exit 1
       fi
-      if ! JWKS_BODY=$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 10 --max-filesize 65536 "$JWKS_URI_SET"); then
-        echo "$JWKS_SWITCHES_ON require the signing keys, and fetching JWKS_URI failed; refusing service replacement" >&2
-        exit 1
-      fi
-      JWKS_BYTES=$(printf '%s' "$JWKS_BODY" | wc -c)
-      if [ "$JWKS_BYTES" -gt 65536 ]; then
-        echo "The signing keys fetched from JWKS_URI exceed 64 KiB; refusing service replacement" >&2
-        exit 1
-      fi
-      if ! printf '%s' "$JWKS_BODY" | jq -e '(.keys | type) == "array" and (.keys | length) > 0 and all(.keys[]; (.kid | type) == "string" and (.kid | length) > 0 and (.kty | type) == "string")' > /dev/null 2>&1; then
-        echo "What JWKS_URI answered is not a key set with a key id on every key; refusing service replacement" >&2
-        exit 1
-      fi
-      printf '%s' "$JWKS_BODY" | sudo tee polis-api-read-jwks.json.new > /dev/null
-      sudo chmod 0644 polis-api-read-jwks.json.new
-      sudo mv -f polis-api-read-jwks.json.new polis-api-read-jwks.json
-      echo "Wrote the signing keys polis-api verifies accounts with, for $JWKS_SWITCHES_ON"
     fi
   fi
   if [ "$SHADOW_SELECTED" = 1 ]; then
@@ -428,7 +450,7 @@ DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml 
 # the read shadow service names no path. jq prints the names of the settings
 # that are not so, never a value. Never print config.
 if [ -z "$JWKS_SWITCHES_ON" ]; then
-  sudo rm -f polis-api-read-jwks.json
+  sudo rm -rf polis-api-read-jwks.json polis-api-read-jwks.json.new
 else
   JWKS_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services as $s | [(if ($s["polis-api"].environment.POLIS_API_READ_JWKS_FILE // "") == "/etc/polis/read-jwks.json" then empty else "polis-api.POLIS_API_READ_JWKS_FILE" end), (if ($s["polis-api"].environment.POLIS_API_LISTEN // "") == "0.0.0.0:5100" then empty else "polis-api.POLIS_API_LISTEN" end), (if ([($s["polis-api"].volumes // [])[] | select(.target == "/etc/polis/read-jwks.json")] | length == 1 and all(.[]; .type == "bind" and .read_only == true and (.source | endswith("/polis-api-read-jwks.json")))) then empty else "polis-api.volumes" end), (if ($s["polis-api-shadow-reads"].environment.POLIS_API_READ_JWKS_FILE // "") == "" then empty else "polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE" end)] | join(" ")')
   if [ -n "$JWKS_SETTINGS_WRONG" ]; then
