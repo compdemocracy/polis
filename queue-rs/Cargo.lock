@@ -1561,6 +1561,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1576,6 +1577,7 @@ dependencies = [
 name = "polis-routing-plan"
 version = "0.1.0"
 dependencies = [
+ "polis-routing-draw",
  "polis-routing-equation",
  "serde",
  "serde_json",
