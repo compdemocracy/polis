@@ -13,7 +13,7 @@ use polis_queue_adapter::jobs::{
     journal::Journal,
     math::{
         self, MathKind, Outcome, Pass, Step, StepFailure, Steps,
-        store::{self, AdmitRequest, ChainEnd, ChainKey, JobContext, Output},
+        store::{self, Admit, AdmitRequest, ChainEnd, ChainKey, JobContext, Output, Stale},
     },
 };
 use postgres::{Client, NoTls};
@@ -22,8 +22,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Barrier, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -220,6 +223,21 @@ fn request<'a>(
         priority: 1,
         max_attempts,
         manifest,
+        expected_previous: None,
+    }
+}
+
+/// The same request, built after the chain's newest job `previous`.
+fn after(mut r: AdmitRequest<'_>, previous: Uuid) -> AdmitRequest<'_> {
+    r.expected_previous = Some(previous);
+    r
+}
+
+/// An admission that must not be stale.
+fn admit(c: &mut Client, r: &AdmitRequest<'_>) -> store::Admitted {
+    match store::admit(c, ENV, r).unwrap() {
+        Admit::Admitted(a) => a,
+        Admit::Stale(s) => panic!("stale admission: {s:?}"),
     }
 }
 
@@ -271,50 +289,43 @@ fn a_job_is_admitted_once_per_root_and_source() {
     let mut db = Db::new();
     let mut c = db.login();
     let k = key("pca-chain-1");
-    let first = store::admit(
+    let first = admit(
         &mut c,
-        ENV,
         &request(MathKind::Pca, &k, "tick:1;capture:aa", 1, b"m1", 3),
-    )
-    .unwrap();
+    );
     assert!(first.new);
     assert_eq!(
         first.job_id, first.root_job_id,
         "the first job is its chain's root"
     );
     assert_eq!(first.previous_job_id, None);
-    let again = store::admit(
+    let again = admit(
         &mut c,
-        ENV,
         &request(MathKind::Pca, &k, "tick:1;capture:aa", 1, b"m1", 3),
-    )
-    .unwrap();
+    );
     assert_eq!(again.job_id, first.job_id);
     assert!(!again.new);
-    let second = store::admit(
+    let second = admit(
         &mut c,
-        ENV,
-        &request(MathKind::Pca, &k, "tick:2;capture:bb", 2, b"m2", 3),
-    )
-    .unwrap();
+        &after(
+            request(MathKind::Pca, &k, "tick:2;capture:bb", 2, b"m2", 3),
+            first.job_id,
+        ),
+    );
     assert!(second.new);
     assert_eq!(second.root_job_id, first.job_id);
     assert_eq!(second.previous_job_id, Some(first.job_id));
-    let second_again = store::admit(
+    let second_again = admit(
         &mut c,
-        ENV,
         &request(MathKind::Pca, &k, "tick:2;capture:bb", 2, b"m2", 3),
-    )
-    .unwrap();
+    );
     assert_eq!(second_again.job_id, second.job_id);
     assert!(!second_again.new);
     // The same key under another kind is another chain.
-    let other = store::admit(
+    let other = admit(
         &mut c,
-        ENV,
         &request(MathKind::Kmeans, &k, "tick:1;capture:aa", 1, b"m1", 3),
-    )
-    .unwrap();
+    );
     assert!(other.new && other.job_id == other.root_job_id);
     assert_eq!(db.count("SELECT count(*) FROM math_job_admissions", &[]), 3);
     assert_eq!(db.count("SELECT count(*) FROM math_job_chains", &[]), 2);
@@ -366,6 +377,7 @@ fn a_job_is_admitted_once_per_root_and_source() {
 fn two_admitters_of_one_update_leave_one_queued_job_and_no_orphan() {
     let mut db = Db::new();
     let k = key("pca-race");
+    let mut previous: Option<Uuid> = None;
     for (source, order) in [("tick:7;capture:cc", 7i64), ("tick:8;capture:dd", 8)] {
         let n = 8;
         let barrier = Arc::new(Barrier::new(n));
@@ -377,18 +389,16 @@ fn two_admitters_of_one_update_leave_one_queued_job_and_no_orphan() {
                 std::thread::spawn(move || {
                     let mut c = Client::connect(&url, NoTls).unwrap();
                     barrier.wait();
-                    store::admit(
-                        &mut c,
-                        ENV,
-                        &request(MathKind::Pca, &k, source, order, b"race", 3),
-                    )
-                    .unwrap()
+                    let mut r = request(MathKind::Pca, &k, source, order, b"race", 3);
+                    r.expected_previous = previous;
+                    admit(&mut c, &r)
                 })
             })
             .collect();
         let got: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert!(got.iter().all(|a| a.job_id == got[0].job_id), "{got:?}");
         assert_eq!(got.iter().filter(|a| a.new).count(), 1, "{got:?}");
+        previous = Some(got[0].job_id);
     }
     // One queue job, one Delphi job record, one run, one scope row per admitted
     // source: every losing admission rolled back with its pd_enqueue.
@@ -426,12 +436,10 @@ fn an_admission_never_lands_in_a_superseded_chain() {
     let mut db = Db::new();
     let mut c = db.login();
     let k = key("routing-chain");
-    let a = store::admit(
+    let a = admit(
         &mut c,
-        ENV,
         &request(MathKind::RoutingWeights, &k, "s1", 1, b"m", 3),
-    )
-    .unwrap();
+    );
     assert!(
         store::end_chain(
             &mut c,
@@ -442,12 +450,10 @@ fn an_admission_never_lands_in_a_superseded_chain() {
         )
         .unwrap()
     );
-    let b = store::admit(
+    let b = admit(
         &mut c,
-        ENV,
         &request(MathKind::RoutingWeights, &k, "s2", 2, b"m", 3),
-    )
-    .unwrap();
+    );
     assert!(b.new);
     assert_ne!(b.root_job_id, a.root_job_id, "a new chain");
     assert_eq!(b.previous_job_id, None);
@@ -469,12 +475,10 @@ fn an_admission_never_lands_in_a_superseded_chain() {
     let k2 = k.clone();
     let waiter = std::thread::spawn(move || {
         let mut c = Client::connect(&url, NoTls).unwrap();
-        store::admit(
+        admit(
             &mut c,
-            ENV,
             &request(MathKind::RoutingWeights, &k2, "s3", 3, b"m", 3),
         )
-        .unwrap()
     });
     std::thread::sleep(Duration::from_millis(700));
     tx.commit().unwrap();
@@ -505,9 +509,8 @@ fn the_finish_writes_the_result_and_succeeds_in_one_transaction() {
     let mut db = Db::new();
     let mut c = db.login();
     let k = key("pca-finish");
-    let a = store::admit(
+    let a = admit(
         &mut c,
-        ENV,
         &request(
             MathKind::Pca,
             &k,
@@ -516,8 +519,7 @@ fn the_finish_writes_the_result_and_succeeds_in_one_transaction() {
             b"admission manifest",
             3,
         ),
-    )
-    .unwrap();
+    );
     let mut w = db.worker(
         "math_pca",
         Steps::new().with(TestStep::fixed(MathKind::Pca)),
@@ -581,12 +583,13 @@ fn the_finish_writes_the_result_and_succeeds_in_one_transaction() {
         0
     );
     // A second job of the chain is claimable now its previous succeeded.
-    let b = store::admit(
+    let b = admit(
         &mut c,
-        ENV,
-        &request(MathKind::Pca, &k, "tick:4;capture:ff", 4, b"second", 3),
-    )
-    .unwrap();
+        &after(
+            request(MathKind::Pca, &k, "tick:4;capture:ff", 4, b"second", 3),
+            a.job_id,
+        ),
+    );
     assert_eq!(
         w.pass().unwrap(),
         Pass::Ran {
@@ -605,9 +608,8 @@ fn the_finish_writes_the_result_and_succeeds_in_one_transaction() {
 fn a_math_job_finishes_with_an_empty_outputs_manifest() {
     let mut db = Db::new();
     let mut c = db.login();
-    let a = store::admit(
+    let a = admit(
         &mut c,
-        ENV,
         &request(
             MathKind::Repness,
             &key("repness"),
@@ -616,8 +618,7 @@ fn a_math_job_finishes_with_an_empty_outputs_manifest() {
             b"m",
             3,
         ),
-    )
-    .unwrap();
+    );
     let mut w = db.worker(
         "math_repness",
         Steps::new().with(TestStep::fixed(MathKind::Repness)),
@@ -661,9 +662,8 @@ fn a_math_job_finishes_with_an_empty_outputs_manifest() {
 fn a_fenced_attempt_writes_no_result() {
     let mut db = Db::new();
     let mut c = db.login();
-    let a = store::admit(
+    let a = admit(
         &mut c,
-        ENV,
         &request(
             MathKind::Pca,
             &key("pca-fenced"),
@@ -672,8 +672,7 @@ fn a_fenced_attempt_writes_no_result() {
             b"m",
             3,
         ),
-    )
-    .unwrap();
+    );
     // While the step computes, its lease runs out and the reaper takes the job.
     let su_url = url_for(&db.name, "postgres");
     let step = TestStep {
@@ -724,28 +723,27 @@ fn a_dead_job_stops_its_chain_and_cancels_queued_jobs() {
     let mut db = Db::new();
     let mut c = db.login();
     let k = key("kmeans-dies");
-    let root = store::admit(
+    let root = admit(
         &mut c,
-        ENV,
         &request(MathKind::Kmeans, &k, "tick:1;capture:a", 1, b"m1", 1),
-    )
-    .unwrap();
-    let next = store::admit(
+    );
+    let next = admit(
         &mut c,
-        ENV,
-        &request(MathKind::Kmeans, &k, "tick:2;capture:b", 2, b"m2", 1),
-    )
-    .unwrap();
-    let after = store::admit(
+        &after(
+            request(MathKind::Kmeans, &k, "tick:2;capture:b", 2, b"m2", 1),
+            root.job_id,
+        ),
+    );
+    let third = admit(
         &mut c,
-        ENV,
-        &request(MathKind::Kmeans, &k, "tick:3;capture:c", 3, b"m3", 1),
-    )
-    .unwrap();
+        &after(
+            request(MathKind::Kmeans, &k, "tick:3;capture:c", 3, b"m3", 1),
+            next.job_id,
+        ),
+    );
     // Another chain, whose job is not touched.
-    let other = store::admit(
+    let other = admit(
         &mut c,
-        ENV,
         &request(
             MathKind::Kmeans,
             &key("kmeans-lives"),
@@ -754,8 +752,7 @@ fn a_dead_job_stops_its_chain_and_cancels_queued_jobs() {
             b"m1",
             1,
         ),
-    )
-    .unwrap();
+    );
     let failing = TestStep {
         kind: MathKind::Kmeans,
         output: vec![],
@@ -794,14 +791,13 @@ fn a_dead_job_stops_its_chain_and_cancels_queued_jobs() {
     // The oldest admitted job is claimed first: the first chain's root.
     assert_eq!(dead_root, root.root_job_id);
     assert_eq!(db.job_state(next.job_id), "cancelled");
-    assert_eq!(db.job_state(after.job_id), "cancelled");
+    assert_eq!(db.job_state(third.job_id), "cancelled");
     let alive = store::chain(&mut c, ENV, alive_root).unwrap().unwrap();
     assert_eq!(alive.state, store::ChainState::Active);
     // A failure the queue retries leaves the chain active.
     let mut c2 = db.login();
-    let retried = store::admit(
+    let retried = admit(
         &mut c2,
-        ENV,
         &request(
             MathKind::Kmeans,
             &key("kmeans-retries"),
@@ -810,8 +806,7 @@ fn a_dead_job_stops_its_chain_and_cancels_queued_jobs() {
             b"m1",
             3,
         ),
-    )
-    .unwrap();
+    );
     let failing = TestStep {
         kind: MathKind::Kmeans,
         output: vec![],
@@ -848,24 +843,15 @@ fn a_dead_job_stops_its_chain_and_cancels_queued_jobs() {
 fn the_math_mode_claims_only_class_math_compute_and_listed_kinds() {
     let mut db = Db::new();
     let mut c = db.login();
-    let pca = store::admit(
+    let pca = admit(&mut c, &request(MathKind::Pca, &key("a"), "s", 1, b"m", 3));
+    let routing = admit(
         &mut c,
-        ENV,
-        &request(MathKind::Pca, &key("a"), "s", 1, b"m", 3),
-    )
-    .unwrap();
-    let routing = store::admit(
-        &mut c,
-        ENV,
         &request(MathKind::RoutingWeights, &key("b"), "s", 1, b"m", 3),
-    )
-    .unwrap();
-    let kmeans = store::admit(
+    );
+    let kmeans = admit(
         &mut c,
-        ENV,
         &request(MathKind::Kmeans, &key("c"), "s", 1, b"m", 3),
-    )
-    .unwrap();
+    );
     // A job of another class (Delphi), admitted the way the server admits it.
     let delphi = Uuid::new_v4();
     let reply: Value = c.query_one(
@@ -930,12 +916,10 @@ fn the_math_mode_claims_only_class_math_compute_and_listed_kinds() {
 fn the_math_mode_opens_no_journal() {
     let mut db = Db::new();
     let mut c = db.login();
-    let a = store::admit(
+    let a = admit(
         &mut c,
-        ENV,
         &request(MathKind::Pca, &key("no-journal"), "s", 1, b"m", 3),
-    )
-    .unwrap();
+    );
     // A directory nobody may write: the journal and work directories the
     // configuration names under it cannot be created.
     let base = std::env::temp_dir().join(format!("math-ro-{}", Uuid::new_v4().simple()));
@@ -976,5 +960,546 @@ fn the_math_mode_opens_no_journal() {
     std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
     std::fs::set_permissions(&base, perms).unwrap();
     std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(db.job_state(a.job_id), "succeeded");
+}
+
+#[test]
+fn an_admission_naming_a_stale_previous_is_refused_as_stale() {
+    let mut db = Db::new();
+    let mut c = db.login();
+    let k = key("pca-stale");
+    let root = admit(
+        &mut c,
+        &request(MathKind::Pca, &k, "tick:6;capture:a", 6, b"m6", 3),
+    );
+    let seven = admit(
+        &mut c,
+        &after(
+            request(MathKind::Pca, &k, "tick:7;capture:b", 7, b"m7 after 6", 3),
+            root.job_id,
+        ),
+    );
+    let now = Stale {
+        root_job_id: Some(root.job_id),
+        tail_job_id: Some(seven.job_id),
+    };
+    // A manifest built after tick 6, admitted when tick 7 already follows it.
+    let stale = store::admit(
+        &mut c,
+        ENV,
+        &after(
+            request(MathKind::Pca, &k, "tick:8;capture:c", 8, b"m8 after 6", 3),
+            root.job_id,
+        ),
+    )
+    .unwrap();
+    assert_eq!(stale, Admit::Stale(now.clone()));
+    // A manifest that starts a new chain, where a chain is active.
+    let stale = store::admit(
+        &mut c,
+        ENV,
+        &request(MathKind::Pca, &k, "tick:8;capture:c", 8, b"m8 seed", 3),
+    )
+    .unwrap();
+    assert_eq!(stale, Admit::Stale(now));
+    // Nothing of either was written.
+    assert_eq!(db.count("SELECT count(*) FROM math_job_admissions", &[]), 2);
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM polis_queue_jobs WHERE stage='math_compute'",
+            &[]
+        ),
+        2
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM math_job_inputs WHERE body IN ($1,$2)",
+            &[&b"m8 after 6".to_vec(), &b"m8 seed".to_vec()]
+        ),
+        0
+    );
+    // Built again after the chain's newest job, it is admitted after it, and
+    // its frame names that job.
+    let eight = admit(
+        &mut c,
+        &after(
+            request(MathKind::Pca, &k, "tick:8;capture:c", 8, b"m8 after 7", 3),
+            seven.job_id,
+        ),
+    );
+    assert!(eight.new);
+    assert_eq!(eight.previous_job_id, Some(seven.job_id));
+    let frame: Vec<u8> = db.scalar(
+        "SELECT i.body FROM polis_queue_jobs q JOIN polis_queue_runs r ON r.env=q.env AND r.run_id=q.run_id
+         JOIN math_job_inputs i ON i.env=q.env AND i.digest=r.config_sha256 WHERE q.env=$1 AND q.job_id=$2",
+        &[&ENV, &eight.job_id],
+    );
+    let frame: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(frame["previous_job_id"], json!(seven.job_id.to_string()));
+    // A continuation whose chain ended before it was admitted.
+    assert!(
+        store::end_chain(
+            &mut c,
+            ENV,
+            root.job_id,
+            ChainEnd::Superseded,
+            "a new chain replaces it"
+        )
+        .unwrap()
+    );
+    let stale = store::admit(
+        &mut c,
+        ENV,
+        &after(
+            request(MathKind::Pca, &k, "tick:9;capture:d", 9, b"m9 after 8", 3),
+            eight.job_id,
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        stale,
+        Admit::Stale(Stale {
+            root_job_id: None,
+            tail_job_id: None
+        })
+    );
+    let nine = admit(
+        &mut c,
+        &request(MathKind::Pca, &k, "tick:9;capture:d", 9, b"m9 seed", 3),
+    );
+    assert!(nine.new && nine.job_id == nine.root_job_id && nine.previous_job_id.is_none());
+    // Different updates built after the same job, admitted at once: one is
+    // admitted after it, every other one is stale and names that one.
+    let n = 6;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let url = url_for(&db.name, LOGIN);
+            let barrier = barrier.clone();
+            let k = k.clone();
+            let previous = nine.job_id;
+            std::thread::spawn(move || {
+                let mut c = Client::connect(&url, NoTls).unwrap();
+                let source = format!("tick:{};capture:e{i}", 10 + i);
+                barrier.wait();
+                store::admit(
+                    &mut c,
+                    ENV,
+                    &after(
+                        request(MathKind::Pca, &k, &source, 10 + i as i64, b"race", 3),
+                        previous,
+                    ),
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+    let got: Vec<Admit> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let admitted: Vec<_> = got.iter().cloned().filter_map(Admit::admitted).collect();
+    assert_eq!(admitted.len(), 1, "{got:?}");
+    assert!(admitted[0].new && admitted[0].previous_job_id == Some(nine.job_id));
+    for a in &got {
+        if let Admit::Stale(s) = a {
+            assert_eq!(
+                s,
+                &Stale {
+                    root_job_id: Some(nine.job_id),
+                    tail_job_id: Some(admitted[0].job_id)
+                }
+            );
+        }
+    }
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM math_job_admissions WHERE root_job_id=$1",
+            &[&nine.job_id]
+        ),
+        2
+    );
+}
+
+#[test]
+fn a_job_whose_frame_and_admission_disagree_is_refused_at_run_time() {
+    let mut db = Db::new();
+    let mut c = db.login();
+    let k = key("pca-forged");
+    let a = admit(
+        &mut c,
+        &request(MathKind::Pca, &k, "tick:1;capture:a", 1, b"m1", 3),
+    );
+    let b = admit(
+        &mut c,
+        &after(
+            request(MathKind::Pca, &k, "tick:2;capture:b", 2, b"m2", 3),
+            a.job_id,
+        ),
+    );
+    // Point b's run at a stored frame that names another previous job.
+    let (run, frame_sha): (Uuid, String) = {
+        let r = db
+            .su
+            .query_one(
+                "SELECT r.run_id, r.config_sha256 FROM polis_queue_jobs q JOIN polis_queue_runs r
+                 ON r.env=q.env AND r.run_id=q.run_id WHERE q.env=$1 AND q.job_id=$2",
+                &[&ENV, &b.job_id],
+            )
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    let body: Vec<u8> = db.scalar(
+        "SELECT body FROM math_job_inputs WHERE env=$1 AND zid=1 AND digest=$2",
+        &[&ENV, &frame_sha],
+    );
+    let mut frame: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(frame["previous_job_id"], json!(a.job_id.to_string()));
+    frame["previous_job_id"] = json!(Uuid::new_v4().to_string());
+    let forged = serde_json::to_vec(&frame).unwrap();
+    let forged_sha = sha_hex(&forged);
+    db.su
+        .execute(
+            "INSERT INTO math_job_inputs(env,zid,digest,body) VALUES($1,1,$2,$3)",
+            &[&ENV, &forged_sha, &forged],
+        )
+        .unwrap();
+    db.su
+        .batch_execute("SET session_replication_role=replica")
+        .unwrap();
+    db.su
+        .execute(
+            "UPDATE polis_queue_runs SET config_sha256=$1 WHERE env=$2 AND run_id=$3",
+            &[&forged_sha, &ENV, &run],
+        )
+        .unwrap();
+    db.su
+        .batch_execute("SET session_replication_role=origin")
+        .unwrap();
+    let mut w = db.worker(
+        "math_pca",
+        Steps::new().with(TestStep::fixed(MathKind::Pca)),
+    );
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: a.job_id,
+            outcome: Outcome::Succeeded
+        }
+    );
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: b.job_id,
+            outcome: Outcome::Failed {
+                code: "math_admission_frame_mismatch".into(),
+                state: "dead".into()
+            }
+        }
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM math_job_results WHERE job_id=$1",
+            &[&b.job_id]
+        ),
+        0
+    );
+    let chain = store::chain(&mut db.login(), ENV, a.root_job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(chain.state, store::ChainState::Stopped);
+    assert_eq!(
+        chain.last_failure_reason.as_deref(),
+        Some("math_admission_frame_mismatch")
+    );
+}
+
+#[test]
+fn queued_jobs_of_an_ended_chain_are_cancelled_by_the_next_sweep() {
+    let mut db = Db::new();
+    let mut c = db.login();
+    let k = key("kmeans-ended");
+    let root = admit(
+        &mut c,
+        &request(MathKind::Kmeans, &k, "tick:1;capture:a", 1, b"m1", 3),
+    );
+    let second = admit(
+        &mut c,
+        &after(
+            request(MathKind::Kmeans, &k, "tick:2;capture:b", 2, b"m2", 3),
+            root.job_id,
+        ),
+    );
+    let third = admit(
+        &mut c,
+        &after(
+            request(MathKind::Kmeans, &k, "tick:3;capture:c", 3, b"m3", 3),
+            second.job_id,
+        ),
+    );
+    let jobs = vec![root.job_id, second.job_id, third.job_id];
+    // The chain's end committed, and the process that ended it stopped before
+    // it cancelled anything.
+    assert!(
+        store::end_chain(
+            &mut c,
+            ENV,
+            root.root_job_id,
+            ChainEnd::Stopped,
+            "stopped; the process died before its cancels"
+        )
+        .unwrap()
+    );
+    for job in &jobs {
+        assert_eq!(db.job_state(*job), "queued");
+    }
+    let scope_rows = "SELECT count(*) FROM delphi_job_guards WHERE env=$1 AND root_job_id=ANY($2)";
+    assert_eq!(db.count(scope_rows, &[&ENV, &jobs]), 3);
+    let mut w = db.worker(
+        "math_kmeans",
+        Steps::new().with(TestStep::fixed(MathKind::Kmeans)),
+    );
+    // No job of the ended chain is ever claimed.
+    assert_eq!(w.pass().unwrap(), Pass::Idle);
+    assert_eq!(w.reap().unwrap(), 0);
+    for job in &jobs {
+        assert_eq!(db.job_state(*job), "cancelled", "{job}");
+    }
+    assert_eq!(
+        db.count(scope_rows, &[&ENV, &jobs]),
+        0,
+        "their scopes released"
+    );
+    assert_eq!(w.sweep_ended_chains().unwrap(), 0, "nothing left to cancel");
+    assert_eq!(
+        store::chain(&mut c, ENV, root.root_job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        store::ChainState::Stopped
+    );
+}
+
+#[test]
+fn a_refused_finish_ends_the_attempt_at_once() {
+    let mut db = Db::new();
+    let mut c = db.login();
+    let a = admit(
+        &mut c,
+        &request(
+            MathKind::Pca,
+            &key("pca-refused"),
+            "tick:4;capture:a",
+            4,
+            b"m",
+            3,
+        ),
+    );
+    // While the step computes, a line the finish does not write takes the
+    // attempt's first manifest slot: the finish's own line is not stored, and
+    // the queue refuses the finish (invalid_output).
+    let su_url = url_for(&db.name, "postgres");
+    let step = TestStep {
+        kind: MathKind::Pca,
+        output: b"refused output".to_vec(),
+        fail: None,
+        during: Some(Box::new(move |job: &JobContext| {
+            let mut su = Client::connect(&su_url, NoTls).unwrap();
+            su.execute(
+                "INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line)
+                 SELECT env,attempt_id,0,'manifest','{\"schema\":\"not a manifest\"}'
+                 FROM polis_queue_jobs WHERE env=$1 AND job_id=$2",
+                &[&ENV, &job.job_id],
+            )
+            .unwrap();
+        })),
+    };
+    let mut w = db.worker("math_pca", Steps::new().with(Box::new(step)));
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: a.job_id,
+            outcome: Outcome::Failed {
+                code: "math_finish_refused".into(),
+                state: "dead".into()
+            }
+        }
+    );
+    // Ended now, not at the lease's end: the job is dead and holds no lease.
+    assert_eq!(db.job_state(a.job_id), "dead");
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM polis_queue_jobs WHERE job_id=$1 AND locked_until IS NOT NULL",
+            &[&a.job_id]
+        ),
+        0
+    );
+    assert_eq!(db.count("SELECT count(*) FROM math_job_results", &[]), 0);
+    assert_eq!(
+        store::chain(&mut c, ENV, a.root_job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        store::ChainState::Stopped
+    );
+}
+
+#[test]
+fn a_step_past_its_maximum_ends_its_attempt_and_the_worker_moves_on() {
+    let mut db = Db::new();
+    let mut c = db.login();
+    let release = Arc::new(AtomicBool::new(false));
+    let held = release.clone();
+    let step = TestStep {
+        kind: MathKind::Pca,
+        output: b"late output".to_vec(),
+        fail: None,
+        // The job admitted for source "hangs" never returns until released.
+        during: Some(Box::new(move |job: &JobContext| {
+            if job.source_id == "hangs" {
+                let t = Instant::now();
+                while !held.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(120) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        })),
+    };
+    let hung = admit(
+        &mut c,
+        &request(MathKind::Pca, &key("pca-hangs"), "hangs", 1, b"m", 1),
+    );
+    let cfg = db.config(
+        "math_pca",
+        &[("POLIS_JOBS_MATH_STEP_MAX_SECONDS", "math_pca=2".into())],
+    );
+    let mut w =
+        math::start(&cfg, Steps::new().with(Box::new(step))).unwrap_or_else(|e| panic!("{e:?}"));
+    let t = Instant::now();
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: hung.job_id,
+            outcome: Outcome::Failed {
+                code: "math_step_timed_out".into(),
+                state: "dead".into()
+            }
+        }
+    );
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(20),
+        "{took:?}"
+    );
+    assert_eq!(w.abandoned_steps(), 1);
+    assert_eq!(db.job_state(hung.job_id), "dead");
+    assert_eq!(
+        store::chain(&mut c, ENV, hung.root_job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        store::ChainState::Stopped
+    );
+    // The worker goes on: the next job runs.
+    let next = admit(
+        &mut c,
+        &request(MathKind::Pca, &key("pca-after"), "runs", 1, b"m", 1),
+    );
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: next.job_id,
+            outcome: Outcome::Succeeded
+        }
+    );
+    // The step left behind returns later; nothing of it is stored.
+    release.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM math_job_results WHERE job_id=$1",
+            &[&hung.job_id]
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_statement_outside_a_transaction_on_the_math_connection_gives_up_at_its_lock_timeout() {
+    let db = Db::new();
+    let mut c = db.login();
+    let a = admit(
+        &mut c,
+        &request(MathKind::Pca, &key("pca-locked"), "s", 1, b"m", 3),
+    );
+    let mut w = db.worker(
+        "math_pca",
+        Steps::new().with(TestStep::fixed(MathKind::Pca)),
+    );
+    // Another session holds the chain's row; ending the chain (an autocommit
+    // UPDATE on the math connection) waits for it only as long as the
+    // session's lock timeout.
+    let mut holder = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+    let mut tx = holder.transaction().unwrap();
+    tx.query(
+        "SELECT 1 FROM math_job_chains WHERE env=$1 AND root_job_id=$2 FOR UPDATE",
+        &[&ENV, &a.root_job_id],
+    )
+    .unwrap();
+    let t = Instant::now();
+    let e = w
+        .end_chain(a.root_job_id, ChainEnd::Stopped, "held")
+        .unwrap_err();
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(25),
+        "{took:?}"
+    );
+    assert_eq!(
+        e.downcast_ref::<postgres::Error>()
+            .and_then(postgres::Error::code),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "{e:#}"
+    );
+    tx.rollback().unwrap();
+    // The connection is still the worker's, and the statement goes through.
+    assert!(
+        w.end_chain(a.root_job_id, ChainEnd::Stopped, "released")
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_connection_ended_by_the_server_is_reconnected_and_the_worker_goes_on() {
+    let mut db = Db::new();
+    let mut w = db.worker(
+        "math_pca",
+        Steps::new().with(TestStep::fixed(MathKind::Pca)),
+    );
+    // Both of the worker's connections are open: the queue's and the math
+    // tables'.
+    assert_eq!(w.pass().unwrap(), Pass::Idle);
+    assert_eq!(w.reap().unwrap(), 0);
+    let a = {
+        let mut c = db.login();
+        admit(
+            &mut c,
+            &request(MathKind::Pca, &key("pca-reconnect"), "s", 1, b"m", 3),
+        )
+    };
+    // The server ends every session of the worker's login, as its
+    // idle-in-transaction timeout, a restart or a failover does.
+    let name = db.name.clone();
+    let ended: i64 = db.scalar(
+        "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname=$1 AND usename=$2) t",
+        &[&name, &LOGIN],
+    );
+    assert!(ended >= 2, "{ended}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: a.job_id,
+            outcome: Outcome::Succeeded
+        }
+    );
+    assert_eq!(w.reap().unwrap(), 0);
     assert_eq!(db.job_state(a.job_id), "succeeded");
 }

@@ -1,7 +1,11 @@
 //! Environment → `Config`, with validation and redaction (build spec §1.2).
 //! An invalid combination refuses to start with one line and exit code 2.
 use super::math::MathKind;
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 /// The stages of class `delphi`, which `polis-queue/2` admits (000023
 /// `polis_queue_jobs_stage_check`).
@@ -16,6 +20,9 @@ pub const GRAPH_STAGES: [&str; 4] = [
 pub const LARGE_STAGES: [&str; 1] = ["math_rebuild"];
 /// The one stage of class `math_compute` (000051): the math worker's jobs.
 pub const MATH_STAGES: [&str; 1] = ["math_compute"];
+/// The longest one math step may run, for a kind that
+/// `POLIS_JOBS_MATH_STEP_MAX_SECONDS` does not name.
+pub const MATH_STEP_MAX_DEFAULT: Duration = Duration::from_secs(900);
 
 /// The worker class the daemon claims as (`POLIS_JOBS_WORKER_CLASS`). Each
 /// class has its own closed stage list and the contracts it may run on:
@@ -109,6 +116,10 @@ pub struct Config {
     /// The kinds a `math_compute` worker claims (`POLIS_JOBS_MATH_KINDS`,
     /// required for that class, refused for every other). Empty otherwise.
     pub math_kinds: BTreeSet<MathKind>,
+    /// The longest a math step of each named kind may run
+    /// (`POLIS_JOBS_MATH_STEP_MAX_SECONDS`, `kind=seconds` pairs, only for
+    /// class `math_compute`); a kind not named has `MATH_STEP_MAX_DEFAULT`.
+    pub math_step_max: BTreeMap<MathKind, Duration>,
     /// One switch, default off: when on, comment embeddings are written to and
     /// read from the per-row `delphi_comment_embeddings` table instead of the
     /// `Delphi_CommentEmbeddings` result family. Shared with the Delphi Python
@@ -271,6 +282,31 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         }
         _ => BTreeSet::new(),
     };
+    let mut math_step_max = BTreeMap::new();
+    if let Some(list) = get("POLIS_JOBS_MATH_STEP_MAX_SECONDS").filter(|s| !s.trim().is_empty()) {
+        if worker_class != WorkerClass::MathCompute {
+            return err("POLIS_JOBS_MATH_STEP_MAX_SECONDS is only for class math_compute");
+        }
+        for pair in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = pair.split_once('=').and_then(|(name, seconds)| {
+                let kind = MathKind::parse(name.trim())?;
+                let seconds = seconds.trim().parse::<u64>().ok()?;
+                (1..=86_400).contains(&seconds).then_some((kind, seconds))
+            });
+            let Some((kind, seconds)) = parsed else {
+                return err(format!(
+                    "POLIS_JOBS_MATH_STEP_MAX_SECONDS must be kind=seconds pairs (1..=86400) of {}",
+                    MathKind::names()
+                ));
+            };
+            if math_step_max
+                .insert(kind, Duration::from_secs(seconds))
+                .is_some()
+            {
+                return err("POLIS_JOBS_MATH_STEP_MAX_SECONDS names a kind twice");
+            }
+        }
+    }
     let stages: BTreeSet<String> = get("POLIS_JOBS_STAGES")
         .unwrap_or_else(|| worker_class.stages().join(","))
         .split(',')
@@ -363,6 +399,7 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         worker_class,
         stages,
         math_kinds,
+        math_step_max,
         embeddings_table,
         input_bundle_dsn,
         embeddings_reuse,
@@ -394,6 +431,14 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
 }
 
 impl Config {
+    /// The longest a math step of this kind may run.
+    pub fn math_step_max(&self, kind: MathKind) -> Duration {
+        self.math_step_max
+            .get(&kind)
+            .copied()
+            .unwrap_or(MATH_STEP_MAX_DEFAULT)
+    }
+
     /// The DSN with any password removed, for logs.
     pub fn redacted_dsn(&self) -> String {
         redact(&self.dsn)
@@ -730,6 +775,46 @@ mod tests {
             p.push(("POLIS_JOBS_STAGES", stages));
             assert!(with(&p).is_err(), "{stages}");
         }
+    }
+
+    #[test]
+    fn a_math_step_has_a_maximum_per_kind_and_only_the_math_class_names_one() {
+        let math = |max: Option<&'static str>| {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+            pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+            pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca,math_kmeans"));
+            if let Some(m) = max {
+                pairs.push(("POLIS_JOBS_MATH_STEP_MAX_SECONDS", m));
+            }
+            with(&pairs)
+        };
+        let Ok(Load::Ready(c)) = math(None) else {
+            panic!()
+        };
+        assert_eq!(c.math_step_max(MathKind::Pca), MATH_STEP_MAX_DEFAULT);
+        let Ok(Load::Ready(c)) = math(Some("math_pca=2, math_repness=600")) else {
+            panic!()
+        };
+        assert_eq!(c.math_step_max(MathKind::Pca), Duration::from_secs(2));
+        assert_eq!(c.math_step_max(MathKind::Repness), Duration::from_secs(600));
+        assert_eq!(c.math_step_max(MathKind::Kmeans), MATH_STEP_MAX_DEFAULT);
+        for bad in [
+            "math_pca",
+            "math_pca=0",
+            "math_pca=86401",
+            "math_pca=x",
+            "pca=5",
+            "math_pca=5,math_pca=6",
+        ] {
+            assert!(math(Some(bad)).is_err(), "{bad:?}");
+        }
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_MATH_STEP_MAX_SECONDS", "math_pca=5"));
+        assert!(
+            with(&pairs).is_err(),
+            "only the math class names a step maximum"
+        );
     }
 
     #[test]

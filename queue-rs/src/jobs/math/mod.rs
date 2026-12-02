@@ -15,9 +15,15 @@
 //! lease renewed by the existing heartbeat, then finish in one transaction
 //! (`store::finish`). A failed attempt ends through `pq_end_attempt`; once
 //! the queue reports the job dead, its chain is stopped with the reason and
-//! the chain's queued jobs are cancelled. The worker's database work is on
-//! its own connections, each transaction short and bounded, none held
-//! across a step.
+//! the chain's queued jobs are cancelled; a chain that ended is swept on
+//! every reap tick until none of its jobs is left queued, so a cancel that
+//! failed, or a process that died in between, is driven again from Postgres.
+//! A step runs on its own thread under its kind's maximum
+//! (`POLIS_JOBS_MATH_STEP_MAX_SECONDS`); past it the attempt ends as failed
+//! and the step is left behind. The worker's database work is on its own
+//! connections, each statement bounded by statement and lock timeouts (the
+//! math connection's for its whole session), no transaction held across a
+//! step; a connection the server ended is replaced, never a reason to stop.
 pub mod store;
 
 use super::{
@@ -34,10 +40,10 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use store::{ChainEnd, Finish, JobContext, Lease, Output};
+use store::{ChainEnd, ContextRefused, Finish, JobContext, Lease, Output};
 use uuid::Uuid;
 
 /// The kinds of math job, checked here: a new kind is a new variant, never a
@@ -126,7 +132,7 @@ pub trait Step: Send + Sync {
 
 /// The steps a worker can run, one per kind.
 #[derive(Default)]
-pub struct Steps(BTreeMap<MathKind, Box<dyn Step>>);
+pub struct Steps(BTreeMap<MathKind, Arc<dyn Step>>);
 
 impl Steps {
     pub fn new() -> Self {
@@ -134,7 +140,7 @@ impl Steps {
     }
 
     pub fn with(mut self, step: Box<dyn Step>) -> Self {
-        self.0.insert(step.kind(), step);
+        self.0.insert(step.kind(), Arc::from(step));
         self
     }
 
@@ -144,9 +150,54 @@ impl Steps {
         Self::new()
     }
 
-    fn get(&self, kind: MathKind) -> Option<&dyn Step> {
-        self.0.get(&kind).map(|s| s.as_ref())
+    fn get(&self, kind: MathKind) -> Option<Arc<dyn Step>> {
+        self.0.get(&kind).cloned()
     }
+}
+
+/// How a step's run on its own thread ended.
+enum StepRun {
+    Done(std::result::Result<Output, StepFailure>),
+    /// It ran past its kind's maximum and was left behind; whatever it
+    /// returns later is dropped.
+    TimedOut,
+}
+
+/// Runs a step on its own thread and waits at most `max` for it. A thread
+/// cannot be stopped from outside, so one that runs past `max` is left
+/// running and its answer is never read.
+fn run_step(step: Arc<dyn Step>, ctx: &JobContext, max: Duration) -> StepRun {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let job = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("math-step".into())
+        .spawn(move || {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(&job)))
+                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")));
+            let _ = tx.send(ran);
+        });
+    let Ok(handle) = spawned else {
+        return StepRun::Done(Err(StepFailure::retry("math_step_not_started")));
+    };
+    match rx.recv_timeout(max) {
+        Ok(ran) => {
+            let _ = handle.join();
+            StepRun::Done(ran)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => StepRun::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            StepRun::Done(Err(StepFailure::retry("math_step_panicked")))
+        }
+    }
+}
+
+/// The math worker's own connection: every statement on it, in a
+/// transaction or not, is bounded by the session's statement, lock and idle
+/// timeouts (`store::SESSION_OPTIONS`), checked on every connect.
+fn connect_math(connector: &Connector) -> Result<postgres::Client> {
+    let mut db = connector.connect_with_options(store::SESSION_OPTIONS)?;
+    store::check_session_bounds(&mut db)?;
+    Ok(db)
 }
 
 fn line(message: &str) {
@@ -182,10 +233,10 @@ pub enum Outcome {
     Succeeded,
     /// The attempt lost its lease; nothing was written.
     Fenced,
-    /// The queue refused the finish (its outcome); nothing was written.
-    Refused(String),
-    /// The step failed; the attempt ended and the queue put the job in this
-    /// state (`retry_wait`, `dead`, ...).
+    /// The attempt failed (its step failed or ran past its maximum, its
+    /// stored context was refused, or the queue refused its finish): nothing
+    /// was written, the attempt ended at once, and the queue put the job in
+    /// this state (`retry_wait`, `dead`, ...).
     Failed { code: String, state: String },
 }
 
@@ -201,6 +252,8 @@ pub struct Worker {
     steps: Steps,
     counters: Counters,
     reaper: Reaper,
+    /// Steps left running past their maximum by this process.
+    abandoned_steps: usize,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -227,9 +280,14 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         )));
     }
     let connector = Arc::new(Connector::new(cfg).map_err(|e| StartError::Config(e.to_string()))?);
-    let mut db = connector
-        .connect()
-        .map_err(|e| StartError::Unreachable(e.to_string()))?;
+    let mut db = connect_math(&connector).map_err(|e| {
+        let text = e.to_string();
+        if text.starts_with("math_session_unbounded") {
+            StartError::Config(text)
+        } else {
+            StartError::Unreachable(text)
+        }
+    })?;
     let contract = store::check_database(&mut db).map_err(|e| {
         let text = e.to_string();
         if text.starts_with("math_login_boundary") {
@@ -255,6 +313,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         steps,
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
+        abandoned_steps: 0,
         cfg: cfg.clone(),
     })
 }
@@ -268,11 +327,18 @@ impl Worker {
         &self.cfg.env
     }
 
-    /// The worker's own connection to the math tables, reconnected after a
-    /// connection error.
+    /// Steps this process left running past their maximum.
+    pub fn abandoned_steps(&self) -> usize {
+        self.abandoned_steps
+    }
+
+    /// The worker's own connection to the math tables. A connection the
+    /// server ended (an idle or idle-in-transaction timeout, a restart, a
+    /// failover) is found by a round trip before use and replaced, so it
+    /// costs no attempt and never stops the worker.
     fn db(&mut self) -> Result<&mut postgres::Client> {
-        if self.db.is_closed() {
-            self.db = self.connector.connect()?;
+        if self.db.is_closed() || self.db.is_valid(Duration::from_secs(5)).is_err() {
+            self.db = connect_math(&self.connector)?;
         }
         Ok(&mut self.db)
     }
@@ -379,6 +445,20 @@ impl Worker {
                     &StepFailure::permanent("math_admission_missing"),
                 );
             }
+            Err(e) if e.downcast_ref::<ContextRefused>().is_some() => {
+                let code = e
+                    .downcast_ref::<ContextRefused>()
+                    .map_or("math_context_refused", |r| r.0);
+                line(&format!("job {} context refused: {code}", lease.job_id));
+                let env = lease.env.clone();
+                let root = self
+                    .db()
+                    .and_then(|db| store::admission(db, &env, lease.job_id))
+                    .ok()
+                    .flatten()
+                    .map(|a| a.root_job_id);
+                return self.fail_in_chain(lease, root, &StepFailure::permanent(code));
+            }
             Err(e) => {
                 line(&format!("job {} context unreadable: {e}", lease.job_id));
                 return self.fail(lease, None, &StepFailure::retry("math_context_unreadable"));
@@ -401,10 +481,30 @@ impl Worker {
             self.cfg.lease_seconds,
             Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
         );
+        let max = self.cfg.math_step_max(ctx.kind);
         let ran = match self.steps.get(ctx.kind) {
-            Some(step) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(&ctx)))
-                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked"))),
-            None => Err(StepFailure::permanent("math_kind_without_step")),
+            Some(step) => run_step(step, &ctx, max),
+            None => StepRun::Done(Err(StepFailure::permanent("math_kind_without_step"))),
+        };
+        let ran = match ran {
+            StepRun::Done(ran) => ran,
+            StepRun::TimedOut => {
+                // Nothing the step returns later is read; its lease is no
+                // longer renewed, and the attempt ends now as failed.
+                heartbeat.stop();
+                self.abandoned_steps += 1;
+                line(&format!(
+                    "job {} step {} ran past its maximum of {}s; its attempt ends as failed",
+                    lease.job_id,
+                    ctx.kind.name(),
+                    max.as_secs()
+                ));
+                return self.fail(
+                    lease,
+                    Some(&ctx),
+                    &StepFailure::retry("math_step_timed_out"),
+                );
+            }
         };
         if heartbeat.fenced() {
             heartbeat.stop();
@@ -425,8 +525,18 @@ impl Worker {
                         Outcome::Fenced
                     }
                     Ok(Finish::Refused(o)) => {
-                        self.transition(lease, "running", "refused", Some(o.clone()));
-                        Outcome::Refused(o)
+                        // The attempt still holds its lease: end it now
+                        // rather than at the lease's end. A refusal is the
+                        // queue's answer to this output, so it ends for good.
+                        line(&format!(
+                            "job {} finish refused by the queue: {o}",
+                            lease.job_id
+                        ));
+                        return self.fail(
+                            lease,
+                            Some(&ctx),
+                            &StepFailure::permanent("math_finish_refused"),
+                        );
                     }
                     Err(e) => {
                         line(&format!("job {} finish failed: {e}", lease.job_id));
@@ -494,6 +604,16 @@ impl Worker {
         ctx: Option<&JobContext>,
         failure: &StepFailure,
     ) -> Result<Outcome> {
+        self.fail_in_chain(lease, ctx.map(|c| c.root_job_id), failure)
+    }
+
+    /// `fail`, given the job's chain root (if known) rather than its context.
+    fn fail_in_chain(
+        &mut self,
+        lease: &Lease,
+        root: Option<Uuid>,
+        failure: &StepFailure,
+    ) -> Result<Outcome> {
         let code = failure.checked_code();
         let mut args = lease.identity();
         args.extend([
@@ -513,14 +633,21 @@ impl Worker {
             .to_owned();
         Counters::bump(&self.counters.failed);
         self.transition(lease, "running", &state, Some(code.clone()));
-        if let Some(ctx) = ctx {
-            let (env, root) = (ctx.env.clone(), ctx.root_job_id);
-            if let Err(e) = store::record_failure(self.db()?, &env, root, &code) {
+        if let Some(root) = root {
+            let env = lease.env.clone();
+            let recorded = self
+                .db()
+                .and_then(|db| store::record_failure(db, &env, root, &code));
+            if let Err(e) = recorded {
                 line(&format!("chain {root} failure not recorded: {e}"));
             }
         }
-        if state == "dead" {
-            self.sweep_dead_chains()?;
+        if state == "dead"
+            && let Err(e) = self.sweep_dead_chains()
+        {
+            line(&format!(
+                "dead-chain sweep failed; the next reap tick sweeps again: {e}"
+            ));
         }
         Ok(Outcome::Failed { code, state })
     }
@@ -554,9 +681,13 @@ impl Worker {
     pub fn end_chain(&mut self, root: Uuid, end: ChainEnd, reason: &str) -> Result<bool> {
         let env = self.env().to_owned();
         let ended = store::end_chain(self.db()?, &env, root, end, reason)?;
+        // A cancel that fails here is not retried here: the ended-chain sweep
+        // of every reap tick finds the job again.
         let jobs = store::unstarted_jobs(self.db()?, &env, root)?;
         for job in jobs {
-            self.cancel(&env, job)?;
+            if let Err(e) = self.cancel(&env, job) {
+                line(&format!("job {job} of chain {root} not cancelled yet: {e}"));
+            }
         }
         if ended {
             line(&format!(
@@ -570,15 +701,37 @@ impl Worker {
         Ok(ended)
     }
 
+    /// Every job of an ended chain (stopped or superseded) still queued or
+    /// waiting to retry is cancelled, read from Postgres each time: so a
+    /// chain's end is completed even when a cancel failed or the process
+    /// that ended it stopped before its cancels. One cancel that fails is
+    /// logged and the sweep goes on. Returns how many it cancelled.
+    pub fn sweep_ended_chains(&mut self) -> Result<usize> {
+        let env = self.env().to_owned();
+        let jobs = store::ended_chains_with_unstarted_jobs(self.db()?, &env)?;
+        let mut cancelled = 0;
+        for (root, job) in jobs {
+            match self.cancel(&env, job) {
+                Ok(true) => cancelled += 1,
+                Ok(false) => {}
+                Err(e) => line(&format!(
+                    "job {job} of ended chain {root} not cancelled yet: {e}"
+                )),
+            }
+        }
+        Ok(cancelled)
+    }
+
     /// Cancels one job through the queue (`pq_cancel` with the job's current
-    /// management version), retrying a version that moved.
-    fn cancel(&mut self, env: &str, job: Uuid) -> Result<()> {
+    /// management version), retrying a version that moved. True when this
+    /// call cancelled it.
+    fn cancel(&mut self, env: &str, job: Uuid) -> Result<bool> {
         for _ in 0..4 {
             let view = self
                 .rpc
                 .committed("pd_job_view", &[json!(env), json!(job.to_string())])?;
             if scope::TERMINAL.contains(&view["state"].as_str().unwrap_or_default()) {
-                return Ok(());
+                return Ok(false);
             }
             let reply = self.rpc.committed(
                 "pq_cancel",
@@ -599,31 +752,42 @@ impl Worker {
                         &job.to_string(),
                         "cancelled",
                     );
-                    return Ok(());
+                    return Ok(true);
                 }
-                Some("terminal") => return Ok(()),
+                Some("terminal") => return Ok(false),
                 _ => continue,
             }
         }
         Err(anyhow!("math_cancel_contended {job}"))
     }
 
-    /// One reaper pass over class `math_compute`, then the dead-chain sweep.
+    /// One reaper pass over class `math_compute`, then the dead-chain sweep
+    /// and the ended-chain sweep. Each runs even when one before it failed
+    /// (its failure is logged); the reaper's count or error is returned.
     pub fn reap(&mut self) -> Result<usize> {
         let owner = self.owner.to_string();
-        let n = self.reaper.tick(
+        let reaped = self.reaper.tick(
             &mut self.rpc,
             WorkerClass::MathCompute.name(),
             &owner,
             &self.counters,
-        )?;
-        self.sweep_dead_chains()?;
-        Ok(n)
+        );
+        if let Err(e) = self.sweep_dead_chains() {
+            line(&format!("dead-chain sweep failed: {e}"));
+        }
+        if let Err(e) = self.sweep_ended_chains() {
+            line(&format!("ended-chain sweep failed: {e}"));
+        }
+        reaped
     }
 }
 
 pub const EXIT_CONFIG: i32 = 2;
 pub const EXIT_CONTRACT: i32 = 3;
+/// A step ran past its maximum and its thread could not be stopped: its
+/// attempt was ended, and the process exits so the thread ends with it; the
+/// supervisor starts a fresh worker.
+pub const EXIT_STEP_ABANDONED: i32 = 4;
 
 /// Runs the math mode until SIGTERM or SIGINT; returns the exit code.
 /// `steps` builds the worker's steps (again after a start that could not
@@ -671,7 +835,12 @@ pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
                 line(&format!("reap failed: {e}"));
             }
         }
-        match worker.pass() {
+        let passed = worker.pass();
+        if worker.abandoned_steps() > 0 {
+            line("a step was left running past its maximum; exiting so its thread ends");
+            return EXIT_STEP_ABANDONED;
+        }
+        match passed {
             Ok(Pass::Ran { .. }) => continue,
             Ok(Pass::Idle) => {}
             Err(e) => line(&format!("pass failed: {e}")),

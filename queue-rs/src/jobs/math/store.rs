@@ -38,6 +38,28 @@ pub const MANIFEST_SCHEMA: &str = "polis-jobs.output-manifest/1";
 const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
      SET LOCAL idle_in_transaction_session_timeout='30s'; SET LOCAL TimeZone='UTC'";
 
+/// The same bounds for the whole session of the math worker's own
+/// connection (the startup `options`), so a statement outside a transaction
+/// is bounded too: ending a chain, recording a failure, the sweeps' reads.
+pub const SESSION_OPTIONS: &str = "-c statement_timeout=30s -c lock_timeout=5s \
+     -c idle_in_transaction_session_timeout=30s -c TimeZone=UTC";
+
+/// Checks that a connection carries `SESSION_OPTIONS` (a connection pooler
+/// may drop startup options): the worker refuses a session without them.
+pub fn check_session_bounds(db: &mut Client) -> Result<()> {
+    let row = db.query_one(
+        "SELECT current_setting('statement_timeout'),current_setting('lock_timeout'),\
+         current_setting('idle_in_transaction_session_timeout')",
+        &[],
+    )?;
+    let got: (String, String, String) = (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+    ensure!(
+        got == ("30s".into(), "5s".into(), "30s".into()),
+        "math_session_unbounded: the session's statement, lock and idle timeouts are {got:?}"
+    );
+    Ok(())
+}
+
 fn is_lower_hex(s: &str) -> bool {
     s.bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -63,6 +85,20 @@ impl ChainKey {
         &self.0
     }
 }
+
+/// Why a claimed job's stored context cannot be run: its admission frame or
+/// manifest is missing, or they disagree with its admission row or chain.
+/// No later attempt can read anything else, so the attempt ends for good
+/// with this code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextRefused(pub &'static str);
+
+impl std::fmt::Display for ContextRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ContextRefused {}
 
 /// A source id names the input update a job was admitted for (1 to 256
 /// characters, as 000051 checks).
@@ -261,6 +297,29 @@ pub fn unstarted_jobs(c: &mut impl GenericClient, env: &str, root: Uuid) -> Resu
         .collect::<Result<_, _>>()?)
 }
 
+/// Jobs of ended chains (stopped or superseded) that the queue has not
+/// finished and that are not running, with their chain's root: what a chain's
+/// end cancels. Read on every sweep, so a cancel that failed, or a process
+/// that died after the chain's end committed and before its cancels, is
+/// driven again from Postgres. At most 500 a sweep.
+pub fn ended_chains_with_unstarted_jobs(
+    c: &mut impl GenericClient,
+    env: &str,
+) -> Result<Vec<(Uuid, Uuid)>> {
+    c.query(
+        "SELECT c.root_job_id, a.job_id FROM public.math_job_chains c \
+             JOIN public.math_job_admissions a ON a.env=c.env AND a.root_job_id=c.root_job_id \
+             JOIN public.polis_queue_jobs q ON q.env=a.env AND q.job_id=a.job_id \
+             WHERE c.env=$1 AND c.state<>'active' \
+             AND q.state NOT IN ('succeeded','dead','cancelled','running') \
+             ORDER BY c.root_job_id, a.created_at, a.job_id LIMIT 500",
+        &[&env],
+    )?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect::<Result<_>>()
+}
+
 /// Active chains with a dead job, and that job (the oldest dead one). Read
 /// from the queue's state, so a chain is stopped even if the worker that saw
 /// its job die stopped before it could record it.
@@ -362,6 +421,43 @@ pub struct AdmitRequest<'a> {
     /// makes. Stored by content; its SHA-256 is the queue run's input digest,
     /// and the run hands exactly these bytes to the step.
     pub manifest: &'a [u8],
+    /// The chain's newest job the manifest was built after (it names that
+    /// job and its output), or none when the manifest starts a new chain.
+    /// Admission refuses with `Admit::Stale` when the chain is not in that
+    /// state any more, and the caller builds its manifest again.
+    pub expected_previous: Option<Uuid>,
+}
+
+/// What an admission did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admit {
+    /// The job admitted now, or the one already admitted for the same chain
+    /// and source.
+    Admitted(Admitted),
+    /// The chain is not in the state the caller's manifest was built from:
+    /// its newest job is not `expected_previous`, or a chain exists where a
+    /// new one was expected, or none is active where a continuation was.
+    /// Nothing was written.
+    Stale(Stale),
+}
+
+impl Admit {
+    /// The admitted job, or none when the admission was stale.
+    pub fn admitted(self) -> Option<Admitted> {
+        match self {
+            Self::Admitted(a) => Some(a),
+            Self::Stale(_) => None,
+        }
+    }
+}
+
+/// The chain's state at a stale admission, for the caller to build from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stale {
+    /// The active chain's root, or none when no chain is active.
+    pub root_job_id: Option<Uuid>,
+    /// The active chain's newest job, or none when no chain is active.
+    pub tail_job_id: Option<Uuid>,
 }
 
 /// The admitted job: new, or the one already admitted for the same chain and
@@ -375,7 +471,7 @@ pub struct Admitted {
 }
 
 /// The admission frame each job carries beside its manifest: the job's kind,
-/// chain, source, order key and the manifest's digest. Stored in
+/// chain, source, order key, previous job and the manifest's digest. Stored in
 /// `math_job_inputs` and named by the queue run's config digest, so a claimed
 /// job's order key is read back from Postgres and checked against its
 /// admission row.
@@ -387,6 +483,9 @@ pub struct AdmissionFrame {
     pub chain_key: String,
     pub source_id: String,
     pub order_key: i64,
+    /// The job before this one in its chain, as admission bound it (none for
+    /// a root); checked against the admission row when the job runs.
+    pub previous_job_id: Option<String>,
     pub manifest_sha256: String,
 }
 
@@ -398,6 +497,7 @@ impl AdmissionFrame {
             chain_key: req.chain_key.as_str().into(),
             source_id: req.source_id.into(),
             order_key: req.order_key,
+            previous_job_id: req.expected_previous.map(|u| u.to_string()),
             manifest_sha256: sha256_hex(req.manifest),
         }
     }
@@ -433,12 +533,20 @@ fn is_unique_violation(e: &anyhow::Error) -> bool {
 /// job is a new chain's root, and the admission row naming the chain's newest
 /// job as its previous.
 ///
+/// The admission binds what the caller's manifest was built from: the job's
+/// previous is `expected_previous` exactly (or the job is a new chain's root
+/// when that is none). When the chain has moved on (another job admitted
+/// after the expected one, the chain ended, or a chain started where a root
+/// was expected) the answer is `Admit::Stale` with what the chain is now,
+/// nothing is written, and the caller builds its manifest again.
+///
 /// Two callers admitting the same (chain, source) make one job: 000051's
 /// unique keys refuse the second insert, its transaction rolls back (the
 /// queue's admission with it), and it reads and returns the first one's job
-/// with `new: false`. Two callers admitting different sources to one chain
-/// are ordered the same way, one after the other.
-pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admitted> {
+/// with `new: false`. Two callers admitting different sources after the same
+/// job are ordered by the same keys: the first is admitted, the second reads
+/// again and is stale.
+pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit> {
     check_source_id(req.source_id)?;
     check_code_digest(req.code_digest)?;
     ensure!((0..=2).contains(&req.priority), "math_priority");
@@ -453,6 +561,10 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
             .start()?;
         tx.batch_execute(BOUNDS)?;
         match admit_once(&mut tx, env, req, &frame_bytes, &frame_value) {
+            Ok(Admit::Stale(stale)) => {
+                tx.rollback()?;
+                return Ok(Admit::Stale(stale));
+            }
             Ok(admitted) => {
                 tx.commit()?;
                 return Ok(admitted);
@@ -475,16 +587,16 @@ fn admit_once(
     req: &AdmitRequest<'_>,
     frame_bytes: &[u8],
     frame_value: &Value,
-) -> Result<Admitted> {
+) -> Result<Admit> {
     let (root, previous) = match active_chain(tx, env, req.zid, req.kind, req.chain_key)? {
         Some(chain) => {
             if let Some(a) = admission_for_source(tx, env, chain.root_job_id, req.source_id)? {
-                return Ok(Admitted {
+                return Ok(Admit::Admitted(Admitted {
                     job_id: a.job_id,
                     root_job_id: a.root_job_id,
                     previous_job_id: a.previous_job_id,
                     new: false,
-                });
+                }));
             }
             // Hold the chain record (FOR SHARE) until this transaction ends,
             // and admit into it only if it is still active: a supersede or a
@@ -500,7 +612,19 @@ fn admit_once(
             }
             let tail = chain_tail(tx, env, chain.root_job_id)?
                 .ok_or_else(|| anyhow!("math_chain_without_root"))?;
+            if req.expected_previous != Some(tail) {
+                return Ok(Admit::Stale(Stale {
+                    root_job_id: Some(chain.root_job_id),
+                    tail_job_id: Some(tail),
+                }));
+            }
             (Some(chain.root_job_id), Some(tail))
+        }
+        None if req.expected_previous.is_some() => {
+            return Ok(Admit::Stale(Stale {
+                root_job_id: None,
+                tail_job_id: None,
+            }));
         }
         None => (None, None),
     };
@@ -549,12 +673,12 @@ fn admit_once(
          VALUES($1,$2,$3,$4,$5,$6)",
         &[&env, &job, &req.zid, &root, &req.source_id, &previous],
     )?;
-    Ok(Admitted {
+    Ok(Admit::Admitted(Admitted {
         job_id: job,
         root_job_id: root,
         previous_job_id: previous,
         new: true,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------- inputs
@@ -728,8 +852,10 @@ pub struct JobContext {
 }
 
 /// Reads a claimed job's admission, chain, admission frame and manifest, in one
-/// read-only transaction, and checks that they agree. `None` when the job
-/// has no admission or chain (it was not admitted as a math job).
+/// read-only transaction, and checks that they agree, the previous job
+/// included. `None` when the job has no admission or chain (it was not
+/// admitted as a math job); a `ContextRefused` error when the stored frame
+/// or manifest is missing or disagrees.
 pub fn job_context(db: &mut Client, lease: &Lease) -> Result<Option<JobContext>> {
     let mut tx = db
         .build_transaction()
@@ -745,20 +871,22 @@ pub fn job_context(db: &mut Client, lease: &Lease) -> Result<Option<JobContext>>
         return Ok(None);
     };
     let frame = input(&mut tx, env, a.zid, &lease.config_sha256)?
-        .ok_or_else(|| anyhow!("math_admission_frame_missing"))?;
+        .ok_or(ContextRefused("math_admission_frame_missing"))?;
     let manifest = input(&mut tx, env, a.zid, &lease.input_sha256)?
-        .ok_or_else(|| anyhow!("math_admission_manifest_missing"))?;
+        .ok_or(ContextRefused("math_admission_manifest_missing"))?;
     tx.commit()?;
-    let frame: AdmissionFrame = serde_json::from_slice(&frame)?;
-    ensure!(
-        frame.schema == ADMISSION_SCHEMA
-            && frame.kind == c.kind.name()
-            && frame.chain_key == c.chain_key.as_str()
-            && frame.source_id == a.source_id
-            && frame.manifest_sha256 == lease.input_sha256
-            && sha256_hex(&manifest) == lease.input_sha256,
-        "math_admission_frame_mismatch"
-    );
+    let frame: AdmissionFrame = serde_json::from_slice(&frame)
+        .map_err(|_| ContextRefused("math_admission_frame_unreadable"))?;
+    if !(frame.schema == ADMISSION_SCHEMA
+        && frame.kind == c.kind.name()
+        && frame.chain_key == c.chain_key.as_str()
+        && frame.source_id == a.source_id
+        && frame.previous_job_id == a.previous_job_id.map(|u| u.to_string())
+        && frame.manifest_sha256 == lease.input_sha256
+        && sha256_hex(&manifest) == lease.input_sha256)
+    {
+        return Err(ContextRefused("math_admission_frame_mismatch").into());
+    }
     Ok(Some(JobContext {
         env: env.to_owned(),
         job_id: a.job_id,
