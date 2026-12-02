@@ -53,6 +53,13 @@ describe('enableNarrativeBox off', () => {
   test('is the same template as an explicit false', () => {
     expect(synth({ enableNarrativeBox: 'false' })).toEqual(off);
   });
+
+  test('turning it on only adds: every existing resource is unchanged', () => {
+    const on = synth({ enableNarrativeBox: true, narrativeBoxImageDigest: DIGEST }).Resources;
+    for (const [id, resource] of Object.entries(off.Resources)) expect([id, on[id]]).toEqual([id, resource]);
+    const added = Object.keys(on).filter((id) => !(id in off.Resources));
+    expect(added.every((id) => id.startsWith('NarrativeBox'))).toBe(true);
+  });
 });
 
 describe('enableNarrativeBox on', () => {

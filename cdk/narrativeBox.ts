@@ -251,7 +251,17 @@ export class NarrativeBox extends Construct {
       description: 'Narrative box: no inbound, egress only',
       allowAllOutbound: true,
     });
-    props.database.connections.allowFrom(securityGroup, ec2.Port.tcp(5432), 'Narrative box (its own login)');
+    // The rule is this construct's own resource, not one under the database's
+    // security group: the existing groups depend on the database, and a rule
+    // there would add to every one of their DependsOn lists.
+    new ec2.CfnSecurityGroupIngress(this, 'DatabaseIngress', {
+      groupId: props.database.connections.securityGroups[0].securityGroupId,
+      sourceSecurityGroupId: securityGroup.securityGroupId,
+      ipProtocol: 'tcp',
+      fromPort: 5432,
+      toPort: 5432,
+      description: 'Narrative box (its own login)',
+    });
     this.launchTemplate = new ec2.LaunchTemplate(this, 'LaunchTemplate', {
       launchTemplateName: NARRATIVE_BOX_NAME,
       versionDescription: 'Narrative box: the narrative worker only',
