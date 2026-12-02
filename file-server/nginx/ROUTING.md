@@ -113,13 +113,12 @@ routes (votes, comments and the next comment: `votesRead`, `comments`,
 `nextComment`, `postVotes`, `postComments`) counts against one rate zone
 for the box, `polis_api_others` (`rust-api/others-rate.conf.template`): 100
 requests a second for all of them together, and 100 more at once (`burst=100
-nodelay` in each of their locations). The six routes that build a whole
-export or walk a Delphi run's history (`reportExportPg`, `treeviteCsv`,
-`myInvitesCsv`, `xidReport`, `delphiRun`, `delphiResult`) also count
-against a tighter zone, `polis_api_heavy`: 2 a second and 4 more at once.
-Each key is a constant, so a zone has one state whoever asks.
+nodelay` in each of their locations). The key is a constant, so the zone
+has one state whoever asks. The bound counts requests, not CPU: a route
+whose request can cost much more than the others (an export of a large
+conversation) is bounded only by the same count.
 
-A request over a bound reaches neither polis-api nor Node: nginx answers it
+A request over the bound reaches neither polis-api nor Node: nginx answers it
 503 with `Retry-After: 1`, `Cache-Control: no-store` and
 `{"status":"error","message":"polis_err_busy"}` (`@polis_api_busy`,
 `rust-api/others-busy.conf.template`); the topic map answers its own busy body
@@ -130,7 +129,7 @@ before proxying (the 418 hand-over) is not counted: the limit runs after it.
 Refusals are logged at `info`, below the error log's level, whose lines name
 the peer address.
 
-The participation routes' locations carry no limit, and the zones and the
+The participation routes' locations carry no limit, and the zone and the
 busy location are rendered only when at least one bounded route is selected,
 so a selection of participation routes or shadows alone renders exactly as
 before. Production traffic is far below the bound (the whole site is a few
