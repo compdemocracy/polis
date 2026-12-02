@@ -46,7 +46,14 @@
 //! (`Admitted::reseeded`) and binds the class in the new job's manifest
 //! (`Manifest::reseed`); the PCA and k-means steps write it in their facts
 //! (`"reseed"`), and the k-means chain started at the same update binds it
-//! too, from the PCA result's facts.
+//! too, from the PCA result's facts. The new chain's first PCA job also
+//! binds the superseded chain's newest PCA job and its output digest
+//! (`Manifest::pca_start`, the result the order check just read): its power
+//! iteration starts from that result's components, as Python's own restart
+//! starts from the components of the document it restored (and, after a
+//! parting, from its warm ones, which are the same), while the seed still
+//! gives the rows and every other part of the state. A chain's very first
+//! job binds none and starts from the seed's components.
 //!
 //! The class ([`Reseed`]): "rebuilt" when the list lost a participant, or
 //! when it is exactly the order a rebuild from the whole history gives (the
@@ -176,6 +183,12 @@ pub struct Manifest {
     /// written before it existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reseed: Option<Reseed>,
+    /// A PCA chain's first job seeded again: the superseded chain's newest
+    /// PCA job, whose stored components start this job's power iteration
+    /// (the seed still gives the rows and the rest). Absent otherwise (and
+    /// in every manifest written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pca_start: Option<JobRef>,
 }
 
 /// The class of a chain seeded again (see the module's notes).
@@ -225,6 +238,10 @@ impl Manifest {
         ensure!(
             m.reseed.is_none() || m.seed.is_some(),
             "math_manifest_reseed_without_seed"
+        );
+        ensure!(
+            m.pca_start.is_none() || (m.reseed.is_some() && m.kind == MathKind::Pca.name()),
+            "math_manifest_pca_start_without_reseed"
         );
         Ok(m)
     }
@@ -662,6 +679,7 @@ fn admit_pca(
         // from this update's seed, in the same transaction.
         let mut start = start.clone();
         let mut reseeded = None;
+        let mut pca_start = None;
         if let Start::After(p) = &start {
             let rows = match carried_rows(&mut tx, &settings.env, p)? {
                 Carried::Rows(rows) => Some(rows),
@@ -719,6 +737,9 @@ fn admit_pca(
                     class,
                     reason,
                 });
+                // The result `carried_rows` read and checked against its
+                // digest: the new chain's PCA iteration starts from it.
+                pca_start = previous_ref(&start).map(|(r, _)| r);
                 start = Start::Root;
             }
         }
@@ -752,6 +773,7 @@ fn admit_pca(
             skipped_updates: skipped,
             storage_agree: StorageConvention::CURRENT.agree,
             reseed: reseeded.as_ref().map(|r| r.class),
+            pca_start,
         };
         let body = manifest.bytes()?;
         let source_id = capture.source_id();
@@ -916,6 +938,7 @@ fn admit_downstream(
                 (MathKind::Kmeans, Start::Root) => upstream_reseed,
                 _ => None,
             },
+            pca_start: None,
         };
         let body = manifest.bytes()?;
         let inputs: Vec<&[u8]> = seed.iter().map(Vec::as_slice).collect();
@@ -1179,6 +1202,7 @@ mod tests {
             skipped_updates: 0,
             storage_agree: StorageConvention::CURRENT.agree,
             reseed: None,
+            pca_start: None,
         }
     }
 
@@ -1210,6 +1234,26 @@ mod tests {
         assert!(Manifest::parse(&later.bytes().unwrap()).is_err());
         assert_eq!(Reseed::parse("parted"), Some(Reseed::Parted));
         assert_eq!(Reseed::parse("other"), None);
+    }
+
+    #[test]
+    fn a_pca_start_is_bound_only_with_a_reseed_on_a_pca_job() {
+        let start = manifest(false).previous;
+        // Absent, the bytes are those of a manifest written before it.
+        assert!(!String::from_utf8_lossy(&manifest(true).bytes().unwrap()).contains("pca_start"));
+        let mut first = manifest(true);
+        first.reseed = Some(Reseed::Rebuilt);
+        first.pca_start = start.clone();
+        let bytes = first.bytes().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""pca_start":{"#));
+        assert_eq!(Manifest::parse(&bytes).unwrap(), first);
+        // Without a re-seed's class, or on another kind: refused.
+        let mut plain = manifest(true);
+        plain.pca_start = start.clone();
+        assert!(Manifest::parse(&plain.bytes().unwrap()).is_err());
+        let mut kmeans = first.clone();
+        kmeans.kind = MathKind::Kmeans.name().into();
+        assert!(Manifest::parse(&kmeans.bytes().unwrap()).is_err());
     }
 
     #[test]
