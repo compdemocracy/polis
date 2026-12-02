@@ -110,6 +110,9 @@ mod report_export;
 mod reports_read;
 mod robots;
 mod route;
+// Dormant: called by nothing yet (the vote shadow's comparison will be first).
+#[allow(dead_code)]
+mod routing_weights;
 mod shadow;
 mod shutdown;
 mod startup_routes;
