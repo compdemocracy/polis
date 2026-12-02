@@ -188,10 +188,7 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
     assert_eq!(first.in_conv().len(), 2);
     assert_eq!(
         first.field("pca"),
-        Some(
-            &json!({"center": [0.25, 0.5], "comps": [[1.0, 0.0], [0.0, 1.0]],
-                     "comment-extremity": [0.0]})
-        )
+        Some(&json!({"center": [0.25, 0.5], "comps": [[1.0, 0.0], [0.0, 1.0]]}))
     );
     for name in [
         "tids",
@@ -202,12 +199,11 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
         "repness",
         "consensus",
         "comment-priorities",
-        "group-votes",
     ] {
         assert_eq!(first.field(name), Some(&document(1)[name]), "{name}");
     }
     // Fields not named are not read.
-    assert!(first.field("mod-in").is_none());
+    assert!(first.field("group-votes").is_none());
     assert!(
         String::from_utf8(first.canonical_bytes())
             .unwrap()
