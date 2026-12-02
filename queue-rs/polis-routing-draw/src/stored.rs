@@ -476,6 +476,39 @@ const CHARGE_FIXED: u64 = 1024;
 /// A source id's text at its longest.
 const SOURCE_ID_BYTES: u64 = MAX_SOURCE_TEXT as u64;
 
+/// What any plan is charged before its body: as `StoredPlan::charged_bytes`.
+const PLAN_BASE_CHARGE: u64 =
+    2 * size_of::<usize>() as u64 + size_of::<StoredPlan>() as u64 + SOURCE_ID_BYTES + CHARGE_FIXED;
+/// One stored map entry's charge, as `StoredPlan::charged_bytes`.
+const MAP_ENTRY_CHARGE: u64 =
+    3 * (size_of::<CommentId>() + size_of::<StoredWeight>()) as u64 + 2 * size_of::<usize>() as u64;
+const MAX_CANDIDATES: u64 = MAX_PLAN_CANDIDATES as u64;
+/// A stored map at its largest: the plan as charged, and the entries the
+/// read collects before they become the map.
+const MAP_READ_PEAK: u64 = PLAN_BASE_CHARGE
+    + SOURCE_ID_BYTES
+    + MAP_ENTRY_CHARGE * (12 + MAX_CANDIDATES)
+    + MAX_CANDIDATES * size_of::<(CommentId, StoredWeight)>() as u64;
+/// A floor at its largest: the plan as charged (scored comments, the
+/// unscored and excluded together, the meta ids), and the scored ids the
+/// read lists while it checks the sets are disjoint.
+const FLOOR_READ_PEAK: u64 = PLAN_BASE_CHARGE
+    + 4 * SOURCE_ID_BYTES
+    + MAX_CANDIDATES * size_of::<(CommentId, f64)>() as u64
+    + 3 * MAX_CANDIDATES * size_of::<CommentId>() as u64;
+
+/// An upper bound, in bytes, on the heap one `StoredPlan::read` takes at its
+/// peak, for any bytes it is given: the larger of the two variants with a
+/// body at its largest, what it holds and what it holds only while it reads,
+/// twice over for the allocator's rounding and the rule text's parse. A
+/// loader reserves it before it reads a row, so the plan being read is
+/// charged before it is held; a test measures the peak against it.
+pub const MAX_READ_PEAK_BYTES: u64 = 2 * if MAP_READ_PEAK > FLOOR_READ_PEAK {
+    MAP_READ_PEAK
+} else {
+    FLOOR_READ_PEAK
+};
+
 impl StoredPlan {
     /// Validates the bytes and holds the plan. Refused, never repaired:
     /// any format name but `STORED_FORMAT`, a rule text that is not one of

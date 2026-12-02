@@ -13,7 +13,8 @@ use polis_routing_draw::cache::{
     RETRY_BASE_NS, RETRY_CAP_NS, Refused, SLOT_OVERHEAD, StatedUpdate, WeightsKey, retry_delay_ns,
 };
 use polis_routing_draw::chain::{
-    ChainKey, ChainState, NOTIFY_SCHEMA, Notice, chain_identity, hex, routing_chain_key,
+    ChainKey, ChainState, MAX_NOTIFY_PAYLOAD, NOTIFY_SCHEMA, Notice, chain_identity, hex,
+    routing_chain_key,
 };
 use polis_routing_draw::{ParamSet, STORED_FORMAT, StoredPlan, rule_text_digest};
 use sha2::{Digest, Sha256};
@@ -344,7 +345,7 @@ fn the_notice_round_trips_and_refuses_anything_else() {
         zid: 12,
         chain_key: key(12).chain_key,
     };
-    let p = n.payload();
+    let p = n.payload().unwrap();
     assert!(p.len() < 200, "{p}");
     assert!(p.contains(NOTIFY_SCHEMA));
     assert_eq!(Notice::parse(&p), Some(n.clone()));
@@ -360,4 +361,132 @@ fn the_notice_round_trips_and_refuses_anything_else() {
     ] {
         assert_eq!(Notice::parse(bad), None, "{bad}");
     }
+}
+
+/// The same result read again after its chain was stopped (or superseded)
+/// replaces the held one, so the chain state held is as of the newest read;
+/// read again with the same state, it is unchanged.
+#[test]
+fn a_reread_updates_the_chain_state_of_the_same_result() {
+    let k = key(8);
+    let mut c = cache(&[k]);
+    assert!(matches!(
+        install(&mut c, held(k, 1, 1, 5, ChainState::Active)),
+        Installed::Held { replaced: false }
+    ));
+    let state = |c: &PlanCache<Handle>| match c.lookup(&k) {
+        Lookup::Hit(h) => Some(h.held().update().chain_state),
+        Lookup::Miss(_) => None,
+    };
+    assert_eq!(state(&c), Some(ChainState::Active));
+    assert!(matches!(
+        install(&mut c, held(k, 1, 1, 5, ChainState::Stopped)),
+        Installed::Held { replaced: true }
+    ));
+    assert_eq!(state(&c), Some(ChainState::Stopped));
+    assert_eq!(c.retired_len(), 1);
+    match install(&mut c, held(k, 1, 1, 5, ChainState::Stopped)) {
+        Installed::Refused {
+            reservation,
+            reason,
+            ..
+        } => {
+            assert_eq!(reason, Refused::Unchanged);
+            c.release(reservation);
+        }
+        Installed::Held { .. } => panic!("the same result and state was held again"),
+    }
+    assert_eq!(state(&c), Some(ChainState::Stopped));
+    // The replaced plan's charge comes back once it is reclaimed.
+    let one = c.reclaim_one().unwrap();
+    c.credit(one.destroy());
+    assert_eq!(c.retired_len(), 0);
+    assert!(matches!(
+        install(&mut c, held(k, 1, 1, 5, ChainState::Superseded)),
+        Installed::Held { replaced: true }
+    ));
+    assert_eq!(state(&c), Some(ChainState::Superseded));
+}
+
+/// The chain key's vectors, pinned as literal hex. They were computed
+/// outside this crate (a JSON writer with sorted keys, no whitespace and no
+/// ASCII escaping, then SHA-256), so a change to the identity, its
+/// escaping or its schema shows here first. Any other program that names a
+/// routing-weights chain calls `routing_chain_key` and can pin the same
+/// vectors.
+#[test]
+fn the_chain_key_vectors_are_pinned() {
+    let cases: [(i32, &str, u8, &str); 6] = [
+        (
+            0,
+            "prod",
+            0x00,
+            "5b8462dcbc9761ed6828c6da580b8fc4cb8fe0aa0eb0898bafbf96f8df8af2ea",
+        ),
+        (
+            -1,
+            "prod",
+            0xab,
+            "60a51162f9043360860b7d4c6c44c1a8e157ca6d96baae6b85be262f4e39a253",
+        ),
+        (
+            i32::MAX,
+            "prod",
+            0xff,
+            "250ccaac7f8151fc2d90a13a937744b94595b77df12201fbb84fba1aadfe3504",
+        ),
+        (
+            42,
+            "a\"b\\c",
+            0xab,
+            "aea08ad59dbf5b50c763c09d1c49004e5d46cbba38faa469d79ad363b950c57e",
+        ),
+        (
+            42,
+            "ctl\u{1}\n\t\u{1f}",
+            0xab,
+            "268853c95c5cdec60e26e0dd811e519ecf51dc4d4cff4e56b53897ef82e6553c",
+        ),
+        (
+            42,
+            "\u{fc}n\u{ef}-\u{6e2c}",
+            0xab,
+            "ca96f9c47f9ed4fe02d473a926b79fa93322f410b43ed87cbf418dd6ddb9b91e",
+        ),
+    ];
+    for (zid, math_env, digest_byte, want) in cases {
+        assert_eq!(
+            routing_chain_key(zid, math_env, &[digest_byte; 32]).to_hex(),
+            want,
+            "{zid} {math_env:?}"
+        );
+    }
+    let escaped = format!("ctl{}u0001", '\\');
+    assert!(chain_identity(42, "ctl\u{1}", &[0; 32]).contains(&escaped));
+}
+
+/// A notice whose payload no loader would read is never made: the payload
+/// is refused where it is made, at the reader's limit exactly.
+#[test]
+fn a_notice_too_long_to_read_is_never_made() {
+    let notice = |env: String| Notice {
+        env,
+        zid: i32::MIN,
+        chain_key: key(1).chain_key,
+    };
+    let base = notice(String::new()).payload().unwrap().len();
+    let fits = notice("e".repeat(MAX_NOTIFY_PAYLOAD - base));
+    let p = fits.payload().unwrap();
+    assert_eq!(p.len(), MAX_NOTIFY_PAYLOAD);
+    assert_eq!(Notice::parse(&p), Some(fits));
+    assert_eq!(
+        notice("e".repeat(MAX_NOTIFY_PAYLOAD - base + 1)).payload(),
+        None
+    );
+    // Escapes count: a control character is written as six bytes.
+    let escaped = notice("\u{1}".repeat((MAX_NOTIFY_PAYLOAD - base) / 6 + 1));
+    assert_eq!(escaped.payload(), None);
+    assert_eq!(notice("x".repeat(600)).payload(), None);
+    // An ordinary environment name is far inside the limit.
+    assert!(notice("prod".into()).payload().unwrap().len() < 200);
 }

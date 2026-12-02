@@ -203,7 +203,8 @@ pub enum Lookup<H> {
 pub enum Refused {
     /// The plan's chain is not configured.
     NotConfigured,
-    /// The same result (the same job) is already held.
+    /// The same result (the same job) is already held, with the same chain
+    /// state.
     Unchanged,
     /// A result of the same chain root with an order key at least as new is
     /// held: an older update never replaces a newer one.
@@ -385,8 +386,11 @@ impl<H: PlanHandle> PlanCache<H> {
 
     /// Holds `handle`'s plan for its chain, charged the plan's charge from
     /// `reservation` (the rest goes back to the budget). A held plan of the
-    /// same chain is replaced unless it is the same result, or the same
-    /// chain root at an order key at least as new; a different root
+    /// same chain is replaced unless it is the same result read with the
+    /// same chain state, or the same chain root at an order key at least as
+    /// new. The same result read with another chain state (its chain was
+    /// stopped or superseded since the first read) replaces the held one, so
+    /// the state held is always as of the newest read; a different root
     /// replaces it whatever its order key, because the read that found it
     /// chose it (the active chain first, so a chain that started again after
     /// its math update went backwards is served). The replaced plan is
@@ -415,9 +419,10 @@ impl<H: PlanHandle> PlanCache<H> {
                 let old = old.handle.held().update();
                 let new = held.update();
                 if old.job_id == new.job_id {
-                    return refuse(handle, reservation, Refused::Unchanged);
-                }
-                if old.root_job_id == new.root_job_id && new.order_key <= old.order_key {
+                    if old.chain_state == new.chain_state {
+                        return refuse(handle, reservation, Refused::Unchanged);
+                    }
+                } else if old.root_job_id == new.root_job_id && new.order_key <= old.order_key {
                     return refuse(handle, reservation, Refused::Older);
                 }
                 true

@@ -123,6 +123,11 @@ pub fn chain_identity(zid: i32, math_env: &str, rule_digest: &[u8; 32]) -> Strin
 }
 
 /// A routing-weights chain's key: the SHA-256 of `chain_identity`.
+///
+/// The one definition. The job that writes a chain's results names the
+/// chain with this function, and the loader that reads them names it with
+/// this function; neither keeps a copy of its own, so the two can never name
+/// one chain differently. Its vectors are pinned in this crate's tests.
 pub fn routing_chain_key(zid: i32, math_env: &str, rule_digest: &[u8; 32]) -> ChainKey {
     ChainKey(Sha256::digest(chain_identity(zid, math_env, rule_digest).as_bytes()).into())
 }
@@ -178,16 +183,19 @@ pub struct Notice {
 
 impl Notice {
     /// The payload the job sends: one JSON object, its fields in a fixed
-    /// order, under `MAX_NOTIFY_PAYLOAD` bytes for any environment name of
-    /// up to 128 bytes.
-    pub fn payload(&self) -> String {
+    /// order. `None` when it would be longer than `MAX_NOTIFY_PAYLOAD`
+    /// (an environment name too long, or written with many escapes), so a
+    /// payload no loader would read is never made: the sender refuses it
+    /// where it is made, instead of the reader dropping it silently.
+    pub fn payload(&self) -> Option<String> {
         let p = Payload {
             schema_version: NOTIFY_SCHEMA.to_owned(),
             env: self.env.clone(),
             zid: self.zid,
             chain_key: self.chain_key.to_hex(),
         };
-        serde_json::to_string(&p).unwrap_or_default()
+        let text = serde_json::to_string(&p).ok()?;
+        (text.len() <= MAX_NOTIFY_PAYLOAD).then_some(text)
     }
 
     /// Reads a payload. `None` for anything that is not exactly a notice of
