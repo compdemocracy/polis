@@ -12,15 +12,24 @@
 //! `votes`); the one conversion into the matrix's number is
 //! `VoteChoice::semantic_value` in that file.
 //!
+//! What one update hands the next is also kept, by whoever runs the steps,
+//! in the stored form of [`state`] (versioned, deterministic bytes, every
+//! float exact); a chain's first update starts from the Python engine's
+//! stored document through [`seed`], which puts its geometry back on the
+//! engine's axis through the one axis function in [`axis`].
+//!
 //! Nothing calls this crate yet.
 
+pub mod axis;
 pub mod fold;
 pub mod kmeans;
 pub mod order;
 pub mod pca;
 pub mod repness;
+pub mod seed;
 pub mod silhouette;
 pub mod smoother;
+pub mod state;
 
 /// polis-contracts' vote module, the one place the vote signs are stated,
 /// compiled in by path as polis-api does (polis-contracts is a member of the
@@ -30,6 +39,8 @@ pub mod smoother;
 pub mod votes;
 
 pub use fold::{Matrix, Order, Vote, fold};
+pub use seed::{Seed, seed_from_document};
+pub use state::PcaOutput;
 pub use votes::VoteChoice;
 
 /// A participant's number in one conversation (`participants.pid`).
