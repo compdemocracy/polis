@@ -1060,6 +1060,12 @@ services:
       # The process mints nothing: it verifies with the public key alone.
       - JWT_PRIVATE_KEY=
       - JWT_PRIVATE_KEY_PATH=
+      # No account signing keys, whatever the env file holds: this service has
+      # no mount, and its read lanes would stop at startup on a path they cannot
+      # read. Copies that carry an account's token are not resolved here, as
+      # before any keys reached polis-api; the deploy mounts the keys into the
+      # main polis-api alone (scripts/after_install.sh).
+      - POLIS_API_READ_JWKS_FILE=
       # The same database transport as polis-api; it must verify TLS.
       - POLIS_API_DATABASE_URL=${POLIS_API_DATABASE_URL:-}
       - POLIS_API_DB_TRANSPORT=${POLIS_API_DB_TRANSPORT:-tls}
