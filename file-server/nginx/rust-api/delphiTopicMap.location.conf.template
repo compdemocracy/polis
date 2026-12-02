@@ -30,12 +30,16 @@
 # only the internal hand-over to that location, never sent; polis-api never
 # answers this route with 429. A request handed to Node above (not GET or
 # HEAD, or with a body) is not counted: the limit runs after that hand-over.
+# The route also counts against the bound that every Rust route but votes,
+# comments and the next comment shares (polis_api_others, 100 a second and
+# 100 more at once); a request over either bound gets the same 503.
 location = /api/v3/delphi/topicMap {
     error_page 418 = @polis_node_api;
     if ($polis_api_plain = 0) {
         return 418;
     }
     limit_req zone=polis_topic_map burst=200 nodelay;
+    limit_req zone=polis_api_others burst=100 nodelay;
     limit_req_status 429;
     limit_req_log_level info;
     error_page 429 = @polis_topic_map_over_bound;

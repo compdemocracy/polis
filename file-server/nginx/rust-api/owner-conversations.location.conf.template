@@ -3,6 +3,12 @@ location = /api/v3/owner/conversations {
     if ($polis_api_plain = 0) {
         return 405;
     }
+    # The shared bound on every Rust route but votes, comments and the next
+    # comment (zone polis_api_others, in upstreams.conf): a request over it
+    # never reaches polis-api; nginx answers it 503, and a 503 goes where this
+    # location sends one.
+    limit_req zone=polis_api_others burst=100 nodelay;
+    limit_req_log_level info;
     proxy_pass http://$polis_api_target;
     proxy_intercept_errors off;
     proxy_set_header X-Forwarded-Proto $scheme;
