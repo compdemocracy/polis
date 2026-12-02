@@ -56,7 +56,7 @@ scalar() { psql_su -d "$1" -At -c "$2"; }
 # release.txt except the three observation-only entries (never executed).
 psql_su -d postgres -c "CREATE DATABASE m50" >/dev/null
 while read -r f; do
-  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000051_*|000052_*) continue;; esac
+  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000051_*|000052_*|000054_*) continue;; esac
   psql_su -d m50 -f - < "$HERE/$f" >/dev/null 2>&1 || { psql_su -d m50 -f - < "$HERE/$f" 2>&1 | tail -5; fail "chain file $f"; }
 done < "$HERE/release.txt"
 echo "chain applied through 000050"

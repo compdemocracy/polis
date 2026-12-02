@@ -201,7 +201,17 @@ impl Rpc {
 
     /// Call one `/2` RPC. Arguments are JSON values bound by `signature_v2`.
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Completion> {
-        let casts = signature_v2(name)?;
+        self.call_typed(name, signature_v2(name)?, args)
+    }
+
+    /// `call` with an explicit argument list, for an overload whose name
+    /// `signature_v2` already gives to another arity (the seven-argument
+    /// `pq_claim`, `crate::PQ_CLAIM_KINDS`).
+    pub fn call_typed(&mut self, name: &str, casts: &[&str], args: &[Value]) -> Result<Completion> {
+        ensure!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "queue_rpc_name"
+        );
         ensure!(casts.len() == args.len(), "queue_rpc_arity");
         ensure!(
             args.first().and_then(Value::as_str) == Some(self.env.as_str()),
@@ -209,34 +219,50 @@ impl Rpc {
         );
         let values = bind_args(casts, args)?;
         let query = format!("SELECT public.{name}({})", placeholders(casts));
-        let result = (|| -> Result<Completion> {
-            let client = self.client()?;
-            let mut tx = client
-                .build_transaction()
-                .isolation_level(IsolationLevel::ReadCommitted)
-                .start()?;
-            tx.batch_execute(
-                "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='10s'; \
-                 SET LOCAL idle_in_transaction_session_timeout='30s'; SET LOCAL TimeZone='UTC'",
-            )?;
-            let params: Vec<&(dyn ToSql + Sync)> = values.iter().map(|v| v.as_ref()).collect();
-            let row = tx.query_one(&query, &params).map_err(classify)?;
-            let reply = row
-                .try_get::<_, Option<Value>>(0)
-                .or_else(|_| {
-                    row.try_get::<_, Option<bool>>(0)
-                        .map(|b| b.map(Value::Bool))
-                })?
-                .unwrap_or(Value::Null);
-            Ok(match tx.commit() {
-                Ok(()) => Completion::Committed(reply),
-                Err(_) => Completion::Unknown(reply),
-            })
-        })();
+        // A connection the server ended while it sat idle (a timeout, a
+        // restart, a failover) is found at the next BEGIN. Nothing has run
+        // then, so the call is made once more on a new connection.
+        let mut begun = false;
+        let mut result = self.call_once(&query, &values, &mut begun);
+        if result.is_err() && !begun {
+            self.client = None;
+            result = self.call_once(&query, &values, &mut begun);
+        }
         if let Err(error) = &result {
             self.drop_on_transport_error(error);
         }
         result
+    }
+
+    fn call_once(
+        &mut self,
+        query: &str,
+        values: &[Box<dyn ToSql + Sync>],
+        begun: &mut bool,
+    ) -> Result<Completion> {
+        let client = self.client()?;
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()?;
+        *begun = true;
+        tx.batch_execute(
+            "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='10s'; \
+             SET LOCAL idle_in_transaction_session_timeout='30s'; SET LOCAL TimeZone='UTC'",
+        )?;
+        let params: Vec<&(dyn ToSql + Sync)> = values.iter().map(|v| v.as_ref()).collect();
+        let row = tx.query_one(query, &params).map_err(classify)?;
+        let reply = row
+            .try_get::<_, Option<Value>>(0)
+            .or_else(|_| {
+                row.try_get::<_, Option<bool>>(0)
+                    .map(|b| b.map(Value::Bool))
+            })?
+            .unwrap_or(Value::Null);
+        Ok(match tx.commit() {
+            Ok(()) => Completion::Committed(reply),
+            Err(_) => Completion::Unknown(reply),
+        })
     }
 
     /// One job's `pq_job_status` (000019, granted to the executor) read

@@ -52,3 +52,4 @@
 000050_add_derived_jobs.sql additive
 000051_add_computed_jobs.sql additive
 000052_add_narrative_api_role_and_prompt_pack_family.sql additive
+000054_add_narrative_credentials.sql additive

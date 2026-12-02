@@ -354,6 +354,12 @@ fn snapshot_line(ctx: &Ctx, progress: &str) -> String {
 
 /// Run the daemon; returns the process exit code.
 pub fn run(cfg: Config) -> i32 {
+    // Class math_compute is the math mode (`jobs::math`), which opens no
+    // journal; this loop never runs it.
+    if cfg.worker_class == super::config::WorkerClass::MathCompute {
+        line("config refused: class math_compute runs in the math mode");
+        return EXIT_CONFIG;
+    }
     shutdown::install();
     child::become_subreaper();
     let journal = match Journal::open(&cfg.journal_dir) {

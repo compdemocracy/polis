@@ -2127,9 +2127,12 @@ record. The reasons:
   `param_voting_patterns`, `param_mod_gt`, `moderation_mod_gt`,
   `moderation_pid`, `param_pid`, `param_tids`, `param_mod`, `param_limit`,
   `param_offset`, `negative_offset`.
-- `GET /api/v3/nextComment`: `lang` (the query carries the language and no
-  other key outside the three the read models), `pid_parameter` (a participant
-  number), `lang_and_pid`, `xid`, `query_key`, `param_without`,
+- `GET /api/v3/nextComment`: `lang` (the query names a language and the
+  translation provider is not off: `SHOULD_USE_TRANSLATION_API` is not exactly
+  `false`), `param_lang` (a language that is not one plain ASCII string of 1
+  to 10 characters, or that starts or ends with a space), `pid_parameter` (a
+  participant number, with or without a language), `xid`, `query_key`,
+  `param_without`,
   `param_initial_tid`, `plain_off`, `initial_voted`, and for a token the
   verifier refused, its class: `credential_kind` (an external-id
   participant's), `account_token` (a signed-in account's), `credential_scope`

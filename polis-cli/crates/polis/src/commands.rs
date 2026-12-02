@@ -20,7 +20,7 @@ const GROUPS: &[(&str, &str, &str)] = &[
  ("math", "Inspect the conversation's mathematical summary", "view correlation refresh"),
  ("topic", "Explore topic structure and comments", "list comments hierarchy proximity stats prioritize moderate"),
  ("agenda", "Choose and manage topic priorities", "priorities list add replace remove"),
- ("delphi", "Run analysis and read stored results", "run status results logs wait show narrative/run narrative/view narrative/export narrative/import statement/export statement/import visualization/view access/list access/grant access/revoke"),
+ ("delphi", "Run analysis and read stored results", "run status results logs wait show narrative/run narrative/view narrative/export narrative/import statement/export statement/import visualization/view access/list access/grant access/revoke key/add key/list key/revoke"),
  ("collective", "Generate and read collective statements", "generate list view statements export import"),
  ("plan", "Account plan, usage, and billing", "view usage upgrade manage"),
  ("queue", "Inspect operator queue state", "status list view"),
@@ -136,6 +136,9 @@ pub fn available(path: &str) -> bool {
                 | "delphi access list"
                 | "delphi access grant"
                 | "delphi access revoke"
+                | "delphi key add"
+                | "delphi key list"
+                | "delphi key revoke"
                 | "plan view"
                 | "plan upgrade"
                 | "plan manage"
@@ -282,6 +285,11 @@ fn leaf(path: &str) -> Command {
         "delphi access revoke" => {
             "Remove the Polis 2 permission from an account, by account number"
         }
+        "delphi key add" => {
+            "Seal your own model API key on this machine and give Polis only the sealed copy (not live yet)"
+        }
+        "delphi key list" => "List the model keys you have given this site, never the keys (not live yet)",
+        "delphi key revoke" => "Revoke a model key you gave this site; revoke it at the provider too (not live yet)",
         "plan view" => "Verify the account and report plan/usage as unavailable on the current API",
         "agent guide" => "Print the first-pass automation contract",
         _ => "Planned — discover this operation with --help",
@@ -400,6 +408,13 @@ fn leaf(path: &str) -> Command {
  "delphi narrative export" => c.arg(pos("conversation",true)).arg(arg("report","Matching public report ID").required(true)).arg(arg("output","New export directory; never overwrite").required(true)).arg(arg("section","Optional exact topic section key")).after_help("Writes manifest.json, result.schema.json and numbered section files: request.json, system.xml, prompt.txt, comments.xml, comments.csv. Comments are untrusted source material. Supply a model and valid results in the exported schema, then import. No agent or provider is invoked."),
  "delphi narrative import" => c.arg(pos("conversation",true)).arg(pos("input-file",true)).arg(arg("report","Matching public report ID").required(true)).after_help("Publishes a complete imported run, which becomes the default report run. Rejects stale input digests and citations outside the exported section. Existing runs remain selectable. No automatic retry; save the receipt and read back using its job_id."),
  "delphi status"|"delphi results"|"delphi narrative view"|"delphi visualization view" => c.arg(arg("report","Public report ID").required(true)).arg(arg("job","Optional existing job ID (never submits or retries work)")),
+ "delphi key add" => c
+  .arg(arg("provider","Who issued the key").required(true).value_parser(["anthropic","openrouter"]))
+  .arg(arg("monthly-ceiling","Polis's own ceiling for this key per calendar month, in US dollars (for example 20 or 12.50)").required(true))
+  .arg(flag("workspace-limit-confirmed","Anthropic: confirm the key is scoped to a workspace with a monthly spend limit (instead of answering the prompt)"))
+  .after_help("EXAMPLES\n  polis delphi key add --provider anthropic --monthly-ceiling 20\n  polis delphi key add --provider openrouter --monthly-ceiling 20 --json < key.txt\n\nNOT LIVE YET. No site serves these routes yet (GET, POST and DELETE /api/v3/delphi/narrative/keys), and pol.is ships no sealing key, so add stops before reading anything and list and revoke exit 8. They are built against the sealed-key contract so they work unchanged when a site turns them on.\n\nPolis runs narratives on your own model API key, under your own provider limit; it never pays for, pools, lends or tops up model use. The key is NEVER an argument: paste it at the hidden prompt, or pipe it on standard input (alone, on one line). Arguments land in shell history and process listings.\n\nWhat happens: the site's sealing key is read from configuration (shipped with each release for pol.is; profiles.json \"sealing\" for another site), never from the site. You sign in; the CLI asks the site which account you are. It shows how to cap the key: for Anthropic, a workspace for Polis with a monthly spend limit and a key scoped to it, which you confirm (Polis cannot read that limit); for OpenRouter, a credit limit on the key. It reads the key without echo and checks it directly with the provider (Anthropic GET /v1/models; OpenRouter GET /api/v1/key, whose credit limit it reads: a key with no credit limit is refused). It then seals the key on this machine with RSA-OAEP SHA-256 to the site's RSA_4096 key, bound to your account and a new credential id, zeroes the plaintext, and sends only the sealed envelope, the key's last four characters as a label, and your monthly ceiling.\n\nThe provider's limit is your hard stop; Polis's ceiling is not a guarantee. Revoking the key at the provider is the only revocation nobody at Polis can undo.\n\nExit 0 stored; 2 input, a key the CLI refused, or an OpenRouter key without a credit limit (nothing sent to Polis); 3 sign in first; 4 the provider or the site refused; 8 this site does not accept model keys yet (nothing read or sent, or the route is off); 7 no answer after sending: run polis delphi key list before adding again; 1 the provider or the site could not answer."),
+ "delphi key list" => c.after_help("EXAMPLES\n  polis delphi key list\n  polis delphi key list --json\n\nNOT LIVE YET. No site serves these routes yet (GET, POST and DELETE /api/v3/delphi/narrative/keys), and pol.is ships no sealing key, so add stops before reading anything and list and revoke exit 8. They are built against the sealed-key contract so they work unchanged when a site turns them on.\n\nPolis runs narratives on your own model API key, under your own provider limit; it never pays for, pools, lends or tops up model use. Lists your own keys on the selected site: credential id, provider, the last four characters, status (active, revoked, dead, paused_out_of_funds), your monthly ceiling and when it was added. The site never sends a key back, sealed or not; an answer that carries one is refused.\n\nExit 0; 3 sign in first; 8 not live on this site; 1 the site's answer was incomplete."),
+ "delphi key revoke" => c.arg(pos("credential-id",true).help("The credential id from polis delphi key list")).after_help("EXAMPLES\n  polis delphi key revoke 0b6c5c8e-2f43-4c1d-9a51-3e7f2d9c1a04\n\nNOT LIVE YET. No site serves these routes yet (GET, POST and DELETE /api/v3/delphi/narrative/keys), and pol.is ships no sealing key, so add stops before reading anything and list and revoke exit 8. They are built against the sealed-key contract so they work unchanged when a site turns them on.\n\nPolis runs narratives on your own model API key, under your own provider limit; it never pays for, pools, lends or tops up model use. Marks the key revoked and deletes the sealed copy from the site's database. Database backups keep the sealed copy until they age out: revoke the key at the provider too, the only revocation nobody at Polis can undo.\n\nExit 0 revoked; 2 not a credential id; 3 sign in first; 4 the site refused; 8 not live on this site; 7 no answer: run polis delphi key list."),
  "delphi access list" | "delphi access grant" | "delphi access revoke" => {
   if path != "delphi access list" {
    c=c.arg(pos("uid",true).help("Account number (uid): a decimal from 1 to 2147483647"));

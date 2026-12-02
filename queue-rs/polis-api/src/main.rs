@@ -37,6 +37,7 @@ mod delphi_job_result;
 mod delphi_run;
 mod delphi_entitlements;
 mod delphi_logs;
+mod delphi_narrative_keys;
 mod delphi_narratives;
 mod delphi_read;
 mod delphi_reports;
@@ -788,6 +789,7 @@ async fn dispatch_at_clock(
         | votes_famous::PATH
         | delphi_topic_map::PATH
         | delphi_entitlements::PATH
+        | delphi_narrative_keys::PATH
         | metadata_answers::PATH => route::handle(app, req).await,
         path if treevite_write::matches(path) => route::handle(app, req).await,
         path if conversation_pages::matches(path) => route::handle(app, req).await,
@@ -2018,6 +2020,24 @@ async fn startup() -> Result<Startup> {
     state.delphi_entitlements = delphi_entitlements::Entitlements::from_env()?;
     if state.delphi_entitlements.is_some() {
         state.read_oidc = hybrid_read::Oidc::from_env()?;
+        let admins = std::env::var("ADMIN_UIDS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "[]".into());
+        state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+    }
+    // The narrative key routes, off unless POLIS_API_DELPHI_NARRATIVE_KEY_WRITES=1:
+    // their own pool on their own login, which must act as their role, and an
+    // identity pool of their own; never a participation pool.
+    state.delphi_narrative_keys = delphi_narrative_keys::NarrativeKeys::from_env()?;
+    if let Some(keys) = state.delphi_narrative_keys.as_ref() {
+        keys.check_login().await?;
+        state.read_oidc = hybrid_read::Oidc::from_env()?;
+        anyhow::ensure!(
+            state.read_oidc.is_some(),
+            "{}=1 requires POLIS_API_READ_JWKS_FILE: the routes admit signed-in accounts only",
+            delphi_narrative_keys::SWITCH
+        );
         let admins = std::env::var("ADMIN_UIDS")
             .ok()
             .filter(|s| !s.is_empty())

@@ -36,6 +36,8 @@ pub mod metadata_questions;
 pub mod metadata_read;
 pub mod moderation_comments;
 pub mod my_invites_csv;
+/// Narrative key custody: the sealed-key envelope and its routes' bodies.
+pub mod narrative_keys;
 pub mod ops_catchall;
 pub mod ops_page;
 pub mod ops_whoami;
