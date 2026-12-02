@@ -156,9 +156,37 @@ output.
   components as stored. Python's own `from_dict` restores the centre and
   the base clusters but leaves served-only group centres as served; the
   seed restores those too, because they are the next update's start.
-- **What the document does not hold.** The fold's row order (the seed's is
-  empty; the first fold appends participants in the order the votes are
-  read, as Python's matrix is rebuilt after a restart); the groupings of
+- **The row order.** The k-means starts from the order of its participants,
+  which is Python's matrix row order, and that order depends on Python's
+  process history (a restart rebuilds the rows from the whole history in
+  (tid, pid, created) order). The document's `in-conv` list is written in
+  that order, restricted to the participants the k-means sees, so the
+  seed's rows are that list. The chain's first fold (`first_fold_rows`)
+  takes the whole read order when the list follows it (as after Python
+  rebuilt its rows) and otherwise puts the listed participants first.
+  `carried_order_agrees` is the test the math worker's PCA admission makes
+  at every update: Python's next list against the chain's carried rows;
+  when they part, the chain is seeded again from that update. Before it,
+  `in_conv_lost` compares Python's list with its list of the previous
+  update: while Python runs its in-conversation set only grows, so a lost
+  participant means it rebuilt its state, and the chain is seeded again
+  too. `row_order_agrees` says whether one fold's rows give Python's list
+  (it is about order, not membership).
+- **The class of a new seed.** "rebuilt" (Python's list lost a
+  participant, or is exactly the order a rebuild from the whole history
+  gives): Python's smoother and its other groupings started cold too, so
+  the seed is exact from that update; `Seed::after_rebuild` takes the
+  smoother's count as the cold smoother's (0 before the update's own
+  step). "parted" (the orders parted with no rebuild: polls folded
+  together, an update passed over, a late vote, a wrong guess): Python's
+  warm state was kept, a pending switch of k the document cannot show is
+  lost, and the chosen k is not certifiable for 4 updates after it.
+- **What no check sees.** A Python restart that loses no in-conversation
+  participant and leaves the chain's order: Python's smoother and other
+  groupings start cold while the chain's stay warm. Only a reload marker
+  written by Python would show it (a change to Python's writer, not made).
+- **What the document does not hold.** The order of the participants
+  outside `in-conv` (see above); the groupings of
   the k not chosen (they start cold); the smoother's counter (the seed
   takes the chosen k as the last best k and the choice, seen once, so the
   stored choice is held unless the smoother's own rule moves it); the

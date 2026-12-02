@@ -26,6 +26,59 @@
 //! returns the first one's job. An admission never lands in a chain that is
 //! not active: the chain record is locked `FOR SHARE` by the admission.
 //!
+//! **The row order, and a new seed when it parts from Python's.** The
+//! k-means starts from the order of its participants, which is the Python
+//! engine's matrix row order; that order depends on the engine's process
+//! history (a restart rebuilds the rows from the whole history in (tid, pid,
+//! created) order), so it cannot be read from the votes. A chain's seed
+//! takes its rows from the document's `in-conv` list, which the engine
+//! writes in its row order (`polis_pca_kmeans::seed`). Each PCA admission
+//! that continues a chain reads the chain's carried rows (the previous PCA
+//! result's order) and compares them with the new capture's `in-conv` list
+//! (`polis_pca_kmeans::carried_order_agrees`); before that it compares the
+//! new capture's `in-conv` list with the previous PCA job's capture's
+//! (`polis_pca_kmeans::in_conv_lost`): while Python runs the list only
+//! grows, so a lost participant means Python rebuilt its state. When either
+//! check fails, the same transaction supersedes the chain, its state reason
+//! starting with [`RESEED`], the class and the tick, and admits a new
+//! chain's first job from that capture's seed; the chains downstream follow
+//! the new PCA chain as they do any new one. The admission reports it
+//! (`Admitted::reseeded`) and binds the class in the new job's manifest
+//! (`Manifest::reseed`); the PCA and k-means steps write it in their facts
+//! (`"reseed"`), and the k-means chain started at the same update binds it
+//! too, from the PCA result's facts. The new chain's first PCA job also
+//! binds the superseded chain's newest PCA job and its output digest
+//! (`Manifest::pca_start`, the result the order check just read): its power
+//! iteration starts from that result's components, as Python's own restart
+//! starts from the components of the document it restored (and, after a
+//! parting, from its warm ones, which are the same), while the seed still
+//! gives the rows and every other part of the state. A chain's very first
+//! job binds none and starts from the seed's components.
+//!
+//! The class ([`Reseed`]): "rebuilt" when the list lost a participant, or
+//! when it is exactly the order a rebuild from the whole history gives (the
+//! participants in first appearance in the votes' read order, restricted to
+//! the list; `math::votes::first_appearance_order`, read only here, only
+//! for a re-seed whose list lost no one). Python's smoother, its groupings
+//! of the k not chosen and its in-conversation set then started cold too,
+//! so the new chain is exact from that update (its k-means seed takes the
+//! cold smoother's count, `Seed::after_rebuild`). "parted" otherwise: the
+//! orders parted with no rebuild (polls folded together, an update the
+//! chain passed over, a vote committed late, a wrong guess of the unlisted
+//! participants' places); Python's warm state was not reset, a pending
+//! switch of k is lost with it, and the chosen k is not certifiable for the
+//! smoother's buffer (4 updates) after it.
+//!
+//! What no check here sees: a Python restart that loses no in-conversation
+//! participant and leaves the order the chain carries (a quiet conversation
+//! between two deploys). Python's smoother and its groupings of the k not
+//! chosen then start cold while the chain's stay warm, and the update is
+//! still marked `row_order: agrees` (which is about order, not
+//! membership or warm state). Only a reload marker written by Python would
+//! show it; that is a change to Python's writer, not made here. The
+//! membership check also needs the previous PCA job's capture: when it is
+//! no longer stored, only the order is compared.
+//!
 //! No vote is read here. The participation path stays clear: the capture
 //! and every other read are plain `SELECT`s (`ACCESS SHARE`) on the worker's
 //! own connection, each transaction bounded (statement 30 s, the capture's
@@ -41,8 +94,11 @@ use super::store::{self, Admit, AdmitRequest, ChainEnd, ChainKey, ChainState, Re
 use crate::math::canonical::canonical_json;
 use crate::math::capture::{self, CAPTURE_SCHEMA, Capture, CaptureError};
 use crate::math::sha256_hex;
+use crate::math::votes::first_appearance_order;
 use anyhow::{Result, anyhow, bail, ensure};
+use polis_pca_kmeans::state::read_pca;
 use polis_pca_kmeans::votes::StorageConvention;
+use polis_pca_kmeans::{Pid, carried_order_agrees, in_conv_lost, row_order_agrees};
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -122,6 +178,45 @@ pub struct Manifest {
     /// The storage convention's agree value the update was computed under,
     /// named through the convention module.
     pub storage_agree: i32,
+    /// A chain's first job started because Python's state parted from the
+    /// chain it replaces: the class. Absent otherwise (and in every manifest
+    /// written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reseed: Option<Reseed>,
+    /// A PCA chain's first job seeded again: the superseded chain's newest
+    /// PCA job, whose stored components start this job's power iteration
+    /// (the seed still gives the rows and the rest). Absent otherwise (and
+    /// in every manifest written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pca_start: Option<JobRef>,
+}
+
+/// The class of a chain seeded again (see the module's notes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reseed {
+    /// Python rebuilt its state: the new chain is exact from its update.
+    Rebuilt,
+    /// The orders parted with no rebuild: Python's warm state was kept.
+    Parted,
+}
+
+impl Reseed {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reseed::Rebuilt => "rebuilt",
+            Reseed::Parted => "parted",
+        }
+    }
+
+    /// From its name, as a result's facts hold it.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "rebuilt" => Some(Reseed::Rebuilt),
+            "parted" => Some(Reseed::Parted),
+            _ => None,
+        }
+    }
 }
 
 impl Manifest {
@@ -139,6 +234,14 @@ impl Manifest {
         ensure!(
             m.previous.is_some() != m.seed.is_some(),
             "math_manifest_previous_or_seed"
+        );
+        ensure!(
+            m.reseed.is_none() || m.seed.is_some(),
+            "math_manifest_reseed_without_seed"
+        );
+        ensure!(
+            m.pca_start.is_none() || (m.reseed.is_some() && m.kind == MathKind::Pca.name()),
+            "math_manifest_pca_start_without_reseed"
         );
         Ok(m)
     }
@@ -181,7 +284,27 @@ pub struct Admitted {
     pub skipped_updates: i64,
     /// False when another admitter had admitted the same update first.
     pub new: bool,
+    /// Set when this admission superseded the chain it was to continue,
+    /// because the chain's row order and Python's had parted, and started a
+    /// new chain from this update's seed.
+    pub reseeded: Option<Reseeded>,
 }
+
+/// A chain superseded at a PCA admission because Python's state parted from
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reseeded {
+    pub superseded_root_job_id: Uuid,
+    pub class: Reseed,
+    /// The superseded chain's state reason: [`RESEED`], the class, the
+    /// tick, and the participant lost or where the two orders first part.
+    pub reason: String,
+}
+
+/// The start of the state reason of a chain superseded because Python's
+/// state parted from it: `reseed (rebuilt) at tick N: ...` or
+/// `reseed (parted) at tick N: ...`.
+pub const RESEED: &str = "reseed";
 
 /// An update refused, stored on a chain record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,6 +495,7 @@ fn bounded(db: &mut Client) -> Result<postgres::Transaction<'_>> {
     Ok(tx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admitted(
     view: &due::View,
     a: store::Admitted,
@@ -380,6 +504,7 @@ fn admitted(
     capture_digest: String,
     body: &[u8],
     skipped_updates: i64,
+    reseeded: Option<Reseeded>,
 ) -> Outcome {
     Outcome::Admitted(Admitted {
         kind: view.kind,
@@ -394,7 +519,72 @@ fn admitted(
         manifest_digest: sha256_hex(body),
         skipped_updates,
         new: a.new,
+        reseeded,
     })
+}
+
+/// What the admitting transaction reads of the chain's carried row order.
+enum Carried {
+    /// The previous PCA job's stored output's rows.
+    Rows(Vec<polis_pca_kmeans::Pid>),
+    /// The output is not a stored PCA form: there is no order to compare,
+    /// and the job's own read refuses it (`math_previous_unreadable`),
+    /// which stops the chain with that reason.
+    Unreadable,
+    /// The result is not the one the due query read: the chain moved.
+    Moved,
+}
+
+/// The row order the chain carries: the previous PCA job's stored output's
+/// rows, read in the admitting transaction.
+fn carried_rows(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    previous: &due::Previous,
+) -> Result<Carried> {
+    let Some(row) = tx.query_opt(
+        "SELECT output, output_sha256 FROM public.math_job_results WHERE env=$1 AND job_id=$2",
+        &[&env, &previous.job_id],
+    )?
+    else {
+        return Ok(Carried::Moved);
+    };
+    let (output, digest): (Vec<u8>, String) = (row.try_get(0)?, row.try_get(1)?);
+    if digest != previous.output_sha256 || sha256_hex(&output) != digest {
+        return Ok(Carried::Moved);
+    }
+    Ok(match read_pca(&output) {
+        Ok(pca) => Carried::Rows(pca.order.rows),
+        Err(_) => Carried::Unreadable,
+    })
+}
+
+/// The `in-conv` list of the capture the previous PCA job was admitted
+/// with, read in the admitting transaction; none when that capture is no
+/// longer stored or not readable (then only the order is compared).
+fn previous_in_conv(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    zid: i32,
+    previous: &due::Previous,
+) -> Result<Option<Vec<Pid>>> {
+    let Some(row) = tx.query_opt(
+        "SELECT source_id FROM public.math_job_admissions WHERE env=$1 AND job_id=$2",
+        &[&env, &previous.job_id],
+    )?
+    else {
+        return Ok(None);
+    };
+    let source_id: String = row.try_get(0)?;
+    let Some(digest) = due::capture_of(&source_id) else {
+        return Ok(None);
+    };
+    let Some(stored) = store::input(tx, env, zid, digest)? else {
+        return Ok(None);
+    };
+    Ok(Capture::from_stored(&stored)
+        .ok()
+        .map(|c| c.in_conv_order().to_vec()))
 }
 
 fn previous_ref(start: &Start) -> Option<(JobRef, Uuid)> {
@@ -484,6 +674,76 @@ fn admit_pca(
         if !still_due(due, tick) {
             return Ok(Outcome::Skipped(no_newer(tick)));
         }
+        // The chain continues only while Python's row order can still be
+        // the chain's; else it is superseded here and a new chain starts
+        // from this update's seed, in the same transaction.
+        let mut start = start.clone();
+        let mut reseeded = None;
+        let mut pca_start = None;
+        if let Start::After(p) = &start {
+            let rows = match carried_rows(&mut tx, &settings.env, p)? {
+                Carried::Rows(rows) => Some(rows),
+                Carried::Unreadable => None,
+                Carried::Moved => {
+                    tx.rollback()?;
+                    return Ok(Outcome::Skipped(MOVED.into()));
+                }
+            };
+            let listed = capture.in_conv_order();
+            // First membership (a loss is a rebuild), then order.
+            let lost = match &rows {
+                Some(_) => previous_in_conv(&mut tx, &settings.env, view.zid, p)?
+                    .and_then(|before| in_conv_lost(&before, listed)),
+                None => None,
+            };
+            let parting = match (lost, &rows) {
+                (Some(gone), _) => Some((
+                    Reseed::Rebuilt,
+                    format!("python's in-conv lost participant {}", gone.0),
+                )),
+                (None, Some(rows)) => match carried_order_agrees(rows, listed) {
+                    Ok(()) => None,
+                    Err(why) => {
+                        let read = first_appearance_order(&mut tx, view.zid, capture.t())?;
+                        let class = if row_order_agrees(&read, listed) {
+                            Reseed::Rebuilt
+                        } else {
+                            Reseed::Parted
+                        };
+                        Some((class, why))
+                    }
+                },
+                (None, None) => None,
+            };
+            if let Some((class, why)) = parting {
+                let reason: String = format!("{RESEED} ({}) at tick {tick}: {why}", class.name())
+                    .chars()
+                    .take(256)
+                    .collect();
+                let n = tx.execute(
+                    "UPDATE public.math_job_chains SET state = 'superseded', state_reason = $3, \
+                     updated_at = clock_timestamp() \
+                     WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+                     AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+                       WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $4)",
+                    &[&settings.env, &p.root_job_id, &reason, &p.job_id],
+                )?;
+                if n != 1 {
+                    tx.rollback()?;
+                    return Ok(Outcome::Skipped(MOVED.into()));
+                }
+                reseeded = Some(Reseeded {
+                    superseded_root_job_id: p.root_job_id,
+                    class,
+                    reason,
+                });
+                // The result `carried_rows` read and checked against its
+                // digest: the new chain's PCA iteration starts from it.
+                pca_start = previous_ref(&start).map(|(r, _)| r);
+                start = Start::Root;
+            }
+        }
+        let start = &start;
         let stored = capture.canonical_bytes();
         let capture_digest = sha256_hex(&stored);
         let previous = previous_ref(start);
@@ -512,6 +772,8 @@ fn admit_pca(
             }),
             skipped_updates: skipped,
             storage_agree: StorageConvention::CURRENT.agree,
+            reseed: reseeded.as_ref().map(|r| r.class),
+            pca_start,
         };
         let body = manifest.bytes()?;
         let source_id = capture.source_id();
@@ -544,6 +806,7 @@ fn admit_pca(
                     capture_digest,
                     &body,
                     skipped,
+                    reseeded,
                 ));
             }
             Ok(Admit::Stale(_)) => {
@@ -598,13 +861,20 @@ fn admit_downstream(
         if up_state.as_deref() != Some(ChainState::Active.name()) {
             return Ok(Outcome::Skipped("the upstream chain is not active".into()));
         }
-        let output: Option<String> = tx
+        // The upstream result, and the class its facts name when it is the
+        // first job of a PCA chain seeded again (see the module's notes).
+        let read: Option<(String, Option<String>)> = tx
             .query_opt(
-                "SELECT output_sha256 FROM public.math_job_results WHERE env=$1 AND job_id=$2",
+                "SELECT output_sha256, facts->>'reseed' FROM public.math_job_results \
+                 WHERE env=$1 AND job_id=$2",
                 &[&env, &up.job_id],
             )?
-            .map(|r| r.try_get(0))
+            .map(|r| -> Result<_, postgres::Error> { Ok((r.try_get(0)?, r.try_get(1)?)) })
             .transpose()?;
+        let (output, upstream_reseed) = match read {
+            Some((o, r)) => (Some(o), r.as_deref().and_then(Reseed::parse)),
+            None => (None, None),
+        };
         if output.as_deref() != Some(up.output_sha256.as_str()) {
             return Ok(Outcome::Skipped(
                 "the upstream result is not the one read".into(),
@@ -662,6 +932,13 @@ fn admit_downstream(
             }),
             skipped_updates: skipped,
             storage_agree: StorageConvention::CURRENT.agree,
+            // A k-means chain's first job at the update a PCA chain was
+            // seeded again starts as that PCA chain did.
+            reseed: match (view.kind, start) {
+                (MathKind::Kmeans, Start::Root) => upstream_reseed,
+                _ => None,
+            },
+            pca_start: None,
         };
         let body = manifest.bytes()?;
         let inputs: Vec<&[u8]> = seed.iter().map(Vec::as_slice).collect();
@@ -690,6 +967,7 @@ fn admit_downstream(
                     capture_digest.into(),
                     &body,
                     skipped,
+                    None,
                 ));
             }
             Ok(Admit::Stale(_)) => {
@@ -923,6 +1201,8 @@ mod tests {
             }),
             skipped_updates: 0,
             storage_agree: StorageConvention::CURRENT.agree,
+            reseed: None,
+            pca_start: None,
         }
     }
 
@@ -941,6 +1221,39 @@ mod tests {
         let mut both = manifest(true);
         both.previous = manifest(false).previous;
         assert!(Manifest::parse(&both.bytes().unwrap()).is_err());
+        // A re-seed's class: on a chain's first job only, named in lower
+        // case; absent, the bytes are those of a manifest written before it.
+        let mut first = manifest(true);
+        first.reseed = Some(Reseed::Rebuilt);
+        let bytes = first.bytes().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""reseed":"rebuilt""#));
+        assert_eq!(Manifest::parse(&bytes).unwrap(), first);
+        assert!(!String::from_utf8_lossy(&manifest(true).bytes().unwrap()).contains("reseed"));
+        let mut later = manifest(false);
+        later.reseed = Some(Reseed::Parted);
+        assert!(Manifest::parse(&later.bytes().unwrap()).is_err());
+        assert_eq!(Reseed::parse("parted"), Some(Reseed::Parted));
+        assert_eq!(Reseed::parse("other"), None);
+    }
+
+    #[test]
+    fn a_pca_start_is_bound_only_with_a_reseed_on_a_pca_job() {
+        let start = manifest(false).previous;
+        // Absent, the bytes are those of a manifest written before it.
+        assert!(!String::from_utf8_lossy(&manifest(true).bytes().unwrap()).contains("pca_start"));
+        let mut first = manifest(true);
+        first.reseed = Some(Reseed::Rebuilt);
+        first.pca_start = start.clone();
+        let bytes = first.bytes().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""pca_start":{"#));
+        assert_eq!(Manifest::parse(&bytes).unwrap(), first);
+        // Without a re-seed's class, or on another kind: refused.
+        let mut plain = manifest(true);
+        plain.pca_start = start.clone();
+        assert!(Manifest::parse(&plain.bytes().unwrap()).is_err());
+        let mut kmeans = first.clone();
+        kmeans.kind = MathKind::Kmeans.name().into();
+        assert!(Manifest::parse(&kmeans.bytes().unwrap()).is_err());
     }
 
     #[test]

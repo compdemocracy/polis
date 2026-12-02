@@ -32,12 +32,13 @@ use polis_queue_adapter::{
         config::{self, Load},
         math::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
+            admission::RESEED,
             due::MathSettings,
             steps::{MathStep, RunRecord, code_digest},
             store::{self, JobContext, Lease, Output},
         },
     },
-    math::votes::{ReadLimits, read_votes_up_to},
+    math::votes::{ReadLimits, first_appearance_order, read_votes_up_to},
 };
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
@@ -66,6 +67,18 @@ const VW_MODERATION: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-moderation-production.json");
 const VW_KSWITCH: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-kswitch-production.json");
+/// The ten updates of the same export with the production service's
+/// restart before update 6 (`--restart-at 6`): the engine restores its
+/// stored document and rebuilds its rows from the whole history, and each
+/// update records the document it wrote.
+const VW_RESTART: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart-production.json");
+/// The same export with the restart before update 2 of 5 (`--ticks 5
+/// --restart-at 2`) and before update 3 of 10 (`--ticks 10 --restart-at 3`).
+const VW_RESTART_2: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart2-production.json");
+const VW_RESTART_3: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart3-production.json");
 /// Votes get distinct `created` values from here, one millisecond apart in
 /// the export's time order, so each update's T is exact.
 const EPOCH_MS: i64 = 1_700_000_000_000;
@@ -245,9 +258,15 @@ impl Db {
     /// the chain's seed is the engine's cold start) and the moderated-out
     /// set it held.
     fn python_update(&mut self, tick: i64, t: i64, held: &[i32]) {
+        self.python_update_listing(tick, t, held, &[]);
+    }
+
+    /// The same, with the `in-conv` list Python wrote (its row order
+    /// restricted to the participants its k-means saw).
+    fn python_update_listing(&mut self, tick: i64, t: i64, held: &[i32], in_conv: &[i32]) {
         let data = json!({
             "zid": ZID, "math_tick": tick, "n": 0,
-            "tids": [], "in-conv": [], "mod-out": held, "meta-tids": [],
+            "tids": [], "in-conv": in_conv, "mod-out": held, "meta-tids": [],
             "pca": {"center": [], "comps": []},
             "base-clusters": {}, "group-clusters": [],
         });
@@ -558,6 +577,25 @@ fn a_rerun_of_each_job_gives_equal_stored_bytes() {
 /// that order. A participant new at an update cast every one of their votes
 /// up to T within that update, so the fold over the whole history appends
 /// them exactly as the Python engine appends that update's batch.
+/// Python's `in-conv` list as its document writes it: its row order
+/// restricted to the in-conversation set.
+fn python_in_conv(tick: &Value) -> Vec<i32> {
+    let listed: BTreeSet<i64> = tick["in_conv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_i64().unwrap())
+        .collect();
+    tick["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_i64().unwrap())
+        .filter(|p| listed.contains(p))
+        .map(|p| p as i32)
+        .collect()
+}
+
 fn witness(tick: &Value, votes: &[Vote], pca: &[u8], km: &[u8], at: &str) -> Vec<String> {
     let mut differ = Vec::new();
     let bits = |v: &Value| f64::from_bits(v.as_u64().unwrap());
@@ -628,6 +666,19 @@ fn witness(tick: &Value, votes: &[Vote], pca: &[u8], km: &[u8], at: &str) -> Vec
                 ));
             }
         }
+    }
+    let sm = &km.state.smoother;
+    let py_sm = &tick["smoother"];
+    if (
+        sm.last_k.map(|k| k as i64),
+        i64::from(sm.last_k_count),
+        sm.smoothed_k.map(|k| k as i64),
+    ) != (
+        py_sm["last_k"].as_i64(),
+        int(&py_sm["last_k_count"]),
+        py_sm["smoothed_k"].as_i64(),
+    ) {
+        differ.push(format!("{at}: the smoother {sm:?}, python {py_sm}"));
     }
     if km.chosen_k.map(|k| k as i64) != tick["smoother"]["smoothed_k"].as_i64() {
         differ.push(format!(
@@ -707,8 +758,21 @@ fn chain_against_recording(recording: &str, updates: usize) {
             .iter()
             .map(|t| t.as_i64().unwrap() as i32)
             .collect();
-        db.python_update(tick, t, &held);
+        // Python's document lists its in-conv participants in its row order;
+        // the first update's document is the cold start's (no PCA, nothing
+        // listed), so the chain starts as the certified binary does.
+        let listed = if tick == 1 {
+            vec![]
+        } else {
+            python_in_conv(&ticks[i])
+        };
+        db.python_update_listing(tick, t, &held, &listed);
         assert_eq!(drive(&mut w, &s), 3, "update {tick}");
+        assert_eq!(
+            db.result(MathKind::Pca, tick).facts["row_order"],
+            "agrees",
+            "update {tick}"
+        );
         let read = votes_up_to(&db, t);
         assert_eq!(
             read.len() as i64,
@@ -762,7 +826,12 @@ fn chain_against_recording(recording: &str, updates: usize) {
         "{} witness values differ (printed above)",
         differ.len()
     );
+    // An ordinary run is never seeded again: Python appended its rows.
     assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 3);
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state <> 'active'"),
+        0
+    );
 }
 
 #[test]
@@ -775,6 +844,280 @@ fn a_chain_across_five_updates_with_moderation_equals_the_certified_path_and_the
 fn a_chain_across_ten_updates_where_k_switches_equals_the_certified_path_and_the_production_order_witness()
  {
     chain_against_recording(VW_KSWITCH, 10);
+}
+
+/// A Python restart mid-run (a recording made with `--restart-at R`):
+/// Python rebuilt its rows from the whole history, so its row order, and
+/// with it its k-means start, is no longer the chain's (on vw with a
+/// restart before update 6 of 10, the chain that kept going chooses k = 3
+/// where Python chooses 2). The PCA admission of update R sees Python's
+/// `in-conv` list part from the chain's rows, supersedes the chain with
+/// its reason, class "rebuilt" (the list is exactly the order a rebuild
+/// gives), and starts a new chain from update R's seed in Python's row
+/// order (the first fold takes the read order whole, as Python's rebuild
+/// does); the chains downstream follow it, the k-means seed counting the
+/// stored choice as Python's cold smoother does. Every update, the
+/// re-seeded one and each after it included, then equals Python's
+/// recording exactly: the chosen k and the smoother's counter, the chosen
+/// groups' and base clusters' participants, the in-conversation set, the
+/// vote counts, the column and row orders, and the projections within
+/// tolerance; and no other update seeds the chain again.
+fn restart_against_recording(recording: &str, updates: usize, restart_at: i64) {
+    let mut db = Db::new();
+    let votes = export_votes();
+    db.store_votes(&votes);
+    let recording: Value = serde_json::from_str(recording).unwrap();
+    assert_eq!(recording["order"], "production");
+    assert_eq!(recording["restart_at"], restart_at);
+    let ticks = recording["ticks"].as_array().unwrap();
+    assert_eq!(ticks.len(), updates);
+    let mut w = db.worker();
+    let s = settings(&[ZID]);
+    let mut differ = Vec::new();
+    for (i, t) in cuts(&votes, updates).into_iter().enumerate() {
+        let tick = i as i64 + 1;
+        assert_eq!(ticks[i]["restarted"], tick == restart_at);
+        if tick == 1 {
+            // The chain starts with Python's process: the cold start.
+            db.python_update(1, t, &[]);
+        } else {
+            let mut doc = ticks[i]["document"].clone();
+            doc["zid"] = json!(ZID);
+            doc["math_tick"] = json!(tick);
+            db.python_document(tick, t, &doc);
+        }
+        assert_eq!(drive(&mut w, &s), 3, "update {tick}");
+        let read = votes_up_to(&db, t);
+        assert_eq!(
+            read.len() as i64,
+            ticks[i]["n_votes_so_far"].as_i64().unwrap()
+        );
+        let pca = db.result(MathKind::Pca, tick);
+        assert_eq!(pca.facts["row_order"], "agrees", "update {tick}");
+        let km = db.result(MathKind::Kmeans, tick);
+        // The class is in the new chains' first facts, and nowhere else.
+        let class = if tick == restart_at {
+            json!("rebuilt")
+        } else {
+            Value::Null
+        };
+        assert_eq!(pca.facts["reseed"], class, "update {tick}");
+        assert_eq!(km.facts["reseed"], class, "update {tick}");
+        differ.extend(witness(
+            &ticks[i],
+            &read,
+            &pca.output,
+            &km.output,
+            &format!("update {tick}"),
+        ));
+    }
+    for d in &differ {
+        println!("WITNESS DIFFERENCE {d}");
+    }
+    assert!(
+        differ.is_empty(),
+        "{} witness values differ (printed above)",
+        differ.len()
+    );
+    // One re-seed, recorded on the superseded PCA chain, at update R.
+    let reasons: Vec<(String, Option<String>)> = db
+        .su
+        .query(
+            "SELECT state, state_reason FROM math_job_chains WHERE env=$1 AND kind='math_pca' ORDER BY created_at",
+            &[&ENV],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert_eq!(reasons[0].0, "superseded");
+    let reason = reasons[0].1.clone().unwrap();
+    assert!(
+        reason.starts_with(&format!("{RESEED} (rebuilt) at tick {restart_at}: ")),
+        "{reason}"
+    );
+    assert_eq!(reasons[1], ("active".to_owned(), None));
+    // The new PCA chain's first job is update R, from its seed.
+    let first: String = db
+        .su
+        .query_one(
+            "SELECT a.source_id FROM math_job_admissions a JOIN math_job_chains c
+             ON c.env=a.env AND c.root_job_id=a.root_job_id
+             WHERE c.env=$1 AND c.kind='math_pca' AND c.state='active' AND a.job_id=a.root_job_id",
+            &[&ENV],
+        )
+        .unwrap()
+        .get(0);
+    assert!(first.starts_with(&format!("tick:{restart_at};")), "{first}");
+    // The downstream chains followed it: one superseded and one active each.
+    for kind in ["math_kmeans", "math_repness"] {
+        let states: Vec<String> = db
+            .su
+            .query(
+                "SELECT state FROM math_job_chains WHERE env=$1 AND kind=$2 ORDER BY created_at",
+                &[&ENV, &kind],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(states, ["superseded", "active"], "{kind}");
+    }
+}
+
+#[test]
+fn a_python_restart_mid_run_reseeds_the_chain_which_then_equals_python_at_every_later_update() {
+    restart_against_recording(VW_RESTART, 10, 6);
+}
+
+#[test]
+fn a_python_restart_at_update_2_of_5_reseeds_the_chain_which_then_equals_python() {
+    restart_against_recording(VW_RESTART_2, 5, 2);
+}
+
+#[test]
+fn a_python_restart_at_update_3_of_10_reseeds_the_chain_which_then_equals_python() {
+    restart_against_recording(VW_RESTART_3, 10, 3);
+}
+
+/// The PCA chains' state reasons, oldest first.
+fn pca_chains(db: &mut Db) -> Vec<(String, Option<String>)> {
+    db.su
+        .query(
+            "SELECT state, state_reason FROM math_job_chains WHERE env=$1 AND kind='math_pca' ORDER BY created_at",
+            &[&ENV],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+/// A restart the order check cannot see (constructed, not recorded): at
+/// update 3 Python's `in-conv` list no longer names a participant its list
+/// of update 2 named, while every other participant keeps the chain's
+/// order. While Python runs its in-conversation set only grows, so the
+/// admission takes the loss for a rebuild: it supersedes the chain with
+/// the class "rebuilt" and the participant lost, and starts a new chain
+/// from update 3's seed; the k-means chain started at the same update
+/// binds the same class.
+#[test]
+fn an_in_conv_list_that_lost_a_participant_while_the_order_agrees_seeds_the_chain_again_as_rebuilt()
+{
+    let mut db = Db::new();
+    let votes = export_votes();
+    db.store_votes(&votes);
+    let recording: Value = serde_json::from_str(VW_KSWITCH).unwrap();
+    let ticks = recording["ticks"].as_array().unwrap();
+    let mut w = db.worker();
+    let s = settings(&[ZID]);
+    let cut = cuts(&votes, 10);
+    let lost = python_in_conv(&ticks[1])[0];
+    for (i, t) in cut.iter().copied().enumerate().take(3) {
+        let tick = i as i64 + 1;
+        let mut listed = if tick == 1 {
+            vec![]
+        } else {
+            python_in_conv(&ticks[i])
+        };
+        if tick == 3 {
+            listed.retain(|p| *p != lost);
+        }
+        db.python_update_listing(tick, t, &[], &listed);
+        assert_eq!(drive(&mut w, &s), 3, "update {tick}");
+        assert_eq!(db.result(MathKind::Pca, tick).facts["row_order"], "agrees");
+        if tick < 3 {
+            assert!(pca_chains(&mut db).iter().all(|(s, _)| s == "active"));
+        }
+    }
+    let chains = pca_chains(&mut db);
+    assert_eq!(chains.len(), 2, "{chains:?}");
+    assert_eq!(chains[0].0, "superseded");
+    assert_eq!(
+        chains[0].1.as_deref(),
+        Some(
+            format!("{RESEED} (rebuilt) at tick 3: python's in-conv lost participant {lost}")
+                .as_str()
+        )
+    );
+    assert_eq!(db.result(MathKind::Pca, 3).facts["reseed"], "rebuilt");
+    assert_eq!(db.result(MathKind::Kmeans, 3).facts["reseed"], "rebuilt");
+    assert_eq!(db.result(MathKind::Pca, 2).facts["reseed"], Value::Null);
+}
+
+/// Python folded its new participants in another order than the chain did
+/// (as when two polls are folded together): at update 5 its list names two
+/// participants new at that update the other way round. The update's
+/// `row_order` fact says "differs" and the chain goes on; at update 6
+/// Python's list, still in its own order, no longer follows the chain's
+/// carried rows, and since it is not the order a rebuild gives either, the
+/// admission supersedes the chain with the class "parted" and starts a new
+/// chain from update 6's seed, whose rows then agree.
+#[test]
+fn a_list_python_folded_in_another_order_is_marked_differs_then_seeds_the_chain_again_as_parted() {
+    let mut db = Db::new();
+    let votes = export_votes();
+    db.store_votes(&votes);
+    let recording: Value = serde_json::from_str(VW_KSWITCH).unwrap();
+    let ticks = recording["ticks"].as_array().unwrap();
+    let mut w = db.worker();
+    let s = settings(&[ZID]);
+    let cut = cuts(&votes, 10);
+    let before: BTreeSet<i32> = python_in_conv(&ticks[3]).into_iter().collect();
+    let new: Vec<i32> = python_in_conv(&ticks[4])
+        .into_iter()
+        .filter(|p| !before.contains(p))
+        .collect();
+    assert!(new.len() >= 2);
+    let (a, b) = (new[0], new[1]);
+    let swap = |list: Vec<i32>| -> Vec<i32> {
+        list.into_iter()
+            .map(|p| match p {
+                p if p == a => b,
+                p if p == b => a,
+                p => p,
+            })
+            .collect()
+    };
+    for (i, t) in cut.iter().copied().enumerate().take(6) {
+        let tick = i as i64 + 1;
+        let listed = match tick {
+            1 => vec![],
+            2..=4 => python_in_conv(&ticks[i]),
+            _ => swap(python_in_conv(&ticks[i])),
+        };
+        db.python_update_listing(tick, t, &[], &listed);
+        assert_eq!(drive(&mut w, &s), 3, "update {tick}");
+        let facts = db.result(MathKind::Pca, tick).facts;
+        let expected = if tick == 5 { "differs" } else { "agrees" };
+        assert_eq!(facts["row_order"], expected, "update {tick}");
+        let chains = pca_chains(&mut db);
+        if tick < 6 {
+            assert!(chains.iter().all(|(s, _)| s == "active"), "{chains:?}");
+        }
+    }
+    let chains = pca_chains(&mut db);
+    assert_eq!(chains.len(), 2, "{chains:?}");
+    let reason = chains[0].1.clone().unwrap();
+    assert!(
+        reason.starts_with(&format!("{RESEED} (parted) at tick 6: ")),
+        "{reason}"
+    );
+    assert_eq!(db.result(MathKind::Pca, 6).facts["reseed"], "parted");
+    assert_eq!(db.result(MathKind::Kmeans, 6).facts["reseed"], "parted");
+    // The admission's first-appearance read is the reader's order.
+    let t = cut[5];
+    let mut seen = BTreeSet::new();
+    let read: Vec<Pid> = votes_up_to(&db, t)
+        .iter()
+        .filter(|v| seen.insert(v.pid))
+        .map(|v| v.pid)
+        .collect();
+    assert_eq!(
+        first_appearance_order(&mut db.login(), ZID, t).unwrap(),
+        read
+    );
 }
 
 #[test]

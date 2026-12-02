@@ -42,7 +42,9 @@ pub mod state;
 pub mod votes;
 
 pub use fold::{Matrix, Order, Vote, fold};
-pub use seed::{Seed, seed_from_document};
+pub use seed::{
+    Seed, carried_order_agrees, first_fold_rows, in_conv_lost, row_order_agrees, seed_from_document,
+};
 pub use state::PcaOutput;
 pub use votes::VoteChoice;
 

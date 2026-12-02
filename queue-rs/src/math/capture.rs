@@ -194,6 +194,8 @@ pub struct Capture {
     moderated_out: BTreeSet<Tid>,
     meta_tids: BTreeSet<Tid>,
     in_conv: BTreeSet<Pid>,
+    /// `in-conv` in the order the document holds it.
+    in_conv_order: Vec<Pid>,
     /// The projection as read, every field of `FIELDS` present.
     projection: Map<String, Value>,
 }
@@ -330,7 +332,20 @@ impl Capture {
         let ids = |field| id_set(&projection, field).ok_or_else(|| shape(field));
         let moderated_out = ids("mod-out")?.into_iter().map(Tid).collect();
         let meta_tids = ids("meta-tids")?.into_iter().map(Tid).collect();
-        let in_conv = ids("in-conv")?.into_iter().map(Pid).collect();
+        let in_conv: BTreeSet<Pid> = ids("in-conv")?.into_iter().map(Pid).collect();
+        // The list in its order (the Python engine's row order), refused as
+        // the seed refuses it when it names a participant twice.
+        let in_conv_order: Vec<Pid> = match projection.get("in-conv") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                .map(Pid)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if in_conv_order.len() != in_conv.len() {
+            return Err(shape("in-conv"));
+        }
         Ok(Self {
             zid,
             math_env: math_env.to_owned(),
@@ -341,6 +356,7 @@ impl Capture {
             moderated_out,
             meta_tids,
             in_conv,
+            in_conv_order,
             projection,
         })
     }
@@ -384,6 +400,15 @@ impl Capture {
     /// The participants in the conversation's math (`in-conv`; null is empty).
     pub fn in_conv(&self) -> &BTreeSet<Pid> {
         &self.in_conv
+    }
+
+    /// The `in-conv` list in the order the document holds it (null is
+    /// empty): the Python engine writes it in its matrix's row order, so it
+    /// is that order restricted to the participants the k-means sees. A
+    /// capture whose list holds anything but distinct integer ids is refused
+    /// when it is read (`CaptureError::Shape`), never filtered here.
+    pub fn in_conv_order(&self) -> &[Pid] {
+        &self.in_conv_order
     }
 
     /// One field of the projection as read, by its name in `FIELDS`. A field
@@ -561,6 +586,28 @@ mod tests {
                 math_tick: Some(1)
             })
         ));
+        // An in-conv list that names a participant twice, as the seed
+        // refuses it.
+        let twice = PROJECTION.replace(r#""in-conv" : [2, 1, 5]"#, r#""in-conv" : [2, 1, 2, 5]"#);
+        assert!(matches!(
+            Capture::from_row(1, "prod", 1, 0, 0, None, &twice),
+            Err(CaptureError::Shape {
+                field: "in-conv",
+                math_tick: Some(1)
+            })
+        ));
+        let bad = PROJECTION.replace(r#""in-conv" : [2, 1, 5]"#, r#""in-conv" : [2, 1.5, 5]"#);
+        assert!(matches!(
+            Capture::from_row(1, "prod", 1, 0, 0, None, &bad),
+            Err(CaptureError::Shape {
+                field: "in-conv",
+                ..
+            })
+        ));
+        assert_eq!(
+            capture(PROJECTION).in_conv_order(),
+            &[Pid(2), Pid(1), Pid(5)]
+        );
         let missing = PROJECTION.replace(r#""repness" : {"0": []}, "#, "");
         assert!(matches!(
             Capture::from_row(1, "prod", 1, 0, 0, None, &missing),

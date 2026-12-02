@@ -6,7 +6,10 @@
 //! (`admission::Manifest`) and from it alone: the update's stored capture
 //! (its moderated-out set and T), the chain's previous result or, for a
 //! chain's first job, the seed (`seed_from_document` over Python's stored
-//! PCA and clusters, put on the engine's axis by the library), and the
+//! PCA and clusters, put on the engine's axis by the library; a PCA chain
+//! seeded again also reads the superseded chain's newest PCA result the
+//! manifest binds, `Manifest::pca_start`, and starts its power iteration
+//! from that result's components, as Python's restart does), and the
 //! upstream job's result (k-means reads the PCA of the same update;
 //! representativeness reads the k-means and, through the k-means run's own
 //! record, the PCA whose order the votes are folded in). Every result is
@@ -53,7 +56,7 @@
 //! neither the toolchain nor the platform can move a bit; a test
 //! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
 //! is lost. A comment change in a covered file changes the digest.
-use super::admission::Manifest;
+use super::admission::{Manifest, Reseed};
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
 use crate::math::canonical::canonical_json;
@@ -67,7 +70,9 @@ use polis_pca_kmeans::repness::{repness, unfold_groups};
 use polis_pca_kmeans::state::{
     PcaOutput, read_kmeans, read_pca, write_kmeans, write_pca, write_repness,
 };
-use polis_pca_kmeans::{Pid, Seed, Tid, fold, pca, project, seed_from_document};
+use polis_pca_kmeans::{
+    Pid, Seed, Tid, first_fold_rows, fold, pca, project, row_order_agrees, seed_from_document,
+};
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -289,6 +294,16 @@ struct Bound {
     manifest_sha256: String,
     skipped_updates: i64,
     moderated_out: BTreeSet<Tid>,
+    /// The capture's `in-conv` list: Python's row order restricted to the
+    /// participants its k-means saw at this update.
+    python_in_conv: Vec<Pid>,
+    /// A chain's first job after Python's state parted from the chain it
+    /// replaces: the class the admission bound (`Manifest::reseed`).
+    reseed: Option<Reseed>,
+    /// A PCA chain's first job seeded again: the superseded chain's newest
+    /// PCA output (`Manifest::pca_start`), whose components start the
+    /// power iteration.
+    pca_start: Option<Vec<u8>>,
     votes: VotesRead,
     start: Start,
     upstream: Option<Got>,
@@ -386,6 +401,21 @@ impl MathStep {
         } else {
             return Err(permanent("math_manifest_unreadable"));
         };
+        let pca_start = match &m.pca_start {
+            Some(p) if self.kind == MathKind::Pca => Some(
+                result(
+                    &mut tx,
+                    &p.job_id,
+                    &p.output_sha256,
+                    "math_pca_start_missing",
+                    "math_pca_start_mismatch",
+                )?
+                .0
+                .output,
+            ),
+            Some(_) => return Err(permanent("math_manifest_mismatch")),
+            None => None,
+        };
         let (mut upstream, mut upstream_votes, mut folded_in) = (None, None, None);
         if self.kind != MathKind::Pca {
             let u = m
@@ -459,6 +489,9 @@ impl MathStep {
             manifest_sha256: sha256_hex(&job.manifest),
             skipped_updates: m.skipped_updates,
             moderated_out: capture.moderated_out().clone(),
+            python_in_conv: capture.in_conv_order().to_vec(),
+            reseed: m.reseed,
+            pca_start,
             votes,
             start,
             upstream,
@@ -516,13 +549,40 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_pca(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
-                    Start::Seed(_, seed) => seed.pca,
+                    Start::Seed(_, seed) => {
+                        // The seed's rows are Python's in-conv list; the
+                        // first fold takes the whole read order when the
+                        // list follows it (polis_pca_kmeans::seed).
+                        let mut first = seed.pca;
+                        first.order.rows = first_fold_rows(&first.order.rows, votes);
+                        first
+                    }
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
-                let this = pca(&matrix, &previous.pca.comps);
+                // After a re-seed the iteration starts where Python's did:
+                // from the components the superseded chain last stored.
+                let this = match &b.pca_start {
+                    Some(bytes) => {
+                        let from =
+                            read_pca(bytes).map_err(|_| permanent("math_pca_start_unreadable"))?;
+                        pca(&matrix, &from.pca.comps)
+                    }
+                    None => pca(&matrix, &previous.pca.comps),
+                };
+                if let Some(class) = b.reseed {
+                    facts["reseed"] = json!(class.name());
+                }
                 facts["rows"] = json!(matrix.n_rows());
                 facts["comments"] = json!(matrix.n_cols());
+                // Whether the k-means of this update takes its participants
+                // in Python's order (the comparison reads it: an update whose
+                // order differs is not held to Python's k and groups).
+                facts["row_order"] = json!(if row_order_agrees(matrix.rows(), &b.python_in_conv) {
+                    "agrees"
+                } else {
+                    "differs"
+                });
                 write_pca(&PcaOutput {
                     pca: this,
                     order: matrix.into_order(),
@@ -535,9 +595,19 @@ impl MathStep {
                     Start::Previous(_, bytes) => {
                         read_kmeans(&bytes).map_err(|_| permanent("math_previous_unreadable"))?
                     }
-                    Start::Seed(_, seed) => seed.kmeans,
+                    // After a rebuild Python's smoother starts cold: the
+                    // seed counts the stored choice as it does. After a
+                    // parting, a pending switch the document cannot show
+                    // is lost (polis_pca_kmeans::seed, the module's notes).
+                    Start::Seed(_, seed) => match b.reseed {
+                        Some(Reseed::Rebuilt) => seed.after_rebuild().kmeans,
+                        _ => seed.kmeans,
+                    },
                     Start::Nothing => return Err(permanent("math_manifest_mismatch")),
                 };
+                if let Some(class) = b.reseed {
+                    facts["reseed"] = json!(class.name());
+                }
                 let proj: Vec<(Pid, Point)> = matrix
                     .rows()
                     .iter()
