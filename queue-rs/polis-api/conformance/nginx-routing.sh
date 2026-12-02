@@ -2449,7 +2449,7 @@ stub "$p-rust" polis-api 5100 200 rust
 for routes in votesRead,comments,nextComment postVotes,postComments \
   votesShadow,commentsShadow,votesReadShadow,commentsReadShadow,nextCommentShadow; do
   start "$routes"
-  ! included | grep -q 'polis_api_others\|polis_api_busy' || fail "$routes: the shared bound rendered with participation routes alone"
+  ! included | grep -qE 'polis_api_(others|busy)' || fail "$routes: the shared bound rendered with participation routes alone"
 done
 start pca2,owner-conversations,comments,reportComments,nextComment,reportExportPg,metadataQuery,testConnection,perfStats,testDatabase,contexts,domainWhitelist,metadataQuestions,metadataAnswers,conversationPage,locations,bid,myInvitesCsv,participantsRead,ptptois,votesRead,votesFamous,postVotes,postComments,metadataRead,metadataChoices,recentStarted,recentActivity,treeviteWaves,treeviteInvites,treeviteCsv,conversationPreload,participationRead,allConversations,reportsRead,bidToPid,conversationStats,statementImportance,topicSelections,treeviteMyInvites,treeviteMe,topicPrioritize,xidReport,opsCatchall,opsPage,opsWhoami,collectiveStatement,topicStats,delphiLogs,delphiRun,delphiResult,delphiTopicMap,delphiVisualizations,delphiReports,delphiRead,integratePage,adminPage,einvitesRead,legacyConversations,robots,delphiEntitlements
 conf=$(included)
