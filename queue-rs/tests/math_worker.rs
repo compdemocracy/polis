@@ -224,6 +224,8 @@ fn request<'a>(
         max_attempts,
         manifest,
         expected_previous: None,
+        inputs: &[],
+        refused: None,
     }
 }
 
