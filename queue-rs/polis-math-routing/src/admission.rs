@@ -2,14 +2,16 @@
 //! decoding it, and admitting the job in one transaction, or storing the
 //! refusal.
 //!
-//! The capture is read on the read pool's capture session (one statement,
-//! released before anything is decoded) and bound at admission: the
-//! admitting transaction stores its canonical bytes once in
-//! `math_job_inputs` by their SHA-256, stores the admission manifest (the
-//! capture's digest, `math_tick`, T, the previous job's id and output digest
-//! or none, the rule and its digest, the skipped updates, k, the code
-//! identity, the storage convention), enqueues the job with the manifest's
-//! digest as its input, and records the chain link; its source id is
+//! The capture is routing's own (`crate::capture`: the seven keys the plan
+//! reads, no participant id), read on the read pool's capture session (one
+//! statement, released before anything is decoded) and bound at admission:
+//! it is decoded from the very bytes that are stored, and the admitting
+//! transaction stores those bytes once in `math_job_inputs` by their
+//! SHA-256, stores the admission manifest (the capture's digest, `math_tick`,
+//! T, the previous job's id and output digest or none, the rule and its
+//! digest, the skipped updates, k, the code identity this build carries, the
+//! storage convention), enqueues the job with the manifest's digest as its
+//! input, and records the chain link; its source id is
 //! `tick:<math_tick>;capture:<sha256>`. The run reads exactly what was bound.
 //!
 //! A chain record is locked `FOR SHARE` by the admission and an admission
@@ -20,6 +22,8 @@
 //!
 //! Every chain record change here is one guarded `UPDATE` that names the
 //! state the due query read, so a stale view changes nothing.
+use crate::CODE_DIGEST;
+use crate::capture::{CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture};
 use crate::decode;
 use crate::due::{self, ChainView, Decision, Due, End, Start};
 use crate::read_pool::{ReadPool, Session};
@@ -30,7 +34,6 @@ use polis_queue_adapter::jobs::math::store::{
     self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
-use polis_queue_adapter::math::capture::{CAPTURE_SCHEMA, Capture, CaptureError, read_capture};
 use polis_routing_plan::RuleConfig;
 use postgres::Client;
 use serde_json::{Value, json};
@@ -180,11 +183,11 @@ pub fn act(
     let rule = *settings
         .rule_of(view.zid, &view.chain_key)
         .ok_or_else(|| anyhow!("routing_chain_not_listed"))?;
-    let read = read_capture(
+    let read = RoutingCapture::read(
         pool.session(Session::Capture)?,
         view.zid,
         &settings.math_env,
-        &settings.capture_limits(),
+        settings.max_capture_bytes,
     );
     let capture = match read {
         Ok(c) => c,
@@ -205,7 +208,7 @@ pub fn act(
             let refused = refuse(
                 db,
                 settings,
-                view,
+                due,
                 start,
                 math_tick,
                 &format!("tick:{math_tick};too-large:{bytes}"),
@@ -214,17 +217,18 @@ pub fn act(
             )?;
             return Ok(acted(ended, refused));
         }
-        Err(CaptureError::Shape(field)) => {
-            // The statement's tick is not returned with a shape refusal; the
-            // due query's is recorded (a newer row is read once more).
-            let tick = view.math_tick.unwrap_or(0);
+        Err(CaptureError::Shape { field, math_tick }) => {
+            // The tick the capture read, as for any other refusal.
+            if !still_due(due, math_tick, settings) {
+                return Ok(acted(ended, Outcome::Skipped(no_newer(math_tick))));
+            }
             let refused = refuse(
                 db,
                 settings,
-                view,
+                due,
                 start,
-                tick,
-                &format!("tick:{tick};shape:{field}"),
+                math_tick,
+                &format!("tick:{math_tick};shape:{field}"),
                 &format!("capture_shape: {field}"),
                 &rule,
             )?;
@@ -236,11 +240,15 @@ pub fn act(
     if !still_due(due, tick, settings) {
         return Ok(acted(ended, Outcome::Skipped(no_newer(tick))));
     }
+    // What is stored is what is decoded: the capture read back from the
+    // bytes the admission stores, as the run will read it.
+    let stored = capture.canonical_bytes();
+    let capture = RoutingCapture::from_stored(&stored)?;
     if let Err(refusal) = decode::frames(&capture, &rule, &settings.source_limits) {
         let refused = refuse(
             db,
             settings,
-            view,
+            due,
             start,
             tick,
             &capture.source_id(),
@@ -249,7 +257,7 @@ pub fn act(
         )?;
         return Ok(acted(ended, refused));
     }
-    let outcome = admit(db, settings, view, start, &capture, &rule)?;
+    let outcome = admit(db, settings, view, start, &capture, &stored, &rule)?;
     Ok(acted(ended, outcome))
 }
 
@@ -270,7 +278,7 @@ pub fn still_due(due: &Due, captured_tick: i64, settings: &RoutingSettings) -> b
             End::Supersede { .. } => ChainState::Superseded,
         };
     }
-    match due::decide(&view, settings.every_updates, &settings.code_digest) {
+    match due::decide(&view, settings.every_updates, CODE_DIGEST) {
         Decision::Act {
             start: Some(start), ..
         } => Some(&start) == due.start.as_ref(),
@@ -340,21 +348,23 @@ fn manifest(
         "previous": previous,
         "skipped_updates": skipped_updates,
         "every_updates": settings.every_updates,
-        "code_digest": settings.code_digest,
+        "code_digest": CODE_DIGEST,
         // The storage convention the capture's update was computed under,
         // named through the convention module; no vote is read here.
         "storage_agree": StorageConvention::CURRENT.agree,
     }))
 }
 
-/// Admits the job for one captured update: the capture stored by its
-/// digest and the manifest, in one transaction with the queue's admission.
+/// Admits the job for one captured update: the capture's bytes (`stored`,
+/// the ones it was decoded from) stored by their digest and the manifest, in
+/// one transaction with the queue's admission.
 fn admit(
     db: &mut Client,
     settings: &RoutingSettings,
     view: &ChainView,
     start: &Start,
-    capture: &Capture,
+    capture: &RoutingCapture,
+    stored: &[u8],
     rule: &RuleConfig,
 ) -> Result<Outcome> {
     let tick = capture.math_tick();
@@ -367,27 +377,26 @@ fn admit(
             (tick - p.tick - 1).max(0),
         ),
     };
-    let capture_bytes = capture.canonical_bytes();
-    let capture_digest = capture.digest();
+    let capture_digest = polis_queue_adapter::math::sha256_hex(stored);
     let body = manifest(
         settings,
         view,
         rule,
         previous,
-        json!({"sha256": capture_digest, "schema": CAPTURE_SCHEMA, "math_tick": tick,
+        json!({"sha256": capture_digest, "schema": ROUTING_CAPTURE_SCHEMA, "math_tick": tick,
                "t": capture.t()}),
         Value::Null,
         skipped,
     );
-    let source_id = capture.source_id();
-    let inputs: [&[u8]; 1] = [&capture_bytes];
+    let source_id = format!("tick:{tick};capture:{capture_digest}");
+    let inputs: [&[u8]; 1] = [stored];
     let req = AdmitRequest {
         zid: view.zid,
         kind: crate::KIND,
         chain_key: &view.chain_key,
         source_id: &source_id,
         order_key: tick,
-        code_digest: &settings.code_digest,
+        code_digest: CODE_DIGEST,
         priority: PRIORITY,
         max_attempts: MAX_ATTEMPTS,
         manifest: &body,
@@ -414,21 +423,26 @@ fn admit(
 }
 
 /// Stores a refused update: on the active chain's record when the job
-/// would have continued it, else as a new chain's root that is stopped from
-/// the start with the refusal on its record (its job is never claimed and
-/// the ended-chain sweep cancels it). Either way the next due query reads it
-/// and the same update is not read again.
+/// would have continued it; on the ended chain's record when the chain is
+/// due again only because the tick moved on (`due::refusal_home`); else (no
+/// chain for the key, a tick that went down, a new code identity) as a new
+/// chain's root that is stopped from the start with the refusal on its
+/// record (its job is never claimed and the ended-chain sweep cancels it).
+/// Either way the next due query reads it and the same update is not read
+/// again, and repeated refusals after a chain has ended add no chain and no
+/// queue job.
 #[allow(clippy::too_many_arguments)]
 fn refuse(
     db: &mut Client,
     settings: &RoutingSettings,
-    view: &ChainView,
+    due: &Due,
     start: &Start,
     tick: i64,
     source_id: &str,
     reason: &str,
     rule: &RuleConfig,
 ) -> Result<Outcome> {
+    let view = &due.view;
     let source_id: String = source_id.chars().take(256).collect();
     let reason: String = reason.chars().take(256).collect();
     let refused = |root_job_id| {
@@ -466,6 +480,42 @@ fn refuse(
             })
         }
         Start::Root => {
+            if let Some((root, state)) =
+                due::refusal_home(due, tick, settings.every_updates, CODE_DIGEST)
+            {
+                // One guarded UPDATE of the ended chain's refused columns:
+                // still in the state read, the refusal newer than the stored
+                // one, and no chain of the key active (another worker's root).
+                let state = match state {
+                    ChainState::Stopped => "stopped",
+                    ChainState::Superseded => "superseded",
+                    ChainState::Active => return Err(anyhow!("routing_refusal_home_active")),
+                };
+                let n = db.execute(
+                    "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
+                     refused_reason = $5, updated_at = clock_timestamp() \
+                     WHERE env = $1 AND root_job_id = $2 AND state = $6 \
+                     AND (refused_order_key IS NULL OR refused_order_key < $3) \
+                     AND NOT EXISTS (SELECT 1 FROM public.math_job_chains a \
+                       WHERE a.env = $1 AND a.zid = $7 AND a.kind = 'routing_weights' \
+                       AND a.chain_key = $8 AND a.state = 'active')",
+                    &[
+                        &settings.env,
+                        &root,
+                        &tick,
+                        &source_id,
+                        &reason,
+                        &state,
+                        &view.zid,
+                        &view.chain_key.as_str(),
+                    ],
+                )?;
+                return Ok(if n == 1 {
+                    refused(root)
+                } else {
+                    Outcome::Skipped("the chain moved since the due query".into())
+                });
+            }
             let body = manifest(
                 settings,
                 view,
@@ -481,7 +531,7 @@ fn refuse(
                 chain_key: &view.chain_key,
                 source_id: &source_id,
                 order_key: tick,
-                code_digest: &settings.code_digest,
+                code_digest: CODE_DIGEST,
                 priority: PRIORITY,
                 max_attempts: MAX_ATTEMPTS,
                 manifest: &body,

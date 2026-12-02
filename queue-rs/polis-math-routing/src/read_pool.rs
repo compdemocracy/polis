@@ -2,8 +2,15 @@
 //! query and one for captures, reading as `polis_math_worker` (the role
 //! migration 000051 grants `SELECT` on `math_main`, the math tables and
 //! five columns of the queue's jobs), each statement bounded by a 2 s
-//! statement timeout and a 1 s lock timeout. They point at the replica when
-//! one is configured: the caller's connect function chooses the database.
+//! statement timeout and a 1 s lock timeout.
+//!
+//! The due session is opened on the primary: it reads the chain records and
+//! queue states the worker has just written there (a replica behind them
+//! would hold a completed chain's next job back, or capture an update the
+//! chain already took), and only small rows (`math_main`'s tick and
+//! `modified`, never its document). The capture session reads the document
+//! and is opened on the replica when one is configured. Each session's
+//! connect function chooses its database.
 //!
 //! A session is checked by a round trip before each use and replaced if the
 //! server ended it. Nothing is kept but the two connections.
@@ -30,17 +37,21 @@ type Connect = Box<dyn FnMut() -> Result<Client> + Send>;
 
 /// Two read-only sessions, opened when first used.
 pub struct ReadPool {
-    connect: Connect,
+    connect: [Connect; 2],
     sessions: [Option<Client>; 2],
 }
 
 impl ReadPool {
-    /// A pool whose sessions `connect` opens (on the replica when one is
-    /// configured, else on the primary), as a login that holds
+    /// A pool whose due session `due` opens (on the primary) and whose
+    /// capture session `capture` opens (on the replica when one is
+    /// configured, else on the primary), each as a login that holds
     /// `polis_math_worker`.
-    pub fn new(connect: impl FnMut() -> Result<Client> + Send + 'static) -> Self {
+    pub fn new(
+        due: impl FnMut() -> Result<Client> + Send + 'static,
+        capture: impl FnMut() -> Result<Client> + Send + 'static,
+    ) -> Self {
         Self {
-            connect: Box::new(connect),
+            connect: [Box::new(due), Box::new(capture)],
             sessions: [None, None],
         }
     }
@@ -56,7 +67,7 @@ impl ReadPool {
             .is_some_and(|c| !c.is_closed() && c.is_valid(Duration::from_secs(5)).is_ok());
         if !alive {
             self.sessions[slot] = None;
-            let mut client = (self.connect)()?;
+            let mut client = (self.connect[slot])()?;
             open(&mut client)?;
             self.sessions[slot] = Some(client);
         }

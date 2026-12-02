@@ -37,7 +37,9 @@ const ENV: &str = "test";
 const LABEL: &str = "prod";
 const LOGIN: &str = "polis_routing_worker_test";
 const TEMPLATE: &str = "routing_release";
-const CODE: &str = "0123456789abcdef0123456789abcdef01234567";
+/// This build's code identity: what the admission records and the run reports.
+const CODE: &str = polis_math_routing::CODE_DIGEST;
+/// An earlier build's code identity.
 const OTHER_CODE: &str = "fedcba9876543210fedcba9876543210fedcba98";
 static BUILT: Mutex<bool> = Mutex::new(false);
 
@@ -126,10 +128,15 @@ impl Db {
         Client::connect(&url_for(&self.name, LOGIN), NoTls).unwrap()
     }
 
-    /// A fresh read pool, as a worker that just started would open.
+    /// A fresh read pool, as a worker that just started would open (one
+    /// database here: the due session's primary and the capture session's
+    /// replica are the same).
     fn pool(&self) -> ReadPool {
-        let url = url_for(&self.name, LOGIN);
-        ReadPool::new(move || Ok(Client::connect(&url, NoTls)?))
+        let (due, capture) = (url_for(&self.name, LOGIN), url_for(&self.name, LOGIN));
+        ReadPool::new(
+            move || Ok(Client::connect(&due, NoTls)?),
+            move || Ok(Client::connect(&capture, NoTls)?),
+        )
     }
 
     /// The math worker mode, running routing weights jobs with `step`.
@@ -260,7 +267,6 @@ fn settings(zids: &[i32], rules: &[RuleConfig], k: u32) -> RoutingSettings {
         every_updates: k,
         max_capture_bytes: 4 * 1024 * 1024,
         source_limits: SourceLimits::default(),
-        code_digest: CODE.into(),
     };
     s.check().unwrap();
     s
@@ -353,7 +359,7 @@ fn due_admits_when_math_tick_moved() {
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(
         (stored["math_tick"].clone(), stored["schema"].clone()),
-        (json!(1), json!("polis-math-capture/1"))
+        (json!(1), json!("polis-math.routing-capture/1"))
     );
     assert!(stored["projection"]["group-votes"].is_object());
     // The manifest names the capture, the rule, the code and no previous job.
@@ -624,11 +630,17 @@ fn a_new_code_identity_makes_every_chain_due_once_and_a_new_chain_admits_the_sam
     db.tick(1, 5);
     let first = pass(&db, &s);
     assert_eq!(first.admitted().len(), 2);
-    finish_all(&db, ok_step());
-    // A new build of the routing code: every chain starts again, once, on the same update.
-    let mut s2 = s.clone();
-    s2.code_digest = OTHER_CODE.into();
-    let r = pass(&db, &s2);
+    // The jobs were run by an earlier build of the routing code: their
+    // results name its code identity.
+    finish_all(
+        &db,
+        Fixed {
+            fail: None,
+            code: OTHER_CODE,
+        },
+    );
+    // This build: every chain starts again, once, on the same update.
+    let r = pass(&db, &s);
     assert_eq!(r.admitted().len(), 2, "{r:?}");
     for a in r.admitted() {
         assert!(
@@ -649,16 +661,11 @@ fn a_new_code_identity_makes_every_chain_due_once_and_a_new_chain_admits_the_sam
         assert_ne!(a.root_job_id, old.root_job_id);
         assert_eq!(db.chain(old.root_job_id).state, ChainState::Superseded);
     }
-    // Once: the new chains' jobs are in flight, then succeed under the new code.
-    assert!(pass(&db, &s2).acted.is_empty());
-    finish_all(
-        &db,
-        Fixed {
-            fail: None,
-            code: OTHER_CODE,
-        },
-    );
-    assert!(pass(&db, &s2).acted.is_empty());
+    // Once: the new chains' jobs are in flight, then succeed under this
+    // build's code, the constant the due rule compares with.
+    assert!(pass(&db, &s).acted.is_empty());
+    finish_all(&db, ok_step());
+    assert!(pass(&db, &s).acted.is_empty());
 }
 
 #[test]
@@ -897,8 +904,11 @@ fn two_admitters_of_one_update_leave_one_queued_job_and_no_orphan() {
             let (url, barrier, s) = (url_for(&db.name, LOGIN), barrier.clone(), s.clone());
             std::thread::spawn(move || {
                 let mut c = Client::connect(&url, NoTls).unwrap();
-                let pool_url = url.clone();
-                let mut pool = ReadPool::new(move || Ok(Client::connect(&pool_url, NoTls)?));
+                let (due_url, capture_url) = (url.clone(), url.clone());
+                let mut pool = ReadPool::new(
+                    move || Ok(Client::connect(&due_url, NoTls)?),
+                    move || Ok(Client::connect(&capture_url, NoTls)?),
+                );
                 let due = due::due(pool.session(Session::Due).unwrap(), &s).unwrap();
                 barrier.wait();
                 admission::act(&mut c, &mut pool, &s, &due[0]).unwrap()
@@ -1041,4 +1051,166 @@ fn the_read_pool_reads_as_the_math_worker_and_writes_nothing() {
         .unwrap()
         .get(0);
     assert_ne!(again, pid);
+}
+
+#[test]
+fn capture_stores_no_participant_id() {
+    // The document carries participant ids (`in-conv`, the base clusters'
+    // members, `user-vote-counts`); nothing a routing admission stores does.
+    let mut db = Db::new();
+    let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
+    db.tick(1, 1);
+    assert_eq!(pass(&db, &s).admitted().len(), 2);
+    // A refused update with no chain is stored too (a stopped root's manifest).
+    let mut bad = document(1);
+    bad["comment-priorities"] = json!([1.0]);
+    db.math(2, LABEL, 1, 101, &bad);
+    let s2 = settings(&[2], &[RuleConfig::StoredWeights1], 1);
+    assert_eq!(pass(&db, &s2).refused().len(), 1);
+    let rows = db
+        .su
+        .query("SELECT body FROM math_job_inputs WHERE env=$1", &[&ENV])
+        .unwrap();
+    assert!(rows.len() >= 4, "{}", rows.len());
+    let mut captures = 0;
+    for row in rows {
+        let body: Vec<u8> = row.get(0);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        for key in [
+            "in-conv",
+            "user-vote-counts",
+            "votes-base",
+            "repness",
+            "consensus",
+            "mod-out",
+            "comps",
+        ] {
+            assert!(!text.contains(&format!("\"{key}\"")), "{key} in {text}");
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+            continue;
+        };
+        if v["schema"] == json!("polis-math.routing-capture/1") {
+            captures += 1;
+            // The members are counted, never named: three participants.
+            assert_eq!(
+                v["projection"]["base-clusters"],
+                json!({"id": [0], "members": [[0, 0, 0]]})
+            );
+            assert_eq!(
+                v["projection"]["pca"],
+                json!({"comment-extremity": [0.5, 0.0, 1.25]})
+            );
+            let mut keys: Vec<&str> = v["projection"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let mut want = polis_math_routing::capture::ROUTING_KEYS.to_vec();
+            want.sort_unstable();
+            assert_eq!(keys, want);
+        }
+    }
+    // One capture, shared by the two chains of conversation 1.
+    assert_eq!(captures, 1);
+}
+
+#[test]
+fn repeated_refusals_after_an_ended_chain_add_no_chain_and_no_queue_job() {
+    let mut db = Db::new();
+    let mut s = one();
+    s.max_capture_bytes = 64;
+    let chains = |db: &mut Db| -> i64 { db.scalar("SELECT count(*) FROM math_job_chains", &[]) };
+    let refused_key = |db: &mut Db, root: Uuid| -> Option<i64> {
+        db.scalar(
+            "SELECT refused_order_key FROM math_job_chains WHERE env=$1 AND root_job_id=$2",
+            &[&ENV, &root],
+        )
+    };
+    // With no chain, the first refusal is a stopped root.
+    db.tick(1, 1);
+    let r = pass(&db, &s);
+    assert_eq!(r.refused().len(), 1, "{r:?}");
+    let root = r.refused()[0].root_job_id;
+    assert_eq!((chains(&mut db), db.jobs()), (1, 1));
+    // Every later refusal is recorded on that chain's own record.
+    for tick in 2..=4 {
+        db.tick(1, tick);
+        let r = pass(&db, &s);
+        let refused = r.refused();
+        assert_eq!(refused.len(), 1, "{r:?}");
+        assert_eq!((refused[0].root_job_id, refused[0].math_tick), (root, tick));
+        assert_eq!((chains(&mut db), db.jobs()), (1, 1));
+        assert_eq!(refused_key(&mut db, root), Some(tick));
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    assert_eq!(db.chain(root).state, ChainState::Stopped);
+    // After a chain whose job died, the same.
+    s.max_capture_bytes = 4 * 1024 * 1024;
+    db.tick(1, 5);
+    let second = the_one_admitted(&pass(&db, &s));
+    assert_ne!(second.root_job_id, root);
+    finish_all(
+        &db,
+        Fixed {
+            fail: Some(StepFailure::permanent("routing_plan_refused")),
+            code: CODE,
+        },
+    );
+    assert_eq!(db.chain(second.root_job_id).state, ChainState::Stopped);
+    s.max_capture_bytes = 64;
+    for tick in 6..=7 {
+        db.tick(1, tick);
+        let r = pass(&db, &s);
+        let refused = r.refused();
+        assert_eq!(refused.len(), 1, "{r:?}");
+        assert_eq!(refused[0].root_job_id, second.root_job_id);
+        assert_eq!(refused_key(&mut db, second.root_job_id), Some(tick));
+    }
+    assert_eq!((chains(&mut db), db.jobs()), (2, 2));
+    // A good update after them starts a new chain.
+    s.max_capture_bytes = 4 * 1024 * 1024;
+    db.tick(1, 8);
+    let third = the_one_admitted(&pass(&db, &s));
+    assert_eq!((third.math_tick, third.previous_job_id), (8, None));
+}
+
+#[test]
+fn a_completed_chain_is_not_due_again_on_the_same_tick() {
+    let mut db = Db::new();
+    let s = settings(
+        &[1, 2],
+        &[RuleConfig::StoredWeights1, RuleConfig::Uniform1],
+        1,
+    );
+    db.tick(1, 3);
+    db.tick(2, 8);
+    assert_eq!(pass(&db, &s).admitted().len(), 4);
+    // The run reports the build's code identity, the constant the admission
+    // recorded and the due rule compares with.
+    assert_eq!(finish_all(&db, ok_step()), 4);
+    let recorded: Vec<String> = db
+        .su
+        .query(
+            "SELECT DISTINCT code_digest FROM math_job_results WHERE env=$1",
+            &[&ENV],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(recorded, vec![CODE.to_owned()]);
+    assert!(
+        CODE.len() == 64
+            && CODE
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    // However often it is asked on the same updates: nothing.
+    for _ in 0..3 {
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    assert_eq!(db.jobs(), 4);
 }

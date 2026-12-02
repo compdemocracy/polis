@@ -11,18 +11,22 @@ A query over stored rows, never a timer. For each listed conversation and rule, 
 - an active chain: due once the stored `math_tick` has moved at least k updates past the newest tick the chain admitted or refused (k is a setting, counted in updates, 1 by default); in a surge the newest tick is taken, and the job records how many updates it skipped;
 - an active chain whose newest job is dead or cancelled: stopped with that reason; a new chain starts at the next update;
 - a tick lower than the chain's: the chain is superseded and a new one starts from that update;
-- a new code identity: the chain is superseded and a new one starts, once;
+- a new code identity: the chain is superseded and a new one starts, once. The code identity is built in, not a setting: a digest of the sources of this crate, `polis-routing-plan` and `polis-routing-equation`, taken by `build.rs` (`CODE_DIGEST`). The admission records it, the due rule compares with it, and the run reports it, so a chain this build completed is never due again on the same update;
 - oldest waiting update first.
 
 Any worker, after any restart, gets the same answer from the same rows.
 
 ## Admission
 
-For each due chain: the capture (one statement over the `math_main` row, on the worker's own read-only session), its decode into the routing plan's frames (`polis-routing-plan`), then one transaction that stores the capture once by its SHA-256, stores the admission manifest (the capture's digest, `math_tick`, T, the previous job and its output digest or none, the rule and its digest, k, the skipped updates, the code identity) and enqueues the job; its source id is `tick:<math_tick>;capture:<sha256>`. A capture the plan crate refuses, or one over the size limit, is stored as the chain's refused capture and is never read again.
+For each due chain: the capture, its decode into the routing plan's frames (`polis-routing-plan`), then one transaction that stores the capture once by its SHA-256, stores the admission manifest (the capture's digest, `math_tick`, T, the previous job and its output digest or none, the rule and its digest, k, the skipped updates, the code identity) and enqueues the job; its source id is `tick:<math_tick>;capture:<sha256>`.
+
+The capture is routing's own (`src/capture.rs`): one statement over the `math_main` row, on the worker's own read-only session, reading only the seven keys the routing plan reads (`group-votes`, `pca.comment-extremity`, `tids`, `meta-tids`, `comment-priorities`, `group-clusters`, and `base-clusters` as its ids and members). Each members list is replaced in the statement by a list of zeros of the same length, since the plan only counts them: no participant id leaves the database or is stored. The size limit measures exactly these keys. The decode reads the capture back from the bytes that are stored, as the run will.
+
+A capture the plan crate refuses, or one over the size limit, is stored as a refused capture and is never read again: on the active chain's record; on the ended chain's record when the chain is due again only because the tick moved on (so repeated refusals add no chain and no queue job); and otherwise (no chain yet, a tick that went down, a new code identity) as a new chain stopped from the start.
 
 ## How the participation path stays clear
 
-Every read is a plain `SELECT` on the worker's own two read-only sessions (2 s statement timeout, 1 s lock timeout, reading as `polis_math_worker`, the replica when configured): `ACCESS SHARE` only, released before anything is decoded. Every write is on the queue's tables (through the queue's functions) and migration 000051's tables, which no vote, comment or next-comment request reads. No vote is read.
+Every read is a plain `SELECT` on the worker's own two read-only sessions (2 s statement timeout, 1 s lock timeout, reading as `polis_math_worker`; the due query's on the primary, since it reads small rows the worker has just written there, and the captures' on the replica when one is configured): `ACCESS SHARE` only, released before anything is decoded. Every write is on the queue's tables (through the queue's functions) and migration 000051's tables, which no vote, comment or next-comment request reads. No vote is read.
 
 ## Why a crate of its own
 

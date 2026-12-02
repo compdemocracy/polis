@@ -1,56 +1,24 @@
-//! A capture to the routing plan's frames, through `polis-routing-plan`
-//! (`Projection::parse`, then `frames`): a pure function over the capture
-//! the admission stored. The run calls it; admission calls it too, so a
-//! capture the plan crate refuses is recorded as the chain's refused capture
-//! instead of being admitted.
+//! A routing capture to the routing plan's frames, through
+//! `polis-routing-plan` (`Projection::parse`, then `frames`): a pure
+//! function over the capture as stored. The run calls it; admission calls it
+//! too, on the capture read back from the bytes it stores, so a capture the
+//! plan crate refuses is recorded as the chain's refused capture instead of
+//! being admitted.
 //!
-//! The capture carries every field the Python engine wrote that the math
-//! steps or the weights read; the routing projection is the seven of them
-//! the plan crate reads (`group-votes`, `pca` holding only
-//! `comment-extremity`, `tids`, `meta-tids`, `comment-priorities`,
-//! `group-clusters`, `base-clusters`), in the capture's canonical byte form.
+//! The capture holds only the seven keys the plan crate reads (`crate::capture`).
 //! The frames hold comment ids, counts and extremities, never a participant:
-//! `base-clusters` is read only for the plan crate's membership check.
-use polis_queue_adapter::math::canonical::canonical_json;
-use polis_queue_adapter::math::capture::Capture;
+//! `base-clusters` is read only for the plan crate's membership check, which
+//! counts each base cluster's members and never reads one.
+use crate::capture::RoutingCapture;
 use polis_routing_plan::{
     FrameNeeds, Frames, Key, Limit, Projection, RowIdentity, RuleConfig, SourceLimits,
     SourceRefusal,
 };
-use serde_json::{Map, Value, json};
-
-/// The keys of the routing projection, as the plan crate reads them.
-pub const ROUTING_KEYS: [&str; 7] = [
-    "group-votes",
-    "pca",
-    "tids",
-    "meta-tids",
-    "comment-priorities",
-    "group-clusters",
-    "base-clusters",
-];
-
-/// The routing projection of a capture, as canonical JSON bytes: the seven
-/// keys, `pca` reduced to `comment-extremity`. A field the document lacks
-/// is null, as the capture holds it.
-pub fn routing_projection(capture: &Capture) -> Vec<u8> {
-    let field = |name: &str| capture.field(name).cloned().unwrap_or(Value::Null);
-    let mut out = Map::new();
-    for key in ROUTING_KEYS {
-        let value = if key == "pca" {
-            json!({"comment-extremity": field("pca")["comment-extremity"].clone()})
-        } else {
-            field(key)
-        };
-        out.insert(key.to_owned(), value);
-    }
-    canonical_json(&Value::Object(out))
-}
 
 /// The row identity the plan crate names a read by: the conversation, the
 /// label, the row's `math_tick` column and T. The database time is the
 /// row's `modified` (0 when the row has none): it is not part of any id.
-pub fn row_identity(capture: &Capture) -> RowIdentity {
+pub fn row_identity(capture: &RoutingCapture) -> RowIdentity {
     RowIdentity {
         zid: capture.zid(),
         math_env: capture.math_env().to_owned(),
@@ -62,7 +30,7 @@ pub fn row_identity(capture: &Capture) -> RowIdentity {
 
 /// The frames a rule reads from a capture, or the plan crate's refusal.
 pub fn frames(
-    capture: &Capture,
+    capture: &RoutingCapture,
     rule: &RuleConfig,
     limits: &SourceLimits,
 ) -> Result<Frames, SourceRefusal> {
@@ -71,11 +39,11 @@ pub fn frames(
 
 /// The frames named by `needs` from a capture, or the plan crate's refusal.
 pub fn frames_with(
-    capture: &Capture,
+    capture: &RoutingCapture,
     needs: FrameNeeds,
     limits: &SourceLimits,
 ) -> Result<Frames, SourceRefusal> {
-    let bytes = routing_projection(capture);
+    let bytes = capture.projection_bytes();
     let projection = Projection::parse(&bytes, row_identity(capture), limits)?;
     projection.frames(needs)
 }
@@ -118,25 +86,18 @@ fn limit_name(limit: Limit) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
-    /// A document's projection as the capture statement builds it, with
-    /// every field consistent: one group of three participants in one base
-    /// cluster, three comments.
-    fn capture_of(edit: impl FnOnce(&mut Value)) -> Capture {
+    /// A capture as the statement builds it, with every key consistent: one
+    /// group of three participants in one base cluster (its members counted,
+    /// never named), three comments.
+    fn capture_of(edit: impl FnOnce(&mut Value)) -> RoutingCapture {
         let mut p = json!({
-            "mod-out": [7],
             "meta-tids": [1],
-            "in-conv": [11, 12, 15],
             "tids": [3, 7, 1],
-            "pca": {"center": [0.25, 0.5], "comps": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                    "comment-extremity": [0.5, 0.0, 1.25]},
-            "base-clusters": {"x": [0.5], "y": [-0.5], "id": [0], "count": [3],
-                              "members": [[11, 12, 15]]},
+            "pca": {"comment-extremity": [0.5, 0.0, 1.25]},
+            "base-clusters": {"id": [0], "members": [[0, 0, 0]]},
             "group-clusters": [{"id": 0, "members": [0], "center": [0.5, -0.5]}],
-            "user-vote-counts": {"11": 2, "12": 1, "15": 3},
-            "votes-base": null,
-            "repness": {"0": []},
-            "consensus": {"agree": [], "disagree": []},
             "comment-priorities": {"3": 1.5, "7": 0.25, "1": 2.0},
             "group-votes": {"0": {"n-members": 3, "votes": {
                 "3": {"A": 1, "D": 1, "S": 3},
@@ -144,48 +105,10 @@ mod tests {
                 "1": {"A": 2, "D": 0, "S": 2}}}}
         });
         edit(&mut p);
-        match Capture::from_row(
-            5,
-            "prod",
-            41,
-            1_700_000_000_123,
-            9,
-            Some(77),
-            &p.to_string(),
-        ) {
+        match RoutingCapture::from_row(5, "prod", 41, 1_700_000_000_123, Some(77), &p.to_string()) {
             Ok(c) => c,
             Err(e) => panic!("{e}"),
         }
-    }
-
-    #[test]
-    fn the_routing_projection_is_the_seven_keys_with_extremity_alone() {
-        let c = capture_of(|_| {});
-        let text = String::from_utf8(routing_projection(&c)).unwrap_or_default();
-        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let keys: Vec<&str> = v
-            .as_object()
-            .map(|o| o.keys().map(String::as_str).collect())
-            .unwrap_or_default();
-        let mut want = ROUTING_KEYS.to_vec();
-        want.sort_unstable();
-        assert_eq!(keys, want);
-        assert_eq!(v["pca"], json!({"comment-extremity": [0.5, 0.0, 1.25]}));
-        // Nothing of the participants' counts or the math steps' fields.
-        for absent in [
-            "in-conv",
-            "user-vote-counts",
-            "votes-base",
-            "mod-out",
-            "comps",
-        ] {
-            assert!(!text.contains(absent), "{absent}");
-        }
-        // The same capture gives the same bytes.
-        assert_eq!(
-            routing_projection(&c),
-            routing_projection(&capture_of(|_| {}))
-        );
     }
 
     #[test]
@@ -202,7 +125,8 @@ mod tests {
         assert!(stored.groups().is_none() && stored.extremity().is_none());
         let uniform = frames(&c, &RuleConfig::Uniform1, &limits);
         assert!(uniform.is_ok_and(|f| f.stored().is_none() && f.groups().is_none()));
-        // Every frame, the group frame checked against both cluster lists.
+        // Every frame, the group frame checked against both cluster lists:
+        // the members lists are counted, so zeros in place of ids pass.
         let all = frames_with(&c, FrameNeeds::all(), &limits);
         let all = match all {
             Ok(f) => f,
@@ -213,6 +137,21 @@ mod tests {
         assert_eq!(all.counts().cells, 3);
         // One source id for every rule: the update, not the rule.
         assert_eq!(stored.source(), all.source());
+        // The same capture read back from its stored bytes gives the same frames.
+        let back = RoutingCapture::from_stored(&c.canonical_bytes());
+        let back = match back {
+            Ok(b) => b,
+            Err(e) => panic!("{e}"),
+        };
+        let again = frames_with(&back, FrameNeeds::all(), &limits);
+        assert!(again.is_ok_and(|f| f.source() == all.source()));
+        // A member count that does not add up is still refused.
+        let short = capture_of(|p| p["base-clusters"]["members"] = json!([[0, 0]]));
+        let r = frames_with(&short, FrameNeeds::all(), &limits);
+        assert_eq!(
+            r.err().map(|e| refusal_name(&e)).as_deref(),
+            Some("members_mismatch")
+        );
     }
 
     #[test]

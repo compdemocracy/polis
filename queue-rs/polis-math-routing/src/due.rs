@@ -32,6 +32,11 @@
 //!   admitted or refused, or went below it, or when its newest result names
 //!   another code identity.
 //!
+//! The code identity compared is the one this build carries
+//! (`crate::CODE_DIGEST`), the same constant the admission records and the
+//! run reports, so a chain completed by this build is never due again on the
+//! same update.
+//!
 //! The same rows give the same answer to any worker after any restart.
 use crate::settings::RoutingSettings;
 use anyhow::{Result, anyhow};
@@ -253,12 +258,37 @@ pub fn due(read: &mut impl GenericClient, settings: &RoutingSettings) -> Result<
     Ok(read_views(read, settings)?
         .into_iter()
         .filter_map(
-            |view| match decide(&view, settings.every_updates, &settings.code_digest) {
+            |view| match decide(&view, settings.every_updates, crate::CODE_DIGEST) {
                 Decision::NotDue(_) => None,
                 Decision::Act { end, start } => Some(Due { view, end, start }),
             },
         )
         .collect())
+}
+
+/// Where a refused update that would have started a new root is recorded:
+/// on the ended chain the due query read (or the one this action stops), when
+/// that chain is due again only because the tick moved at least k updates
+/// past the newest tick it admitted or refused, under the same code identity.
+/// One guarded `UPDATE` then records it there, and no chain or queue job is
+/// made for it. None when the key has no chain, the tick went down, the code
+/// identity changed, or this action supersedes the chain: a stopped root
+/// records the refusal then, once for each such event (recording it on the
+/// old chain could leave that chain due on every pass).
+pub fn refusal_home(due: &Due, tick: i64, k: u32, code: &str) -> Option<(Uuid, ChainState)> {
+    let chain = due.view.chain.as_ref()?;
+    let state = match (&due.end, chain.state) {
+        (Some(End::Stop { .. }), _) => ChainState::Stopped,
+        (Some(End::Supersede { .. }), _) | (None, ChainState::Active) => return None,
+        (None, ended) => ended,
+    };
+    let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key)?;
+    let same_code = chain
+        .newest_code_digest
+        .as_deref()
+        .is_none_or(|c| c == code);
+    (same_code && tick >= base.saturating_add(i64::from(k.max(1))))
+        .then_some((chain.root_job_id, state))
 }
 
 fn newest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
@@ -419,6 +449,67 @@ mod tests {
             Decision::Act { end, .. } => end.as_ref(),
             Decision::NotDue(_) => None,
         }
+    }
+
+    fn due_of(v: ChainView, code: &str) -> Due {
+        match decide(&v, 1, code) {
+            Decision::Act { end, start } => Due {
+                view: v,
+                end,
+                start,
+            },
+            Decision::NotDue(n) => panic!("{n:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_an_ended_chain_is_recorded_on_it_only_when_the_tick_moved_on() {
+        let root = Uuid::from_u128(1);
+        let stopped = || Some(chain(ChainState::Stopped, Some((5, "dead")), Some(6)));
+        // Moved past the newest refused tick: recorded on the stopped chain.
+        let d = due_of(view(Some(7), stopped()), CODE);
+        assert_eq!(
+            refusal_home(&d, 7, 1, CODE),
+            Some((root, ChainState::Stopped))
+        );
+        // The tick went down, or the code identity changed: a stopped root.
+        let d = due_of(view(Some(2), stopped()), CODE);
+        assert_eq!(refusal_home(&d, 2, 1, CODE), None);
+        let d = due_of(view(Some(6), stopped()), OTHER);
+        assert_eq!(refusal_home(&d, 6, 1, OTHER), None);
+        // No chain at all: a stopped root.
+        let d = due_of(view(Some(1), None), CODE);
+        assert_eq!(refusal_home(&d, 1, 1, CODE), None);
+        // A chain this action stops (its job dead) and that moved on: on it.
+        let d = due_of(
+            view(
+                Some(6),
+                Some(chain(ChainState::Active, Some((5, "dead")), None)),
+            ),
+            CODE,
+        );
+        assert_eq!(
+            refusal_home(&d, 6, 1, CODE),
+            Some((root, ChainState::Stopped))
+        );
+        // A chain this action supersedes: a stopped root.
+        let d = due_of(
+            view(
+                Some(2),
+                Some(chain(ChainState::Active, Some((5, "running")), None)),
+            ),
+            CODE,
+        );
+        assert_eq!(refusal_home(&d, 2, 1, CODE), None);
+        // The active chain's own refusals are not this function's.
+        let d = due_of(
+            view(
+                Some(6),
+                Some(chain(ChainState::Active, Some((5, "succeeded")), None)),
+            ),
+            CODE,
+        );
+        assert_eq!(refusal_home(&d, 6, 1, CODE), None);
     }
 
     #[test]

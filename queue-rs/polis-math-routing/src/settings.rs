@@ -1,14 +1,14 @@
 //! What the routing weights job is configured with. Every value is a
-//! setting, read once at start; none is a clock.
+//! setting, read once at start; none is a clock. The code identity is not a
+//! setting: it is built in (`crate::CODE_DIGEST`).
+use crate::capture::DEFAULT_MAX_CAPTURE_BYTES;
 use anyhow::{Context, Result, anyhow, ensure};
-use polis_queue_adapter::jobs::math::store::{ChainKey, check_code_digest};
+use polis_queue_adapter::jobs::math::store::ChainKey;
 use polis_queue_adapter::math::canonical::canonical_json;
-use polis_queue_adapter::math::capture::{CaptureLimits, DEFAULT_PROJECTION_LIMIT};
 use polis_routing_plan::{RuleConfig, SourceLimits};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::time::Duration;
 
 /// The schema of a chain's identity, whose SHA-256 is its chain key.
 pub const CHAIN_SCHEMA: &str = "polis-math.routing-chain/1";
@@ -25,14 +25,11 @@ pub const ENV_RULES: &str = "POLIS_JOBS_ROUTING_RULES";
 /// How many math updates must pass before a chain is due again (k, at least
 /// 1; default 1, every update the worker can take). Counted in updates.
 pub const ENV_EVERY_UPDATES: &str = "POLIS_JOBS_ROUTING_EVERY_UPDATES";
-/// The largest capture accepted, in bytes of its JSON text; a larger one is a
-/// refused capture.
+/// The largest routing capture accepted, in bytes of its JSON text (the
+/// seven keys the plan reads); a larger one is a refused capture.
 pub const ENV_MAX_CAPTURE_BYTES: &str = "POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES";
 /// The served math label (`math_main.math_env`) whose updates are read.
 pub const ENV_MATH_ENV: &str = "POLIS_JOBS_ROUTING_MATH_ENV";
-/// The code identity the worker runs (40 to 64 lowercase hex); a chain whose
-/// newest result names another starts again.
-pub const ENV_CODE_DIGEST: &str = "POLIS_JOBS_ROUTING_CODE_DIGEST";
 
 /// The routing weights job's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,8 +49,6 @@ pub struct RoutingSettings {
     pub max_capture_bytes: i32,
     /// The routing plan's limits, which the decode is held to.
     pub source_limits: SourceLimits,
-    /// The code identity.
-    pub code_digest: String,
 }
 
 impl RoutingSettings {
@@ -79,8 +74,7 @@ impl RoutingSettings {
             self.max_capture_bytes > 0,
             "routing settings: the capture limit must be positive"
         );
-        check_code_digest(&self.code_digest)
-            .map_err(|_| anyhow!("routing settings: the code identity is 40 to 64 lowercase hex"))
+        Ok(())
     }
 
     /// Reads the settings from the environment (`get`), for the queue's
@@ -124,7 +118,7 @@ impl RoutingSettings {
                 .with_context(|| format!("{ENV_EVERY_UPDATES}: not a count"))?,
         };
         let max_capture_bytes = match get(ENV_MAX_CAPTURE_BYTES) {
-            None => DEFAULT_PROJECTION_LIMIT,
+            None => DEFAULT_MAX_CAPTURE_BYTES,
             Some(v) => v
                 .trim()
                 .parse()
@@ -138,7 +132,6 @@ impl RoutingSettings {
             every_updates,
             max_capture_bytes,
             source_limits: SourceLimits::default(),
-            code_digest: required(ENV_CODE_DIGEST)?,
         };
         settings.check()?;
         Ok(settings)
@@ -156,14 +149,6 @@ impl RoutingSettings {
             "kind": crate::KIND.name(),
             "rule_sha256": rule_hex(rule),
         })))
-    }
-
-    /// The limits of a capture read.
-    pub fn capture_limits(&self) -> CaptureLimits {
-        CaptureLimits {
-            projection_bytes: self.max_capture_bytes,
-            statement_timeout: Duration::from_secs(2),
-        }
     }
 
     /// The listed conversation and rule of a chain key, if it is one of ours.
@@ -198,8 +183,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const CODE: &str = "0123456789abcdef0123456789abcdef01234567";
-
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = pairs
             .iter()
@@ -220,7 +203,6 @@ mod tests {
                 (ENV_RULES, &rules),
                 (ENV_EVERY_UPDATES, "4"),
                 (ENV_MATH_ENV, "prod"),
-                (ENV_CODE_DIGEST, CODE),
             ]),
         );
         let s = match s {
@@ -233,7 +215,7 @@ mod tests {
             vec![RuleConfig::StoredWeights1, RuleConfig::Uniform1]
         );
         assert_eq!(s.every_updates, 4);
-        assert_eq!(s.max_capture_bytes, DEFAULT_PROJECTION_LIMIT);
+        assert_eq!(s.max_capture_bytes, DEFAULT_MAX_CAPTURE_BYTES);
         assert_eq!(s.chains().len(), 6);
         // One key per conversation and rule, and the key names its rule.
         let keys: BTreeSet<_> = s.chains().into_iter().map(|(_, k)| k).collect();
@@ -244,13 +226,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_refuse_no_list_a_zero_k_and_a_bad_code_identity() {
+    fn settings_refuse_no_list_and_a_zero_k() {
         let stored = RuleConfig::StoredWeights1.to_plain();
         let base = [
             (ENV_CONVERSATIONS, "1"),
             (ENV_RULES, stored.as_str()),
             (ENV_MATH_ENV, "prod"),
-            (ENV_CODE_DIGEST, CODE),
         ];
         assert!(RoutingSettings::from_env("test", env(&base)).is_ok());
         let without = |name: &str| -> Vec<(&str, &str)> {
@@ -264,9 +245,6 @@ mod tests {
         let mut twice = without(ENV_CONVERSATIONS);
         twice.push((ENV_CONVERSATIONS, "1,1"));
         assert!(RoutingSettings::from_env("test", env(&twice)).is_err());
-        let mut code = without(ENV_CODE_DIGEST);
-        code.push((ENV_CODE_DIGEST, "not hex"));
-        assert!(RoutingSettings::from_env("test", env(&code)).is_err());
         let mut rule = without(ENV_RULES);
         rule.push((ENV_RULES, "no such rule"));
         assert!(RoutingSettings::from_env("test", env(&rule)).is_err());

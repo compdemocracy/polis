@@ -29,6 +29,10 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 polis-migrate = { path = "../polis-migrate" }
 
+[build-dependencies]
+# The code identity: a digest of the routing crates' sources (build.rs).
+sha2 = "0.10"
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
