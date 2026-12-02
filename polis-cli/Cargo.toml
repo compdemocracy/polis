@@ -15,3 +15,9 @@ serde_json = "1"
 [profile.release]
 strip = true
 lto = "thin"
+
+# Tests generate RSA_4096 key pairs; unoptimized big-integer code makes that slow.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3

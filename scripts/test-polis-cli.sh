@@ -31,6 +31,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/fuzz -p 'test_*.
 cargo clippy --locked -p polis --features fixture-ids --all-targets -- -D warnings
 cargo test --locked -p polis --features fixture-ids --bin polis seeds::fixture_tests
 
+# Narrative key custody against a loopback provider fixture (tests only; the
+# default binary has no provider override).
+cargo clippy --locked -p polis --features provider-fixture --all-targets -- -D warnings
+cargo test --locked -p polis --features provider-fixture --test key_custody
+
 # Release archive/provenance checks share the same local and hosted entry point.
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ../scripts/tests -p 'test_polis_cli_release*.py'
 
