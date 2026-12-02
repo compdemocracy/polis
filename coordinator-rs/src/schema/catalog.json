@@ -6591,6 +6591,324 @@
       ]
     },
     {
+      "table": "narrative_credential_events",
+      "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:137",
+      "columns": [
+        {
+          "table": "narrative_credential_events",
+          "name": "event_id",
+          "sql_type": "bigint",
+          "udt": "int8",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "bigint",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:138"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "credential_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:139"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "uid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:140"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "event",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:141"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "actor",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 5,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:142"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 6,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:143"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "provider_request_id",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 7,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:144"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "created_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 8,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:145"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_credential_idx",
+          "definition": "CREATE INDEX narrative_credential_events_credential_idx ON public.narrative_credential_events USING btree (credential_id, event_id)"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_pkey",
+          "definition": "CREATE UNIQUE INDEX narrative_credential_events_pkey ON public.narrative_credential_events USING btree (event_id)"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_uid_idx",
+          "definition": "CREATE INDEX narrative_credential_events_uid_idx ON public.narrative_credential_events USING btree (uid)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_actor_check",
+          "definition": "CHECK ((actor ~ '^[a-z][a-z0-9_]{0,62}$'::text))"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_event_check",
+          "definition": "CHECK ((event ~ '^[a-z][a-z0-9_]{0,62}$'::text))"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_pkey",
+          "definition": "PRIMARY KEY (event_id)"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_provider_request_id_check",
+          "definition": "CHECK (((length(provider_request_id) >= 1) AND (length(provider_request_id) <= 256)))"
+        },
+        {
+          "table": "narrative_credential_events",
+          "name": "narrative_credential_events_uid_fkey",
+          "definition": "FOREIGN KEY (uid) REFERENCES users(uid) ON DELETE SET NULL"
+        }
+      ]
+    },
+    {
+      "table": "narrative_credentials",
+      "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:122",
+      "columns": [
+        {
+          "table": "narrative_credentials",
+          "name": "credential_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:123"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "owner_uid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:124"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "provider",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:125"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "sealed",
+          "sql_type": "bytea",
+          "udt": "bytea",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "bytea",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:126"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "sealing_key_ref",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 5,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:127"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "hint",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 6,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:128"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "status",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 7,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:129"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "monthly_ceiling_cents",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 8,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:130"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "created_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 9,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:131"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "status_at",
+          "sql_type": "timestamp with time zone",
+          "udt": "timestamptz",
+          "nullable": "NO",
+          "default": "clock_timestamp()",
+          "ordinal": 10,
+          "definition_type": "timestamp with time zone",
+          "introduced": "server/postgres/migrations/000054_add_narrative_credentials.sql:132"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_owner_uid_idx",
+          "definition": "CREATE INDEX narrative_credentials_owner_uid_idx ON public.narrative_credentials USING btree (owner_uid)"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_pkey",
+          "definition": "CREATE UNIQUE INDEX narrative_credentials_pkey ON public.narrative_credentials USING btree (credential_id)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_check",
+          "definition": "CHECK (((status <> 'revoked'::text) OR (sealed IS NULL)))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_check1",
+          "definition": "CHECK (((status <> 'active'::text) OR (sealed IS NOT NULL)))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_hint_check",
+          "definition": "CHECK (((char_length(hint) >= 1) AND (char_length(hint) <= 4)))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_monthly_ceiling_cents_check",
+          "definition": "CHECK ((monthly_ceiling_cents > 0))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_owner_uid_fkey",
+          "definition": "FOREIGN KEY (owner_uid) REFERENCES users(uid) ON DELETE CASCADE"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_pkey",
+          "definition": "PRIMARY KEY (credential_id)"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_provider_check",
+          "definition": "CHECK ((provider ~ '^[a-z][a-z0-9_-]{0,62}$'::text))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_sealed_check",
+          "definition": "CHECK (((octet_length(sealed) >= 1) AND (octet_length(sealed) <= 8192)))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_sealing_key_ref_check",
+          "definition": "CHECK (((length(sealing_key_ref) >= 1) AND (length(sealing_key_ref) <= 2048)))"
+        },
+        {
+          "table": "narrative_credentials",
+          "name": "narrative_credentials_status_check",
+          "definition": "CHECK ((status ~ '^[a-z][a-z0-9_]{0,62}$'::text))"
+        }
+      ]
+    },
+    {
       "table": "notification_tasks",
       "introduced": "server/postgres/migrations/000000_initial.sql:389",
       "columns": [
@@ -13637,6 +13955,10 @@
     {
       "path": "server/postgres/migrations/000052_add_narrative_api_role_and_prompt_pack_family.sql",
       "sha256": "d8745268e1af95838039abdcebe74cff2738d1043c8105e7e06d3ae4726943c4"
+    },
+    {
+      "path": "server/postgres/migrations/000054_add_narrative_credentials.sql",
+      "sha256": "ccbd530627fca31a898822318a2ac56545a8ab18e7770c14ad3ef2b9e4a50b58"
     }
   ]
 }

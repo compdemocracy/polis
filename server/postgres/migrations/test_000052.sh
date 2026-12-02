@@ -64,7 +64,7 @@ scalar() { psql_su -d "$1" -At -c "$2"; }
 # release.txt except the three observation-only entries (never executed).
 psql_su -d postgres -c "CREATE DATABASE m51" >/dev/null
 while read -r f; do
-  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000052_*) continue;; esac
+  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000052_*|000054_*) continue;; esac
   psql_su -d m51 -f - < "$HERE/$f" >/dev/null 2>&1 || { psql_su -d m51 -f - < "$HERE/$f" 2>&1 | tail -5; fail "chain file $f"; }
 done < "$HERE/release.txt"
 echo "chain applied through 000051"
@@ -400,7 +400,7 @@ for r in $(scalar postgres "SELECT rolname FROM pg_roles WHERE NOT rolcanlogin A
 done
 psql_mig() { docker exec -i "$CONTAINER" psql -X -q -v ON_ERROR_STOP=1 -U t_migrator "$@"; }
 while read -r f; do
-  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000052_*) continue;; esac
+  case "$f" in ''|'#'*|000004_*|000005_*|000007_*|000052_*|000054_*) continue;; esac
   psql_mig -d n -f - < "$HERE/$f" >/dev/null 2>&1 || { psql_mig -d n -f - < "$HERE/$f" 2>&1 | tail -5; fail "chain file $f as the migrating login"; }
 done < "$HERE/release.txt"
 [ "$(scalar n "SELECT rolsuper::text||rolcreaterole::text FROM pg_roles WHERE rolname='t_migrator'")" = falsetrue ] || fail "the migrating login is a superuser or lacks CREATEROLE"

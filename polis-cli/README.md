@@ -1021,6 +1021,24 @@ help. It works offline without a profile or credentials and runs none of the
 listed commands. It distinguishes existing reads from comparisons an analyst
 must make and from the consensus timeline the CLI does not yet provide.
 
+## Model keys for narratives (not live yet)
+
+Polis will write narrative reports with the conversation owner's own model API key, under the owner's own provider limit; Polis never pays for, pools, lends or tops up model use. `polis delphi key add | list | revoke` is the owner's side of that. No site serves its routes yet, and pol.is ships no sealing key, so `add` stops before reading anything (exit 8) and `list` and `revoke` exit 8.
+
+    polis delphi key add --provider anthropic --monthly-ceiling 20
+    polis delphi key add --provider openrouter --monthly-ceiling 20 --json < key.txt
+    polis delphi key list
+    polis delphi key revoke <credential-id>
+
+- The key is never an argument. Paste it at the hidden prompt, or pipe it on standard input, alone on one line. A command line that carries it is refused without repeating it.
+- The CLI checks the key directly with the provider (Anthropic `GET /v1/models`; OpenRouter `GET /api/v1/key`). An OpenRouter key with no credit limit is refused. For Anthropic, whose spend limits live on a workspace that a standard key cannot read, the CLI walks you through a workspace for Polis with a monthly spend limit and a key scoped to it, and asks you to confirm (`--workspace-limit-confirmed` when there is no terminal).
+- The key is sealed on your machine with RSA-OAEP SHA-256 (the AWS KMS algorithm `RSAES_OAEP_SHA_256`) to the site's RSA_4096 public key, bound inside the ciphertext to your account and a new credential id, and the plaintext is zeroed. Only the sealed envelope, the key's last four characters as a label, the sealing key's reference and your monthly ceiling are sent. The envelope and route bodies are `queue-rs/polis-contracts/src/narrative_keys.rs`.
+- The public key comes from configuration, never from the site: each release pins pol.is's, and a saved profile cannot replace it. Another site names its own in `profiles.json`:
+
+      "sealing": {"local": {"key_ref": "<KMS key id or ARN, or a local key name>", "public_key": "<base64 SubjectPublicKeyInfo DER>"}}
+
+- Revoking at the provider is the only revocation nobody at Polis can undo; database backups keep the sealed copy until they age out.
+
 ## Raw data
 
 Every command accepts `--json`, including reads, help and errors. It keeps the

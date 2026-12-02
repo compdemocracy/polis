@@ -34,18 +34,27 @@ fn hex(bytes: &[u8]) -> String {
 
 // These tests share process-named database/logins and cluster-wide migration
 // roles. Hold the lock through teardown, not just through migration setup.
+// Other modules' tests that need the release's roles build their database
+// here too, so that every apply of the chain on the test server is serialized.
 static MIGRATED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct Migrated {
+/// The same lock, for a test that touches the release's cluster-wide roles
+/// without building a migrated database (the startup wiring test creates the
+/// narrative routes' role when no migrated test has made it yet).
+pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    MIGRATED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) struct Migrated {
     _exclusive: std::sync::MutexGuard<'static, ()>,
     admin: postgres::Config,
-    name: String,
-    app: String,
+    pub(crate) name: String,
+    pub(crate) app: String,
     writer: String,
 }
 
 impl Migrated {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let exclusive = MIGRATED.lock().unwrap_or_else(|e| e.into_inner());
         let admin: postgres::Config = std::env::var("POLIS_API_TEST_DATABASE_URL")
             .unwrap()
@@ -121,7 +130,7 @@ impl Migrated {
         db
     }
 
-    fn config(&self, dbname: &str, user: &str) -> postgres::Config {
+    pub(crate) fn config(&self, dbname: &str, user: &str) -> postgres::Config {
         let mut c = self.admin.clone();
         c.dbname(dbname).user(user).password("");
         c
@@ -140,7 +149,7 @@ impl Migrated {
         )
     }
 
-    fn connect(&self, user: &str) -> Client {
+    pub(crate) fn connect(&self, user: &str) -> Client {
         self.config(&self.name, user).connect(NoTls).unwrap()
     }
 

@@ -18,6 +18,21 @@ pub struct Config {
     pub auth: BTreeMap<String, AuthConfig>,
     pub default: String,
     pub sites: BTreeMap<String, String>,
+    /// Per site: the public key that narrative model keys are sealed to. The
+    /// shipped default site's entry comes only from the shipped defaults, so a
+    /// release pins it; another site's comes from profiles.json. A site with
+    /// no entry does not accept model keys.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sealing: BTreeMap<String, SealingConfig>,
+}
+/// A site's sealing key: the KMS key id or ARN (or a local key's name) the
+/// envelope records, and base64 of its SubjectPublicKeyInfo DER (RSA_4096,
+/// what KMS GetPublicKey returns).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealingConfig {
+    pub key_ref: String,
+    pub public_key: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -84,12 +99,24 @@ impl Config {
                 .entry(defaults.default.clone())
                 .or_insert_with(|| defaults.auth[&defaults.default].clone());
         }
+        // The default site's sealing key is the one this release shipped,
+        // never one a saved profile supplies.
+        config.sealing.remove(&defaults.default);
+        if let Some(pinned) = defaults.sealing.get(&defaults.default) {
+            config
+                .sealing
+                .insert(defaults.default.clone(), pinned.clone());
+        }
         for (site, origin) in &mut config.sites {
             if let Ok(value) = std::env::var(format!("POLIS_URL_{}", site.to_ascii_uppercase())) {
                 *origin = polis_client::base_url(&value)?.to_string();
             }
         }
         Ok(self)
+    }
+
+    pub fn sealing(&self, site: &str) -> Option<SealingConfig> {
+        self.sealing.get(site).cloned()
     }
 
     pub fn url(&self, site: &str) -> Result<&str> {
