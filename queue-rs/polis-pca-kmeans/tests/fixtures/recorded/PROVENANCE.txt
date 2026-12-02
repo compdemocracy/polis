@@ -112,3 +112,28 @@ Regenerate:
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
     --delphi delphi --votes-csv <the vw votes.csv> --ticks 10 \
     --order production --restart-at 6 --out vw-restart-production.json
+
+The two further restart recordings (for queue-rs/tests/math_steps.rs, the
+re-seed rule's tests at other restart points): the same script, export,
+Python packages and one BLAS thread, with --order production and
+--restart-at R, recorded on a local x86 build box (x86_64 Linux, Python
+3.12.3, numpy 1.26.4 with its bundled OpenBLAS 0.3.23.dev, pandas 2.3.3,
+scipy 1.16.3, scikit-learn 1.7.2), on delphi/polismath as of this folder's
+commit. At --restart-at R the script applies the whole moderation state up
+to R, as the service does after a reload (neither file has moderation).
+On that machine the 6-of-10 command above reproduces
+vw-restart-production.json in every participant list, row and column
+order, group, base cluster, chosen k and smoother state, but not every
+float bit for bit: projections, components, centres and silhouettes
+differ in their last bits (x86_64 and arm64 BLAS kernels sum in different
+orders). So these two files are not byte-comparable with the arm64 ones;
+the tests hold floats within tolerance and everything else exactly.
+  vw-restart2-production.json: N = 5, no moderation, restart at update 2.
+    The smoother chooses k = 3 at every update.
+  vw-restart3-production.json: N = 10, no moderation, restart at update 3.
+    The smoother chooses k = 2 at updates 1 and 2 and k = 3 from update 3.
+Regenerate:
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+    --delphi delphi --votes-csv <the vw votes.csv> --ticks 5 \
+    --order production --restart-at 2 --out vw-restart2-production.json
+  ... --ticks 10 --order production --restart-at 3 --out vw-restart3-production.json

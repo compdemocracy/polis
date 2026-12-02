@@ -73,6 +73,12 @@ const VW_KSWITCH: &str =
 /// update records the document it wrote.
 const VW_RESTART: &str =
     include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart-production.json");
+/// The same export with the restart before update 2 of 5 (`--ticks 5
+/// --restart-at 2`) and before update 3 of 10 (`--ticks 10 --restart-at 3`).
+const VW_RESTART_2: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart2-production.json");
+const VW_RESTART_3: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart3-production.json");
 /// Votes get distinct `created` values from here, one millisecond apart in
 /// the export's time order, so each update's T is exact.
 const EPOCH_MS: i64 = 1_700_000_000_000;
@@ -963,6 +969,16 @@ fn restart_against_recording(recording: &str, updates: usize, restart_at: i64) {
 #[test]
 fn a_python_restart_mid_run_reseeds_the_chain_which_then_equals_python_at_every_later_update() {
     restart_against_recording(VW_RESTART, 10, 6);
+}
+
+#[test]
+fn a_python_restart_at_update_2_of_5_reseeds_the_chain_which_then_equals_python() {
+    restart_against_recording(VW_RESTART_2, 5, 2);
+}
+
+#[test]
+fn a_python_restart_at_update_3_of_10_reseeds_the_chain_which_then_equals_python() {
+    restart_against_recording(VW_RESTART_3, 10, 3);
 }
 
 /// The PCA chains' state reasons, oldest first.
