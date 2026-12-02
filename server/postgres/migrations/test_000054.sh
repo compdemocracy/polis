@@ -198,7 +198,7 @@ narrative_credentials.status_at timestamptz NO" ] || { echo "$COLS"; fail "the t
   || fail "a trigger or a rule on the new tables"
 echo "PASS the two tables: their columns, types and nullability; sealed is the only bytea; a key's owner cascades on delete, an event's account is set null, nothing references the keys (the history outlives them); no trigger or rule"
 
-psql_su -d t -f - > "$WORK/checks.txt" 2>&1 <<'SQL' || { tail -25 "$WORK/checks.txt"; fail checks; }
+psql_su -d t -At -f - > "$WORK/checks.txt" 2>&1 <<'SQL' || { tail -25 "$WORK/checks.txt"; fail checks; }
 \set ON_ERROR_STOP 1
 INSERT INTO users DEFAULT VALUES;
 SELECT max(uid) AS u FROM users \gset
