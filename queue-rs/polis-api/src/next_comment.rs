@@ -1,6 +1,20 @@
 //! Anonymous and existing-participant next-statement reads; unsupported identity, topical and translation work
 //! hands back to Node before admission. A separate pool and a short total
 //! deadline keep this hop from queuing behind slower API routes.
+//!
+//! Two request forms are read. The participation client sends
+//! `conversation_id`, `lang` and sometimes `initial_tid`. The legacy
+//! participation client sends `not_voted_by_pid` (its participant number, or
+//! minus one before it has one) and `limit=1` beside them (`js/stores/polis.js`,
+//! `getNextComment`, and the preload in `js/routers/main-polis-router.js`).
+//! Node reads no `limit` on this route, so any value is ignored here too. Node
+//! resolves `not_voted_by_pid` with `resolve_pidThing` and then prefers the
+//! token's participant (`handle_GET_nextComment`: `req.p.pid ??
+//! req.p.not_voted_by_pid`); with no token it trusts the number as sent. This
+//! read does not trust it: minus one (`ANONYMOUS_PARTICIPANT_ID`) names no
+//! participant and is read as its absence, and a participant number is served
+//! only beside a verified token, and only when it is that token's own
+//! participant. Anything else goes back to Node.
 #[cfg(test)]
 use crate::js;
 use crate::{
@@ -19,7 +33,7 @@ pub(crate) use crate::next_priorities::Priorities;
 
 pub const PATH: &str = "/api/v3/nextComment";
 const REJECTED_COMMENT_MOD: i32 = -1;
-const ANONYMOUS_PARTICIPANT_ID: i32 = -1;
+pub(crate) const ANONYMOUS_PARTICIPANT_ID: i32 = -1;
 /// The longest `lang` taken here: Node's `getStringLimitLength(1, 10)`.
 const LANG_MAX_LENGTH: usize = 10;
 
@@ -53,6 +67,41 @@ struct Query {
     /// The participant's language, when the request names one and the
     /// translation provider is off (`translation_off`).
     lang: Option<String>,
+    /// The legacy client's `not_voted_by_pid`: `ANONYMOUS_PARTICIPANT_ID`, or
+    /// a participant number that must be the verified token's own participant
+    /// (`read_until`).
+    not_voted_by: Option<i32>,
+}
+/// `not_voted_by_pid` as this read takes it: exactly minus one (the client's
+/// `ANONYMOUS_PARTICIPANT_ID`), or a participant number written as plain
+/// decimal digits with no sign, no leading zero, no space and no fraction,
+/// within an i32. Node's `_integerOrUndefined` takes more (`parseInt`: "5abc"
+/// is 5, " 5" is 5, "1.5" is 1, and a value it cannot read is no participant
+/// at all); every such spelling is Node's to answer.
+fn legacy_pid(s: &str) -> Option<i32> {
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, s),
+    };
+    if digits.is_empty()
+        || digits.len() > 10
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let n = digits.parse::<i32>().ok()?;
+    if !negative {
+        return Some(n);
+    }
+    (n.checked_neg() == Some(ANONYMOUS_PARTICIPANT_ID)).then_some(ANONYMOUS_PARTICIPANT_ID)
+}
+/// Whether the query's `not_voted_by_pid` names a participant other than the
+/// one this read resolved: a number (not minus one) with no participant
+/// resolved, or a number that is not the resolved participant's. Node would
+/// answer with the token's participant; such a request is Node's to answer.
+fn names_another_participant(not_voted_by: Option<i32>, pid: Option<i32>) -> bool {
+    not_voted_by.is_some_and(|n| n >= 0 && Some(n) != pid)
 }
 impl Query {
     #[cfg(test)]
@@ -69,9 +118,10 @@ impl Query {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
             return Err("shape_method");
         }
-        if req.headers.get("cookie").is_some() {
-            return Err("cookie");
-        }
+        // Node's API reads no cookie: it authenticates with the Authorization
+        // header alone. A Cookie header (the analytics cookies a browser sends
+        // with every request, among them) changes nothing here, as it changes
+        // nothing on Node.
         if ["content-length", "transfer-encoding"]
             .iter()
             .any(|h| req.headers.get(h).is_some())
@@ -84,7 +134,12 @@ impl Query {
         if o.iter().any(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "conversation_id" | "without" | "initial_tid" | "lang"
+                "conversation_id"
+                    | "without"
+                    | "initial_tid"
+                    | "lang"
+                    | "not_voted_by_pid"
+                    | "limit"
             )
         }) {
             return Err(unlisted_keys(o.iter().map(|(k, _)| k.as_str())));
@@ -114,6 +169,17 @@ impl Query {
                 Some(n as i32)
             }
         };
+        // The legacy client's participant number. A repeated key, an array or
+        // any spelling `legacy_pid` does not take goes back to Node. A number
+        // with no token behind it is one Node would trust as sent: Node's.
+        let not_voted_by = match o.get("not_voted_by_pid") {
+            None => None,
+            Some(Js::Str(s)) => Some(legacy_pid(s).ok_or("pid_parameter")?),
+            Some(_) => return Err("pid_parameter"),
+        };
+        if not_voted_by.is_some_and(|n| n >= 0) && req.headers.get("authorization").is_none() {
+            return Err("pid_parameter");
+        }
         // Node's parser for this key is `want("lang", getStringLimitLength(1,
         // 10))`. Only a plain ASCII string of 1 to 10 characters is taken here,
         // where every way of counting its length agrees; anything else (empty,
@@ -144,6 +210,7 @@ impl Query {
             without,
             initial,
             lang,
+            not_voted_by,
         })
     }
 }
@@ -154,8 +221,9 @@ fn unlisted_keys<'a>(keys: impl Iterator<Item = &'a str>) -> &'static str {
     let (mut xid, mut other) = (false, false);
     for key in keys {
         match key {
-            "conversation_id" | "without" | "initial_tid" | "lang" => {}
-            "pid" | "not_voted_by_pid" => {}
+            "conversation_id" | "without" | "initial_tid" | "lang" | "not_voted_by_pid"
+            | "limit" => {}
+            "pid" => {}
             "xid" => xid = true,
             _ => other = true,
         }
@@ -330,6 +398,11 @@ fn read_until(
     } else {
         None
     };
+    // The legacy client's participant number must be the token's own
+    // participant (`parse_reasoned` already refused one with no token).
+    if names_another_participant(q.not_voted_by, pid) {
+        return Ok(Read::Handback("pid_parameter", Some(zid)));
+    }
     // A voted initial statement follows Node's normal-selection branch. Keep
     // that branch on Node until its initialStatus and fallback are certified.
     if let (Some(pid), Some(tid)) = (pid, q.initial)
@@ -527,7 +600,6 @@ mod tests {
     }
     #[test]
     fn boundary_refuses_identity_translation_body_and_unknown_fields() {
-        let negative_pid = format!("conversation_id=a&not_voted_by_pid={REJECTED_PARAMETER_ID}");
         let negative_tid = format!("conversation_id=a&initial_tid={REJECTED_PARAMETER_ID}");
         for q in [
             "",
@@ -540,7 +612,7 @@ mod tests {
             "conversation_id=a&lang=%C3%A9",
             "conversation_id=a&lang=en&pid=1",
             "conversation_id=a&pid=1",
-            negative_pid.as_str(),
+            "conversation_id=a&not_voted_by_pid=0",
             "conversation_id=a&xid=x",
             negative_tid.as_str(),
             "conversation_id=a&initial_tid=bad",
@@ -548,7 +620,7 @@ mod tests {
         ] {
             assert!(Query::parse(&request(q)).is_none(), "{q}");
         }
-        for h in ["cookie", "content-length", "transfer-encoding"] {
+        for h in ["content-length", "transfer-encoding"] {
             let mut r = request("conversation_id=a");
             r.headers = Headers::from_raw([(h, "value")]);
             assert!(Query::parse(&r).is_none());
@@ -581,6 +653,167 @@ mod tests {
             Query::parse_reasoned(&request("conversation_id=a&lang=en&pid=1"), true).err(),
             Some("pid_parameter")
         );
+    }
+    /// Node reads no cookie, so the analytics cookies a browser sends with
+    /// every request change nothing: the same query, or the same reason to
+    /// hand back, as the request without them, whatever the translation
+    /// setting.
+    #[test]
+    fn an_analytics_cookie_is_read_as_no_cookie() {
+        const ANALYTICS: &str =
+            "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+        // The legacy client's form: before it has a participant number, and
+        // with its own number beside its token.
+        let legacy_anonymous =
+            format!("conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1");
+        let legacy_member = "conversation_id=a&not_voted_by_pid=7&limit=1";
+        for query in [
+            "conversation_id=a",
+            "conversation_id=a&without=1,2",
+            "conversation_id=a&initial_tid=0",
+            "conversation_id=a&lang=en",
+            legacy_anonymous.as_str(),
+            legacy_member,
+        ] {
+            for token in [None, Some("Bearer fixture")] {
+                for translation_off in [true, false] {
+                    let read = |cookie: bool| {
+                        let mut r = request(query);
+                        let mut headers = vec![];
+                        if let Some(token) = token {
+                            headers.push(("authorization", token));
+                        }
+                        if cookie {
+                            headers.push(("cookie", ANALYTICS));
+                        }
+                        r.headers = Headers::from_raw(headers);
+                        Query::parse_reasoned(&r, translation_off)
+                    };
+                    assert_eq!(
+                        format!("{:?}", read(true)),
+                        format!("{:?}", read(false)),
+                        "{query} {token:?}"
+                    );
+                }
+            }
+        }
+        assert!(Query::parse_reasoned(&request("conversation_id=a"), true).is_ok());
+        // The request the legacy client sends most: its own number beside its
+        // token, with the analytics cookies. It is read, as without them.
+        let mut r = request(legacy_member);
+        r.headers = Headers::from_raw([("authorization", "Bearer fixture"), ("cookie", ANALYTICS)]);
+        assert_eq!(
+            Query::parse_reasoned(&r, true).map(|q| q.not_voted_by),
+            Ok(Some(7))
+        );
+        let mut r = request(&legacy_anonymous);
+        r.headers = Headers::from_raw([("cookie", ANALYTICS)]);
+        assert_eq!(
+            Query::parse_reasoned(&r, true).map(|q| q.not_voted_by),
+            Ok(Some(ANONYMOUS_PARTICIPANT_ID))
+        );
+    }
+    #[test]
+    fn the_legacy_clients_form_is_read_and_a_participant_number_needs_a_token() {
+        // The legacy client's preload and its every later request: no token
+        // yet, or one; `limit` beside them, which Node never reads.
+        let anonymous =
+            format!("conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1");
+        let q = Query::parse(&request(&anonymous)).unwrap();
+        assert_eq!(q.not_voted_by, Some(ANONYMOUS_PARTICIPANT_ID));
+        assert!(q.without.is_empty());
+        assert_eq!(q.initial, None);
+        for limit in [
+            "limit=1",
+            "limit=",
+            "limit=bad",
+            "limit%5B%5D=1",
+            "limit=1&limit=2",
+        ] {
+            let q = Query::parse(&request(&format!("conversation_id=a&{limit}")));
+            assert_eq!(q.map(|q| q.not_voted_by), Some(None), "{limit}");
+        }
+        // jQuery sends an array as `without[]`, repeated.
+        let q = Query::parse(&request(&format!(
+            "{anonymous}&lang=en&without%5B%5D=4&without%5B%5D=5"
+        )))
+        .unwrap();
+        assert_eq!(q.without, vec![4, 5]);
+        assert_eq!(q.lang.as_deref(), Some("en"));
+        // A participant number with no token behind it is one Node trusts as
+        // sent: Node's to answer.
+        for pid in ["0", "7"] {
+            assert_eq!(
+                Query::parse_reasoned(
+                    &request(&format!("conversation_id=a&not_voted_by_pid={pid}&limit=1")),
+                    true
+                )
+                .err(),
+                Some("pid_parameter"),
+                "{pid}"
+            );
+        }
+        let with_token = |q: &str| {
+            let mut r = request(q);
+            r.headers = Headers::from_raw([("authorization", "Bearer fixture")]);
+            Query::parse_reasoned(&r, true)
+        };
+        // With a token the number is read; whether it is the token's own
+        // participant is decided once the token is resolved.
+        for (pid, n) in [("0", 0), ("7", 7), ("2147483647", i32::MAX)] {
+            let q = with_token(&format!("conversation_id=a&not_voted_by_pid={pid}&limit=1"));
+            assert_eq!(q.map(|q| q.not_voted_by), Ok(Some(n)), "{pid}");
+        }
+        let q = with_token(&anonymous);
+        assert_eq!(
+            q.map(|q| q.not_voted_by),
+            Ok(Some(ANONYMOUS_PARTICIPANT_ID))
+        );
+        // Spellings Node's parseInt reads one way or another, and repeats:
+        // Node's to answer, token or not.
+        for value in [
+            "not_voted_by_pid=",
+            "not_voted_by_pid=-2",
+            "not_voted_by_pid=-0",
+            "not_voted_by_pid=%2B1",
+            "not_voted_by_pid=01",
+            "not_voted_by_pid=1.5",
+            "not_voted_by_pid=5abc",
+            "not_voted_by_pid=%205",
+            "not_voted_by_pid=0x5",
+            "not_voted_by_pid=2147483648",
+            "not_voted_by_pid=1&not_voted_by_pid=1",
+            "not_voted_by_pid%5B%5D=1",
+        ] {
+            assert_eq!(
+                with_token(&format!("conversation_id=a&{value}")).err(),
+                Some("pid_parameter"),
+                "{value}"
+            );
+        }
+        // Every other identity key is still Node's.
+        assert_eq!(
+            with_token(&format!("{anonymous}&pid=1")).err(),
+            Some("pid_parameter")
+        );
+        assert_eq!(with_token(&format!("{anonymous}&xid=x")).err(), Some("xid"));
+    }
+    #[test]
+    fn a_participant_number_must_be_the_tokens_own() {
+        assert!(!names_another_participant(None, None));
+        assert!(!names_another_participant(None, Some(3)));
+        assert!(!names_another_participant(
+            Some(ANONYMOUS_PARTICIPANT_ID),
+            None
+        ));
+        assert!(!names_another_participant(
+            Some(ANONYMOUS_PARTICIPANT_ID),
+            Some(3)
+        ));
+        assert!(!names_another_participant(Some(3), Some(3)));
+        assert!(!names_another_participant(Some(0), Some(0)));
+        assert!(names_another_participant(Some(3), Some(4)));
+        assert!(names_another_participant(Some(0), None));
     }
     #[test]
     fn weighted_selection_preserves_zero_fallback_and_random_value() {
@@ -622,6 +855,21 @@ mod tests {
         assert_eq!(o.get("remaining"), Some(&Js::Num(3.0)));
         assert!(o.get("uid").is_none());
         assert!(o.get("currentPid").is_none());
+        // The legacy client's form with no token is the same anonymous read.
+        let legacy = read(
+            &mut c,
+            Query::parse(&request(&format!(
+                "conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1"
+            )))
+            .unwrap(),
+            "test",
+            0.25,
+            &Priorities::new(10),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(legacy, v);
         let v = read(
             &mut c,
             q("conversation_id=a&initial_tid=0&without=0"),

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use polis_pca_kmeans::votes::StorageConvention;
 use polis_pca_kmeans::{Pid, Tid, Vote};
-use postgres::{Client, IsolationLevel};
+use postgres::{Client, GenericClient, IsolationLevel};
 use sha2::{Digest, Sha256};
 
 /// Rows fetched from the portal at a time.
@@ -218,6 +218,33 @@ impl Reader {
             votes: self.votes,
         })
     }
+}
+
+/// The participants with a vote counted in the read up to T, in the order
+/// they first appear in the read's order `(tid, pid, created, vote)`: by
+/// their smallest comment id, then by id. `$1` the conversation, `$2` T.
+/// No vote value is read, so no sign.
+pub const FIRST_APPEARANCE_SQL: &str = "\
+SELECT pid FROM public.votes \
+WHERE zid = $1::integer AND created IS NOT NULL AND created <= $2::bigint \
+GROUP BY pid ORDER BY min(tid), pid";
+
+/// The read's participants in the order they first appear in it (see
+/// [`FIRST_APPEARANCE_SQL`]): the Python engine's row order after it
+/// rebuilds its matrix from the whole history, as it does when it restarts.
+/// The math worker's PCA admission reads it, on its own transaction, only
+/// when it is to seed a chain again, to tell a rebuild from a parting. One
+/// plain `SELECT` (`ACCESS SHARE` on `votes`, as the read itself takes),
+/// under the caller's statement timeout.
+pub fn first_appearance_order(
+    c: &mut impl GenericClient,
+    zid: i32,
+    t: i64,
+) -> Result<Vec<Pid>, postgres::Error> {
+    c.query(FIRST_APPEARANCE_SQL, &[&zid, &t])?
+        .iter()
+        .map(|r| r.try_get(0).map(Pid))
+        .collect()
 }
 
 /// Reads every vote of `zid` created at or before `t`, on a read-only

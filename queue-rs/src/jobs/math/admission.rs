@@ -1,0 +1,1265 @@
+//! Acting on what is due for the three math chains: ending a chain, then
+//! admitting the next job in ONE transaction, or storing a refused update.
+//!
+//! A PCA job's admitting transaction takes the capture itself (the capture's
+//! one statement, J2's reader, run inside it), so the update the job is
+//! bound to is the one committed when it was admitted: Python writing a newer
+//! update afterwards changes nothing the job reads. It stores the capture's
+//! bytes once by their SHA-256, the seed for a chain's first job, and the
+//! admission manifest (`Manifest`: the capture's digest, `math_tick` and T;
+//! the previous job's id and output digest, or the seed's digest; the
+//! updates skipped in a surge; the storage convention), enqueues the job with
+//! the manifest's digest as its input (`math-input:<sha256>`) and records
+//! the chain link (J1's `store::admit_in_transaction`). The source id is
+//! `tick:<math_tick>;capture:<sha256>`.
+//!
+//! A k-means or representativeness job is bound to the same update as the
+//! upstream job it reads: its admitting transaction holds the upstream
+//! chain's record `FOR SHARE` and refuses unless it is active, re-reads the
+//! upstream result's output digest, reads the update's stored capture by
+//! the digest the upstream job's source id names, and stores a manifest
+//! naming the upstream job and its output digest. All three steps of one
+//! update share its `math_tick` as order key and its source id.
+//!
+//! Two admitters of one update leave one job: 000051's unique keys roll the
+//! second admitting transaction back whole, `pd_enqueue` with it, and it
+//! returns the first one's job. An admission never lands in a chain that is
+//! not active: the chain record is locked `FOR SHARE` by the admission.
+//!
+//! **The row order, and a new seed when it parts from Python's.** The
+//! k-means starts from the order of its participants, which is the Python
+//! engine's matrix row order; that order depends on the engine's process
+//! history (a restart rebuilds the rows from the whole history in (tid, pid,
+//! created) order), so it cannot be read from the votes. A chain's seed
+//! takes its rows from the document's `in-conv` list, which the engine
+//! writes in its row order (`polis_pca_kmeans::seed`). Each PCA admission
+//! that continues a chain reads the chain's carried rows (the previous PCA
+//! result's order) and compares them with the new capture's `in-conv` list
+//! (`polis_pca_kmeans::carried_order_agrees`); before that it compares the
+//! new capture's `in-conv` list with the previous PCA job's capture's
+//! (`polis_pca_kmeans::in_conv_lost`): while Python runs the list only
+//! grows, so a lost participant means Python rebuilt its state. When either
+//! check fails, the same transaction supersedes the chain, its state reason
+//! starting with [`RESEED`], the class and the tick, and admits a new
+//! chain's first job from that capture's seed; the chains downstream follow
+//! the new PCA chain as they do any new one. The admission reports it
+//! (`Admitted::reseeded`) and binds the class in the new job's manifest
+//! (`Manifest::reseed`); the PCA and k-means steps write it in their facts
+//! (`"reseed"`), and the k-means chain started at the same update binds it
+//! too, from the PCA result's facts. The new chain's first PCA job also
+//! binds the superseded chain's newest PCA job and its output digest
+//! (`Manifest::pca_start`, the result the order check just read): its power
+//! iteration starts from that result's components, as Python's own restart
+//! starts from the components of the document it restored (and, after a
+//! parting, from its warm ones, which are the same), while the seed still
+//! gives the rows and every other part of the state. A chain's very first
+//! job binds none and starts from the seed's components.
+//!
+//! The class ([`Reseed`]): "rebuilt" when the list lost a participant, or
+//! when it is exactly the order a rebuild from the whole history gives (the
+//! participants in first appearance in the votes' read order, restricted to
+//! the list; `math::votes::first_appearance_order`, read only here, only
+//! for a re-seed whose list lost no one). Python's smoother, its groupings
+//! of the k not chosen and its in-conversation set then started cold too,
+//! so the new chain is exact from that update (its k-means seed takes the
+//! cold smoother's count, `Seed::after_rebuild`). "parted" otherwise: the
+//! orders parted with no rebuild (polls folded together, an update the
+//! chain passed over, a vote committed late, a wrong guess of the unlisted
+//! participants' places); Python's warm state was not reset, a pending
+//! switch of k is lost with it, and the chosen k is not certifiable for the
+//! smoother's buffer (4 updates) after it.
+//!
+//! What no check here sees: a Python restart that loses no in-conversation
+//! participant and leaves the order the chain carries (a quiet conversation
+//! between two deploys). Python's smoother and its groupings of the k not
+//! chosen then start cold while the chain's stay warm, and the update is
+//! still marked `row_order: agrees` (which is about order, not
+//! membership or warm state). Only a reload marker written by Python would
+//! show it; that is a change to Python's writer, not made here. The
+//! membership check also needs the previous PCA job's capture: when it is
+//! no longer stored, only the order is compared.
+//!
+//! No vote is read here. The participation path stays clear: the capture
+//! and every other read are plain `SELECT`s (`ACCESS SHARE`) on the worker's
+//! own connection, each transaction bounded (statement 30 s, the capture's
+//! statement 2 s, lock 5 s, idle 30 s) and committed before anything is
+//! computed; the writes are on the queue's tables through its functions and
+//! on 000051's tables, which no vote, comment or next-comment request reads.
+//! `pd_enqueue` takes `FOR KEY SHARE` on the conversation's row, which does
+//! not conflict with the `FOR NO KEY UPDATE` of the vote path's
+//! `UPDATE conversations`.
+use super::MathKind;
+use super::due::{self, Due, End, MathSettings, Start, upstream_of};
+use super::store::{self, Admit, AdmitRequest, ChainEnd, ChainKey, ChainState, RefusedInput};
+use crate::math::canonical::canonical_json;
+use crate::math::capture::{self, CAPTURE_SCHEMA, Capture, CaptureError};
+use crate::math::sha256_hex;
+use crate::math::votes::first_appearance_order;
+use anyhow::{Result, anyhow, bail, ensure};
+use polis_pca_kmeans::state::read_pca;
+use polis_pca_kmeans::votes::StorageConvention;
+use polis_pca_kmeans::{Pid, carried_order_agrees, in_conv_lost, row_order_agrees};
+use postgres::{Client, IsolationLevel};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+/// The schema of a math step's admission manifest.
+pub const MANIFEST_SCHEMA: &str = "polis-math.step-admission/1";
+/// The schema of a seed: Python's stored PCA, base and group clusters.
+pub const SEED_SCHEMA: &str = "polis-math.seed/1";
+/// The schema of a refused update's manifest (its job never runs).
+pub const REFUSAL_SCHEMA: &str = "polis-math.step-refusal/1";
+/// The queue's priority lane of a math step.
+pub const PRIORITY: i16 = 1;
+/// The queue's attempt budget of a math step.
+pub const MAX_ATTEMPTS: i32 = 3;
+/// Rounds of an admission that lost a race and reads again.
+const ROUNDS: usize = 8;
+
+/// The code identity the queue records for an admission (its image column):
+/// this package's version as a SHA-256. The steps report their own code
+/// identity in their results.
+pub fn code_digest() -> String {
+    sha256_hex(concat!("polis-queue-adapter/", env!("CARGO_PKG_VERSION")).as_bytes())
+}
+
+/// The capture a job is bound to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureRef {
+    pub sha256: String,
+    pub schema: String,
+    pub math_tick: i64,
+    /// T: the moment the update's votes run up to.
+    pub t: i64,
+}
+
+/// A job a manifest names, with its output digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRef {
+    pub root_job_id: String,
+    pub job_id: String,
+    /// `math_job_results.output_sha256`.
+    pub output_sha256: String,
+    pub math_tick: i64,
+}
+
+/// The seed a chain's first job starts from, stored by its digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedRef {
+    pub sha256: String,
+    pub schema: String,
+}
+
+/// What a math step's job is to read, bound at admission and stored by
+/// content; the run reads exactly this. Its canonical bytes are the queue
+/// run's input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub schema: String,
+    pub kind: String,
+    pub zid: i32,
+    pub math_env: String,
+    pub chain_key: String,
+    pub capture: CaptureRef,
+    /// k-means: the PCA job of the same update; representativeness: the
+    /// k-means job. None for PCA.
+    pub upstream: Option<JobRef>,
+    /// The chain's previous job; none for a chain's first job.
+    pub previous: Option<JobRef>,
+    /// A chain's first job: the seed; none otherwise.
+    pub seed: Option<SeedRef>,
+    /// The updates passed over since the previous job (a surge).
+    pub skipped_updates: i64,
+    /// The storage convention's agree value the update was computed under,
+    /// named through the convention module.
+    pub storage_agree: i32,
+    /// A chain's first job started because Python's state parted from the
+    /// chain it replaces: the class. Absent otherwise (and in every manifest
+    /// written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reseed: Option<Reseed>,
+    /// A PCA chain's first job seeded again: the superseded chain's newest
+    /// PCA job, whose stored components start this job's power iteration
+    /// (the seed still gives the rows and the rest). Absent otherwise (and
+    /// in every manifest written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pca_start: Option<JobRef>,
+}
+
+/// The class of a chain seeded again (see the module's notes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reseed {
+    /// Python rebuilt its state: the new chain is exact from its update.
+    Rebuilt,
+    /// The orders parted with no rebuild: Python's warm state was kept.
+    Parted,
+}
+
+impl Reseed {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reseed::Rebuilt => "rebuilt",
+            Reseed::Parted => "parted",
+        }
+    }
+
+    /// From its name, as a result's facts hold it.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "rebuilt" => Some(Reseed::Rebuilt),
+            "parted" => Some(Reseed::Parted),
+            _ => None,
+        }
+    }
+}
+
+impl Manifest {
+    /// The canonical bytes stored and named by the queue run's input digest.
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        Ok(canonical_json(&serde_json::to_value(self)?))
+    }
+
+    /// A stored manifest, refused unless it is exactly the canonical bytes of
+    /// a manifest of this schema.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let m: Self = serde_json::from_slice(bytes)?;
+        ensure!(m.schema == MANIFEST_SCHEMA, "math_manifest_schema");
+        ensure!(m.bytes()? == bytes, "math_manifest_not_canonical");
+        ensure!(
+            m.previous.is_some() != m.seed.is_some(),
+            "math_manifest_previous_or_seed"
+        );
+        ensure!(
+            m.reseed.is_none() || m.seed.is_some(),
+            "math_manifest_reseed_without_seed"
+        );
+        ensure!(
+            m.pca_start.is_none() || (m.reseed.is_some() && m.kind == MathKind::Pca.name()),
+            "math_manifest_pca_start_without_reseed"
+        );
+        Ok(m)
+    }
+}
+
+/// The seed of a chain's first job: the part of the capture holding
+/// Python's stored PCA, base and group clusters, with the `tids` their
+/// columns follow and `in-conv`, exactly as stored (the centres on the
+/// served axis; the conversion to the engine's axis is the library's).
+pub fn seed_bytes(capture: &Capture) -> Vec<u8> {
+    let field = |k: &str| capture.field(k).cloned().unwrap_or(serde_json::Value::Null);
+    canonical_json(&json!({
+        "schema": SEED_SCHEMA,
+        "zid": capture.zid(),
+        "math_env": capture.math_env(),
+        "math_tick": capture.math_tick(),
+        "capture_sha256": capture.digest(),
+        "axis": "served",
+        "tids": field("tids"),
+        "in-conv": field("in-conv"),
+        "pca": field("pca"),
+        "base-clusters": field("base-clusters"),
+        "group-clusters": field("group-clusters"),
+    }))
+}
+
+/// A job admitted (or found already admitted) for one update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub kind: MathKind,
+    pub zid: i32,
+    pub chain_key: ChainKey,
+    pub job_id: Uuid,
+    pub root_job_id: Uuid,
+    pub previous_job_id: Option<Uuid>,
+    pub math_tick: i64,
+    pub source_id: String,
+    pub capture_digest: String,
+    pub manifest_digest: String,
+    pub skipped_updates: i64,
+    /// False when another admitter had admitted the same update first.
+    pub new: bool,
+    /// Set when this admission superseded the chain it was to continue,
+    /// because the chain's row order and Python's had parted, and started a
+    /// new chain from this update's seed.
+    pub reseeded: Option<Reseeded>,
+}
+
+/// A chain superseded at a PCA admission because Python's state parted from
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reseeded {
+    pub superseded_root_job_id: Uuid,
+    pub class: Reseed,
+    /// The superseded chain's state reason: [`RESEED`], the class, the
+    /// tick, and the participant lost or where the two orders first part.
+    pub reason: String,
+}
+
+/// The start of the state reason of a chain superseded because Python's
+/// state parted from it: `reseed (rebuilt) at tick N: ...` or
+/// `reseed (parted) at tick N: ...`.
+pub const RESEED: &str = "reseed";
+
+/// An update refused, stored on a chain record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub zid: i32,
+    pub math_tick: i64,
+    pub source_id: String,
+    pub reason: String,
+    pub root_job_id: Uuid,
+}
+
+/// What acting on one due chain did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Only chains were ended.
+    Ended,
+    Admitted(Admitted),
+    Refused(Refused),
+    /// Nothing written: the stored state moved since the due query; the
+    /// next due query reads it again.
+    Skipped(String),
+}
+
+/// One due chain acted on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Acted {
+    pub kind: MathKind,
+    pub zid: i32,
+    pub ended: Vec<End>,
+    pub outcome: Outcome,
+}
+
+/// Everything one pass did, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassReport {
+    pub acted: Vec<Acted>,
+    /// Conversations the due query could not read, and chains whose action
+    /// failed; the next pass reads them again.
+    pub failed: Vec<(MathKind, i32, String)>,
+}
+
+impl PassReport {
+    pub fn admitted(&self) -> Vec<&Admitted> {
+        self.acted
+            .iter()
+            .filter_map(|a| match &a.outcome {
+                Outcome::Admitted(x) => Some(x),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// One pass: the due query, then each due chain acted on, oldest waiting
+/// update first. A conversation the due query could not read, and a chain
+/// whose action fails, are reported (`PassReport::failed`) and the pass goes
+/// on.
+pub fn pass(db: &mut Client, settings: &MathSettings) -> Result<PassReport> {
+    let read = due::due(db, settings)?;
+    let mut report = PassReport {
+        acted: vec![],
+        failed: read.failed,
+    };
+    for d in read.due {
+        match act(db, settings, &d) {
+            Ok(acted) => report.acted.push(acted),
+            Err(e) => report
+                .failed
+                .push((d.view.kind, d.view.zid, format!("{e:#}"))),
+        }
+    }
+    Ok(report)
+}
+
+const MOVED: &str = "the chain moved since the due query";
+
+/// Acts on one due chain: ends what the rule ends, then admits (or
+/// refuses) what it starts.
+pub fn act(db: &mut Client, settings: &MathSettings, due: &Due) -> Result<Acted> {
+    let view = &due.view;
+    let acted = |ended: Vec<End>, outcome| Acted {
+        kind: view.kind,
+        zid: view.zid,
+        ended,
+        outcome,
+    };
+    let mut ended = vec![];
+    for end in &due.ends {
+        let done = end_chain(db, &settings.env, end)?;
+        match end {
+            End::Replaced { .. } => {}
+            _ if !done => return Ok(acted(ended, Outcome::Skipped(MOVED.into()))),
+            _ => {}
+        }
+        if done {
+            ended.push(end.clone());
+        }
+    }
+    let Some(start) = &due.start else {
+        return Ok(acted(ended, Outcome::Ended));
+    };
+    let outcome = match upstream_of(view.kind) {
+        None => admit_pca(db, settings, due, start)?,
+        Some(_) => admit_downstream(db, settings, due, start)?,
+    };
+    Ok(acted(ended, outcome))
+}
+
+/// Ends a chain as the due query saw it. A stop or a supersede changes the
+/// record only if the chain is still active and its newest job is still the
+/// one read (for a stop, that job still dead, cancelled, gone, or succeeded
+/// with its result gone); a chain of
+/// a replaced upstream only if it is still active. The chain's queued jobs
+/// are cancelled by the math worker's ended-chain sweep; the claim never
+/// starts a job of a chain that is not active.
+pub fn end_chain(db: &mut Client, env: &str, end: &End) -> Result<bool> {
+    let (root, tail, state, reason, extra) = match end {
+        End::Replaced {
+            root_job_id,
+            reason,
+        } => return store::end_chain(db, env, *root_job_id, ChainEnd::Superseded, reason),
+        End::Stop {
+            root_job_id,
+            tail_job_id,
+            reason,
+        } => (
+            root_job_id,
+            tail_job_id,
+            "stopped",
+            reason,
+            " AND NOT EXISTS (SELECT 1 FROM public.polis_queue_jobs q WHERE q.env = $1 \
+               AND q.job_id = $4 AND q.state NOT IN ('dead','cancelled') \
+               AND NOT (q.state = 'succeeded' AND NOT EXISTS (SELECT 1 \
+                 FROM public.math_job_results r WHERE r.env = $1 AND r.job_id = $4)))",
+        ),
+        End::Supersede {
+            root_job_id,
+            tail_job_id,
+            reason,
+        } => (root_job_id, tail_job_id, "superseded", reason, ""),
+    };
+    let reason: String = reason.chars().take(256).collect();
+    let n = db.execute(
+        &format!(
+            "UPDATE public.math_job_chains SET state = $3, state_reason = $5, \
+             updated_at = clock_timestamp() \
+             WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+             AND EXISTS (SELECT 1 FROM public.math_job_admissions a \
+               WHERE a.env = $1 AND a.root_job_id = $2 AND a.job_id = $4) \
+             AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+               WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $4){extra}"
+        ),
+        &[&env, root, &state, tail, &reason],
+    )?;
+    Ok(n == 1)
+}
+
+/// Whether the rule still starts the same job when the captured tick
+/// replaces the due query's (Python may have written in between: the
+/// captured tick is the job's).
+pub fn still_due(due: &Due, captured_tick: i64) -> bool {
+    let mut view = due.view.clone();
+    view.math_tick = Some(captured_tick);
+    view.strays.clear();
+    if let Some(chain) = view.chain.as_mut() {
+        for end in &due.ends {
+            match end {
+                End::Stop { .. } => chain.state = ChainState::Stopped,
+                End::Supersede { .. } => chain.state = ChainState::Superseded,
+                End::Replaced { .. } => {}
+            }
+        }
+    }
+    match due::decide(&view) {
+        due::Decision::Act {
+            start: Some(start), ..
+        } => Some(&start) == due.start.as_ref(),
+        _ => false,
+    }
+}
+
+fn bounded(db: &mut Client) -> Result<postgres::Transaction<'_>> {
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
+    tx.batch_execute(store::BOUNDS)?;
+    Ok(tx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admitted(
+    view: &due::View,
+    a: store::Admitted,
+    math_tick: i64,
+    source_id: String,
+    capture_digest: String,
+    body: &[u8],
+    skipped_updates: i64,
+    reseeded: Option<Reseeded>,
+) -> Outcome {
+    Outcome::Admitted(Admitted {
+        kind: view.kind,
+        zid: view.zid,
+        chain_key: view.chain_key.clone(),
+        job_id: a.job_id,
+        root_job_id: a.root_job_id,
+        previous_job_id: a.previous_job_id,
+        math_tick,
+        source_id,
+        capture_digest,
+        manifest_digest: sha256_hex(body),
+        skipped_updates,
+        new: a.new,
+        reseeded,
+    })
+}
+
+/// What the admitting transaction reads of the chain's carried row order.
+enum Carried {
+    /// The previous PCA job's stored output's rows.
+    Rows(Vec<polis_pca_kmeans::Pid>),
+    /// The output is not a stored PCA form: there is no order to compare,
+    /// and the job's own read refuses it (`math_previous_unreadable`),
+    /// which stops the chain with that reason.
+    Unreadable,
+    /// The result is not the one the due query read: the chain moved.
+    Moved,
+}
+
+/// The row order the chain carries: the previous PCA job's stored output's
+/// rows, read in the admitting transaction.
+fn carried_rows(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    previous: &due::Previous,
+) -> Result<Carried> {
+    let Some(row) = tx.query_opt(
+        "SELECT output, output_sha256 FROM public.math_job_results WHERE env=$1 AND job_id=$2",
+        &[&env, &previous.job_id],
+    )?
+    else {
+        return Ok(Carried::Moved);
+    };
+    let (output, digest): (Vec<u8>, String) = (row.try_get(0)?, row.try_get(1)?);
+    if digest != previous.output_sha256 || sha256_hex(&output) != digest {
+        return Ok(Carried::Moved);
+    }
+    Ok(match read_pca(&output) {
+        Ok(pca) => Carried::Rows(pca.order.rows),
+        Err(_) => Carried::Unreadable,
+    })
+}
+
+/// The `in-conv` list of the capture the previous PCA job was admitted
+/// with, read in the admitting transaction; none when that capture is no
+/// longer stored or not readable (then only the order is compared).
+fn previous_in_conv(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    zid: i32,
+    previous: &due::Previous,
+) -> Result<Option<Vec<Pid>>> {
+    let Some(row) = tx.query_opt(
+        "SELECT source_id FROM public.math_job_admissions WHERE env=$1 AND job_id=$2",
+        &[&env, &previous.job_id],
+    )?
+    else {
+        return Ok(None);
+    };
+    let source_id: String = row.try_get(0)?;
+    let Some(digest) = due::capture_of(&source_id) else {
+        return Ok(None);
+    };
+    let Some(stored) = store::input(tx, env, zid, digest)? else {
+        return Ok(None);
+    };
+    Ok(Capture::from_stored(&stored)
+        .ok()
+        .map(|c| c.in_conv_order().to_vec()))
+}
+
+fn previous_ref(start: &Start) -> Option<(JobRef, Uuid)> {
+    match start {
+        Start::Root => None,
+        Start::After(p) => Some((
+            JobRef {
+                root_job_id: p.root_job_id.to_string(),
+                job_id: p.job_id.to_string(),
+                output_sha256: p.output_sha256.clone(),
+                math_tick: p.tick,
+            },
+            p.job_id,
+        )),
+    }
+}
+
+/// Admits a PCA job, taking the capture in the admitting transaction.
+fn admit_pca(
+    db: &mut Client,
+    settings: &MathSettings,
+    due: &Due,
+    start: &Start,
+) -> Result<Outcome> {
+    let view = &due.view;
+    let code = code_digest();
+    for _ in 0..ROUNDS {
+        let mut tx = bounded(db)?;
+        tx.batch_execute("SET LOCAL statement_timeout='2s'")?;
+        let read = capture::read_capture_in(
+            &mut tx,
+            view.zid,
+            &settings.math_env,
+            settings.max_capture_bytes,
+        );
+        let capture = match read {
+            Ok(c) => c,
+            Err(CaptureError::Absent) => return Ok(Outcome::Skipped("no math_main row".into())),
+            Err(CaptureError::Uncommitted { .. }) => {
+                return Ok(Outcome::Skipped("uncommitted math".into()));
+            }
+            Err(CaptureError::TooLarge {
+                bytes,
+                limit,
+                math_tick,
+            }) => {
+                drop(tx);
+                if !still_due(due, math_tick) {
+                    return Ok(Outcome::Skipped(no_newer(math_tick)));
+                }
+                return refuse(
+                    db,
+                    settings,
+                    due,
+                    start,
+                    math_tick,
+                    &format!("tick:{math_tick};too-large:{bytes}"),
+                    &format!("capture_too_large: {bytes} bytes, limit {limit}"),
+                    OnActive::Record,
+                );
+            }
+            Err(CaptureError::Shape { field, math_tick }) => {
+                drop(tx);
+                // The refusal names the update the capture read, and is made
+                // only while that update is still due for this chain.
+                let Some(tick) = math_tick else {
+                    bail!("math_capture_shape_without_tick: {field}");
+                };
+                if !still_due(due, tick) {
+                    return Ok(Outcome::Skipped(no_newer(tick)));
+                }
+                return refuse(
+                    db,
+                    settings,
+                    due,
+                    start,
+                    tick,
+                    &format!("tick:{tick};shape:{field}"),
+                    &format!("capture_shape: {field}"),
+                    OnActive::Record,
+                );
+            }
+            Err(e @ CaptureError::Database(_)) => return Err(anyhow!("{e}")),
+        };
+        tx.batch_execute("SET LOCAL statement_timeout='30s'")?;
+        let tick = capture.math_tick();
+        if !still_due(due, tick) {
+            return Ok(Outcome::Skipped(no_newer(tick)));
+        }
+        // The chain continues only while Python's row order can still be
+        // the chain's; else it is superseded here and a new chain starts
+        // from this update's seed, in the same transaction.
+        let mut start = start.clone();
+        let mut reseeded = None;
+        let mut pca_start = None;
+        if let Start::After(p) = &start {
+            let rows = match carried_rows(&mut tx, &settings.env, p)? {
+                Carried::Rows(rows) => Some(rows),
+                Carried::Unreadable => None,
+                Carried::Moved => {
+                    tx.rollback()?;
+                    return Ok(Outcome::Skipped(MOVED.into()));
+                }
+            };
+            let listed = capture.in_conv_order();
+            // First membership (a loss is a rebuild), then order.
+            let lost = match &rows {
+                Some(_) => previous_in_conv(&mut tx, &settings.env, view.zid, p)?
+                    .and_then(|before| in_conv_lost(&before, listed)),
+                None => None,
+            };
+            let parting = match (lost, &rows) {
+                (Some(gone), _) => Some((
+                    Reseed::Rebuilt,
+                    format!("python's in-conv lost participant {}", gone.0),
+                )),
+                (None, Some(rows)) => match carried_order_agrees(rows, listed) {
+                    Ok(()) => None,
+                    Err(why) => {
+                        let read = first_appearance_order(&mut tx, view.zid, capture.t())?;
+                        let class = if row_order_agrees(&read, listed) {
+                            Reseed::Rebuilt
+                        } else {
+                            Reseed::Parted
+                        };
+                        Some((class, why))
+                    }
+                },
+                (None, None) => None,
+            };
+            if let Some((class, why)) = parting {
+                let reason: String = format!("{RESEED} ({}) at tick {tick}: {why}", class.name())
+                    .chars()
+                    .take(256)
+                    .collect();
+                let n = tx.execute(
+                    "UPDATE public.math_job_chains SET state = 'superseded', state_reason = $3, \
+                     updated_at = clock_timestamp() \
+                     WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+                     AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+                       WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $4)",
+                    &[&settings.env, &p.root_job_id, &reason, &p.job_id],
+                )?;
+                if n != 1 {
+                    tx.rollback()?;
+                    return Ok(Outcome::Skipped(MOVED.into()));
+                }
+                reseeded = Some(Reseeded {
+                    superseded_root_job_id: p.root_job_id,
+                    class,
+                    reason,
+                });
+                // The result `carried_rows` read and checked against its
+                // digest: the new chain's PCA iteration starts from it.
+                pca_start = previous_ref(&start).map(|(r, _)| r);
+                start = Start::Root;
+            }
+        }
+        let start = &start;
+        let stored = capture.canonical_bytes();
+        let capture_digest = sha256_hex(&stored);
+        let previous = previous_ref(start);
+        let seed = previous.is_none().then(|| seed_bytes(&capture));
+        let skipped = match start {
+            Start::Root => 0,
+            Start::After(p) => (tick - p.tick - 1).max(0),
+        };
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA.into(),
+            kind: MathKind::Pca.name().into(),
+            zid: view.zid,
+            math_env: settings.math_env.clone(),
+            chain_key: view.chain_key.as_str().into(),
+            capture: CaptureRef {
+                sha256: capture_digest.clone(),
+                schema: CAPTURE_SCHEMA.into(),
+                math_tick: tick,
+                t: capture.t(),
+            },
+            upstream: None,
+            previous: previous.as_ref().map(|(r, _)| r.clone()),
+            seed: seed.as_ref().map(|s| SeedRef {
+                sha256: sha256_hex(s),
+                schema: SEED_SCHEMA.into(),
+            }),
+            skipped_updates: skipped,
+            storage_agree: StorageConvention::CURRENT.agree,
+            reseed: reseeded.as_ref().map(|r| r.class),
+            pca_start,
+        };
+        let body = manifest.bytes()?;
+        let source_id = capture.source_id();
+        let mut inputs: Vec<&[u8]> = vec![&stored];
+        if let Some(s) = &seed {
+            inputs.push(s);
+        }
+        let req = AdmitRequest {
+            zid: view.zid,
+            kind: MathKind::Pca,
+            chain_key: &view.chain_key,
+            source_id: &source_id,
+            order_key: tick,
+            code_digest: &code,
+            priority: PRIORITY,
+            max_attempts: MAX_ATTEMPTS,
+            manifest: &body,
+            expected_previous: previous.as_ref().map(|(_, id)| *id),
+            inputs: &inputs,
+            refused: None,
+        };
+        match store::admit_in_transaction(&mut tx, &settings.env, &req) {
+            Ok(Admit::Admitted(a)) => {
+                tx.commit()?;
+                return Ok(admitted(
+                    view,
+                    a,
+                    tick,
+                    source_id,
+                    capture_digest,
+                    &body,
+                    skipped,
+                    reseeded,
+                ));
+            }
+            Ok(Admit::Stale(_)) => {
+                tx.rollback()?;
+                return Ok(Outcome::Skipped(MOVED.into()));
+            }
+            Err(e) if store::is_admission_retry(&e) => {
+                drop(tx);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("math_admission_contended")
+}
+
+fn no_newer(tick: i64) -> String {
+    format!("the captured math_tick {tick} is not due for this chain")
+}
+
+/// Admits a k-means or representativeness job, bound to the upstream job
+/// it reads and to that job's update.
+fn admit_downstream(
+    db: &mut Client,
+    settings: &MathSettings,
+    due: &Due,
+    start: &Start,
+) -> Result<Outcome> {
+    let view = &due.view;
+    let up = view
+        .upstream
+        .as_ref()
+        .ok_or_else(|| anyhow!("math_downstream_without_upstream"))?;
+    let Some(capture_digest) = due::capture_of(&up.source_id) else {
+        return Ok(Outcome::Skipped(
+            "the upstream job's source id names no capture".into(),
+        ));
+    };
+    let env = settings.env.as_str();
+    let code = code_digest();
+    for _ in 0..ROUNDS {
+        let mut tx = bounded(db)?;
+        // The upstream chain is held as it is until this transaction ends,
+        // and the job is admitted only while it is active.
+        let up_state: Option<String> = tx
+            .query_opt(
+                "SELECT state FROM public.math_job_chains WHERE env=$1 AND root_job_id=$2 FOR SHARE",
+                &[&env, &up.root_job_id],
+            )?
+            .map(|r| r.try_get(0))
+            .transpose()?;
+        if up_state.as_deref() != Some(ChainState::Active.name()) {
+            return Ok(Outcome::Skipped("the upstream chain is not active".into()));
+        }
+        // The upstream result, and the class its facts name when it is the
+        // first job of a PCA chain seeded again (see the module's notes).
+        let read: Option<(String, Option<String>)> = tx
+            .query_opt(
+                "SELECT output_sha256, facts->>'reseed' FROM public.math_job_results \
+                 WHERE env=$1 AND job_id=$2",
+                &[&env, &up.job_id],
+            )?
+            .map(|r| -> Result<_, postgres::Error> { Ok((r.try_get(0)?, r.try_get(1)?)) })
+            .transpose()?;
+        let (output, upstream_reseed) = match read {
+            Some((o, r)) => (Some(o), r.as_deref().and_then(Reseed::parse)),
+            None => (None, None),
+        };
+        if output.as_deref() != Some(up.output_sha256.as_str()) {
+            return Ok(Outcome::Skipped(
+                "the upstream result is not the one read".into(),
+            ));
+        }
+        let Some(stored) = store::input(&mut tx, env, view.zid, capture_digest)? else {
+            // Never a silent skip: the chain records it and stops, and is
+            // not due again before the next update.
+            drop(tx);
+            return refuse(
+                db,
+                settings,
+                due,
+                start,
+                up.order_key,
+                &up.source_id,
+                CAPTURE_NOT_STORED,
+                OnActive::Stop,
+            );
+        };
+        let capture = Capture::from_stored(&stored).map_err(|e| anyhow!("{e}"))?;
+        ensure!(
+            capture.source_id() == up.source_id && capture.math_tick() == up.order_key,
+            "math_upstream_capture_mismatch"
+        );
+        let tick = up.order_key;
+        let previous = previous_ref(start);
+        let seed = previous.is_none().then(|| seed_bytes(&capture));
+        let skipped = match start {
+            Start::Root => 0,
+            Start::After(_) => up.between,
+        };
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA.into(),
+            kind: view.kind.name().into(),
+            zid: view.zid,
+            math_env: settings.math_env.clone(),
+            chain_key: view.chain_key.as_str().into(),
+            capture: CaptureRef {
+                sha256: capture_digest.into(),
+                schema: CAPTURE_SCHEMA.into(),
+                math_tick: tick,
+                t: capture.t(),
+            },
+            upstream: Some(JobRef {
+                root_job_id: up.root_job_id.to_string(),
+                job_id: up.job_id.to_string(),
+                output_sha256: up.output_sha256.clone(),
+                math_tick: up.order_key,
+            }),
+            previous: previous.as_ref().map(|(r, _)| r.clone()),
+            seed: seed.as_ref().map(|s| SeedRef {
+                sha256: sha256_hex(s),
+                schema: SEED_SCHEMA.into(),
+            }),
+            skipped_updates: skipped,
+            storage_agree: StorageConvention::CURRENT.agree,
+            // A k-means chain's first job at the update a PCA chain was
+            // seeded again starts as that PCA chain did.
+            reseed: match (view.kind, start) {
+                (MathKind::Kmeans, Start::Root) => upstream_reseed,
+                _ => None,
+            },
+            pca_start: None,
+        };
+        let body = manifest.bytes()?;
+        let inputs: Vec<&[u8]> = seed.iter().map(Vec::as_slice).collect();
+        let req = AdmitRequest {
+            zid: view.zid,
+            kind: view.kind,
+            chain_key: &view.chain_key,
+            source_id: &up.source_id,
+            order_key: tick,
+            code_digest: &code,
+            priority: PRIORITY,
+            max_attempts: MAX_ATTEMPTS,
+            manifest: &body,
+            expected_previous: previous.as_ref().map(|(_, id)| *id),
+            inputs: &inputs,
+            refused: None,
+        };
+        match store::admit_in_transaction(&mut tx, env, &req) {
+            Ok(Admit::Admitted(a)) => {
+                tx.commit()?;
+                return Ok(admitted(
+                    view,
+                    a,
+                    tick,
+                    up.source_id.clone(),
+                    capture_digest.into(),
+                    &body,
+                    skipped,
+                    None,
+                ));
+            }
+            Ok(Admit::Stale(_)) => {
+                tx.rollback()?;
+                return Ok(Outcome::Skipped(MOVED.into()));
+            }
+            Err(e) if store::is_admission_retry(&e) => {
+                drop(tx);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("math_admission_contended")
+}
+
+/// The reason a downstream chain stops when the capture of the update it
+/// is to read is no longer stored.
+pub const CAPTURE_NOT_STORED: &str = "capture not stored";
+
+/// What a refusal does to the active chain it would have continued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnActive {
+    /// Records the refused update on it; it continues from its newest job
+    /// at the next update (a capture too large or malformed).
+    Record,
+    /// Records the refused update on it and stops it with the reason (a
+    /// capture no longer stored: nothing can continue from it).
+    Stop,
+}
+
+/// Stores a refused update: on the active chain's record when the job
+/// would have continued it (and stops that chain for `OnActive::Stop`); on
+/// the ended chain's record when that chain is due again only because the
+/// tick moved on (`due::refusal_home`); else as a new chain's root stopped
+/// from the start with the refusal on its record (its job is never claimed;
+/// the ended-chain sweep cancels it), made under a transaction-scoped
+/// advisory lock on the chain key, so two admitters refusing the same update
+/// leave one such chain. The next due query reads it, so the same update is
+/// not read again.
+#[allow(clippy::too_many_arguments)]
+fn refuse(
+    db: &mut Client,
+    settings: &MathSettings,
+    due: &Due,
+    start: &Start,
+    tick: i64,
+    source_id: &str,
+    reason: &str,
+    on_active: OnActive,
+) -> Result<Outcome> {
+    let view = &due.view;
+    let source_id: String = source_id.chars().take(256).collect();
+    let reason: String = reason.chars().take(256).collect();
+    let refused = |root_job_id| {
+        Outcome::Refused(Refused {
+            zid: view.zid,
+            math_tick: tick,
+            source_id: source_id.clone(),
+            reason: reason.clone(),
+            root_job_id,
+        })
+    };
+    if let Start::After(p) = start {
+        let stop = match on_active {
+            OnActive::Record => "",
+            OnActive::Stop => ", state = 'stopped', state_reason = $5",
+        };
+        let n = db.execute(
+            &format!(
+                "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
+                 refused_reason = $5, updated_at = clock_timestamp(){stop} \
+                 WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
+                 AND (refused_order_key IS NULL OR refused_order_key < $3) \
+                 AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+                   WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $6)"
+            ),
+            &[
+                &settings.env,
+                &p.root_job_id,
+                &tick,
+                &source_id,
+                &reason,
+                &p.job_id,
+            ],
+        )?;
+        return Ok(if n == 1 {
+            refused(p.root_job_id)
+        } else {
+            Outcome::Skipped(MOVED.into())
+        });
+    }
+    if let Some((root, state)) = due::refusal_home(due, tick) {
+        let n = db.execute(
+            "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
+             refused_reason = $5, updated_at = clock_timestamp() \
+             WHERE env = $1 AND root_job_id = $2 AND state = $6 \
+             AND (refused_order_key IS NULL OR refused_order_key < $3) \
+             AND NOT EXISTS (SELECT 1 FROM public.math_job_chains a \
+               WHERE a.env = $1 AND a.zid = $7 AND a.kind = $8 \
+               AND a.chain_key = $9 AND a.state = 'active')",
+            &[
+                &settings.env,
+                &root,
+                &tick,
+                &source_id,
+                &reason,
+                &state.name(),
+                &view.zid,
+                &view.kind.name(),
+                &view.chain_key.as_str(),
+            ],
+        )?;
+        return Ok(if n == 1 {
+            refused(root)
+        } else {
+            Outcome::Skipped(MOVED.into())
+        });
+    }
+    let body = canonical_json(&json!({
+        "schema": REFUSAL_SCHEMA,
+        "kind": view.kind.name(),
+        "zid": view.zid,
+        "math_env": settings.math_env,
+        "chain_key": view.chain_key.as_str(),
+        "refused": {"math_tick": tick, "source_id": source_id, "reason": reason},
+    }));
+    let code = code_digest();
+    let req = AdmitRequest {
+        zid: view.zid,
+        kind: view.kind,
+        chain_key: &view.chain_key,
+        source_id: &source_id,
+        order_key: tick,
+        code_digest: &code,
+        priority: PRIORITY,
+        max_attempts: MAX_ATTEMPTS,
+        manifest: &body,
+        expected_previous: None,
+        inputs: &[],
+        refused: Some(RefusedInput {
+            order_key: tick,
+            source_id: &source_id,
+            reason: &reason,
+        }),
+    };
+    let lock = format!(
+        "polis-math.refusal|{}|{}",
+        settings.env,
+        view.chain_key.as_str()
+    );
+    for _ in 0..ROUNDS {
+        let mut tx = bounded(db)?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&lock],
+        )?;
+        // Under the lock, an admitter that refused this same update first has
+        // committed: its chain is read here, and this one records nothing.
+        let taken: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.math_job_chains WHERE env = $1 AND zid = $2 \
+                 AND kind = $3 AND chain_key = $4 AND (state = 'active' \
+                 OR (refused_order_key = $5 AND refused_source_id = $6)))",
+                &[
+                    &settings.env,
+                    &view.zid,
+                    &view.kind.name(),
+                    &view.chain_key.as_str(),
+                    &tick,
+                    &source_id,
+                ],
+            )?
+            .try_get(0)?;
+        if taken {
+            tx.rollback()?;
+            return Ok(Outcome::Skipped(
+                "another admitter recorded this update first".into(),
+            ));
+        }
+        match store::admit_in_transaction(&mut tx, &settings.env, &req) {
+            Ok(Admit::Admitted(a)) => {
+                tx.commit()?;
+                return Ok(refused(a.root_job_id));
+            }
+            Ok(Admit::Stale(_)) => {
+                tx.rollback()?;
+                return Ok(Outcome::Skipped(
+                    "a chain became active since the due query".into(),
+                ));
+            }
+            Err(e) if store::is_admission_retry(&e) => {
+                drop(tx);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("math_admission_contended")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn manifest(seed: bool) -> Manifest {
+        let r = JobRef {
+            root_job_id: Uuid::from_u128(1).to_string(),
+            job_id: Uuid::from_u128(2).to_string(),
+            output_sha256: "ab".repeat(32),
+            math_tick: 4,
+        };
+        Manifest {
+            schema: MANIFEST_SCHEMA.into(),
+            kind: "math_pca".into(),
+            zid: 1,
+            math_env: "prod".into(),
+            chain_key: "cd".repeat(32),
+            capture: CaptureRef {
+                sha256: "ef".repeat(32),
+                schema: CAPTURE_SCHEMA.into(),
+                math_tick: 5,
+                t: 1005,
+            },
+            upstream: None,
+            previous: (!seed).then_some(r),
+            seed: seed.then(|| SeedRef {
+                sha256: "01".repeat(32),
+                schema: SEED_SCHEMA.into(),
+            }),
+            skipped_updates: 0,
+            storage_agree: StorageConvention::CURRENT.agree,
+            reseed: None,
+            pca_start: None,
+        }
+    }
+
+    #[test]
+    fn a_manifest_reads_back_only_from_its_canonical_bytes() {
+        for seed in [true, false] {
+            let m = manifest(seed);
+            let bytes = m.bytes().unwrap();
+            assert_eq!(Manifest::parse(&bytes).unwrap(), m);
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(Manifest::parse(v.to_string().replace(':', ": ").as_bytes()).is_err());
+            v["extra"] = json!(1);
+            assert!(Manifest::parse(&canonical_json(&v)).is_err());
+        }
+        // Exactly one of previous and seed.
+        let mut both = manifest(true);
+        both.previous = manifest(false).previous;
+        assert!(Manifest::parse(&both.bytes().unwrap()).is_err());
+        // A re-seed's class: on a chain's first job only, named in lower
+        // case; absent, the bytes are those of a manifest written before it.
+        let mut first = manifest(true);
+        first.reseed = Some(Reseed::Rebuilt);
+        let bytes = first.bytes().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""reseed":"rebuilt""#));
+        assert_eq!(Manifest::parse(&bytes).unwrap(), first);
+        assert!(!String::from_utf8_lossy(&manifest(true).bytes().unwrap()).contains("reseed"));
+        let mut later = manifest(false);
+        later.reseed = Some(Reseed::Parted);
+        assert!(Manifest::parse(&later.bytes().unwrap()).is_err());
+        assert_eq!(Reseed::parse("parted"), Some(Reseed::Parted));
+        assert_eq!(Reseed::parse("other"), None);
+    }
+
+    #[test]
+    fn a_pca_start_is_bound_only_with_a_reseed_on_a_pca_job() {
+        let start = manifest(false).previous;
+        // Absent, the bytes are those of a manifest written before it.
+        assert!(!String::from_utf8_lossy(&manifest(true).bytes().unwrap()).contains("pca_start"));
+        let mut first = manifest(true);
+        first.reseed = Some(Reseed::Rebuilt);
+        first.pca_start = start.clone();
+        let bytes = first.bytes().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains(r#""pca_start":{"#));
+        assert_eq!(Manifest::parse(&bytes).unwrap(), first);
+        // Without a re-seed's class, or on another kind: refused.
+        let mut plain = manifest(true);
+        plain.pca_start = start.clone();
+        assert!(Manifest::parse(&plain.bytes().unwrap()).is_err());
+        let mut kmeans = first.clone();
+        kmeans.kind = MathKind::Kmeans.name().into();
+        assert!(Manifest::parse(&kmeans.bytes().unwrap()).is_err());
+    }
+
+    #[test]
+    fn the_admission_code_identity_is_a_digest() {
+        let c = code_digest();
+        assert_eq!(c.len(), 64);
+        assert!(store::check_code_digest(&c).is_ok());
+    }
+}

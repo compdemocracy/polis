@@ -35,7 +35,7 @@ pub const ADMISSION_SCHEMA: &str = "polis-math.admission/1";
 pub const MANIFEST_SCHEMA: &str = "polis-jobs.output-manifest/1";
 
 /// Bounds on every transaction of the math worker's connection.
-const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
+pub(crate) const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
      SET LOCAL idle_in_transaction_session_timeout='30s'; SET LOCAL TimeZone='UTC'";
 
 /// The same bounds for the whole session of the math worker's own
@@ -235,12 +235,35 @@ fn insert_chain(
     zid: i32,
     kind: MathKind,
     key: &ChainKey,
+    refused: Option<&RefusedInput<'_>>,
 ) -> Result<()> {
-    c.execute(
-        "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state) \
-         VALUES($1,$2,$3,$4,$5,'active')",
-        &[&env, &root, &zid, &kind.name(), &key.as_str()],
-    )?;
+    match refused {
+        None => c.execute(
+            "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state) \
+             VALUES($1,$2,$3,$4,$5,'active')",
+            &[&env, &root, &zid, &kind.name(), &key.as_str()],
+        )?,
+        Some(r) => {
+            check_source_id(r.source_id)?;
+            let reason = reason_text(r.reason);
+            c.execute(
+                "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state,\
+                 state_reason,refused_order_key,refused_source_id,refused_reason) \
+                 VALUES($1,$2,$3,$4,$5,'stopped',$6,$7,$8,$9)",
+                &[
+                    &env,
+                    &root,
+                    &zid,
+                    &kind.name(),
+                    &key.as_str(),
+                    &reason_text(&format!("input refused: {reason}")),
+                    &r.order_key,
+                    &r.source_id,
+                    &reason,
+                ],
+            )?
+        }
+    };
     Ok(())
 }
 
@@ -400,6 +423,19 @@ pub fn chain_tail(c: &mut impl GenericClient, env: &str, root: Uuid) -> Result<O
     rows.first().map(|r| Ok(r.try_get(0)?)).transpose()
 }
 
+/// Whether `job` is the newest job of the chain `root`: one of its jobs that
+/// no job names as previous. Index lookups only.
+pub fn is_tail(c: &mut impl GenericClient, env: &str, root: Uuid, job: Uuid) -> Result<bool> {
+    Ok(c.query_one(
+        "SELECT EXISTS(SELECT 1 FROM public.math_job_admissions a \
+           WHERE a.env=$1 AND a.root_job_id=$2 AND a.job_id=$3) \
+         AND NOT EXISTS(SELECT 1 FROM public.math_job_admissions b \
+           WHERE b.env=$1 AND b.root_job_id=$2 AND b.previous_job_id=$3)",
+        &[&env, &root, &job],
+    )?
+    .try_get(0)?)
+}
+
 /// What a caller asks to admit: one job of the chain (zid, kind, chain key),
 /// for one source.
 #[derive(Debug, Clone)]
@@ -426,6 +462,26 @@ pub struct AdmitRequest<'a> {
     /// Admission refuses with `Admit::Stale` when the chain is not in that
     /// state any more, and the caller builds its manifest again.
     pub expected_previous: Option<Uuid>,
+    /// Further inputs the manifest names by digest (a capture), stored by
+    /// content in the admitting transaction, so they are kept exactly when
+    /// the job is admitted.
+    pub inputs: &'a [&'a [u8]],
+    /// A refused input, recorded by admitting a new chain's root whose chain
+    /// is stopped from the start with the refusal on its record: the claim
+    /// never starts a stopped chain's job (the ended-chain sweep cancels
+    /// it), and the refusal is a stored row any worker reads, so the same
+    /// update is never read twice. Only for a new chain (`expected_previous`
+    /// none); with a chain active the admission is stale.
+    pub refused: Option<RefusedInput<'a>>,
+}
+
+/// An input update refused at admission: its order key, source id and the
+/// refusal's name, as the chain record's `refused_*` columns hold them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedInput<'a> {
+    pub order_key: i64,
+    pub source_id: &'a str,
+    pub reason: &'a str,
 }
 
 /// What an admission did.
@@ -547,20 +603,14 @@ fn is_unique_violation(e: &anyhow::Error) -> bool {
 /// job are ordered by the same keys: the first is admitted, the second reads
 /// again and is stale.
 pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit> {
-    check_source_id(req.source_id)?;
-    check_code_digest(req.code_digest)?;
-    ensure!((0..=2).contains(&req.priority), "math_priority");
-    ensure!((1..=100).contains(&req.max_attempts), "math_max_attempts");
-    let frame = AdmissionFrame::of(req);
-    let frame_bytes = serde_json::to_vec(&frame)?;
-    let frame_value = serde_json::to_value(&frame)?;
+    check_request(req)?;
     for _ in 0..8 {
         let mut tx = db
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         tx.batch_execute(BOUNDS)?;
-        match admit_once(&mut tx, env, req, &frame_bytes, &frame_value) {
+        match admit_in_transaction(&mut tx, env, req) {
             Ok(Admit::Stale(stale)) => {
                 tx.rollback()?;
                 return Ok(Admit::Stale(stale));
@@ -571,7 +621,7 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
             }
             // Another caller admitted first, or the chain ended while this
             // one waited for its lock: read again what was committed.
-            Err(e) if is_unique_violation(&e) || e.downcast_ref::<ChainNotActive>().is_some() => {
+            Err(e) if is_admission_retry(&e) => {
                 drop(tx);
                 continue;
             }
@@ -579,6 +629,42 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
         }
     }
     bail!("math_admission_contended")
+}
+
+fn check_request(req: &AdmitRequest<'_>) -> Result<()> {
+    check_source_id(req.source_id)?;
+    check_code_digest(req.code_digest)?;
+    ensure!((0..=2).contains(&req.priority), "math_priority");
+    ensure!((1..=100).contains(&req.max_attempts), "math_max_attempts");
+    ensure!(
+        req.refused.is_none() || req.expected_previous.is_none(),
+        "math_refused_input_continues_a_chain"
+    );
+    Ok(())
+}
+
+/// Whether an admission's error means another caller admitted first, or the
+/// chain ended while this one waited for its lock: the transaction is to be
+/// rolled back whole and the admission made again from what was committed.
+pub fn is_admission_retry(e: &anyhow::Error) -> bool {
+    is_unique_violation(e) || e.downcast_ref::<ChainNotActive>().is_some()
+}
+
+/// `admit`'s work inside a transaction the caller opened (with `BOUNDS`)
+/// and ends, so the caller can read what the job is bound to (a capture) in
+/// the same transaction. On an error for which `is_admission_retry` holds,
+/// the caller rolls the transaction back and admits again; on
+/// `Admit::Stale` it rolls back; on `Admit::Admitted` it commits.
+pub fn admit_in_transaction(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    req: &AdmitRequest<'_>,
+) -> Result<Admit> {
+    check_request(req)?;
+    let frame = AdmissionFrame::of(req);
+    let frame_bytes = serde_json::to_vec(&frame)?;
+    let frame_value = serde_json::to_value(&frame)?;
+    admit_once(tx, env, req, &frame_bytes, &frame_value)
 }
 
 fn admit_once(
@@ -589,6 +675,14 @@ fn admit_once(
     frame_value: &Value,
 ) -> Result<Admit> {
     let (root, previous) = match active_chain(tx, env, req.zid, req.kind, req.chain_key)? {
+        // A refusal is recorded as a new, stopped chain only where none is
+        // active; the caller records it on the active chain otherwise.
+        Some(chain) if req.refused.is_some() => {
+            return Ok(Admit::Stale(Stale {
+                root_job_id: Some(chain.root_job_id),
+                tail_job_id: chain_tail(tx, env, chain.root_job_id)?,
+            }));
+        }
         Some(chain) => {
             if let Some(a) = admission_for_source(tx, env, chain.root_job_id, req.source_id)? {
                 return Ok(Admit::Admitted(Admitted {
@@ -610,15 +704,22 @@ fn admit_once(
             if state != ChainState::Active.name() {
                 return Err(ChainNotActive.into());
             }
-            let tail = chain_tail(tx, env, chain.root_job_id)?
-                .ok_or_else(|| anyhow!("math_chain_without_root"))?;
-            if req.expected_previous != Some(tail) {
-                return Ok(Admit::Stale(Stale {
-                    root_job_id: Some(chain.root_job_id),
-                    tail_job_id: Some(tail),
-                }));
-            }
-            (Some(chain.root_job_id), Some(tail))
+            // The job named as previous is the chain's newest exactly when it
+            // is one of the chain's jobs and no job names it as previous (each
+            // job has at most one successor: UNIQUE(env, root_job_id,
+            // previous_job_id)). Two index lookups, never a scan of the chain.
+            let previous = match req.expected_previous {
+                Some(p) if is_tail(tx, env, chain.root_job_id, p)? => p,
+                _ => {
+                    let tail = chain_tail(tx, env, chain.root_job_id)?
+                        .ok_or_else(|| anyhow!("math_chain_without_root"))?;
+                    return Ok(Admit::Stale(Stale {
+                        root_job_id: Some(chain.root_job_id),
+                        tail_job_id: Some(tail),
+                    }));
+                }
+            };
+            (Some(chain.root_job_id), Some(previous))
         }
         None if req.expected_previous.is_some() => {
             return Ok(Admit::Stale(Stale {
@@ -630,6 +731,9 @@ fn admit_once(
     };
     let job = Uuid::new_v4();
     let run = Uuid::new_v4();
+    for body in req.inputs {
+        put_input(tx, env, req.zid, body)?;
+    }
     let manifest_digest = put_input(tx, env, req.zid, req.manifest)?;
     let frame_digest = put_input(tx, env, req.zid, frame_bytes)?;
     let product = format!("math:{job}");
@@ -666,7 +770,15 @@ fn admit_once(
     );
     let root = root.unwrap_or(job);
     if previous.is_none() {
-        insert_chain(tx, env, job, req.zid, req.kind, req.chain_key)?;
+        insert_chain(
+            tx,
+            env,
+            job,
+            req.zid,
+            req.kind,
+            req.chain_key,
+            req.refused.as_ref(),
+        )?;
     }
     tx.execute(
         "INSERT INTO public.math_job_admissions(env,job_id,zid,root_job_id,source_id,previous_job_id) \

@@ -12,7 +12,7 @@ migrations.
     and a signing key changes nothing the hook reads back, for either shadow
     service.
   - One fixed series of reads (the vote list, the comment list, the next
-    comment; anonymous, with a participant token, with a cookie, with the
+    comment; anonymous, with a participant token, with an analytics cookie, with the
     language) through nginx with nothing selected, then with every shadow
     selected while the read shadow service is started without its lane
     switches, with them, paused, stopped and started again. Every reply is
@@ -182,8 +182,8 @@ def series(states, token):
         ('the vote list, anonymous', f'/api/v3/votes?conversation_id={CONVERSATION}&pid=0', {}),
         ('the vote list, with a token', f'/api/v3/votes?conversation_id={CONVERSATION}', auth),
         ('the comment list', f'/api/v3/comments?conversation_id={CONVERSATION}', {}),
-        ('the comment list, with a cookie', f'/api/v3/comments?conversation_id={CONVERSATION}',
-         {'Cookie': 'token2=not-printed'}),
+        ('the comment list, with an analytics cookie', f'/api/v3/comments?conversation_id={CONVERSATION}',
+         {'Cookie': '_ga=GA1.1.not-printed'}),
         ('the moderation list, anonymous', f'/api/v3/comments?conversation_id={CONVERSATION}&moderation=true'
          '&include_voting_patterns=true', {}),
         ('the next comment, anonymous', f'/api/v3/nextComment?conversation_id={CONVERSATION}', {}),
@@ -356,7 +356,9 @@ def main():
         assert line['outcome'] in ('would_serve', 'would_hand_back', 'would_answer', 'would_fail'), line
         assert not any(part in json.dumps(line) for part in (token, 'not-printed', CONVERSATION + '&', 'lang=')), line
     by_label = dict(zip([entry[0] for entry in shadowed[per_group:2 * per_group]], [observed[i] for i in sent]))
-    assert by_label['the comment list, with a cookie (observing)']['reason'] == 'cookie', by_label
+    # Node reads no cookie, and neither does the read: served as without it.
+    assert by_label['the comment list, with an analytics cookie (observing)']['outcome'] == 'would_serve', by_label
+    assert by_label['the comment list, with an analytics cookie (observing)']['reason'] is None, by_label
     # With translation off (the stack sets SHOULD_USE_TRANSLATION_API=false), a
     # request naming a language is served as Node serves it: stored translations.
     assert by_label['the next comment, with the language (observing)']['outcome'] == 'would_serve', by_label

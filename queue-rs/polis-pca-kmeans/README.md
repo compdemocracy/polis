@@ -7,9 +7,11 @@ how many groups there are. It is the same math the Python engine
 (`delphi/polismath`) runs on every math update, written so that it can run as
 a job with an id and give the same answer on every machine.
 
-**Nothing calls this crate.** It is a library with no database, no network,
-no files, no clock, no threads and no randomness from the operating system.
-Adding it changes nothing that any service does. It keeps no state: whatever
+**Called by the math worker only** (`polis-jobs`, class `math_compute`,
+off unless switched on), which runs its PCA, k-means and representativeness
+as three jobs and keeps their outputs in the stored forms below. It is a
+library with no database, no network, no files, no clock, no threads and no
+randomness from the operating system. It keeps no state: whatever
 one update hands the next is an argument going in and part of the result
 coming out, so the job that uses it will keep that state in Postgres, never
 on a machine's disk.
@@ -50,6 +52,20 @@ on a machine's disk.
   updates agree.
 - **The ordered arithmetic** (`src/order.rs`), which every part uses (next
   section but one).
+- **The stored form** (`src/state.rs`, `write_pca`, `read_pca`,
+  `write_kmeans`, `read_kmeans`). What one update hands the next, as bytes
+  a job keeps in Postgres: the PCA step's output (`PcaOutput`: the centre,
+  the components, the fold's row and column order) and the k-means step's
+  output (`KmeansOutput`: the in-conversation set, the base clusters, the
+  grouping for each k tried, the silhouettes, the smoother's state, the
+  chosen k). Next section.
+- **The served axis** (`src/axis.rs`, `axis_factor`, `restore_axis`,
+  `emit_axis`). The one place geometry moves between the engine's axis
+  and the axis the Python engine writes its document in (next section but
+  one).
+- **The seed** (`src/seed.rs`, `seed_from_document`). A chain's starting
+  state, built from the Python engine's stored document (`math_main`)
+  through the one axis function (next section but one).
 - **Representativeness and consensus** (`src/repness.rs`, `repness`). Which
   comments best describe each opinion group (up to five per group, the
   best-agree comment first), and which comments most of the conversation
@@ -82,6 +98,133 @@ One update is a chain, and each link's result is handed forward:
 
 The test `chain_of_fold_pca_kmeans_matches_python_over_every_update` runs
 exactly this, update after update, on two public conversations.
+
+## The stored form (`polis-math-state/1`)
+
+Each step's output is stored as compact JSON whose first two fields are
+`"schema":"polis-math-state/1"` and `"step":"pca"`, `"step":"kmeans"` or
+`"step":"repness"` (what `repness` returns, in `src/state/repness.rs`:
+each group's list, the rows per group and comment, the consensus lists and
+the comment order; refused when a group or comment is named twice, an entry
+is outside its group or the comment order, a group has more than five
+entries or two best-agree entries, or the rows and consensus do not fit the
+groups).
+A reader refuses another schema, the other step, an unknown field and a
+missing one, and values that break the form's rules (a participant or
+comment twice, ids out of order, a centre and components of different
+lengths, chosen groups that are not the chosen k's grouping); a writer
+refuses the same values, so nothing it writes is refused on reading.
+
+- **Fixed order.** The fields are written in the order the wire types in
+  `src/state.rs` declare them; lists are in the order the value holds them
+  (rows and columns in matrix order, clusters by id, members as k-means
+  gave them, k ascending). No map whose key order a library chooses, so the
+  bytes do not depend on serde_json's features.
+- **Kept as bytes, never as jsonb.** A job keeps the bytes `write_*`
+  gives as `bytea` or `text` and digests exactly those. A `jsonb` column
+  would reorder the keys (shorter keys first, so `step` before `schema`)
+  and the bytes read back would no longer be the ones whose digest names
+  the state; a reader outside Rust or Python would also lose the integers
+  above 2^53 that the floats are written as.
+- **Exact floats.** Every float is the unsigned 64-bit integer of its
+  IEEE-754 bits (`f64::to_bits`), read back with `f64::from_bits`; the
+  sign of zero, subnormals and a NaN silhouette come back to the bit.
+- **Read back exactly.** Write, read, write gives equal bytes; the same
+  value always gives the same bytes. The tests in `src/state/tests.rs` hold
+  each of these.
+
+The `math-chain` binary's carried state is these two stored forms (its
+output's `state` holds them as `pca` and `kmeans`); its `blob` and
+`chosen_k` are unchanged.
+
+## The seed: Python's stored result as a chain's start
+
+Each step starts from its own previous result; a chain's first step starts
+from what the Python engine stored for the conversation. `seed_from_document`
+reads the stored document's `tids` (the column order), `pca.center`,
+`pca.comps`, `in-conv`, `base-clusters` (folded) and `group-clusters`
+(members as base cluster ids), and gives a `Seed`: a `PcaOutput` and a
+`KmeansOutput` the first PCA and k-means steps read as their previous
+output.
+
+- **The axis.** The Python engine writes the centre, the base clusters'
+  `x` and `y` and the group centres on the served axis (`emit_axis` in
+  `delphi/polismath/utils/vote_convention.py`) and the components as
+  computed. The seed puts every centre back through `axis::restore_axis`
+  (Python's `restore_axis`, the same factor: the wire's agree value times
+  the math's semantic agree, both from the contracts file) and takes the
+  components as stored. Python's own `from_dict` restores the centre and
+  the base clusters but leaves served-only group centres as served; the
+  seed restores those too, because they are the next update's start.
+- **The row order.** The k-means starts from the order of its participants,
+  which is Python's matrix row order, and that order depends on Python's
+  process history (a restart rebuilds the rows from the whole history in
+  (tid, pid, created) order). The document's `in-conv` list is written in
+  that order, restricted to the participants the k-means sees, so the
+  seed's rows are that list. The chain's first fold (`first_fold_rows`)
+  takes the whole read order when the list follows it (as after Python
+  rebuilt its rows) and otherwise puts the listed participants first.
+  `carried_order_agrees` is the test the math worker's PCA admission makes
+  at every update: Python's next list against the chain's carried rows;
+  when they part, the chain is seeded again from that update. Before it,
+  `in_conv_lost` compares Python's list with its list of the previous
+  update: while Python runs its in-conversation set only grows, so a lost
+  participant means it rebuilt its state, and the chain is seeded again
+  too. `row_order_agrees` says whether one fold's rows give Python's list
+  (it is about order, not membership).
+- **The class of a new seed.** "rebuilt" (Python's list lost a
+  participant, or is exactly the order a rebuild from the whole history
+  gives): Python's smoother and its other groupings started cold too, so
+  the seed is exact from that update; `Seed::after_rebuild` takes the
+  smoother's count as the cold smoother's (0 before the update's own
+  step). "parted" (the orders parted with no rebuild: polls folded
+  together, an update passed over, a late vote, a wrong guess): Python's
+  warm state was kept, a pending switch of k the document cannot show is
+  lost, and the chosen k is not certifiable for 4 updates after it.
+- **What no check sees.** A Python restart that loses no in-conversation
+  participant and leaves the chain's order: Python's smoother and other
+  groupings start cold while the chain's stay warm. Only a reload marker
+  written by Python would show it (a change to Python's writer, not made).
+- **What the document does not hold.** The order of the participants
+  outside `in-conv` (see above); the groupings of
+  the k not chosen (they start cold); the smoother's counter (the seed
+  takes the chosen k as the last best k and the choice, seen once, so the
+  stored choice is held unless the smoother's own rule moves it); the
+  silhouettes (none).
+- **The chosen k.** The document records no k, and the engine drops a group
+  that ends an update with no members, so a grouping can hold fewer groups
+  than its k. Ids start at 0 and are kept warm, so the seed takes k as the
+  larger of the number of groups and the highest group id plus one (groups
+  [0, 2] seed k = 3). A dropped highest id cannot be seen: the chosen k and
+  the chosen groups are not certifiable for 4 updates (`GROUP_K_BUFFER`)
+  after a seed, nor after the Python engine restarts (its `from_dict`
+  restores no smoother, no groupings and no in-conversation set). With no
+  in-conversation set carried, a restarted Python rebuilds it from the vote
+  threshold and the greedy floor alone, so for a conversation with fewer
+  than 15 participants over the threshold the in-conversation set and the
+  base clusters can differ too.
+- **Checked against the recordings** (`tests/seed_witness.rs`):
+  `a_seed_from_a_stored_document_puts_a_known_agree_on_pythons_side`
+  reads the public vw conversation's stored document
+  (`delphi/real_data/r6vbnhffkxbd7ifmfbdrd-vw/`): the comment the export
+  shows most agreed with is on the wire's side as served and on agree's
+  side after the seed, and this crate's PCA from the export's votes, warm
+  from the seed, gives the seed's centre for every comment (largest
+  difference 5.6e-16); every base centre is on the side of its members'
+  projections. A seed written from the ordered engine's update n gives
+  update n + 1 to the bit (18 seeded updates over three recordings). A seed written
+  from the k-means recordings' update n gives update n + 1's
+  in-conversation set, base clusters, the stored k's groups and the chosen
+  k exactly, with every centre equal in its bits (19 seeded updates over
+  four recordings); what
+  the document does not hold is printed, not asserted.
+- **Read from jsonb.** A job reads the document from `math_main.data`
+  (jsonb), which gives back decimal text that reads back to the float the
+  Python engine wrote (keys reordered, `1e-05` written `0.00001`), so
+  every number is exact, except that jsonb keeps no negative zero. No later
+  arithmetic changes (a seed test reads a document as jsonb returns it and
+  gets the same next update), but a comparison of document floats compares
+  them by value, never by their bits.
 
 ## The vote sign
 
@@ -209,13 +352,13 @@ it applies in the code.
   engine only when it reads in that order and at the same update
   boundaries.
 - **The PCA result is the centre and the components only.** Which comment
-  each value belongs to stays with the matrix (`matrix.cols()`). When the
-  Python engine writes its document, it flips the sign of the centre, the
-  comment projections, the base clusters' `x` and `y` and the group
-  centres, and writes the components unchanged (reading a document back,
-  it flips the centre back and nothing else). Doing the same flip belongs
-  to whoever writes the result out, through polis-contracts' vote module,
-  not here.
+  each value belongs to stays with the matrix (`matrix.cols()`;
+  `PcaOutput` keeps the two together). When the Python engine writes its
+  document, it puts the centre, the comment projections, the base
+  clusters' `x` and `y` and the group centres on the served axis, and
+  writes the components unchanged. Whoever writes a result out does the
+  same through `axis::emit_axis`; whoever reads Python's document back
+  goes through `axis::restore_axis` (the seed does).
 - **The next update starts from this update's components, exactly.** Never
   flip their sign: a flipped start gives flipped components and mirrored
   projections, bit for bit, and the clusters carried from the last update
@@ -297,6 +440,7 @@ them.
 - `tests/kmeans_witness.rs`: k-means, the silhouette and the smoother fed
   the engine's recorded coordinates and states, and the digest test.
 - `tests/chain_witness.rs`: the whole chain, as above.
+- `tests/seed_witness.rs`: the seed from a stored document, as above.
 - `tests/repness_witness.rs`: representativeness and consensus against the
   engine's own output on the public fixtures (`tests/fixtures/repness/`,
   eight recordings): for each update, given the engine's groups, the fold must
@@ -374,10 +518,9 @@ engine's set asserts the set it held equals the polled set.
 ## What is not here
 
 - No database: nothing here reads votes or moderation from Postgres or
-  writes a result. The reader of a conversation's votes, the job that runs
-  the chain, and where its carried state is stored are still to be built.
-- No job and no service: nothing calls this crate, and no build of any
-  service changes because of it.
+  writes a result. The stored forms and the seed are here; the reader of a
+  conversation's votes, the jobs that run the steps (`queue-rs/src/jobs/math`)
+  and the tables that keep their bytes are not.
 - The comparisons with moderated-out comments and with a change in the
   chosen number of groups are on one conversation (vw) only, and none has
   run on real x86 hardware (the x86_64 runs so far were emulated; the

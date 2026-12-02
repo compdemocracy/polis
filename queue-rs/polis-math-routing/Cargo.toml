@@ -1,0 +1,38 @@
+[package]
+name = "polis-math-routing"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "The routing weights job on the math worker: when it is due (a query over stored rows), its admission with the capture it reads, its chain records, and the decode of a capture into the routing plan's frames."
+
+[features]
+default = []
+# Database tests that need a throwaway PostgreSQL 17 (see the README). With
+# the feature on, a missing POLIS_JOBS_TEST_DATABASE_URL fails the run.
+jobs-integration = []
+
+[dependencies]
+anyhow = "1"
+# The math worker's tables, its admission and the capture (the polis-jobs
+# source tree). polis-api depends on that package, so the routing crates are
+# reached from here and never from it.
+polis-queue-adapter = { path = ".." }
+# The storage convention the admission manifest names.
+polis-pca-kmeans = { path = "../polis-pca-kmeans" }
+polis-routing-plan = { path = "../polis-routing-plan" }
+postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+polis-migrate = { path = "../polis-migrate" }
+
+[build-dependencies]
+# The code identity: a digest of the routing crates' sources (build.rs).
+sha2 = "0.10"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

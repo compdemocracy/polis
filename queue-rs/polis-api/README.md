@@ -373,7 +373,8 @@ Plain lists retain their existing participant-token admission. Moderation lists
 also admit already-mapped OIDC users through the existing static JWKS verifier
 (`POLIS_API_READ_JWKS_FILE`, `AUTH_ISSUER`, `AUTH_AUDIENCE`, `AUTH_NAMESPACE`).
 Verified users use Node's site-moderator predicate and configured `ADMIN_UIDS`.
-No identity claims from query parameters confer authority. Cookies, unsupported
+No identity claims from query parameters confer authority. A Cookie header is
+ignored, as Node ignores it: Node reads no cookie. Unsupported
 credentials, absent mappings, report enrichment, provider-dependent `mod_gt`
 values and failures retain the 502 handoff to Node; no user or membership is created.
 
@@ -406,9 +407,24 @@ fixture conformance, not production-load or activation approval.
 are separate gates, both off by default. The process requires an explicit
 `POLIS_API_NEXT_COMMENT_DATABASE_URL` primary read DSN. Bodyless GET/HEAD
 requests may carry only `conversation_id`, `without`, and `initial_tid`.
-Authorization, cookies, language and identity parameters, unknown parameters,
-other methods and request bodies stay with Node. No participant resolution,
+Authorization, language and identity parameters, unknown parameters,
+other methods and request bodies stay with Node; a Cookie header is ignored, as
+Node ignores it. No participant resolution,
 translation, topical-storage call or write is performed by this Rust branch.
+
+The legacy participation client's form is read too. It sends
+`not_voted_by_pid` (its participant number, or minus one before it has
+one) and `limit=1` beside `conversation_id`, `lang` and `without` (sent as
+`without[]`). Node reads no `limit` on this route, so any value is ignored
+here. Minus one names no participant and reads as the plain anonymous read.
+Node resolves a participant number through `resolve_pidThing` and then
+prefers the token's participant (`req.p.pid ?? req.p.not_voted_by_pid`); with
+no token it trusts the number as sent. Rust does not: a participant number is
+served only beside a verified participant token (`POLIS_API_PARTICIPANT_READS`)
+and only when it is that token's own participant, and is otherwise handed back
+as `pid_parameter`. So is any other spelling: one Node's `parseInt` reads
+its own way (`01`, `1.5`, `5abc`, `-2`), and a repeat or an array, which
+Node reads as no number at all (the anonymous read).
 
 Normal weighted selection requires `TOPICAL_COMMENT_RATIO=0` in both Node and
 Rust. Preserve the same value when configuring the processes. Any other Rust
@@ -475,7 +491,7 @@ is no longer read.
 
 The shared polis-auth verifier requires an exact conversation-code binding and
 an existing matching `(zid, uid, pid)` membership. PID zero is supported. XID,
-provider bearer tokens, cookies, identity query overrides, missing participants,
+provider bearer tokens, identity query overrides, missing participants,
 other-conversation tokens, Treevite and unsupported shapes return the counted
 502 handoff to Node. An already-voted `initial_tid` also hands back to Node;
 ordinary selection excludes existing votes and returns currentPid. No participant,
@@ -2102,9 +2118,10 @@ web deploy and its validation refuse either service composed otherwise.
 Each of the three handlers records why it hands a request back to Node: one
 word of a closed set. A live request's answer is unchanged by this, byte for
 byte: the hand-back is the same 502, and the reason goes only to a copy's
-record. The reasons:
+record. A Cookie header is never a reason: Node reads no cookie, so none of
+the three does either. The reasons:
 
-- Any of the three: `unconfigured`, `shape_method`, `shape_body`, `cookie`,
+- Any of the three: `unconfigured`, `shape_method`, `shape_body`,
   `no_conversation_id`, `shape_conversation_id`, `unknown_conversation`,
   `not_a_participant`, `pool_busy` (no connection came free within the pool's
   acquire timeout), `database` (a connection or a statement failed), `deadline`.
@@ -2131,7 +2148,9 @@ record. The reasons:
   translation provider is not off: `SHOULD_USE_TRANSLATION_API` is not exactly
   `false`), `param_lang` (a language that is not one plain ASCII string of 1
   to 10 characters, or that starts or ends with a space), `pid_parameter` (a
-  participant number, with or without a language), `xid`, `query_key`,
+  `pid` key; a `not_voted_by_pid` that is not minus one or a plain participant
+  number; a participant number with no token, or not the token's own), `xid`,
+  `query_key`,
   `param_without`,
   `param_initial_tid`, `plain_off`, `initial_voted`, and for a token the
   verifier refused, its class: `credential_kind` (an external-id
@@ -2402,8 +2421,52 @@ back because this route serves one moderation state per request. Omitted
 
 The dormant plan cache and source loader that were under `src/routing_plan/`
 (and their two tests) left polis-api when the draw moved into its own crate,
-`polis-routing-draw`; load-and-draw is rebuilt over `polis_routing_draw` in a
-later piece. polis-api depends on the draw crate alone: `ci/local/polis-api.sh`
+`polis-routing-draw`. Their replacement, `src/routing_weights/`, only loads
+and holds weights a routing-weights job stored; it computes nothing and reads
+no math result. Dormant: nothing calls it yet.
+
+- **Its own connection.** `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` (a login
+  granted only `polis_routing_reader`, which reads the view
+  `math_routing_weights` and nothing else); absent, the loader does not start,
+  and it never falls back to another database setting. Its password comes
+  from its own `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` (absent: the
+  DSN's own password), never from `POLIS_API_DB_PASSWORD_FILE`. On every
+  connect, before it listens, it asks whether its session can select from
+  `votes`, `votes_latest_unique`, `comments` or `participants` (by
+  privilege; nothing is read); if it can, it logs
+  `routing_weights_login_too_wide` and ends the session, holding nothing.
+  One OS thread, one connection, shared with no pool a vote, a comment or a
+  next-comment request uses; autocommit, TCP keepalives, a 5 s statement
+  timeout.
+- **An event or a connect, nothing else.** On each connect it `LISTEN`s on
+  `polis_routing_weights_v1`, then reads every configured chain once in one
+  statement; afterwards each notification for a configured chain reads that
+  chain once. Each wait for notifications is bounded by the clock (500 ms),
+  so a stream of notifications never holds back the pending reads or the
+  stop flag. No timer and no request triggers a read. After a failed read
+  the next connect waits the named backoff (30 s, doubling to 30 minutes);
+  meanwhile the plans held keep serving with the update they state.
+- **The request path gains a memory lookup only**
+  (`routing_weights::cache::RoutingWeightsCache::lookup`): `try_lock`, so a
+  held lock is a miss (`lock_busy`), and every miss is today's draw.
+- **Budget.** `POLIS_API_ROUTING_PLAN_CACHE_BYTES` (default 256 MiB): every
+  held and retired plan, every chain's slot and every read's reservation is
+  charged; one chain may take at most a quarter. A read reserves its rows at
+  their largest and one plan's read at its peak (`MAX_READ_PEAK_BYTES`) and
+  keeps both until its rows are gone, so a read in progress is charged too.
+- **Log lines** (JSON on standard error; internal ids and counts only):
+  `routing_weights_listening` once per connect, after `LISTEN` succeeded
+  (application name, backend pid, channel, env, chains configured);
+  `routing_weights_load` once per read (connect or notice; chains asked, with
+  and without weights, installed, unchanged, refused); and
+  `routing_weights_no_stored_weights` for each configured chain a read found
+  no row for (zid, math label, rule digest, chain key), so a chain whose key
+  never matches a stored row is visible.
+
+Tests: `cargo test -p polis-api routing_weights` (no database), and with
+`--features db-tests` and `POLIS_API_TEST_DATABASE_URL` the loader against a
+database built by the release migrations, reading as a `polis_routing_reader`
+login. polis-api depends on the draw crate alone: `ci/local/polis-api.sh`
 and `tests/no_rule_evaluation_crate.rs` refuse a build that reaches
 `polis-routing-equation` or `polis-routing-plan`, and the script refuses a
 polis-api source that calls the draw crate's hidden constructors (its README,
