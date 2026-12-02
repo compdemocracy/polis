@@ -33,7 +33,7 @@ pub(crate) use crate::next_priorities::Priorities;
 
 pub const PATH: &str = "/api/v3/nextComment";
 const REJECTED_COMMENT_MOD: i32 = -1;
-const ANONYMOUS_PARTICIPANT_ID: i32 = -1;
+pub(crate) const ANONYMOUS_PARTICIPANT_ID: i32 = -1;
 /// The longest `lang` taken here: Node's `getStringLimitLength(1, 10)`.
 const LANG_MAX_LENGTH: usize = 10;
 
@@ -660,27 +660,58 @@ mod tests {
     /// setting.
     #[test]
     fn an_analytics_cookie_is_read_as_no_cookie() {
-        let legacy_query =
-            format!("conversation_id=a&not_voted_by_pid={REJECTED_PARAMETER_ID}&limit=1");
+        const ANALYTICS: &str =
+            "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+        // The legacy client's form: before it has a participant number, and
+        // with its own number beside its token.
+        let legacy_anonymous =
+            format!("conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1");
+        let legacy_member = "conversation_id=a&not_voted_by_pid=7&limit=1";
         for query in [
             "conversation_id=a",
             "conversation_id=a&without=1,2",
             "conversation_id=a&initial_tid=0",
             "conversation_id=a&lang=en",
-            legacy_query.as_str(),
+            legacy_anonymous.as_str(),
+            legacy_member,
         ] {
-            for translation_off in [true, false] {
-                let bare = Query::parse_reasoned(&request(query), translation_off);
-                let mut r = request(query);
-                r.headers = Headers::from_raw([(
-                    "cookie",
-                    "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0",
-                )]);
-                let with = Query::parse_reasoned(&r, translation_off);
-                assert_eq!(format!("{with:?}"), format!("{bare:?}"), "{query}");
+            for token in [None, Some("Bearer fixture")] {
+                for translation_off in [true, false] {
+                    let read = |cookie: bool| {
+                        let mut r = request(query);
+                        let mut headers = vec![];
+                        if let Some(token) = token {
+                            headers.push(("authorization", token));
+                        }
+                        if cookie {
+                            headers.push(("cookie", ANALYTICS));
+                        }
+                        r.headers = Headers::from_raw(headers);
+                        Query::parse_reasoned(&r, translation_off)
+                    };
+                    assert_eq!(
+                        format!("{:?}", read(true)),
+                        format!("{:?}", read(false)),
+                        "{query} {token:?}"
+                    );
+                }
             }
         }
         assert!(Query::parse_reasoned(&request("conversation_id=a"), true).is_ok());
+        // The request the legacy client sends most: its own number beside its
+        // token, with the analytics cookies. It is read, as without them.
+        let mut r = request(legacy_member);
+        r.headers = Headers::from_raw([("authorization", "Bearer fixture"), ("cookie", ANALYTICS)]);
+        assert_eq!(
+            Query::parse_reasoned(&r, true).map(|q| q.not_voted_by),
+            Ok(Some(7))
+        );
+        let mut r = request(&legacy_anonymous);
+        r.headers = Headers::from_raw([("cookie", ANALYTICS)]);
+        assert_eq!(
+            Query::parse_reasoned(&r, true).map(|q| q.not_voted_by),
+            Ok(Some(ANONYMOUS_PARTICIPANT_ID))
+        );
     }
     #[test]
     fn the_legacy_clients_form_is_read_and_a_participant_number_needs_a_token() {

@@ -174,8 +174,15 @@ async function main(){
   }
   // Node reads no cookie: a request carrying the analytics cookies a browser
   // sends is served, with the bytes Node answers.
+  const analytics="_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
   for(const [name,suffix] of [["plain",""],["initial","&initial_tid=0"]]) {
-    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cookie","_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0"]);
+    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cookie",analytics]);
+  }
+  // The legacy client's own request as its browser sends it: its form, its
+  // Cache-Control and the analytics cookies.
+  const legacyForm=`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1`;
+  for(const [name,suffix] of [["legacy",legacyForm],["legacy-lang",`${legacyForm}&lang=en`],["legacy-initial",`${legacyForm}&initial_tid=0`]]) {
+    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cache-Control","max-age=0"],["Cookie",analytics]);
   }
   for(const method of ["POST","OPTIONS"])add(`boundary/${method}`,cid,"",{served:false,method});
   add("boundary/missing","missing-capability","",{served:false});
