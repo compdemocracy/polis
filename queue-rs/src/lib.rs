@@ -11,6 +11,7 @@ use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
 
 pub mod jobs;
+pub mod math;
 pub mod shadow;
 
 pub const QUEUE_SQL_SHA256: &str =

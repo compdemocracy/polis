@@ -1,0 +1,493 @@
+//! The math jobs' readers (`src/math`) against a throwaway PostgreSQL 17
+//! holding the release migration chain (000051 included). Each test copies
+//! a template database; the readers connect as a login granted only
+//! `polis_math_worker` (000051), so the tests also prove its grants suffice.
+//! Run with `--features jobs-integration` and `POLIS_JOBS_TEST_DATABASE_URL`
+//! (a superuser DSN on a loopback port), as `tests/jobs_integration.rs`.
+//!
+//! Every valid vote these tests store is written as
+//! `StorageConvention::CURRENT.encode(choice)`, never as a number spelled here.
+#![cfg(feature = "jobs-integration")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use polis_pca_kmeans::votes::{SEMANTIC_AGREE, StorageConvention};
+use polis_pca_kmeans::{Order, Tid, VoteChoice, fold};
+use polis_queue_adapter::math::capture::{CaptureError, CaptureLimits, read_capture};
+use polis_queue_adapter::math::votes::{ReadLimits, VotesError, VotesRead, read_votes_up_to};
+use postgres::{Client, NoTls};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use uuid::Uuid;
+
+const READER: &str = "math_capture_reader";
+const ENV: &str = "prod";
+const ZID: i32 = 1;
+const OTHER_ZID: i32 = 2;
+static TEMPLATE: Mutex<Option<String>> = Mutex::new(None);
+
+fn admin_url() -> String {
+    std::env::var("POLIS_JOBS_TEST_DATABASE_URL")
+        .expect("POLIS_JOBS_TEST_DATABASE_URL is required with --features jobs-integration")
+}
+
+fn url_for(db: &str, user: &str) -> String {
+    let base = admin_url();
+    let rest = base.split_once('@').map(|x| x.1).unwrap();
+    let host = rest.split('/').next().unwrap();
+    format!("postgresql://{user}@{host}/{db}")
+}
+
+/// The template: the release chain, two conversations, and the reader login.
+fn template() -> String {
+    let mut slot = TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = slot.as_ref() {
+        return name.clone();
+    }
+    let name = format!("math_tpl_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let dsn = url_for(&name, "postgres");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../server/postgres/migrations");
+    let release = polis_migrate::load(&root).unwrap();
+    let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
+    polis_migrate::apply(&mut runner, &release).unwrap();
+    drop(runner);
+    let mut c = Client::connect(&dsn, NoTls).unwrap();
+    c.batch_execute(&format!(
+        "INSERT INTO users(uid,hname) VALUES(1,'generated math owner');
+         INSERT INTO conversations(zid,owner,topic) VALUES({ZID},1,'generated math proof'),({OTHER_ZID},1,'generated other');
+         DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{READER}') THEN
+           CREATE ROLE {READER} LOGIN; END IF; END $$;
+         GRANT polis_math_worker TO {READER};"
+    ))
+    .unwrap();
+    drop(c);
+    *slot = Some(name.clone());
+    name
+}
+
+struct Db {
+    name: String,
+}
+
+impl Db {
+    fn new() -> Self {
+        let template = template();
+        let name = format!("math_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let _one = TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+        let mut tries = 0;
+        // The template's last session may still be closing on the server.
+        while let Err(e) =
+            admin.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {template}"))
+        {
+            tries += 1;
+            assert!(tries < 100, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Db { name }
+    }
+
+    fn admin(&self) -> Client {
+        Client::connect(&url_for(&self.name, "postgres"), NoTls).unwrap()
+    }
+
+    /// A session as the reader login (a member of polis_math_worker only).
+    fn reader(&self) -> Client {
+        Client::connect(&url_for(&self.name, READER), NoTls).unwrap()
+    }
+
+    fn math_main(&self, tick: Option<i64>, t: i64, data: &Value) {
+        let mut c = self.admin();
+        match tick {
+            Some(tick) => c.execute(
+                "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
+                 VALUES($1,$2,$3,$4,$5,7,99)",
+                &[&ZID, &ENV, data, &t, &tick],
+            ),
+            // The column's default: no math committed.
+            None => c.execute(
+                "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp) VALUES($1,$2,$3,$4)",
+                &[&ZID, &ENV, data, &t],
+            ),
+        }
+        .unwrap();
+    }
+
+    /// One vote, stored through the convention.
+    fn vote(&self, zid: i32, pid: i32, tid: i32, choice: VoteChoice, created: Option<i64>) {
+        let stored = StorageConvention::CURRENT.encode(choice) as i16;
+        self.admin()
+            .execute(
+                "INSERT INTO votes(zid,pid,tid,vote,created) VALUES($1,$2,$3,$4,$5)",
+                &[&zid, &pid, &tid, &stored, &created],
+            )
+            .unwrap();
+    }
+
+    fn read_votes(&self, t: i64) -> VotesRead {
+        read_votes_up_to(&mut self.reader(), ZID, t, &ReadLimits::default()).unwrap()
+    }
+}
+
+/// A document as the Python engine writes it, with the fields the capture
+/// reads and some it does not.
+fn document(tick: i64) -> Value {
+    json!({
+        "zid": ZID,
+        "math_tick": tick,
+        "lastVoteTimestamp": 1000 + tick,
+        "n": 3,
+        "tids": [1, 2, 3],
+        "mod-out": [tick],
+        "mod-in": [],
+        "meta-tids": [tick + 1],
+        "in-conv": [tick, tick + 2],
+        "pca": {"center": [tick as f64 / 4.0, 0.5], "comps": [[1.0, 0.0], [0.0, 1.0]],
+                "comment-projection": [[0.0]], "comment-extremity": [0.0]},
+        "base-clusters": {"x": [0.5], "y": [-0.5], "id": [0], "count": [2], "members": [[tick, tick + 2]]},
+        "group-clusters": [{"id": 0, "members": [0], "center": [0.5, -0.5]}],
+        "user-vote-counts": {"1": tick},
+        "votes-base": {"1": {"A": [1], "D": [0], "S": [1]}},
+        "repness": {"0": []},
+        "consensus": {"agree": [], "disagree": []},
+        "comment-priorities": {"1": 1.5},
+        "group-votes": {"0": {"n-members": 2}}
+    })
+}
+
+#[test]
+fn capture_reads_tick_t_and_fields_in_one_statement() {
+    let db = Db::new();
+    db.math_main(Some(1), 1001, &document(1));
+    let first = read_capture(&mut db.reader(), ZID, ENV, &CaptureLimits::default()).unwrap();
+    assert_eq!(
+        (
+            first.math_tick(),
+            first.t(),
+            first.caching_tick(),
+            first.modified()
+        ),
+        (1, 1001, 7, Some(99))
+    );
+    assert_eq!(
+        first.moderated_out(),
+        &[Tid(1)].into_iter().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(
+        first.meta_tids(),
+        &[Tid(2)].into_iter().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(first.in_conv().len(), 2);
+    assert_eq!(
+        first.field("pca"),
+        Some(&json!({"center": [0.25, 0.5], "comps": [[1.0, 0.0], [0.0, 1.0]]}))
+    );
+    for name in [
+        "tids",
+        "base-clusters",
+        "group-clusters",
+        "user-vote-counts",
+        "votes-base",
+        "repness",
+        "consensus",
+        "comment-priorities",
+    ] {
+        assert_eq!(first.field(name), Some(&document(1)[name]), "{name}");
+    }
+    // Fields not named are not read.
+    assert!(first.field("group-votes").is_none());
+    assert!(
+        String::from_utf8(first.canonical_bytes())
+            .unwrap()
+            .find("comment-projection")
+            .is_none()
+    );
+
+    // Read under READ COMMITTED while another session moves the row through
+    // ticks, every column and field written from the same tick: a read made
+    // of more than one statement could mix two ticks. Every read must see one.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (stop, url) = (stop.clone(), url_for(&db.name, "postgres"));
+        std::thread::spawn(move || {
+            let mut c = Client::connect(&url, NoTls).unwrap();
+            let mut tick = 1i64;
+            while !stop.load(Ordering::Relaxed) && tick < 5_000 {
+                tick += 1;
+                c.execute(
+                    "UPDATE math_main SET math_tick=$1::bigint, last_vote_timestamp=1000+$1::bigint, caching_tick=2000+$1::bigint,
+                     modified=3000+$1::bigint, data=$2 WHERE zid=$3 AND math_env=$4",
+                    &[&tick, &document(tick), &ZID, &ENV],
+                )
+                .unwrap();
+            }
+            tick
+        })
+    };
+    let mut reader = db.reader();
+    let mut seen = BTreeSet::new();
+    for _ in 0..400 {
+        let c = read_capture(&mut reader, ZID, ENV, &CaptureLimits::default()).unwrap();
+        let k = c.math_tick();
+        assert_eq!(
+            (c.t(), c.caching_tick(), c.modified()),
+            (
+                1000 + k,
+                if k == 1 { 7 } else { 2000 + k },
+                Some(if k == 1 { 99 } else { 3000 + k })
+            )
+        );
+        let k32 = i32::try_from(k).unwrap();
+        assert_eq!(
+            c.moderated_out(),
+            &[Tid(k32)].into_iter().collect::<BTreeSet<_>>(),
+            "tick {k}"
+        );
+        assert_eq!(
+            c.meta_tids(),
+            &[Tid(k32 + 1)].into_iter().collect::<BTreeSet<_>>(),
+            "tick {k}"
+        );
+        assert_eq!(
+            c.field("user-vote-counts"),
+            Some(&json!({"1": k})),
+            "tick {k}"
+        );
+        assert_eq!(
+            c.field("pca").map(|p| p["center"][0].clone()),
+            Some(json!(k as f64 / 4.0)),
+            "tick {k}"
+        );
+        seen.insert(k);
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    // The writer moved the row while the reads ran.
+    assert!(seen.len() > 10, "only {} ticks seen", seen.len());
+
+    // The projection limit is checked in the statement: past it only the
+    // length is read.
+    let tiny = CaptureLimits {
+        projection_bytes: 64,
+        ..CaptureLimits::default()
+    };
+    match read_capture(&mut db.reader(), ZID, ENV, &tiny) {
+        Err(CaptureError::TooLarge { bytes, limit: 64 }) => assert!(bytes > 64),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn capture_refuses_uncommitted_math() {
+    let db = Db::new();
+    assert!(matches!(
+        read_capture(&mut db.reader(), ZID, ENV, &CaptureLimits::default()),
+        Err(CaptureError::Absent)
+    ));
+    db.math_main(None, 1001, &document(1));
+    match read_capture(&mut db.reader(), ZID, ENV, &CaptureLimits::default()) {
+        Err(CaptureError::Uncommitted { math_tick }) => assert!(math_tick < 0),
+        other => panic!("{other:?}"),
+    }
+    // Another label is another row.
+    assert!(matches!(
+        read_capture(&mut db.reader(), ZID, "other", &CaptureLimits::default()),
+        Err(CaptureError::Absent)
+    ));
+}
+
+#[test]
+fn capture_treats_null_mod_out_as_empty() {
+    let db = Db::new();
+    let mut data = document(3);
+    data["mod-out"] = Value::Null;
+    data.as_object_mut().unwrap().remove("meta-tids");
+    db.math_main(Some(3), 1003, &data);
+    let c = read_capture(&mut db.reader(), ZID, ENV, &CaptureLimits::default()).unwrap();
+    assert!(c.moderated_out().is_empty());
+    assert!(c.meta_tids().is_empty());
+    assert_eq!(c.field("mod-out"), Some(&Value::Null));
+    // An empty list is also the empty set, but a different read.
+    let db2 = Db::new();
+    data["mod-out"] = json!([]);
+    db2.math_main(Some(3), 1003, &data);
+    let c2 = read_capture(&mut db2.reader(), ZID, ENV, &CaptureLimits::default()).unwrap();
+    assert!(c2.moderated_out().is_empty());
+    assert_ne!(c.digest(), c2.digest());
+}
+
+#[test]
+fn votes_decode_storage_minus_one_as_agree() {
+    let db = Db::new();
+    db.vote(ZID, 10, 1, VoteChoice::Agree, Some(100));
+    db.vote(ZID, 11, 1, VoteChoice::Disagree, Some(100));
+    // The stored value is the storage convention's agree.
+    let stored: i16 = db
+        .admin()
+        .query_one("SELECT vote FROM votes WHERE zid=$1 AND pid=10", &[&ZID])
+        .unwrap()
+        .get(0);
+    assert_eq!(i32::from(stored), StorageConvention::CURRENT.agree);
+    let read = db.read_votes(100);
+    assert_eq!(read.votes.len(), 2);
+    let agree = read.votes.iter().find(|v| v.pid.0 == 10).unwrap();
+    assert_eq!(agree.choice, VoteChoice::Agree);
+    // The matrix built from it holds the matrix's agree (plus one).
+    let matrix = fold(&Order::default(), &read.votes, &BTreeSet::new());
+    let row = matrix.rows().iter().position(|p| p.0 == 10).unwrap();
+    let other = matrix.rows().iter().position(|p| p.0 == 11).unwrap();
+    assert_eq!(matrix.get(row, 0), Some(SEMANTIC_AGREE));
+    assert_eq!(
+        matrix.get(other, 0),
+        Some(VoteChoice::Disagree.semantic_value())
+    );
+    assert_ne!(matrix.get(row, 0), matrix.get(other, 0));
+}
+
+#[test]
+fn votes_read_only_created_at_or_below_t_and_not_null() {
+    let db = Db::new();
+    db.vote(ZID, 1, 1, VoteChoice::Agree, Some(99));
+    db.vote(ZID, 2, 1, VoteChoice::Pass, Some(100));
+    db.vote(ZID, 3, 1, VoteChoice::Disagree, Some(101));
+    db.vote(ZID, 4, 1, VoteChoice::Agree, None);
+    db.vote(OTHER_ZID, 5, 1, VoteChoice::Agree, Some(50));
+    let read = db.read_votes(100);
+    let pids: Vec<i32> = read.votes.iter().map(|v| v.pid.0).collect();
+    assert_eq!(pids, vec![1, 2]);
+    assert_eq!((read.identity.t, read.identity.rows), (100, 2));
+    assert!(read.votes.iter().all(|v| v.created <= 100));
+
+    // More than one page: every row, in the read's order.
+    let mut c = db.admin();
+    let stored = StorageConvention::CURRENT.encode(VoteChoice::Pass) as i16;
+    c.execute(
+        "INSERT INTO votes(zid,pid,tid,vote,created) SELECT $1, p, 2, $2, 10 FROM generate_series(1,12001) p",
+        &[&ZID, &stored],
+    )
+    .unwrap();
+    let big = db.read_votes(100);
+    assert_eq!(big.identity.rows, 12_003);
+    assert!(
+        big.votes
+            .windows(2)
+            .all(|w| (w[0].tid, w[0].pid, w[0].created) <= (w[1].tid, w[1].pid, w[1].created))
+    );
+}
+
+#[test]
+fn votes_digest_changes_when_a_late_vote_lands_below_t() {
+    let db = Db::new();
+    db.vote(ZID, 1, 1, VoteChoice::Agree, Some(90));
+    db.vote(ZID, 2, 1, VoteChoice::Disagree, Some(95));
+    let before = db.read_votes(100);
+    // A vote above T changes nothing.
+    db.vote(ZID, 3, 1, VoteChoice::Agree, Some(101));
+    assert_eq!(db.read_votes(100).identity, before.identity);
+    // A vote that arrives late with a created below T changes the identity.
+    db.vote(ZID, 4, 1, VoteChoice::Pass, Some(92));
+    let after = db.read_votes(100);
+    assert_eq!(after.identity.rows, before.identity.rows + 1);
+    assert_ne!(after.identity.sha256, before.identity.sha256);
+    assert_eq!(after.identity.t, before.identity.t);
+}
+
+#[test]
+fn votes_digest_is_stable_across_reads_with_equal_created() {
+    // The same rows, all at one millisecond, stored in opposite orders in two
+    // databases, with an exact duplicate and two votes of one participant on
+    // one comment at the same millisecond.
+    let rows = [
+        (1, 2, VoteChoice::Agree),
+        (2, 1, VoteChoice::Disagree),
+        (3, 1, VoteChoice::Pass),
+        (3, 1, VoteChoice::Pass),
+        (4, 2, VoteChoice::Agree),
+        (4, 2, VoteChoice::Disagree),
+        (2, 2, VoteChoice::Agree),
+    ];
+    let forward = Db::new();
+    for (pid, tid, choice) in rows {
+        forward.vote(ZID, pid, tid, choice, Some(77));
+    }
+    let backward = Db::new();
+    for (pid, tid, choice) in rows.iter().rev() {
+        backward.vote(ZID, *pid, *tid, *choice, Some(77));
+    }
+    let a = forward.read_votes(77);
+    assert_eq!(a, forward.read_votes(77));
+    let b = backward.read_votes(77);
+    assert_eq!(a.identity, b.identity);
+    assert_eq!(a.votes, b.votes);
+    assert_eq!((a.identity.rows, a.identity.exact_duplicates), (7, 1));
+}
+
+/// Writes a stored value no convention can give, to prove the reader refuses
+/// it. The one place these tests write a value not taken from the convention
+/// (the named exception for invalid fixtures in the vote-sign rules); it
+/// refuses anything the convention decodes.
+fn corrupt_vote_fixture(db: &Db, pid: i32, raw: Option<i16>) {
+    assert!(
+        StorageConvention::CURRENT
+            .decode(raw.map(i32::from))
+            .is_none()
+    );
+    db.admin()
+        .execute(
+            "INSERT INTO votes(zid,pid,tid,vote,created) VALUES($1,$2,1,$3,10)",
+            &[&ZID, &pid, &raw],
+        )
+        .unwrap();
+}
+
+#[test]
+fn votes_refuse_null_and_out_of_range_with_counts() {
+    let db = Db::new();
+    db.vote(ZID, 1, 1, VoteChoice::Agree, Some(10));
+    corrupt_vote_fixture(&db, 2, None);
+    corrupt_vote_fixture(&db, 3, Some(2));
+    corrupt_vote_fixture(&db, 4, Some(2));
+    match read_votes_up_to(&mut db.reader(), ZID, 10, &ReadLimits::default()) {
+        Err(VotesError::Undecodable {
+            null: 1,
+            invalid: 2,
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn readers_hold_no_transaction_and_write_nothing() {
+    let db = Db::new();
+    db.math_main(Some(1), 1001, &document(1));
+    db.vote(ZID, 1, 1, VoteChoice::Agree, Some(10));
+    let mut c = db.reader();
+    read_capture(&mut c, ZID, ENV, &CaptureLimits::default()).unwrap();
+    read_votes_up_to(&mut c, ZID, 10, &ReadLimits::default()).unwrap();
+    // Both reads ended their transactions, and their limits did not leak
+    // into the caller's session.
+    let state: String = db
+        .admin()
+        .query_one(
+            "SELECT state FROM pg_stat_activity WHERE usename=$1 AND datname=$2",
+            &[&READER, &db.name],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(state, "idle");
+    let timeout: String = c.query_one("SHOW statement_timeout", &[]).unwrap().get(0);
+    assert_eq!(timeout, "0");
+    let read_only: String = c
+        .query_one("SHOW transaction_read_only", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(read_only, "off");
+}
