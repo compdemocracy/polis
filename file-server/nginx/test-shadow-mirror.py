@@ -1755,20 +1755,24 @@ def upstream(prefix):
           'each on a new connection', flush=True)
 
 
-TOPIC_MAP_RATE = 200
-TOPIC_MAP_BURST = 200
+# The bound the topic map shares with every Rust route but votes, comments
+# and the next comment (rust-api/others-rate.conf.template).
+TOPIC_MAP_RATE = 100
+TOPIC_MAP_BURST = 100
 TOPIC_MAP_BUSY = b'{"status":"error","message":"polis_err_topic_map_busy"}'
+OTHERS_BUSY = b'{"status":"error","message":"polis_err_busy"}'
 
 
 def topic_map_rate(prefix):
-    """The topic map route's rate bound, with the route selected beside pca2
-    and polis-api's stand-in answering: a burst of map requests well above the
-    bound is answered partly by polis-api and the rest by nginx itself, 503
-    with Retry-After: 1 and the body polis-api sheds with; polis-api receives
-    no more than the bound allows over the burst, and Node none of them. The
-    requests to other locations sent in the same burst (pca2 at polis-api, an
-    API path and the next comment at Node) are all answered and received
-    once. Selected: pca2,delphiTopicMap."""
+    """The topic map route's rate bound, which it shares with pca2 (every
+    Rust route but votes, comments and the next comment), with polis-api's
+    stand-in answering: a burst of map and pca2 requests well above the bound
+    is answered partly by polis-api and the rest by nginx itself, 503 with
+    Retry-After: 1 and the body polis-api sheds with (the map's own, or the
+    general one for pca2); polis-api receives no more than the bound allows
+    over the burst, and Node none of them. The requests to Node's locations
+    sent in the same burst (an API path and the next comment) are all
+    answered and received once. Selected: pca2,delphiTopicMap."""
     port = proxy_port(prefix)
     time.sleep(TOPIC_MAP_BURST / TOPIC_MAP_RATE + 1)  # an empty bucket to start from
     others = [('pca2', '/api/v3/math/pca2?conversation_id=2fixture', 'api'),
@@ -1800,8 +1804,23 @@ def topic_map_rate(prefix):
     assert len(sent) == total, len(sent)
     time.sleep(1.0)
     seen = {'api': records(prefix + '-api'), 'node': records(prefix + '-node')}
-    passed = refused = 0
+    passed = passed_maps = refused = pca2_refused = 0
     for label, at, case, status, headers, body in sent:
+        if label == 'pca2':
+            # The map's bucket: polis-api's answer, or nginx's own busy 503.
+            assert not find(seen['node'], case), f'a pca2 request reached Node: {status}'
+            at_api = len(find(seen['api'], case))
+            if status == 200:
+                assert at_api == 1, f'an answered pca2 request reached polis-api {at_api} times'
+                passed += 1
+            else:
+                assert status == 503 and at_api == 0, (status, at_api, body)
+                assert headers.get('retry-after') == '1', headers
+                assert headers.get('cache-control') == 'no-store', headers
+                assert headers.get('content-type') == 'application/json', headers
+                assert body == OTHERS_BUSY, body
+                pca2_refused += 1
+            continue
         if label != 'map':
             assert status == 200, (label, status, body)
             assert len(find(seen[at], case)) == 1, f'{label} not received once at {at}'
@@ -1813,6 +1832,7 @@ def topic_map_rate(prefix):
         if status == 200:
             assert at_api == 1, f'an answered map request reached polis-api {at_api} times'
             passed += 1
+            passed_maps += 1
         else:
             # Over the bound: nginx's own answer, nothing sent to polis-api.
             assert status == 503, (status, headers, body)
@@ -1822,14 +1842,16 @@ def topic_map_rate(prefix):
             assert headers.get('content-type') == 'application/json', headers
             assert body == TOPIC_MAP_BUSY, body
             refused += 1
-    maps = passed + refused
+    # The general busy answer is checked only on a refused pca2 request.
+    assert pca2_refused >= 1, 'no pca2 request was refused, so its busy answer was not checked'
+    maps = passed_maps + refused
     # The bucket lets TOPIC_MAP_BURST + 1 through at once and TOPIC_MAP_RATE a
     # second after that.
     most = TOPIC_MAP_BURST + 1 + int(TOPIC_MAP_RATE * elapsed) + 1
     assert TOPIC_MAP_BURST + 1 <= passed <= most, (passed, most, elapsed)
     assert refused >= maps // 4, f'the burst was not well above the bound: {refused} of {maps} refused'
     received = sum(1 for e in seen['api'] if e['path'].startswith('/api/v3/delphi/topicMap'))
-    assert received == passed, (received, passed)
+    assert received == passed_maps, (received, passed_maps)
     # The refusals are on the access line only: nothing in the error log.
     limited = [line for line in proxy_lines(prefix) if 'limiting requests' in line or 'limit_req' in line]
     assert not limited, limited
@@ -1849,12 +1871,14 @@ def topic_map_rate(prefix):
     paths = [e['path'] for e in find(records(prefix + '-api'), case)]
     assert paths == [listing], paths
     assert not find(records(prefix + '-node'), case), 'the list of runs reached Node'
-    other = total - maps
-    print(f'ok topic map rate: {maps} map requests and {other} to other locations in {elapsed:.2f} s; '
-          f'{passed} map requests reached polis-api (at least {TOPIC_MAP_BURST + 1}, at most {most}) and '
-          f'{refused} were answered by nginx with 503, Retry-After: 1 and the route\'s busy body, with no '
-          f'upstream and no error-log line; Node received none of them; all {other} other requests were '
-          f'answered and received once; after the bucket drained a map request reached polis-api again, '
+    pca2 = sum(1 for s in sent if s[0] == 'pca2')
+    other = total - maps - pca2
+    print(f'ok topic map rate: {maps} map requests, {pca2} pca2 and {other} to Node\'s locations in '
+          f'{elapsed:.2f} s; {passed} map and pca2 requests reached polis-api (at least {TOPIC_MAP_BURST + 1}, '
+          f'at most {most}): {passed_maps} maps and {passed - passed_maps} pca2; {refused} maps and '
+          f'{pca2_refused} pca2 were answered by nginx with 503, Retry-After: 1 and the busy body, with no '
+          f'upstream and no error-log line; Node received none of them; all {other} requests to Node\'s '
+          f'locations were answered and received once; after the bucket drained a map request reached polis-api again, '
           f'and a list of runs (list=jobs) reached polis-api with its query and not Node',
           flush=True)
 

@@ -912,7 +912,9 @@ fn rewritten_topic_map_load(name: &str, many: usize, layered: bool) {
     const ROUNDS: usize = 40;
     const EXTRA_MISSES: usize = 2;
     const WINDOW: Duration = Duration::from_secs(2);
-    // The proxy's rate for this route (`delphiTopicMap-rate.conf.template`).
+    // Twice the proxy's bound for this route, which it shares with every Rust
+    // route but the participation routes (`others-rate.conf.template`, 100 a
+    // second): headroom over what nginx lets through.
     const RATE: u64 = 200;
     const CLIENTS: u64 = 16;
     let database = Database::new(name);
