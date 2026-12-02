@@ -12,7 +12,10 @@
 
 use polis_pca_kmeans::votes::{SEMANTIC_AGREE, StorageConvention};
 use polis_pca_kmeans::{Order, Tid, VoteChoice, fold};
-use polis_queue_adapter::math::capture::{CaptureError, CaptureLimits, read_capture};
+use polis_queue_adapter::math::canonical::canonical_json;
+use polis_queue_adapter::math::capture::{
+    CaptureError, CaptureLimits, DEFAULT_PROJECTION_LIMIT, FIELDS, LEFT_OUT, read_capture,
+};
 use polis_queue_adapter::math::votes::{ReadLimits, VotesError, VotesRead, read_votes_up_to};
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
@@ -194,16 +197,16 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
         "tids",
         "base-clusters",
         "group-clusters",
-        "user-vote-counts",
-        "votes-base",
         "repness",
         "consensus",
-        "comment-priorities",
     ] {
         assert_eq!(first.field(name), Some(&document(1)[name]), "{name}");
     }
-    // Fields not named are not read.
+    // Fields not named are not read, the left-out ones included.
     assert!(first.field("group-votes").is_none());
+    for name in LEFT_OUT {
+        assert!(first.field(name).is_none(), "{name}");
+    }
     assert!(
         String::from_utf8(first.canonical_bytes())
             .unwrap()
@@ -256,11 +259,7 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
             &[Tid(k32 + 1)].into_iter().collect::<BTreeSet<_>>(),
             "tick {k}"
         );
-        assert_eq!(
-            c.field("user-vote-counts"),
-            Some(&json!({"1": k})),
-            "tick {k}"
-        );
+        assert_eq!(c.field("in-conv"), Some(&json!([k, k + 2])), "tick {k}");
         assert_eq!(
             c.field("pca").map(|p| p["center"][0].clone()),
             Some(json!(k as f64 / 4.0)),
@@ -287,6 +286,68 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
         }) => assert!(bytes > 64 && math_tick >= 1),
         other => panic!("{other:?}"),
     }
+}
+
+/// `votes-base` as the Python engine writes it (agrees, disagrees and votes
+/// per comment per base cluster), for `comments` comments and 100 base
+/// clusters, the most the engine makes.
+fn large_votes_base(comments: i64) -> Value {
+    let row = |tid: i64, k: i64| -> Vec<i64> { (0..100).map(|b| (tid + b + k) % 7).collect() };
+    Value::Object(
+        (0..comments)
+            .map(|tid| {
+                (
+                    tid.to_string(),
+                    json!({"A": row(tid, 0), "D": row(tid, 1), "S": row(tid, 2)}),
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn capture_of_a_document_with_a_large_votes_base_fits_and_leaves_it_out() {
+    let db = Db::new();
+    let mut data = document(1);
+    data["votes-base"] = large_votes_base(7_000);
+    db.math_main(Some(1), 1001, &data);
+    // The field alone, as the statement would have cast it, is past the limit.
+    let alone: i64 = db
+        .admin()
+        .query_one(
+            "SELECT octet_length((data -> 'votes-base')::json::text)::bigint FROM math_main WHERE zid=$1",
+            &[&ZID],
+        )
+        .unwrap()
+        .get(0);
+    assert!(alone > i64::from(DEFAULT_PROJECTION_LIMIT), "{alone}");
+    let c = read_capture(&mut db.reader(), ZID, ENV, &CaptureLimits::default()).unwrap();
+    assert!(
+        c.canonical_bytes().len() < 4096,
+        "{}",
+        c.canonical_bytes().len()
+    );
+    for name in LEFT_OUT {
+        assert!(c.field(name).is_none(), "{name}");
+    }
+    assert!(
+        !String::from_utf8(c.canonical_bytes())
+            .unwrap()
+            .contains("votes-base")
+    );
+    // Every kept field is byte-for-byte the document's, and the capture is the
+    // one a document without the large field gives.
+    for name in FIELDS.into_iter().filter(|n| *n != "pca") {
+        assert_eq!(
+            c.field(name).map(canonical_json),
+            Some(canonical_json(&data[name])),
+            "{name}"
+        );
+    }
+    let db2 = Db::new();
+    db2.math_main(Some(1), 1001, &document(1));
+    let small = read_capture(&mut db2.reader(), ZID, ENV, &CaptureLimits::default()).unwrap();
+    assert_eq!(c.canonical_bytes(), small.canonical_bytes());
 }
 
 #[test]
