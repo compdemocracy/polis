@@ -71,14 +71,15 @@ describe("OIDC transaction ownership", () => {
     const newEmail = `new-${email}`;
     const newUid = await getOrCreateUserIDFromOidcSub(newSub, {email: newEmail});
     expect((await pool.query("SELECT uid FROM oidc_user_mappings WHERE oidc_sub=$1", [newSub])).rows).toEqual([{uid:newUid}]);
-    expect(await getOrCreateUserIDFromOidcSub(`${sub}-replacement`, {email})).toBe(uid);
+    // An existing account goes to a new sign-in only with a confirmed email.
+    expect(await getOrCreateUserIDFromOidcSub(`${sub}-replacement`, {email, email_verified: true})).toBe(uid);
     expect((await pool.query("SELECT oidc_sub FROM oidc_user_mappings WHERE uid=$1", [uid])).rows).toEqual([{oidc_sub:`${sub}-replacement`}]);
     await pool.query("DELETE FROM oidc_user_mappings WHERE uid=$1", [newUid]);
   });
 
   test("a rejected mapping write rolls back the preceding user upsert", async () => {
     // Database varchar limit fails the mapping insert AFTER a successful upsert.
-    await expect(getOrCreateUserIDFromOidcSub("x".repeat(256), {email, name:"must roll back"})).rejects.toThrow();
+    await expect(getOrCreateUserIDFromOidcSub("x".repeat(256), {email, email_verified: true, name:"must roll back"})).rejects.toThrow();
     expect((await pool.query("SELECT hname FROM users WHERE uid=$1", [uid])).rows[0].hname).not.toBe("must roll back");
     expect((await pool.query("SELECT oidc_sub FROM oidc_user_mappings WHERE uid=$1", [uid])).rows).toEqual([{oidc_sub:`${sub}-replacement`}]);
   });

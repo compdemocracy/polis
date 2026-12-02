@@ -49,13 +49,6 @@ updates:
 
   # DOCKER image updates
 
-  - directory: "/math"
-    package-ecosystem: "docker"
-    labels: ["dependencies", "⚒️ infrastructure", "🔩 p:math"]
-    target-branch: "dev"
-    schedule:
-      interval: "weekly"
-
   - directory: "/server"
     package-ecosystem: "docker"
     labels: ["dependencies", "⚒️ infrastructure", "🔩 p:server"]

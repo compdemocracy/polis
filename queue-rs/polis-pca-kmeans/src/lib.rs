@@ -18,6 +18,7 @@ pub mod fold;
 pub mod kmeans;
 pub mod order;
 pub mod pca;
+pub mod repness;
 pub mod silhouette;
 pub mod smoother;
 

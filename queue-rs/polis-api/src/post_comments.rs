@@ -56,6 +56,13 @@ pub(crate) struct Writer {
     background: Arc<Background>,
     verifier: participant::Verifier,
     admins: Vec<i32>,
+    /// `POLIS_API_POST_COMMENTS_SEEDS`: a moderator's seed comment is
+    /// written here, not handed back.
+    seeds: bool,
+    /// `POLIS_API_POST_COMMENTS_MODERATION_EMAIL`: a strict conversation's
+    /// comment is written here, and its moderators emailed after it is stored
+    /// (`email`). None, it is handed back.
+    email: Option<Arc<email::Mailer>>,
     /// The time the transaction's statements may take in all: the insert
     /// pool's statement bound.
     budget: Duration,
@@ -96,6 +103,7 @@ impl Writer {
         connector: impl Fn(&str) -> Result<polis_queue_adapter::jobs::transport::Connector>,
         verifier: participant::Verifier,
         admins: Vec<i32>,
+        seeds: bool,
     ) -> Result<Self> {
         Ok(Self {
             pool: db::Pool::writer(connector("polis-api-post-comments/1")?, writer_limits()),
@@ -106,9 +114,17 @@ impl Writer {
             )),
             verifier,
             admins,
+            seeds,
+            email: None,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
         })
+    }
+
+    /// The live handler with the moderators' email (`email::SWITCH`).
+    fn with_email(mut self, mailer: Arc<email::Mailer>) -> Self {
+        self.email = Some(mailer);
+        self
     }
 
     /// Every pool the live handler builds: the insert's, admission's and the
@@ -122,6 +138,10 @@ impl Writer {
             background,
             verifier: _,
             admins: _,
+            seeds: _,
+            // Built only with the email switch, which these inventories never
+            // set; its own pool is counted by its own tests.
+            email: _,
             budget: _,
             reasons: _,
         } = self;
@@ -146,6 +166,7 @@ impl Writer {
             verifier: &self.verifier,
             reads: &self.reads,
             admins: &self.admins,
+            seeds: self.seeds,
         }
     }
 
@@ -188,6 +209,30 @@ fn parse_switch(value: Option<&str>) -> Result<Switch> {
     }
 }
 
+/// What `POLIS_API_POST_COMMENTS_SEEDS` asks of the live handler: unset,
+/// empty or `0` hands every request carrying the seed flag back to Node;
+/// `1` writes a moderator's seed as Node does. Another value is a startup
+/// error, never a silent off.
+fn parse_seeds(value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => anyhow::bail!("POLIS_API_POST_COMMENTS_SEEDS must be unset, 0 or 1"),
+    }
+}
+
+/// What a role does with the seed switch. Only the live handler reads it:
+/// the shadow role observes seed comments whatever it says, so `1` there
+/// is refused rather than ignored.
+fn seeds_mode(switch: Switch, seeds: bool) -> Result<bool> {
+    match (switch, seeds) {
+        (Switch::Observe, true) => anyhow::bail!(
+            "POLIS_API_POST_COMMENTS_SEEDS is the live handler's switch: the shadow role observes seed comments without it"
+        ),
+        (_, seeds) => Ok(seeds),
+    }
+}
+
 /// What a role does with a switch. The main role builds the live handler for
 /// `1` and refuses `observe`; the shadow role accepts `observe` and refuses
 /// `1`.
@@ -225,6 +270,18 @@ pub(crate) fn configure(
     if switch == Switch::Off {
         return Ok(Configured::Off);
     }
+    let seeds = seeds_mode(
+        switch,
+        parse_seeds(
+            std::env::var("POLIS_API_POST_COMMENTS_SEEDS")
+                .ok()
+                .as_deref(),
+        )?,
+    )?;
+    let moderation_email = email::mode(
+        switch == Switch::Observe,
+        email::parse_switch(std::env::var(email::SWITCH).ok().as_deref())?,
+    )?;
     // Node detects a comment's language when its translation setting is on.
     // That provider stays Node's: an absent setting does not mean off.
     anyhow::ensure!(
@@ -255,11 +312,18 @@ pub(crate) fn configure(
     if switch == Switch::Observe {
         return observe::build(&dsn, verifier, admins);
     }
-    Ok(Configured::Live(Box::new(Writer::new(
+    let mut writer = Writer::new(
         |name| config::connector_for_dsn(&dsn, name),
         verifier,
         admins,
-    )?)))
+        seeds,
+    )?;
+    if moderation_email {
+        writer = writer.with_email(email::Mailer::from_env(|name| {
+            config::connector_for_dsn(&dsn, name)
+        })?);
+    }
+    Ok(Configured::Live(Box::new(writer)))
 }
 
 /// What a request asks for, once its shape is admitted.
@@ -267,6 +331,9 @@ pub(crate) fn configure(
 struct Comment {
     text: CommentText,
     vote: Option<VoteChoice>,
+    /// The request carried the seed flag. Whose seed it is, and so whether
+    /// Node honours it, is admission's to say.
+    seed: bool,
 }
 
 /// The request's shape, with the reason a request is handed back. Nothing
@@ -278,7 +345,15 @@ struct Comment {
 /// reads them, and neither does this. `xid` is a parameter of the route and
 /// selects another identity; `x_name`, `x_profile_image_url` and `x_email`
 /// travel with it. Any other key is one no client of this repository sends.
+#[cfg(test)]
 fn request_reasoned(req: &Request) -> Result<(String, Comment), &'static str> {
+    request_reasoned_with(req, false)
+}
+
+/// `request_reasoned`, and with `seeds` a request carrying the seed flag is
+/// admitted to the next step instead of handed back: the live handler with
+/// `POLIS_API_POST_COMMENTS_SEEDS` on, and observe mode.
+fn request_reasoned_with(req: &Request, seeds: bool) -> Result<(String, Comment), &'static str> {
     if req.method != "POST" {
         return Err("shape_method");
     }
@@ -351,10 +426,18 @@ fn request_reasoned(req: &Request) -> Result<(String, Comment), &'static str> {
         return Err("txt_nul");
     }
     // Node honours the flag for a moderator and ignores it for anyone else.
-    if is_seed == Some(true) {
+    // Without `seeds` every request carrying it is handed back.
+    let seed = is_seed == Some(true);
+    if seed && !seeds {
         return Err("is_seed");
     }
-    Ok((cid, Comment { text, vote }))
+    Ok((cid, Comment { text, vote, seed }))
+}
+
+/// Whether this process takes a request carrying the seed flag past its
+/// shape: observe mode always, the live handler only with its seed switch.
+fn seeds_accepted(app: &App) -> bool {
+    app.post_comments_observe.is_some() || app.post_comments.as_ref().is_some_and(|w| w.seeds)
 }
 
 /// Why the route prelude answers a comment without reaching `handle`. Pure:
@@ -366,7 +449,7 @@ fn ineligible(app: &App, req: &Request) -> Option<&'static str> {
     if !app.production {
         return Some("not_production");
     }
-    if let Err(reason) = request_reasoned(req) {
+    if let Err(reason) = request_reasoned_with(req, seeds_accepted(app)) {
         return Some(reason);
     }
     if !(app.dev_mode
@@ -397,6 +480,8 @@ struct Admission<'a> {
     verifier: &'a participant::Verifier,
     reads: &'a Arc<db::Pool>,
     admins: &'a [i32],
+    /// Requests carrying the seed flag reach admission.
+    seeds: bool,
 }
 
 /// A database error with nothing of the statement, its parameters or the
@@ -444,6 +529,7 @@ fn admit(
     cid: &str,
     identity: &participant::Verified,
     text: &CommentText,
+    seed: bool,
 ) -> Result<Result<Admitted, Refusal>> {
     let Some(zid) = db::zid_for_conversation_id(c, cid)? else {
         return Ok(Err(("unknown_conversation", None)));
@@ -468,8 +554,11 @@ fn admit(
     let flag = |index: usize| -> Result<bool> {
         Ok(row.try_get::<_, Option<bool>>(index)?.unwrap_or(false))
     };
-    // A moderator's comment starts approved, and may be a seed.
-    if flag(4)? {
+    // A moderator's comment starts approved, and may be a seed. Only a
+    // moderator's seed is modelled; a moderator's other comments stay
+    // Node's. A seed flag from anyone else is ignored, as Node ignores it.
+    let moderator = flag(4)?;
+    if moderator && !seed {
         return Ok(Err(("moderator", Some(zid))));
     }
     if flag(2)? {
@@ -493,6 +582,7 @@ fn admit(
         active: flag(0)?,
         strict: flag(1)?,
         existing,
+        seed: moderator && seed,
     }))
 }
 
@@ -554,6 +644,9 @@ struct Checked {
     admitted: Admitted,
     text: CommentText,
     vote: Option<VoteChoice>,
+    /// The request carried the seed flag (`admitted.seed` says whether it
+    /// is a moderator's seed).
+    seed: bool,
     admission: Duration,
 }
 
@@ -564,6 +657,7 @@ async fn prepare(writer: Admission<'_>, req: &Request) -> Result<Prepared, Refus
         admitted,
         text,
         vote,
+        seed: _,
         admission,
     } = check(writer, req).await?;
     Ok(Prepared {
@@ -576,7 +670,8 @@ async fn prepare(writer: Admission<'_>, req: &Request) -> Result<Prepared, Refus
 /// alike: the same shape check, token verification, admin refusal and
 /// admission statement, under the same deadline.
 async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused> {
-    let (cid, comment) = request_reasoned(req).map_err(Refused::before_admission)?;
+    let (cid, comment) =
+        request_reasoned_with(req, writer.seeds).map_err(Refused::before_admission)?;
     let Some(auth) = req.headers.get("authorization") else {
         return Err(Refused::before_admission("no_token"));
     };
@@ -590,14 +685,14 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
     if writer.admins.contains(&identity.uid().0) {
         return Err(Refused::before_admission("admin"));
     }
-    let Comment { text, vote } = comment;
+    let Comment { text, vote, seed } = comment;
     let started = tokio::time::Instant::now();
     let lookup = text.clone();
     let admission = tokio::time::timeout(
         ADMISSION_DEADLINE,
         writer
             .reads
-            .with(move |c| admit(c, &cid, &identity, &lookup).map_err(scrub)),
+            .with(move |c| admit(c, &cid, &identity, &lookup, seed).map_err(scrub)),
     )
     .await;
     let admission_time = started.elapsed();
@@ -616,6 +711,7 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
         admitted,
         text,
         vote,
+        seed,
         admission: admission_time,
     })
 }
@@ -624,11 +720,14 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
 /// trigger, which assigns the number under the conversation's comment-number
 /// lock and holds that lock until the transaction ends. Only a
 /// `Writable` can be inserted, and no strict conversation's row is one.
+/// `mod` and `is_seed` are the row's: a moderator's seed is approved on
+/// arrival and marked a seed.
 fn insert(
     c: &mut impl postgres::GenericClient,
     writable: &Writable,
 ) -> Result<i32, postgres::Error> {
     let row = writable.row();
+    let (moderation, is_seed) = (row.moderation(), row.is_seed());
     c.query_one(
         "insert into comments
          (pid, zid, txt, velocity, active, mod, uid, anon, is_seed, created, tid, lang, lang_confidence)
@@ -640,10 +739,10 @@ fn insert(
             &row.text,
             &crate::post_comments_decision::VELOCITY,
             &Row::ACTIVE,
-            &crate::post_comments_decision::UNMODERATED,
+            &moderation,
             &row.uid,
             &Row::ANON,
-            &Row::IS_SEED,
+            &is_seed,
         ],
     )?
     .try_get(0)
@@ -923,6 +1022,7 @@ enum Written {
 async fn dispatch(
     pool: Arc<db::Pool>,
     background: Arc<Background>,
+    email: Option<Arc<email::Mailer>>,
     writable: Writable,
     budget: Duration,
     _active: ActiveDispatch,
@@ -941,15 +1041,21 @@ async fn dispatch(
         .await;
     match result {
         Ok(Stored::Tid(tid)) => {
-            // Best effort, as in Node: neither is a condition of the reply.
-            background.schedule(move |c| {
-                c.execute(
-                    "insert into notification_tasks (zid) values ($1)
-                     on conflict (zid) do update set modified = now_as_millis()",
-                    &[&zid],
-                )?;
-                Ok(())
-            });
+            // Best effort, as in Node: none is a condition of the reply. In
+            // a strict conversation Node emails the moderators in place of
+            // the notification task; the email is scheduled here, once, and
+            // never waited for (`email::Mailer::schedule`).
+            let follow = email::after_store(email.is_some());
+            if follow.notification_task {
+                background.schedule(move |c| {
+                    c.execute(
+                        "insert into notification_tasks (zid) values ($1)
+                         on conflict (zid) do update set modified = now_as_millis()",
+                        &[&zid],
+                    )?;
+                    Ok(())
+                });
+            }
             background.schedule(move |c| {
                 c.execute(
                     "update participants set last_interaction = now_as_millis(), nsli = 0
@@ -958,6 +1064,9 @@ async fn dispatch(
                 )?;
                 Ok(())
             });
+            if let Some(mailer) = email.filter(|_| follow.moderator_email) {
+                mailer.schedule(zid);
+            }
             Written::Stored { tid, pid }
         }
         Ok(Stored::Failed(status, code)) => Written::Failed(status, code),
@@ -987,7 +1096,15 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         Ok(prepared) => prepared,
         Err(refused) => return hand_back(refused.reason),
     };
-    let writable = match prepared.decision.live() {
+    // With the email switch a strict conversation's comment is written too,
+    // and only a strict conversation's comment takes the mailer.
+    let strict = prepared.decision.strict;
+    let live = if writer.email.is_some() {
+        prepared.decision.live_emailing()
+    } else {
+        prepared.decision.live()
+    };
+    let writable = match live {
         Live::Answer(status, code) => {
             return route::fail_json(req, res, status, Js::Str(code.into()));
         }
@@ -1006,6 +1123,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let task = tokio::spawn(dispatch(
         writer.pool.clone(),
         writer.background.clone(),
+        writer.email.clone().filter(|_| strict),
         writable,
         writer.budget,
         active,
@@ -1181,6 +1299,10 @@ pub(crate) fn health(app: &App) -> Js {
         }
     }
     body.set("handBackReasons", Js::Obj(reasons));
+    // Only with the email switch on: off, the body is unchanged.
+    if let Some(mailer) = app.post_comments.as_ref().and_then(|w| w.email.as_ref()) {
+        body.set("moderationEmail", mailer.health());
+    }
     Js::Obj(body)
 }
 
@@ -1243,6 +1365,9 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
     let present = |key: &str| body.get(key).is_some_and(|value| !value.is_null());
     (present("vote"), present("is_seed"))
 }
+
+#[path = "post_comments_email.rs"]
+pub(crate) mod email;
 
 #[path = "post_comments_observe.rs"]
 pub(crate) mod observe;

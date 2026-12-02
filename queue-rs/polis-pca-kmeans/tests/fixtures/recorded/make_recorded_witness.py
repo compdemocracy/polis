@@ -36,14 +36,23 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
       --delphi <tree>/delphi --votes-csv <votes.csv> --ticks N \
       [--moderation SPEC] [--steps] --out <file.json>
   ... --scan 2,3,...  : print the smoother per update for each tick count; no file.
+  ... --repness : also record, per update, the engine's representativeness
+      and consensus (Conversation._compute_repness, then to_dict()'s
+      'repness', 'consensus' and 'repness_full'), every float as
+      {"f64": hex of its IEEE-754 bits, "dec": repr}; the consensus
+      candidates (the engine's consensus_stats_df, in the order conv_repness
+      gives it) with their exact ties; and any line the engine printed.
+  ... --cuts 585,1171,... : explicit cumulative vote counts in place of --ticks.
   ... --pca-only --out <file.json> : per update only the PCA (center, comps,
       components in full, digests of the centre and projections, start vectors,
       row and column order), for the ordered-arithmetic comparison (run on the
       ordered engine tree, delphi/polismath at 2e834d024).
 """
 import argparse
+import contextlib
 import hashlib
 import json
+import platform
 import struct
 import sys
 
@@ -58,6 +67,105 @@ def fnv(values):
         for byte in struct.pack('<Q', v):
             h = ((h ^ byte) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
     return h
+
+
+def hexbits(x):
+    return '%016x' % bits(x)
+
+
+def val(x, np):
+    """A value with every float as its exact bits and its repr."""
+    if x is None or isinstance(x, (bool, str)):
+        return x
+    if isinstance(x, np.bool_):
+        return bool(x)
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating)):
+        f = float(x)
+        return {'f64': hexbits(f), 'dec': repr(f)}
+    if isinstance(x, dict):
+        return {str(k): val(v, np) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [val(v, np) for v in x]
+    raise TypeError(f'cannot record {type(x).__name__}')
+
+
+def consensus_candidates(conv, np, rep):
+    """The rows consensus selects from, as conv_repness orders them, with the
+    exact ties among the qualifying rows. Uses the engine's own functions."""
+    cons = rep.consensus_stats_df(conv.rating_mat, mod_out=conv.mod_out_tids)
+    out = {}
+    if cons.empty:
+        return {'agree': None, 'disagree': None}
+    known = set(cons.index)
+    ordered = [t for t in conv.tid_arrival_order if t in known]
+    ordered_set = set(ordered)
+    ordered += [t for t in cons.index if t not in ordered_set]
+    cons = cons.reindex(ordered)
+    for side, p, t, metric in (('agree', 'pa', 'pat', 'am'), ('disagree', 'pd', 'pdt', 'dm')):
+        m = cons[p] * cons[t]
+        keep = (cons[p] > 0.5) & (cons[t] > rep.Z_90)
+        rows = [(int(tid), float(m[tid])) for tid in cons.index[keep.values]]
+        by_value = {}
+        for tid, v in rows:
+            by_value.setdefault(bits(v), []).append(tid)
+        ranked = sorted(rows, key=lambda r: -r[1])  # stable: ties in row order
+        kept = [tid for tid, _ in ranked[:5]]
+        ties = [{'tids': tids, 'metric': {'f64': '%016x' % b, 'dec': repr(struct.unpack('<d', struct.pack('<Q', b))[0])},
+                 'touches_kept': any(tid in kept for tid in tids),
+                 'straddles_cap': any(tid in kept for tid in tids) and not all(tid in kept for tid in tids)}
+                for b, tids in by_value.items() if len(tids) > 1]
+        out[side] = {'n_qualifying': len(rows),
+                     'shape': 'five-or-fewer' if len(rows) <= 5 else 'more-than-five',
+                     'rows': [[tid, {'f64': hexbits(v), 'dec': repr(v)}] for tid, v in rows],
+                     'ties': ties}
+    return out
+
+
+def record_repness(conv, np, rep):
+    import contextlib
+    import io
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        conv._compute_repness()
+        d = conv.to_dict()
+    mat = conv.rating_mat
+    cells = [bits(v) for v in np.asarray(mat.values, dtype=float).ravel()]
+    r = conv.repness or {}
+    return {
+        'tid_arrival_order': [int(t) for t in conv.tid_arrival_order],
+        'matrix': {'rows': [int(p) for p in mat.index], 'cols': [int(c) for c in mat.columns],
+                   'cells_fnv': fnv(cells)},
+        'groups_unfolded': [{'id': int(g['id']), 'members': [int(m) for m in g['members']]}
+                            for g in conv._unfolded_group_clusters()],
+        'mod_out': sorted(int(t) for t in conv.mod_out_tids),
+        # Consensus is evaluated only when the per-comment statistics exist:
+        # absent on the "votes but no groups" path, empty on the "groups but no
+        # clustered vote" path (conv_repness returns its empty result there).
+        'consensus_evaluated': bool(r.get('comment_repness')),
+        'printed': printed.getvalue().splitlines(),
+        'group_order': [str(g) for g in (r.get('group_repness') or {}).keys()],
+        'served': {'repness': val(d.get('repness'), np),
+                   'consensus': val(d.get('consensus'), np),
+                   'repness_full': val(d.get('repness_full'), np)},
+        'consensus_candidates': consensus_candidates(conv, np, rep),
+    }
+
+
+def check_candidates(rec):
+    """Whether the served consensus equals the rule the port implements:
+    descending by the metric, exact ties in row order, the first five."""
+    cc = rec['consensus_candidates']
+    served = rec['served']['consensus'] or {}
+    for side in ('agree', 'disagree'):
+        if cc.get(side) is None:
+            continue
+        rows = sorted(cc[side]['rows'], key=lambda r: -float(r[1]['dec']))
+        kept = [tid for tid, _ in rows[:5]]
+        got = [e['tid'] for e in served.get(side, [])]
+        cc[side]['kept_by_rule'] = kept
+        cc[side]['served_matches_rule'] = (kept == got) if rec['consensus_evaluated'] else None
 
 
 def clusters(cs):
@@ -134,6 +242,8 @@ def run(a):
     import polismath.pca_kmeans_rep.legacy_kmeans as lk
     from polismath.conversation.conversation import Conversation, _labels_from_id_clusters
     from polismath.pca_kmeans_rep.clusters import calculate_silhouette_sklearn
+    import polismath.pca_kmeans_rep.repness as rep
+    import pandas
 
     with open(a.votes_csv, 'rb') as fh:
         csv_sha = hashlib.sha256(fh.read()).hexdigest()
@@ -141,11 +251,12 @@ def run(a):
     rows.sort(key=lambda r: r[0])
     votes = [{'pid': p, 'tid': t, 'vote': s, 'created': ts} for ts, p, t, s in rows]
     n = len(votes)
-    tick_counts = [int(x) for x in a.scan.split(',')] if a.scan else [a.ticks]
+    explicit = [int(x) for x in a.cuts.split(',')] if a.cuts else None
+    tick_counts = [int(x) for x in a.scan.split(',')] if a.scan else [len(explicit) if explicit else a.ticks]
     moderation = parse_moderation(a.moderation)
     recorder = StepRecorder(lk, conv_mod, np) if a.steps else None
     for ticks_n in tick_counts:
-        cuts = [i * n // ticks_n for i in range(ticks_n + 1)]
+        cuts = [0] + explicit if explicit else [i * n // ticks_n for i in range(ticks_n + 1)]
         conv = Conversation('witness', last_updated=1)
         ticks = []
         chosen = []
@@ -207,6 +318,9 @@ def run(a):
             })
             if recorder:
                 tick['kmeans_calls'] = recorder.calls
+            if a.repness:
+                tick['repness'] = record_repness(conv, np, rep)
+                check_candidates(tick['repness'])
             ticks.append(tick)
             print(f"ticks {ticks_n} update {i+1}: votes {cuts[i+1]} proj {len(conv.proj)} "
                   f"base {len(base)} mod_out {tick['mod_out_effective']} smoother {sm}", file=sys.stderr)
@@ -216,6 +330,9 @@ def run(a):
         doc = {'votes_csv_sha256': csv_sha, 'n_votes': n, 'ticks_requested': ticks_n,
                'moderation_spec': a.moderation or '', 'numpy': np.__version__,
                'sklearn': sklearn.__version__, 'ticks': ticks}
+        if a.repness:
+            doc.update({'pandas': pandas.__version__, 'python': sys.version.split()[0],
+                        'machine': platform.machine(), 'cuts': cuts[1:]})
         with open(a.out, 'w') as fh:
             json.dump(doc, fh, separators=(',', ':'), sort_keys=True)
 
@@ -229,6 +346,8 @@ def main():
     ap.add_argument('--moderation')
     ap.add_argument('--steps', action='store_true')
     ap.add_argument('--pca-only', action='store_true')
+    ap.add_argument('--repness', action='store_true')
+    ap.add_argument('--cuts')
     ap.add_argument('--out')
     run(ap.parse_args())
 

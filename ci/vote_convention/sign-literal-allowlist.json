@@ -342,7 +342,7 @@
   },
   {
    "path": "client-participation-alpha/src/components/Survey.tsx",
-   "text": "pid: decodedToken?.pid || -1,",
+   "text": "const ANONYMOUS_PID = -1",
    "count": 1,
    "kind": "minus-one",
    "audit": "audit 2026-10-03 §2 row 324: client-participation-alpha/src/components/Survey.tsx:30-32,133-140"

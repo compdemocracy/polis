@@ -50,6 +50,19 @@ on a machine's disk.
   updates agree.
 - **The ordered arithmetic** (`src/order.rs`), which every part uses (next
   section but one).
+- **Representativeness and consensus** (`src/repness.rs`, `repness`). Which
+  comments best describe each opinion group (up to five per group, the
+  best-agree comment first), and which comments most of the conversation
+  agrees or disagrees with (up to five each), from the matrix, the groups
+  (members as participant ids; `unfold_groups` builds them from the k-means
+  output) and the moderated-out set, as the Python engine computes them
+  (`delphi/polismath/pca_kmeans_rep/repness.py`, `conv_repness`). The
+  result is the engine's `repness_full`; `to_document` gives it with the
+  served `repness` and `consensus` in the engine's key spellings. Every
+  sum in it is an integer count, so it equals the engine bit for bit (the engine as recorded on arm64: an x86 Python may order exactly tied consensus entries differently when five or fewer qualify, and that is the one named case). Invalid
+  input (a group twice, a member with no row or in two groups, a cell that is
+  not a vote, a moderated-out column not zeroed) is a typed error
+  (`RepnessError`), never an empty list.
 
 ## How a job will use it
 
@@ -284,6 +297,15 @@ them.
 - `tests/kmeans_witness.rs`: k-means, the silhouette and the smoother fed
   the engine's recorded coordinates and states, and the digest test.
 - `tests/chain_witness.rs`: the whole chain, as above.
+- `tests/repness_witness.rs`: representativeness and consensus against the
+  engine's own output on the public fixtures (`tests/fixtures/repness/`,
+  eight recordings): for each update, given the engine's groups, the fold must
+  be the engine's matrix (rows, columns, a digest of every cell's bits), and
+  `repness`, `consensus` and `repness_full` must equal the engine's with
+  every float equal in its bits; both shapes of an exact consensus tie; and
+  the sign self-check (the most agreed comment, counted from the export,
+  reads as agreed). The battery's restart entry was not recorded and is not
+  tested here.
 - `tests/dependencies.rs`: the crate depends on serde and serde_json only
   (the vote module needs them), and serde_json reads numbers back exactly.
 - Unit tests beside each module: the fold's rules one by one, the bounds of

@@ -183,7 +183,7 @@ worst-case estimate and the cap).
 | `bad_json` | the reply is not the schema's shape, has invalid usage counts, is over 4 MiB, or has another stop reason | 1 |
 | `bad_cover` | a topic missing, an unknown id, or an id twice | 1 |
 | `wrong_language` | the names are not in the comments' script or language, are mis-encoded, or hold control characters | 1 |
-| `bad_length` | a name empty or over 50 characters after cleaning | 1 |
+| `bad_length` | a name empty or over 200 characters after cleaning | 1 |
 | `repeated_names` | two topics of one layer with the same name | 1 |
 
 `record.request_sent` is `true` exactly when the request was sent, and
@@ -193,6 +193,15 @@ worst-case estimate and the cap).
 The checks run in the order of the table's last seven rows; the first that fails
 is the outcome, and the whole reply falls back (a map never mixes model names
 with keyword names).
+
+A name longer than 50 characters (the prompt asks for 3 to 5 words) is not a
+failure: it is kept as the model wrote it, after cleaning, never cut, and
+`record.long_names` counts such names and `record.warn` reads
+`contains_long_topic_names` (both fields are absent when there is none). The bound of 200 is set by what carries a name on: the map document is
+one stored row of at most 1 MiB holding up to 400 names, and the map draws
+every name on its canvas, wrapped, in full. The pipeline's reader of
+`names.json` (`delphi/umap_narrative/topic_namer.py`, `NAME_MAX`) holds the
+same bound.
 
 **At most one request.** The request is written to the provider at most once.
 A try that fails before any byte of it could have been written (the name
@@ -254,7 +263,7 @@ name holding another control character or an invisible formatting character
 (bidirectional controls, zero-width space, byte-order mark, tag characters).
 
 **What the reply can put in `names.json` and the log line.** Only the names,
-when every check passed (cleaned, 1 to 50 characters, no control
+when every check passed (cleaned, 1 to 200 characters, no control
 characters), and fixed words: the outcome, a reason of fixed text and counts,
 the stop reason when it is one of the provider's known words (any other is
 `unknown`), the HTTP status and the usage counts. An error body is never read

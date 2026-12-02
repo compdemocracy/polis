@@ -29,7 +29,7 @@ class ImageMatrixTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [c for c in commands if c.startswith('build ')]
         audits = [c for c in commands if c.startswith('ci/tls/check_image.py ')]
-        names = ['server', 'python', 'nginx', 'postgres', 'java', 'api', 'migrate', 'oidc',
+        names = ['server', 'python', 'nginx', 'postgres', 'api', 'migrate', 'oidc',
                  'coordinator', 'file-server', 'client-admin', 'client-participation',
                  'client-report', 'probe-base', 'probe-worker']
         self.assertEqual(len(builds), len(names))
@@ -38,7 +38,6 @@ class ImageMatrixTests(unittest.TestCase):
             self.assertEqual(sum(c.split()[1] == f'trust-matrix-{name}' for c in audits), 1)
         self.assertIn('build --pull --target prod -t trust-matrix-server -f server/Dockerfile .', builds)
         self.assertTrue(any('--target final --build-context queue-rs=queue-rs' in c for c in builds))
-        self.assertTrue(any('--target runtime -t trust-matrix-java math' in c for c in builds))
         self.assertTrue(any('-f server/Dockerfile-db server' in c for c in builds))
         self.assertIn('ci/tls/check_image.py trust-matrix-python --python --rds --jobs', audits)
         self.assertFalse(any('--target base' in c or '--target trust' in c for c in builds))

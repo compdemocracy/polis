@@ -8,10 +8,13 @@
 //! rewrite is the reader's form below, for a map that holds comments
 //! moderated out now. No comment text.
 //!
-//! Which run: without `job_id`, the run the conversation's results are served
-//! from, in the publication scope of the comment rule asked for
-//! ([`contract::Selection::scope`]; what participants are shown when none is
-//! named); with `job_id`, that run, whichever rule it ran under. In the served
+//! Which run: without `job_id`, the newest run of the comment rule asked for
+//! whose map is stored, named or not ([`read_newest`]): the run published in
+//! the rule's scope ([`contract::Selection::scope`]; what participants are
+//! shown when none is named) or a named run published in one of the rule's
+//! named scopes (`<scope>:names:<namer>`); a run with no stored map is never
+//! the current map while an older run's map is stored. With `job_id`, that
+//! run, whichever rule it ran under. In the served
 //! env for `source=served`, the shadow's for `source=shadow`, and without
 //! `source` the served env first and the shadow's when the served one has
 //! nothing stored for the query ([`nothing_stored`]). The scope
@@ -115,6 +118,17 @@ pub const DEADLINE: Duration = Duration::from_millis(3000);
 pub const DEFAULT_SCOPE: &str = "delphi";
 /// A shadow env's prefix: a served env never reads as the shadow.
 pub const SHADOW_PREFIX: &str = "shadow-";
+/// Publications a read without `job_id` weighs for the current map, per side:
+/// the rule's own pointer and its named scopes' ([`names_prefix`]), newest
+/// run first.
+pub const MAX_CURRENT_CANDIDATES: i64 = 8;
+
+/// The prefix of the publication scopes the named runs of the rule whose
+/// scope is `scope` publish in (`<scope>:names:<namer>`, the shadow
+/// scheduler's `names_scope`).
+pub(crate) fn names_prefix(scope: &str) -> String {
+    format!("{scope}:names:")
+}
 
 /// Read once at startup, only when the topic map handler is enabled.
 pub fn derived_reads_from_env() -> bool {
@@ -961,7 +975,11 @@ async fn answer(
                     let read = match ask {
                         Some(mut ask) => {
                             ask.form = form.clone();
-                            read(c, ask, &state)?
+                            if named_run {
+                                read(c, ask, &state)?
+                            } else {
+                                read_newest(c, ask, &state)?
+                            }
                         }
                         None => unread(named_run),
                     };
@@ -1658,8 +1676,10 @@ fn recolor(topics: &mut [contract::Topic], levels: &mut [contract::Level], x: &[
 /// answers. Two statements, each bounded, neither calling anything once per
 /// listed run: the runs from the jobs view alone (its `(env, zid::text)`
 /// index; the comment rule from each run's configuration),
-/// then the sides' served pointers (at most one per side) with what each
-/// pointer's run record says of the map family at the pointer's artifact.
+/// then each side's candidates for its current map (the pointer of the rule's
+/// own scope and those of its named scopes, at most
+/// [`MAX_CURRENT_CANDIDATES`] per side) with what each pointer's run record
+/// says of the map family at the pointer's artifact.
 /// Whether a listed run stored a map, and how many points it laid out, are
 /// in its run record only, one `pd_run_record` call per run, so the list
 /// does not read them: a page learns them by reading the run. How a run's
@@ -1704,14 +1724,25 @@ fn list_jobs(
         .map(|(_, env, base)| (env.clone(), selection.scope(base)))
         .collect();
     let (first, second) = (&pairs[0], pairs.last().unwrap_or(&pairs[0]));
+    // Each side's candidates for its current map: the pointer of the rule's
+    // own scope and those of its named scopes ([`names_prefix`]), newest run
+    // first, at most [`MAX_CURRENT_CANDIDATES`] per side, each with what its
+    // run record says of the map family at the pointer's artifact.
     let pointers = c.query(
         "SELECT p.env, p.job_id, \
           (SELECT jsonb_build_object('rows', f->'row_count', 'job', f->>'job_id') \
            FROM jsonb_array_elements(public.pd_run_record(p.env, p.job_id::uuid)->'families') f \
-           WHERE f->>'family'=$6 AND f->>'artifact_id'=p.artifact_id::text LIMIT 1) \
-         FROM public.delphi_result_publications p \
-         WHERE p.zid=$1 AND ((p.env=$2 AND p.scope_key=$3) OR (p.env=$4 AND p.scope_key=$5)) \
-         LIMIT 2",
+           WHERE f->>'family'=$6 AND f->>'artifact_id'=p.artifact_id::text LIMIT 1), \
+          p.scope_key \
+         FROM (SELECT p.env, p.job_id, p.artifact_id, p.scope_key, \
+                row_number() OVER (PARTITION BY p.env \
+                  ORDER BY j.created_at DESC NULLS LAST, p.job_id DESC) AS n \
+               FROM public.delphi_result_publications p \
+               LEFT JOIN public.delphi_result_jobs j ON j.env=p.env AND j.job_id=p.job_id \
+               WHERE p.zid=$1 \
+                AND ((p.env=$2 AND (p.scope_key=$3 OR left(p.scope_key, length($7))=$7)) \
+                  OR (p.env=$4 AND (p.scope_key=$5 OR left(p.scope_key, length($8))=$8)))) p \
+         WHERE p.n <= $9 ORDER BY p.env, p.n",
         &[
             &zid,
             &first.0,
@@ -1719,6 +1750,9 @@ fn list_jobs(
             &second.0,
             &second.1,
             &contract::FAMILY,
+            &names_prefix(&first.1),
+            &names_prefix(&second.1),
+            &MAX_CURRENT_CANDIDATES,
         ],
     )?;
     // The derived map job of every listed run and of each side's served run,
@@ -1744,49 +1778,43 @@ fn list_jobs(
             .find(|(e, j, _)| e == env && j == job)
             .map(|(_, _, p)| p)
     };
+    // The run a read without `job_id` answers ([`read_newest`]): per side in
+    // order, the newest of its candidates whose map is stored is current.
+    // When none is, the rule's own pointer decides as the read does: a side
+    // with no pointer, or whose run has nothing stored, gives way to the next
+    // side; anything else its run stored (a reason, a derived job not
+    // finished, rows that disagree) is the read's answer, so no run.
     let mut current = None;
-    for (source, env, _) in sides {
-        let Some(row) = pointers
+    'sides: for (source, env, base) in sides {
+        let own = selection.scope(base);
+        let mine: Vec<&postgres::Row> = pointers
             .iter()
-            .find(|r| r.try_get::<_, String>(0).is_ok_and(|e| e == *env))
+            .filter(|r| r.try_get::<_, String>(0).is_ok_and(|e| e == *env))
+            .collect();
+        for row in &mine {
+            let job: String = row.try_get(1)?;
+            let family = row.try_get::<_, Option<serde_json::Value>>(2)?;
+            if map_stored(c, env, &job, family.as_ref(), made_by(env, &job))? {
+                current = Some((*source, job));
+                break 'sides;
+            }
+        }
+        let Some(row) = mine
+            .iter()
+            .find(|r| r.try_get::<_, String>(3).is_ok_and(|s| s == own))
         else {
             continue;
         };
         let job: String = row.try_get(1)?;
-        let Some(family) = row.try_get::<_, Option<serde_json::Value>>(2)? else {
-            // No map of its own: as the read, its derived job's. A map it
-            // stored is current; a stored reason, a job not finished or rows
-            // that disagree are the read's answer, so no run; no job, or one
-            // that failed, is nothing stored.
-            match made_by(env, &job) {
-                None
-                | Some(Producer::None)
-                | Some(Producer::Unavailable(_))
-                | Some(Producer::Failed(_)) => continue,
-                Some(Producer::Stored { job: by, .. }) => {
-                    let rows = c.query_opt(
-                        "SELECT (f->>'row_count')::bigint \
-                         FROM jsonb_array_elements(public.pd_run_record($1::text,($2::text)::uuid)->'families') f \
-                         WHERE f->>'family'=$3 AND f->>'job_id'=$2 LIMIT 1",
-                        &[env, by, &contract::FAMILY],
-                    )?;
-                    let stored = match rows {
-                        Some(r) => r.try_get::<_, Option<i64>>(0)?,
-                        None => None,
-                    };
-                    if stored.is_some_and(|n| n >= 3) {
-                        current = Some((*source, job));
-                    }
-                }
-                Some(_) => {}
-            }
-            break;
-        };
-        let stored = family.get("rows").and_then(serde_json::Value::as_i64);
-        if family.get("job").and_then(serde_json::Value::as_str) == Some(job.as_str())
-            && stored.is_some_and(|n| n >= 3)
+        if row.try_get::<_, Option<serde_json::Value>>(2)?.is_none()
+            && matches!(
+                made_by(env, &job),
+                None | Some(Producer::None)
+                    | Some(Producer::Unavailable(_))
+                    | Some(Producer::Failed(_))
+            )
         {
-            current = Some((*source, job));
+            continue;
         }
         break;
     }
@@ -1829,6 +1857,40 @@ fn list_jobs(
         });
     }
     Ok(jobs)
+}
+
+/// Whether the run `job` of a pointer has its map stored: the map family at
+/// the pointer's artifact (`family`, from its run record) is the run's own
+/// and holds a map's three rows; or, when the run stored none of its own,
+/// the derived job `made` that made one finished and its family holds them.
+fn map_stored(
+    c: &mut postgres::Client,
+    env: &str,
+    job: &str,
+    family: Option<&serde_json::Value>,
+    made: Option<&Producer>,
+) -> anyhow::Result<bool> {
+    if let Some(family) = family {
+        let rows = family.get("rows").and_then(serde_json::Value::as_i64);
+        return Ok(
+            family.get("job").and_then(serde_json::Value::as_str) == Some(job)
+                && rows.is_some_and(|n| n >= 3),
+        );
+    }
+    let Some(Producer::Stored { job: by, .. }) = made else {
+        return Ok(false);
+    };
+    let rows = c.query_opt(
+        "SELECT (f->>'row_count')::bigint \
+         FROM jsonb_array_elements(public.pd_run_record($1::text,($2::text)::uuid)->'families') f \
+         WHERE f->>'family'=$3 AND f->>'job_id'=$2 LIMIT 1",
+        &[&env, by, &contract::FAMILY],
+    )?;
+    let stored = match rows {
+        Some(r) => r.try_get::<_, Option<i64>>(0)?,
+        None => None,
+    };
+    Ok(stored.is_some_and(|n| n >= 3))
 }
 
 /// What the list says of every run's names: the keyword fallback. The
@@ -1908,6 +1970,7 @@ fn unread(named_run: bool) -> Read {
 }
 
 /// What one request reads.
+#[derive(Clone)]
 struct Ask {
     env: String,
     scope: String,
@@ -1964,6 +2027,62 @@ struct Unverified {
     /// Which of the two the client gets, and whether it already holds it.
     send_gzip: bool,
     matched: bool,
+}
+
+/// A read without `job_id`: the newest run of the rule whose map is stored,
+/// named or not. The candidates are the run published in the rule's own scope
+/// and the runs published in its named scopes ([`names_prefix`]), newest run
+/// first (its job's `created_at`), at most [`MAX_CURRENT_CANDIDATES`]; each
+/// is read as [`read`] reads a scope, and the first whose answer is a map is
+/// the answer. A run that stored no map (none at all, a stored reason, a map
+/// too large, rows that are not a map) is never the current map while an
+/// older run's map is stored. When no candidate holds a map, the answer is
+/// the rule's own scope's, as before named runs were weighed.
+fn read_newest(c: &mut postgres::Client, ask: Ask, state: &State) -> anyhow::Result<Read> {
+    let prefix = names_prefix(&ask.scope);
+    let rows = c.query(
+        "SELECT p.scope_key FROM public.delphi_result_publications p \
+         LEFT JOIN public.delphi_result_jobs j ON j.env=p.env AND j.job_id=p.job_id \
+         WHERE p.env=$1 AND p.zid=$2 \
+          AND (p.scope_key=$3 OR left(p.scope_key, length($4))=$4) \
+         ORDER BY j.created_at DESC NULLS LAST, p.job_id DESC LIMIT $5",
+        &[
+            &ask.env,
+            &ask.zid,
+            &ask.scope,
+            &prefix,
+            &MAX_CURRENT_CANDIDATES,
+        ],
+    )?;
+    let mut scopes: Vec<String> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let scope: String = row.try_get(0)?;
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    let mut own = None;
+    for scope in scopes {
+        let is_own = scope == ask.scope;
+        let answer = read(
+            c,
+            Ask {
+                scope,
+                ..ask.clone()
+            },
+            state,
+        )?;
+        if matches!(answer.found, Found::Map { .. } | Found::Unverified(_)) {
+            return Ok(answer);
+        }
+        if is_own {
+            own = Some(answer);
+        }
+    }
+    match own {
+        Some(answer) => Ok(answer),
+        None => read(c, ask, state),
+    }
 }
 
 /// The run, then its map's part, on one connection: indexed reads and the

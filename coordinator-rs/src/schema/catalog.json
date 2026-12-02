@@ -13633,6 +13633,10 @@
     {
       "path": "server/postgres/migrations/000051_add_computed_jobs.sql",
       "sha256": "a2dfc9208c10e1799098c8237c4760f606c9bc672937cf3bcca5c28603ec9c48"
+    },
+    {
+      "path": "server/postgres/migrations/000052_add_narrative_api_role_and_prompt_pack_family.sql",
+      "sha256": "d8745268e1af95838039abdcebe74cff2738d1043c8105e7e06d3ae4726943c4"
     }
   ]
 }

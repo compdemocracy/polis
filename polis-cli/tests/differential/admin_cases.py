@@ -33,6 +33,12 @@ def admin_cases():
     add('account verify',['--code-file','verification.txt','--yes'])
     add('delphi run',r+['--yes'],actor='admin')
     add('delphi batch',r+['--model','generated-model','--yes'],actor='admin')
+    # The Polis 2 permission route's handler is not built in this stack (its
+    # write switch is unset): selected or not, the request ends at Node's 404,
+    # so each command reports the route not enabled and changes nothing (exit 8).
+    add('delphi access list',exit=8,scope='unserved',actor='admin')
+    for name in ['grant','revoke']:
+        add('delphi access '+name,['424242'],exit=8,scope='unserved',actor='admin')
     add('topic moderate',c+['--action','accept','--statements','1','--yes'])
     add('collective generate',r+['--topic','generated#0#1','--name','Generated topic','--yes'],exit=7,scope='permission-refusal')
     for name in ['add','replace','remove']:

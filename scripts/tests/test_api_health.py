@@ -247,6 +247,40 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_comments_health('pca2,version,delphiTopicMap', switches,
                                            mutation is None, mutation=mutation)
 
+    # The Polis 2 permission route (delphiEntitlements): its write switch is
+    # accepted exactly when the route is selected, beside the other selectors.
+    ENTITLEMENTS = 'POLIS_API_DELPHI_ENTITLEMENT_WRITES'
+
+    def test_entitlements_selection_switch_matrix(self):
+        from itertools import product
+
+        names = ('POLIS_API_COMMENT_READS', self.TOPIC_MAP, self.ENTITLEMENTS)
+        for pca, comments, topic_map, entitlements in product((False, True), repeat=4):
+            selected = ','.join(name for name, enabled in zip(
+                ('pca2', 'comments', 'delphiTopicMap', 'delphiEntitlements'),
+                (pca, comments, topic_map, entitlements)) if enabled)
+            for flags in product((False, True), repeat=3):
+                switches = [name for name, enabled in zip(names, flags) if enabled]
+                accepted = flags == (comments, topic_map, entitlements)
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_comments_health(selected, switches, accepted)
+
+    def test_entitlements_exact_selector_and_unrelated_switches(self):
+        for selected in ('delphientitlements', 'DelphiEntitlements', 'entitlements',
+                         'delphiEntitlement', 'delphiEntitlementsx', 'xdelphiEntitlements'):
+            for switches, accepted in (([], True), ([self.ENTITLEMENTS], False)):
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_comments_health(selected, switches, accepted)
+        for selected in (' delphiEntitlements ', 'delphiEntitlements,delphiEntitlements',
+                         'pca2,\tdelphiEntitlements\n'):
+            with self.subTest(selected=selected):
+                self.check_comments_health(selected, [self.ENTITLEMENTS], True)
+        for extra in ('POLIS_API_TOPIC_SELECTION_WRITES', 'POLIS_API_TREEVITE_CODE_WRITES',
+                      'POLIS_API_PARTICIPANT_READS'):
+            with self.subTest(extra=extra):
+                self.check_comments_health('delphiEntitlements', [self.ENTITLEMENTS, extra],
+                                           False)
+
     WRITER_COUNTERS = ('served', 'handedBack', 'durableAcceptedWithDegradedFollowOn', 'unknown',
                        'writerAcquireAlarmHits', 'inFlight', 'notificationsInFlight',
                        'notificationDropped')
@@ -254,7 +288,8 @@ class DeployHealthCheck(unittest.TestCase):
     def writer_health(self, enabled):
         return dict(enabled=enabled, **{key: 0 for key in self.WRITER_COUNTERS})
 
-    def check_vote_health(self, selected, switches, accepted, writer='switch', mutation=None):
+    def check_vote_health(self, selected, switches, accepted, writer='switch', mutation=None,
+                          comments='switch'):
         # writer='switch': the process reports its writer enabled exactly when
         # the writer's switch is on, as polis-api does; None omits the section.
         source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
@@ -268,6 +303,13 @@ class DeployHealthCheck(unittest.TestCase):
             writer = self.writer_health('POLIS_API_POST_VOTES' in switches)
         if writer is not None:
             health['postVotes'] = writer
+        # comments='switch': the comment handler reports itself enabled exactly
+        # when its switch is on, and is absent otherwise; None omits it.
+        if comments == 'switch':
+            comments = (self.comment_handler_health(True)
+                        if 'POLIS_API_POST_COMMENTS' in switches else None)
+        if comments is not None:
+            health['postComments'] = comments
         if mutation in pool:
             pool[mutation] = False if isinstance(pool[mutation], bool) else 0
         elif mutation in ('status', 'mathEnv', 'commit', 'version'):
@@ -366,6 +408,64 @@ class DeployHealthCheck(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 self.check_vote_health('pca2,version,comments,postVotes', switches,
                                        mutation is None, mutation=mutation)
+
+    # The comment handler's own selector (postComments): its switch is
+    # required exactly when it is selected, and the handler must then report
+    # itself enabled with whole, non-negative counters; unselected, it must
+    # not report itself enabled.
+    COMMENT_HANDLER = 'POLIS_API_POST_COMMENTS'
+
+    def comment_handler_health(self, enabled):
+        return dict(enabled=enabled, mode='live' if enabled else 'off', served=0, handedBack=0)
+
+    def test_comment_handler_selection_switch_matrix(self):
+        from itertools import product
+        for post_votes, post_comments in product((False, True), repeat=2):
+            selected = ','.join(name for name, on in (('pca2', True), ('postVotes', post_votes),
+                                                      ('postComments', post_comments)) if on)
+            for votes_on, comments_on in product((False, True), repeat=2):
+                switches = [name for name, on in (('POLIS_API_POST_VOTES', votes_on),
+                                                  (self.COMMENT_HANDLER, comments_on)) if on]
+                accepted = votes_on == post_votes and comments_on == post_comments
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_vote_health(selected, switches, accepted)
+
+    def test_comment_handler_reports_itself_exactly_when_selected(self):
+        on = [self.COMMENT_HANDLER]
+        busy = dict(self.comment_handler_health(True), served=7, handedBack=3)
+        self.check_vote_health('postComments', on, True, comments=busy)
+        self.check_vote_health('comments,postComments', ['POLIS_API_COMMENT_READS', self.COMMENT_HANDLER], True)
+        refused = [None, self.comment_handler_health(False),
+                   dict(self.comment_handler_health(True), enabled='true'),
+                   dict(self.comment_handler_health(True), enabled=1)]
+        for key in ('served', 'handedBack'):
+            for value in (None, -1, 1.5, '0', True, 2**53):
+                bad = self.comment_handler_health(True)
+                if value is None:
+                    del bad[key]
+                else:
+                    bad[key] = value
+                refused.append(bad)
+        for comments in refused:
+            with self.subTest(comments=comments):
+                self.check_vote_health('postComments', on, False, comments=comments)
+        # Unselected, the handler must not report itself enabled.
+        for selected in ('', 'pca2', 'postVotes'):
+            switches = ['POLIS_API_POST_VOTES'] if selected == 'postVotes' else []
+            for comments, accepted in ((None, True), (self.comment_handler_health(False), True),
+                                       (self.comment_handler_health(True), False)):
+                with self.subTest(selected=selected, comments=comments):
+                    self.check_vote_health(selected, switches, accepted, comments=comments)
+
+    def test_comment_handler_exact_selector(self):
+        for selected in ('postcomments', 'PostComments', 'postComment', 'xpostComments',
+                         'postCommentsWrite', 'commentsShadow'):
+            for switches, accepted in (([], True), ([self.COMMENT_HANDLER], False)):
+                with self.subTest(selected=selected, switches=switches):
+                    self.check_vote_health(selected, switches, accepted)
+        for selected in (' postComments ', 'postComments,postComments', 'pca2,\tpostComments\n'):
+            with self.subTest(selected=selected):
+                self.check_vote_health(selected, [self.COMMENT_HANDLER], True)
 
     # The vote shadow (votesShadow): its own service's /health, fetched from
     # the server container. Observe mode only, never enabled, two read-only

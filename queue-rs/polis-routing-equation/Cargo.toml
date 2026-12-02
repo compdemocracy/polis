@@ -14,6 +14,9 @@ path = "src/lib.rs"
 # No features: a feature would be a way to switch something on.
 
 [dependencies]
+# The draw over given weights, its receipt and the parameter types, in a crate
+# that evaluates no rule (the web program depends on that crate alone).
+polis-routing-draw = { path = "../polis-routing-draw" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: every number is read correctly rounded (the fixtures and
 # the stored weights are compared bit for bit).
