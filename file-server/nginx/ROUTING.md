@@ -135,7 +135,7 @@ so a selection of participation routes or shadows alone renders exactly as
 before. Production traffic is far below the bound (the whole site is a few
 requests a second; a report polls pca2 every 20 seconds). The conformance
 harnesses check it: `queue-rs/polis-api/conformance/nginx-routing.sh` (its
-last block: where the zones are rendered, that every location but the
+last block: where the zone is rendered, that every location but the
 participation and named ones carries the bound, that a burst over it at
 `pca2` is answered 503 by nginx and never reaches Node, and that the same
 burst at the next comment stays on polis-api) and `nginx-shadow.sh`

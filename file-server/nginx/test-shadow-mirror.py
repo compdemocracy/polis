@@ -1842,6 +1842,8 @@ def topic_map_rate(prefix):
             assert headers.get('content-type') == 'application/json', headers
             assert body == TOPIC_MAP_BUSY, body
             refused += 1
+    # The general busy answer is checked only on a refused pca2 request.
+    assert pca2_refused >= 1, 'no pca2 request was refused, so its busy answer was not checked'
     maps = passed_maps + refused
     # The bucket lets TOPIC_MAP_BURST + 1 through at once and TOPIC_MAP_RATE a
     # second after that.

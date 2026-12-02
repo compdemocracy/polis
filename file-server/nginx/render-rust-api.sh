@@ -505,9 +505,9 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   if [ -n "$rust_api_read_shadows" ]; then
     cat /etc/nginx/rust-api-templates/shadow-read-http.conf.template >>${1}/upstreams.conf
   fi
-  # The rate zones every route but the participation routes counts against
-  # (each of their locations names them), and nginx's busy answer over them,
-  # when at least one of those routes is selected.
+  # The rate zone every route but the participation routes counts against
+  # (each of their locations names it), and nginx's busy answer over it, when
+  # at least one of those routes is selected.
   rust_api_bounded=0
   for route in $rust_api_locations; do
     case "$route" in
