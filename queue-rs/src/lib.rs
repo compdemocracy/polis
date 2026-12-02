@@ -11,6 +11,7 @@ use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
 
 pub mod jobs;
+pub mod math;
 pub mod shadow;
 
 pub const QUEUE_SQL_SHA256: &str =
@@ -120,6 +121,15 @@ pub fn signature_v2(name: &str) -> Result<&'static [&'static str]> {
     })
 }
 
+/// The seven-argument `pq_claim` (migration 000051): the earlier claim's six
+/// arguments and a list of kinds. Only class `math_compute` passes a list;
+/// `signature_v2` keeps the six-argument form under the plain name, so the
+/// two overloads are never confused. Called by `jobs::math` through
+/// `Rpc::call_typed`.
+pub const PQ_CLAIM_KINDS: [&str; 7] = [
+    "text", "smallint", "uuid", "uuid", "integer", "text", "text[]",
+];
+
 /// Decode an even-length lowercase/uppercase hex string to bytes, refusing any
 /// non-hex input (`queue_rpc_type`). Shared by the `bytea` and `bytea[]` casts.
 fn hex_bytes(hex: &str) -> Result<Vec<u8>> {
@@ -173,6 +183,15 @@ pub fn bind_args(casts: &[&str], args: &[Value]) -> Result<Vec<Box<dyn ToSql + S
                 let out: Vec<Vec<u8>> = items
                     .iter()
                     .map(|v| hex_bytes(v.as_str().ok_or_else(invalid)?))
+                    .collect::<Result<_>>()?;
+                Box::new(out)
+            }
+            // A list of names (the kinds of the seven-argument claim).
+            "text[]" => {
+                let items = value.as_array().ok_or_else(invalid)?;
+                let out: Vec<String> = items
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid))
                     .collect::<Result<_>>()?;
                 Box::new(out)
             }

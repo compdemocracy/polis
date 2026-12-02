@@ -723,3 +723,33 @@ abort). Its fixtures
 (`tests/fixtures/neighbours-1/`, from an independent Python generator) are
 listed with their SHA-256 in `tests/fixtures/SHA256SUMS`, and a digest test
 pins a seeded build of 500 comments.
+
+## 14. The stored form (built; nothing calls it)
+
+A built plan written as canonical bytes (`Plan::to_stored`), and the reader that validates those bytes and rebuilds the plan (`StoredPlan::read`), in `src/stored.rs`. It is the form a job stores one conversation's plan in, so that whatever loads it later only reads and draws, and never builds. One plan has exactly one stored form: the same plan always writes the same bytes, and a digest of the bytes names the plan.
+
+**Layout, format `routing-plan-stored/1`.** Every integer is big-endian; a text is a `u32` byte length then UTF-8; an id is a `u32` comment id; a number is its exact 64 bits (`f64::to_bits`); every list is a `u32` count then its entries, in ascending comment id.
+
+| Field | Bytes |
+|---|---|
+| format name length, then `routing-plan-stored/1` | 1 + 21 |
+| the rule's canonical plain text (`RuleConfig::to_plain`) | 4 + text |
+| SHA-256 of that text | 32 |
+| variant: 0 stored weights, 1 uniform, 2 floor | 1 |
+| the plan's source id (what every receipt names) | 4 + text |
+
+Then, for **stored weights**: a byte saying whether a map is present (0 or 1); if present, the map's own source id, its provenance (0: the math engine's stored `comment-priorities`, the only one a plan's map has), and its entries, each the id, a tag (0 number, 1 `null`, 2 `false`) and, for a number, its 64 bits. For **uniform**: nothing. For the **floor** (`symmetric-gic-floor/2`): the floor share's 64 bits; the base counts' policy (0 `lag-1`, 1 `lag-0`) and source; the extremity source; the groups source and the term source, each a presence byte and a text; the terms (a count; always 0 here); each scored comment's id and weight; the unscored ids; the excluded ids; the meta ids the plan was built with. That is every field `FloorPlan::draw` and its receipt read; a scored comment's explanation is not kept, since neither reads it.
+
+The count policy is not stored beside the rule: it is fixed by the rule's version, never a parameter, so the text alone names it, and the rule digest is the SHA-256 of the text alone. That digest has one definition, `RuleConfig::digest`: the writer stores it, the reader checks the stored text against it, and anything else that names a rule by digest calls it.
+
+**Size.** The header is 63 bytes plus the rule text and the source id (a stored-weights map adds 10 bytes plus its source id). Then 13 bytes per stored number and 5 per `null` or `false`; for the floor, 12 per scored comment and 4 per unscored, excluded or meta id. A conversation of 1,000 comments with a full map is about 13 kB. The largest stored form the reader accepts is `MAX_STORED_BYTES`, 644,846 bytes: the longest header (a rule text of at most `MAX_STORED_RULE_TEXT`, 4,096 bytes, and a source id of at most 128) and a floor of `MAX_PLAN_CANDIDATES` (40,000) comments, all scored, with 40,000 meta ids, the longest body any variant can have at the largest plan a build makes. A loader can compare a row's length with it before fetching the row.
+
+**What the reader refuses, never repairs** (`StoredRefusal`, closed, no variant carries a comment id): any format name but this one; a digest that is not the SHA-256 of the stored rule text; a rule text that is not one this crate builds, in its one spelling; a variant that is not the rule's, or unknown; a source id the library does not admit; an unknown presence, weight, provenance or policy byte; ids out of order or given twice in a list; a stored number that is not finite, or a floor weight outside the library's range; a floor share not the rule's bit for bit; base counts under another policy; any term; scored, unscored and excluded sets that overlap; a field cut short; any byte after the last field; and anything larger than a build makes (`too_large`): bytes longer than `MAX_STORED_BYTES`, a rule text longer than `MAX_STORED_RULE_TEXT`, a map of more than `MAX_PLAN_CANDIDATES` entries, a floor whose scored, unscored and excluded comments together number more than `MAX_PLAN_CANDIDATES` (`MAX_EXCLUDE_META_COMMENTS`, 10,000, under `meta_policy = exclude`, the bound the build refuses past), or more than `MAX_PLAN_CANDIDATES` meta ids (a build bounds the meta ids by its source alone, under either policy). Every count is checked against its bound and the bytes left before anything is allocated for it.
+
+**What it yields.** For stored weights and uniform, a `Plan` equal to the built one: `StoredPlan::draw` is `Plan::draw` itself, and `charged_bytes` and `draw_reservation` are the built plan's. For the floor, the parts (`StoredFloor`), validated and held; `StoredPlan::draw` returns `None` for it, because a floor plan cannot be rebuilt from parts outside the equation crate. Its draw over stored parts arrives with the crate that holds only the draw. The file does not move there whole: the reader moves to that crate later, yielding that crate's own types, and the writer stays here with the plan, since it reads `Plan` and `FloorPlan`.
+
+**What it evaluates: nothing.** The reader names no projection, no frame read, no plan build and none of the equation crate's evaluation (a test reads `src/stored.rs` and refuses those names). No participant id is written: a plan holds comment ids and source ids only, and two conversations that differ only in which participants are in each group store the same parts.
+
+**Two read-only accessors** make the plan's contents writable from here: `StoredWeights::entries` (the map in ascending id; in the draw crate, `polis-routing-draw`, where `StoredWeights` lives) and `FloorPlan::meta_ids` (the meta set the plan was built with; in the equation crate). Both only read; no number, golden or fixture changes.
+
+Tests: `tests/stored.rs` (`stored_plan_round_trips_bit_for_bit`, `read_plan_draws_what_the_built_plan_draws` over 10,000 units each, `floor_stored_form_round_trips_bit_for_bit`, `read_refuses_non_canonical_bytes`, `read_refuses_a_rule_digest_that_is_not_its_rule`, `read_plan_charged_bytes_equal_the_built_plans`, `stored_size_is_linear_in_comments`, `stored_form_holds_no_participant_id`, `stored_reader_names_no_evaluation_item`, `rule_digest_is_the_sha256_of_the_rule_text_alone`, `read_refuses_more_than_a_build_makes`, `read_refuses_the_remaining_reasons`).

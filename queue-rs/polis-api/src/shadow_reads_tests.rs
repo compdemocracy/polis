@@ -118,8 +118,8 @@ const REASONS: &[&str] = &[
     "negative_offset",
     // GET /api/v3/nextComment.
     "lang",
+    "param_lang",
     "pid_parameter",
-    "lang_and_pid",
     "param_without",
     "param_initial_tid",
     "plain_off",
@@ -1011,11 +1011,15 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
             &verified,
             (
                 Route::NextComment,
-                with("lang=en"),
+                // A language Node's parser refuses or strips is handed back
+                // whatever the runner's translation setting: a valid one is
+                // served when SHOULD_USE_TRANSLATION_API=false, and that is
+                // read from this process's environment.
+                with("lang=abcdefghijk"),
                 vec![],
                 "would_hand_back",
                 502,
-                "lang",
+                "param_lang",
             ),
         ),
         (
@@ -1037,7 +1041,7 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
                 vec![],
                 "would_hand_back",
                 502,
-                "lang_and_pid",
+                "pid_parameter",
             ),
         ),
         (
@@ -1251,7 +1255,10 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
         assert!(REASONS.contains(reason));
         seen.insert(*reason);
     }
-    assert_eq!(seen.len(), 39, "the reasons these cases exercise");
+    // nextComment's `lang` is not among them: whether a valid language is
+    // handed back depends on this process's SHOULD_USE_TRANSLATION_API, and
+    // the unit tests in next_comment.rs cover it with the setting passed in.
+    assert_eq!(seen.len(), 38, "the reasons these cases exercise");
     // A request id that is not 32 lowercase hex is recorded as null.
     let odd = copy(
         Route::Votes,

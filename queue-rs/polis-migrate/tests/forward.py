@@ -50,7 +50,8 @@ class ForwardProof(unittest.TestCase):
             '000049_add_topic_map_document_family.sql',
             '000050_add_derived_jobs.sql',
             '000051_add_computed_jobs.sql',
-            '000052_add_narrative_api_role_and_prompt_pack_family.sql'})
+            '000052_add_narrative_api_role_and_prompt_pack_family.sql',
+            '000054_add_narrative_credentials.sql'})
 
     def test_02_deploy_records_declarations(self):
         db = self.new('records'); p.runner(db, 'deploy')

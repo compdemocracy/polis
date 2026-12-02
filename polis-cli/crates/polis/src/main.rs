@@ -14,6 +14,7 @@ mod locations;
 mod math;
 mod membership;
 mod narrative;
+mod narrative_keys;
 mod oauth;
 mod owner_conversations;
 mod participation;
@@ -241,6 +242,14 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
         "delphi access list" | "delphi access grant" | "delphi access revoke" => {
             delphi_access::execute(&path, m, config, site, timeout)
         }
+        "delphi key add" | "delphi key list" | "delphi key revoke" => narrative_keys::execute(
+            &path,
+            m,
+            config,
+            site,
+            timeout,
+            !root.get_flag("no-interactive"),
+        ),
         "topic list"
         | "topic comments"
         | "topic hierarchy"
@@ -759,10 +768,15 @@ fn main() -> ExitCode {
                     true,
                 );
             }
+            // A mistyped model-key command may carry the key itself as a value:
+            // never let the parser's message repeat it.
+            let key_command =
+                args.iter().any(|arg| arg == "key") && args.iter().any(|arg| arg == "delphi");
             if !display
                 && (args
                     .iter()
                     .any(|arg| matches!(arg.as_str(), "join" | "comment" | "new"))
+                    || key_command
                     || e.kind() == clap::error::ErrorKind::UnknownArgument)
             {
                 return render(
@@ -901,6 +915,21 @@ fn main() -> ExitCode {
                 print!(
                     "{}",
                     listing::terminal_text(&delphi_access::text(action, value))
+                );
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
+    if !json_mode {
+        if let Some(action) = root
+            .subcommand_matches("delphi")
+            .and_then(|m| m.subcommand_matches("key"))
+            .and_then(ArgMatches::subcommand_name)
+        {
+            if let Ok(value) = &result {
+                print!(
+                    "{}",
+                    listing::terminal_text(&narrative_keys::text(action, value))
                 );
                 return ExitCode::SUCCESS;
             }

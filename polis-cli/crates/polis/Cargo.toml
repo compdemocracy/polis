@@ -6,6 +6,9 @@ license.workspace = true
 [features]
 # Generated-input control for the independent live differential only.
 fixture-ids = []
+# Tests only: POLIS_PROVIDER_FIXTURE_URL (loopback) stands in for the model
+# provider in polis delphi key add. Release builds never carry it.
+provider-fixture = []
 
 [dependencies]
 polis-contracts = { path = "../../../queue-rs/polis-contracts" }
@@ -26,3 +29,8 @@ clap_complete = "4"
 flate2 = "1"
 tar = "0.4"
 semver = "1"
+# Narrative key custody: RSA-OAEP SHA-256 sealing (RustCrypto), the operating
+# system's random numbers, and zeroed plaintext buffers.
+rsa = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"

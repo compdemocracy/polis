@@ -1,0 +1,923 @@
+//! The math worker: a mode of `polis-jobs` for worker class `math_compute`
+//! (migration 000051). It claims only that class, through the seven-argument
+//! `pq_claim` with the kinds it was given, and runs each job's step in this
+//! process: no child process, no file, no journal, no volume. The restart
+//! journal of the Delphi mode is never opened here; what is running is the
+//! queue's own record, and a job whose worker vanished is reaped by its
+//! lease, as every queue job is.
+//!
+//! Off by default: the class is never a default, it is chosen only by
+//! naming it (`POLIS_JOBS_WORKER_CLASS=math_compute`) with its kinds
+//! (`POLIS_JOBS_MATH_KINDS`), and it starts only with its one switch
+//! (`POLIS_JOBS_MATH_WORKER=1`).
+//!
+//! One job at a time: claim, read the job's context, run its step with the
+//! lease renewed by the existing heartbeat, then finish in one transaction
+//! (`store::finish`). A failed attempt ends through `pq_end_attempt`; once
+//! the queue reports the job dead, its chain is stopped with the reason and
+//! the chain's queued jobs are cancelled; a chain that ended is swept on
+//! every reap tick until none of its jobs is left queued, so a cancel that
+//! failed, or a process that died in between, is driven again from Postgres.
+//! A step runs on its own thread under its kind's maximum
+//! (`POLIS_JOBS_MATH_STEP_MAX_SECONDS`); past it the attempt ends as failed
+//! and the step is left behind. The worker's database work is on its own
+//! connections, each statement bounded by statement and lock timeouts (the
+//! math connection's for its whole session), no transaction held across a
+//! step; a connection the server ended is replaced, never a reason to stop.
+pub mod store;
+
+use super::{
+    config::{Config, WorkerClass},
+    lease::Heartbeat,
+    readiness::{self, Counters, Transition},
+    reaper::Reaper,
+    rpc::Rpc,
+    scope, shutdown, task,
+    transport::Connector,
+};
+use crate::Completion;
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use store::{ChainEnd, ContextRefused, Finish, JobContext, Lease, Output};
+use uuid::Uuid;
+
+/// The kinds of math job, checked here: a new kind is a new variant, never a
+/// migration (000051 leaves the kind a name the worker checks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MathKind {
+    Pca,
+    Kmeans,
+    Repness,
+    RoutingWeights,
+}
+
+impl MathKind {
+    pub const ALL: [MathKind; 4] = [Self::Pca, Self::Kmeans, Self::Repness, Self::RoutingWeights];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    /// The name stored in `math_job_chains.kind` and passed to the claim.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pca => "math_pca",
+            Self::Kmeans => "math_kmeans",
+            Self::Repness => "math_repness",
+            Self::RoutingWeights => "routing_weights",
+        }
+    }
+
+    /// Every name, for messages.
+    pub fn names() -> String {
+        Self::ALL.map(Self::name).join(", ")
+    }
+}
+
+/// Why a step did not produce an output. `code` is a short name
+/// (`[a-z][a-z0-9_]*`, at most 63 characters) recorded as the attempt's
+/// error and, once the job is dead, as the chain's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepFailure {
+    pub code: String,
+    /// True when no further attempt can succeed: the job is dead at once.
+    pub permanent: bool,
+}
+
+impl StepFailure {
+    pub fn retry(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            permanent: false,
+        }
+    }
+
+    pub fn permanent(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            permanent: true,
+        }
+    }
+
+    fn checked_code(&self) -> String {
+        let ok = !self.code.is_empty()
+            && self.code.len() <= 63
+            && self.code.as_bytes()[0].is_ascii_lowercase()
+            && self
+                .code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if ok {
+            self.code.clone()
+        } else {
+            "math_step_failed".into()
+        }
+    }
+}
+
+/// One kind's computation. Later pieces implement it (the PCA, k-means,
+/// representativeness and routing-weight steps). A step is told its job's
+/// context, including the admission manifest, and decides what it reads
+/// from that manifest alone; it writes nothing itself: the worker stores
+/// what it returns.
+pub trait Step: Send + Sync {
+    fn kind(&self) -> MathKind;
+    fn run(&self, job: &JobContext) -> std::result::Result<Output, StepFailure>;
+}
+
+/// The steps a worker can run, one per kind.
+#[derive(Default)]
+pub struct Steps(BTreeMap<MathKind, Arc<dyn Step>>);
+
+impl Steps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with(mut self, step: Box<dyn Step>) -> Self {
+        self.0.insert(step.kind(), Arc::from(step));
+        self
+    }
+
+    /// The steps built into this binary. None yet: with the switch on, a
+    /// worker refuses to start until the kinds it is given have steps.
+    pub fn built() -> Self {
+        Self::new()
+    }
+
+    fn get(&self, kind: MathKind) -> Option<Arc<dyn Step>> {
+        self.0.get(&kind).cloned()
+    }
+}
+
+/// How a step's run on its own thread ended.
+enum StepRun {
+    Done(std::result::Result<Output, StepFailure>),
+    /// It ran past its kind's maximum and was left behind; whatever it
+    /// returns later is dropped.
+    TimedOut,
+}
+
+/// Runs a step on its own thread and waits at most `max` for it. A thread
+/// cannot be stopped from outside, so one that runs past `max` is left
+/// running and its answer is never read.
+fn run_step(step: Arc<dyn Step>, ctx: &JobContext, max: Duration) -> StepRun {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let job = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("math-step".into())
+        .spawn(move || {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(&job)))
+                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")));
+            let _ = tx.send(ran);
+        });
+    let Ok(handle) = spawned else {
+        return StepRun::Done(Err(StepFailure::retry("math_step_not_started")));
+    };
+    match rx.recv_timeout(max) {
+        Ok(ran) => {
+            let _ = handle.join();
+            StepRun::Done(ran)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => StepRun::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            StepRun::Done(Err(StepFailure::retry("math_step_panicked")))
+        }
+    }
+}
+
+/// The math worker's own connection: every statement on it, in a
+/// transaction or not, is bounded by the session's statement, lock and idle
+/// timeouts (`store::SESSION_OPTIONS`), checked on every connect.
+fn connect_math(connector: &Connector) -> Result<postgres::Client> {
+    let mut db = connector.connect_with_options(store::SESSION_OPTIONS)?;
+    store::check_session_bounds(&mut db)?;
+    Ok(db)
+}
+
+fn line(message: &str) {
+    readiness::emit(&format!("polis_jobs math {message}"));
+}
+
+/// Why a worker did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The configuration cannot run (exit 2).
+    Config(String),
+    /// The database lacks what the mode needs (exit 3).
+    Contract(String),
+    /// The database could not be reached.
+    Unreachable(String),
+}
+
+/// What one pass did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pass {
+    /// Nothing of the listed kinds was ready.
+    Idle,
+    Ran {
+        job_id: Uuid,
+        outcome: Outcome,
+    },
+}
+
+/// How one claimed attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The result row and the job's success committed together.
+    Succeeded,
+    /// The attempt lost its lease; nothing was written.
+    Fenced,
+    /// The attempt failed (its step failed or ran past its maximum, its
+    /// stored context was refused, or the queue refused its finish): nothing
+    /// was written, the attempt ended at once, and the queue put the job in
+    /// this state (`retry_wait`, `dead`, ...).
+    Failed { code: String, state: String },
+}
+
+/// A running math worker: its configuration, its two connections (the queue
+/// calls through `Rpc`, the math tables on `db`), its owner id and steps.
+pub struct Worker {
+    cfg: Config,
+    connector: Arc<Connector>,
+    rpc: Rpc,
+    db: postgres::Client,
+    owner: Uuid,
+    kinds: Vec<MathKind>,
+    steps: Steps,
+    counters: Counters,
+    reaper: Reaper,
+    /// Steps left running past their maximum by this process.
+    abandoned_steps: usize,
+}
+
+/// Connects, checks the database and the login, and checks that every
+/// configured kind has a step. Opens no file and no directory.
+pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartError> {
+    if cfg.worker_class != WorkerClass::MathCompute {
+        return Err(StartError::Config(
+            "the math mode runs only class math_compute".into(),
+        ));
+    }
+    if cfg.math_kinds.is_empty() {
+        return Err(StartError::Config("no math kind configured".into()));
+    }
+    let missing: Vec<&str> = cfg
+        .math_kinds
+        .iter()
+        .filter(|k| steps.get(**k).is_none())
+        .map(|k| k.name())
+        .collect();
+    if !missing.is_empty() {
+        return Err(StartError::Config(format!(
+            "no step is built for the math kinds {}",
+            missing.join(", ")
+        )));
+    }
+    let connector = Arc::new(Connector::new(cfg).map_err(|e| StartError::Config(e.to_string()))?);
+    let mut db = connect_math(&connector).map_err(|e| {
+        let text = e.to_string();
+        if text.starts_with("math_session_unbounded") {
+            StartError::Config(text)
+        } else {
+            StartError::Unreachable(text)
+        }
+    })?;
+    let contract = store::check_database(&mut db).map_err(|e| {
+        let text = e.to_string();
+        if text.starts_with("math_login_boundary") {
+            StartError::Config(text)
+        } else if text.starts_with("math_contract_missing") {
+            StartError::Contract(text)
+        } else {
+            StartError::Unreachable(text)
+        }
+    })?;
+    if !cfg.worker_class.admits_contract(&contract) {
+        return Err(StartError::Contract(format!(
+            "polis_queue_install.contract_version is {contract}; class math_compute needs {}",
+            cfg.worker_class.contracts().join(" or ")
+        )));
+    }
+    Ok(Worker {
+        rpc: Rpc::new(connector.clone(), &cfg.env),
+        connector,
+        db,
+        owner: Uuid::new_v4(),
+        kinds: cfg.math_kinds.iter().copied().collect(),
+        steps,
+        counters: Counters::default(),
+        reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
+        abandoned_steps: 0,
+        cfg: cfg.clone(),
+    })
+}
+
+impl Worker {
+    pub fn owner(&self) -> Uuid {
+        self.owner
+    }
+
+    fn env(&self) -> &str {
+        &self.cfg.env
+    }
+
+    /// Steps this process left running past their maximum.
+    pub fn abandoned_steps(&self) -> usize {
+        self.abandoned_steps
+    }
+
+    /// The worker's own connection to the math tables. A connection the
+    /// server ended (an idle or idle-in-transaction timeout, a restart, a
+    /// failover) is found by a round trip before use and replaced, so it
+    /// costs no attempt and never stops the worker.
+    fn db(&mut self) -> Result<&mut postgres::Client> {
+        if self.db.is_closed() || self.db.is_valid(Duration::from_secs(5)).is_err() {
+            self.db = connect_math(&self.connector)?;
+        }
+        Ok(&mut self.db)
+    }
+
+    /// One claim over the priority lanes with the seven-argument `pq_claim`
+    /// (class `math_compute`, the configured kinds). An uncertain claim is
+    /// never reissued: its exact token is renewed, and if that fails it is
+    /// left for its lease to end.
+    pub fn claim(&mut self) -> Result<Option<Lease>> {
+        let kinds: Vec<&str> = self.kinds.iter().map(|k| k.name()).collect();
+        for priority in 0..=2i16 {
+            let attempt = Uuid::new_v4();
+            let args = [
+                json!(self.cfg.env),
+                json!(priority),
+                json!(self.owner.to_string()),
+                json!(attempt.to_string()),
+                json!(self.cfg.lease_seconds),
+                json!(WorkerClass::MathCompute.name()),
+                json!(kinds),
+            ];
+            let reply = match self
+                .rpc
+                .call_typed("pq_claim", &crate::PQ_CLAIM_KINDS, &args)?
+            {
+                Completion::Committed(r) => r,
+                Completion::Unknown(r) => {
+                    if r["outcome"] != "owned" {
+                        continue;
+                    }
+                    let hb = self.rpc.call(
+                        "pq_heartbeat",
+                        &[
+                            json!(self.cfg.env),
+                            r["job_id"].clone(),
+                            json!(self.owner.to_string()),
+                            json!(attempt.to_string()),
+                            r["lease_epoch"].clone(),
+                            json!(self.cfg.lease_seconds),
+                        ],
+                    );
+                    match hb {
+                        Ok(Completion::Committed(h)) if h["outcome"] == "owned" => r,
+                        _ => {
+                            line(&format!(
+                                "uncertain claim of job {} not renewed; its lease will end it",
+                                r["job_id"].as_str().unwrap_or("?")
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            };
+            match reply["outcome"].as_str() {
+                Some("owned") => {
+                    let lease = Lease::of_claim(&reply, self.owner)?;
+                    anyhow::ensure!(lease.attempt_id == attempt, "claim reply attempt mismatch");
+                    Counters::bump(&self.counters.claimed);
+                    return Ok(Some(lease));
+                }
+                Some("none") => continue,
+                other => anyhow::bail!("unexpected claim outcome {other:?}"),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Claim one job and run it.
+    pub fn pass(&mut self) -> Result<Pass> {
+        let Some(lease) = self.claim()? else {
+            return Ok(Pass::Idle);
+        };
+        let job_id = lease.job_id;
+        let outcome = self.run_claimed(&lease)?;
+        Ok(Pass::Ran { job_id, outcome })
+    }
+
+    fn transition(&self, lease: &Lease, from: &str, to: &str, reason: Option<String>) {
+        Transition {
+            env: lease.env.clone(),
+            job_id: lease.job_id.to_string(),
+            run_id: Some(lease.run_id.to_string()),
+            attempt_id: Some(lease.attempt_id.to_string()),
+            stage: Some(store::STAGE.into()),
+            from: from.into(),
+            to: to.into(),
+            reason,
+            owner: self.owner.to_string(),
+            ..Default::default()
+        }
+        .emit();
+    }
+
+    /// Runs one claimed attempt to its end.
+    pub fn run_claimed(&mut self, lease: &Lease) -> Result<Outcome> {
+        self.transition(lease, "queued", "running", None);
+        let context = store::job_context(self.db()?, lease);
+        let ctx = match context {
+            Ok(Some(ctx)) => ctx,
+            Ok(None) => {
+                return self.fail(
+                    lease,
+                    None,
+                    &StepFailure::permanent("math_admission_missing"),
+                );
+            }
+            Err(e) if e.downcast_ref::<ContextRefused>().is_some() => {
+                let code = e
+                    .downcast_ref::<ContextRefused>()
+                    .map_or("math_context_refused", |r| r.0);
+                line(&format!("job {} context refused: {code}", lease.job_id));
+                let env = lease.env.clone();
+                let root = self
+                    .db()
+                    .and_then(|db| store::admission(db, &env, lease.job_id))
+                    .ok()
+                    .flatten()
+                    .map(|a| a.root_job_id);
+                return self.fail_in_chain(lease, root, &StepFailure::permanent(code));
+            }
+            Err(e) => {
+                line(&format!("job {} context unreadable: {e}", lease.job_id));
+                return self.fail(lease, None, &StepFailure::retry("math_context_unreadable"));
+            }
+        };
+        if !self.kinds.contains(&ctx.kind) {
+            return self.fail(
+                lease,
+                Some(&ctx),
+                &StepFailure::permanent("math_kind_not_listed"),
+            );
+        }
+        let heartbeat = Heartbeat::start(
+            self.connector.clone(),
+            lease.env.clone(),
+            lease.job_id.to_string(),
+            self.owner.to_string(),
+            lease.attempt_id.to_string(),
+            lease.lease_epoch.clone(),
+            self.cfg.lease_seconds,
+            Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
+        );
+        let max = self.cfg.math_step_max(ctx.kind);
+        let ran = match self.steps.get(ctx.kind) {
+            Some(step) => run_step(step, &ctx, max),
+            None => StepRun::Done(Err(StepFailure::permanent("math_kind_without_step"))),
+        };
+        let ran = match ran {
+            StepRun::Done(ran) => ran,
+            StepRun::TimedOut => {
+                // Nothing the step returns later is read; its lease is no
+                // longer renewed, and the attempt ends now as failed.
+                heartbeat.stop();
+                self.abandoned_steps += 1;
+                line(&format!(
+                    "job {} step {} ran past its maximum of {}s; its attempt ends as failed",
+                    lease.job_id,
+                    ctx.kind.name(),
+                    max.as_secs()
+                ));
+                return self.fail(
+                    lease,
+                    Some(&ctx),
+                    &StepFailure::retry("math_step_timed_out"),
+                );
+            }
+        };
+        if heartbeat.fenced() {
+            heartbeat.stop();
+            Counters::bump(&self.counters.fenced);
+            self.transition(lease, "running", "fenced", Some("lease_lost".into()));
+            return Ok(Outcome::Fenced);
+        }
+        let outcome = match ran {
+            Ok(out) => {
+                let finished = store::finish(self.db()?, lease, &ctx, &out);
+                heartbeat.stop();
+                match finished {
+                    Ok(Finish::Succeeded { .. }) => self.succeeded(lease),
+                    Ok(Finish::Uncertain) => self.resolve_uncertain(lease)?,
+                    Ok(Finish::Fenced) => {
+                        Counters::bump(&self.counters.fenced);
+                        self.transition(lease, "running", "fenced", Some("finish_fenced".into()));
+                        Outcome::Fenced
+                    }
+                    Ok(Finish::Refused(o)) => {
+                        // The attempt still holds its lease: end it now
+                        // rather than at the lease's end. A refusal is the
+                        // queue's answer to this output, so it ends for good.
+                        line(&format!(
+                            "job {} finish refused by the queue: {o}",
+                            lease.job_id
+                        ));
+                        return self.fail(
+                            lease,
+                            Some(&ctx),
+                            &StepFailure::permanent("math_finish_refused"),
+                        );
+                    }
+                    Err(e) => {
+                        line(&format!("job {} finish failed: {e}", lease.job_id));
+                        return self.fail(
+                            lease,
+                            Some(&ctx),
+                            &StepFailure::retry("math_finish_failed"),
+                        );
+                    }
+                }
+            }
+            Err(failure) => {
+                heartbeat.stop();
+                return self.fail(lease, Some(&ctx), &failure);
+            }
+        };
+        Ok(outcome)
+    }
+
+    fn succeeded(&mut self, lease: &Lease) -> Outcome {
+        Counters::bump(&self.counters.finalized);
+        self.transition(lease, "running", "succeeded", None);
+        let (env, job, owner) = (
+            lease.env.clone(),
+            lease.job_id.to_string(),
+            self.owner.to_string(),
+        );
+        scope::after_terminal(
+            &mut self.rpc,
+            &self.counters,
+            &owner,
+            &env,
+            &job,
+            "succeeded",
+        );
+        Outcome::Succeeded
+    }
+
+    /// A finish whose COMMIT went unanswered: the result row is there if
+    /// and only if it committed.
+    fn resolve_uncertain(&mut self, lease: &Lease) -> Result<Outcome> {
+        let env = lease.env.clone();
+        let found = store::result(self.db()?, &env, lease.job_id)?;
+        Ok(match found {
+            Some(_) => self.succeeded(lease),
+            None => {
+                self.transition(
+                    lease,
+                    "running",
+                    "fenced",
+                    Some("finish_not_committed".into()),
+                );
+                Outcome::Fenced
+            }
+        })
+    }
+
+    /// Ends a failed attempt (`pq_end_attempt`, `retry` or `permanent`;
+    /// the worker started no process, so its exit is confirmed), records the
+    /// failure on the chain, and when the queue reports the job dead stops
+    /// the chain and cancels its queued jobs.
+    fn fail(
+        &mut self,
+        lease: &Lease,
+        ctx: Option<&JobContext>,
+        failure: &StepFailure,
+    ) -> Result<Outcome> {
+        self.fail_in_chain(lease, ctx.map(|c| c.root_job_id), failure)
+    }
+
+    /// `fail`, given the job's chain root (if known) rather than its context.
+    fn fail_in_chain(
+        &mut self,
+        lease: &Lease,
+        root: Option<Uuid>,
+        failure: &StepFailure,
+    ) -> Result<Outcome> {
+        let code = failure.checked_code();
+        let mut args = lease.identity();
+        args.extend([
+            json!(if failure.permanent {
+                "permanent"
+            } else {
+                "retry"
+            }),
+            json!(code),
+            json!(true),
+        ]);
+        let reply = task::terminal(&mut self.rpc, "pq_end_attempt", &args)?;
+        let state = reply["state"]
+            .as_str()
+            .or(reply["outcome"].as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        Counters::bump(&self.counters.failed);
+        self.transition(lease, "running", &state, Some(code.clone()));
+        if let Some(root) = root {
+            let env = lease.env.clone();
+            let recorded = self
+                .db()
+                .and_then(|db| store::record_failure(db, &env, root, &code));
+            if let Err(e) = recorded {
+                line(&format!("chain {root} failure not recorded: {e}"));
+            }
+        }
+        if state == "dead"
+            && let Err(e) = self.sweep_dead_chains()
+        {
+            line(&format!(
+                "dead-chain sweep failed; the next reap tick sweeps again: {e}"
+            ));
+        }
+        Ok(Outcome::Failed { code, state })
+    }
+
+    /// Stops every active chain that has a dead job, with the reason, and
+    /// cancels its queued jobs. Read from the queue's state each time, so a
+    /// chain is stopped even when the worker that saw its job die is gone.
+    pub fn sweep_dead_chains(&mut self) -> Result<usize> {
+        let env = self.env().to_owned();
+        let dead = store::active_chains_with_a_dead_job(self.db()?, &env)?;
+        let mut stopped = 0;
+        for (root, job) in dead {
+            let view = self
+                .rpc
+                .committed("pd_job_view", &[json!(env), json!(job.to_string())])
+                .unwrap_or(Value::Null);
+            let code = view["last_error_code"].as_str().unwrap_or("dead");
+            let reason = format!("job {job} is dead: {code}");
+            if self.end_chain(root, ChainEnd::Stopped, &reason)? {
+                stopped += 1;
+            }
+        }
+        Ok(stopped)
+    }
+
+    /// Ends an active chain (stopped or superseded) with its reason, then
+    /// cancels its jobs that have not started. The chain's state changes
+    /// first, so the claim (which takes only an active chain's job) never
+    /// starts one of them even if a cancel fails. Returns whether this call
+    /// ended it.
+    pub fn end_chain(&mut self, root: Uuid, end: ChainEnd, reason: &str) -> Result<bool> {
+        let env = self.env().to_owned();
+        let ended = store::end_chain(self.db()?, &env, root, end, reason)?;
+        // A cancel that fails here is not retried here: the ended-chain sweep
+        // of every reap tick finds the job again.
+        let jobs = store::unstarted_jobs(self.db()?, &env, root)?;
+        for job in jobs {
+            if let Err(e) = self.cancel(&env, job) {
+                line(&format!("job {job} of chain {root} not cancelled yet: {e}"));
+            }
+        }
+        if ended {
+            line(&format!(
+                "chain {root} {}: {reason}",
+                match end {
+                    ChainEnd::Stopped => "stopped",
+                    ChainEnd::Superseded => "superseded",
+                }
+            ));
+        }
+        Ok(ended)
+    }
+
+    /// Every job of an ended chain (stopped or superseded) still queued or
+    /// waiting to retry is cancelled, read from Postgres each time: so a
+    /// chain's end is completed even when a cancel failed or the process
+    /// that ended it stopped before its cancels. One cancel that fails is
+    /// logged and the sweep goes on. Returns how many it cancelled.
+    pub fn sweep_ended_chains(&mut self) -> Result<usize> {
+        let env = self.env().to_owned();
+        let jobs = store::ended_chains_with_unstarted_jobs(self.db()?, &env)?;
+        let mut cancelled = 0;
+        for (root, job) in jobs {
+            match self.cancel(&env, job) {
+                Ok(true) => cancelled += 1,
+                Ok(false) => {}
+                Err(e) => line(&format!(
+                    "job {job} of ended chain {root} not cancelled yet: {e}"
+                )),
+            }
+        }
+        Ok(cancelled)
+    }
+
+    /// Cancels one job through the queue (`pq_cancel` with the job's current
+    /// management version), retrying a version that moved. True when this
+    /// call cancelled it.
+    fn cancel(&mut self, env: &str, job: Uuid) -> Result<bool> {
+        for _ in 0..4 {
+            let view = self
+                .rpc
+                .committed("pd_job_view", &[json!(env), json!(job.to_string())])?;
+            if scope::TERMINAL.contains(&view["state"].as_str().unwrap_or_default()) {
+                return Ok(false);
+            }
+            let reply = self.rpc.committed(
+                "pq_cancel",
+                &[
+                    json!(env),
+                    json!(job.to_string()),
+                    view["mgmt_version"].clone(),
+                ],
+            )?;
+            match reply["outcome"].as_str() {
+                Some("cancelled") => {
+                    let owner = self.owner.to_string();
+                    scope::after_terminal(
+                        &mut self.rpc,
+                        &self.counters,
+                        &owner,
+                        env,
+                        &job.to_string(),
+                        "cancelled",
+                    );
+                    return Ok(true);
+                }
+                Some("terminal") => return Ok(false),
+                _ => continue,
+            }
+        }
+        Err(anyhow!("math_cancel_contended {job}"))
+    }
+
+    /// One reaper pass over class `math_compute`, then the dead-chain sweep
+    /// and the ended-chain sweep. Each runs even when one before it failed
+    /// (its failure is logged); the reaper's count or error is returned.
+    pub fn reap(&mut self) -> Result<usize> {
+        let owner = self.owner.to_string();
+        let reaped = self.reaper.tick(
+            &mut self.rpc,
+            WorkerClass::MathCompute.name(),
+            &owner,
+            &self.counters,
+        );
+        if let Err(e) = self.sweep_dead_chains() {
+            line(&format!("dead-chain sweep failed: {e}"));
+        }
+        if let Err(e) = self.sweep_ended_chains() {
+            line(&format!("ended-chain sweep failed: {e}"));
+        }
+        reaped
+    }
+}
+
+pub const EXIT_CONFIG: i32 = 2;
+pub const EXIT_CONTRACT: i32 = 3;
+/// A step ran past its maximum and its thread could not be stopped: its
+/// attempt was ended, and the process exits so the thread ends with it; the
+/// supervisor starts a fresh worker.
+pub const EXIT_STEP_ABANDONED: i32 = 4;
+
+/// Runs the math mode until SIGTERM or SIGINT; returns the exit code.
+/// `steps` builds the worker's steps (again after a start that could not
+/// reach the database).
+pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
+    shutdown::install();
+    line(&format!(
+        "starting env={} class={} kinds={} transport={} dsn={}",
+        cfg.env,
+        cfg.worker_class.name(),
+        cfg.math_kinds
+            .iter()
+            .map(|k| k.name())
+            .collect::<Vec<_>>()
+            .join(","),
+        cfg.transport.name(),
+        cfg.redacted_dsn()
+    ));
+    let mut worker = loop {
+        if shutdown::requested() {
+            return 0;
+        }
+        match start(&cfg, steps()) {
+            Ok(w) => break w,
+            Err(StartError::Config(e)) => {
+                line(&format!("config refused: {e}"));
+                return EXIT_CONFIG;
+            }
+            Err(StartError::Contract(e)) => {
+                line(&format!("contract missing: {e}"));
+                return EXIT_CONTRACT;
+            }
+            Err(StartError::Unreachable(e)) => {
+                line(&format!("database unreachable at start: {e}"));
+                std::thread::sleep(cfg.poll);
+            }
+        }
+    };
+    line(&format!("started owner={}", worker.owner()));
+    let mut next_reap = Instant::now();
+    while !shutdown::requested() {
+        if Instant::now() >= next_reap {
+            next_reap = Instant::now() + cfg.reap_interval;
+            if let Err(e) = worker.reap() {
+                line(&format!("reap failed: {e}"));
+            }
+        }
+        let passed = worker.pass();
+        if worker.abandoned_steps() > 0 {
+            line("a step was left running past its maximum; exiting so its thread ends");
+            return EXIT_STEP_ABANDONED;
+        }
+        match passed {
+            Ok(Pass::Ran { .. }) => continue,
+            Ok(Pass::Idle) => {}
+            Err(e) => line(&format!("pass failed: {e}")),
+        }
+        let until = Instant::now() + cfg.poll;
+        while Instant::now() < until && !shutdown::requested() {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    line("stopped");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_are_a_closed_list_of_names() {
+        for kind in MathKind::ALL {
+            assert_eq!(MathKind::parse(kind.name()), Some(kind));
+        }
+        for name in [
+            "",
+            "math",
+            "math_compute",
+            "MATH_PCA",
+            "math_pca ",
+            "routing",
+            "pca",
+        ] {
+            assert_eq!(MathKind::parse(name), None, "{name:?}");
+        }
+        assert_eq!(
+            MathKind::names(),
+            "math_pca, math_kmeans, math_repness, routing_weights"
+        );
+    }
+
+    #[test]
+    fn a_failure_code_outside_the_closed_form_is_recorded_as_a_plain_failure() {
+        assert_eq!(
+            StepFailure::retry("math_votes_unreadable").checked_code(),
+            "math_votes_unreadable"
+        );
+        for bad in ["", "Bad", "has space", "9x", &"x".repeat(64)] {
+            assert_eq!(
+                StepFailure::retry(bad).checked_code(),
+                "math_step_failed",
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The math mode's source: no child process, no journal, no file.
+    #[test]
+    fn the_math_worker_module_starts_no_process_and_opens_no_file_or_journal() {
+        for (name, source) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("store.rs", include_str!("store.rs")),
+        ] {
+            // The test itself names what it forbids; read only the code above it.
+            let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+            for forbidden in [
+                concat!("std::", "process::Command"),
+                concat!("process::", "Command"),
+                concat!("Command", "::new"),
+                concat!("journal", "::"),
+                concat!("Jour", "nal"),
+                concat!("std::", "fs"),
+                concat!("File", "::"),
+                concat!("child", "::"),
+                concat!("work", "_dir"),
+                concat!("journal", "_dir"),
+            ] {
+                assert!(!code.contains(forbidden), "{name} names {forbidden}");
+            }
+        }
+    }
+}
