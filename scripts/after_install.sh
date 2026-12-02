@@ -207,11 +207,12 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
         exit 1
       fi
       JWKS_URI_SET=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.JWKS_URI // ""')
-      # What polis-api's loader accepts: at most 64 KiB, 1 to 32 keys, each
-      # with its own nonempty key id, of a type and algorithm it can load.
+      # Signing keys polis-api's loader accepts, on purpose a little stricter
+      # than the loader (no encryption or symmetric keys): at most 64 KiB, 1 to
+      # 32 keys, each with its own nonempty key id and a type it can load.
       jwks_usable() {
         [ "$(printf '%s' "$1" | wc -c)" -le 65536 ] &&
-          printf '%s' "$1" | jq -e '(.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= 32 and ([.keys[].kid] | unique | length) == (.keys | length) and all(.keys[]; (.kid | type) == "string" and (.kid | length) > 0 and ((.alg // "RS256") | IN("HS256", "HS384", "HS512", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA")) and ((.kty == "RSA" and (.n | type) == "string" and (.e | type) == "string") or (.kty == "EC" and (.crv | IN("P-256", "P-384", "P-521")) and (.x | type) == "string" and (.y | type) == "string") or (.kty == "OKP" and .crv == "Ed25519" and (.x | type) == "string")))' > /dev/null 2>&1
+          printf '%s' "$1" | jq -e '(.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= 32 and ([.keys[].kid] | unique | length) == (.keys | length) and all(.keys[]; (.kid | type) == "string" and (.kid | length) > 0 and ((.alg // "RS256") as $a | ["HS256", "HS384", "HS512", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"] | any(. == $a)) and ((.kty == "RSA" and (.n | type) == "string" and (.e | type) == "string") or (.kty == "EC" and (.crv as $c | ["P-256", "P-384", "P-521"] | any(. == $c)) and (.x | type) == "string" and (.y | type) == "string") or (.kty == "OKP" and .crv == "Ed25519" and (.x | type) == "string")))' > /dev/null 2>&1
       }
       # Three tries a few seconds apart. If all fail, the keys an earlier
       # deploy wrote on this box are kept when they still load, so a short
@@ -240,7 +241,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       elif [ -f polis-api-read-jwks.json ] && jwks_usable "$(cat polis-api-read-jwks.json)"; then
         echo "Warning: $JWKS_WHY (3 tries); keeping the signing keys an earlier deploy wrote on this box, for $JWKS_SWITCHES_ON" >&2
       else
-        echo "$JWKS_SWITCHES_ON require the signing keys: $JWKS_WHY (3 tries), and this box holds none from an earlier deploy; refusing service replacement" >&2
+        echo "$JWKS_SWITCHES_ON require the signing keys: $JWKS_WHY (3 tries), and this box holds no keys from an earlier deploy that still load; refusing service replacement" >&2
         exit 1
       fi
     fi

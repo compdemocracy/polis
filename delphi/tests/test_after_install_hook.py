@@ -2006,7 +2006,7 @@ def test_a_switch_that_needs_the_signing_keys_mounts_them_into_the_main_api_alon
 @pytest.mark.parametrize("case,message,tries", [
     (dict(jwks_settings_missing="AUTH_AUDIENCE"), "leaves AUTH_AUDIENCE empty", 0),
     (dict(jwks_settings_missing="JWKS_URI AUTH_ISSUER"), "leaves JWKS_URI AUTH_ISSUER empty", 0),
-    (dict(jwks_fetch_failure=True), "fetching JWKS_URI failed (3 tries), and this box holds none", 3),
+    (dict(jwks_fetch_failure=True), "fetching JWKS_URI failed (3 tries), and this box holds no keys", 3),
     (dict(jwks_body="x" * 65537), "not a key set polis-api loads (3 tries)", 3),
     (dict(jwks_invalid=True), "not a key set polis-api loads (3 tries)", 3),
     (dict(jwks_fetch_failure=True, jwks_stale='{"keys":[]}'), "fetching JWKS_URI failed (3 tries)", 3),
