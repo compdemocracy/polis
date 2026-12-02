@@ -44,4 +44,8 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   export POLIS_MATH_CHAIN_BIN="$TARGET_DIR/debug/math-chain"
   cargo test --locked --features jobs-integration,graph-test-models \
     --test math_capture --test math_chains --test math_worker --test math_steps -- --test-threads 4
+  # The comment scores' due query and admission (their own crate), on the same
+  # database: their tests are built and run only with this feature.
+  cargo clippy --locked -p polis-math-routing --all-targets --features jobs-integration -- -D warnings
+  cargo test --locked -p polis-math-routing --features jobs-integration -- --test-threads 4
 )
