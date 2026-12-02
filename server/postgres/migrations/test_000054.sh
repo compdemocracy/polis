@@ -237,9 +237,12 @@ GOT="$(api_gain t)"
 [ "$GOT" = "$EXPECTED_API_GAIN" ] || { echo "$GOT"; fail "what polis_narrative_api gains"; }
 [ -z "$(api_loss t)" ] || { api_loss t; fail "polis_narrative_api lost a privilege"; }
 echo "PASS polis_narrative_api gains exactly: INSERT on narrative_credentials, UPDATE (status, status_at, sealed), SELECT of every column but sealed, INSERT on narrative_credential_events; it loses nothing"
-READERS="$(scalar t "SELECT string_agg(rolname,',' ORDER BY rolname) FROM pg_roles r WHERE NOT r.rolsuper AND has_column_privilege(r.oid,'public.narrative_credentials','sealed','SELECT')")"
+# PostgreSQL's built-in pg_read_all_data reads every table; any login a
+# deployment grants it (or makes superuser) can read the ciphertext too, which
+# is why the sealing key, not the database, is what keeps a key closed.
+READERS="$(scalar t "SELECT string_agg(rolname,',' ORDER BY rolname) FROM pg_roles r WHERE NOT r.rolsuper AND r.rolname NOT LIKE 'pg\_%' AND has_column_privilege(r.oid,'public.narrative_credentials','sealed','SELECT')")"
 [ "$READERS" = polis_narrative_worker ] || fail "roles that read the ciphertext: $READERS"
-echo "PASS no role but polis_narrative_worker (and a superuser) may read the ciphertext"
+echo "PASS no role but polis_narrative_worker may read the ciphertext (beside a superuser and PostgreSQL's built-in pg_read_all_data, which read every table)"
 
 # ------------------------------------------------------------- behaviour
 psql_su -d t -f - > "$WORK/behaviour.txt" 2>&1 <<'SQL' || { tail -25 "$WORK/behaviour.txt"; fail behaviour; }
