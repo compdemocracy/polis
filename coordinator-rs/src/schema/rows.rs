@@ -626,12 +626,6 @@ row! {
 }
 
 row! {
-    NotificationTasksRow, "notification_tasks", "server/postgres/migrations/000000_initial.sql:389";
-    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000000_initial.sql:390"),
-    modified: Option<i64> => ("modified", "int8", true, "server/postgres/migrations/000000_initial.sql:391"),
-}
-
-row! {
     NarrativeCredentialEventsRow, "narrative_credential_events", "server/postgres/migrations/000054_add_narrative_credentials.sql:137";
     event_id: i64 => ("event_id", "int8", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:138"),
     credential_id: PgUuid => ("credential_id", "uuid", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:139"),
@@ -655,6 +649,12 @@ row! {
     monthly_ceiling_cents: i32 => ("monthly_ceiling_cents", "int4", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:130"),
     created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:131"),
     status_at: PgTimestamp => ("status_at", "timestamptz", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:132"),
+}
+
+row! {
+    NotificationTasksRow, "notification_tasks", "server/postgres/migrations/000000_initial.sql:389";
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000000_initial.sql:390"),
+    modified: Option<i64> => ("modified", "int8", true, "server/postgres/migrations/000000_initial.sql:391"),
 }
 
 row! {
@@ -1615,12 +1615,6 @@ pub const TABLES: &[Table] = &[
         decode: decode::<MetricsRow>,
     },
     Table {
-        name: "notification_tasks",
-        columns: NotificationTasksRow::COLUMNS,
-        roundtrip: roundtrip::<NotificationTasksRow>,
-        decode: decode::<NotificationTasksRow>,
-    },
-    Table {
         name: "narrative_credential_events",
         columns: NarrativeCredentialEventsRow::COLUMNS,
         roundtrip: roundtrip::<NarrativeCredentialEventsRow>,
@@ -1631,6 +1625,12 @@ pub const TABLES: &[Table] = &[
         columns: NarrativeCredentialsRow::COLUMNS,
         roundtrip: roundtrip::<NarrativeCredentialsRow>,
         decode: decode::<NarrativeCredentialsRow>,
+    },
+    Table {
+        name: "notification_tasks",
+        columns: NotificationTasksRow::COLUMNS,
+        roundtrip: roundtrip::<NotificationTasksRow>,
+        decode: decode::<NotificationTasksRow>,
     },
     Table {
         name: "oidc_user_mappings",
