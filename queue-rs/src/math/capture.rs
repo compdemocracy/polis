@@ -13,7 +13,7 @@ use std::fmt;
 use std::time::Duration;
 
 use polis_pca_kmeans::{Pid, Tid};
-use postgres::{Client, IsolationLevel};
+use postgres::{Client, GenericClient, IsolationLevel, Row};
 use serde_json::{Map, Value, json};
 
 use super::canonical::canonical_json;
@@ -183,6 +183,29 @@ pub fn read_capture(
     )?;
     let row = tx.query_opt(CAPTURE_SQL, &[&zid, &math_env, &limits.projection_bytes])?;
     tx.commit()?;
+    capture_of_row(row, zid, math_env, limits.projection_bytes)
+}
+
+/// Reads the capture of (`zid`, `math_env`) with the one statement, in a
+/// transaction the caller holds (the admitting transaction of a math job,
+/// whose bounds the caller sets), so the update a job is bound to is the one
+/// committed when it was admitted.
+pub fn read_capture_in(
+    c: &mut impl GenericClient,
+    zid: i32,
+    math_env: &str,
+    projection_bytes: i32,
+) -> Result<Capture, CaptureError> {
+    let row = c.query_opt(CAPTURE_SQL, &[&zid, &math_env, &projection_bytes])?;
+    capture_of_row(row, zid, math_env, projection_bytes)
+}
+
+fn capture_of_row(
+    row: Option<Row>,
+    zid: i32,
+    math_env: &str,
+    projection_bytes: i32,
+) -> Result<Capture, CaptureError> {
     let Some(row) = row else {
         return Err(CaptureError::Absent);
     };
@@ -198,7 +221,7 @@ pub fn read_capture(
     let Some(doc) = doc else {
         return Err(CaptureError::TooLarge {
             bytes: doc_bytes,
-            limit: limits.projection_bytes,
+            limit: projection_bytes,
             math_tick,
         });
     };
@@ -214,6 +237,49 @@ pub fn read_capture(
 }
 
 impl Capture {
+    /// A stored capture read back from its canonical bytes
+    /// (`canonical_bytes`), refused unless the bytes are exactly that form.
+    pub fn from_stored(bytes: &[u8]) -> Result<Self, CaptureError> {
+        let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(bytes) else {
+            return Err(CaptureError::Shape("stored"));
+        };
+        let int = |k: &str| {
+            o.get(k)
+                .and_then(Value::as_i64)
+                .ok_or(CaptureError::Shape("stored"))
+        };
+        if o.get("schema").and_then(Value::as_str) != Some(CAPTURE_SCHEMA) {
+            return Err(CaptureError::Shape("stored"));
+        }
+        let zid = i32::try_from(int("zid")?).map_err(|_| CaptureError::Shape("stored"))?;
+        let math_env = o
+            .get("math_env")
+            .and_then(Value::as_str)
+            .ok_or(CaptureError::Shape("stored"))?;
+        let modified = match o.get("modified") {
+            Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().ok_or(CaptureError::Shape("stored"))?),
+            None => return Err(CaptureError::Shape("stored")),
+        };
+        let projection = match o.get("projection") {
+            Some(p @ Value::Object(_)) => p.to_string(),
+            _ => return Err(CaptureError::Shape("stored")),
+        };
+        let capture = Self::from_row(
+            zid,
+            math_env,
+            int("math_tick")?,
+            int("last_vote_timestamp")?,
+            int("caching_tick")?,
+            modified,
+            &projection,
+        )?;
+        if capture.canonical_bytes() != bytes {
+            return Err(CaptureError::Shape("stored"));
+        }
+        Ok(capture)
+    }
+
     /// The capture from one row's columns and its projection's JSON text, as
     /// the statement returns them.
     pub fn from_row(
@@ -433,6 +499,10 @@ mod tests {
         assert_eq!(a.digest(), sha256_hex(text.as_bytes()));
         assert_eq!(a.digest().len(), 64);
         assert_eq!(a.source_id(), format!("tick:41;capture:{}", a.digest()));
+        // Read back from its stored bytes, and only from exactly those.
+        let back = Capture::from_stored(&a.canonical_bytes());
+        assert!(back.as_ref().is_ok_and(|b| b == &a), "{back:?}");
+        assert!(Capture::from_stored(text.replace(':', ": ").as_bytes()).is_err());
         // Every column is in the digest.
         let other = Capture::from_row(
             12,

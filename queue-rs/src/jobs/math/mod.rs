@@ -24,6 +24,8 @@
 //! connections, each statement bounded by statement and lock timeouts (the
 //! math connection's for its whole session), no transaction held across a
 //! step; a connection the server ended is replaced, never a reason to stop.
+pub mod admission;
+pub mod due;
 pub mod store;
 
 use super::{
@@ -901,6 +903,8 @@ mod tests {
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
             ("store.rs", include_str!("store.rs")),
+            ("due.rs", include_str!("due.rs")),
+            ("admission.rs", include_str!("admission.rs")),
         ] {
             // The test itself names what it forbids; read only the code above it.
             let code = source.split("#[cfg(test)]").next().unwrap_or(source);
