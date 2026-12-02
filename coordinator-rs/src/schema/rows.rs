@@ -632,6 +632,32 @@ row! {
 }
 
 row! {
+    NarrativeCredentialEventsRow, "narrative_credential_events", "server/postgres/migrations/000054_add_narrative_credentials.sql:137";
+    event_id: i64 => ("event_id", "int8", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:138"),
+    credential_id: PgUuid => ("credential_id", "uuid", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:139"),
+    uid: Option<i32> => ("uid", "int4", true, "server/postgres/migrations/000054_add_narrative_credentials.sql:140"),
+    event: String => ("event", "text", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:141"),
+    actor: String => ("actor", "text", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:142"),
+    job_id: Option<PgUuid> => ("job_id", "uuid", true, "server/postgres/migrations/000054_add_narrative_credentials.sql:143"),
+    provider_request_id: Option<String> => ("provider_request_id", "text", true, "server/postgres/migrations/000054_add_narrative_credentials.sql:144"),
+    created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:145"),
+}
+
+row! {
+    NarrativeCredentialsRow, "narrative_credentials", "server/postgres/migrations/000054_add_narrative_credentials.sql:122";
+    credential_id: PgUuid => ("credential_id", "uuid", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:123"),
+    owner_uid: i32 => ("owner_uid", "int4", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:124"),
+    provider: String => ("provider", "text", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:125"),
+    sealed: Option<Vec<u8>> => ("sealed", "bytea", true, "server/postgres/migrations/000054_add_narrative_credentials.sql:126"),
+    sealing_key_ref: String => ("sealing_key_ref", "text", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:127"),
+    hint: String => ("hint", "text", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:128"),
+    status: String => ("status", "text", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:129"),
+    monthly_ceiling_cents: i32 => ("monthly_ceiling_cents", "int4", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:130"),
+    created_at: PgTimestamp => ("created_at", "timestamptz", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:131"),
+    status_at: PgTimestamp => ("status_at", "timestamptz", false, "server/postgres/migrations/000054_add_narrative_credentials.sql:132"),
+}
+
+row! {
     OidcUserMappingsRow, "oidc_user_mappings", "server/postgres/migrations/000010_create_oidc_user_mappings.sql:4";
     oidc_sub: String => ("oidc_sub", "varchar", false, "server/postgres/migrations/000010_create_oidc_user_mappings.sql:5"),
     uid: i32 => ("uid", "int4", false, "server/postgres/migrations/000010_create_oidc_user_mappings.sql:6"),
@@ -1593,6 +1619,18 @@ pub const TABLES: &[Table] = &[
         columns: NotificationTasksRow::COLUMNS,
         roundtrip: roundtrip::<NotificationTasksRow>,
         decode: decode::<NotificationTasksRow>,
+    },
+    Table {
+        name: "narrative_credential_events",
+        columns: NarrativeCredentialEventsRow::COLUMNS,
+        roundtrip: roundtrip::<NarrativeCredentialEventsRow>,
+        decode: decode::<NarrativeCredentialEventsRow>,
+    },
+    Table {
+        name: "narrative_credentials",
+        columns: NarrativeCredentialsRow::COLUMNS,
+        roundtrip: roundtrip::<NarrativeCredentialsRow>,
+        decode: decode::<NarrativeCredentialsRow>,
     },
     Table {
         name: "oidc_user_mappings",
