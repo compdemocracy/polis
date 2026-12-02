@@ -1,42 +1,71 @@
-//! The participation path while the math worker runs at its cap, on the
-//! largest conversation of the reference set: the public export of that
-//! conversation (compdemocracy/openData, folder bg2050-volunteers, about one
-//! million vote rows), loaded as a made-up conversation (zid 1) into a
-//! throwaway PostgreSQL 17 holding the repository's whole release chain.
+//! The participation path while the math worker runs at its cap, on a large
+//! public conversation: the export in compdemocracy/openData, folder
+//! bg2050-volunteers (about one million vote rows; licence CC BY 4.0,
+//! attribution The Computational Democracy Project), loaded as a made-up
+//! conversation (zid 1) into a throwaway PostgreSQL 17 holding the
+//! repository's whole release chain. The export is pinned to openData commit
+//! `OPEN_DATA_COMMIT`; the test checks the full sha256 of votes.csv and
+//! comments.csv before it reads them.
 //!
 //! The export declares agree = +1 (`SOURCE_AGREE_EXPORT`); every value is
 //! decoded by the contracts' own decoder under that declared convention and
 //! stored as `StorageConvention::CURRENT.encode(choice)`. No sign is spelled
 //! here. After loading, the comment with the most agrees in the export's
-//! comments.csv must read back with the same agree and disagree counts from
-//! storage, decoded through the same module; a flip fails the test there.
+//! comments.csv (which must have more agrees than disagrees) must read back
+//! with the same agree and disagree counts from storage, decoded through the
+//! same module; a flip fails the test there.
 //!
 //! What is measured, against what bound, and why:
 //!
-//! - A participation load runs twice for the same length of time: once with
-//!   the worker idle (the control) and once while the worker runs back to
-//!   back (one slot, which is its cap: the mode runs one job at a time) and
-//!   Python's updates arrive every second, so a step is always due. The load
-//!   is the vote path's own statements (post_votes.rs: the provisional
-//!   latest row, the row lock, the history insert, in one READ COMMITTED
-//!   transaction under its own lock, statement and idle bounds) on
-//!   `VOTERS` connections (the vote append pool's size), and the next
-//!   comment's own statements (next_comment.rs, next_priorities.rs) on
-//!   `READERS` read-only connections with the next-comment pool's 50 ms
-//!   statement timeout, each request counted as a miss past the route's
-//!   75 ms deadline. The statements are the routes' own text: the test
-//!   `participation_statements_are_the_vote_paths_own` holds them to the
-//!   route sources.
-//! - The bound is the one the vote path's first-contact load test uses
-//!   (polis-api, post_votes_first_contact_load_tests.rs): for each kind, the
-//!   loaded 95th percentile within twice the control's plus 25 ms; read
-//!   misses within the control's plus 5 % of the samples; no vote refused
-//!   (any statement error) and no committed vote missing afterwards. The
-//!   stricter rule (the control's plus 20 ms) is printed, not asserted. The
-//!   worker shares no pool with these connections and takes only ACCESS
-//!   SHARE on votes and math_main, so a lock or pool wait would show as a
-//!   jump of at least the vote path's 100 ms lock timeout; twice plus 25 ms
-//!   tolerates CPU contention on a shared box and still catches that.
+//! - Two phases, each with a control window (the worker idle) and a loaded
+//!   window of the same length (the worker running back to back with one
+//!   slot, which is its cap: the mode runs one job at a time; Python's updates
+//!   arrive every second, so a step is always due):
+//!   - paced: `VOTERS` vote connections (the Rust vote append pool's size)
+//!     and `READERS` next-comment connections (the Rust next-comment pool's
+//!     size), each sending one request per `PERIOD`;
+//!   - surge: `SURGE_VOTERS` vote and `SURGE_READERS` next-comment
+//!     connections, two web boxes' worth of Node's production participation
+//!     pools (12 read-write and 12 read per box, server/src/db/pg-query.ts),
+//!     each sending its next request as soon as the last is answered (closed
+//!     loop, no pacing).
+//! - The statements are the Rust routes' own text (post_votes.rs: the
+//!   provisional latest row, the row lock, the history insert, in one READ
+//!   COMMITTED transaction under its own lock, statement and idle bounds;
+//!   next_comment.rs and next_priorities.rs, on read-only connections with
+//!   the next-comment pool's 50 ms statement timeout, each request counted as
+//!   a miss past the route's 75 ms deadline). The fast test
+//!   `participation_statements_are_the_rust_routes_own` holds them to the
+//!   route sources. In production the live writer is Node: its vote is one
+//!   `INSERT INTO votes ... RETURNING *` under the table's rule
+//!   (server/src/routes/votes.ts), its next comment its own comment reads, and
+//!   Rust only shadows those routes. The Rust statements stand in for Node's
+//!   on the question asked here, whether the worker can make participation
+//!   wait on a lock: they write and read the same tables and take the same
+//!   row and table locks against the worker's ACCESS SHARE on votes and
+//!   math_main. Not exercised: comment submission (the worker reads no comment
+//!   table); identity resolution and admission (participants); the
+//!   next-comment priorities cache (every read takes the uncached path,
+//!   heavier than production).
+//! - Asserted, for each phase and each kind: the loaded 95th percentile within
+//!   the same phase's control's plus 20 ms (`CONTROL_SLACK`), the stricter
+//!   rule of the vote path's first-contact load test (polis-api,
+//!   post_votes_first_contact_load_tests.rs); zero pacing overruns in every
+//!   paced window, so that both windows sent requests at the same rate and a
+//!   starved connection cannot hide its slow period by sending fewer of them
+//!   (the surge has no period, so no overruns; its throughput is printed);
+//!   zero votes refused (any statement error); next-comment misses within the
+//!   control's plus 5 % of the samples; every committed vote found in
+//!   `votes` afterwards. Why a bound this close: a lock wait past the vote
+//!   path's 100 ms lock timeout is a refusal, which the zero-refusal rule
+//!   catches; a shorter wait shows only as latency, and only a bound near the
+//!   control catches it (twice the control plus 25 ms, the looser rule, would
+//!   pass a fivefold rise). The 20 ms is slack for CPU contention.
+//! - Storage: Postgres on tmpfs (queue-rs/compose.yml) removes I/O
+//!   contention, the likeliest way the worker's reads of the vote history
+//!   could reach participation in production. The series runs Postgres on
+//!   disk (a Docker volume, step 2 below); a tmpfs run is a weaker witness.
+//! - The box's load average is printed at the start and end of each window.
 //! - Beside it, the numbers the switch-on needs: the first fetch of the
 //!   votes read (where its sort runs) against its 2 s statement timeout,
 //!   with the plan's sort method; the capture of a Python-shaped document at
@@ -44,11 +73,24 @@
 //!   step's wall time and its peak heap (a counting allocator in this test
 //!   binary); the process's peak resident size.
 //!
-//! Run, on a quiet box, with --features jobs-integration and --ignored:
-//! POLIS_JOBS_TEST_DATABASE_URL (a superuser DSN on a loopback port),
-//! POLIS_MATH_LOAD_EXPORT (the folder holding the export's votes.csv and
-//! comments.csv), optionally POLIS_MATH_LOAD_SECONDS (each window, default
-//! 60). Raise the open-file limit first (ulimit -n 10240).
+//! The loaded test is ignored by default (the fast test runs in
+//! ci/local/queue-rs.sh). Run it by hand, on a quiet box:
+//!
+//! 1. The export, pinned, into one folder:
+//!    `curl -sSfL -O https://raw.githubusercontent.com/compdemocracy/openData/3be5785c3f5975d31f4578ee8bbf4426d45b7bf2/bg2050-volunteers/votes.csv`
+//!    and the same for comments.csv.
+//! 2. PostgreSQL 17 on disk: `docker run -d --name math-load-pg -p
+//!    127.0.0.1:5499:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e
+//!    POSTGRES_DB=queue_acceptance -v math-load-pg:/var/lib/postgresql/data
+//!    postgres:17-alpine`; afterwards `docker rm -f math-load-pg && docker
+//!    volume rm math-load-pg`.
+//! 3. From queue-rs: `ulimit -n 10240; POLIS_JOBS_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5499/queue_acceptance
+//!    POLIS_MATH_LOAD_EXPORT=<the folder> POLIS_MATH_LOAD_SECONDS=120 cargo test --locked --release
+//!    --features jobs-integration --test math_participation_load -- --ignored --nocapture --test-threads 1`.
+//!
+//! POLIS_MATH_LOAD_SECONDS is each of the four windows (default 60); a run
+//! adds about 40 s of loading, the cold update and warm-ups, and needs about
+//! 6 GiB of memory (the loader's).
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -68,9 +110,11 @@ use polis_queue_adapter::{
 };
 use postgres::{Client, IsolationLevel, NoTls, types::Type};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
     path::PathBuf,
     sync::{
         Arc,
@@ -201,12 +245,52 @@ const VOTE_STATEMENT_TIMEOUT_MS: u32 = 1000;
 const READERS: usize = 2;
 const NEXT_STATEMENT_TIMEOUT_MS: u32 = 50;
 const NEXT_DEADLINE: Duration = Duration::from_millis(75);
-/// Each participation connection sends one request per period.
+/// Each paced participation connection sends one request per period.
 const PERIOD: Duration = Duration::from_millis(50);
-/// The bound (the vote path's first-contact load test's rule).
-const LATENCY_SLACK: Duration = Duration::from_millis(25);
+/// Node's participation pools per web box in production (12 read-write and
+/// 12 read, server/src/db/pg-query.ts), and the web boxes a surge fills.
+const NODE_POOL_PER_BOX: usize = 12;
+const SURGE_BOXES: usize = 2;
+const SURGE_VOTERS: usize = NODE_POOL_PER_BOX * SURGE_BOXES;
+const SURGE_READERS: usize = NODE_POOL_PER_BOX * SURGE_BOXES;
+/// The bound: the stricter rule of the vote path's first-contact load test.
 const CONTROL_SLACK: Duration = Duration::from_millis(20);
 const MISS_SHARE_PERCENT: usize = 5;
+
+/// How one phase loads the participation path.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    name: &'static str,
+    voters: usize,
+    readers: usize,
+    /// One request per `PERIOD` per connection, or closed loop.
+    paced: bool,
+}
+const PACED: Shape = Shape {
+    name: "paced",
+    voters: VOTERS,
+    readers: READERS,
+    paced: true,
+};
+const SURGE: Shape = Shape {
+    name: "surge",
+    voters: SURGE_VOTERS,
+    readers: SURGE_READERS,
+    paced: false,
+};
+
+/// The public export, pinned: the openData commit and each file's sha256.
+const OPEN_DATA_COMMIT: &str = "3be5785c3f5975d31f4578ee8bbf4426d45b7bf2";
+const EXPORT_FILES: [(&str, &str); 2] = [
+    (
+        "votes.csv",
+        "9d05e2c154550dcb716d2bdf2033fb9dad6679adcd31952d0919b97e0ac2a24e",
+    ),
+    (
+        "comments.csv",
+        "6830f6f3062f10eb02ad76d24e8f3fe42056c4dc46871515e334fc3a6eb52ade",
+    ),
+];
 
 // ---------------------------------------------------------------------------
 // The database.
@@ -226,6 +310,40 @@ const EPOCH_MS: i64 = 1_700_000_000_000;
 
 fn report(line: impl AsRef<str>) {
     println!("math participation load: {}", line.as_ref());
+}
+
+/// The box's load average (1, 5 and 15 minutes).
+fn load_average() -> String {
+    let mut l = [0f64; 3];
+    // SAFETY: getloadavg writes at most the three elements it is given.
+    let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+    if n < 3 {
+        return "unavailable".into();
+    }
+    format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2])
+}
+
+/// The export in `dir` is the pinned one: each file's full sha256.
+fn check_export(dir: &str) {
+    for (name, want) in EXPORT_FILES {
+        let path = PathBuf::from(dir).join(name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!("{}: {e} (see the header for the download)", path.display())
+        });
+        let mut got = String::new();
+        for b in Sha256::digest(&bytes) {
+            write!(got, "{b:02x}").unwrap();
+        }
+        assert_eq!(
+            got,
+            want,
+            "{} is not the pinned export: download https://raw.githubusercontent.com/compdemocracy/openData/{OPEN_DATA_COMMIT}/bg2050-volunteers/{name}",
+            path.display()
+        );
+    }
+    report(format!(
+        "export: openData commit {OPEN_DATA_COMMIT}; votes.csv and comments.csv sha256 match"
+    ));
 }
 
 fn admin_url() -> String {
@@ -625,6 +743,10 @@ fn self_check(db: &mut Db, export: &Export) {
         "vote sign self-check: comment {}: export agrees={} disagrees={}; storage agrees={agree} disagrees={disagree}",
         known.tid, known.agrees, known.disagrees
     ));
+    assert!(
+        known.agrees > known.disagrees,
+        "the self-check's comment must have more agrees than disagrees, or a flip would read back the same"
+    );
     assert_eq!(
         (agree, disagree),
         (known.agrees, known.disagrees),
@@ -1060,7 +1182,8 @@ fn vote(
 }
 
 /// One next comment for an existing participant, as the route reads it.
-fn next(c: &mut Client, pid: i32, rng: &mut Rng) -> Result<(), postgres::Error> {
+/// `tids_sql` is `NEXT_TIDS` with the route's moderation constant in place.
+fn next(c: &mut Client, tids_sql: &str, pid: i32, rng: &mut Rng) -> Result<(), postgres::Error> {
     let zid: i32 = c.query_one(NEXT_ZID, &[&CODE])?.get(0);
     let strict = c
         .query_one(NEXT_STRICT, &[&zid])?
@@ -1068,7 +1191,7 @@ fn next(c: &mut Client, pid: i32, rng: &mut Rng) -> Result<(), postgres::Error> 
         .unwrap_or(false);
     let without: Vec<i32> = vec![];
     let tids = c.query(
-        &NEXT_TIDS.replace("{REJECTED_COMMENT_MOD}", &rejected_comment_mod()),
+        tids_sql,
         &[&zid, &strict, &without, &None::<i32>, &pid, &Some(pid)],
     )?;
     c.query_typed(
@@ -1094,15 +1217,20 @@ struct Participation {
     threads: Vec<Thread>,
 }
 
-fn start_participation(db: &Db, loaded: &Loaded, seed: u64) -> Participation {
+fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Participation {
     let stop = Arc::new(AtomicBool::new(false));
     let pids = Arc::new(loaded.pids.clone());
     let tids = Arc::new(loaded.tids.clone());
+    let connections = shape.voters + shape.readers;
     let mut threads = vec![];
-    for i in 0..VOTERS + READERS {
+    for i in 0..connections {
         let (stop, pids, tids, url) =
             (stop.clone(), pids.clone(), tids.clone(), db.url("postgres"));
-        let kind = if i < VOTERS { Kind::Vote } else { Kind::Next };
+        let kind = if i < shape.voters {
+            Kind::Vote
+        } else {
+            Kind::Next
+        };
         threads.push(thread::spawn(move || {
             let mut c = Client::connect(&url, NoTls).unwrap();
             c.batch_execute(&match kind {
@@ -1112,18 +1240,20 @@ fn start_participation(db: &Db, loaded: &Loaded, seed: u64) -> Participation {
                 ),
             })
             .unwrap();
+            let tids_sql = NEXT_TIDS.replace("{REJECTED_COMMENT_MOD}", &rejected_comment_mod());
             let mut rng = Rng(seed ^ ((i as u64 + 1) << 32));
             let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
-            let mut due =
-                Instant::now() + PERIOD.mul_f64((i as f64) / ((VOTERS + READERS) as f64));
+            let mut due = Instant::now() + PERIOD.mul_f64((i as f64) / (connections as f64));
             while !stop.load(Ordering::Relaxed) {
-                let now = Instant::now();
-                if due > now {
-                    thread::sleep(due - now);
-                } else if now - due > PERIOD {
-                    overruns += 1;
+                if shape.paced {
+                    let now = Instant::now();
+                    if due > now {
+                        thread::sleep(due - now);
+                    } else if now - due > PERIOD {
+                        overruns += 1;
+                    }
+                    due += PERIOD;
                 }
-                due += PERIOD;
                 let pid = rng.pick(&pids);
                 let started = Instant::now();
                 let miss = match kind {
@@ -1138,7 +1268,7 @@ fn start_participation(db: &Db, loaded: &Loaded, seed: u64) -> Participation {
                             Err(e) => Some(format!("refused: {e}")),
                         }
                     }
-                    Kind::Next => match next(&mut c, pid, &mut rng) {
+                    Kind::Next => match next(&mut c, &tids_sql, pid, &mut rng) {
                         Ok(()) if started.elapsed() > NEXT_DEADLINE => Some("deadline".into()),
                         Ok(()) => None,
                         Err(e) => Some(format!("error: {e}")),
@@ -1170,6 +1300,137 @@ impl Participation {
     }
 }
 
+/// One measured window of participation.
+struct Window {
+    samples: Vec<Sample>,
+    committed: Vec<Committed>,
+    overruns: usize,
+    elapsed: Duration,
+}
+
+/// A warm-up, not measured: new connections, cold plans and caches.
+fn warm_up(db: &Db, loaded: &Loaded, shape: Shape) {
+    let load = start_participation(db, loaded, shape, 0x3a3a);
+    thread::sleep(Duration::from_secs(5));
+    let (warm, _, _) = load.finish();
+    report(format!(
+        "{} warm-up: samples={} (not measured)",
+        shape.name,
+        warm.len()
+    ));
+}
+
+/// The control: participation alone.
+fn control_window(db: &Db, loaded: &Loaded, shape: Shape, seed: u64, window: Duration) -> Window {
+    report(format!(
+        "{} control: start; load_average={}",
+        shape.name,
+        load_average()
+    ));
+    let load = start_participation(db, loaded, shape, seed);
+    let started = Instant::now();
+    thread::sleep(window);
+    let elapsed = started.elapsed();
+    report(format!(
+        "{} control: end; load_average={}",
+        shape.name,
+        load_average()
+    ));
+    let (samples, committed, overruns) = load.finish();
+    Window {
+        samples,
+        committed,
+        overruns,
+        elapsed,
+    }
+}
+
+/// A loaded window and what the worker did in it.
+struct Busy {
+    window: Window,
+    steps: Vec<StepRun>,
+}
+
+/// Loaded: participation while Python's updates arrive every second and the
+/// worker runs back to back.
+fn loaded_window(
+    db: &mut Db,
+    w: &mut math::Worker,
+    settings: &MathSettings,
+    loaded: &Loaded,
+    shape: Shape,
+    seed: u64,
+    window: Duration,
+) -> Busy {
+    report(format!(
+        "{} loaded: start; load_average={}",
+        shape.name,
+        load_average()
+    ));
+    let ticking = Arc::new(AtomicBool::new(true));
+    let ticker = {
+        let (ticking, url) = (ticking.clone(), db.url("postgres"));
+        thread::spawn(move || {
+            let mut c = Client::connect(&url, NoTls).unwrap();
+            let mut ticks: usize = 0;
+            while ticking.load(Ordering::Relaxed) {
+                c.execute(
+                    "UPDATE math_main SET math_tick=math_tick+1,
+                       last_vote_timestamp=GREATEST(last_vote_timestamp,
+                         (SELECT coalesce(max(created),0) FROM votes WHERE zid=$1)),
+                       modified=modified+1
+                     WHERE zid=$1 AND math_env=$2",
+                    &[&ZID, &LABEL],
+                )
+                .unwrap();
+                ticks += 1;
+                thread::sleep(Duration::from_secs(1));
+            }
+            ticks
+        })
+    };
+    let load = start_participation(db, loaded, shape, seed);
+    let started = Instant::now();
+    let mut steps = vec![];
+    let mut idle_passes = 0;
+    while started.elapsed() < window {
+        match measured_pass(db, w, settings) {
+            Some(run) => {
+                report_step(shape.name, &run);
+                steps.push(run);
+            }
+            None => {
+                idle_passes += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    report(format!(
+        "{} loaded: end; load_average={}",
+        shape.name,
+        load_average()
+    ));
+    let (samples, committed, overruns) = load.finish();
+    ticking.store(false, Ordering::Relaxed);
+    let ticks = ticker.join().unwrap();
+    report(format!(
+        "{} worker: loaded_window_s={:.1}; python_updates={ticks}; steps_run={}; idle_passes={idle_passes}",
+        shape.name,
+        elapsed.as_secs_f64(),
+        steps.len()
+    ));
+    Busy {
+        window: Window {
+            samples,
+            committed,
+            overruns,
+            elapsed,
+        },
+        steps,
+    }
+}
+
 fn percentile(mut elapsed: Vec<Duration>, percent: usize) -> Duration {
     elapsed.sort_unstable();
     elapsed[(elapsed.len() * percent).div_ceil(100) - 1]
@@ -1179,9 +1440,23 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// The bound, per kind; the failures are returned.
-fn compare(control: &[Sample], loaded: &[Sample], windows: (Duration, Duration)) -> Vec<String> {
+/// One phase's bound, per kind, and its pacing; the failures are returned.
+fn compare(shape: Shape, control: &Window, loaded: &Window) -> Vec<String> {
     let mut failures = vec![];
+    report(format!(
+        "{} pacing: paced={}; connections votes={} next={}; overruns control={} loaded={}",
+        shape.name, shape.paced, shape.voters, shape.readers, control.overruns, loaded.overruns
+    ));
+    if shape.paced {
+        for (which, window) in [("control", control), ("loaded", loaded)] {
+            if window.overruns > 0 {
+                failures.push(format!(
+                    "{} {which}: {} requests overran their {PERIOD:?} period",
+                    shape.name, window.overruns
+                ));
+            }
+        }
+    }
     for kind in [Kind::Vote, Kind::Next] {
         let of = |s: &[Sample]| {
             s.iter()
@@ -1189,7 +1464,7 @@ fn compare(control: &[Sample], loaded: &[Sample], windows: (Duration, Duration))
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        let (idle, busy) = (of(control), of(loaded));
+        let (idle, busy) = (of(&control.samples), of(&loaded.samples));
         let answered = |s: &[Sample]| {
             s.iter()
                 .filter(|x| x.miss.is_none())
@@ -1200,21 +1475,24 @@ fn compare(control: &[Sample], loaded: &[Sample], windows: (Duration, Duration))
         let (ia, ba) = (answered(&idle), answered(&busy));
         assert!(
             !ia.is_empty() && !ba.is_empty(),
-            "{kind:?}: no answered samples"
+            "{} {kind:?}: no answered samples",
+            shape.name
         );
         let (ip95, bp95) = (percentile(ia.clone(), 95), percentile(ba.clone(), 95));
-        let bound = ip95 * 2 + LATENCY_SLACK;
-        let strict = ip95 + CONTROL_SLACK;
+        let bound = ip95 + CONTROL_SLACK;
         let allowed = match kind {
             Kind::Vote => 0,
             Kind::Next => misses(&idle) + (busy.len() * MISS_SHARE_PERCENT).div_ceil(100),
         };
         report(format!(
-            "latency {kind:?}: control_window_s={:.1}; loaded_window_s={:.1}; control_samples={}; loaded_samples={}; control_p50_ms={:.1}; loaded_p50_ms={:.1}; control_p95_ms={:.1}; loaded_p95_ms={:.1}; control_max_ms={:.1}; loaded_max_ms={:.1}; bound_ms={:.1}; strict_bound_ms={:.1}; control_misses={}; loaded_misses={}; allowed_misses={allowed}",
-            windows.0.as_secs_f64(),
-            windows.1.as_secs_f64(),
+            "{} latency {kind:?}: control_window_s={:.1}; loaded_window_s={:.1}; control_samples={}; loaded_samples={}; control_per_s={:.0}; loaded_per_s={:.0}; control_p50_ms={:.1}; loaded_p50_ms={:.1}; control_p95_ms={:.1}; loaded_p95_ms={:.1}; control_max_ms={:.1}; loaded_max_ms={:.1}; bound_ms={:.1}; control_misses={}; loaded_misses={}; allowed_misses={allowed}",
+            shape.name,
+            control.elapsed.as_secs_f64(),
+            loaded.elapsed.as_secs_f64(),
             idle.len(),
             busy.len(),
+            idle.len() as f64 / control.elapsed.as_secs_f64(),
+            busy.len() as f64 / loaded.elapsed.as_secs_f64(),
             ms(percentile(ia.clone(), 50)),
             ms(percentile(ba.clone(), 50)),
             ms(ip95),
@@ -1222,7 +1500,6 @@ fn compare(control: &[Sample], loaded: &[Sample], windows: (Duration, Duration))
             ms(*ia.iter().max().unwrap()),
             ms(*ba.iter().max().unwrap()),
             ms(bound),
-            ms(strict),
             misses(&idle),
             misses(&busy),
         ));
@@ -1233,18 +1510,12 @@ fn compare(control: &[Sample], loaded: &[Sample], windows: (Duration, Duration))
             }
         }
         for (reason, n) in reasons {
-            report(format!("miss {kind:?}: {n} x {reason}"));
-        }
-        if bp95 > strict {
-            report(format!(
-                "{kind:?}: p95 {:.1} ms past the stricter bound {:.1} ms (printed, not asserted)",
-                ms(bp95),
-                ms(strict)
-            ));
+            report(format!("{} miss {kind:?}: {n} x {reason}", shape.name));
         }
         if bp95 > bound {
             failures.push(format!(
-                "{kind:?}: p95 {:.1} ms past {:.1} ms (control {:.1} ms)",
+                "{} {kind:?}: p95 {:.1} ms past the control's plus {CONTROL_SLACK:?}, {:.1} ms (control {:.1} ms)",
+                shape.name,
                 ms(bp95),
                 ms(bound),
                 ms(ip95)
@@ -1252,7 +1523,8 @@ fn compare(control: &[Sample], loaded: &[Sample], windows: (Duration, Duration))
         }
         if misses(&busy) > allowed {
             failures.push(format!(
-                "{kind:?}: {} misses, at most {allowed}",
+                "{} {kind:?}: {} misses, at most {allowed}",
+                shape.name,
                 misses(&busy)
             ));
         }
@@ -1294,10 +1566,10 @@ fn assert_none_lost(db: &mut Db, committed: &[Committed]) {
 
 // ---------------------------------------------------------------------------
 
-/// The statements the load sends are the routes' own: each, with whitespace
-/// collapsed, appears in the route's source.
+/// The statements the load sends are the Rust routes' own: each, with
+/// whitespace collapsed, appears in the route's source.
 #[test]
-fn participation_statements_are_the_vote_paths_own() {
+fn participation_statements_are_the_rust_routes_own() {
     let normal = |s: &str| {
         let mut out = String::new();
         let mut rest = s;
@@ -1336,8 +1608,8 @@ fn participation_statements_are_the_vote_paths_own() {
 }
 
 #[test]
-#[ignore = "the loaded series: needs POLIS_MATH_LOAD_EXPORT (a public export) and a quiet box; run with --ignored"]
-fn participation_is_answered_as_when_idle_while_the_math_worker_runs_on_the_largest_conversation() {
+#[ignore = "the loaded series: needs POLIS_MATH_LOAD_EXPORT (the pinned public export), PostgreSQL on disk and a quiet box; run by hand with --ignored (see the header)"]
+fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap() {
     let export_dir = std::env::var("POLIS_MATH_LOAD_EXPORT").expect(
         "POLIS_MATH_LOAD_EXPORT: the folder holding the public export's votes.csv and comments.csv",
     );
@@ -1354,6 +1626,7 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_on_the_larg
             .unwrap_or(0),
         window.as_secs()
     ));
+    check_export(&export_dir);
     let mut db = Db::new();
     let export = read_export(&export_dir);
     let loaded = load(&mut db, &export);
@@ -1400,70 +1673,34 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_on_the_larg
     }
     drop(results);
 
-    // A warm-up, not measured: new connections, cold plans and caches.
-    let (warm, _, _) = {
-        let load = start_participation(&db, &loaded, 0x3a3a);
-        thread::sleep(Duration::from_secs(5));
-        load.finish()
-    };
-    report(format!("warm-up: samples={} (not measured)", warm.len()));
-    // The control: participation alone.
-    let load = start_participation(&db, &loaded, 0x5eed);
-    let started = Instant::now();
-    thread::sleep(window);
-    let control_window = started.elapsed();
-    let (control, mut committed, control_overruns) = load.finish();
-
-    // Loaded: participation while Python's updates arrive every second and
-    // the worker runs back to back.
-    let ticking = Arc::new(AtomicBool::new(true));
-    let ticker = {
-        let (ticking, url) = (ticking.clone(), db.url("postgres"));
-        thread::spawn(move || {
-            let mut c = Client::connect(&url, NoTls).unwrap();
-            let mut ticks = 0;
-            while ticking.load(Ordering::Relaxed) {
-                c.execute(
-                    "UPDATE math_main SET math_tick=math_tick+1,
-                       last_vote_timestamp=GREATEST(last_vote_timestamp,
-                         (SELECT coalesce(max(created),0) FROM votes WHERE zid=$1)),
-                       modified=modified+1
-                     WHERE zid=$1 AND math_env=$2",
-                    &[&ZID, &LABEL],
-                )
-                .unwrap();
-                ticks += 1;
-                thread::sleep(Duration::from_secs(1));
-            }
-            ticks
-        })
-    };
-    let load = start_participation(&db, &loaded, 0xb05e);
-    let started = Instant::now();
+    // Each phase: a warm-up, its control, then its loaded window.
+    let mut committed = vec![];
+    let mut latency = vec![];
+    let mut worker = vec![];
     let mut busy = vec![];
-    let mut idle_passes = 0;
-    while started.elapsed() < window {
-        match measured_pass(&mut db, &mut w, &settings) {
-            Some(run) => {
-                report_step("loaded", &run);
-                busy.push(run);
-            }
-            None => {
-                idle_passes += 1;
-                thread::sleep(Duration::from_millis(100));
+    for (shape, seeds) in [(PACED, (0x5eed, 0xb05e)), (SURGE, (0x5e1f, 0xb10c))] {
+        warm_up(&db, &loaded, shape);
+        let control = control_window(&db, &loaded, shape, seeds.0, window);
+        let phase = loaded_window(&mut db, &mut w, &settings, &loaded, shape, seeds.1, window);
+        latency.extend(compare(shape, &control, &phase.window));
+        committed.extend(control.committed);
+        committed.extend(phase.window.committed);
+        if let Some(run) = phase.steps.iter().find(|r| r.outcome != Outcome::Succeeded) {
+            worker.push(format!(
+                "{}: a step failed while loaded: {run:?}",
+                shape.name
+            ));
+        }
+        for kind in ["math_pca", "math_kmeans", "math_repness"] {
+            if !phase.steps.iter().any(|r| r.kind == kind) {
+                worker.push(format!(
+                    "{}: {kind} never ran in the loaded window: the worker was not at its cap",
+                    shape.name
+                ));
             }
         }
+        busy.extend(phase.steps);
     }
-    let loaded_window = started.elapsed();
-    let (loaded_samples, more, loaded_overruns) = load.finish();
-    committed.extend(more);
-    ticking.store(false, Ordering::Relaxed);
-    let ticks = ticker.join().unwrap();
-    report(format!(
-        "worker: loaded_window_s={:.1}; python_updates={ticks}; steps_run={}; idle_passes={idle_passes}; pacing_overruns control={control_overruns} loaded={loaded_overruns}",
-        loaded_window.as_secs_f64(),
-        busy.len()
-    ));
     for kind in ["math_pca", "math_kmeans", "math_repness"] {
         let runs: Vec<&StepRun> = cold
             .iter()
@@ -1483,24 +1720,14 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_on_the_larg
     }
     report(format!("process: max_rss_mib={:.0}", max_rss_mib()));
 
-    let failures = compare(&control, &loaded_samples, (control_window, loaded_window));
     assert_none_lost(&mut db, &committed);
     assert!(
         cold_ok,
         "the cold update did not finish all three steps: {cold:?}"
     );
+    assert!(worker.is_empty(), "{worker:?}");
     assert!(
-        busy.iter().all(|r| r.outcome == Outcome::Succeeded),
-        "a step failed while loaded: {busy:?}"
-    );
-    for kind in ["math_pca", "math_kmeans", "math_repness"] {
-        assert!(
-            busy.iter().any(|r| r.kind == kind),
-            "{kind} never ran in the loaded window: the worker was not at its cap"
-        );
-    }
-    assert!(
-        failures.is_empty(),
-        "participation waited on the math worker: {failures:?}"
+        latency.is_empty(),
+        "participation waited on the math worker: {latency:?}"
     );
 }
