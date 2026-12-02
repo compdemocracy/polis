@@ -112,7 +112,7 @@ column narrative_credential_events.uid INSERT
 column narrative_credentials.created_at SELECT
 column narrative_credentials.credential_id SELECT
 column narrative_credentials.hint SELECT
-column narrative_credentials.monthly_ceiling_usd SELECT
+column narrative_credentials.monthly_ceiling_cents SELECT
 column narrative_credentials.owner_uid SELECT
 column narrative_credentials.provider SELECT
 column narrative_credentials.sealed SELECT
@@ -139,8 +139,8 @@ column narrative_credentials.credential_id INSERT
 column narrative_credentials.credential_id SELECT
 column narrative_credentials.hint INSERT
 column narrative_credentials.hint SELECT
-column narrative_credentials.monthly_ceiling_usd INSERT
-column narrative_credentials.monthly_ceiling_usd SELECT
+column narrative_credentials.monthly_ceiling_cents INSERT
+column narrative_credentials.monthly_ceiling_cents SELECT
 column narrative_credentials.owner_uid INSERT
 column narrative_credentials.owner_uid SELECT
 column narrative_credentials.provider INSERT
@@ -187,7 +187,7 @@ narrative_credentials.sealed bytea YES
 narrative_credentials.sealing_key_ref text NO
 narrative_credentials.hint text NO
 narrative_credentials.status text NO
-narrative_credentials.monthly_ceiling_usd numeric NO
+narrative_credentials.monthly_ceiling_cents int4 NO
 narrative_credentials.created_at timestamptz NO
 narrative_credentials.status_at timestamptz NO" ] || { echo "$COLS"; fail "the tables' columns"; }
 [ "$(scalar t "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('narrative_credentials','narrative_credential_events') AND udt_name='bytea'")" = 1 ] \
@@ -206,21 +206,21 @@ CREATE FUNCTION pg_temp.t_check(q text) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN EXECUTE q; RETURN false; EXCEPTION WHEN check_violation THEN RETURN true; END $$;
 CREATE TEMP TABLE t_c(q text, refused boolean);
 INSERT INTO t_c SELECT q, pg_temp.t_check(q) FROM unnest(ARRAY[
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcd'',''revoked'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',NULL,''k'',''abcd'',''active'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcde'',''active'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'','''',''active'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcd'',''active'',0)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''Anthropic'',''\x01'',''k'',''abcd'',''active'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcd'',''Active'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x'',''k'',''abcd'',''active'',10)',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'','''',''abcd'',''active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcd'',''revoked'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',NULL,''k'',''abcd'',''active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcde'',''active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'','''',''active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcd'',''active'',0)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''Anthropic'',''\x01'',''k'',''abcd'',''active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'',''k'',''abcd'',''Active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x'',''k'',''abcd'',''active'',10)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),'||:u||',''anthropic'',''\x01'','''',''abcd'',''active'',10)',
  'INSERT INTO narrative_credential_events(credential_id,uid,event,actor) VALUES(gen_random_uuid(),'||:u||',''Added'',''owner'')',
  'INSERT INTO narrative_credential_events(credential_id,uid,event,actor) VALUES(gen_random_uuid(),'||:u||',''added'',''the owner'')',
  'INSERT INTO narrative_credential_events(credential_id,uid,event,actor,provider_request_id) VALUES(gen_random_uuid(),'||:u||',''added'',''owner'','''')'
 ]) q;
 -- Accepted: a provider and a status this file never names (no list).
-INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd)
+INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents)
  VALUES(gen_random_uuid(),:u,'openrouter','\x01','k','wxyz','paused_out_of_funds',10);
 SELECT 'not refused: '||q FROM t_c WHERE NOT refused;
 SELECT 'refused: '||count(*) FROM t_c WHERE refused;
@@ -256,12 +256,12 @@ CREATE TABLE public.t_out(k text PRIMARY KEY, v text);
 GRANT ALL ON public.t_out TO PUBLIC;
 -- The narrative routes: add two keys, list them, revoke one, add events.
 SET ROLE polis_narrative_api;
-INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd)
+INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents)
  VALUES('00000000-0000-0000-0000-0000000000c1',:u,'anthropic','\xc1c1','kms:test','ab12','active',25),
        ('00000000-0000-0000-0000-0000000000c2',:u,'anthropic','\xc2c2','kms:test','cd34','active',25);
 INSERT INTO narrative_credential_events(credential_id,uid,event,actor)
  VALUES('00000000-0000-0000-0000-0000000000c1',:u,'added','owner'),('00000000-0000-0000-0000-0000000000c2',:u,'added','owner');
-INSERT INTO public.t_out SELECT 'api list', string_agg(provider||' '||hint||' '||status||' '||monthly_ceiling_usd,';' ORDER BY credential_id)
+INSERT INTO public.t_out SELECT 'api list', string_agg(provider||' '||hint||' '||status||' '||monthly_ceiling_cents,';' ORDER BY credential_id)
  FROM narrative_credentials WHERE owner_uid=:u;
 UPDATE narrative_credentials SET status='revoked',sealed=NULL,status_at=clock_timestamp()
  WHERE credential_id='00000000-0000-0000-0000-0000000000c1' AND owner_uid=:u;
@@ -270,11 +270,11 @@ INSERT INTO public.t_out SELECT 'refused api '||q, public.t_refused(q)::text FRO
  'SELECT sealed FROM narrative_credentials LIMIT 1',
  'SELECT * FROM narrative_credentials LIMIT 1',
  'SELECT 1 FROM narrative_credentials WHERE sealed IS NOT NULL',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),1,''anthropic'',''\x01'',''k'',''abcd'',''active'',1) RETURNING sealed',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),1,''anthropic'',''\x01'',''k'',''abcd'',''active'',1) RETURNING sealed',
  'UPDATE narrative_credentials SET owner_uid=owner_uid',
  'UPDATE narrative_credentials SET provider=provider',
  'UPDATE narrative_credentials SET hint=hint',
- 'UPDATE narrative_credentials SET monthly_ceiling_usd=monthly_ceiling_usd',
+ 'UPDATE narrative_credentials SET monthly_ceiling_cents=monthly_ceiling_cents',
  'UPDATE narrative_credentials SET sealing_key_ref=sealing_key_ref',
  'DELETE FROM narrative_credentials',
  'TRUNCATE narrative_credentials',
@@ -301,7 +301,7 @@ INSERT INTO public.t_out SELECT 'refused worker '||q, public.t_refused(q)::text 
  'UPDATE narrative_credentials SET sealed=NULL',
  'UPDATE narrative_credentials SET owner_uid=owner_uid',
  'UPDATE narrative_credentials SET hint=hint',
- 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd) VALUES(gen_random_uuid(),1,''anthropic'',''\x01'',''k'',''abcd'',''active'',1)',
+ 'INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents) VALUES(gen_random_uuid(),1,''anthropic'',''\x01'',''k'',''abcd'',''active'',1)',
  'DELETE FROM narrative_credentials',
  'TRUNCATE narrative_credentials',
  'SELECT 1 FROM narrative_credential_events LIMIT 1',
@@ -348,7 +348,7 @@ psql_su -d postgres -c "DROP DATABASE t" >/dev/null
 newdb h; up h
 psql_su -d h >/dev/null <<'SQL'
 INSERT INTO users DEFAULT VALUES;
-INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_usd)
+INSERT INTO narrative_credentials(credential_id,owner_uid,provider,sealed,sealing_key_ref,hint,status,monthly_ceiling_cents)
  SELECT gen_random_uuid(),max(uid),'anthropic','\x01','k','abcd','active',1 FROM users;
 SQL
 if down h >/dev/null 2>"$WORK/down.err"; then fail "down ran while a key is stored"; fi

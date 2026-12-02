@@ -34,7 +34,9 @@
 --                          migration; the two states a CHECK fixes are
 --                          'active' (holds ciphertext) and 'revoked' (holds
 --                          none).
---     monthly_ceiling_usd  the owner's per-month ceiling for this key, > 0.
+--     monthly_ceiling_cents  the owner's per-month ceiling for this key, in
+--                          US cents, > 0 (an integer: exact, and every
+--                          reader's types map it).
 --     created_at, status_at  timestamptz.
 --   narrative_credential_events  NEW. The history, append-only, holding no
 --                          secret: event id, credential id (kept after the
@@ -125,7 +127,7 @@ CREATE TABLE public.narrative_credentials(
  sealing_key_ref text NOT NULL CHECK(length(sealing_key_ref) BETWEEN 1 AND 2048),
  hint text NOT NULL CHECK(char_length(hint) BETWEEN 1 AND 4),
  status text NOT NULL CHECK(status ~ '^[a-z][a-z0-9_]{0,62}$'),
- monthly_ceiling_usd numeric NOT NULL CHECK(monthly_ceiling_usd > 0),
+ monthly_ceiling_cents integer NOT NULL CHECK(monthly_ceiling_cents > 0),
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  status_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  CHECK(status<>'revoked' OR sealed IS NULL),
@@ -147,7 +149,7 @@ CREATE INDEX narrative_credential_events_uid_idx ON public.narrative_credential_
 REVOKE ALL ON public.narrative_credentials,public.narrative_credential_events FROM PUBLIC;
 GRANT INSERT ON public.narrative_credentials TO polis_narrative_api;
 GRANT UPDATE(status,status_at,sealed) ON public.narrative_credentials TO polis_narrative_api;
-GRANT SELECT(credential_id,owner_uid,provider,sealing_key_ref,hint,status,monthly_ceiling_usd,created_at,status_at)
+GRANT SELECT(credential_id,owner_uid,provider,sealing_key_ref,hint,status,monthly_ceiling_cents,created_at,status_at)
  ON public.narrative_credentials TO polis_narrative_api;
 GRANT INSERT ON public.narrative_credential_events TO polis_narrative_api;
 GRANT USAGE ON SCHEMA public TO polis_narrative_worker;
