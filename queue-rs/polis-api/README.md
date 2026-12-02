@@ -410,6 +410,20 @@ Authorization, cookies, language and identity parameters, unknown parameters,
 other methods and request bodies stay with Node. No participant resolution,
 translation, topical-storage call or write is performed by this Rust branch.
 
+The legacy participation client's form is read too. It sends
+`not_voted_by_pid` (its participant number, or minus one before it has
+one) and `limit=1` beside `conversation_id`, `lang` and `without` (sent as
+`without[]`). Node reads no `limit` on this route, so any value is ignored
+here. Minus one names no participant and reads as the plain anonymous read.
+Node resolves a participant number through `resolve_pidThing` and then
+prefers the token's participant (`req.p.pid ?? req.p.not_voted_by_pid`); with
+no token it trusts the number as sent. Rust does not: a participant number is
+served only beside a verified participant token (`POLIS_API_PARTICIPANT_READS`)
+and only when it is that token's own participant, and is otherwise handed back
+as `pid_parameter`. So is any other spelling: one Node's `parseInt` reads
+its own way (`01`, `1.5`, `5abc`, `-2`), and a repeat or an array, which
+Node reads as no number at all (the anonymous read).
+
 Normal weighted selection requires `TOPICAL_COMMENT_RATIO=0` in both Node and
 Rust. Preserve the same value when configuring the processes. Any other Rust
 value hands normal selection to Node. `initial_tid` bypasses topical selection
@@ -2131,7 +2145,9 @@ record. The reasons:
   translation provider is not off: `SHOULD_USE_TRANSLATION_API` is not exactly
   `false`), `param_lang` (a language that is not one plain ASCII string of 1
   to 10 characters, or that starts or ends with a space), `pid_parameter` (a
-  participant number, with or without a language), `xid`, `query_key`,
+  `pid` key; a `not_voted_by_pid` that is not minus one or a plain participant
+  number; a participant number with no token, or not the token's own), `xid`,
+  `query_key`,
   `param_without`,
   `param_initial_tid`, `plain_off`, `initial_voted`, and for a token the
   verifier refused, its class: `credential_kind` (an external-id
