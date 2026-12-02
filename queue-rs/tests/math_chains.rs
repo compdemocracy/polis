@@ -292,7 +292,11 @@ impl Step for Fixed {
         self.kind
     }
 
-    fn run(&self, job: &JobContext) -> Result<Output, StepFailure> {
+    fn run(
+        &self,
+        job: &JobContext,
+        _read: polis_queue_adapter::jobs::math::Read,
+    ) -> Result<Output, StepFailure> {
         self.seen.lock().unwrap().push(job.clone());
         if let Some(f) = &self.fail {
             return Err(f.clone());

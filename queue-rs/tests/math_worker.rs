@@ -270,7 +270,11 @@ impl Step for TestStep {
         self.kind
     }
 
-    fn run(&self, job: &JobContext) -> Result<Output, StepFailure> {
+    fn run(
+        &self,
+        job: &JobContext,
+        _read: polis_queue_adapter::jobs::math::Read,
+    ) -> Result<Output, StepFailure> {
         if let Some(hook) = &self.during {
             hook(job);
         }

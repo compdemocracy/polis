@@ -49,8 +49,12 @@
 //! and with it the chosen groups, is not certifiable for
 //! [`crate::smoother::GROUP_K_BUFFER`] (4) updates after a seed; the same
 //! holds after the Python engine restarts (its `from_dict` restores no
-//! smoother and no groupings), and a comparison treats the updates after
-//! either alike.
+//! smoother, no groupings and no in-conversation set), and a comparison
+//! treats the updates after either alike. With no in-conversation set
+//! carried, a restarted Python rebuilds it from the vote threshold and the
+//! greedy floor alone, so for a conversation with fewer than 15
+//! participants over the threshold its in-conversation set and base
+//! clusters can also differ from a chain that kept going.
 //!
 //! The document is read as Postgres gives back `math_main.data` (jsonb):
 //! numbers come back as decimal text that reads back to the float the
