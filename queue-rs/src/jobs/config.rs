@@ -1,6 +1,11 @@
 //! Environment → `Config`, with validation and redaction (build spec §1.2).
 //! An invalid combination refuses to start with one line and exit code 2.
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use super::math::MathKind;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 /// The stages of class `delphi`, which `polis-queue/2` admits (000023
 /// `polis_queue_jobs_stage_check`).
@@ -13,15 +18,23 @@ pub const GRAPH_STAGES: [&str; 4] = [
     "graph_narrative",
 ];
 pub const LARGE_STAGES: [&str; 1] = ["math_rebuild"];
+/// The one stage of class `math_compute` (000051): the math worker's jobs.
+pub const MATH_STAGES: [&str; 1] = ["math_compute"];
+/// The longest one math step may run, for a kind that
+/// `POLIS_JOBS_MATH_STEP_MAX_SECONDS` does not name.
+pub const MATH_STEP_MAX_DEFAULT: Duration = Duration::from_secs(900);
 
 /// The worker class the daemon claims as (`POLIS_JOBS_WORKER_CLASS`). Each
 /// class has its own closed stage list and the contracts it may run on:
 /// `delphi` runs on `/2` or `/3` (its stages and RPCs are the same under
-/// both), `large` exists only from `/3`.
+/// both), `large` exists only from `/3`. `math_compute` (000051) is the
+/// math worker (`jobs::math`): it is never a default, it is chosen only by
+/// naming it, and it starts only with `POLIS_JOBS_MATH_WORKER=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerClass {
     Delphi,
     Large,
+    MathCompute,
 }
 
 impl WorkerClass {
@@ -29,6 +42,7 @@ impl WorkerClass {
         match name {
             "delphi" => Some(Self::Delphi),
             "large" => Some(Self::Large),
+            "math_compute" => Some(Self::MathCompute),
             _ => None,
         }
     }
@@ -38,6 +52,7 @@ impl WorkerClass {
         match self {
             Self::Delphi => "delphi",
             Self::Large => "large",
+            Self::MathCompute => "math_compute",
         }
     }
 
@@ -46,6 +61,7 @@ impl WorkerClass {
         match self {
             Self::Delphi => &KNOWN_STAGES,
             Self::Large => &LARGE_STAGES,
+            Self::MathCompute => &MATH_STAGES,
         }
     }
 
@@ -55,6 +71,9 @@ impl WorkerClass {
         match self {
             Self::Delphi => &["polis-queue/2", "polis-queue/3", "polis-queue/5"],
             Self::Large => &["polis-queue/3", "polis-queue/5"],
+            // 000051 is on a /5 database; the math mode also checks that
+            // its own objects exist before it claims.
+            Self::MathCompute => &["polis-queue/5"],
         }
     }
 
@@ -94,6 +113,13 @@ pub struct Config {
     pub password_file: Option<PathBuf>,
     pub worker_class: WorkerClass,
     pub stages: BTreeSet<String>,
+    /// The kinds a `math_compute` worker claims (`POLIS_JOBS_MATH_KINDS`,
+    /// required for that class, refused for every other). Empty otherwise.
+    pub math_kinds: BTreeSet<MathKind>,
+    /// The longest a math step of each named kind may run
+    /// (`POLIS_JOBS_MATH_STEP_MAX_SECONDS`, `kind=seconds` pairs, only for
+    /// class `math_compute`); a kind not named has `MATH_STEP_MAX_DEFAULT`.
+    pub math_step_max: BTreeMap<MathKind, Duration>,
     /// One switch, default off: when on, comment embeddings are written to and
     /// read from the per-row `delphi_comment_embeddings` table instead of the
     /// `Delphi_CommentEmbeddings` result family. Shared with the Delphi Python
@@ -216,8 +242,71 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
     };
     let worker_class = get("POLIS_JOBS_WORKER_CLASS").unwrap_or_else(|| "delphi".into());
     let Some(worker_class) = WorkerClass::parse(&worker_class) else {
-        return err("POLIS_JOBS_WORKER_CLASS must be delphi or large");
+        return err("POLIS_JOBS_WORKER_CLASS must be delphi, large or math_compute");
     };
+    // The math worker's one switch. Only the exact string "1" turns it on;
+    // without it a math_compute worker does not start (exit 0, as when
+    // POLIS_JOBS_ENABLED is off), and with it every other class is refused.
+    let math_switch = get("POLIS_JOBS_MATH_WORKER").as_deref() == Some("1");
+    if worker_class == WorkerClass::MathCompute && !math_switch {
+        return Ok(Load::Disabled);
+    }
+    if worker_class != WorkerClass::MathCompute && math_switch {
+        return err("POLIS_JOBS_MATH_WORKER=1 needs POLIS_JOBS_WORKER_CLASS=math_compute");
+    }
+    let math_kinds = match (worker_class, get("POLIS_JOBS_MATH_KINDS")) {
+        (WorkerClass::MathCompute, Some(list)) => {
+            let mut kinds = BTreeSet::new();
+            for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(kind) = MathKind::parse(name) else {
+                    return err(format!(
+                        "POLIS_JOBS_MATH_KINDS names an unknown kind; the kinds are {}",
+                        MathKind::names()
+                    ));
+                };
+                kinds.insert(kind);
+            }
+            if kinds.is_empty() {
+                return err("POLIS_JOBS_MATH_KINDS must name at least one kind");
+            }
+            kinds
+        }
+        (WorkerClass::MathCompute, None) => {
+            return err(format!(
+                "class math_compute requires POLIS_JOBS_MATH_KINDS (a list of {})",
+                MathKind::names()
+            ));
+        }
+        (_, Some(list)) if !list.trim().is_empty() => {
+            return err("POLIS_JOBS_MATH_KINDS is only for class math_compute");
+        }
+        _ => BTreeSet::new(),
+    };
+    let mut math_step_max = BTreeMap::new();
+    if let Some(list) = get("POLIS_JOBS_MATH_STEP_MAX_SECONDS").filter(|s| !s.trim().is_empty()) {
+        if worker_class != WorkerClass::MathCompute {
+            return err("POLIS_JOBS_MATH_STEP_MAX_SECONDS is only for class math_compute");
+        }
+        for pair in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = pair.split_once('=').and_then(|(name, seconds)| {
+                let kind = MathKind::parse(name.trim())?;
+                let seconds = seconds.trim().parse::<u64>().ok()?;
+                (1..=86_400).contains(&seconds).then_some((kind, seconds))
+            });
+            let Some((kind, seconds)) = parsed else {
+                return err(format!(
+                    "POLIS_JOBS_MATH_STEP_MAX_SECONDS must be kind=seconds pairs (1..=86400) of {}",
+                    MathKind::names()
+                ));
+            };
+            if math_step_max
+                .insert(kind, Duration::from_secs(seconds))
+                .is_some()
+            {
+                return err("POLIS_JOBS_MATH_STEP_MAX_SECONDS names a kind twice");
+            }
+        }
+    }
     let stages: BTreeSet<String> = get("POLIS_JOBS_STAGES")
         .unwrap_or_else(|| worker_class.stages().join(","))
         .split(',')
@@ -229,7 +318,8 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         || stages.iter().any(|s| {
             !worker_class.stages().contains(&s.as_str())
                 && !(GRAPH_STAGES.contains(&s.as_str())
-                    && (worker_class == WorkerClass::Delphi || s == "graph_cluster"))
+                    && (worker_class == WorkerClass::Delphi
+                        || (worker_class == WorkerClass::Large && s == "graph_cluster")))
         })
     {
         return err(format!(
@@ -308,6 +398,8 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
             .map(PathBuf::from),
         worker_class,
         stages,
+        math_kinds,
+        math_step_max,
         embeddings_table,
         input_bundle_dsn,
         embeddings_reuse,
@@ -339,6 +431,14 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
 }
 
 impl Config {
+    /// The longest a math step of this kind may run.
+    pub fn math_step_max(&self, kind: MathKind) -> Duration {
+        self.math_step_max
+            .get(&kind)
+            .copied()
+            .unwrap_or(MATH_STEP_MAX_DEFAULT)
+    }
+
     /// The DSN with any password removed, for logs.
     pub fn redacted_dsn(&self) -> String {
         redact(&self.dsn)
@@ -593,6 +693,128 @@ mod tests {
             assert!(!class.admits_contract(""));
             assert_eq!(WorkerClass::parse(class.name()), Some(class));
         }
+    }
+
+    #[test]
+    fn class_math_compute_is_chosen_only_by_name_and_starts_only_with_its_switch() {
+        // Never a default: the default class stays delphi.
+        assert_eq!(ready(&BASE).worker_class, WorkerClass::Delphi);
+        assert!(ready(&BASE).math_kinds.is_empty());
+        // Named, but the switch is off (unset, "0", "true"): it does not start.
+        for value in [None, Some("0"), Some("true"), Some("")] {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+            pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca"));
+            if let Some(v) = value {
+                pairs.push(("POLIS_JOBS_MATH_WORKER", v));
+            }
+            assert!(matches!(with(&pairs), Ok(Load::Disabled)), "{value:?}");
+        }
+        // Named and switched on.
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+        pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+        pairs.push(("POLIS_JOBS_MATH_KINDS", "math_kmeans, math_pca,math_pca"));
+        let c = ready(&pairs);
+        assert_eq!(c.worker_class, WorkerClass::MathCompute);
+        assert_eq!(c.worker_class.name(), "math_compute");
+        assert_eq!(
+            c.math_kinds.iter().map(|k| k.name()).collect::<Vec<_>>(),
+            vec!["math_pca", "math_kmeans"]
+        );
+        assert_eq!(
+            c.stages.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["math_compute"]
+        );
+        assert!(WorkerClass::MathCompute.admits_contract("polis-queue/5"));
+        assert!(!WorkerClass::MathCompute.admits_contract("polis-queue/3"));
+        // The switch with another class is refused, not ignored.
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+        assert!(with(&pairs).is_err());
+    }
+
+    #[test]
+    fn the_math_kinds_are_a_closed_list_and_only_for_the_math_class() {
+        let math = |kinds: Option<&'static str>| {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+            pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+            if let Some(k) = kinds {
+                pairs.push(("POLIS_JOBS_MATH_KINDS", k));
+            }
+            with(&pairs)
+        };
+        assert!(math(None).is_err(), "the kinds are required");
+        for bad in [
+            "",
+            " , ",
+            "math_foo",
+            "math_pca,PCA",
+            "math_compute",
+            "graph_cluster",
+        ] {
+            assert!(math(Some(bad)).is_err(), "{bad:?}");
+        }
+        let all = "math_pca,math_kmeans,math_repness,routing_weights";
+        match math(Some(all)) {
+            Ok(Load::Ready(c)) => assert_eq!(c.math_kinds.len(), 4),
+            other => panic!("{other:?}"),
+        }
+        // Another class never takes a kind list.
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca"));
+        assert!(with(&pairs).is_err());
+        // Nor does the math class take another class's stage.
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+        pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+        pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca"));
+        for stages in ["graph_cluster", "delphi_full_pipeline", "math_rebuild"] {
+            let mut p = pairs.clone();
+            p.push(("POLIS_JOBS_STAGES", stages));
+            assert!(with(&p).is_err(), "{stages}");
+        }
+    }
+
+    #[test]
+    fn a_math_step_has_a_maximum_per_kind_and_only_the_math_class_names_one() {
+        let math = |max: Option<&'static str>| {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+            pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+            pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca,math_kmeans"));
+            if let Some(m) = max {
+                pairs.push(("POLIS_JOBS_MATH_STEP_MAX_SECONDS", m));
+            }
+            with(&pairs)
+        };
+        let Ok(Load::Ready(c)) = math(None) else {
+            panic!()
+        };
+        assert_eq!(c.math_step_max(MathKind::Pca), MATH_STEP_MAX_DEFAULT);
+        let Ok(Load::Ready(c)) = math(Some("math_pca=2, math_repness=600")) else {
+            panic!()
+        };
+        assert_eq!(c.math_step_max(MathKind::Pca), Duration::from_secs(2));
+        assert_eq!(c.math_step_max(MathKind::Repness), Duration::from_secs(600));
+        assert_eq!(c.math_step_max(MathKind::Kmeans), MATH_STEP_MAX_DEFAULT);
+        for bad in [
+            "math_pca",
+            "math_pca=0",
+            "math_pca=86401",
+            "math_pca=x",
+            "pca=5",
+            "math_pca=5,math_pca=6",
+        ] {
+            assert!(math(Some(bad)).is_err(), "{bad:?}");
+        }
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_MATH_STEP_MAX_SECONDS", "math_pca=5"));
+        assert!(
+            with(&pairs).is_err(),
+            "only the math class names a step maximum"
+        );
     }
 
     #[test]
