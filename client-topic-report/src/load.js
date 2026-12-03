@@ -3,7 +3,7 @@
  * so the tests run in Node. Nothing is sent with a credential: a report is
  * public to whoever has its id.
  *
- * 1. The report, once:
+ * 1. The report, once (again only while the route is too busy to answer):
  *      GET /api/v3/delphi/topicReport?report_id=<id>
  * 2. The stored topic map of the run the report names, once, when a narrative
  *    report is first opened: only for where its comments sit. Without it the
@@ -73,9 +73,21 @@ export function answerToState(status, body) {
   return { text: TEXT.failed };
 }
 
-export async function readReport(fetchFn, reportId) {
+/* The route answers 503 when it is full, which can be just after a deploy, and
+   asks to be asked again in a second. So twice more, each later than the last
+   and not all readers at once; then the page says so. */
+const AGAIN_MS = [1000, 3000];
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+export async function readReport(fetchFn, reportId, wait = pause) {
   if (!reportId) return { text: TEXT.noReport };
-  const answer = await getJson(fetchFn, `${REPORT_PATH}?${new URLSearchParams({ report_id: reportId })}`);
+  const url = `${REPORT_PATH}?${new URLSearchParams({ report_id: reportId })}`;
+  let answer = await getJson(fetchFn, url);
+  for (const ms of AGAIN_MS) {
+    if (!answer || answer.status !== 503) break;
+    await wait(ms * (1 + Math.random()));
+    answer = await getJson(fetchFn, url);
+  }
   return answer ? answerToState(answer.status, answer.body) : { text: TEXT.failed };
 }
 

@@ -8,7 +8,7 @@ import { at, esc, modelName, num, plural, smart } from "./words.js";
 
 export const row = (name, value) => `<div><dt>${name}</dt><dd>${value}</dd></div>`;
 export const code = (x) => `<code>${esc(x)}</code>`;
-const took = (made) => Math.max(1, Math.round((made.finished_at_ms - made.started_at_ms) / 1000));
+export const took = (made) => Math.max(1, Math.round((made.finished_at_ms - made.started_at_ms) / 1000));
 export const seconds = (made) => plural(took(made), "second");
 export const thresholdWords = (report) =>
   `A group-informed consensus score of ${report.rule.consensus} or more out of 1, agreeing or disagreeing, with votes from at least ${+(100 * report.rule.group_share).toFixed(2)}% of every group.`;

@@ -704,7 +704,7 @@ main {
   line-height: 1.15;
   margin: 10px 0 16px;
 }
-.v2 .top h1:focus {
+.v2 .top [tabindex="-1"]:focus {
   outline: none;
 }
 .desc {
@@ -1742,6 +1742,7 @@ p + .tw {
   margin-top: 12px;
 }
 .tw {
+  overflow-wrap: normal;
   overflow-x: auto;
 }
 .tw table {

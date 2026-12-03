@@ -49,6 +49,30 @@ test("every other answer is one plain line", async () => {
   assert.deepEqual(await readReport(answer(200, {}), null), { text: TEXT.noReport });
 });
 
+test("a busy route is asked again, twice, each later than the last, and no other answer is", async () => {
+  const run = async (statuses) => {
+    const waited = [];
+    let asked = 0;
+    const doc = fixture("three-groups.report");
+    const got = await readReport(
+      async () => {
+        const status = statuses[Math.min(asked++, statuses.length - 1)];
+        return { status, json: async () => (status === 200 ? doc : { status: "error", message: "polis_err_topic_report_busy" }) };
+      },
+      "r2abc",
+      async (ms) => waited.push(ms),
+    );
+    return { got, asked, waited };
+  };
+  const recovered = await run([503, 200]);
+  assert.ok(recovered.got.doc && recovered.asked === 2);
+  const busy = await run([503]);
+  assert.deepEqual(busy.got, { text: TEXT.busy });
+  assert.equal(busy.asked, 3);
+  assert.ok(busy.waited[0] >= 1000 && busy.waited[0] < 2000 && busy.waited[1] >= 3000 && busy.waited[1] < 6000, String(busy.waited));
+  for (const status of [200, 404, 422, 500]) assert.equal((await run([status])).asked, 1);
+});
+
 test("with the route switched off (Node's own 404, not JSON) there is no report yet", async () => {
   const node404 = async () => ({
     status: 404,

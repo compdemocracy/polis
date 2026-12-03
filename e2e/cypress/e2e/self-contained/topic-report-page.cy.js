@@ -151,7 +151,12 @@ describe('Topic report page', () => {
     cy.focused().should('have.class', 'sr-h')
     cy.go('back')
     cy.location('hash').should('equal', '')
-    cy.get('#statements').should('exist')
+    // The same from topic by topic: a link to a section shows it, and Back is the order again.
+    cy.contains('[data-order]', 'Topic by topic').click()
+    cy.window().then((win) => win.history.pushState(null, '', '#statements'))
+    cy.go('back')
+    cy.get('.tps').should('be.visible')
+    cy.get('[data-order="topic"]').should('have.attr', 'aria-pressed', 'true')
     expectQuiet()
   })
 
@@ -165,6 +170,6 @@ describe('Topic report page', () => {
     answerWith({ statusCode: 503, headers: { 'Retry-After': '1' }, body: { status: 'error', message: 'polis_err_topic_report_busy' } })
     cy.visit(PAGE)
     cy.contains('[role=status]', 'Too many requests for the topic report just now.', { timeout: 20000 })
-    cy.then(() => expect(asked, 'asked once, never again').to.have.length(1))
+    cy.then(() => expect(asked, 'asked three times in all, then no more').to.have.length(3))
   })
 })

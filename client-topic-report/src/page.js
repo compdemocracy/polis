@@ -145,6 +145,8 @@ function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expan
     fillPlaces(body);
   }
 }
+const orderInAddress = () => (new URLSearchParams(location.search).get("order") === "topic" && report.statements.length ? "topic" : "first");
+
 /* Goes to what the address's # names: a topic, opened, or a section. */
 function goToHash(behavior) {
   const id = location.hash.slice(1);
@@ -152,7 +154,11 @@ function goToHash(behavior) {
   if (!el || !root.contains(el)) return;
   if (el.closest('[data-view="first"]')) showView("first");
   el.scrollIntoView({ behavior });
-  if (!el.matches(".sr")) return;
+  if (!el.matches(".sr")) {
+    el.setAttribute("tabindex", "-1"); // the keyboard goes on from here
+    el.focus({ preventScroll: true });
+    return;
+  }
   openRow(el, true);
   el.scrollIntoView({ behavior });
   el.querySelector(".sr-h").focus({ preventScroll: true });
@@ -200,7 +206,7 @@ function showView(view) {
   }
   all("[data-view]").forEach((v) => (v.hidden = v.dataset.view !== view));
   if (view === "topic") watch(second);
-  press(all("[data-order]"), document.querySelector(`[data-order="${view}"]`));
+  press(all("[data-order]"), document.querySelector(`[data-order="${view}"]`)); // none when there is no statement
 }
 
 /* Share: the address of the statement's own page, through the phone's own share or onto the clipboard. */
@@ -280,7 +286,10 @@ function listen() {
       }
     }
   });
-  window.addEventListener("popstate", () => goToHash("instant"));
+  window.addEventListener("popstate", () => {
+    showView(orderInAddress());
+    goToHash("instant");
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeComment();
   });
@@ -321,7 +330,7 @@ function draw() {
   listen();
   watch(root);
   if (address.view === "report") {
-    if (new URLSearchParams(location.search).get("order") === "topic" && report.statements.length) showView("topic");
+    showView(orderInAddress());
     goToHash("instant");
   }
   root.dataset.state = "report";
