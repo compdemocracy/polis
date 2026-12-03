@@ -95,7 +95,7 @@ use super::store::{self, Admit, AdmitRequest, ChainEnd, ChainKey, ChainState, Re
 use crate::math::canonical::canonical_json;
 use crate::math::capture::{self, CAPTURE_SCHEMA, Capture, CaptureError};
 use crate::math::votes::first_appearance_order;
-use crate::math::{described, of_the_document, of_the_server, sha256_hex, sql_state};
+use crate::math::{TIMED_OUT, described, of_the_database, of_the_document, sha256_hex, sql_state};
 use anyhow::{Result, anyhow, bail, ensure};
 use polis_pca_kmeans::state::read_pca;
 use polis_pca_kmeans::votes::StorageConvention;
@@ -318,6 +318,13 @@ pub struct Refused {
     pub root_job_id: Uuid,
 }
 
+impl Refused {
+    /// Whether the statement that read it ran out of its time.
+    pub fn timed_out(&self) -> bool {
+        self.source_id.ends_with(&format!(";unread:{TIMED_OUT}"))
+    }
+}
+
 /// What acting on one due chain did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -346,9 +353,10 @@ pub struct PassReport {
     /// Conversations the due query could not read, and chains whose action
     /// failed; the next pass reads them again.
     pub failed: Vec<(MathKind, i32, String)>,
-    /// The database's own failure (a lost connection, a shutdown, too many
-    /// connections), by its SQLSTATE: the pass ended there. It refuses no
-    /// update; the loop waits before it asks again.
+    /// The database's own failure (a statement that ran out of its time, a
+    /// lost connection, a shutdown, too many connections), by its SQLSTATE:
+    /// the pass ended there, or went on over a due query that was read one
+    /// conversation at a time. The loop waits longer before it asks again.
     pub database: Option<String>,
 }
 
@@ -383,33 +391,51 @@ pub fn pass(db: &mut Client, settings: &MathSettings) -> Result<PassReport> {
     pass_paced(db, settings, &mut Pace::none())
 }
 
-/// `pass`, waiting after the due query and after each chain acted on as
-/// `pace` says, with no transaction open; it ends early when the wait says to
-/// stop. What is left is due again at the next due query.
+/// `pass`, waiting after each piece of database work (the due query, each
+/// chain acted on, whether it succeeded or not) as `pace` says, with no
+/// transaction open. It ends early when the wait says to stop, and once it has
+/// used its database time (`Pace::pass_is_over`); what is left is due again at
+/// the next due query. What fails is set aside for a while, so that the next
+/// passes get past it.
 pub fn pass_paced(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> Result<PassReport> {
-    let started = Instant::now();
-    let read = due::due(db, settings)?;
+    pace.begin_pass();
+    let read = due::due_paced(db, settings, pace)?;
     let mut report = PassReport {
         acted: vec![],
         failed: read.failed,
-        database: None,
+        database: read.slow,
     };
-    if !pace.after(started.elapsed()) {
-        return Ok(report);
-    }
     for d in read.due {
+        if pace.pass_is_over() {
+            break;
+        }
+        let about = due::about(d.view.kind, d.view.zid);
         let started = Instant::now();
-        match act(db, settings, &d) {
-            Ok(acted) => report.acted.push(acted),
-            Err(e) => match of_the_server(&e) {
-                Some(why) => {
-                    report.database = Some(why);
+        let acted = act(db, settings, &d);
+        let go_on = pace.after(started.elapsed());
+        match acted {
+            Ok(acted) => {
+                pace.is_well(&about);
+                let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
+                report.acted.push(acted);
+                if slow {
+                    // Refused as any other, and not tried again; but the next
+                    // document would most likely run out of its time too.
+                    report.database = Some(format!("SQLSTATE {TIMED_OUT}"));
                     break;
                 }
-                None => report.failed.push((d.view.kind, d.view.zid, described(&e))),
-            },
+            }
+            Err(e) => {
+                let why = described(&e);
+                pace.set_aside(about, why.clone());
+                if let Some(theirs) = of_the_database(&e) {
+                    report.database = Some(theirs);
+                    break;
+                }
+                report.failed.push((d.view.kind, d.view.zid, why));
+            }
         }
-        if !pace.after(started.elapsed()) {
+        if !go_on {
             break;
         }
     }

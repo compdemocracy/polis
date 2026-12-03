@@ -31,6 +31,7 @@ use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::JobContext;
 use polis_queue_adapter::jobs::math::{self, AfterCommit, Program, Said, Steps, Worker, line};
 use polis_queue_adapter::jobs::transport::Connector;
+use polis_queue_adapter::math::named;
 use polis_routing_draw::chain::{ChainKey, NOTIFY_CHANNEL, Notice};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,9 +129,9 @@ pub fn notify(counts: Arc<Notices>) -> AfterCommit {
             Err(e) => {
                 let n = more(&counts.failed);
                 line(&format!(
-                    "job {} notice not sent ({n} since start): {:#}",
+                    "job {} notice not sent ({n} since start): {}",
                     job.job_id,
-                    anyhow::Error::from(e)
+                    named(&e)
                 ));
             }
         }
@@ -193,28 +194,14 @@ impl Program for Routing {
     }
 
     fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()> {
-        let report = admission::pass_paced(worker.db()?, &mut self.pool, &self.settings, pace)?;
+        let report = admission::pass_paced(worker.db()?, &mut self.pool, &self.settings, pace);
+        // What failed, also when the pass itself did.
+        for (about, e) in self.said.new_ones(pace.failing()) {
+            line(&format!("admission of {about} failed this pass: {e}"));
+        }
+        let report = report?;
         for text in lines(&report) {
             line(&text);
-        }
-        // A chain is named by its conversation and its key: one conversation
-        // has a chain per rule. A failure that lasts is said once.
-        let failed = report
-            .failed
-            .into_iter()
-            .map(|(zid, key, e)| {
-                (
-                    format!(
-                        "{} for conversation {zid} (chain key {})",
-                        KIND.name(),
-                        key.as_str()
-                    ),
-                    e,
-                )
-            })
-            .collect();
-        for (about, e) in self.said.new_ones(failed) {
-            line(&format!("admission of {about} failed this pass: {e}"));
         }
         if let Some(why) = report.database {
             bail!("the database: {why}");

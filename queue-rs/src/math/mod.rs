@@ -27,6 +27,7 @@ pub mod capture;
 pub mod compare;
 pub mod votes;
 
+use crate::jobs::rpc::DbError;
 use postgres::{Client, IsolationLevel, Transaction};
 use std::time::Duration;
 
@@ -70,6 +71,9 @@ pub fn named(e: &postgres::Error) -> String {
     }
 }
 
+/// The SQLSTATE of a statement that ran out of its time.
+pub const TIMED_OUT: &str = "57014";
+
 /// Whether an error of a statement that reads one stored document belongs to
 /// that document: the same statement over the same bytes would fail again.
 /// - `57014`: the statement timeout;
@@ -78,8 +82,18 @@ pub fn named(e: &postgres::Error) -> String {
 /// - class `XX`: the stored bytes cannot be fetched.
 pub fn of_the_document(e: &postgres::Error) -> bool {
     sql_state(e).is_some_and(|c| {
-        c == "57014" || c.starts_with("22") || c.starts_with("54") || c.starts_with("XX")
+        c == TIMED_OUT || c.starts_with("22") || c.starts_with("54") || c.starts_with("XX")
     })
+}
+
+/// The SQLSTATEs of `of_the_server`.
+fn state_of_the_server(c: &str) -> bool {
+    c.starts_with("08")
+        || c.starts_with("53")
+        || (c.starts_with("57") && c != TIMED_OUT)
+        || c.starts_with("58")
+        || c == "25006"
+        || c == "55P03"
 }
 
 /// The server's or the connection's failure in an error, by its SQLSTATE or
@@ -91,14 +105,7 @@ pub fn of_the_server(e: &anyhow::Error) -> Option<String> {
         .chain()
         .find_map(|c| c.downcast_ref::<postgres::Error>())?;
     let theirs = match sql_state(e) {
-        Some(c) => {
-            c.starts_with("08")
-                || c.starts_with("53")
-                || (c.starts_with("57") && c != "57014")
-                || c.starts_with("58")
-                || c == "25006"
-                || c == "55P03"
-        }
+        Some(c) => state_of_the_server(c),
         // The connection failed, or could not be made. A value that could not
         // be read is about the row.
         None => {
@@ -110,6 +117,23 @@ pub fn of_the_server(e: &anyhow::Error) -> Option<String> {
     theirs.then(|| named(e))
 }
 
+/// The database's failure in an error: the server's or the connection's
+/// (`of_the_server`), or a statement that ran out of its time (`57014`), by
+/// SQLSTATE. A pass that meets one ends, and the loop waits longer each time:
+/// the next statement would most likely meet it too, and cost the same. A
+/// queue call's error (`rpc::DbError`) counts as a statement's. None for any
+/// other error.
+pub fn of_the_database(e: &anyhow::Error) -> Option<String> {
+    of_the_server(e).or_else(|| {
+        let state = e.chain().find_map(|c| {
+            c.downcast_ref::<postgres::Error>()
+                .and_then(sql_state)
+                .or_else(|| c.downcast_ref::<DbError>()?.sqlstate.as_deref())
+        })?;
+        (state == TIMED_OUT || state_of_the_server(state)).then(|| format!("SQLSTATE {state}"))
+    })
+}
+
 /// An error for the log: its own words down to the database's, and the
 /// database's by SQLSTATE only (`named`).
 pub fn described(e: &anyhow::Error) -> String {
@@ -117,6 +141,16 @@ pub fn described(e: &anyhow::Error) -> String {
     for cause in e.chain() {
         if let Some(db) = cause.downcast_ref::<postgres::Error>() {
             words.push(named(db));
+            break;
+        }
+        // A queue call's: its functions raise their own words (P0001).
+        if let Some(DbError {
+            sqlstate: Some(state),
+            ..
+        }) = cause.downcast_ref::<DbError>()
+            && state != "P0001"
+        {
+            words.push(format!("SQLSTATE {state}"));
             break;
         }
         words.push(cause.to_string());

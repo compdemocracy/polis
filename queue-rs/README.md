@@ -183,7 +183,10 @@ thread ends with it). It is light on the database it shares with the votes
 (`src/jobs/math/pace.rs`): after each piece of its work there it waits
 `POLIS_JOBS_DATABASE_PACE` times as long as that took (default 3: at most a
 quarter of one CPU on average), with nothing due it asks every 30 s, and while
-the database fails it waits longer each time, up to 5 minutes. It finishes in ONE transaction on its own connection: the
+the database fails (a statement that runs out of its time included) the pass
+ends there and it waits longer each time, up to 5 minutes. One pass begins
+nothing more after 30 s of database time, and a conversation that fails is set
+aside for a while so that the others go on. It finishes in ONE transaction on its own connection: the
 `math_job_results` row, the manifest line the queue's finish reads (an empty
 `outputs` list), then `pq_finalize`, committed only when it answers
 `succeeded`, so an attempt that lost its lease writes nothing; a finish the

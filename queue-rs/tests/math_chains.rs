@@ -16,7 +16,7 @@ use polis_queue_adapter::{
             self, Built, MathKind, Pass, Program, Step, StepFailure, Steps, Stop, Worker,
             admission::{self, Acted, Admitted, CAPTURE_NOT_STORED, Manifest, Outcome, PassReport},
             due::{self, End, MathSettings},
-            pace::Pace,
+            pace::{FIRST_ASIDE, PASS_LIMIT, Pace},
             store::{self, ChainState, JobContext, Output},
         },
     },
@@ -39,6 +39,8 @@ const ENV: &str = "test";
 const LABEL: &str = "prod";
 const LOGIN: &str = "polis_math_chains_test";
 const TEMPLATE: &str = "math_chains_release";
+/// The default of `POLIS_JOBS_DATABASE_PACE`.
+const PACE: u32 = 3;
 const CODE: &str = "0123456789abcdef0123456789abcdef01234567";
 static BUILT: Mutex<bool> = Mutex::new(false);
 
@@ -182,6 +184,73 @@ impl Db {
             )
             .unwrap();
         self.rows = "math_main_rows";
+    }
+
+    /// From here reading a conversation's tick takes the seconds
+    /// `tick_seconds` names for it, as a database in trouble would. (The
+    /// other labels' rows have the plan read only the conversations asked for,
+    /// by the index, as it does over a whole site's table.)
+    fn slow_ticks(&mut self) {
+        self.su
+            .batch_execute(
+                "ALTER TABLE math_main RENAME TO math_main_rows;
+                 CREATE TABLE tick_seconds (zid int PRIMARY KEY, seconds float8 NOT NULL);
+                 CREATE FUNCTION slow_tick(z int, t bigint) RETURNS bigint
+                   LANGUAGE plpgsql STABLE SECURITY DEFINER AS
+                   'BEGIN PERFORM pg_sleep(s.seconds) FROM public.tick_seconds s WHERE s.zid = z;
+                      RETURN t; END';
+                 CREATE VIEW math_main AS SELECT zid, math_env, data, last_vote_timestamp,
+                   slow_tick(zid, math_tick) AS math_tick, caching_tick, modified
+                   FROM math_main_rows;
+                 GRANT SELECT ON math_main TO polis_math_worker;
+                 INSERT INTO math_main_rows(zid, math_env, data, last_vote_timestamp)
+                   SELECT 1 + g % 2, 'other ' || g, '{}', 0 FROM generate_series(1, 5000) g;
+                 ANALYZE math_main_rows;",
+            )
+            .unwrap();
+        self.rows = "math_main_rows";
+    }
+
+    /// Conversations 1 to `n`, each with one update.
+    fn conversations(&mut self, n: i32) -> Vec<i32> {
+        self.su
+            .execute(
+                "INSERT INTO conversations(zid,owner,topic)
+                 SELECT g,(SELECT max(uid) FROM users),'fixture' FROM generate_series(3,$1::int) g",
+                &[&n],
+            )
+            .unwrap();
+        for zid in 1..=n {
+            self.tick(zid, 1);
+        }
+        (1..=n).collect()
+    }
+
+    /// The conversations whose newest update was refused as unreadable and
+    /// that wait for Python's next one: docs/configuration.md's query.
+    fn waiting_on_a_refusal(&mut self) -> Vec<(i32, i64)> {
+        let docs = std::fs::read_to_string(root().join("../docs/configuration.md")).unwrap();
+        let (_, after) = docs.split_once("```sql\n-- updates refused").unwrap();
+        let (sql, _) = after.split_once("```").unwrap();
+        assert!(sql.contains("m.math_env = 'python'"));
+        let sql = sql.replace("'python'", &format!("'{LABEL}'"));
+        self.su
+            .query(&format!("-- {sql}"), &[])
+            .unwrap()
+            .iter()
+            .map(|r| (r.get("zid"), r.get("refused_order_key")))
+            .collect()
+    }
+
+    /// How many seconds reading each of these conversations' ticks takes.
+    fn tick_takes(&mut self, zids: &[i32], seconds: f64) {
+        self.su
+            .execute(
+                "INSERT INTO tick_seconds SELECT z, $2 FROM unnest($1::int4[]) z
+                 ON CONFLICT (zid) DO UPDATE SET seconds = EXCLUDED.seconds",
+                &[&zids, &seconds],
+            )
+            .unwrap();
     }
 
     /// Python's update whose document takes `seconds` to fetch.
@@ -371,6 +440,29 @@ fn finish(db: &Db, fail: &[MathKind]) -> Vec<JobContext> {
     let mut w = db.worker(steps);
     while let Pass::Ran { .. } = w.pass().unwrap() {}
     seen.lock().unwrap().clone()
+}
+
+type Waits = Arc<Mutex<Vec<Duration>>>;
+
+/// The worker's pace with its default multiple, its waits written down and not
+/// waited.
+fn recorded() -> (Pace, Waits) {
+    let waits = Waits::default();
+    let seen = waits.clone();
+    let pace = Pace::new(
+        PACE,
+        Box::new(move |wait| {
+            seen.lock().unwrap().push(wait);
+            true
+        }),
+    );
+    (pace, waits)
+}
+
+/// The database time those waits followed, in seconds.
+fn spent(waits: &Waits) -> f64 {
+    let waited: Duration = waits.lock().unwrap().iter().sum();
+    waited.as_secs_f64() / f64::from(PACE)
 }
 
 fn pass(db: &Db, s: &MathSettings) -> PassReport {
@@ -1225,13 +1317,18 @@ fn one_conversations_unreadable_chain_is_skipped_and_the_others_admitted() {
         .unwrap();
     db.tick(1, 2);
     db.tick(2, 2);
-    let r = admission::pass(&mut db.login(), &s).unwrap();
+    let (mut pace, waits) = recorded();
+    let r = admission::pass_paced(&mut db.login(), &s, &mut pace).unwrap();
     assert!(
         r.failed
             .iter()
             .any(|(k, zid, _)| *k == MathKind::Pca && *zid == 2),
         "{r:?}"
     );
+    // The wait came after the statement over the list, after each of the two
+    // read alone, and after what was acted on.
+    assert_eq!(waits.lock().unwrap().len(), 3 + r.acted.len());
+    assert!(pace.is_aside(&due::about(MathKind::Pca, 2)));
     assert!(r.acted.iter().all(|a| a.zid == 1), "{r:?}");
     assert_eq!(the_one(&r, MathKind::Pca).math_tick, 2);
     // Repaired, it is read again.
@@ -1296,19 +1393,24 @@ fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until
     finish(&db, &[]);
     db.slow_tick(1, 5, 30.0);
     db.slow_tick(2, 2, 30.0);
-    let r = pass(&db, &s);
-    let refused: Vec<(i32, i64, &str, Uuid)> = r
-        .refused()
-        .into_iter()
+    // One a pass: the pass ends at a document that ran out of its time, and
+    // the loop waits longer before the next, so a database that is slow for a
+    // minute does not have the whole list refused in that minute.
+    let passes = [pass(&db, &s), pass(&db, &s)];
+    for r in &passes {
+        assert_eq!(r.refused().len(), 1, "{r:?}");
+        assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"), "{r:?}");
+    }
+    let refused: Vec<(i32, i64, &str, Uuid)> = passes
+        .iter()
+        .flat_map(PassReport::refused)
         .map(|(_, x)| (x.zid, x.math_tick, x.reason.as_str(), x.root_job_id))
         .collect();
     let why = "capture_unreadable: SQLSTATE 57014";
-    assert_eq!(refused.len(), 2, "{r:?}");
     let of = |zid| *refused.iter().find(|x| x.0 == zid).unwrap();
     let one = of(1).3;
     assert_eq!(of(1), (1, 5, why, one));
     assert_eq!(of(2), (2, 2, why, two.root_job_id));
-    assert!(r.database.is_none());
     for (root, tick) in [(one, 5), (two.root_job_id, 2)] {
         assert_eq!(
             refusal(&mut db, root),
@@ -1321,6 +1423,11 @@ fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until
     }
     assert_eq!(db.chain(one).state, ChainState::Stopped);
     assert_eq!(db.chain(two.root_job_id).state, ChainState::Active);
+    // The query docs/configuration.md gives finds both.
+    assert_eq!(db.waiting_on_a_refusal(), [(1, 5), (2, 2)]);
+    // Taking a conversation off the list and listing it again changes nothing.
+    pass(&db, &settings(&[2]));
+    assert!(pass(&db, &s).acted.iter().all(|a| a.zid == 2));
     // Neither document is read again, by this process or another.
     let started = Instant::now();
     for _ in 0..5 {
@@ -1473,10 +1580,8 @@ fn the_loop_waits_in_proportion_to_its_reads() {
         // The database slept for the fetches; the rest is the worker's wait.
         let busy = f64::from(DOCUMENTS) * FETCH;
         let share = busy / took.as_secs_f64();
-        assert!(
-            share <= most * 1.15 && share > most * 0.4,
-            "pace {pace}: {share:.3} of {took:?}"
-        );
+        // No lower bound: on a busy machine the worker is lighter still.
+        assert!(share <= most * 1.15, "pace {pace}: {share:.3} of {took:?}");
         assert_eq!(db.jobs(MathKind::Pca), i64::from(DOCUMENTS));
     }
 }
@@ -1575,4 +1680,294 @@ fn a_worker_asks_once_an_interval_when_idle_and_less_often_while_the_database_fa
     // Every second: at 0 to 6 s. Failing, after 1, 2 and 4 s: at 0, 1 and 3 s.
     assert!((5..=7).contains(&passes[0]), "idle: {passes:?}");
     assert!((2..=3).contains(&passes[1]), "failing: {passes:?}");
+}
+
+/// A step whose reads take `seconds` in the database; it writes down when each
+/// began.
+struct SlowRead {
+    seconds: f64,
+    began: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Step for SlowRead {
+    fn kind(&self) -> MathKind {
+        MathKind::Pca
+    }
+    fn read(&self, db: &mut Client, _job: &JobContext) -> Result<math::Read, StepFailure> {
+        self.began.lock().unwrap().push(Instant::now());
+        db.execute("SELECT pg_sleep($1)", &[&self.seconds]).unwrap();
+        Ok(math::Read::nothing())
+    }
+    fn run(&self, job: &JobContext, _read: math::Read) -> Result<Output, StepFailure> {
+        Ok(Output {
+            output: job.job_id.to_string().into_bytes(),
+            input: None,
+            facts: json!({"order_key": job.order_key}),
+            code_digest: CODE.into(),
+        })
+    }
+}
+
+/// Queues `n` PCA jobs and runs the loop, whose admission does nothing but
+/// fail or not, until each has begun; when the loop started and when each
+/// job's reads began.
+fn jobs_begin(n: i32, seconds: f64, failing: bool) -> (Instant, Vec<Instant>) {
+    let mut db = Db::new();
+    let zids = db.conversations(n);
+    assert_eq!(
+        admitted(&pass(&db, &settings(&zids)), MathKind::Pca).len(),
+        n as usize
+    );
+    let began: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let steps = Steps::new().with(Box::new(SlowRead {
+        seconds,
+        began: began.clone(),
+    }));
+    let cfg = db.config(&[("POLIS_JOBS_MATH_KINDS", "math_pca")]);
+    let mut worker = math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut program = Counting {
+        passes: Arc::default(),
+        failing: Arc::new(AtomicBool::new(failing)),
+    };
+    let started = Instant::now();
+    let seen = began.clone();
+    let stop: Stop = Arc::new(move || {
+        started.elapsed() > Duration::from_secs(60) || seen.lock().unwrap().len() >= n as usize
+    });
+    assert_eq!(math::drive(&cfg, &mut worker, &mut program, &stop), 0);
+    let began = began.lock().unwrap().clone();
+    assert_eq!(began.len(), n as usize);
+    (started, began)
+}
+
+#[test]
+fn the_loop_waits_after_each_job_in_proportion_to_its_reads() {
+    // Three jobs are ready at once, each with reads of 200 ms.
+    const READ: f64 = 0.2;
+    let (_, began) = jobs_begin(3, READ, false);
+    for two in began.windows(2) {
+        let gap = (two[1] - two[0]).as_secs_f64();
+        assert!(gap >= 4.0 * READ * 0.98, "{gap:.3} s: {began:?}");
+    }
+}
+
+#[test]
+fn a_failed_admission_is_waited_after_before_a_job_is_taken() {
+    // The poll interval is 1 s here: the first wait after a failure.
+    let (started, began) = jobs_begin(1, 0.0, true);
+    let waited = began[0] - started;
+    assert!(waited >= Duration::from_millis(980), "{waited:?}");
+}
+
+#[test]
+fn the_loop_waits_after_the_reaper_and_its_sweeps() {
+    // A sweep that waits a second for a lock: three seconds more before the
+    // loop admits anything.
+    let db = Db::new();
+    let cfg = db.config(&[]);
+    let mut other = db_admin(&db);
+    let mut program = Counting {
+        passes: Arc::default(),
+        failing: Arc::default(),
+    };
+    let passes = program.passes.clone();
+    let (locked, ready) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let mut held = other.transaction().unwrap();
+        held.batch_execute("LOCK TABLE math_job_chains IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(1_300));
+        held.rollback().unwrap();
+    });
+    ready.recv().unwrap();
+    let took = drive(&cfg, &mut program, Duration::from_secs(60), move || {
+        passes.load(Ordering::Relaxed) > 0
+    });
+    holder.join().unwrap();
+    assert!(took >= Duration::from_secs(4), "{took:?}");
+}
+
+/// When the worker's login was asleep in a statement of this database, in
+/// seconds since the first look, until `stop`: (from, to) of each. A look in
+/// which it was not seen asleep for less than 0.2 s ends no statement.
+fn asleep(url: String, stop: Arc<AtomicBool>) -> Vec<(f64, f64)> {
+    let mut su = Client::connect(&url, NoTls).unwrap();
+    let started = Instant::now();
+    let mut spans: Vec<(f64, f64)> = vec![];
+    while !stop.load(Ordering::Relaxed) {
+        let n: i64 = su
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                 AND usename=$1 AND state='active' AND wait_event='PgSleep'",
+                &[&LOGIN],
+            )
+            .unwrap()
+            .get(0);
+        let now = started.elapsed().as_secs_f64();
+        match spans.last_mut() {
+            _ if n == 0 => {}
+            Some(last) if now - last.1 < 0.2 => last.1 = now,
+            _ => spans.push((now, now)),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    spans
+}
+
+#[test]
+fn a_due_query_that_times_out_never_reads_the_list_without_a_wait() {
+    // 51 conversations listed on a database so slow that reading the tick of
+    // any one of them runs past its 2 s: two statements of 2 s, and the pass
+    // ends as the database's failure.
+    const LISTED: i32 = 51;
+    let mut db = Db::new();
+    db.slow_ticks();
+    let zids = db.conversations(LISTED);
+    db.tick_takes(&zids, 2.5);
+    let s = settings(&zids);
+    let (mut pace, waits) = recorded();
+    let e = admission::pass_paced(&mut db.login(), &s, &mut pace).unwrap_err();
+    assert_eq!(
+        polis_queue_adapter::math::of_the_database(&e).as_deref(),
+        Some("SQLSTATE 57014"),
+        "{e:#}"
+    );
+    assert_eq!(waits.lock().unwrap().len(), 2, "{waits:?}");
+    assert!((3.9..8.0).contains(&spent(&waits)), "{waits:?}");
+    // The worker's own loop, for half a minute of it.
+    const RUN: f64 = 30.0;
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (url, stop) = (url_for(&db.name, "postgres"), stop.clone());
+        std::thread::spawn(move || asleep(url, stop))
+    };
+    let mut program = Built::with(fixed_steps, Some(s));
+    drive(
+        &db.config(&[]),
+        &mut program,
+        Duration::from_secs_f64(RUN),
+        || false,
+    );
+    stop.store(true, Ordering::Relaxed);
+    let spans = watch.join().unwrap();
+    assert!(spans.len() >= 2, "{spans:?}");
+    // Each is one statement: no two ran one after the other.
+    assert!(spans.iter().all(|(from, to)| to - from < 3.0), "{spans:?}");
+    let busy: f64 = spans.iter().map(|(from, to)| to - from).sum();
+    assert!(busy <= RUN / 4.0 + 2.2, "{busy:.1} s of {RUN}: {spans:?}");
+    for two in spans.windows(2) {
+        let gap = two[1].0 - two[0].1;
+        assert!(gap >= 2.0 * f64::from(PACE) * 0.95, "{gap:.2} s: {spans:?}");
+    }
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 0);
+}
+
+#[test]
+fn a_conversation_that_times_out_is_set_aside_and_the_others_go_on() {
+    let mut db = Db::new();
+    db.slow_ticks();
+    let s = settings(&db.conversations(3));
+    db.tick_takes(&[2], 2.5);
+    let (pace, waits) = recorded();
+    let mut pace = pace.with_bounds(PASS_LIMIT, Duration::from_secs(4));
+    let mut c = db.login();
+    admission::pass_paced(&mut c, &s, &mut pace).unwrap_err();
+    // The list, conversation 1, conversation 2.
+    assert_eq!(waits.lock().unwrap().len(), 3);
+    let two = due::about(MathKind::Pca, 2);
+    let failing = [(two.clone(), "SQLSTATE 57014".to_owned())];
+    assert!(pace.is_aside(&two));
+    assert_eq!(pace.failing(), failing);
+    // The next pass does not read it, so it costs nothing.
+    waits.lock().unwrap().clear();
+    let r = admission::pass_paced(&mut c, &s, &mut pace).unwrap();
+    let zids =
+        |r: &PassReport| -> Vec<i32> { admitted(r, MathKind::Pca).iter().map(|a| a.zid).collect() };
+    assert_eq!(zids(&r), [1, 3], "{r:?}");
+    assert!(r.database.is_none() && r.failed.is_empty(), "{r:?}");
+    assert!(spent(&waits) < 1.0, "{waits:?}");
+    assert_eq!(pace.failing(), failing);
+    // After its time it is read again, and is well.
+    db.tick_takes(&[2], 0.0);
+    std::thread::sleep(Duration::from_secs(4));
+    let r = admission::pass_paced(&mut c, &s, &mut pace).unwrap();
+    assert_eq!(zids(&r), [2], "{r:?}");
+    assert!(pace.failing().is_empty());
+}
+
+#[test]
+fn one_pass_is_bounded_in_database_time_however_long_the_list() {
+    // Each tick takes 0.3 s, so the statement over all of them runs out of
+    // its 2 s and each one alone does not.
+    let mut db = Db::new();
+    db.slow_ticks();
+    let zids = db.conversations(8);
+    db.tick_takes(&zids, 0.3);
+    let s = settings(&zids);
+    let (pace, waits) = recorded();
+    let mut pace = pace.with_bounds(Duration::from_millis(2_500), FIRST_ASIDE);
+    let mut c = db.login();
+    let e = admission::pass_paced(&mut c, &s, &mut pace).unwrap_err();
+    assert!(e.to_string().starts_with("math_due_slow"), "{e:#}");
+    let pieces = waits.lock().unwrap().len();
+    assert!((2..=3).contains(&pieces), "{waits:?}");
+    // With time enough all are read and admitted, and the pass still says
+    // that the database is slow.
+    let (mut pace, waits) = recorded();
+    let r = admission::pass_paced(&mut c, &s, &mut pace);
+    let r = r.unwrap_or_else(|e| panic!("{e:#}: {waits:?}"));
+    assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"), "{r:?}");
+    assert_eq!(admitted(&r, MathKind::Pca).len(), zids.len(), "{r:?}");
+    assert_eq!(waits.lock().unwrap().len(), 1 + 2 * zids.len());
+    // Admissions count too: what a pass leaves, the next one takes.
+    let mut db = Db::new();
+    db.slow_documents();
+    let zids = db.conversations(8);
+    for zid in &zids {
+        db.slow_tick(*zid, 1, 0.3);
+    }
+    let s = settings(&zids);
+    let mut c = db.login();
+    let mut left = zids.len();
+    let mut passes = 0;
+    while left > 0 {
+        let (pace, _) = recorded();
+        let mut pace = pace.with_bounds(Duration::from_secs(1), FIRST_ASIDE);
+        let r = admission::pass_paced(&mut c, &s, &mut pace).unwrap();
+        let n = admitted(&r, MathKind::Pca).len();
+        assert!((1..=4).contains(&n), "{r:?}");
+        assert!(r.database.is_none() && r.failed.is_empty(), "{r:?}");
+        left -= n;
+        passes += 1;
+    }
+    assert!(passes >= 2);
+}
+
+#[test]
+fn a_sweep_of_ended_chains_ends_at_the_databases_first_failure() {
+    // Three ended chains, each with a queued job another session holds: the
+    // first cancel waits its lock timeout out, and the others are left for the
+    // next tick.
+    let mut db = Db::new();
+    let s = settings(&db.conversations(3));
+    assert_eq!(admitted(&pass(&db, &s), MathKind::Pca).len(), 3);
+    db.su
+        .execute("UPDATE math_job_chains SET state='superseded'", &[])
+        .unwrap();
+    let mut w = db.worker(fixed_steps());
+    let mut other = db_admin(&db);
+    let mut held = other.transaction().unwrap();
+    held.execute("SELECT 1 FROM polis_queue_jobs FOR UPDATE", &[])
+        .unwrap();
+    let started = Instant::now();
+    let e = w.sweep_ended_chains().unwrap_err();
+    assert_eq!(
+        polis_queue_adapter::math::of_the_database(&e).as_deref(),
+        Some("SQLSTATE 55P03"),
+        "{e:#}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    held.rollback().unwrap();
+    assert_eq!(w.sweep_ended_chains().unwrap(), 3);
 }

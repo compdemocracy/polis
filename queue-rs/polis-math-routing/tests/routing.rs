@@ -13,13 +13,15 @@ use polis_math_routing::{
     admission::{self, Outcome, PassReport},
     capture::{ROUTING_CAPTURE_SQL, RoutingCapture},
     due::{self, End, Start},
+    program::Routing,
     read_pool::{ReadPool, Session},
     settings::RoutingSettings,
 };
 use polis_queue_adapter::jobs::{
     config::{self, Load},
     math::{
-        self, MathKind, Pass, Step, StepFailure, Steps,
+        self, MathKind, Pass, Step, StepFailure, Steps, Stop,
+        pace::{FIRST_ASIDE, Pace},
         store::{self, ChainState, JobContext, Output},
     },
 };
@@ -30,7 +32,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{Arc, Barrier, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -147,7 +149,12 @@ impl Db {
     }
 
     /// The math worker mode, running routing weights jobs with `step`.
-    fn worker(&self, step: Fixed) -> math::Worker {
+    fn worker(&self, step: impl Step + 'static) -> math::Worker {
+        let steps = Steps::new().with(Box::new(step));
+        math::start(&self.config(), steps).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    fn config(&self) -> config::Config {
         let m: HashMap<String, String> = [
             ("POLIS_JOBS_ENABLED", "1".to_owned()),
             ("QUEUE_DATABASE_URL", url_for(&self.name, LOGIN)),
@@ -163,11 +170,45 @@ impl Db {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
-        let cfg = match config::load(|k| m.get(k).cloned()).unwrap() {
+        match config::load(|k| m.get(k).cloned()).unwrap() {
             Load::Ready(c) => *c,
             Load::Disabled => panic!("disabled"),
-        };
-        math::start(&cfg, Steps::new().with(Box::new(step))).unwrap_or_else(|e| panic!("{e:?}"))
+        }
+    }
+
+    /// Conversations 1 to `n`, each with one update whose document takes
+    /// `seconds` to fetch.
+    fn conversations(&mut self, n: i32, seconds: f64) -> RoutingSettings {
+        self.su
+            .execute(
+                "INSERT INTO conversations(zid,owner,topic)
+                 SELECT g,(SELECT max(uid) FROM users),'fixture' FROM generate_series(3,$1::int) g",
+                &[&n],
+            )
+            .unwrap();
+        for zid in 1..=n {
+            self.slow_tick(zid, 1, seconds);
+        }
+        let zids: Vec<i32> = (1..=n).collect();
+        settings(&zids, &[RuleConfig::StoredWeights1], 1)
+    }
+
+    /// Runs the worker's own loop with the scores program's admission and
+    /// `step`, until `done` or a minute.
+    fn drive(
+        &self,
+        s: &RoutingSettings,
+        step: impl Step + 'static,
+        done: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let mut worker = self.worker(step);
+        let mut program = Routing::new(s.clone(), self.pool());
+        let started = Instant::now();
+        let stop: Stop = Arc::new(move || started.elapsed() > Duration::from_secs(60) || done());
+        assert_eq!(
+            math::drive(&self.config(), &mut worker, &mut program, &stop),
+            0
+        );
     }
 
     /// From here the column is `json`, as production's is, and a document that
@@ -1266,9 +1307,13 @@ fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until
     finish_all(&db, ok_step());
     db.slow_tick(1, 5, 30.0);
     db.slow_tick(2, 2, 30.0);
-    let r = pass(&db, &s);
-    let refused = r.refused();
-    assert_eq!(refused.len(), 2, "{r:?}");
+    // One a pass: the pass ends at a document that ran out of its time.
+    let passes = [pass(&db, &s), pass(&db, &s)];
+    for r in &passes {
+        assert_eq!(r.refused().len(), 1, "{r:?}");
+        assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"), "{r:?}");
+    }
+    let refused: Vec<_> = passes.iter().flat_map(PassReport::refused).collect();
     for (zid, tick) in [(1, 5), (2, 2)] {
         let x = refused.iter().find(|x| x.zid == zid).unwrap();
         assert_eq!(
@@ -1336,6 +1381,134 @@ fn a_lost_connection_is_not_a_refusal() {
     assert_eq!(chains, 0);
     // The same update is admitted at the next pass.
     assert_eq!(the_one_admitted(&pass(&db, &s)).math_tick, 1);
+}
+
+/// A step whose reads take `seconds` in the database; it writes down when each
+/// began.
+struct SlowRead {
+    seconds: f64,
+    began: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Step for SlowRead {
+    fn kind(&self) -> MathKind {
+        MathKind::RoutingWeights
+    }
+    fn read(&self, db: &mut Client, _job: &JobContext) -> Result<math::Read, StepFailure> {
+        self.began.lock().unwrap().push(Instant::now());
+        db.execute("SELECT pg_sleep($1)", &[&self.seconds]).unwrap();
+        Ok(math::Read::nothing())
+    }
+    fn run(&self, job: &JobContext, read: math::Read) -> Result<Output, StepFailure> {
+        ok_step().run(job, read)
+    }
+}
+
+#[test]
+fn the_loop_waits_after_each_admission_of_the_scores_program() {
+    // Six conversations due at once, each with a document that takes 100 ms to
+    // fetch: the program's first pass over its list.
+    const LISTED: i32 = 6;
+    const FETCH: f64 = 0.1;
+    let mut db = Db::new();
+    db.slow_documents();
+    let s = db.conversations(LISTED, FETCH);
+    let su = Mutex::new(Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap());
+    db.drive(&s, ok_step(), move || {
+        let roots = "SELECT count(*) FROM math_job_chains";
+        let n: i64 = su.lock().unwrap().query_one(roots, &[]).unwrap().get(0);
+        n >= i64::from(LISTED)
+    });
+    let at: Vec<f64> = db
+        .su
+        .query(
+            "SELECT extract(epoch FROM created_at)::float8 FROM math_job_chains ORDER BY created_at",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(at.len() as i32, LISTED);
+    for two in at.windows(2) {
+        let gap = two[1] - two[0];
+        assert!(gap >= 4.0 * FETCH * 0.98, "{gap:.3} s: {at:?}");
+    }
+}
+
+#[test]
+fn the_loop_waits_after_each_job_of_the_scores_program() {
+    // Three jobs are ready at once, each with reads of 200 ms; nothing more is
+    // due.
+    const READ: f64 = 0.2;
+    let mut db = Db::new();
+    let s = db.conversations(3, 0.0);
+    assert_eq!(pass(&db, &s).admitted().len(), 3);
+    let began: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let step = SlowRead {
+        seconds: READ,
+        began: began.clone(),
+    };
+    let seen = began.clone();
+    db.drive(&s, step, move || seen.lock().unwrap().len() >= 3);
+    let began = began.lock().unwrap();
+    assert_eq!(began.len(), 3);
+    for two in began.windows(2) {
+        let gap = (two[1] - two[0]).as_secs_f64();
+        assert!(gap >= 4.0 * READ * 0.98, "{gap:.3} s: {began:?}");
+    }
+}
+
+#[test]
+fn a_scores_pass_waits_after_a_failure_and_is_bounded_in_database_time() {
+    let waits: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let recorded = || {
+        let seen = waits.clone();
+        Pace::new(
+            3,
+            Box::new(move |wait| {
+                seen.lock().unwrap().push(wait);
+                true
+            }),
+        )
+    };
+    let mut db = Db::new();
+    db.slow_documents();
+    let s = db.conversations(8, 0.3);
+    let (mut c, mut pool) = (db.login(), db.pool());
+    // A pass begins no admission once it has used its time.
+    let mut pace = recorded().with_bounds(Duration::from_secs(1), FIRST_ASIDE);
+    let r = admission::pass_paced(&mut c, &mut pool, &s, &mut pace).unwrap();
+    assert!((1..=4).contains(&r.admitted().len()), "{r:?}");
+    assert!(r.database.is_none() && r.failed.is_empty(), "{r:?}");
+    let left = 8 - r.admitted().len();
+    // An admission that fails is waited after and set aside: the next pass
+    // gets past it. (The worker may not write a chain for a moment.)
+    db.su
+        .batch_execute("REVOKE INSERT ON math_job_chains FROM polis_math_worker")
+        .unwrap();
+    waits.lock().unwrap().clear();
+    let mut pace = recorded();
+    let r = admission::pass_paced(&mut c, &mut pool, &s, &mut pace).unwrap();
+    assert_eq!((r.failed.len(), r.acted.len()), (left, 0), "{r:?}");
+    assert_eq!(waits.lock().unwrap().len(), 1 + left);
+    assert_eq!(pace.failing().len(), left);
+    waits.lock().unwrap().clear();
+    let r = admission::pass_paced(&mut c, &mut pool, &s, &mut pace).unwrap();
+    assert!(r.failed.is_empty() && r.acted.is_empty(), "{r:?}");
+    assert_eq!(waits.lock().unwrap().len(), 1);
+    // The due query that fails is waited after too. (A migration's lock.)
+    let mut other = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+    let mut held = other.transaction().unwrap();
+    held.batch_execute("LOCK TABLE math_job_chains IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    waits.lock().unwrap().clear();
+    admission::pass_paced(&mut c, &mut pool, &s, &mut pace).unwrap_err();
+    let waited = waits.lock().unwrap().clone();
+    assert!(
+        waited.len() == 1 && waited[0] >= Duration::from_secs(3),
+        "{waited:?}"
+    );
 }
 
 /// The statement as it was before it read the document once, kept here only to

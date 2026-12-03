@@ -6,7 +6,10 @@
 //!
 //! It is at its cap: it runs one job at a time, and its label's update number
 //! moves every `EVERY`, faster than a job runs, so a job is always due and the
-//! program never waits for its poll. The document it reads is the one the
+//! program never waits for its poll. Its jobs follow its pace: after each piece
+//! of its database work it waits three times as long as that took (the default
+//! of `POLIS_JOBS_DATABASE_PACE`), so how many it runs depends on how fast the
+//! database answers it. The document it reads is the one the
 //! series builds at the conversation's full size (a score per comment, the
 //! groups), under a label of its own, so the math worker's updates and the
 //! next-comment reads are the same as without it. Each job stores its capture,
@@ -14,8 +17,7 @@
 //! here listens for, as a web server would.
 //!
 //! Asserted beside the series' own bounds, for each phase: the program ran more
-//! than four jobs in each poll interval (one that waited for its poll would run
-//! one); every job it took succeeded; one notice was received for each stored result; it logged no
+//! jobs than one that waited for its poll after each of them could; every job it took succeeded; one notice was received for each stored result; it logged no
 //! refusal, no failed admission and no notice it could not send; it ended by
 //! itself on SIGTERM with exit code 0. Printed: the jobs, and the largest of
 //! samples taken about once a second of the program's resident size and of the
@@ -187,7 +189,9 @@ fn scores_at_their_cap(site: &Site, phase: &str, running: &AtomicBool) -> Vec<St
         rss as f64 / 1024.0,
     ));
     let mut wrong = vec![];
-    if jobs as f64 <= 4.0 * elapsed / f64::from(POLL_SECONDS) {
+    // One job at the start and one after each poll is what a program that
+    // waited for its poll would run. The paced one waits less than that.
+    if jobs as f64 <= 1.0 + elapsed / f64::from(POLL_SECONDS) {
         wrong.push(format!(
             "{phase}: the scores program ran {jobs} jobs in {elapsed:.0} s: it was not at its cap"
         ));

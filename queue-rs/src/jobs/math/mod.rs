@@ -59,7 +59,7 @@ use super::{
     transport::Connector,
 };
 use crate::Completion;
-use crate::math::described;
+use crate::math::{described, of_the_database};
 use anyhow::{Result, anyhow, bail};
 use pace::{Pace, Trouble};
 use serde_json::{Value, json};
@@ -556,7 +556,11 @@ impl Worker {
                 return self.fail_in_chain(lease, root, &StepFailure::permanent(code));
             }
             Err(e) => {
-                line(&format!("job {} context unreadable: {e}", lease.job_id));
+                line(&format!(
+                    "job {} context unreadable: {}",
+                    lease.job_id,
+                    described(&e)
+                ));
                 return self.fail(lease, None, &StepFailure::retry("math_context_unreadable"));
             }
         };
@@ -644,7 +648,11 @@ impl Worker {
                         );
                     }
                     Err(e) => {
-                        line(&format!("job {} finish failed: {e}", lease.job_id));
+                        line(&format!(
+                            "job {} finish failed: {}",
+                            lease.job_id,
+                            described(&e)
+                        ));
                         return self.fail(
                             lease,
                             Some(&ctx),
@@ -679,8 +687,9 @@ impl Worker {
             Ok(true) => {}
             Ok(false) => line(&format!("job {} after its commit: panicked", ctx.job_id)),
             Err(e) => line(&format!(
-                "job {} after its commit: no connection: {e}",
-                ctx.job_id
+                "job {} after its commit: no connection: {}",
+                ctx.job_id,
+                described(&e)
             )),
         }
         self.after_commit = Some(hook);
@@ -702,7 +711,11 @@ impl Worker {
         ctx: &JobContext,
     ) -> std::result::Result<Read, StepFailure> {
         let db = self.db().map_err(|e| {
-            line(&format!("job {} reads: no connection: {e}", ctx.job_id));
+            line(&format!(
+                "job {} reads: no connection: {}",
+                ctx.job_id,
+                described(&e)
+            ));
             StepFailure::retry("math_reads_failed")
         })?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
@@ -808,14 +821,18 @@ impl Worker {
                 .db()
                 .and_then(|db| store::record_failure(db, &env, root, &code));
             if let Err(e) = recorded {
-                line(&format!("chain {root} failure not recorded: {e}"));
+                line(&format!(
+                    "chain {root} failure not recorded: {}",
+                    described(&e)
+                ));
             }
         }
         if state == "dead"
             && let Err(e) = self.sweep_dead_chains()
         {
             line(&format!(
-                "dead-chain sweep failed; the next reap tick sweeps again: {e}"
+                "dead-chain sweep failed; the next reap tick sweeps again: {}",
+                described(&e)
             ));
         }
         Ok(Outcome::Failed { code, state })
@@ -851,11 +868,20 @@ impl Worker {
         let env = self.env().to_owned();
         let ended = store::end_chain(self.db()?, &env, root, end, reason)?;
         // A cancel that fails here is not retried here: the ended-chain sweep
-        // of every reap tick finds the job again.
+        // of every reap tick finds the job again. Nor are the others tried
+        // when it is the database that failed.
         let jobs = store::unstarted_jobs(self.db()?, &env, root)?;
+        let mut failed = None;
         for job in jobs {
             if let Err(e) = self.cancel(&env, job) {
-                line(&format!("job {job} of chain {root} not cancelled yet: {e}"));
+                let why = described(&e);
+                line(&format!(
+                    "job {job} of chain {root} not cancelled yet: {why}"
+                ));
+                if of_the_database(&e).is_some() {
+                    failed = Some(e);
+                    break;
+                }
             }
         }
         if ended {
@@ -867,14 +893,15 @@ impl Worker {
                 }
             ));
         }
-        Ok(ended)
+        failed.map_or(Ok(ended), Err)
     }
 
     /// Every job of an ended chain (stopped or superseded) still queued or
     /// waiting to retry is cancelled, read from Postgres each time: so a
     /// chain's end is completed even when a cancel failed or the process
     /// that ended it stopped before its cancels. One cancel that fails is
-    /// logged and the sweep goes on. Returns how many it cancelled.
+    /// logged and the sweep goes on, unless it is the database that failed:
+    /// then the sweep ends with that error. Returns how many it cancelled.
     pub fn sweep_ended_chains(&mut self) -> Result<usize> {
         let env = self.env().to_owned();
         let jobs = store::ended_chains_with_unstarted_jobs(self.db()?, &env)?;
@@ -883,9 +910,15 @@ impl Worker {
             match self.cancel(&env, job) {
                 Ok(true) => cancelled += 1,
                 Ok(false) => {}
-                Err(e) => line(&format!(
-                    "job {job} of ended chain {root} not cancelled yet: {e}"
-                )),
+                Err(e) => {
+                    let why = described(&e);
+                    line(&format!(
+                        "job {job} of ended chain {root} not cancelled yet: {why}"
+                    ));
+                    if of_the_database(&e).is_some() {
+                        return Err(e);
+                    }
+                }
             }
         }
         Ok(cancelled)
@@ -932,7 +965,9 @@ impl Worker {
 
     /// One reaper pass over class `math_compute`, then the dead-chain sweep
     /// and the ended-chain sweep. Each runs even when one before it failed
-    /// (its failure is logged); the reaper's count or error is returned.
+    /// (its failure is logged), unless it is the database that failed: then
+    /// the tick ends there with that error. Else the reaper's count or error is
+    /// returned.
     pub fn reap(&mut self) -> Result<usize> {
         let owner = self.owner.to_string();
         let reaped = self.reaper.tick(
@@ -941,11 +976,23 @@ impl Worker {
             &owner,
             &self.counters,
         );
-        if let Err(e) = self.sweep_dead_chains() {
-            line(&format!("dead-chain sweep failed: {e}"));
+        // The database's own failure ends the tick: the next one sweeps.
+        if let Err(e) = &reaped
+            && of_the_database(e).is_some()
+        {
+            return reaped;
         }
-        if let Err(e) = self.sweep_ended_chains() {
-            line(&format!("ended-chain sweep failed: {e}"));
+        for (what, swept) in [
+            ("dead-chain", Self::sweep_dead_chains as fn(&mut Self) -> _),
+            ("ended-chain", Self::sweep_ended_chains),
+        ] {
+            let swept: Result<usize> = swept(self);
+            if let Err(e) = swept {
+                if of_the_database(&e).is_some() {
+                    return Err(e.context(format!("{what} sweep")));
+                }
+                line(&format!("{what} sweep failed: {}", described(&e)));
+            }
         }
         reaped
     }
@@ -968,8 +1015,9 @@ pub trait Program {
     fn configure(&mut self, cfg: &Config) -> Result<()>;
     /// One admission pass, run before every claim: so a chain whose job has
     /// just finished is looked at again before the loop sleeps. It waits
-    /// between its pieces of database work through `pace`. An error is the
-    /// database's: the loop logs it once and waits longer each time.
+    /// after each piece of its database work through `pace`, those that failed
+    /// included. An error is the database's: the loop logs it once and waits
+    /// longer each time.
     fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()>;
     /// What runs after each job's committed success, if anything.
     fn after_commit(&mut self) -> Option<AfterCommit> {
@@ -1041,7 +1089,12 @@ impl Program for Built {
             .settings
             .as_ref()
             .ok_or_else(|| anyhow!("math_settings_missing"))?;
-        let report = worker.admit_paced(settings, pace)?;
+        let report = worker.admit_paced(settings, pace);
+        // What failed, also when the pass itself did.
+        for (about, e) in self.said.new_ones(pace.failing()) {
+            line(&format!("admission of {about} failed this pass: {e}"));
+        }
+        let report = report?;
         for a in report.admitted() {
             line(&format!(
                 "admitted {} job {} for conversation {} tick {}",
@@ -1059,14 +1112,6 @@ impl Program for Built {
                 r.math_tick,
                 r.reason
             ));
-        }
-        let failed = report
-            .failed
-            .into_iter()
-            .map(|(kind, zid, e)| (format!("{} for conversation {zid}", kind.name()), e))
-            .collect();
-        for (about, e) in self.said.new_ones(failed) {
-            line(&format!("admission of {about} failed this pass: {e}"));
         }
         if let Some(why) = report.database {
             bail!("the database: {why}");
@@ -1151,11 +1196,21 @@ pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
     drive(&cfg, &mut worker, program, &stop)
 }
 
+/// How long to wait after the database failed once more; logs what is new.
+fn longer(trouble: &mut Trouble, errors: Vec<String>) -> Duration {
+    let (wait, lines) = trouble.more(errors);
+    for text in lines {
+        line(&text);
+    }
+    wait
+}
+
 /// The loop over a started worker and a configured program, until `stop`;
 /// returns the exit code. Each turn: the reaper and the sweeps when due, one
 /// admission pass, one claimed job. After each piece of database work it waits
 /// as the pace says (`pace`), and then, with nothing to run, the rest of the
-/// poll interval; while the database fails it waits longer each time.
+/// poll interval. After each failure of the database, the admission's before a
+/// job is claimed, it waits longer each time.
 pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop: &Stop) -> i32 {
     let sleeper = stop.clone();
     let mut pace = Pace::new(
@@ -1182,6 +1237,10 @@ pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop:
         if stop() {
             break;
         }
+        let failed = !errors.is_empty();
+        if failed && !pace.wait(longer(&mut trouble, std::mem::take(&mut errors))) {
+            break;
+        }
         let (started, computed) = (Instant::now(), worker.computing());
         let passed = worker.pass();
         if worker.abandoned_steps() > 0 {
@@ -1197,16 +1256,10 @@ pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop:
             Ok(Pass::Idle) => wait = wait.max(cfg.poll),
             Err(e) => errors.push(format!("pass failed: {}", described(&e))),
         }
-        if errors.is_empty() {
-            if let Some(text) = trouble.over() {
-                line(&text);
-            }
-        } else {
-            let (longer, lines) = trouble.more(errors);
-            for text in lines {
-                line(&text);
-            }
-            wait = wait.max(longer);
+        if !errors.is_empty() {
+            wait = wait.max(longer(&mut trouble, errors));
+        } else if !failed && let Some(text) = trouble.over() {
+            line(&text);
         }
         pace.wait(wait);
     }

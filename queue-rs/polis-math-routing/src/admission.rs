@@ -24,12 +24,12 @@
 //!
 //! Every chain record change here is one guarded `UPDATE` that names the
 //! state the due query read, so a stale view changes nothing.
-use crate::CODE_DIGEST;
 use crate::capture::{CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture};
 use crate::decode;
 use crate::due::{self, ChainView, Decision, Due, End, Start};
 use crate::read_pool::{ReadPool, Session};
 use crate::settings::{RoutingSettings, rule_hex};
+use crate::{CODE_DIGEST, KIND};
 use anyhow::{Result, anyhow};
 use polis_pca_kmeans::votes::StorageConvention;
 use polis_queue_adapter::jobs::math::pace::Pace;
@@ -37,7 +37,9 @@ use polis_queue_adapter::jobs::math::store::{
     self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
-use polis_queue_adapter::math::{described, of_the_document, of_the_server, sql_state};
+use polis_queue_adapter::math::{
+    TIMED_OUT, described, of_the_database, of_the_document, sql_state,
+};
 use polis_routing_plan::RuleConfig;
 use postgres::Client;
 use serde_json::{Value, json};
@@ -86,6 +88,13 @@ pub struct Refused {
     pub root_job_id: Uuid,
 }
 
+impl Refused {
+    /// Whether the statement that read it ran out of its time.
+    pub fn timed_out(&self) -> bool {
+        self.source_id.ends_with(&format!(";unread:{TIMED_OUT}"))
+    }
+}
+
 /// What acting on one due chain did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -115,9 +124,9 @@ pub struct PassReport {
     /// Chains whose action failed, with the error; the next pass reads them
     /// again.
     pub failed: Vec<(i32, ChainKey, String)>,
-    /// The database's own failure (a lost connection, a shutdown, too many
-    /// connections), by its SQLSTATE: the pass ended there. It refuses no
-    /// update; the loop waits before it asks again.
+    /// The database's own failure (a statement that ran out of its time, a
+    /// lost connection, a shutdown, too many connections), by its SQLSTATE:
+    /// the pass ended there. The loop waits longer before it asks again.
     pub database: Option<String>,
 }
 
@@ -155,36 +164,77 @@ pub fn pass(
     pass_paced(db, pool, settings, &mut Pace::none())
 }
 
-/// `pass`, waiting after the due query and after each chain acted on as
-/// `pace` says, with no transaction open; it ends early when the wait says to
-/// stop. What is left is due again at the next due query.
+/// One chain, as the log names it and `Pace` sets it aside: one conversation
+/// has a chain per rule.
+pub fn about(zid: i32, key: &ChainKey) -> String {
+    format!(
+        "{} for conversation {zid} (chain key {})",
+        KIND.name(),
+        key.as_str()
+    )
+}
+
+/// `pass`, waiting after each piece of database work (the due query, each
+/// chain acted on, whether it succeeded or not) as `pace` says, with no
+/// transaction open. It ends early when the wait says to stop, and once it has
+/// used its database time (`Pace::pass_is_over`); what is left is due again at
+/// the next due query. What fails is set aside for a while, so that the next
+/// passes get past it.
 pub fn pass_paced(
     db: &mut Client,
     pool: &mut ReadPool,
     settings: &RoutingSettings,
     pace: &mut Pace,
 ) -> Result<PassReport> {
+    pace.begin_pass();
     let started = Instant::now();
-    let due = due::due(pool.session(Session::Due)?, settings)?;
+    // One statement for the whole list; a list that cannot be read is asked
+    // for again by the next pass, after the loop's longer wait.
+    let due = pool
+        .session(Session::Due)
+        .and_then(|read| due::due(read, settings));
+    let go_on = pace.after(started.elapsed());
+    let due = due?;
     let mut report = PassReport::default();
-    if !pace.after(started.elapsed()) {
+    if !go_on {
         return Ok(report);
     }
     for d in due {
+        if pace.pass_is_over() {
+            break;
+        }
+        let about = about(d.view.zid, &d.view.chain_key);
+        if pace.is_aside(&about) {
+            continue;
+        }
         let started = Instant::now();
-        match act(db, pool, settings, &d) {
-            Ok(acted) => report.acted.push(acted),
-            Err(e) => match of_the_server(&e) {
-                Some(why) => {
-                    report.database = Some(why);
+        let acted = act(db, pool, settings, &d);
+        let go_on = pace.after(started.elapsed());
+        match acted {
+            Ok(acted) => {
+                pace.is_well(&about);
+                let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
+                report.acted.push(acted);
+                if slow {
+                    // Refused as any other, and not tried again; but the next
+                    // document would most likely run out of its time too.
+                    report.database = Some(format!("SQLSTATE {TIMED_OUT}"));
                     break;
                 }
-                None => report
+            }
+            Err(e) => {
+                let why = described(&e);
+                pace.set_aside(about, why.clone());
+                if let Some(theirs) = of_the_database(&e) {
+                    report.database = Some(theirs);
+                    break;
+                }
+                report
                     .failed
-                    .push((d.view.zid, d.view.chain_key.clone(), described(&e))),
-            },
+                    .push((d.view.zid, d.view.chain_key.clone(), why));
+            }
         }
-        if !pace.after(started.elapsed()) {
+        if !go_on {
             break;
         }
     }
