@@ -386,6 +386,17 @@ if [ "$DELPHI_SHADOW_SELECTED" = 1 ] && grep -qx 'DELPHI_SHADOW_DERIVED_BACKFILL
   DELPHI_DERIVED_BACKFILL_SELECTED=1
 fi
 
+# The math worker (docs/configuration.md, Math Worker; docker-compose.yml:
+# math-worker, profile-gated) is started on the Delphi box only, on the exact
+# line POLIS_JOBS_MATH_WORKER=1. It needs neither the shadow nor the derived
+# worker. Otherwise this file starts nothing of it. A container of it a
+# previous deploy started is removed on every Delphi deploy, as the shadow's
+# are, by the Delphi role's removal of the services it does not name.
+MATH_WORKER_SELECTED=0
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && grep -qx 'POLIS_JOBS_MATH_WORKER=1' .env 2>/dev/null; then
+  MATH_WORKER_SELECTED=1
+fi
+
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
 if [ -n "$ROLE_IMAGES" ]; then
@@ -406,6 +417,9 @@ if [ -n "$ROLE_IMAGES" ]; then
     fi
     if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
       printf '  delphi-derived-worker:\n    image: %s\n' "$(image_ref delphi)"
+    fi
+    if [ "$MATH_WORKER_SELECTED" = 1 ]; then
+      printf '  math-worker:\n    image: %s\n' "$(image_ref delphi)"
     fi
     # The shadow service runs the polis-api image pulled above. Its comment
     # observer's switch is written here and nowhere else, from the route
@@ -569,6 +583,23 @@ if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
   if [ -n "$DELPHI_DERIVED_WORKER_WRONG" ]; then
     echo "The derived topic map worker's composed settings cannot work ($DELPHI_DERIVED_WORKER_WRONG); not starting it" >&2
     DELPHI_DERIVED_WORKER_SELECTED=0
+  fi
+fi
+
+# The math worker must be the math worker: its command, switch, class and
+# kinds; a list of conversation ids; the label math-python writes and the
+# readers serve; a queue env no other service names and not a shadow- one,
+# whose jobs the shadow's storage budget counts; a database login no other
+# service uses, over verified TLS; never DATABASE_URL, and nothing on the box.
+# jq prints the names of the settings that are not so, never a value. Refused,
+# it is not started; the deploy goes on, as it does when its start fails. Never
+# print config.
+if [ "$MATH_WORKER_SELECTED" = 1 ]; then
+  MATH_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker config --format json | jq -r '.services as $s | ($s["math-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "math-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-jobs"]), wrong("POLIS_JOBS_ENABLED"; $e.POLIS_JOBS_ENABLED == "1"), wrong("POLIS_JOBS_MATH_WORKER"; $e.POLIS_JOBS_MATH_WORKER == "1"), wrong("POLIS_JOBS_WORKER_CLASS"; $e.POLIS_JOBS_WORKER_CLASS == "math_compute"), wrong("POLIS_JOBS_MATH_KINDS"; $e.POLIS_JOBS_MATH_KINDS == "math_pca,math_kmeans,math_repness"), wrong("POLIS_JOBS_MATH_CONVERSATIONS"; ($e.POLIS_JOBS_MATH_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_MATH_ENV"; ($e.POLIS_JOBS_MATH_ENV | blank | not) and $e.POLIS_JOBS_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+    || MATH_WORKER_WRONG="unreadable"
+  if [ -n "$MATH_WORKER_WRONG" ]; then
+    echo "The math worker's composed settings cannot work ($MATH_WORKER_WRONG); not starting it" >&2
+    MATH_WORKER_SELECTED=0
   fi
 fi
 
@@ -803,7 +834,28 @@ elif [ "$SERVICE_FROM_FILE" == "delphi" ]; then
   done
   if [ "${#DELPHI_UNNAMED[@]}" -gt 0 ]; then
     echo "Removing containers of services this box no longer runs: ${DELPHI_UNNAMED[*]}"
-    "${COMPOSE[@]}" rm -s -f "${DELPHI_UNNAMED[@]}"
+    if ! "${COMPOSE[@]}" rm -s -f "${DELPHI_UNNAMED[@]}"; then
+      # Compose refuses the whole list for one name this release's file does not
+      # have: a service a later release added, on a rollback to this one. Remove
+      # by the two labels Compose wrote on the containers, this project's name
+      # and the exact service name, so nothing but the listed services'
+      # containers matches. Stop each first: none is killed without its grace
+      # period. Each result is read into a variable, so a command that fails
+      # (and a container that still cannot be removed) ends the deploy here.
+      DELPHI_PROJECT=$("${COMPOSE[@]}" config --format json | jq -r '.name // empty')
+      if [ -z "$DELPHI_PROJECT" ]; then
+        echo "The Compose project has no name; cannot remove these containers by label" >&2
+        exit 1
+      fi
+      echo "Compose did not remove them; removing them by their labels (project $DELPHI_PROJECT)"
+      for service in "${DELPHI_UNNAMED[@]}"; do
+        DELPHI_UNNAMED_IDS=$(sudo docker ps -aq --filter "label=com.docker.compose.project=$DELPHI_PROJECT" --filter "label=com.docker.compose.service=$service")
+        for id in $DELPHI_UNNAMED_IDS; do
+          sudo docker stop -t 60 "$id" > /dev/null || true
+          sudo docker rm -f "$id" > /dev/null
+        done
+      done
+    fi
   fi
   "${COMPOSE[@]}" up -d "${DELPHI_SERVICES[@]}" --no-build --force-recreate
 elif [ "$SERVICE_FROM_FILE" == "delphi-large" ]; then
@@ -870,6 +922,35 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_SHADOW_SELECTED" = 1 ]; th
   fi
   "${DELPHI_SHADOW_COMPOSE[@]}" up -d delphi-shadow delphi-shadow-scheduler --no-build --force-recreate \
     || echo "The Delphi shadow did not start; the deploy continues without it" >&2
+fi
+
+# The math worker, likewise optional and Delphi-only. The Delphi role has
+# already removed any container of it a previous deploy started, so an old
+# worker never runs beside this one. `up -d` returns before the worker has
+# checked its settings and its login. A refusal there ends its process, which
+# Docker starts again, at most about once a minute; a database it cannot reach
+# or log in to leaves it running and trying again. So a few seconds later this
+# looks at the container, and for the worker's own line that it started
+# (written once it has logged in), and says in the deploy log whether it is up.
+# It never fails the deploy.
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$MATH_WORKER_SELECTED" = 1 ]; then
+  echo "POLIS_JOBS_MATH_WORKER=1: starting the math worker (math-worker)"
+  if "${COMPOSE[@]}" up -d math-worker --no-build --force-recreate; then
+    sleep 10
+    MATH_WORKER_ID=$("${COMPOSE[@]}" ps -a -q math-worker) || MATH_WORKER_ID=""
+    MATH_WORKER_STATE=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${MATH_WORKER_ID:-math-worker}" 2>/dev/null) || MATH_WORKER_STATE="its container cannot be read"
+    if [ "$MATH_WORKER_STATE" = "running, 0 restarts, last exit code 0" ]; then
+      MATH_WORKER_LINES=$(sudo docker logs "$MATH_WORKER_ID" 2>&1) || MATH_WORKER_LINES=""
+      case "$MATH_WORKER_LINES" in
+        *"polis_jobs math started "*) echo "The math worker is up 10 seconds after its start, logged in to its database" ;;
+        *) echo "The math worker is running 10 seconds after its start but has not logged in to its database; it keeps trying, and its own log line says why; the deploy continues" >&2 ;;
+      esac
+    else
+      echo "The math worker is not up 10 seconds after its start ($MATH_WORKER_STATE); its own log line says why (exit 2: a setting or the login is refused; 3: the database lacks its tables); Docker keeps restarting it, at most about once a minute; the deploy continues" >&2
+    fi
+  else
+    echo "The math worker did not start; the deploy continues without it" >&2
+  fi
 fi
 
 # Free the disk the previous deployment's images held, now replaced. Only the
