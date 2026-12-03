@@ -1,7 +1,8 @@
-//! The routing weights job on the math worker, up to the point where a job is
-//! admitted: when a conversation's routing weights are due, the capture each
-//! job reads, the admission that stores it, and the chain records. Running a
-//! job (building the plan, writing its stored form) is not here.
+//! The routing weights job (the comment scores) on the math worker: when a
+//! conversation's routing weights are due, the capture each job reads, the
+//! admission that stores it, the chain records, the run of a job (the plan
+//! built from the stored capture, written in its stored form) and the program
+//! that runs it all.
 //!
 //! - `settings`: the listed conversations, the rules, how many math updates
 //!   make a chain due (counted in updates, never in time), the served math
@@ -28,6 +29,11 @@
 //!   it as its output's code identity; it is no setting.
 //! - `decode`: a capture to the routing plan's frames through
 //!   `polis-routing-plan` (`Projection::parse`, `frames`), a pure function.
+//! - `step`: one job's run: the stored capture and the chain's previous
+//!   result by their digests, then the plan and its stored form, computed
+//!   with no connection; what it read is its run record.
+//! - `program`: the math worker's loop with this step and this admission, the
+//!   binary `polis-routing-jobs`, off unless `POLIS_JOBS_ROUTING_WORKER=1`.
 //!
 //! The participation path stays clear: every read here is a plain `SELECT`
 //! on the worker's own read-only sessions (`ACCESS SHARE` only, on
@@ -42,8 +48,10 @@ pub mod admission;
 pub mod capture;
 pub mod decode;
 pub mod due;
+pub mod program;
 pub mod read_pool;
 pub mod settings;
+pub mod step;
 
 pub use polis_queue_adapter::jobs::math::MathKind;
 
