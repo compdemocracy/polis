@@ -22,11 +22,11 @@ Any worker, after any restart, gets the same answer from the same rows.
 A job has one attempt. When it ends without a result, two stored facts say which of the two it was: the queue's state of the job, `dead`, and the chain's `last_failure_reason`.
 
 - **Lost**: no reason was recorded (the process died and the reaper ended the job when its lease ran out), or the reason is one the worker records when the database did not answer or the step was never started (`math_context_unreadable`, `math_reads_failed`, `routing_reads_failed`, `math_finish_failed`, `math_step_not_started`). The input was never refused, so the same update is admitted again, as a new chain's first job.
-- **Refused**: any other recorded reason: the step refused its input, panicked, or ran past its maximum. The same input would end the same way, so the chain waits for the next update.
+- **Refused**: any other recorded reason: the step refused its input, panicked, or ran past its maximum. The same input would end the same way in the same build, so the chain waits for the next update, or for a new build when the chain has a result or the job was itself a repeat of a lost one (below).
 
 When the reason is absent because the write that records it was itself lost, the job counts as lost, and a refused input is run once more for nothing. When the queue no longer holds the job, its state cannot be read and the chain waits for the next update.
 
-It happens once for each build, and the bound is stored: the new job's source id names the same update and then the builds that did it again (`tick:<n>;capture:<sha256>;again:<12 characters of the code identity>`, more than one separated by commas, at most eight). A build named there does not do it again. So a job that is lost every time stops after one repeat, and after one for each when two builds run side by side; the next update starts afresh. Nothing is counted in a process and no clock decides.
+It happens once for each build, and the bound is stored: the new job's source id names the same update and then the builds that did it again (`tick:<n>;capture:<sha256>;again:<12 characters of the code identity>`, more than one separated by commas, at most eight). A build named there does not do it again. So a job that is lost every time stops after one repeat, and after one for each when two builds run side by side; the next update starts afresh. A repeat that is refused is kept to the same list: the build that was refused does not ask again, and a build not named there does it once more, so a release that mends the refusal does not wait for a vote. Nothing is counted in a process and no clock decides.
 
 ## Admission
 

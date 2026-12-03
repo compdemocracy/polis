@@ -17,9 +17,10 @@
 //! than four jobs in each poll interval (one that waited for its poll would run
 //! one); every job it took succeeded; one notice was received for each stored result; it logged no
 //! refusal, no failed admission and no notice it could not send; it ended by
-//! itself on SIGTERM with exit code 0. Printed: the jobs, the program's peak
-//! resident size, and the most connections the two programs held at
-//! once.
+//! itself on SIGTERM with exit code 0. Printed: the jobs, and the largest of
+//! samples taken about once a second of the program's resident size and of the
+//! connections the two programs hold. A job is shorter than a second, so a
+//! sample can miss its peak.
 //!
 //! Ignored by default. The export, the database and the box are those of the
 //! included file's header; then, from queue-rs: `ulimit -n 10240;
@@ -181,7 +182,7 @@ fn scores_at_their_cap(site: &Site, phase: &str, running: &AtomicBool) -> Vec<St
         notices += i64::from(next.is_some());
     }
     report(format!(
-        "{phase} scores: window_s={elapsed:.1}; updates={updates}; jobs={jobs}; jobs_per_s={:.1}; notices={notices}; failed={failed}; peak_rss_mib={:.0}; login_connections_max={connections}; exit={code:?}",
+        "{phase} scores: window_s={elapsed:.1}; updates={updates}; jobs={jobs}; jobs_per_s={:.1}; notices={notices}; failed={failed}; sampled_rss_mib={:.0}; sampled_connections={connections}; exit={code:?}",
         jobs as f64 / elapsed,
         rss as f64 / 1024.0,
     ));

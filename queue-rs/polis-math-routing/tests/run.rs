@@ -1292,6 +1292,48 @@ fn a_new_build_redoes_a_lost_root() {
     assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
 }
 
+/// A job refused at once, or lost and then refused on its repeat: a new build
+/// is due either way, and this one is not.
+#[test]
+fn a_refusal_after_a_loss_is_redone_by_a_new_build() {
+    let other = "ab".repeat(32);
+    for lost_first in [false, true] {
+        let mut db = Db::new();
+        let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+        db.python(1, &document(1));
+        admit_one(&db);
+        run_queued(&mut w);
+        db.python(2, &document(2));
+        let mut job = admit_one(&db);
+        if lost_first {
+            lose(&mut db, &mut w);
+            job = admit_one(&db);
+            assert!(job.after_a_lost_job);
+        }
+        let mut refusing = db.worker_with(during(|_| {
+            Some(StepFailure::permanent("routing_plan_refused"))
+        }));
+        assert!(matches!(refusing.pass().unwrap(), Pass::Ran { .. }));
+        let chain = db.chain(job.root_job_id);
+        assert_eq!(
+            chain.last_failure_reason.as_deref(),
+            Some("routing_plan_refused")
+        );
+        nothing_due(&db);
+        let d = decided_by(&db, &other);
+        assert!(
+            matches!(
+                d,
+                Decision::Act {
+                    start: Some(Start::Root),
+                    ..
+                }
+            ),
+            "{lost_first}: {d:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- the notice
 
 fn stored_key() -> chain::ChainKey {

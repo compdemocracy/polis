@@ -41,7 +41,8 @@
 //! reaper ended the job) or one of `LOST_REASONS` (the worker's own names for
 //! a read or a finish the database did not answer, or a step that was never
 //! started). Any other recorded reason is the step's answer to this input (a
-//! refusal, a panic, a step past its maximum) and waits for the next input. A
+//! refusal, a panic, a step past its maximum) and waits for the next input (or
+//! another build, when the job was itself a repeat: below). A
 //! chain has one such reason to hold, its newest job's: a job has one attempt,
 //! so the first failure ends the chain. When the reason is absent because its own write was lost (the
 //! process died between ending the attempt and recording why), the job counts
@@ -55,6 +56,11 @@
 //! A build that a lost job's source id names does not do it again, so a job
 //! that is lost every time ends after one repeat for each build, also while
 //! two builds run side by side.
+//!
+//! A repeat that is refused has no result, so no stored code identity says
+//! which build made it; its source id does. A build not named there does it
+//! again, as a new build does a refused job whose chain has a result, and is
+//! then named too. So the bound is the same one, however each repeat ends.
 //!
 //! The code identity compared is the one this build carries
 //! (`crate::CODE_DIGEST`), the same constant the admission records and the
@@ -170,15 +176,18 @@ impl ChainRead {
                 .is_none_or(|r| LOST_REASONS.contains(&r))
     }
 
-    /// The builds a root that does the lost newest job again names: those its
-    /// source id names and this one. None when the job was not lost, when the
-    /// stored update has since been refused, when this build already did it
-    /// again, or when there is no room to name it.
+    /// The builds a root that does the newest job again names: those its
+    /// source id names and this one. None when the job was neither lost nor a
+    /// repeat of a lost one that ended without a result, when the stored update
+    /// has since been refused, when this build already did it again, or when
+    /// there is no room to name it.
     fn again(&self, tick: i64, code: &str) -> Option<String> {
-        if !self.lost() || self.refused_order_key.is_some_and(|r| tick <= r) {
+        let tail = self.tail.as_ref()?;
+        let (_, mut builds) = split_again(&tail.source_id)?;
+        let dead_repeat = tail.state.as_deref() == Some("dead") && !builds.is_empty();
+        if !(self.lost() || dead_repeat) || self.refused_order_key.is_some_and(|r| tick <= r) {
             return None;
         }
-        let (_, mut builds) = split_again(&self.tail.as_ref()?.source_id)?;
         let mine = code.get(..BUILD_LEN)?;
         if builds.contains(&mine) || builds.len() >= MAX_AGAIN {
             return None;
@@ -403,8 +412,9 @@ fn restart(tick: i64, base: Option<i64>, k: i64, newest_code: Option<&str>, code
 }
 
 /// What the source id of a due root ends with when it is due only because
-/// the chain's newest job was lost, at the captured `tick`; none when it is
-/// due by the update or by the code identity.
+/// the chain's newest job was lost (or was a repeat of a lost one, refused by
+/// another build), at the captured `tick`; none when it is due by the update
+/// or by the chain's newest result.
 pub fn again(due: &Due, tick: i64, k: u32, code: &str) -> Option<String> {
     let chain = due.view.chain.as_ref()?;
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
@@ -723,6 +733,54 @@ mod tests {
             }
             assert_eq!(started, repeats);
         }
+    }
+
+    /// Its repeat has no result to name the build that was refused, so the
+    /// repeat's source id does.
+    #[test]
+    fn a_refusal_after_a_loss_is_redone_by_a_new_build() {
+        const REFUSED: Option<&str> = Some("routing_plan_refused");
+        let repeat = format!("{SOURCE};again:{}", &CODE[..BUILD_LEN]);
+        for state in [
+            ChainState::Active,
+            ChainState::Stopped,
+            ChainState::Superseded,
+        ] {
+            let v = view(Some(5), Some(lost(state, &repeat, REFUSED)));
+            assert_eq!(starts(&decide(&v, 1, CODE)), None, "{state:?}");
+            let d = decide(&v, 1, OTHER);
+            assert_eq!(starts(&d), Some(&Start::Root), "{state:?}");
+            assert_eq!(ends(&d).is_some(), state == ChainState::Active);
+            assert_eq!(
+                again(&due_of(v, OTHER), 5, 1, OTHER).as_deref(),
+                Some(";again:0123456789ab,fedcba987654")
+            );
+        }
+        // The stored update was refused since; the repeat was cancelled, or
+        // the queue no longer holds it.
+        let mut c = lost(ChainState::Stopped, &repeat, REFUSED);
+        c.refused_order_key = Some(5);
+        assert_eq!(starts(&decide(&view(Some(5), Some(c)), 1, OTHER)), None);
+        for state in [None, Some("cancelled")] {
+            let mut c = lost(ChainState::Stopped, &repeat, REFUSED);
+            if let Some(t) = c.tail.as_mut() {
+                t.state = state.map(Into::into);
+            }
+            assert_eq!(starts(&decide(&view(Some(5), Some(c)), 1, OTHER)), None);
+        }
+        // Refused by every build, two side by side: each does it once.
+        let mut source = repeat;
+        let mut started = 0;
+        for turn in 0..200 {
+            let code = [CODE, OTHER][turn % 2];
+            let v = view(Some(5), Some(lost(ChainState::Stopped, &source, REFUSED)));
+            if starts(&decide(&v, 1, code)).is_some() {
+                started += 1;
+                let mark = again(&due_of(v, code), 5, 1, code);
+                source = format!("{SOURCE}{}", mark.unwrap_or_default());
+            }
+        }
+        assert_eq!(started, 1);
     }
 
     #[test]
