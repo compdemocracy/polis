@@ -16,11 +16,55 @@
   "groups": [
    {
     "id": 0,
-    "members": 72
+    "members": 72,
+    "representative": [
+     {
+      "comment": 79,
+      "by": "agree"
+     },
+     {
+      "comment": 61,
+      "by": "agree"
+     },
+     {
+      "comment": 40,
+      "by": "agree"
+     },
+     {
+      "comment": 64,
+      "by": "agree"
+     },
+     {
+      "comment": 242,
+      "by": "disagree"
+     }
+    ]
    },
    {
     "id": 1,
-    "members": 371
+    "members": 371,
+    "representative": [
+     {
+      "comment": 17,
+      "by": "agree"
+     },
+     {
+      "comment": 22,
+      "by": "agree"
+     },
+     {
+      "comment": 242,
+      "by": "agree"
+     },
+     {
+      "comment": 26,
+      "by": "agree"
+     },
+     {
+      "comment": 79,
+      "by": "disagree"
+     }
+    ]
    }
   ],
   "comments": [

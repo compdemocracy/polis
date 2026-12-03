@@ -14,10 +14,14 @@
 //!   share of a group that voted (`consensusThreshold.js` adds `A + D + S`,
 //!   where `S` is everyone who voted); here a voter is counted once.
 //! - **Importance** is the plain share of votes that said important.
+//! - **Distance** between the groups on a comment is the highest group's share
+//!   of agree less the lowest's, from the same shares as consensus.
+//! - **A group's side** on a comment is what its votes can say at a 90%
+//!   interval ([`side`]).
 use super::invalid;
 use super::{
     AlsoNamed, Chosen, Comment, CommentInput, Group, Inclusion, Inputs, Invalid, Order, Report,
-    Rule, Topic, TopicInput, Totals, Votes,
+    Rule, Side, Topic, TopicInput, Totals, Votes,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +84,80 @@ pub fn same_side(groups: &[Votes]) -> bool {
     !groups.is_empty()
         && (groups.iter().all(|g| g.agree >= g.disagree)
             || groups.iter().all(|g| g.agree <= g.disagree))
+}
+
+/// How far apart the groups are (module docs).
+pub fn distance(groups: &[Votes]) -> Option<f64> {
+    let shares = groups.iter().filter_map(|g| consensus(&[*g]));
+    let (low, high) = shares.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| {
+        (low.min(s), high.max(s))
+    });
+    (!groups.is_empty()).then_some(high - low)
+}
+
+/// Whether a share with the distribution Beta(more + 1, fewer + 1) is past one
+/// half but for less than `tail` of it. The part below one half is the chance
+/// of `more + 1` heads or more in `more + fewer + 1` fair throws, so it needs
+/// only multiplication and division, and comes out the same on every machine.
+fn clear(more: u32, fewer: u32, tail: f64) -> bool {
+    if more <= fewer {
+        return false;
+    }
+    let throws = u64::from(more) + u64::from(fewer) + 1;
+    // The chance of exactly more + 1 heads, halved as it grows so that it
+    // neither overflows nor vanishes on the way.
+    let mut halvings = throws;
+    let mut exactly = 1.0;
+    for i in 1..=u64::from(fewer) {
+        exactly *= (u64::from(more) + 1 + i) as f64 / i as f64;
+        while exactly >= 1.0 && halvings > 0 {
+            exactly *= 0.5;
+            halvings -= 1;
+        }
+    }
+    while halvings > 0 && exactly > 0.0 {
+        exactly *= 0.5;
+        halvings -= 1;
+    }
+    let (mut sum, mut term) = (exactly, exactly);
+    for heads in u64::from(more) + 1..throws {
+        term *= (throws - heads) as f64 / (heads + 1) as f64;
+        sum += term;
+    }
+    sum < tail
+}
+
+/// What a group did with a comment ([`Side`]).
+pub fn side(votes: &Votes, rule: &Rule) -> Side {
+    if clear(votes.agree, votes.disagree, rule.side_tail) {
+        Side::Agrees
+    } else if !clear(votes.disagree, votes.agree, rule.side_tail) {
+        Side::Neither
+    } else if votes.agree == 0 {
+        Side::NobodyAgreed
+    } else {
+        Side::Disagrees
+    }
+}
+
+/// The comments the groups are furthest apart on ([`Report::apart`]).
+fn apart(comments: &[Comment], rule: &Rule) -> Vec<i32> {
+    let one_side = |c: &Comment| {
+        c.sides.iter().all(|s| *s == Side::Agrees)
+            || c.sides.iter().all(|s| *s == Side::Neither)
+            || c.sides.iter().all(|s| s.bears_out(Side::Disagrees))
+    };
+    let mut apart: Vec<&Comment> = comments
+        .iter()
+        .filter(|c| c.inclusion != Inclusion::TooFewVotes && !one_side(c))
+        .collect();
+    apart.sort_by(|a, b| {
+        compare(b.distance, a.distance)
+            .then(b.votes.voters().cmp(&a.votes.voters()))
+            .then(a.id.cmp(&b.id))
+    });
+    apart.truncate(rule.apart_most as usize);
+    apart.iter().map(|c| c.id).collect()
 }
 
 /// Two shares `(part, whole)` compared exactly; one with no whole is the
@@ -152,6 +230,8 @@ pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
             consensus_either_way: consensus_either_way(&c.groups),
             inclusion: inclusion(&c.groups, &members, rule),
             same_side: same_side(&c.groups),
+            distance: distance(&c.groups),
+            sides: c.groups.iter().map(|g| side(g, rule)).collect(),
         })
         .collect();
     let by_id: BTreeMap<i32, &Comment> = comments.iter().map(|c| (c.id, c)).collect();
@@ -218,8 +298,11 @@ pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
                 id: g.id,
                 label: label.to_string(),
                 members: g.members,
+                representative: g.representative.clone(),
             })
             .collect(),
+        apart: apart(&comments, rule),
+        how_groups_differ: None,
         order,
         totals: Totals {
             votes,
@@ -306,6 +389,7 @@ fn check_rule(rule: &Rule) -> Result<(), Invalid> {
         || rule.statement_most < rule.statement_least
         || rule.narrative_one_in == 0
         || rule.narrative_most < rule.narrative_least
+        || !(rule.side_tail > 0.0 && rule.side_tail < 0.5)
     {
         return invalid("the rule does not hold together");
     }
@@ -345,6 +429,17 @@ fn check_inputs(inputs: &Inputs) -> Result<(), Invalid> {
         check_comment(comment, inputs)?;
     }
     let known: BTreeSet<i32> = inputs.comments.iter().map(|c| c.id).collect();
+    for group in &inputs.groups {
+        let mut seen = BTreeSet::new();
+        for r in &group.representative {
+            if !known.contains(&r.comment) || !seen.insert(r.comment) {
+                return invalid(format!(
+                    "group {}: comment {} is not in the inputs, or is there twice",
+                    group.id, r.comment
+                ));
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     for topic in &inputs.topics {
         let id = topic_id(topic.level, topic.cluster);

@@ -16,15 +16,41 @@
   "groups": [
    {
     "id": 0,
-    "members": 40
+    "members": 40,
+    "representative": [
+     {
+      "comment": 3,
+      "by": "agree"
+     },
+     {
+      "comment": 5,
+      "by": "agree"
+     }
+    ]
    },
    {
     "id": 1,
-    "members": 20
+    "members": 20,
+    "representative": [
+     {
+      "comment": 3,
+      "by": "disagree"
+     },
+     {
+      "comment": 5,
+      "by": "disagree"
+     }
+    ]
    },
    {
     "id": 2,
-    "members": 100
+    "members": 100,
+    "representative": [
+     {
+      "comment": 5,
+      "by": "agree"
+     }
+    ]
    }
   ],
   "comments": [
@@ -324,6 +350,98 @@
      5,
      6
     ]
+   }
+  ]
+ },
+ "how_groups_differ": {
+  "groups": [
+   {
+    "group": "A",
+    "sentences": [
+     {
+      "clauses": [
+       {
+        "text": "Group A would have dogs on a lead by the river.",
+        "claims": [
+         {
+          "comment": 3,
+          "sides": [
+           {
+            "group": "A",
+            "side": "agrees"
+           },
+           {
+            "group": "B",
+            "side": "disagrees"
+           },
+           {
+            "group": "C",
+            "side": "neither"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "group": "B",
+    "sentences": [
+     {
+      "clauses": [
+       {
+        "text": "Group B would let dogs run",
+        "claims": [
+         {
+          "comment": 3,
+          "sides": [
+           {
+            "group": "A",
+            "side": "agrees"
+           },
+           {
+            "group": "B",
+            "side": "disagrees"
+           },
+           {
+            "group": "C",
+            "side": "neither"
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "text": ", and is split on publishing what the cleaning costs, which the other groups want.",
+        "claims": [
+         {
+          "comment": 5,
+          "sides": [
+           {
+            "group": "A",
+            "side": "agrees"
+           },
+           {
+            "group": "B",
+            "side": "neither"
+           },
+           {
+            "group": "C",
+            "side": "agrees"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "group": "C",
+    "sentences": []
    }
   ]
  },

@@ -64,7 +64,13 @@ const inputs = {
   run: { job_id: map.run.jobId, created_at: map.run.createdAt, selection: null, topic_model: map.run.topicModel },
   read_at_ms: last,
   conversation: { title: map.title, participants: voters.size, first_vote_ms: first, last_vote_ms: last },
-  groups: groups.map((id) => ({ id, members: groupVotes[id]["n-members"] })),
+  groups: groups.map((id) => ({
+    id,
+    members: groupVotes[id]["n-members"],
+    representative: math.repness[id]
+      .filter((r) => ids.includes(r.tid))
+      .map((r) => ({ comment: r.tid, by: r["repful-for"] })),
+  })),
   comments: ids.map((id) => ({
     id,
     text: comments.get(id)["comment-body"],

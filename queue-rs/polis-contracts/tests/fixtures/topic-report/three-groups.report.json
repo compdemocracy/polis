@@ -20,25 +20,165 @@
     "statement_most": 10,
     "narrative_one_in": 3,
     "narrative_least": 3,
-    "narrative_most": 10
+    "narrative_most": 10,
+    "side_tail": 0.05,
+    "apart_most": 40
   },
   "groups": [
     {
       "id": 0,
       "label": "A",
-      "members": 40
+      "members": 40,
+      "representative": [
+        {
+          "comment": 3,
+          "by": "agree"
+        },
+        {
+          "comment": 5,
+          "by": "agree"
+        }
+      ]
     },
     {
       "id": 1,
       "label": "B",
-      "members": 20
+      "members": 20,
+      "representative": [
+        {
+          "comment": 3,
+          "by": "disagree"
+        },
+        {
+          "comment": 5,
+          "by": "disagree"
+        }
+      ]
     },
     {
       "id": 2,
       "label": "C",
-      "members": 100
+      "members": 100,
+      "representative": [
+        {
+          "comment": 5,
+          "by": "agree"
+        }
+      ]
     }
   ],
+  "apart": [
+    3,
+    5
+  ],
+  "how_groups_differ": {
+    "groups": [
+      {
+        "group": "A",
+        "sentences": [
+          {
+            "clauses": [
+              {
+                "text": "Group A would have dogs on a lead by the river.",
+                "claims": [
+                  {
+                    "comment": 3,
+                    "sides": [
+                      {
+                        "group": "A",
+                        "side": "agrees"
+                      },
+                      {
+                        "group": "B",
+                        "side": "disagrees"
+                      },
+                      {
+                        "group": "C",
+                        "side": "neither"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "group": "B",
+        "sentences": [
+          {
+            "clauses": [
+              {
+                "text": "Group B would let dogs run",
+                "claims": [
+                  {
+                    "comment": 3,
+                    "sides": [
+                      {
+                        "group": "A",
+                        "side": "agrees"
+                      },
+                      {
+                        "group": "B",
+                        "side": "disagrees"
+                      },
+                      {
+                        "group": "C",
+                        "side": "neither"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "text": ", and is split on publishing what the cleaning costs, which the other groups want.",
+                "claims": [
+                  {
+                    "comment": 5,
+                    "sides": [
+                      {
+                        "group": "A",
+                        "side": "agrees"
+                      },
+                      {
+                        "group": "B",
+                        "side": "neither"
+                      },
+                      {
+                        "group": "C",
+                        "side": "agrees"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "group": "C",
+        "sentences": []
+      }
+    ],
+    "offered": [
+      3,
+      5
+    ],
+    "made": {
+      "job_id": "00000000-0000-4000-8000-000000000300",
+      "provider": "example",
+      "model": "example-model",
+      "effort": "high",
+      "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "numbers_sha256": "3961a15bcc6956b619905991f825464b8e7ccd7d0c0ac5eb5e98bdc73f7b87f8",
+      "input_tokens": 1000,
+      "output_tokens": 100,
+      "started_at_ms": 1764547201000,
+      "finished_at_ms": 1764547202000
+    }
+  },
   "order": "importance",
   "totals": {
     "votes": 1245,
@@ -163,7 +303,7 @@
           "model": "example-model",
           "effort": "high",
           "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "numbers_sha256": "5bc0c9bed89ce5549af5f372c4598be0cbfa6be0e411eff49538a99c465a052e",
+          "numbers_sha256": "3961a15bcc6956b619905991f825464b8e7ccd7d0c0ac5eb5e98bdc73f7b87f8",
           "input_tokens": 1000,
           "output_tokens": 100,
           "started_at_ms": 1764547201000,
@@ -212,7 +352,7 @@
           "model": "example-model",
           "effort": "high",
           "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "numbers_sha256": "5bc0c9bed89ce5549af5f372c4598be0cbfa6be0e411eff49538a99c465a052e",
+          "numbers_sha256": "3961a15bcc6956b619905991f825464b8e7ccd7d0c0ac5eb5e98bdc73f7b87f8",
           "input_tokens": 1000,
           "output_tokens": 100,
           "started_at_ms": 1764547201000,
@@ -309,7 +449,13 @@
       "consensus": 0.9643617021276595,
       "consensus_either_way": 0.9643617021276595,
       "inclusion": "agree",
-      "same_side": true
+      "same_side": true,
+      "distance": 0.025000000000000022,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
     },
     {
       "id": 1,
@@ -341,7 +487,13 @@
       "consensus": 0.04730395052975698,
       "consensus_either_way": 0.952696049470243,
       "inclusion": "disagree",
-      "same_side": true
+      "same_side": true,
+      "distance": 0.008271298593879234,
+      "sides": [
+        "disagrees",
+        "nobody_agreed",
+        "disagrees"
+      ]
     },
     {
       "id": 2,
@@ -373,7 +525,13 @@
       "consensus": 0.918939883645766,
       "consensus_either_way": 0.918939883645766,
       "inclusion": "agree",
-      "same_side": true
+      "same_side": true,
+      "distance": 0.045054945054945006,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
     },
     {
       "id": 3,
@@ -405,7 +563,13 @@
       "consensus": 0.5140618879749315,
       "consensus_either_way": 0.5140618879749315,
       "inclusion": "not_enough",
-      "same_side": false
+      "same_side": false,
+      "distance": 0.6878378378378378,
+      "sides": [
+        "agrees",
+        "disagrees",
+        "neither"
+      ]
     },
     {
       "id": 4,
@@ -437,7 +601,13 @@
       "consensus": 0.9602302459445315,
       "consensus_either_way": 0.9602302459445315,
       "inclusion": "agree",
-      "same_side": true
+      "same_side": true,
+      "distance": 0.030873888016745177,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
     },
     {
       "id": 5,
@@ -469,7 +639,13 @@
       "consensus": 0.8033514001806684,
       "consensus_either_way": 0.8033514001806684,
       "inclusion": "agree",
-      "same_side": false
+      "same_side": false,
+      "distance": 0.5455555555555556,
+      "sides": [
+        "agrees",
+        "neither",
+        "agrees"
+      ]
     },
     {
       "id": 6,
@@ -501,7 +677,13 @@
       "consensus": 0.7472222222222222,
       "consensus_either_way": 0.7472222222222222,
       "inclusion": "too_few_votes",
-      "same_side": true
+      "same_side": true,
+      "distance": 0.375,
+      "sides": [
+        "agrees",
+        "neither",
+        "agrees"
+      ]
     },
     {
       "id": 7,
@@ -533,7 +715,13 @@
       "consensus": 0.5127237419790611,
       "consensus_either_way": 0.5127237419790611,
       "inclusion": "not_enough",
-      "same_side": false
+      "same_side": false,
+      "distance": 0.03563829787234046,
+      "sides": [
+        "neither",
+        "neither",
+        "neither"
+      ]
     },
     {
       "id": 8,
@@ -565,7 +753,13 @@
       "consensus": 0.9243799153055051,
       "consensus_either_way": 0.9243799153055051,
       "inclusion": "agree",
-      "same_side": true
+      "same_side": true,
+      "distance": 0.05263157894736836,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
     }
   ]
 }

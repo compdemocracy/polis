@@ -1,9 +1,9 @@
 //! Builds a topic report from a case file, for the tests and the example. A
-//! case is `{inputs, rule?, narratives?, statements?}`. A text in a case says
+//! case is `{inputs, rule?, how_groups_differ?, narratives?, statements?}`. A text in a case says
 //! only its words and citations: what its job would store with it is filled in
 //! here with placeholders ([`made`]), so nothing in a case is a record of a
 //! real model call.
-use polis_contracts::topic_report::{numbers, Inputs, Invalid, Report, Rule};
+use polis_contracts::topic_report::{numbers, Inputs, Invalid, Report, Rule, Texts};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -13,6 +13,8 @@ pub struct Case {
     pub inputs: Inputs,
     #[serde(default)]
     pub rule: Option<Rule>,
+    #[serde(default)]
+    pub how_groups_differ: Option<Value>,
     #[serde(default)]
     pub narratives: Vec<Value>,
     #[serde(default)]
@@ -40,6 +42,14 @@ impl Case {
         let numbers = numbers::work_out(&self.inputs, &self.rule.unwrap_or(Rule::PRODUCT))?;
         let sha = numbers.numbers_sha256()?;
         let read = |e: serde_json::Error| Invalid(e.to_string());
+        let how_groups_differ = match self.how_groups_differ {
+            Some(mut text) => {
+                text["offered"] = json!(numbers.groups_offered());
+                text["made"] = made(200, &sha);
+                Some(serde_json::from_value(text).map_err(read)?)
+            }
+            None => None,
+        };
         let mut narratives = Vec::new();
         for (n, mut text) in self.narratives.into_iter().enumerate() {
             text["made"] = made(n, &sha);
@@ -55,6 +65,10 @@ impl Case {
             text["made"] = made(100 + n, &sha);
             statements.push(serde_json::from_value(text).map_err(read)?);
         }
-        numbers.with_texts(narratives, statements)
+        numbers.with_texts(Texts {
+            how_groups_differ,
+            narratives,
+            statements,
+        })
     }
 }

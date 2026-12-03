@@ -1,9 +1,9 @@
 //! The topic report's contract and numbers (src/topic_report/), on a public
 //! conversation and on a small made-up one with three groups and texts.
 use polis_contracts::topic_report::{
-    numbers::{consensus, consensus_either_way, inclusion, same_side, work_out},
-    CommentInput, Conversation, GroupInput, Inclusion, Inputs, Order, Report, Rule, Run,
-    TopicInput, Votes,
+    numbers::{consensus, consensus_either_way, distance, inclusion, same_side, side, work_out},
+    Answer, CommentInput, Conversation, GroupInput, GroupsText, Inclusion, Inputs, Order, Report,
+    Representative, Rule, Run, Side, Texts, TopicInput, Votes,
 };
 use serde_json::Value;
 
@@ -55,7 +55,11 @@ fn inputs(groups: usize, comments: Vec<CommentInput>, topics: Vec<TopicInput>) -
             last_vote_ms: Some(2),
         },
         groups: (0..groups as u32)
-            .map(|id| GroupInput { id, members: 100 })
+            .map(|id| GroupInput {
+                id,
+                members: 100,
+                representative: vec![],
+            })
             .collect(),
         comments,
         topics,
@@ -68,6 +72,13 @@ fn topic(level: u32, cluster: u32, comments: &[i32]) -> TopicInput {
         cluster,
         name: format!("{level}_{cluster} name"),
         comments: comments.to_vec(),
+    }
+}
+
+fn represents(comment: i32) -> Representative {
+    Representative {
+        comment,
+        by: Answer::Agree,
     }
 }
 
@@ -326,7 +337,7 @@ fn inputs_that_do_not_hold_together_are_refused() {
     };
     work_out(&good(), &Rule::PRODUCT).unwrap();
     type Change = (&'static str, fn(&mut Inputs));
-    let changes: [Change; 12] = [
+    let changes: [Change; 14] = [
         ("more important than voters", |i| {
             i.comments[0].important = 11
         }),
@@ -352,6 +363,12 @@ fn inputs_that_do_not_hold_together_are_refused() {
         }),
         ("a topic twice", |i| i.topics.push(topic(0, 0, &[1]))),
         ("a vote after the read", |i| i.read_at_ms = 1),
+        ("a representative comment that is not there", |i| {
+            i.groups[0].representative = vec![represents(7)]
+        }),
+        ("a representative comment twice", |i| {
+            i.groups[0].representative = vec![represents(0), represents(0)]
+        }),
         ("no run", |i| i.run.job_id.clear()),
     ];
     for (what, change) in changes {
@@ -386,6 +403,9 @@ fn a_changed_document_is_refused() {
         ("/comments/0/text", Value::from("Other words.")),
         ("/totals/votes", Value::from(1)),
         ("/groups/0/label", Value::from("B")),
+        ("/apart", serde_json::json!([])),
+        ("/comments/3/distance", Value::from(0.1)),
+        ("/comments/3/sides/1", Value::from("agrees")),
         ("/rule/consensus", Value::from(0.7)),
     ] {
         let mut bad = good.clone();
@@ -418,11 +438,17 @@ fn texts_are_checked_against_their_document() {
         .unwrap();
     let narrative = whole.topics[at].narrative.clone().unwrap();
     let statement = whole.topics[at].statement.clone().unwrap();
-    let with = |n, s| whole.with_texts(n, s);
+    let with = |narratives, statements| {
+        whole.with_texts(Texts {
+            how_groups_differ: whole.how_groups_differ.clone(),
+            narratives,
+            statements,
+        })
+    };
     let again = with(vec![narrative.clone()], vec![statement.clone()]).unwrap();
     assert_eq!(again, whole);
     // Without the texts it is still a whole document.
-    let bare = with(vec![], vec![]).unwrap();
+    let bare = whole.with_texts(Texts::default()).unwrap();
     assert_eq!(bare, whole.without_texts());
     bare.check().unwrap();
 
@@ -470,5 +496,141 @@ fn a_sentence_reads_as_one() {
     assert_eq!(
         statement.sentences[0].text(),
         "We want the water tested every week and more trees along the river."
+    );
+}
+
+/// A side against its definition in whole numbers: the share of Beta(a + 1,
+/// d + 1) below one half is the number of ways `a + 1` or more of `a + d + 1`
+/// throws are heads, over two to the number of throws.
+#[test]
+fn a_side_is_a_90_percent_interval_clear_of_one_half() {
+    let ways = |n: u32, least: u32| -> u128 {
+        let (mut c, mut sum) = (1u128, 0u128);
+        for k in 0..=n {
+            if k >= least {
+                sum += c;
+            }
+            c = c * u128::from(n - k) / u128::from(k + 1);
+        }
+        sum
+    };
+    let mut seen = std::collections::HashMap::new();
+    for a in 0..40u32 {
+        for d in 0..40u32 {
+            let n = a + d + 1;
+            let under = |more: u32| ways(n, more + 1) * 20 < 1u128 << n;
+            let want = match (under(a), under(d)) {
+                (true, false) => Side::Agrees,
+                (false, true) if a == 0 => Side::NobodyAgreed,
+                (false, true) => Side::Disagrees,
+                (false, false) => Side::Neither,
+                _ => panic!("both sides"),
+            };
+            assert_eq!(side(&votes(a, d, 3), &Rule::PRODUCT), want, "{a} {d}");
+            *seen.entry(want).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(seen.len(), 4);
+    // The smallest counts that say anything, and large ones.
+    let at = |a, d| side(&votes(a, d, 0), &Rule::PRODUCT);
+    assert_eq!((at(3, 0), at(4, 0)), (Side::Neither, Side::Agrees));
+    assert_eq!((at(0, 3), at(0, 4)), (Side::Neither, Side::NobodyAgreed));
+    assert_eq!(at(50_000, 50_000), Side::Neither);
+    assert_eq!(at(50_200, 49_800), Side::Neither);
+    assert_eq!(at(50_400, 49_600), Side::Agrees);
+    assert_eq!(at(49_600, 50_400), Side::Disagrees);
+    assert_eq!(at(1_000_000, 0), Side::Agrees);
+}
+
+/// Furthest apart first; not a comment all groups are on one side of, nor one
+/// some group has hardly voted on; and at most as many as the rule takes.
+#[test]
+fn the_comments_the_groups_are_furthest_apart_on() {
+    let comments = vec![
+        comment(0, 0, &[votes(90, 5, 0), votes(50, 40, 0)]),
+        comment(1, 0, &[votes(90, 5, 0), votes(5, 90, 0)]),
+        comment(2, 0, &[votes(90, 5, 0), votes(60, 30, 0)]),
+        comment(3, 0, &[votes(90, 5, 0), votes(0, 4, 0)]),
+        comment(4, 0, &[votes(0, 90, 0), votes(10, 80, 0)]),
+        comment(5, 0, &[votes(5, 90, 0), votes(80, 10, 0)]),
+    ];
+    let mut inputs = inputs(2, comments, vec![]);
+    inputs.groups[1].representative = vec![represents(4), represents(5)];
+    let report = work_out(&inputs, &Rule::PRODUCT).unwrap();
+    assert_eq!(report.apart, [1, 5, 0]);
+    assert_eq!(report.groups_offered(), [4, 5, 1, 0]);
+    let far = report.comments[1].distance.unwrap();
+    assert!((far - (91.0 / 97.0 - 6.0 / 97.0)).abs() < 1e-15);
+    assert_eq!(
+        report.comments[4].sides,
+        [Side::NobodyAgreed, Side::Disagrees]
+    );
+    assert_eq!(
+        (distance(&[]), distance(&[votes(3, 1, 0)])),
+        (None, Some(0.0))
+    );
+    let two = Rule {
+        apart_most: 2,
+        ..Rule::PRODUCT
+    };
+    assert_eq!(work_out(&inputs, &two).unwrap().apart, [1, 5]);
+}
+
+/// What is said of a group is what its votes say, for every group, or the
+/// text is refused.
+#[test]
+fn what_is_said_of_a_group_is_checked_against_its_votes() {
+    let whole = report(THREE);
+    let good = whole.how_groups_differ.clone().unwrap();
+    let with = |text| {
+        whole.with_texts(Texts {
+            how_groups_differ: Some(text),
+            ..Texts::default()
+        })
+    };
+    with(good.clone()).unwrap();
+    type Change = (&'static str, fn(&mut GroupsText));
+    let changes: [Change; 10] = [
+        ("a side the votes do not say", |t| {
+            t.groups[0].sentences[0].clauses[0].claims[0].sides[2].side = Side::Agrees
+        }),
+        ("somebody agreed", |t| {
+            t.groups[0].sentences[0].clauses[0].claims[0].sides[1].side = Side::NobodyAgreed
+        }),
+        ("a group is left out of a claim", |t| {
+            t.groups[0].sentences[0].clauses[0].claims[0]
+                .sides
+                .truncate(2)
+        }),
+        ("a group twice in a claim", |t| {
+            let sides = &mut t.groups[0].sentences[0].clauses[0].claims[0].sides;
+            sides[2] = sides[0].clone();
+        }),
+        ("a comment it was not given", |t| {
+            t.groups[0].sentences[0].clauses[0].claims[0].comment = 6
+        }),
+        ("a clause without a claim", |t| {
+            t.groups[0].sentences[0].clauses[0].claims.clear()
+        }),
+        ("the groups out of order", |t| t.groups.swap(0, 1)),
+        ("a group missing", |t| t.groups.truncate(2)),
+        ("no sentence at all", |t| {
+            t.groups.iter_mut().for_each(|g| g.sentences.clear())
+        }),
+        ("written from another document", |t| {
+            t.made.numbers_sha256 = "1".repeat(64)
+        }),
+    ];
+    for (what, change) in changes {
+        let mut bad = good.clone();
+        change(&mut bad);
+        assert!(with(bad).is_err(), "{what}");
+    }
+    assert!(Side::NobodyAgreed.bears_out(Side::Disagrees));
+    assert!(!Side::Disagrees.bears_out(Side::NobodyAgreed));
+    assert_eq!(
+        good.groups[1].sentences[0].text(),
+        "Group B would let dogs run, and is split on publishing what the cleaning costs, \
+         which the other groups want."
     );
 }

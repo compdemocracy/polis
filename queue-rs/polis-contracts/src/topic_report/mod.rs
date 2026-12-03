@@ -3,18 +3,20 @@
 //! One document per conversation and Delphi run, of one moment: the topics of
 //! the run, the comments participants were shown, the votes on them by
 //! opinion group, what the votes say (importance, group-informed consensus,
-//! which comments have enough consensus to include), and, where they are
-//! written, each topic's narrative report and collective statement. The votes
-//! in the document are the votes its texts were written from.
+//! which comments have enough consensus to include, where the groups stand
+//! apart), and, where they are written, how the groups differ and each
+//! topic's narrative report and collective statement. The votes in the
+//! document are the votes its texts were written from.
 //!
 //! Who makes it, in order:
 //!
 //! 1. A numbers job reads the run, the groups, the comments and the votes at
 //!    one moment ([`Inputs`]) and works the document out
 //!    ([`numbers::work_out`]). No text is in it yet; it is whole without any.
-//! 2. A narrative job writes one topic's [`Narrative`], and a statement job one
-//!    topic's [`Statement`], each from that document and naming it by its
-//!    digest ([`Report::numbers_sha256`]).
+//! 2. A groups job writes how the groups differ ([`GroupsText`]), a narrative
+//!    job one topic's [`Narrative`], and a statement job one topic's
+//!    [`Statement`], each from that document and naming it by its digest
+//!    ([`Report::numbers_sha256`]).
 //! 3. [`Report::with_texts`] puts the texts into the document they were
 //!    written from, and refuses a text written from another.
 //!
@@ -122,6 +124,13 @@ pub struct Rule {
     pub narrative_least: u32,
     /// and at most this many.
     pub narrative_most: u32,
+    /// A group is on a side when its share of agree is clear of one half: the
+    /// part of its distribution past one half is under this ([`Side`]). 0.05
+    /// is the two ends of a 90% interval.
+    pub side_tail: f64,
+    /// How the groups differ is written from at most this many of the comments
+    /// they are furthest apart on, besides each group's representative ones.
+    pub apart_most: u32,
 }
 
 impl Rule {
@@ -134,6 +143,8 @@ impl Rule {
         narrative_one_in: 3,
         narrative_least: 3,
         narrative_most: 10,
+        side_tail: 0.05,
+        apart_most: 40,
     };
 
     /// How many of `topics` topics get a narrative report.
@@ -169,6 +180,25 @@ pub struct GroupInput {
     /// The math's group id.
     pub id: u32,
     pub members: u32,
+    /// The comments the math chose as most representative of the group (its
+    /// `repness`), in its order, those among [`Inputs::comments`] only.
+    pub representative: Vec<Representative>,
+}
+
+/// A comment that represents a group, and by which answer: agreeing with it
+/// or disagreeing with it more than everyone else does.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Representative {
+    pub comment: i32,
+    pub by: Answer,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Agree,
+    Disagree,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -206,6 +236,12 @@ pub struct Report {
     pub conversation: Conversation,
     pub rule: Rule,
     pub groups: Vec<Group>,
+    /// The comments the groups are furthest apart on, furthest first, at most
+    /// [`Rule::apart_most`]: by [`Comment::distance`], of those with enough
+    /// votes from every group where the groups are not all on one side.
+    pub apart: Vec<i32>,
+    /// How the groups differ, in words. Absent until it is written.
+    pub how_groups_differ: Option<GroupsText>,
     /// What the topics are ordered by.
     pub order: Order,
     pub totals: Totals,
@@ -233,6 +269,8 @@ pub struct Group {
     /// `A`, `B`, ... in order: the name the texts and the page use.
     pub label: String,
     pub members: u32,
+    /// As [`GroupInput::representative`].
+    pub representative: Vec<Representative>,
 }
 
 /// The whole conversation, over every comment of the document.
@@ -330,9 +368,39 @@ pub struct Comment {
     /// Whether every group leans the same way (in none do more disagree than
     /// agree, or in none do more agree than disagree). With three groups or
     /// more a comment can have enough consensus while one group leans the
-    /// other way: only where this is true may a text or a page say "all
-    /// groups".
+    /// other way: only where this is true may a text or a page say
+    /// "all groups".
     pub same_side: bool,
+    /// How far apart the groups are: the highest group's share of agree less
+    /// the lowest's, the shares being those of `consensus`. Null with no
+    /// group, 0 with one.
+    pub distance: Option<f64>,
+    /// Each group's side, in the order of [`Report::groups`]. Stricter than
+    /// `same_side`, which only asks which way a group leans.
+    pub sides: Vec<Side>,
+}
+
+/// What a group did with a comment, as far as its votes can say. A group's
+/// share of agree has the distribution Beta(agree + 1, disagree + 1); it is on
+/// a side when its 90% interval is wholly on that side of one half
+/// ([`Rule::side_tail`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Agrees,
+    Disagrees,
+    /// Split, or too few votes to say.
+    Neither,
+    /// It disagrees, and nobody in it agreed.
+    NobodyAgreed,
+}
+
+impl Side {
+    /// Whether a text may claim `claimed` of a group whose side is this one.
+    /// A group in which nobody agreed also disagrees.
+    pub fn bears_out(self, claimed: Self) -> bool {
+        self == claimed || (self == Self::NobodyAgreed && claimed == Self::Disagrees)
+    }
 }
 
 /// Whether a comment can be included in a collective statement.
@@ -375,6 +443,74 @@ pub struct Made {
     pub output_tokens: u64,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
+}
+
+/// How the groups differ, as its job stores it: one model call for all the
+/// groups together.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupsText {
+    /// Every group of the document once, in its order.
+    pub groups: Vec<GroupText>,
+    /// The comments the model was given ([`Report::groups_offered`]).
+    pub offered: Vec<i32>,
+    pub made: Made,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupText {
+    /// The group's label.
+    pub group: String,
+    /// May be empty for a group there is nothing to say of, not for all.
+    pub sentences: Vec<ClaimSentence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimSentence {
+    pub clauses: Vec<ClaimClause>,
+}
+
+/// A part of a sentence about groups, and what it rests on: at least one
+/// comment, with what it claims each group did.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimClause {
+    pub text: String,
+    pub claims: Vec<Claim>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Claim {
+    pub comment: i32,
+    /// Every group once, in any order. The document refuses a side the votes
+    /// do not bear out.
+    pub sides: Vec<ClaimedSide>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimedSide {
+    /// The group's label.
+    pub group: String,
+    pub side: Side,
+}
+
+impl ClaimSentence {
+    /// The sentence as it reads, as [`Sentence::text`].
+    pub fn text(&self) -> String {
+        join(self.clauses.iter().map(|c| c.text.as_str()))
+    }
+}
+
+/// The texts of a document ([`Report::with_texts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Texts {
+    pub how_groups_differ: Option<GroupsText>,
+    pub narratives: Vec<Narrative>,
+    pub statements: Vec<Statement>,
 }
 
 /// A narrative report of one topic, as its job stores it.
@@ -427,15 +563,7 @@ impl Sentence {
     /// The sentence as it reads: the clauses in order, with a space before
     /// each but the first, unless it begins with one of `, . ; : ! ?`.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        for clause in &self.clauses {
-            let text = clause.text.trim();
-            if !out.is_empty() && !text.starts_with([',', '.', ';', ':', '!', '?']) {
-                out.push(' ');
-            }
-            out.push_str(text);
-        }
-        out
+        join(self.clauses.iter().map(|c| c.text.as_str()))
     }
 
     fn check(&self, at: &str, may_cite: &BTreeSet<i32>) -> Result<(), Invalid> {
@@ -484,6 +612,17 @@ impl Made {
     }
 }
 
+fn join<'a>(clauses: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for text in clauses.map(str::trim) {
+        if !out.is_empty() && !text.starts_with([',', '.', ';', ':', '!', '?']) {
+            out.push(' ');
+        }
+        out.push_str(text);
+    }
+    out
+}
+
 fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -492,6 +631,7 @@ impl Report {
     /// The document without its texts: what the numbers job stored.
     pub fn without_texts(&self) -> Self {
         let mut out = self.clone();
+        out.how_groups_differ = None;
         for topic in &mut out.topics {
             topic.narrative = None;
             topic.statement = None;
@@ -544,6 +684,7 @@ impl Report {
                 .map(|g| GroupInput {
                     id: g.id,
                     members: g.members,
+                    representative: g.representative.clone(),
                 })
                 .collect(),
             comments: self
@@ -563,22 +704,20 @@ impl Report {
 
     /// The document with these texts in place of any it had. Each text is
     /// checked: its topic is in the document, it was written from this
-    /// document, every clause cites comments of its topic, and a statement
-    /// was given the comments the rule offers and cites no other.
-    pub fn with_texts(
-        &self,
-        narratives: Vec<Narrative>,
-        statements: Vec<Statement>,
-    ) -> Result<Self, Invalid> {
+    /// document, every clause cites comments of its topic, a statement was
+    /// given the comments the rule offers and cites no other, and what is said
+    /// of a group is what its votes say.
+    pub fn with_texts(&self, texts: Texts) -> Result<Self, Invalid> {
         let mut out = self.without_texts();
-        for narrative in narratives {
+        out.how_groups_differ = texts.how_groups_differ;
+        for narrative in texts.narratives {
             let slot = &mut out.topic_mut(&narrative.topic)?.narrative;
             if slot.is_some() {
                 return invalid(format!("{}: two narratives", narrative.topic));
             }
             *slot = Some(narrative);
         }
-        for statement in statements {
+        for statement in texts.statements {
             let slot = &mut out.topic_mut(&statement.topic)?.statement;
             if slot.is_some() {
                 return invalid(format!("{}: two statements", statement.topic));
@@ -587,6 +726,83 @@ impl Report {
         }
         out.check_texts()?;
         Ok(out)
+    }
+
+    /// The comments how the groups differ is written from: each group's
+    /// representative ones, then the ones the groups are furthest apart on,
+    /// each once.
+    pub fn groups_offered(&self) -> Vec<i32> {
+        let mut seen = BTreeSet::new();
+        self.groups
+            .iter()
+            .flat_map(|g| g.representative.iter().map(|r| r.comment))
+            .chain(self.apart.iter().copied())
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
+    fn check_groups_text(&self, text: &GroupsText, sha: &str) -> Result<(), Invalid> {
+        let at = "how the groups differ";
+        text.made.check(at, sha)?;
+        if self.groups.len() < 2 {
+            return invalid(format!("{at}: there are no two groups"));
+        }
+        let labels: Vec<&str> = self.groups.iter().map(|g| g.label.as_str()).collect();
+        if !text
+            .groups
+            .iter()
+            .map(|g| g.group.as_str())
+            .eq(labels.iter().copied())
+        {
+            return invalid(format!("{at}: not every group once, in order"));
+        }
+        if text.groups.iter().all(|g| g.sentences.is_empty()) {
+            return invalid(format!("{at}: no sentence"));
+        }
+        if text.offered != self.groups_offered() {
+            return invalid(format!(
+                "{at}: it was not given the comments the rule offers"
+            ));
+        }
+        for sentence in text.groups.iter().flat_map(|g| &g.sentences) {
+            if sentence.clauses.is_empty() {
+                return invalid(format!("{at}: a sentence has no clause"));
+            }
+            for clause in &sentence.clauses {
+                if clause.text.trim().is_empty() || clause.claims.is_empty() {
+                    return invalid(format!("{at}: a clause has no text or cites no comment"));
+                }
+                for claim in &clause.claims {
+                    self.check_claim(claim, &labels, &text.offered)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_claim(&self, claim: &Claim, labels: &[&str], offered: &[i32]) -> Result<(), Invalid> {
+        let id = claim.comment;
+        let at = "how the groups differ";
+        let comment = self.comments.iter().find(|c| c.id == id);
+        let Some(comment) = comment.filter(|_| offered.contains(&id)) else {
+            return invalid(format!("{at}: comment {id} may not be cited"));
+        };
+        if claim.sides.len() != labels.len() {
+            return invalid(format!("{at}: comment {id}: not every group once"));
+        }
+        for (label, side) in labels.iter().zip(&comment.sides) {
+            let mut claimed = claim.sides.iter().filter(|s| s.group == *label);
+            match (claimed.next(), claimed.next()) {
+                (Some(one), None) if side.bears_out(one.side) => {}
+                (Some(_), None) => {
+                    return invalid(format!(
+                        "{at}: comment {id}: group {label}'s votes do not say that"
+                    ));
+                }
+                _ => return invalid(format!("{at}: comment {id}: not every group once")),
+            }
+        }
+        Ok(())
     }
 
     fn topic_mut(&mut self, id: &str) -> Result<&mut Topic, Invalid> {
@@ -598,6 +814,9 @@ impl Report {
 
     fn check_texts(&self) -> Result<(), Invalid> {
         let sha = self.numbers_sha256()?;
+        if let Some(text) = &self.how_groups_differ {
+            self.check_groups_text(text, &sha)?;
+        }
         for topic in &self.topics {
             if let Some(n) = &topic.narrative {
                 let at = format!("{} narrative", topic.id);

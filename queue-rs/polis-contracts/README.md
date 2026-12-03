@@ -274,8 +274,8 @@ per-family producer provenance. The two route switches remain off by default.
 The topic report of one conversation: one stored document per conversation
 and Delphi run, of one moment. It holds the run's topics in the report's
 order, the comments participants are shown, the votes on them by opinion
-group, the numbers the votes give, and each topic's narrative report and
-collective statement where they are written. No route serves it and no job
+group, the numbers the votes give, and, where they are written, how the groups differ
+and each topic's narrative report and collective statement. No route serves it and no job
 stores it yet. The types are in `src/topic_report/mod.rs`, the numbers in
 `src/topic_report/numbers.rs`.
 
@@ -291,6 +291,10 @@ convention before they come here. A document holds no participant.
 | `consensus_either_way` | The larger of that and the same number for disagreeing. |
 | `inclusion` | `agree` when `consensus` is 0.8 or more, `disagree` when the same number for disagreeing is (`consensus` 0.2 or less), both only with votes from at least 5% of every group; else `not_enough`, or `too_few_votes` when some group has too few. |
 | `same_side` | Every group leans the same way. With three groups or more a comment can have enough consensus while one group leans the other way: only where this is true may a page or a text say "all groups". |
+| `distance` | How far apart the groups are on a comment: the highest group's share of agree less the lowest's. |
+| `sides` | What each group did with a comment at a 90% interval: `agrees`, `disagrees`, `nobody_agreed` (it disagrees, and nobody in it agreed) or `neither` (split, or too few votes to say). |
+| `representative` of a group | The comments the math chose for it, and whether by agreeing or disagreeing. |
+| `apart` | The 40 comments the groups are furthest apart on, of those with enough votes from every group where the groups are not all on one side. A small or united conversation has few, or none. |
 | `importance` | The share of votes that said important, plain. Null for everything when nobody in the conversation said it (`order` is then `consensus`). |
 | a topic's `consensus`, `consensus_either_way` | The means over its comments. |
 | a topic's `included` | Its comments with enough consensus, most important first, then by `consensus_either_way`, then by votes. A collective statement is written from the first ten. |
@@ -307,7 +311,13 @@ disagree with can be included, and a voter is counted once in the share of a
 group that voted (the pages add agrees and disagrees to a count that already
 holds them).
 
-**The texts.** A narrative or a statement is sentences of clauses, and every
+**How the groups differ** is one text for the conversation: a few sentences for
+each group, from each group's representative comments and those of `apart`.
+Every clause names its comment and what it claims every group did with it, and
+the document refuses a claim the votes do not bear out. It may be absent, and
+needs two groups.
+
+**The other texts.** A narrative or a statement is sentences of clauses, and every
 clause cites at least one comment: of its topic for a narrative, of the
 comments the rule offers for a statement. Each text carries how it was
 generated (`made`: the job, the model, the effort, the prompt's digest, the
@@ -325,7 +335,7 @@ document's own counts and rule and refuses a document that says otherwise.
   data in this repository, and records the consensus the report's own
   JavaScript gives each comment, which the test compares to the last bit.
 - `three-groups.report.json`: a small made-up conversation with three groups,
-  importance, one narrative and one statement. How its texts were generated is
+  importance, how the groups differ, one narrative and one statement. How its texts were generated is
   placeholders.
 
 To write a document from a case file:
