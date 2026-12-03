@@ -25,6 +25,7 @@ pub mod draw;
 mod dupkeys;
 pub mod floor;
 pub mod params;
+pub mod plan_draw;
 mod receipt;
 pub mod registry;
 pub mod stored;
@@ -43,6 +44,7 @@ pub use params::{
     HistoricalProvenance, LiftParams, MetaComments, MetaPolicy, NormalizedLiftParams,
     SymmetricGicParams, SymmetricParams, TermParams,
 };
+pub use plan_draw::{Fallback, PlanDraw};
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};
 pub use stored::{
     MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES,

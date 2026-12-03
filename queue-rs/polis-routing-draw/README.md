@@ -40,6 +40,15 @@ Rust test `tests/no_rule_evaluation_crate.rs`).
   (`FloorParts`, `FloorRule`, `floor_marginals`). The equation crate's
   `FloorPlan::draw` is `FloorParts::draw` over the plan's parts: one code
   path.
+- **One draw from a plan** (`src/plan_draw.rs`, `StoredPlan::draw`): the
+  database's candidate ids and a unit in, the comment and its receipt out, or
+  a closed reason (`Fallback`) for which the caller draws today's way. The
+  plan crate's `Plan::draw` is the same steps over a plan as built. A comment
+  the plan holds no score for is the rule's to decide: `stored-weights/1`
+  counts it as 1 (`stored_weights_1`), as today's draw does; `uniform/1`
+  reads no score; the floor counts it as 1 when the plan lists it as unscored
+  and refuses the draw (`needs_baseline`) when the plan does not know it
+  (`floor::resolve_with`).
 - **The receipt** (`Drawn`, `src/receipt.rs`): which comment was drawn, its
   chance, the rule and its complete parameters, and where the weights came
   from (`WeightProvenance`), with one canonical plain form
@@ -62,7 +71,7 @@ in `ci/local/polis-routing-draw.sh` refuses any of these names in code under
 
 ## 5. The hidden items
 
-Rust has no friend crates, so eight items are `pub` but `#[doc(hidden)]`.
+Rust has no friend crates, so nine items are `pub` but `#[doc(hidden)]`.
 None computes a weight.
 
 - **For the equation crate only, because they make a map or a provenance that
@@ -76,6 +85,7 @@ None computes a weight.
   calls any of the three.
 - **For the equation crate's in-module floor test:** `floor::resolve_ids`,
   `floor::Unresolved` and `FloorParts::draw_resolved`.
+- **For the plan crate's `Plan::draw`:** `plan_draw::draw_plan`.
 - **Helpers for canonical text and validation:** `registry::number`,
   `registry::exact_keys`, `params::within` and `TermParams::from_value`.
 

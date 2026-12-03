@@ -14,8 +14,8 @@
 //! dependency that can compute a weight; this file wraps what it reads into
 //! this crate's `Plan` for stored weights and uniform, through the same
 //! constructors a build uses, so their `draw` is the built plan's own
-//! function. For the floor it holds the parts; their draw is the draw
-//! crate's over stored parts.
+//! function. For the floor it holds the draw crate's plan, whose draw is the
+//! built plan's over the stored parts.
 //!
 //! Nothing here reads a clock, a file, the network or the environment, and no
 //! participant id is written: a plan holds comment ids and source ids only.
@@ -90,11 +90,8 @@ fn write_floor(floor: &StoredFloor, w: &mut Writer) {
 enum Body {
     /// Stored weights or uniform: the plan itself.
     Plan(Plan),
-    /// The floor's parts and the source its receipts name.
-    Floor {
-        floor: StoredFloor,
-        source: SourceId,
-    },
+    /// The floor, as the draw crate read it.
+    Floor(reader::StoredPlan),
 }
 
 /// A plan read back from its stored form.
@@ -109,32 +106,31 @@ impl StoredPlan {
     /// Validates the bytes and rebuilds the plan, with the draw crate's
     /// reader (`polis_routing_draw::stored::StoredPlan::read`, which refuses
     /// exactly as documented there): stored weights and uniform become this
-    /// crate's `Plan` through the constructors a build uses; the floor keeps
-    /// its parts.
+    /// crate's `Plan` through the constructors a build uses; the floor stays
+    /// as the draw crate holds it.
     pub fn read(bytes: &[u8]) -> Result<StoredPlan, StoredRefusal> {
-        let (rule, digest, source, body) = reader::StoredPlan::read(bytes)?.into_parts();
-        let body = match body {
-            StoredBody::StoredWeights { map, entries } => {
-                Body::Plan(Plan::stored_weights_from_parts(map, entries, source))
-            }
-            StoredBody::Uniform => Body::Plan(Plan::uniform_from_parts(source)),
-            StoredBody::Floor(floor) => Body::Floor { floor, source },
+        let read = reader::StoredPlan::read(bytes)?;
+        let (rule, digest) = ((*read.rule()).into(), *read.rule_digest());
+        let body = match read.body() {
+            StoredBody::StoredWeights { map, entries } => Body::Plan(
+                Plan::stored_weights_from_parts(map.clone(), *entries, read.source().clone()),
+            ),
+            StoredBody::Uniform => Body::Plan(Plan::uniform_from_parts(read.source().clone())),
+            StoredBody::Floor(_) => Body::Floor(read),
         };
-        Ok(StoredPlan {
-            rule: rule.into(),
-            digest,
-            body,
-        })
+        Ok(StoredPlan { rule, digest, body })
     }
 
     /// The stored form again: the bytes this plan was read from.
     pub fn to_stored(&self) -> Vec<u8> {
         match &self.body {
             Body::Plan(plan) => plan.to_stored(),
-            Body::Floor { floor, source } => {
+            Body::Floor(read) => {
                 let mut w = Writer(Vec::new());
-                w.header(&self.rule, KIND_FLOOR, source);
-                write_floor(floor, &mut w);
+                w.header(&self.rule, KIND_FLOOR, read.source());
+                if let Some(floor) = read.floor() {
+                    write_floor(floor, &mut w);
+                }
                 w.0
             }
         }
@@ -150,42 +146,45 @@ impl StoredPlan {
     pub fn kind(&self) -> PlanKind {
         match &self.body {
             Body::Plan(p) => p.kind(),
-            Body::Floor { .. } => PlanKind::Floor,
+            Body::Floor(_) => PlanKind::Floor,
         }
     }
     /// The source id every receipt of this plan names.
     pub fn source(&self) -> &SourceId {
         match &self.body {
             Body::Plan(p) => p.source(),
-            Body::Floor { source, .. } => source,
+            Body::Floor(read) => read.source(),
         }
     }
     /// The plan, for stored weights and uniform; `None` for the floor.
     pub fn plan(&self) -> Option<&Plan> {
         match &self.body {
             Body::Plan(p) => Some(p),
-            Body::Floor { .. } => None,
+            Body::Floor(_) => None,
         }
     }
     pub fn into_plan(self) -> Option<Plan> {
         match self.body {
             Body::Plan(p) => Some(p),
-            Body::Floor { .. } => None,
+            Body::Floor(_) => None,
         }
     }
     /// The floor's parts; `None` for the other variants.
     pub fn floor(&self) -> Option<&StoredFloor> {
         match &self.body {
-            Body::Floor { floor, .. } => Some(floor),
+            Body::Floor(read) => read.floor(),
             Body::Plan(_) => None,
         }
     }
 
-    /// Draws as the plan built from the same read draws: for stored weights
-    /// and uniform it is `Plan::draw` itself. `None` for the floor, whose
-    /// draw over stored parts is the draw crate's.
-    pub fn draw(&self, sql_candidates: &[i32], unit: f64) -> Option<Result<PlanDraw, Fallback>> {
-        self.plan().map(|p| p.draw(sql_candidates, unit))
+    /// Draws as the plan built from the same read draws, with the same
+    /// receipt: for stored weights and uniform it is `Plan::draw` itself, for
+    /// the floor the draw crate's draw over the stored parts.
+    pub fn draw(&self, sql_candidates: &[i32], unit: f64) -> Result<PlanDraw, Fallback> {
+        match &self.body {
+            Body::Plan(plan) => plan.draw(sql_candidates, unit),
+            Body::Floor(read) => read.draw(sql_candidates, unit),
+        }
     }
 }
 

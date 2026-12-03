@@ -81,6 +81,7 @@ fn held(key: WeightsKey, job_n: u8, root_n: u8, order_key: i64, state: ChainStat
             root_job_id: job(root_n),
             order_key,
             output_sha256: Sha256::digest(&bytes).into(),
+            skipped_updates: None,
             chain_state: state,
         },
         StoredPlan::read(&bytes).unwrap(),
