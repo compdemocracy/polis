@@ -2,10 +2,12 @@
 //! conversation and on a small made-up one with three groups and texts.
 use polis_contracts::topic_report::{
     numbers::{consensus, consensus_either_way, distance, inclusion, same_side, side, work_out},
-    Answer, CommentInput, Conversation, GroupInput, GroupsText, Inclusion, Inputs, Order, Report,
-    Representative, Rule, Run, Side, Texts, TopicInput, Votes,
+    Answer, CommentInput, Conversation, GroupInput, GroupsText, Inclusion, Inputs, Made,
+    MathResult, Narrative, Order, Report, Representative, Rule, Run, Sentence, Side, Statement,
+    TextName, Texts, TopicInput, Votes,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 #[path = "support/topic_report_case.rs"]
 mod case;
@@ -13,6 +15,7 @@ mod case;
 const BIODIVERSITY: &str = include_str!("fixtures/topic-report/biodiversity.inputs.json");
 const PRODUCT: &str = include_str!("fixtures/topic-report/biodiversity.product.json");
 const THREE: &str = include_str!("fixtures/topic-report/three-groups.case.json");
+const READER: &str = include_str!("fixtures/topic-report/three-groups.reader.json");
 
 fn report(case: &str) -> Report {
     let case: case::Case = serde_json::from_str(case).unwrap();
@@ -48,6 +51,7 @@ fn inputs(groups: usize, comments: Vec<CommentInput>, topics: Vec<TopicInput>) -
             topic_model: None,
         },
         read_at_ms: 2,
+        math: None,
         conversation: Conversation {
             title: "t".into(),
             participants: 1000,
@@ -80,6 +84,61 @@ fn represents(comment: i32) -> Representative {
         comment,
         by: Answer::Agree,
     }
+}
+
+fn numbers(groups: usize, comments: Vec<CommentInput>, topics: Vec<TopicInput>) -> Report {
+    work_out(&inputs(groups, comments, topics), &Rule::PRODUCT).unwrap()
+}
+
+/// How a text of this document was generated: placeholders.
+fn made(of: &Report) -> Made {
+    serde_json::from_value(case::made(0, &of.numbers_sha256().unwrap())).unwrap()
+}
+
+fn sentence(citations: &[i32]) -> Sentence {
+    serde_json::from_value(json!({"clauses": [{"text": "Words.", "citations": citations}]}))
+        .unwrap()
+}
+
+fn narrative(of: &Report, topic: &str, citations: &[i32]) -> Narrative {
+    serde_json::from_value(json!({
+        "topic": topic,
+        "lead": sentence(citations),
+        "paragraphs": [{"title": "Title", "sentences": [sentence(citations)]}],
+        "made": made(of),
+    }))
+    .unwrap()
+}
+
+fn statement(of: &Report, topic: &str, citations: &[i32]) -> Statement {
+    let offered = of.topics.iter().find(|t| t.id == topic).unwrap();
+    serde_json::from_value(json!({
+        "topic": topic,
+        "sentences": [sentence(citations)],
+        "offered": offered.offered(&of.rule),
+        "made": made(of),
+    }))
+    .unwrap()
+}
+
+/// One sentence about each group that says these sides of one comment.
+fn groups_text(of: &Report, comment: i32, sides: &[Side]) -> GroupsText {
+    let labels = of.groups.iter().map(|g| &g.label);
+    let sides: Vec<Value> = labels
+        .clone()
+        .zip(sides)
+        .map(|(group, side)| json!({"group": group, "side": side}))
+        .collect();
+    let clause = json!({"text": "Words.", "claims": [{"comment": comment, "sides": sides}]});
+    let groups: Vec<Value> = labels
+        .map(|group| json!({"group": group, "sentences": [{"clauses": [clause]}]}))
+        .collect();
+    serde_json::from_value(json!({
+        "groups": groups,
+        "offered": of.groups_offered(),
+        "made": made(of),
+    }))
+    .unwrap()
 }
 
 /// The number is the one the report's topic pages show, to the last bit, for
@@ -136,6 +195,10 @@ fn the_documents_are_as_recorded() {
         let sha = back.numbers_sha256().unwrap();
         assert_eq!(back.without_texts().numbers_sha256().unwrap(), sha);
     }
+    let reader = report(THREE).for_reader(&BTreeSet::from([2]));
+    let written = serde_json::to_string_pretty(&reader).unwrap() + "\n";
+    assert!(written == READER, "the reader's form is not as recorded");
+    assert_eq!(serde_json::from_str::<Report>(READER).unwrap(), reader);
 }
 
 #[test]
@@ -211,6 +274,20 @@ fn enough_consensus_is_not_always_every_group() {
     let all = report.comments.iter().find(|c| c.id == 1).unwrap();
     assert_eq!(all.inclusion, Inclusion::Disagree);
     assert!(all.same_side);
+    // Nor where a group is even or only passed: nobody can say it agrees.
+    let most = votes(99, 0, 0);
+    for (third, same) in [
+        (votes(0, 0, 60), false),
+        (votes(20, 20, 0), false),
+        (votes(21, 20, 0), true),
+    ] {
+        let groups = [most, most, third];
+        let included = inclusion(&groups, &[100; 3], &Rule::PRODUCT);
+        assert_eq!((included, same_side(&groups)), (Inclusion::Agree, same));
+        let flipped = groups.map(|v| votes(v.disagree, v.agree, v.pass));
+        assert_eq!(same_side(&flipped), same);
+    }
+    assert!(!same_side(&[]));
 }
 
 #[test]
@@ -258,6 +335,158 @@ fn ties_and_conversations_without_importance() {
         assert_eq!(report.totals.importance.is_some(), important > 0);
         assert_eq!(report.comments[0].importance.is_some(), important > 0);
     }
+}
+
+/// The rule says how many must have said important before anything is ordered
+/// by it. Under that the marks order nothing, and no importance is given.
+#[test]
+fn importance_orders_from_as_many_marks_as_the_rule_says() {
+    let comments = || {
+        vec![
+            comment(0, 0, &[votes(45, 5, 0)]),
+            comment(1, 2, &[votes(44, 6, 0)]),
+            comment(2, 1, &[votes(43, 7, 0)]),
+        ]
+    };
+    let topics = || {
+        vec![
+            topic(0, 0, &[0, 1, 2]),
+            topic(0, 1, &[0]),
+            topic(0, 2, &[1]),
+        ]
+    };
+    for (least, order, first, included, importance) in [
+        (3, Order::Importance, "0_2", [1, 2, 0], Some(2.0 / 50.0)),
+        (4, Order::Consensus, "0_1", [0, 1, 2], None),
+    ] {
+        let rule = Rule {
+            importance_least: least,
+            ..Rule::PRODUCT
+        };
+        let report = work_out(&inputs(1, comments(), topics()), &rule).unwrap();
+        assert_eq!((report.order, report.topics[0].id.as_str()), (order, first));
+        let all = report.topics.iter().find(|t| t.id == "0_0").unwrap();
+        assert_eq!(all.included, included);
+        assert_eq!(report.comments[1].importance, importance);
+        assert_eq!(report.totals.importance.is_some(), importance.is_some());
+        assert_eq!(
+            (report.totals.important, report.comments[1].important),
+            (3, 2)
+        );
+        report.check().unwrap();
+    }
+    assert_eq!(Rule::PRODUCT.importance_least, 1);
+}
+
+/// After importance: consensus either way, then votes, then the lower id for a
+/// comment and the finer topic, then the lower cluster, for a topic.
+#[test]
+fn what_decides_between_equals() {
+    let comments = || {
+        vec![
+            // Nobody said important. Comment 2 is 47 of 52 against, the others
+            // are 46 of 52 for, and comment 1 has ten passes more.
+            comment(0, 0, &[votes(45, 5, 0)]),
+            comment(1, 0, &[votes(45, 5, 10)]),
+            comment(2, 0, &[votes(4, 46, 0)]),
+            comment(3, 0, &[votes(45, 5, 0)]),
+        ]
+    };
+    let report = numbers(1, comments(), vec![topic(0, 0, &[0, 1, 2, 3])]);
+    assert_eq!(report.topics[0].included, [2, 1, 0, 3]);
+    let report = numbers(
+        1,
+        comments(),
+        vec![
+            topic(1, 0, &[0]),
+            topic(0, 5, &[3]),
+            topic(0, 1, &[1]),
+            topic(1, 7, &[2]),
+            topic(0, 4, &[0, 3]),
+        ],
+    );
+    let ids: Vec<&str> = report.topics.iter().map(|t| t.id.as_str()).collect();
+    // 0_4 has two comments' votes; 0_5 is finer than 1_0.
+    assert_eq!(ids, ["1_7", "0_4", "0_1", "0_5", "1_0"]);
+    let report = numbers(1, comments(), vec![topic(0, 5, &[0]), topic(0, 4, &[3])]);
+    assert_eq!(report.topics[0].id, "0_4");
+}
+
+/// The smallest topic that holds it and more; of two as small, the finer, then
+/// the lower cluster.
+#[test]
+fn the_topic_a_topic_is_inside() {
+    let comments = (0..6).map(|i| comment(i, 0, &[votes(9, 1, 0)])).collect();
+    let report = numbers(
+        1,
+        comments,
+        vec![
+            topic(0, 0, &[0]),
+            topic(1, 0, &[0, 1, 2, 3, 4]),
+            topic(2, 0, &[0, 1, 2]),
+            topic(1, 3, &[0, 1, 3]),
+            topic(1, 2, &[0, 1, 4]),
+            topic(3, 0, &[1, 5]),
+        ],
+    );
+    let inside = |id: &str| {
+        let topic = report.topics.iter().find(|t| t.id == id).unwrap();
+        topic.inside.clone()
+    };
+    assert_eq!(inside("0_0").as_deref(), Some("1_2"));
+    assert_eq!(inside("2_0").as_deref(), Some("1_0"));
+    assert_eq!((inside("1_0"), inside("3_0")), (None, None));
+}
+
+/// A statement is for a topic that gets a narrative and has three comments to
+/// include: four topics, three narratives.
+#[test]
+fn which_texts_a_topic_gets() {
+    let comments = (0..12)
+        // The lower the comment, the more important.
+        .map(|i| comment(i, 30 - i as u32, &[votes(48, 2, 0)]))
+        .collect();
+    let topics = (0..4u32)
+        .map(|k| topic(0, k, &[k as i32 * 3, k as i32 * 3 + 1, k as i32 * 3 + 2]))
+        .collect();
+    let mut inputs = inputs(1, comments, topics);
+    inputs.comments[4] = comment(4, 26, &[votes(25, 25, 0)]);
+    let report = work_out(&inputs, &Rule::PRODUCT).unwrap();
+    let chosen: Vec<(&str, usize, bool, bool)> = report
+        .topics
+        .iter()
+        .map(|t| {
+            let c = t.chosen;
+            (t.id.as_str(), t.included.len(), c.narrative, c.statement)
+        })
+        .collect();
+    assert_eq!(
+        chosen,
+        [
+            ("0_0", 3, true, true),
+            ("0_1", 2, true, false),
+            ("0_2", 3, true, true),
+            ("0_3", 3, false, false),
+        ]
+    );
+    // A text the rule does not give is refused.
+    let put = |narratives, statements| {
+        let texts = Texts {
+            how_groups_differ: None,
+            narratives,
+            statements,
+        };
+        report.with_texts(texts).map_err(|e| e.0)
+    };
+    let refused = |topic: &str| Err(format!("{topic}: the rule gives this topic none"));
+    put(vec![narrative(&report, "0_1", &[3])], vec![]).unwrap();
+    put(vec![], vec![statement(&report, "0_2", &[6])]).unwrap();
+    let fourth = put(vec![narrative(&report, "0_3", &[9])], vec![]);
+    assert_eq!(fourth, refused("0_3 narrative"));
+    let fourth = put(vec![], vec![statement(&report, "0_3", &[9])]);
+    assert_eq!(fourth, refused("0_3 statement"));
+    let too_few = put(vec![], vec![statement(&report, "0_1", &[3])]);
+    assert_eq!(too_few, refused("0_1 statement"));
 }
 
 /// More comments with enough consensus than fit: the most important are
@@ -337,7 +566,7 @@ fn inputs_that_do_not_hold_together_are_refused() {
     };
     work_out(&good(), &Rule::PRODUCT).unwrap();
     type Change = (&'static str, fn(&mut Inputs));
-    let changes: [Change; 14] = [
+    let changes: &[Change] = &[
         ("more important than voters", |i| {
             i.comments[0].important = 11
         }),
@@ -370,17 +599,128 @@ fn inputs_that_do_not_hold_together_are_refused() {
             i.groups[0].representative = vec![represents(0), represents(0)]
         }),
         ("no run", |i| i.run.job_id.clear()),
+        ("more passes in the groups than in all", |i| {
+            i.comments[0].groups[0].pass = 1
+        }),
+        ("votes, and no times of votes", |i| {
+            i.conversation.first_vote_ms = None;
+            i.conversation.last_vote_ms = None;
+        }),
+        ("more members than participants", |i| {
+            i.conversation.participants = 99
+        }),
+        ("a math result of no environment", |i| {
+            i.math = Some(MathResult {
+                env: " ".into(),
+                tick: 1,
+            })
+        }),
     ];
     for (what, change) in changes {
         let mut bad = good();
         change(&mut bad);
         assert!(work_out(&bad, &Rule::PRODUCT).is_err(), "{what}");
     }
-    let both_ways = Rule {
-        consensus: 0.5,
-        ..Rule::PRODUCT
+    for bad in [
+        Rule {
+            consensus: 0.5,
+            ..Rule::PRODUCT
+        },
+        Rule {
+            importance_least: 0,
+            ..Rule::PRODUCT
+        },
+        Rule {
+            split_within: 0.5,
+            ..Rule::PRODUCT
+        },
+    ] {
+        assert!(work_out(&good(), &bad).is_err(), "{bad:?}");
+    }
+    // As many groups as there are letters, ascending by id.
+    let groups = |n: usize| {
+        let mut inputs = inputs(n, vec![], vec![]);
+        inputs.conversation.participants = 100 * n as u32;
+        inputs
     };
-    assert!(work_out(&good(), &both_ways).is_err());
+    let report = work_out(&groups(26), &Rule::PRODUCT).unwrap();
+    assert_eq!(report.groups[25].label, "Z");
+    assert!(work_out(&groups(27), &Rule::PRODUCT).is_err());
+    let mut swapped = groups(2);
+    swapped.groups.swap(0, 1);
+    assert!(work_out(&swapped, &Rule::PRODUCT).is_err());
+}
+
+/// Votes read with the wrong sign say the opposite of the math, which read
+/// them by itself, about the comments that represent the groups.
+#[test]
+fn votes_read_with_a_flipped_sign_are_refused() {
+    fn flip(v: &mut Votes) {
+        std::mem::swap(&mut v.agree, &mut v.disagree);
+    }
+    for (case, all) in [(BIODIVERSITY, 10), (THREE, 5)] {
+        let good = report(case).inputs().unwrap();
+        let mut flipped = good.clone();
+        for c in &mut flipped.comments {
+            flip(&mut c.votes);
+            c.groups.iter_mut().for_each(flip);
+        }
+        let why = work_out(&flipped, &Rule::PRODUCT).unwrap_err().0;
+        assert!(why.starts_with(&format!("{all} of {all} rep")), "{why}");
+        // Only the groups' votes: they are more than everyone's.
+        let mut groups = good;
+        for c in &mut groups.comments {
+            c.groups.iter_mut().for_each(flip);
+        }
+        let why = work_out(&groups, &Rule::PRODUCT).unwrap_err().0;
+        assert!(why.ends_with("more than everyone's"), "{why}");
+    }
+    // Two of four may go against it, the math being older than the votes, and
+    // three may not.
+    let comments = (0..4)
+        .map(|i| comment(i, 0, &[votes(30, 10, 0), votes(10, 30, 0)]))
+        .collect();
+    let mut inputs = inputs(2, comments, vec![]);
+    let by = |against: i32| {
+        (0..4)
+            .map(|comment| Representative {
+                comment,
+                by: if comment < against {
+                    Answer::Disagree
+                } else {
+                    Answer::Agree
+                },
+            })
+            .collect()
+    };
+    for (against, holds) in [(0, true), (2, true), (3, false)] {
+        inputs.groups[0].representative = by(against);
+        let report = work_out(&inputs, &Rule::PRODUCT);
+        assert_eq!(report.is_ok(), holds, "{against}");
+    }
+    // With one group there is nobody to stand out from.
+    inputs.groups.truncate(1);
+    inputs
+        .comments
+        .iter_mut()
+        .for_each(|c| c.groups.truncate(1));
+    work_out(&inputs, &Rule::PRODUCT).unwrap();
+}
+
+/// The math says "disagree" of a small group in which all four agree, where
+/// 50 of 52 others do: its test adds one to every count. That is not a flip.
+#[test]
+fn the_maths_own_answer_is_not_taken_for_a_flipped_sign() {
+    let mut inputs = inputs(
+        2,
+        vec![comment(0, 0, &[votes(4, 0, 0), votes(50, 2, 0)])],
+        vec![],
+    );
+    let by = |by| vec![Representative { comment: 0, by }];
+    inputs.groups[0].representative = by(Answer::Disagree);
+    work_out(&inputs, &Rule::PRODUCT).unwrap();
+    inputs.groups[0].representative = by(Answer::Agree);
+    assert!(work_out(&inputs, &Rule::PRODUCT).is_err());
 }
 
 /// A document whose numbers are not its counts', or with a field it does not
@@ -407,6 +747,9 @@ fn a_changed_document_is_refused() {
         ("/comments/3/distance", Value::from(0.1)),
         ("/comments/3/sides/1", Value::from("agrees")),
         ("/rule/consensus", Value::from(0.7)),
+        ("/held_back", Value::from(1)),
+        ("/math/tick", Value::from(1)),
+        ("/topics/1/narrative/lead", Value::Null),
     ] {
         let mut bad = good.clone();
         *bad.pointer_mut(pointer).unwrap() = value;
@@ -419,6 +762,8 @@ fn a_changed_document_is_refused() {
         "/comments/0",
         "/comments/0/votes",
         "/rule",
+        "/math",
+        "/how_groups_differ/made/instructions",
     ] {
         let mut bad = good.clone();
         bad.pointer_mut(object).unwrap()["more"] = Value::from(1);
@@ -426,18 +771,14 @@ fn a_changed_document_is_refused() {
     }
 }
 
-/// A text goes only into the document it was written from, and rests only on
-/// comments it may cite.
+/// A text goes only into the document it was written from, rests only on
+/// comments it may cite, and is whole.
 #[test]
 fn texts_are_checked_against_their_document() {
     let whole = report(THREE);
-    let at = whole
-        .topics
-        .iter()
-        .position(|t| t.statement.is_some())
-        .unwrap();
-    let narrative = whole.topics[at].narrative.clone().unwrap();
-    let statement = whole.topics[at].statement.clone().unwrap();
+    let topic = whole.topics.iter().find(|t| t.id == "1_1").unwrap();
+    let narrative = topic.narrative.clone().unwrap();
+    let statement = topic.statement.clone().unwrap();
     let with = |narratives, statements| {
         whole.with_texts(Texts {
             how_groups_differ: whole.how_groups_differ.clone(),
@@ -453,27 +794,257 @@ fn texts_are_checked_against_their_document() {
     bare.check().unwrap();
 
     assert!(with(vec![narrative.clone(), narrative.clone()], vec![]).is_err());
-    let mut other = narrative.clone();
-    other.made.numbers_sha256 = "1".repeat(64);
-    assert!(with(vec![other], vec![]).is_err());
-    let mut other = narrative.clone();
-    other.topic = "9_9".into();
-    assert!(with(vec![other], vec![]).is_err());
-    // Comment 0 is of another topic.
-    let mut other = narrative;
-    other.lead.clauses[0].citations = vec![0];
-    assert!(with(vec![other], vec![]).is_err());
+    assert!(with(vec![], vec![statement.clone(), statement.clone()]).is_err());
+    type Change<T> = (&'static str, fn(&mut T));
+    let changes: &[Change<Narrative>] = &[
+        ("another document", |n| {
+            n.made.numbers_sha256 = "1".repeat(64)
+        }),
+        ("no such topic", |n| n.topic = "9_9".into()),
+        ("no lead", |n| n.lead = None),
+        ("a lead that cites another topic's comment", |n| {
+            n.lead = Some(sentence(&[0]))
+        }),
+        ("a paragraph that cites another topic's comment", |n| {
+            n.paragraphs[0].sentences[1] = sentence(&[0])
+        }),
+        ("a comment twice in a clause", |n| {
+            n.lead = Some(sentence(&[2, 2]))
+        }),
+        ("a clause that cites nothing", |n| {
+            n.lead = Some(sentence(&[]))
+        }),
+        ("a sentence with no clause", |n| {
+            n.paragraphs[0].sentences[0].clauses.clear()
+        }),
+        ("a clause with no text", |n| {
+            n.paragraphs[0].sentences[0].clauses[0].text = " ".into()
+        }),
+        ("no paragraph", |n| n.paragraphs.clear()),
+        ("a paragraph with no title", |n| {
+            n.paragraphs[0].title = " ".into()
+        }),
+        ("a paragraph with no sentence", |n| {
+            n.paragraphs[0].sentences.clear()
+        }),
+    ];
+    for (what, change) in changes {
+        let mut bad = narrative.clone();
+        change(&mut bad);
+        assert!(with(vec![bad], vec![]).is_err(), "{what}");
+    }
+    let changes: &[Change<Statement>] = &[
+        ("another document", |s| {
+            s.made.numbers_sha256 = "1".repeat(64)
+        }),
+        ("no such topic", |s| s.topic = "9_9".into()),
+        ("a clause that cites nothing", |s| {
+            s.sentences[0].clauses[0].citations.clear()
+        }),
+        // Comment 6 is of the topic and has too few votes to include.
+        ("a comment of the topic it was not given", |s| {
+            s.sentences[0].clauses[0].citations = vec![6]
+        }),
+        ("a comment twice in a clause", |s| {
+            s.sentences[0].clauses[0].citations = vec![2, 2]
+        }),
+        ("given in another order", |s| s.offered.reverse()),
+        ("no sentence", |s| s.sentences.clear()),
+    ];
+    for (what, change) in changes {
+        let mut bad = statement.clone();
+        change(&mut bad);
+        assert!(with(vec![], vec![bad]).is_err(), "{what}");
+    }
+    let changes: &[Change<Made>] = &[
+        ("the request's digest", |m| m.prompt_sha256 = "0".repeat(63)),
+        ("a digest in capitals", |m| m.prompt_sha256 = "A".repeat(64)),
+        ("the instructions' digest", |m| {
+            m.instructions.sha256 = "g".repeat(64)
+        }),
+        ("the instructions' version", |m| {
+            m.instructions.version.clear()
+        }),
+        ("the job", |m| m.job_id = " ".into()),
+        ("the provider", |m| m.provider.clear()),
+        ("the model", |m| m.model.clear()),
+        ("the effort", |m| m.effort.clear()),
+        ("thinking", |m| {
+            m.thinking_tokens = Some(m.output_tokens + 1)
+        }),
+        ("no start", |m| m.started_at_ms = 0),
+        ("an end before the start", |m| {
+            m.finished_at_ms = m.started_at_ms - 1
+        }),
+    ];
+    for (what, change) in changes {
+        let mut bad = narrative.clone();
+        change(&mut bad.made);
+        assert!(with(vec![bad], vec![]).is_err(), "{what}");
+    }
+    let mut good = narrative.clone();
+    good.made.thinking_tokens = None;
+    with(vec![good], vec![]).unwrap();
+    // A stored text under another topic than its own.
+    let mut moved = whole.clone();
+    let at = |id: &str| whole.topics.iter().position(|t| t.id == id).unwrap();
+    moved.topics[at("0_1")].narrative = Some(narrative);
+    assert!(moved.check().unwrap_err().0.contains("it is of topic 1_1"));
+    let mut moved = whole.clone();
+    moved.topics[at("0_1")].statement = Some(statement);
+    assert!(moved.check().unwrap_err().0.contains("it is of topic 1_1"));
+}
 
-    let mut other = statement.clone();
-    other.sentences[0].clauses[0].citations.clear();
-    assert!(with(vec![], vec![other]).is_err());
-    // Comment 6 is of the topic and has too few votes to include.
-    let mut other = statement.clone();
-    other.sentences[0].clauses[0].citations = vec![6];
-    assert!(with(vec![], vec![other]).is_err());
-    let mut other = statement;
-    other.offered.reverse();
-    assert!(with(vec![], vec![other]).is_err());
+/// Whoever serves the document keeps the texts that hold, and is told which do
+/// not and why.
+#[test]
+fn a_text_that_does_not_hold_leaves_the_others_in() {
+    let whole = report(THREE);
+    let topic = whole.topics.iter().find(|t| t.id == "1_1").unwrap();
+    let narrative = topic.narrative.clone().unwrap();
+    let statement = topic.statement.clone().unwrap();
+    let groups = whole.how_groups_differ.clone().unwrap();
+    let texts = || Texts {
+        how_groups_differ: Some(groups.clone()),
+        narratives: vec![narrative.clone()],
+        statements: vec![statement.clone()],
+    };
+    let (all, left_out) = whole.with_texts_that_hold(texts()).unwrap();
+    assert_eq!((all, left_out), (whole.clone(), vec![]));
+    let older = "1".repeat(64);
+    let one_left_out = |texts: Texts, name: TextName| {
+        let (with, left_out) = whole.with_texts_that_hold(texts.clone()).unwrap();
+        with.check().unwrap();
+        let [out] = left_out.as_slice() else {
+            panic!("{left_out:?}");
+        };
+        assert_eq!(out.text, name);
+        assert!(out.why.0.contains("another document"), "{}", out.why);
+        assert_eq!(whole.with_texts(texts).unwrap_err(), out.why);
+        with
+    };
+    let mut one = texts();
+    one.how_groups_differ.as_mut().unwrap().made.numbers_sha256 = older.clone();
+    let with = one_left_out(one, TextName::HowGroupsDiffer);
+    let mut expected = whole.clone();
+    expected.how_groups_differ = None;
+    assert_eq!(with, expected);
+
+    // The older of two narratives comes first, and the one that holds is in.
+    let at = whole.topics.iter().position(|t| t.id == "1_1").unwrap();
+    let mut one = texts();
+    one.narratives.insert(0, narrative.clone());
+    one.narratives[0].made.numbers_sha256 = older.clone();
+    let with = one_left_out(one, TextName::Narrative("1_1".into()));
+    assert_eq!(with, whole);
+
+    let mut one = texts();
+    one.statements[0].made.numbers_sha256 = older;
+    let with = one_left_out(one, TextName::Statement("1_1".into()));
+    assert_eq!(with.topics[at].narrative, Some(narrative.clone()));
+    assert_eq!(with.topics[at].statement, None);
+
+    // Of two that hold, the first is in.
+    let mut two = texts();
+    let mut second = narrative.clone();
+    second.lead = Some(sentence(&[4]));
+    two.narratives.push(second);
+    let (with, left_out) = whole.with_texts_that_hold(two).unwrap();
+    assert_eq!((with, left_out.len()), (whole.clone(), 1));
+}
+
+/// The ids of comments in a document: in every list, citation and claim.
+fn ids(v: &Value, out: &mut BTreeSet<i64>) {
+    match v {
+        Value::Array(all) => all.iter().for_each(|v| match v.as_i64() {
+            Some(id) => _ = out.insert(id),
+            None => ids(v, out),
+        }),
+        Value::Object(all) => all.iter().for_each(|(key, v)| match v.as_i64() {
+            Some(id) if key == "comment" => _ = out.insert(id),
+            _ => ids(v, out),
+        }),
+        _ => {}
+    }
+}
+
+/// A comment held back now takes its words, its votes, its id and every
+/// sentence that cites it with it, and changes nothing else.
+#[test]
+fn a_reader_gets_the_stored_document_without_the_comments_held_back() {
+    let whole = report(THREE);
+    let back = |ids: &[i32]| whole.for_reader(&BTreeSet::from_iter(ids.iter().copied()));
+    assert_eq!(back(&[]), whole);
+    assert_eq!(back(&[99]), whole);
+    for c in &whole.comments {
+        let reader = back(&[c.id]);
+        let value = serde_json::to_value(&reader).unwrap();
+        let mut left = BTreeSet::new();
+        ids(&value, &mut left);
+        left.extend(reader.comments.iter().map(|c| i64::from(c.id)));
+        assert!(!left.contains(&i64::from(c.id)), "comment {}", c.id);
+        assert_eq!(left.len(), whole.comments.len() - 1);
+        assert!(!value.to_string().contains(&c.text));
+        assert_eq!(reader.held_back, 1);
+        assert!(reader.check().unwrap_err().0.contains("reader's form"));
+        // Put the comments, the lists and the texts back: it is the stored one.
+        let mut same = reader;
+        same.held_back = 0;
+        same.comments = whole.comments.clone();
+        same.apart = whole.apart.clone();
+        same.how_groups_differ = whole.how_groups_differ.clone();
+        for (group, stored) in same.groups.iter_mut().zip(&whole.groups) {
+            group.representative = stored.representative.clone();
+        }
+        for (topic, stored) in same.topics.iter_mut().zip(&whole.topics) {
+            topic.comments = stored.comments.clone();
+            topic.included = stored.included.clone();
+            topic.narrative = stored.narrative.clone();
+            topic.statement = stored.statement.clone();
+        }
+        assert_eq!(same, whole);
+    }
+    // More than one, at once or one after the other.
+    let two = back(&[2, 5]);
+    assert_eq!(two.held_back, 2);
+    assert_eq!(back(&[2]).for_reader(&BTreeSet::from([2, 5])), two);
+
+    // 2 and 1 are the lead; 2, then 4 and 5, are the paragraph's sentences.
+    let texts = |held_back: &[i32]| {
+        let reader = back(held_back);
+        let topic = reader.topics.into_iter().find(|t| t.id == "1_1").unwrap();
+        (topic.narrative, topic.statement, reader.how_groups_differ)
+    };
+    let (narrative, statement, groups) = texts(&[1]);
+    let narrative = narrative.unwrap();
+    assert_eq!(narrative.lead, None);
+    assert_eq!(narrative.paragraphs[0].sentences.len(), 2);
+    let statement = statement.unwrap();
+    assert_eq!(
+        (statement.sentences.len(), statement.offered),
+        (1, vec![2, 4, 5])
+    );
+    assert_eq!(groups, whole.how_groups_differ);
+    let (narrative, statement, _) = texts(&[2, 4]);
+    assert_eq!(narrative, None);
+    assert_eq!(statement.unwrap().sentences.len(), 1);
+    let (narrative, statement, _) = texts(&[1, 4]);
+    assert_eq!(narrative.unwrap().paragraphs[0].sentences.len(), 1);
+    assert_eq!(statement, None);
+    // Group B's sentence rests on 3 and 5, Group A's on 3.
+    let groups = texts(&[5]).2.unwrap();
+    let sentences: Vec<usize> = groups.groups.iter().map(|g| g.sentences.len()).collect();
+    assert_eq!((sentences, groups.offered), (vec![1, 0, 0], vec![3, 7]));
+    assert_eq!(texts(&[3]).2, None);
+    // A paragraph that loses its sentences goes, and the lead can stay.
+    let mut only = whole.clone();
+    let at = only.topics.iter().position(|t| t.id == "1_1").unwrap();
+    let own = only.topics[at].narrative.as_mut().unwrap();
+    own.paragraphs[0].sentences.truncate(1);
+    own.lead = Some(sentence(&[1]));
+    let reader = only.for_reader(&BTreeSet::from([2]));
+    let left = reader.topics[at].narrative.as_ref().unwrap();
+    assert!(left.lead.is_some() && left.paragraphs.is_empty());
 }
 
 #[test]
@@ -485,7 +1056,7 @@ fn a_sentence_reads_as_one() {
         .find_map(|t| t.narrative.as_ref())
         .unwrap();
     assert_eq!(
-        narrative.lead.text(),
+        narrative.lead.as_ref().unwrap().text(),
         "All groups want the water tested, and all groups are against a car park on the bank."
     );
     let statement = whole
@@ -523,6 +1094,10 @@ fn a_side_is_a_90_percent_interval_clear_of_one_half() {
                 (true, false) => Side::Agrees,
                 (false, true) if a == 0 => Side::NobodyAgreed,
                 (false, true) => Side::Disagrees,
+                // Were all its agrees and disagrees the same: n throws, all heads.
+                (false, false) if 20 >= 1u128 << n => Side::TooFewVotes,
+                // Between 40% and 60%.
+                (false, false) if 5 * a.abs_diff(d) <= a + d => Side::Split,
                 (false, false) => Side::Neither,
                 _ => panic!("both sides"),
             };
@@ -530,20 +1105,35 @@ fn a_side_is_a_90_percent_interval_clear_of_one_half() {
             *seen.entry(want).or_insert(0) += 1;
         }
     }
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 6);
     // The smallest counts that say anything, and large ones.
-    let at = |a, d| side(&votes(a, d, 0), &Rule::PRODUCT);
-    assert_eq!((at(3, 0), at(4, 0)), (Side::Neither, Side::Agrees));
-    assert_eq!((at(0, 3), at(0, 4)), (Side::Neither, Side::NobodyAgreed));
-    assert_eq!(at(50_000, 50_000), Side::Neither);
-    assert_eq!(at(50_200, 49_800), Side::Neither);
+    let at = |a, d| side(&votes(a, d, 9), &Rule::PRODUCT);
+    assert_eq!((at(3, 0), at(4, 0)), (Side::TooFewVotes, Side::Agrees));
+    assert_eq!(
+        (at(0, 3), at(0, 4)),
+        (Side::TooFewVotes, Side::NobodyAgreed)
+    );
+    assert_eq!((at(0, 0), at(1, 1)), (Side::TooFewVotes, Side::TooFewVotes));
+    for (a, d) in [(2, 2), (3, 2), (6, 4), (7, 9)] {
+        assert_eq!((at(a, d), at(d, a)), (Side::Split, Side::Split), "{a} {d}");
+    }
+    for (a, d) in [(3, 1), (5, 1), (7, 2), (8, 3), (11, 5)] {
+        assert_eq!(
+            (at(a, d), at(d, a)),
+            (Side::Neither, Side::Neither),
+            "{a} {d}"
+        );
+    }
+    assert_eq!(at(50_000, 50_000), Side::Split);
+    assert_eq!(at(50_200, 49_800), Side::Split);
     assert_eq!(at(50_400, 49_600), Side::Agrees);
     assert_eq!(at(49_600, 50_400), Side::Disagrees);
     assert_eq!(at(1_000_000, 0), Side::Agrees);
 }
 
-/// Furthest apart first; not a comment all groups are on one side of, nor one
-/// some group has hardly voted on; and at most as many as the rule takes.
+/// Furthest apart first; not a comment all groups are clearly on one side of,
+/// nor one with enough consensus, nor one some group has hardly voted on; and
+/// at most as many as the rule takes.
 #[test]
 fn the_comments_the_groups_are_furthest_apart_on() {
     let comments = vec![
@@ -576,6 +1166,68 @@ fn the_comments_the_groups_are_furthest_apart_on() {
     assert_eq!(work_out(&inputs, &two).unwrap().apart, [1, 5]);
 }
 
+/// Groups of three and five people can hardly be on a side at all. The
+/// comments they oppose each other on are taken, not the one all agree with.
+#[test]
+fn small_groups_can_be_apart() {
+    let comments = vec![
+        comment(0, 0, &[votes(3, 0, 0), votes(0, 3, 0)]),
+        comment(1, 0, &[votes(3, 0, 0), votes(1, 4, 0)]),
+        comment(2, 0, &[votes(3, 0, 0), votes(5, 0, 0)]),
+    ];
+    let mut small = inputs(2, comments, vec![]);
+    small.groups[0].members = 3;
+    small.groups[1].members = 5;
+    let report = work_out(&small, &Rule::PRODUCT).unwrap();
+    assert_eq!(report.apart, [0, 1]);
+    assert_eq!(report.comments[2].sides, [Side::TooFewVotes, Side::Agrees]);
+    // Everyone in Group A agreed. The text may say only that they are few.
+    let says = |a, b| {
+        let text = groups_text(&report, 0, &[a, b]);
+        let texts = Texts {
+            how_groups_differ: Some(text),
+            ..Texts::default()
+        };
+        report.with_texts(texts).is_ok()
+    };
+    let few = Side::TooFewVotes;
+    assert!(says(few, few));
+    for claimed in [Side::Split, Side::Neither, Side::Agrees] {
+        assert!(!says(claimed, few), "{claimed:?}");
+    }
+}
+
+/// Where no group is on a side the comment is in, by its distance. Of two as
+/// far, the one with more votes, then the lower id. One group is not apart.
+#[test]
+fn which_comments_count_as_apart() {
+    let even = votes(20, 20, 0);
+    let comments = || {
+        vec![
+            comment(0, 0, &[even, even]),
+            comment(1, 0, &[votes(60, 30, 0), votes(50, 25, 0)]),
+            comment(2, 0, &[votes(30, 60, 0), votes(0, 5, 0)]),
+            comment(3, 0, &[votes(22, 18, 0), votes(18, 22, 0)]),
+            comment(4, 0, &[votes(18, 22, 0), votes(22, 18, 0)]),
+            comment(5, 0, &[votes(22, 18, 1), votes(18, 22, 0)]),
+            // Clear in one group and a lean in the other, enough consensus.
+            comment(6, 0, &[votes(95, 2, 0), votes(9, 4, 0)]),
+        ]
+    };
+    let report = numbers(2, comments(), vec![]);
+    let sides = |id: usize| report.comments[id].sides.clone();
+    assert_eq!(sides(0), [Side::Split, Side::Split]);
+    assert_eq!(sides(1), [Side::Agrees, Side::Agrees]);
+    assert_eq!(sides(2), [Side::Disagrees, Side::NobodyAgreed]);
+    assert_eq!(sides(6), [Side::Agrees, Side::Neither]);
+    let not_enough = |id: usize| report.comments[id].inclusion == Inclusion::NotEnough;
+    assert!((0..6).all(not_enough) && !not_enough(6));
+    assert_eq!(report.apart, [5, 3, 4, 0]);
+    let one = numbers(1, vec![comment(0, 0, &[even])], vec![]);
+    assert_eq!(one.comments[0].inclusion, Inclusion::NotEnough);
+    assert!(one.apart.is_empty());
+}
+
 /// What is said of a group is what its votes say, for every group, or the
 /// text is refused.
 #[test]
@@ -590,7 +1242,7 @@ fn what_is_said_of_a_group_is_checked_against_its_votes() {
     };
     with(good.clone()).unwrap();
     type Change = (&'static str, fn(&mut GroupsText));
-    let changes: [Change; 10] = [
+    let changes: &[Change] = &[
         ("a side the votes do not say", |t| {
             t.groups[0].sentences[0].clauses[0].claims[0].sides[2].side = Side::Agrees
         }),
@@ -612,6 +1264,17 @@ fn what_is_said_of_a_group_is_checked_against_its_votes() {
         ("a clause without a claim", |t| {
             t.groups[0].sentences[0].clauses[0].claims.clear()
         }),
+        ("a comment twice in a clause", |t| {
+            let claims = &mut t.groups[0].sentences[0].clauses[0].claims;
+            claims.push(claims[0].clone());
+        }),
+        ("a clause with no text", |t| {
+            t.groups[0].sentences[0].clauses[0].text = " ".into()
+        }),
+        ("a sentence with no clause", |t| {
+            t.groups[0].sentences[0].clauses.clear()
+        }),
+        ("given other comments", |t| _ = t.offered.pop()),
         ("the groups out of order", |t| t.groups.swap(0, 1)),
         ("a group missing", |t| t.groups.truncate(2)),
         ("no sentence at all", |t| {
@@ -626,8 +1289,35 @@ fn what_is_said_of_a_group_is_checked_against_its_votes() {
         change(&mut bad);
         assert!(with(bad).is_err(), "{what}");
     }
-    assert!(Side::NobodyAgreed.bears_out(Side::Disagrees));
-    assert!(!Side::Disagrees.bears_out(Side::NobodyAgreed));
+    // What is said may be less than what the votes say, in two ways only.
+    let all = [
+        Side::Agrees,
+        Side::Disagrees,
+        Side::NobodyAgreed,
+        Side::Split,
+        Side::Neither,
+        Side::TooFewVotes,
+    ];
+    for is in all {
+        for claimed in all {
+            let less = [
+                (Side::NobodyAgreed, Side::Disagrees),
+                (Side::Split, Side::Neither),
+            ];
+            let holds = is == claimed || less.contains(&(is, claimed));
+            assert_eq!(is.bears_out(claimed), holds, "{is:?} {claimed:?}");
+        }
+    }
+    // One group has no other to differ from.
+    let mut one = inputs(1, vec![comment(0, 0, &[votes(9, 1, 0)])], vec![]);
+    one.groups[0].representative = vec![represents(0)];
+    let one = work_out(&one, &Rule::PRODUCT).unwrap();
+    let texts = Texts {
+        how_groups_differ: Some(groups_text(&one, 0, &[Side::Agrees])),
+        ..Texts::default()
+    };
+    let why = one.with_texts(texts).unwrap_err().0;
+    assert!(why.contains("no two groups"), "{why}");
     assert_eq!(
         good.groups[1].sentences[0].text(),
         "Group B would let dogs run, and is split on publishing what the cleaning costs, \

@@ -28,10 +28,12 @@ pub fn made(n: usize, numbers_sha256: &str) -> Value {
         "provider": "example",
         "model": "example-model",
         "effort": "high",
+        "instructions": { "version": "example/1", "sha256": "0".repeat(64) },
         "prompt_sha256": "0".repeat(64),
         "numbers_sha256": numbers_sha256,
         "input_tokens": 1000,
         "output_tokens": 100,
+        "thinking_tokens": 40,
         "started_at_ms": 1764547201000u64,
         "finished_at_ms": 1764547202000u64,
     })

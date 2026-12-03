@@ -7,6 +7,10 @@
     "topic_model": "example-namer"
   },
   "read_at_ms": 1764547200000,
+  "math": {
+    "env": "example",
+    "tick": 412
+  },
   "conversation": {
     "title": "What should our town do about its river?",
     "participants": 170,
@@ -16,12 +20,14 @@
   "rule": {
     "consensus": 0.8,
     "group_share": 0.05,
+    "importance_least": 1,
     "statement_least": 3,
     "statement_most": 10,
     "narrative_one_in": 3,
     "narrative_least": 3,
     "narrative_most": 10,
     "side_tail": 0.05,
+    "split_within": 0.1,
     "apart_most": 40
   },
   "groups": [
@@ -69,7 +75,7 @@
   ],
   "apart": [
     3,
-    5
+    7
   ],
   "how_groups_differ": {
     "groups": [
@@ -94,7 +100,7 @@
                       },
                       {
                         "group": "C",
-                        "side": "neither"
+                        "side": "split"
                       }
                     ]
                   }
@@ -125,7 +131,7 @@
                       },
                       {
                         "group": "C",
-                        "side": "neither"
+                        "side": "split"
                       }
                     ]
                   }
@@ -143,7 +149,7 @@
                       },
                       {
                         "group": "B",
-                        "side": "neither"
+                        "side": "split"
                       },
                       {
                         "group": "C",
@@ -164,17 +170,23 @@
     ],
     "offered": [
       3,
-      5
+      5,
+      7
     ],
     "made": {
       "job_id": "00000000-0000-4000-8000-000000000300",
       "provider": "example",
       "model": "example-model",
       "effort": "high",
+      "instructions": {
+        "version": "example/1",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
       "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "numbers_sha256": "3961a15bcc6956b619905991f825464b8e7ccd7d0c0ac5eb5e98bdc73f7b87f8",
+      "numbers_sha256": "57c248dd9ad96be97aaea272ac81cc73525b0221ca8e96f05890dc50fb197557",
       "input_tokens": 1000,
       "output_tokens": 100,
+      "thinking_tokens": 40,
       "started_at_ms": 1764547201000,
       "finished_at_ms": 1764547202000
     }
@@ -271,7 +283,7 @@
               {
                 "clauses": [
                   {
-                    "text": "Testing every week is what most people called important.",
+                    "text": "More people called testing every week important than anything else.",
                     "citations": [
                       2
                     ]
@@ -302,10 +314,15 @@
           "provider": "example",
           "model": "example-model",
           "effort": "high",
+          "instructions": {
+            "version": "example/1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
           "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "numbers_sha256": "3961a15bcc6956b619905991f825464b8e7ccd7d0c0ac5eb5e98bdc73f7b87f8",
+          "numbers_sha256": "57c248dd9ad96be97aaea272ac81cc73525b0221ca8e96f05890dc50fb197557",
           "input_tokens": 1000,
           "output_tokens": 100,
+          "thinking_tokens": 40,
           "started_at_ms": 1764547201000,
           "finished_at_ms": 1764547202000
         }
@@ -351,10 +368,15 @@
           "provider": "example",
           "model": "example-model",
           "effort": "high",
+          "instructions": {
+            "version": "example/1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
           "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "numbers_sha256": "3961a15bcc6956b619905991f825464b8e7ccd7d0c0ac5eb5e98bdc73f7b87f8",
+          "numbers_sha256": "57c248dd9ad96be97aaea272ac81cc73525b0221ca8e96f05890dc50fb197557",
           "input_tokens": 1000,
           "output_tokens": 100,
+          "thinking_tokens": 40,
           "started_at_ms": 1764547201000,
           "finished_at_ms": 1764547202000
         }
@@ -418,6 +440,7 @@
       "statement": null
     }
   ],
+  "held_back": 0,
   "comments": [
     {
       "id": 0,
@@ -568,7 +591,7 @@
       "sides": [
         "agrees",
         "disagrees",
-        "neither"
+        "split"
       ]
     },
     {
@@ -643,7 +666,7 @@
       "distance": 0.5455555555555556,
       "sides": [
         "agrees",
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -677,11 +700,11 @@
       "consensus": 0.7472222222222222,
       "consensus_either_way": 0.7472222222222222,
       "inclusion": "too_few_votes",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.375,
       "sides": [
         "agrees",
-        "neither",
+        "too_few_votes",
         "agrees"
       ]
     },
@@ -718,9 +741,9 @@
       "same_side": false,
       "distance": 0.03563829787234046,
       "sides": [
-        "neither",
-        "neither",
-        "neither"
+        "split",
+        "split",
+        "split"
       ]
     },
     {

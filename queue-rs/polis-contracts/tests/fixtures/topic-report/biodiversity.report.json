@@ -7,6 +7,7 @@
     "topic_model": "qwen2.5:1.5b"
   },
   "read_at_ms": 1569214726000,
+  "math": null,
   "conversation": {
     "title": "Protecting and Restoring NZ’s Biodiversity",
     "participants": 536,
@@ -16,12 +17,14 @@
   "rule": {
     "consensus": 0.8,
     "group_share": 0.05,
+    "importance_least": 1,
     "statement_least": 3,
     "statement_most": 10,
     "narrative_one_in": 3,
     "narrative_least": 3,
     "narrative_most": 10,
     "side_tail": 0.05,
+    "split_within": 0.1,
     "apart_most": 40
   },
   "groups": [
@@ -701,6 +704,7 @@
       "statement": null
     }
   ],
+  "held_back": 0,
   "comments": [
     {
       "id": 0,
@@ -762,8 +766,8 @@
       "same_side": false,
       "distance": 0.06891025641025639,
       "sides": [
-        "neither",
-        "neither"
+        "split",
+        "split"
       ]
     },
     {
@@ -826,7 +830,7 @@
       "same_side": false,
       "distance": 0.37544014084507044,
       "sides": [
-        "neither",
+        "split",
         "disagrees"
       ]
     },
@@ -954,7 +958,7 @@
       "same_side": false,
       "distance": 0.5458393064372995,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1050,7 +1054,7 @@
       "same_side": false,
       "distance": 0.45663265306122447,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1082,7 +1086,7 @@
       "same_side": false,
       "distance": 0.5490338323550749,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1210,7 +1214,7 @@
       "same_side": true,
       "distance": 0.41509433962264153,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1274,7 +1278,7 @@
       "same_side": true,
       "distance": 0.3842383107088989,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1434,7 +1438,7 @@
       "same_side": true,
       "distance": 0.3782021782481976,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1498,7 +1502,7 @@
       "same_side": true,
       "distance": 0.3242408646423057,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1530,7 +1534,7 @@
       "same_side": true,
       "distance": 0.3498299319727891,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -1787,7 +1791,7 @@
       "distance": 0.10202531645569624,
       "sides": [
         "agrees",
-        "neither"
+        "split"
       ]
     },
     {
@@ -2074,7 +2078,7 @@
       "same_side": false,
       "distance": 0.36683073557560847,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -2586,7 +2590,7 @@
       "same_side": true,
       "distance": 0.13015873015873014,
       "sides": [
-        "neither",
+        "split",
         "disagrees"
       ]
     },
@@ -2618,7 +2622,7 @@
       "same_side": false,
       "distance": 0.5421052631578948,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -2778,7 +2782,7 @@
       "same_side": false,
       "distance": 0.4727997227997228,
       "sides": [
-        "neither",
+        "split",
         "disagrees"
       ]
     },
@@ -2810,7 +2814,7 @@
       "same_side": true,
       "distance": 0.31038961038961044,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -2843,7 +2847,7 @@
       "distance": 0.12507171543316126,
       "sides": [
         "neither",
-        "neither"
+        "split"
       ]
     },
     {
@@ -2970,8 +2974,8 @@
       "same_side": true,
       "distance": 0.00775694893341955,
       "sides": [
-        "neither",
-        "neither"
+        "split",
+        "split"
       ]
     },
     {
@@ -3063,10 +3067,10 @@
       "consensus": 0.287593984962406,
       "consensus_either_way": 0.7124060150375939,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.424812030075188,
       "sides": [
-        "neither",
+        "split",
         "disagrees"
       ]
     },
@@ -3194,7 +3198,7 @@
       "same_side": true,
       "distance": 0.30555555555555547,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3386,7 +3390,7 @@
       "same_side": true,
       "distance": 0.3480769230769232,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3450,7 +3454,7 @@
       "same_side": true,
       "distance": 0.39983164983164987,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3482,7 +3486,7 @@
       "same_side": true,
       "distance": 0.44899224806201543,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3511,10 +3515,10 @@
       "consensus": 0.7169421487603306,
       "consensus_either_way": 0.7169421487603306,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.43388429752066116,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3671,10 +3675,10 @@
       "consensus": 0.6691176470588236,
       "consensus_either_way": 0.6691176470588236,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.3382352941176471,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3706,8 +3710,8 @@
       "same_side": true,
       "distance": 0.013495276653171406,
       "sides": [
-        "neither",
-        "neither"
+        "split",
+        "split"
       ]
     },
     {
@@ -3767,10 +3771,10 @@
       "consensus": 0.34375,
       "consensus_either_way": 0.65625,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.3125,
       "sides": [
-        "neither",
+        "split",
         "disagrees"
       ]
     },
@@ -3799,10 +3803,10 @@
       "consensus": 0.3277777777777778,
       "consensus_either_way": 0.6722222222222223,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.34444444444444444,
       "sides": [
-        "neither",
+        "split",
         "disagrees"
       ]
     },
@@ -3834,7 +3838,7 @@
       "same_side": false,
       "distance": 0.35714285714285715,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3962,7 +3966,7 @@
       "same_side": true,
       "distance": 0.4159132007233274,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -3994,7 +3998,7 @@
       "same_side": false,
       "distance": 0.537962037962038,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -4122,7 +4126,7 @@
       "same_side": false,
       "distance": 0.47117794486215536,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -4315,7 +4319,7 @@
       "distance": 0.3893939393939394,
       "sides": [
         "agrees",
-        "neither"
+        "split"
       ]
     },
     {
@@ -4378,7 +4382,7 @@
       "same_side": true,
       "distance": 0.3885088919288645,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -4890,7 +4894,7 @@
       "same_side": true,
       "distance": 0.39572192513368987,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -4986,7 +4990,7 @@
       "same_side": true,
       "distance": 0.2777777777777778,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -5047,10 +5051,10 @@
       "consensus": 0.5714285714285714,
       "consensus_either_way": 0.5714285714285714,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.1428571428571429,
       "sides": [
-        "neither",
+        "split",
         "neither"
       ]
     },
@@ -5115,7 +5119,7 @@
       "distance": 0.125,
       "sides": [
         "neither",
-        "neither"
+        "split"
       ]
     },
     {
@@ -5242,7 +5246,7 @@
       "same_side": true,
       "distance": 0.19523809523809532,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -5306,7 +5310,7 @@
       "same_side": true,
       "distance": 0.1393939393939394,
       "sides": [
-        "neither",
+        "too_few_votes",
         "agrees"
       ]
     },
@@ -5370,8 +5374,8 @@
       "same_side": true,
       "distance": 0.1785714285714286,
       "sides": [
-        "neither",
-        "neither"
+        "too_few_votes",
+        "split"
       ]
     },
     {
@@ -5402,8 +5406,8 @@
       "same_side": false,
       "distance": 0.19298245614035087,
       "sides": [
-        "neither",
-        "neither"
+        "too_few_votes",
+        "split"
       ]
     },
     {
@@ -5434,7 +5438,7 @@
       "same_side": true,
       "distance": 0.09473684210526312,
       "sides": [
-        "neither",
+        "too_few_votes",
         "agrees"
       ]
     },
@@ -5495,10 +5499,10 @@
       "consensus": 0.7023809523809523,
       "consensus_either_way": 0.7023809523809523,
       "inclusion": "not_enough",
-      "same_side": true,
+      "same_side": false,
       "distance": 0.40476190476190477,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -5530,7 +5534,7 @@
       "same_side": false,
       "distance": 0.5142857142857142,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },
@@ -5562,7 +5566,7 @@
       "same_side": false,
       "distance": 0.6071428571428571,
       "sides": [
-        "neither",
+        "too_few_votes",
         "agrees"
       ]
     },
@@ -5594,7 +5598,7 @@
       "same_side": true,
       "distance": 0.40293040293040294,
       "sides": [
-        "neither",
+        "split",
         "agrees"
       ]
     },

@@ -7,6 +7,10 @@
    "topic_model": "example-namer"
   },
   "read_at_ms": 1764547200000,
+  "math": {
+   "env": "example",
+   "tick": 412
+  },
   "conversation": {
    "title": "What should our town do about its river?",
    "participants": 170,
@@ -376,7 +380,7 @@
            },
            {
             "group": "C",
-            "side": "neither"
+            "side": "split"
            }
           ]
          }
@@ -407,7 +411,7 @@
            },
            {
             "group": "C",
-            "side": "neither"
+            "side": "split"
            }
           ]
          }
@@ -425,7 +429,7 @@
            },
            {
             "group": "B",
-            "side": "neither"
+            "side": "split"
            },
            {
             "group": "C",
@@ -471,7 +475,7 @@
       {
        "clauses": [
         {
-         "text": "Testing every week is what most people called important.",
+         "text": "More people called testing every week important than anything else.",
          "citations": [
           2
          ]

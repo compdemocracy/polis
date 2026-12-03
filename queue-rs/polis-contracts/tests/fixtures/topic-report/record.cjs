@@ -63,6 +63,8 @@ const ids = map.points.id.slice().sort((a, b) => a - b);
 const inputs = {
   run: { job_id: map.run.jobId, created_at: map.run.createdAt, selection: null, topic_model: map.run.topicModel },
   read_at_ms: last,
+  // The recorded math result says neither its environment nor its tick.
+  math: null,
   conversation: { title: map.title, participants: voters.size, first_vote_ms: first, last_vote_ms: last },
   groups: groups.map((id) => ({
     id,

@@ -13,6 +13,8 @@
 //!   pages take agreeing only, and count each agree and disagree twice in the
 //!   share of a group that voted (`consensusThreshold.js` adds `A + D + S`,
 //!   where `S` is everyone who voted); here a voter is counted once.
+//!   With three groups or more the number can come out one bit under the
+//!   threshold where by hand it is exactly on it, as it does on those pages.
 //! - **Importance** is the plain share of votes that said important.
 //! - **Distance** between the groups on a comment is the highest group's share
 //!   of agree less the lowest's, from the same shares as consensus.
@@ -20,8 +22,8 @@
 //!   interval ([`side`]).
 use super::invalid;
 use super::{
-    AlsoNamed, Chosen, Comment, CommentInput, Group, Inclusion, Inputs, Invalid, Order, Report,
-    Rule, Side, Topic, TopicInput, Totals, Votes,
+    AlsoNamed, Answer, Chosen, Comment, CommentInput, Group, Inclusion, Inputs, Invalid, Order,
+    Report, Rule, Side, Topic, TopicInput, Totals, Votes,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,11 +81,11 @@ pub fn inclusion(votes: &[Votes], members: &[u32], rule: &Rule) -> Inclusion {
     }
 }
 
-/// Whether every group leans the same way, or is even.
+/// Whether every group leans the same way: an even one leans no way.
 pub fn same_side(groups: &[Votes]) -> bool {
     !groups.is_empty()
-        && (groups.iter().all(|g| g.agree >= g.disagree)
-            || groups.iter().all(|g| g.agree <= g.disagree))
+        && (groups.iter().all(|g| g.agree > g.disagree)
+            || groups.iter().all(|g| g.agree < g.disagree))
 }
 
 /// How far apart the groups are (module docs).
@@ -129,14 +131,22 @@ fn clear(more: u32, fewer: u32, tail: f64) -> bool {
 
 /// What a group did with a comment ([`Side`]).
 pub fn side(votes: &Votes, rule: &Rule) -> Side {
-    if clear(votes.agree, votes.disagree, rule.side_tail) {
+    let (agree, disagree) = (votes.agree, votes.disagree);
+    let both = agree.saturating_add(disagree);
+    if clear(agree, disagree, rule.side_tail) {
         Side::Agrees
-    } else if !clear(votes.disagree, votes.agree, rule.side_tail) {
-        Side::Neither
-    } else if votes.agree == 0 {
-        Side::NobodyAgreed
+    } else if clear(disagree, agree, rule.side_tail) {
+        if agree == 0 {
+            Side::NobodyAgreed
+        } else {
+            Side::Disagrees
+        }
+    } else if !clear(both, 0, rule.side_tail) {
+        Side::TooFewVotes
+    } else if f64::from(agree.abs_diff(disagree)) / (2.0 * f64::from(both)) <= rule.split_within {
+        Side::Split
     } else {
-        Side::Disagrees
+        Side::Neither
     }
 }
 
@@ -144,12 +154,11 @@ pub fn side(votes: &Votes, rule: &Rule) -> Side {
 fn apart(comments: &[Comment], rule: &Rule) -> Vec<i32> {
     let one_side = |c: &Comment| {
         c.sides.iter().all(|s| *s == Side::Agrees)
-            || c.sides.iter().all(|s| *s == Side::Neither)
             || c.sides.iter().all(|s| s.bears_out(Side::Disagrees))
     };
     let mut apart: Vec<&Comment> = comments
         .iter()
-        .filter(|c| c.inclusion != Inclusion::TooFewVotes && !one_side(c))
+        .filter(|c| c.sides.len() > 1 && c.inclusion == Inclusion::NotEnough && !one_side(c))
         .collect();
     apart.sort_by(|a, b| {
         compare(b.distance, a.distance)
@@ -198,7 +207,7 @@ pub(super) fn parse_topic_id(id: &str) -> Option<(u32, u32)> {
     (topic_id(level, cluster) == id).then_some((level, cluster))
 }
 
-/// `important / votes`, when anyone said important in the conversation.
+/// `important / votes`, when the report is ordered by importance.
 fn share(important: u64, votes: u64, order: Order) -> Option<f64> {
     (order == Order::Importance && votes > 0).then(|| important as f64 / votes as f64)
 }
@@ -206,12 +215,14 @@ fn share(important: u64, votes: u64, order: Order) -> Option<f64> {
 /// The document of these inputs, without texts. Refused when the inputs do
 /// not hold together: a group with more votes than members or than everyone,
 /// more people who said important than voted, a topic with a comment that is
-/// not there, ids out of order or twice.
+/// not there, ids out of order or twice, votes that say the opposite of the
+/// math's own reading of them ([`check_sign`]).
 pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
     check_rule(rule)?;
     check_inputs(inputs)?;
     let members: Vec<u32> = inputs.groups.iter().map(|g| g.members).collect();
-    let order = if inputs.comments.iter().any(|c| c.important > 0) {
+    let important = inputs.comments.iter().map(|c| u64::from(c.important)).sum();
+    let order = if important >= u64::from(rule.importance_least) {
         Order::Importance
     } else {
         Order::Consensus
@@ -259,7 +270,7 @@ pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
                 importance: share(important, votes, order),
                 consensus: mean(own.iter().map(|c| c.consensus)),
                 consensus_either_way: mean(own.iter().map(|c| c.consensus_either_way)),
-                included: included(&own),
+                included: included(&own, order),
                 chosen: Chosen::default(),
                 narrative: None,
                 statement: None,
@@ -268,7 +279,7 @@ pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
         .collect::<Vec<_>>();
     place(&mut topics);
     topics.sort_by(|a, b| {
-        compare_shares((b.important, b.votes), (a.important, a.votes))
+        by_importance(order, (a.important, a.votes), (b.important, b.votes))
             .then(compare(b.consensus_either_way, a.consensus_either_way))
             .then(b.votes.cmp(&a.votes))
             .then((a.level, a.cluster).cmp(&(b.level, b.cluster)))
@@ -283,11 +294,11 @@ pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
     }
 
     let votes = comments.iter().map(|c| c.votes.voters()).sum();
-    let important = comments.iter().map(|c| u64::from(c.important)).sum();
     Ok(Report {
         schema: super::SCHEMA.to_owned(),
         run: inputs.run.clone(),
         read_at_ms: inputs.read_at_ms,
+        math: inputs.math.clone(),
         conversation: inputs.conversation.clone(),
         rule: *rule,
         groups: inputs
@@ -312,21 +323,31 @@ pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
             consensus_either_way: mean(comments.iter().map(|c| c.consensus_either_way)),
         },
         topics,
+        held_back: 0,
         comments,
     })
 }
 
+/// The larger share of important first, when the report is ordered by it.
+fn by_importance(order: Order, a: (u64, u64), b: (u64, u64)) -> Ordering {
+    match order {
+        Order::Importance => compare_shares(b, a),
+        Order::Consensus => Ordering::Equal,
+    }
+}
+
 /// The comments with enough consensus, the one to include first first.
-fn included(own: &[&Comment]) -> Vec<i32> {
+fn included(own: &[&Comment], order: Order) -> Vec<i32> {
     let mut included: Vec<&Comment> = own
         .iter()
         .copied()
         .filter(|c| c.inclusion.included())
         .collect();
     included.sort_by(|a, b| {
-        compare_shares(
-            (u64::from(b.important), b.votes.voters()),
+        by_importance(
+            order,
             (u64::from(a.important), a.votes.voters()),
+            (u64::from(b.important), b.votes.voters()),
         )
         .then(compare(b.consensus_either_way, a.consensus_either_way))
         .then(b.votes.voters().cmp(&a.votes.voters()))
@@ -385,11 +406,13 @@ fn check_rule(rule: &Rule) -> Result<(), Invalid> {
     // Above one half, so that a comment is never included both ways.
     if !(rule.consensus > 0.5 && rule.consensus <= 1.0)
         || !(0.0..=1.0).contains(&rule.group_share)
+        || rule.importance_least == 0
         || rule.statement_least == 0
         || rule.statement_most < rule.statement_least
         || rule.narrative_one_in == 0
         || rule.narrative_most < rule.narrative_least
         || !(rule.side_tail > 0.0 && rule.side_tail < 0.5)
+        || !(0.0..0.5).contains(&rule.split_within)
     {
         return invalid("the rule does not hold together");
     }
@@ -412,15 +435,26 @@ fn ascending<T: PartialOrd>(mut ids: impl Iterator<Item = T>) -> bool {
 fn check_inputs(inputs: &Inputs) -> Result<(), Invalid> {
     let c = &inputs.conversation;
     let times_hold = match (c.first_vote_ms, c.last_vote_ms) {
-        (None, None) => true,
+        (None, None) => inputs.comments.iter().all(|c| c.votes.voters() == 0),
         (Some(first), Some(last)) => first <= last && last <= inputs.read_at_ms,
         _ => false,
     };
     if inputs.run.job_id.trim().is_empty() || inputs.read_at_ms == 0 || !times_hold {
         return invalid("the run, the moment of the read or the times of the votes do not hold");
     }
+    if inputs
+        .math
+        .as_ref()
+        .is_some_and(|m| m.env.trim().is_empty())
+    {
+        return invalid("the math result has no environment");
+    }
     if inputs.groups.len() > MAX_GROUPS || !ascending(inputs.groups.iter().map(|g| g.id)) {
         return invalid("the groups are too many or out of order");
+    }
+    let members: u64 = inputs.groups.iter().map(|g| u64::from(g.members)).sum();
+    if members > u64::from(c.participants) {
+        return invalid("the groups have more members than there are participants");
     }
     if !ascending(inputs.comments.iter().map(|c| c.id)) {
         return invalid("the comments are out of order");
@@ -440,6 +474,7 @@ fn check_inputs(inputs: &Inputs) -> Result<(), Invalid> {
             }
         }
     }
+    check_sign(inputs)?;
     let mut seen = BTreeSet::new();
     for topic in &inputs.topics {
         let id = topic_id(topic.level, topic.cluster);
@@ -456,6 +491,67 @@ fn check_inputs(inputs: &Inputs) -> Result<(), Invalid> {
         }
     }
     Ok(())
+}
+
+/// Whether the votes were read with the right sign. The math read them by
+/// itself, and says of each representative comment whether its group agrees
+/// or disagrees more than the other groups do. Were these counts flipped, they
+/// would say the opposite of most. Most and not all, because the math may be a
+/// little older than the votes. It can say nothing with fewer than two groups,
+/// or with no representative comment.
+fn check_sign(inputs: &Inputs) -> Result<(), Invalid> {
+    if inputs.groups.len() < 2 {
+        return Ok(());
+    }
+    let by_id: BTreeMap<i32, &CommentInput> = inputs.comments.iter().map(|c| (c.id, c)).collect();
+    let (mut all, mut against) = (0usize, 0usize);
+    for (at, group) in inputs.groups.iter().enumerate() {
+        for r in &group.representative {
+            let Some(comment) = by_id.get(&r.comment) else {
+                continue;
+            };
+            let more = agrees_more(&comment.groups, at);
+            all += 1;
+            against += usize::from(match r.by {
+                Answer::Agree => more < 0.0,
+                Answer::Disagree => more > 0.0,
+            });
+        }
+    }
+    if against * 2 > all {
+        return invalid(format!(
+            "{against} of {all} representative comments have votes that say the opposite of the \
+             math: were they read with a flipped sign?"
+        ));
+    }
+    Ok(())
+}
+
+/// Over zero when the group at `at` stands out from the other groups more by
+/// agreeing than by disagreeing, under zero the other way. It is how the math
+/// chooses a representative comment's answer
+/// (`delphi/polismath/pca_kmeans_rep/repness.py`: `rat` less `rdt`, each
+/// `two_prop_test_vectorized`), so that the same votes give the same answer.
+fn agrees_more(groups: &[Votes], at: usize) -> f64 {
+    let (mut own, mut others) = ([0.0; 3], [0.0; 3]);
+    for (i, g) in groups.iter().enumerate() {
+        let to = if i == at { &mut own } else { &mut others };
+        to[0] += f64::from(g.agree);
+        to[1] += f64::from(g.disagree);
+        to[2] += g.voters() as f64;
+    }
+    let test = |answer: usize| {
+        let (x, n) = (own[answer] + 1.0, own[2] + 1.0);
+        let (y, m) = (others[answer] + 1.0, others[2] + 1.0);
+        let all = (x + y) / (n + m);
+        let error = (all * (1.0 - all) * (1.0 / n + 1.0 / m)).sqrt();
+        if error > 0.0 {
+            (x / n - y / m) / error
+        } else {
+            0.0
+        }
+    };
+    test(0) - test(1)
 }
 
 fn check_comment(comment: &CommentInput, inputs: &Inputs) -> Result<(), Invalid> {
@@ -487,7 +583,10 @@ fn check_comment(comment: &CommentInput, inputs: &Inputs) -> Result<(), Invalid>
             *total += u64::from(n);
         }
     }
-    // A flipped sign, or groups and votes of two moments, shows here.
+    // Shows the groups' votes read later than everyone's, or only one of the
+    // two read with a flipped sign. Everyone's votes read later than the
+    // groups' do not show in any count: whoever reads them must test that it
+    // is one read. For both flipped, see `check_sign`.
     let all = [
         comment.votes.agree,
         comment.votes.disagree,

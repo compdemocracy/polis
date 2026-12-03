@@ -19,6 +19,13 @@
 //!    ([`Report::numbers_sha256`]).
 //! 3. [`Report::with_texts`] puts the texts into the document they were
 //!    written from, and refuses a text written from another.
+//!    [`Report::with_texts_that_hold`] leaves such a text out and says so.
+//! 4. Whoever serves it takes out the comments held back from readers since
+//!    ([`Report::for_reader`]).
+//!
+//! When the numbers are worked out again later, the texts still name the
+//! document they were written from. So serve the document the texts name, not
+//! the newest one, until there are texts for the newest.
 //!
 //! **Votes are counts with names** (`agree`, `disagree`, `pass`), never signed
 //! numbers: whoever reads stored votes decodes them with the storage
@@ -114,6 +121,9 @@ pub struct Rule {
     /// And when at least this share of every group voted on it, passes
     /// included.
     pub group_share: f64,
+    /// Topics and comments are ordered by importance when at least this many
+    /// votes in the whole conversation said important ([`Order`]).
+    pub importance_least: u32,
     /// A topic can have a collective statement from this many such comments.
     pub statement_least: u32,
     /// A statement is written from at most this many, the most important.
@@ -128,6 +138,10 @@ pub struct Rule {
     /// part of its distribution past one half is under this ([`Side`]). 0.05
     /// is the two ends of a 90% interval.
     pub side_tail: f64,
+    /// A group that is on no side is split when the share of agree among its
+    /// agrees and disagrees is this near one half, or nearer: 0.1 is 40% to
+    /// 60%.
+    pub split_within: f64,
     /// How the groups differ is written from at most this many of the comments
     /// they are furthest apart on, besides each group's representative ones.
     pub apart_most: u32,
@@ -138,12 +152,14 @@ impl Rule {
     pub const PRODUCT: Self = Self {
         consensus: 0.8,
         group_share: 0.05,
+        importance_least: 1,
         statement_least: 3,
         statement_most: 10,
         narrative_one_in: 3,
         narrative_least: 3,
         narrative_most: 10,
         side_tail: 0.05,
+        split_within: 0.1,
         apart_most: 40,
     };
 
@@ -157,14 +173,27 @@ impl Rule {
     }
 }
 
+/// The math result the opinion groups are from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MathResult {
+    /// Its environment and tick, as `math_main` has them.
+    pub env: String,
+    pub tick: u64,
+}
+
 /// What the numbers job reads, all at one moment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Inputs {
     pub run: Run,
-    /// The moment of the read, Unix milliseconds: the votes, the importance,
-    /// the groups and the comments' moderation are all of this moment.
+    /// The moment of the read, Unix milliseconds: everyone's votes, each
+    /// group's votes, the importance and the comments' moderation are all of
+    /// this moment. Who is in which group, and which comments represent it,
+    /// are the math's ([`Inputs::math`]), which may be a little older.
     pub read_at_ms: u64,
+    /// The math result the groups are from. Null when it is not known.
+    pub math: Option<MathResult>,
     pub conversation: Conversation,
     /// The opinion groups, ascending by id.
     pub groups: Vec<GroupInput>,
@@ -233,12 +262,15 @@ pub struct Report {
     pub run: Run,
     /// The moment of the read ([`Inputs::read_at_ms`]).
     pub read_at_ms: u64,
+    /// The math result the groups are from ([`Inputs::math`]).
+    pub math: Option<MathResult>,
     pub conversation: Conversation,
     pub rule: Rule,
     pub groups: Vec<Group>,
     /// The comments the groups are furthest apart on, furthest first, at most
-    /// [`Rule::apart_most`]: by [`Comment::distance`], of those with enough
-    /// votes from every group where the groups are not all on one side.
+    /// [`Rule::apart_most`]: by [`Comment::distance`], of those whose
+    /// inclusion is `not_enough` and where the groups are not all clearly
+    /// agreeing or all clearly disagreeing. None with fewer than two groups.
     pub apart: Vec<i32>,
     /// How the groups differ, in words. Absent until it is written.
     pub how_groups_differ: Option<GroupsText>,
@@ -247,6 +279,9 @@ pub struct Report {
     pub totals: Totals,
     /// In the report's order, first to last.
     pub topics: Vec<Topic>,
+    /// How many comments were taken out of this form of the document since it
+    /// was stored ([`Report::for_reader`]). 0 in a stored document.
+    pub held_back: u32,
     /// Ascending by id. A comment of no topic is here too.
     pub comments: Vec<Comment>,
 }
@@ -257,8 +292,9 @@ pub struct Report {
 pub enum Order {
     /// The share of the topic's votes that said important, largest first.
     Importance,
-    /// Nobody said important anywhere in the conversation: by
-    /// `consensus_either_way`, largest first. Every `importance` is null.
+    /// Fewer than [`Rule::importance_least`] votes said important in the whole
+    /// conversation: by `consensus_either_way`, largest first. Every
+    /// `importance` is null.
     Consensus,
 }
 
@@ -305,7 +341,7 @@ pub struct Topic {
     pub votes: u64,
     pub important: u64,
     /// `important / votes`, a plain share. Null when the topic has no vote, or
-    /// nobody said important anywhere in the conversation.
+    /// the report is not ordered by importance ([`Order`]).
     pub importance: Option<f64>,
     /// The mean of its comments' group-informed consensus: 1 is all groups
     /// agree, 0 all groups disagree. Null with no group.
@@ -317,16 +353,75 @@ pub struct Topic {
     /// votes. A statement is written from the first
     /// [`Rule::statement_most`] ([`Topic::offered`]).
     pub included: Vec<i32>,
-    /// Which texts the rule gives this topic, written yet or not.
+    /// Which texts the rule gives this topic, written yet or not. A text it
+    /// does not give is refused.
     pub chosen: Chosen,
     pub narrative: Option<Narrative>,
     pub statement: Option<Statement>,
 }
 
 impl Topic {
-    /// The comments a collective statement of this topic is written from.
+    /// The comments a collective statement of this topic is written from. In a
+    /// stored document: a reader's form has them in [`Statement::offered`].
     pub fn offered(&self, rule: &Rule) -> &[i32] {
         &self.included[..self.included.len().min(rule.statement_most as usize)]
+    }
+
+    fn check_narrative(&self, text: &Narrative, numbers_sha256: &str) -> Result<(), Invalid> {
+        let at = format!("{} narrative", self.id);
+        if text.topic != self.id {
+            return invalid(format!("{at}: it is of topic {}", text.topic));
+        }
+        text.made.check(&at, numbers_sha256)?;
+        if !self.chosen.narrative {
+            return invalid(format!("{at}: the rule gives this topic none"));
+        }
+        let own: BTreeSet<i32> = self.comments.iter().copied().collect();
+        match &text.lead {
+            Some(lead) => lead.check(&at, &own)?,
+            None => return invalid(format!("{at}: no lead")),
+        }
+        if text.paragraphs.is_empty() {
+            return invalid(format!("{at}: no paragraph"));
+        }
+        for paragraph in &text.paragraphs {
+            if paragraph.title.trim().is_empty() || paragraph.sentences.is_empty() {
+                return invalid(format!("{at}: a paragraph has no title or no sentence"));
+            }
+            for sentence in &paragraph.sentences {
+                sentence.check(&at, &own)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_statement(
+        &self,
+        text: &Statement,
+        rule: &Rule,
+        numbers_sha256: &str,
+    ) -> Result<(), Invalid> {
+        let at = format!("{} statement", self.id);
+        if text.topic != self.id {
+            return invalid(format!("{at}: it is of topic {}", text.topic));
+        }
+        text.made.check(&at, numbers_sha256)?;
+        if !self.chosen.statement {
+            return invalid(format!("{at}: the rule gives this topic none"));
+        }
+        if text.offered != self.offered(rule) {
+            return invalid(format!(
+                "{at}: it was not given the comments the rule offers"
+            ));
+        }
+        if text.sentences.is_empty() {
+            return invalid(format!("{at}: no sentence"));
+        }
+        let offered: BTreeSet<i32> = text.offered.iter().copied().collect();
+        for sentence in &text.sentences {
+            sentence.check(&at, &offered)?;
+        }
+        Ok(())
     }
 }
 
@@ -354,7 +449,7 @@ pub struct Comment {
     pub votes: Votes,
     pub important: u32,
     /// `important` over everyone who voted on it. Null with no voter, or when
-    /// nobody said important anywhere in the conversation.
+    /// the report is not ordered by importance ([`Order`]).
     pub importance: Option<f64>,
     /// Each group's votes, in the order of [`Report::groups`].
     pub groups: Vec<Votes>,
@@ -365,18 +460,21 @@ pub struct Comment {
     /// disagreeing is consensus too. From 0.5 to 1.
     pub consensus_either_way: Option<f64>,
     pub inclusion: Inclusion,
-    /// Whether every group leans the same way (in none do more disagree than
-    /// agree, or in none do more agree than disagree). With three groups or
-    /// more a comment can have enough consensus while one group leans the
-    /// other way: only where this is true may a text or a page say
-    /// "all groups".
+    /// Whether every group leans the same way: in every group more agree than
+    /// disagree, or in every group more disagree than agree. A group that is
+    /// even, or only passed, leans no way. Only where this is true may a text
+    /// or a page say "all groups agree" of a comment, or "all groups
+    /// disagree": with three groups or more a comment can have enough
+    /// consensus while one group is even or leans the other way.
     pub same_side: bool,
     /// How far apart the groups are: the highest group's share of agree less
     /// the lowest's, the shares being those of `consensus`. Null with no
     /// group, 0 with one.
     pub distance: Option<f64>,
-    /// Each group's side, in the order of [`Report::groups`]. Stricter than
-    /// `same_side`, which only asks which way a group leans.
+    /// Each group's side, in the order of [`Report::groups`]: what the text on
+    /// how the groups differ goes by. Stricter than `same_side`, which only
+    /// asks which way a group leans, so a group can lean with all the others
+    /// and be on no side.
     pub sides: Vec<Side>,
 }
 
@@ -389,17 +487,29 @@ pub struct Comment {
 pub enum Side {
     Agrees,
     Disagrees,
-    /// Split, or too few votes to say.
-    Neither,
     /// It disagrees, and nobody in it agreed.
     NobodyAgreed,
+    /// On no side, and near one half ([`Rule::split_within`]). Only this one
+    /// may be written as "split".
+    Split,
+    /// On no side, and not near one half: it leans, and its votes cannot say
+    /// so clearly.
+    Neither,
+    /// So few agrees and disagrees that the group would be on no side were
+    /// they all the same.
+    TooFewVotes,
 }
 
 impl Side {
     /// Whether a text may claim `claimed` of a group whose side is this one.
-    /// A group in which nobody agreed also disagrees.
+    /// A group in which nobody agreed also disagrees, and a split group is on
+    /// neither side.
     pub fn bears_out(self, claimed: Self) -> bool {
-        self == claimed || (self == Self::NobodyAgreed && claimed == Self::Disagrees)
+        self == claimed
+            || matches!(
+                (self, claimed),
+                (Self::NobodyAgreed, Self::Disagrees) | (Self::Split, Self::Neither)
+            )
     }
 }
 
@@ -424,6 +534,16 @@ impl Inclusion {
     }
 }
 
+/// The instructions a text was written with: the same for every topic, and
+/// without the data that goes with them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Instructions {
+    pub version: String,
+    /// The SHA-256 of their text.
+    pub sha256: String,
+}
+
 /// How a text was generated: one model call of one job.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -434,6 +554,7 @@ pub struct Made {
     pub provider: String,
     pub model: String,
     pub effort: String,
+    pub instructions: Instructions,
     /// The SHA-256 of the whole request the model was sent.
     pub prompt_sha256: String,
     /// The document it was written from ([`Report::numbers_sha256`]).
@@ -441,6 +562,8 @@ pub struct Made {
     pub input_tokens: u64,
     /// Thinking included.
     pub output_tokens: u64,
+    /// How many of those were thinking. Null when the provider does not say.
+    pub thinking_tokens: Option<u64>,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
 }
@@ -473,7 +596,7 @@ pub struct ClaimSentence {
 }
 
 /// A part of a sentence about groups, and what it rests on: at least one
-/// comment, with what it claims each group did.
+/// comment, each once, with what it claims each group did.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimClause {
@@ -503,6 +626,13 @@ impl ClaimSentence {
     pub fn text(&self) -> String {
         join(self.clauses.iter().map(|c| c.text.as_str()))
     }
+
+    fn cites(&self, any_of: &BTreeSet<i32>) -> bool {
+        self.clauses
+            .iter()
+            .flat_map(|c| &c.claims)
+            .any(|c| any_of.contains(&c.comment))
+    }
 }
 
 /// The texts of a document ([`Report::with_texts`]).
@@ -513,14 +643,32 @@ pub struct Texts {
     pub statements: Vec<Statement>,
 }
 
+/// Which text of a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextName {
+    HowGroupsDiffer,
+    /// Of the topic with this id.
+    Narrative(String),
+    Statement(String),
+}
+
+/// A text left out of a document ([`Report::with_texts_that_hold`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub text: TextName,
+    pub why: Invalid,
+}
+
 /// A narrative report of one topic, as its job stores it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Narrative {
     /// The topic's id.
     pub topic: String,
-    /// One sentence that says the most important thing.
-    pub lead: Sentence,
+    /// One sentence that says the most important thing. Null only in a
+    /// reader's form ([`Report::for_reader`]): one without it is refused in a
+    /// stored document.
+    pub lead: Option<Sentence>,
     pub paragraphs: Vec<Paragraph>,
     pub made: Made,
 }
@@ -551,7 +699,7 @@ pub struct Sentence {
     pub clauses: Vec<Clause>,
 }
 
-/// A part of a sentence and the comments it rests on, at least one.
+/// A part of a sentence and the comments it rests on: at least one, each once.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Clause {
@@ -566,6 +714,13 @@ impl Sentence {
         join(self.clauses.iter().map(|c| c.text.as_str()))
     }
 
+    fn cites(&self, any_of: &BTreeSet<i32>) -> bool {
+        self.clauses
+            .iter()
+            .flat_map(|c| &c.citations)
+            .any(|id| any_of.contains(id))
+    }
+
     fn check(&self, at: &str, may_cite: &BTreeSet<i32>) -> Result<(), Invalid> {
         if self.clauses.is_empty() {
             return invalid(format!("{at}: a sentence has no clause"));
@@ -577,9 +732,13 @@ impl Sentence {
             if clause.citations.is_empty() {
                 return invalid(format!("{at}: a clause cites no comment"));
             }
+            let mut seen = BTreeSet::new();
             for id in &clause.citations {
                 if !may_cite.contains(id) {
                     return invalid(format!("{at}: comment {id} may not be cited"));
+                }
+                if !seen.insert(id) {
+                    return invalid(format!("{at}: a clause cites comment {id} twice"));
                 }
             }
         }
@@ -592,18 +751,24 @@ impl Made {
         if self.numbers_sha256 != numbers_sha256 {
             return invalid(format!("{at}: it was written from another document"));
         }
-        if !is_sha256(&self.prompt_sha256) {
-            return invalid(format!("{at}: prompt_sha256 is not a SHA-256"));
+        if !is_sha256(&self.prompt_sha256) || !is_sha256(&self.instructions.sha256) {
+            return invalid(format!(
+                "{at}: the request's or the instructions' SHA-256 is not one"
+            ));
         }
         for (name, value) in [
             ("job_id", &self.job_id),
             ("provider", &self.provider),
             ("model", &self.model),
             ("effort", &self.effort),
+            ("the instructions' version", &self.instructions.version),
         ] {
             if value.trim().is_empty() {
                 return invalid(format!("{at}: {name} is empty"));
             }
+        }
+        if self.thinking_tokens > Some(self.output_tokens) {
+            return invalid(format!("{at}: more thinking tokens than output tokens"));
         }
         if self.started_at_ms == 0 || self.finished_at_ms < self.started_at_ms {
             return invalid(format!("{at}: it finished before it started"));
@@ -677,6 +842,7 @@ impl Report {
         Ok(Inputs {
             run: self.run.clone(),
             read_at_ms: self.read_at_ms,
+            math: self.math.clone(),
             conversation: self.conversation.clone(),
             groups: self
                 .groups
@@ -702,30 +868,125 @@ impl Report {
         })
     }
 
-    /// The document with these texts in place of any it had. Each text is
-    /// checked: its topic is in the document, it was written from this
-    /// document, every clause cites comments of its topic, a statement was
-    /// given the comments the rule offers and cites no other, and what is said
-    /// of a group is what its votes say.
+    /// The document with these texts in place of any it had, for a job that
+    /// must know that its text holds. Each text is checked: its topic is in
+    /// the document and is chosen for it, it was written from this document,
+    /// every clause cites comments of its topic, a statement was given the
+    /// comments the rule offers and cites no other, and what is said of a group
+    /// is what its votes say. One that does not hold refuses them all.
     pub fn with_texts(&self, texts: Texts) -> Result<Self, Invalid> {
+        let (out, left_out) = self.with_texts_that_hold(texts)?;
+        match left_out.into_iter().next() {
+            Some(text) => Err(text.why),
+            None => Ok(out),
+        }
+    }
+
+    /// As [`Report::with_texts`], for whoever serves the document: a text that
+    /// does not hold is left out, and the others stay. The second part says
+    /// which were left out and why. Of two texts for one place, the first that
+    /// holds is in. It is an error only when the document cannot be written.
+    pub fn with_texts_that_hold(&self, texts: Texts) -> Result<(Self, Vec<LeftOut>), Invalid> {
         let mut out = self.without_texts();
-        out.how_groups_differ = texts.how_groups_differ;
-        for narrative in texts.narratives {
-            let slot = &mut out.topic_mut(&narrative.topic)?.narrative;
-            if slot.is_some() {
-                return invalid(format!("{}: two narratives", narrative.topic));
+        let sha = out.numbers_sha256()?;
+        let mut left_out = Vec::new();
+        if let Some(text) = texts.how_groups_differ {
+            match out.check_groups_text(&text, &sha) {
+                Ok(()) => out.how_groups_differ = Some(text),
+                Err(why) => left_out.push(LeftOut {
+                    text: TextName::HowGroupsDiffer,
+                    why,
+                }),
             }
-            *slot = Some(narrative);
+        }
+        for narrative in texts.narratives {
+            let holds = out.topic(&narrative.topic).and_then(|(i, topic)| {
+                if topic.narrative.is_some() {
+                    return invalid(format!("{}: two narratives", topic.id));
+                }
+                topic.check_narrative(&narrative, &sha).map(|()| i)
+            });
+            match holds {
+                Ok(i) => out.topics[i].narrative = Some(narrative),
+                Err(why) => left_out.push(LeftOut {
+                    text: TextName::Narrative(narrative.topic),
+                    why,
+                }),
+            }
         }
         for statement in texts.statements {
-            let slot = &mut out.topic_mut(&statement.topic)?.statement;
-            if slot.is_some() {
-                return invalid(format!("{}: two statements", statement.topic));
+            let holds = out.topic(&statement.topic).and_then(|(i, topic)| {
+                if topic.statement.is_some() {
+                    return invalid(format!("{}: two statements", topic.id));
+                }
+                topic
+                    .check_statement(&statement, &out.rule, &sha)
+                    .map(|()| i)
+            });
+            match holds {
+                Ok(i) => out.topics[i].statement = Some(statement),
+                Err(why) => left_out.push(LeftOut {
+                    text: TextName::Statement(statement.topic),
+                    why,
+                }),
             }
-            *slot = Some(statement);
         }
-        out.check_texts()?;
-        Ok(out)
+        Ok((out, left_out))
+    }
+
+    /// The form a reader gets when comments of the stored document are held
+    /// back now (moderated out since, say). The comment goes, with its words
+    /// and its votes, and its id goes from every list. Every sentence that
+    /// cites it goes; a paragraph with no sentence left goes, and a text with
+    /// none left is null. [`Report::held_back`] counts the comments taken out.
+    ///
+    /// Everything else stays as it was stored: the numbers, the topics and
+    /// their order, and which document a text says it was written from. So the
+    /// totals still count the held back comments, a topic can have no comment
+    /// left, and a narrative can have no lead.
+    ///
+    /// Once a comment is out, this form is not for [`Report::check`] or
+    /// [`Report::with_texts`]: put the texts in first.
+    pub fn for_reader(&self, held_back: &BTreeSet<i32>) -> Self {
+        let mut out = self.clone();
+        let stays = |id: &i32| !held_back.contains(id);
+        out.comments.retain(|c| stays(&c.id));
+        out.held_back += (self.comments.len() - out.comments.len()) as u32;
+        out.apart.retain(stays);
+        for group in &mut out.groups {
+            group.representative.retain(|r| stays(&r.comment));
+        }
+        if let Some(text) = &mut out.how_groups_differ {
+            text.offered.retain(stays);
+            for group in &mut text.groups {
+                group.sentences.retain(|s| !s.cites(held_back));
+            }
+            if text.groups.iter().all(|g| g.sentences.is_empty()) {
+                out.how_groups_differ = None;
+            }
+        }
+        for topic in &mut out.topics {
+            topic.comments.retain(stays);
+            topic.included.retain(stays);
+            if let Some(text) = &mut topic.narrative {
+                text.lead = text.lead.take().filter(|s| !s.cites(held_back));
+                for paragraph in &mut text.paragraphs {
+                    paragraph.sentences.retain(|s| !s.cites(held_back));
+                }
+                text.paragraphs.retain(|p| !p.sentences.is_empty());
+                if text.lead.is_none() && text.paragraphs.is_empty() {
+                    topic.narrative = None;
+                }
+            }
+            if let Some(text) = &mut topic.statement {
+                text.offered.retain(stays);
+                text.sentences.retain(|s| !s.cites(held_back));
+                if text.sentences.is_empty() {
+                    topic.statement = None;
+                }
+            }
+        }
+        out
     }
 
     /// The comments how the groups differ is written from: each group's
@@ -772,8 +1033,15 @@ impl Report {
                 if clause.text.trim().is_empty() || clause.claims.is_empty() {
                     return invalid(format!("{at}: a clause has no text or cites no comment"));
                 }
+                let mut seen = BTreeSet::new();
                 for claim in &clause.claims {
                     self.check_claim(claim, &labels, &text.offered)?;
+                    if !seen.insert(claim.comment) {
+                        return invalid(format!(
+                            "{at}: a clause cites comment {} twice",
+                            claim.comment
+                        ));
+                    }
                 }
             }
         }
@@ -805,9 +1073,9 @@ impl Report {
         Ok(())
     }
 
-    fn topic_mut(&mut self, id: &str) -> Result<&mut Topic, Invalid> {
-        match self.topics.iter_mut().find(|t| t.id == id) {
-            Some(topic) => Ok(topic),
+    fn topic(&self, id: &str) -> Result<(usize, &Topic), Invalid> {
+        match self.topics.iter().enumerate().find(|(_, t)| t.id == id) {
+            Some(found) => Ok(found),
             None => invalid(format!("{id}: no such topic in the document")),
         }
     }
@@ -818,44 +1086,11 @@ impl Report {
             self.check_groups_text(text, &sha)?;
         }
         for topic in &self.topics {
-            if let Some(n) = &topic.narrative {
-                let at = format!("{} narrative", topic.id);
-                if n.topic != topic.id {
-                    return invalid(format!("{at}: it is of topic {}", n.topic));
-                }
-                n.made.check(&at, &sha)?;
-                let own: BTreeSet<i32> = topic.comments.iter().copied().collect();
-                n.lead.check(&at, &own)?;
-                if n.paragraphs.is_empty() {
-                    return invalid(format!("{at}: no paragraph"));
-                }
-                for paragraph in &n.paragraphs {
-                    if paragraph.title.trim().is_empty() || paragraph.sentences.is_empty() {
-                        return invalid(format!("{at}: a paragraph has no title or no sentence"));
-                    }
-                    for sentence in &paragraph.sentences {
-                        sentence.check(&at, &own)?;
-                    }
-                }
+            if let Some(text) = &topic.narrative {
+                topic.check_narrative(text, &sha)?;
             }
-            if let Some(s) = &topic.statement {
-                let at = format!("{} statement", topic.id);
-                if s.topic != topic.id {
-                    return invalid(format!("{at}: it is of topic {}", s.topic));
-                }
-                s.made.check(&at, &sha)?;
-                if s.offered != topic.offered(&self.rule) {
-                    return invalid(format!(
-                        "{at}: it was not given the comments the rule offers"
-                    ));
-                }
-                if s.offered.len() < self.rule.statement_least as usize || s.sentences.is_empty() {
-                    return invalid(format!("{at}: too few comments, or no sentence"));
-                }
-                let offered: BTreeSet<i32> = s.offered.iter().copied().collect();
-                for sentence in &s.sentences {
-                    sentence.check(&at, &offered)?;
-                }
+            if let Some(text) = &topic.statement {
+                topic.check_statement(text, &self.rule, &sha)?;
             }
         }
         Ok(())
@@ -863,15 +1098,31 @@ impl Report {
 
     /// Whether the document is whole: its schema is this one, its numbers are
     /// what its counts and its rule give, and its texts were written from it.
-    /// For a document as stored. A form of it with a comment left out is
-    /// another document, whose texts name the stored one.
+    /// For a document as stored, never a reader's form with a comment taken
+    /// out ([`Report::for_reader`]).
     pub fn check(&self) -> Result<(), Invalid> {
         if self.schema != SCHEMA {
             return invalid(format!("schema {:?} is not {SCHEMA}", self.schema));
+        }
+        if self.held_back != 0 {
+            return invalid("a reader's form, with comments held back, is not a stored document");
         }
         if numbers::work_out(&self.inputs()?, &self.rule)? != self.without_texts() {
             return invalid("the numbers do not follow from the counts");
         }
         self.check_texts()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every crate that compiles this file runs this. Without serde_json's
+    /// `float_roundtrip` the number is read one bit off, and a document that
+    /// is read and written again gets another digest.
+    #[test]
+    fn serde_json_reads_a_number_to_the_last_bit() {
+        let written = "0.9243799153055051";
+        let read = serde_json::from_str::<f64>(written).ok();
+        assert_eq!(read, written.parse().ok(), "turn float_roundtrip on");
     }
 }
