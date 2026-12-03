@@ -1287,6 +1287,7 @@ start delphiEntitlements,delphiEntitlements
 entitlements=$(docker exec "$p-proxy" sed -n '/^location = \/api\/v3\/delphi\/entitlements {$/,/^}$/p' /etc/nginx/rust-api-templates/delphiEntitlements.location.conf.template)
 [[ -n $entitlements && $(included | sed -n '/^location = \/api\/v3\/delphi\/entitlements {$/,/^}$/p') == "$entitlements" ]] || fail "permission route: rendered location differs from its template"
 expect_upstream polis-api GET /api/v3/delphi/entitlements
+expect_upstream polis-api GET '/api/v3/delphi/entitlements?caller=me'
 expect_upstream polis-api POST /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
 expect_upstream polis-api DELETE /api/v3/delphi/entitlements $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"uid":42}'
 expect_upstream server GET /api/v3/delphi/entitlementsx

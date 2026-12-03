@@ -35,6 +35,7 @@ mod reads;
 mod reserve;
 mod seeds;
 mod setup;
+mod site_admin;
 mod sites;
 mod sizes;
 mod update;
@@ -293,7 +294,8 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
         }
         "auth login" => {
             if m.get_flag("device") {
-                return oauth::device_login(config, site, timeout);
+                return oauth::device_login(config, site, timeout)
+                    .map(|receipt| site_admin::announce(receipt, config, site, timeout));
             }
             let token_stdin = m.get_flag("token-stdin") || m.get_flag("with-token");
             let url = config.url(site)?;
@@ -307,7 +309,8 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
                     site,
                     timeout,
                     m.get_flag("no-browser") || root.get_flag("no-interactive"),
-                );
+                )
+                .map(|receipt| site_admin::announce(receipt, config, site, timeout));
             }
             if token_stdin {
                 let token = read("-", 65536)?.trim_end_matches(['\r', '\n']).to_owned();
@@ -330,7 +333,12 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
                 } else {
                     profiles::store(site, url, &token)?
                 };
-                Ok(json!({"state":"authenticated","storage":storage,"origin":url}))
+                Ok(site_admin::announce(
+                    json!({"state":"authenticated","storage":storage,"origin":url}),
+                    config,
+                    site,
+                    timeout,
+                ))
             } else {
                 client(config, site, timeout, true)?.request(
                     "GET",
@@ -339,9 +347,12 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
                     None,
                     false,
                 )?;
-                Ok(
+                Ok(site_admin::announce(
                     json!({"state":"authenticated","origin":url,"storage":"existing saved credential"}),
-                )
+                    config,
+                    site,
+                    timeout,
+                ))
             }
         }
         "auth token" => {
@@ -363,9 +374,12 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
                 None,
                 false,
             )?;
-            Ok(
+            Ok(site_admin::announce(
                 json!({"state":"authenticated","origin":config.url(site)?,"token_environment":profiles::token_env(site),"verified_by":"GET /api/v3/users"}),
-            )
+                config,
+                site,
+                timeout,
+            ))
         }
         "auth logout" => {
             let revoked = oauth::logout(config, site, timeout)?;
@@ -747,6 +761,7 @@ fn render(site: &str, result: Result<Value>, json_mode: bool) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let json_mode = args.iter().any(|s| s == "--json");
+    commands::show_site_admin(site_admin::saved(&args));
     let parsed = commands::command().try_get_matches_from(&args);
     let root = match parsed {
         Ok(m) => m,
@@ -820,7 +835,8 @@ fn main() -> ExitCode {
         );
     }
     profiles::noninteractive(root.get_flag("no-interactive"));
-    // Help and schema never depend on credentials or profile files.
+    // Help and schema need no credentials or profile files. What they list was
+    // decided above, from the saved answer alone.
     if matches!(
         root.subcommand_name(),
         Some("help" | "schema" | "agent" | "completion" | "tutorial" | "questions")
@@ -908,8 +924,9 @@ fn main() -> ExitCode {
     if !json_mode {
         if let Some(action) = root
             .subcommand_matches("delphi")
-            .and_then(|m| m.subcommand_matches("access"))
-            .and_then(ArgMatches::subcommand_name)
+            // Not subcommand_matches("access"): for most people it does not exist.
+            .and_then(ArgMatches::subcommand)
+            .and_then(|(name, m)| (name == "access").then(|| m.subcommand_name())?)
         {
             if let Ok(value) = &result {
                 print!(
