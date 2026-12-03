@@ -137,3 +137,31 @@ Regenerate:
     --delphi delphi --votes-csv <the vw votes.csv> --ticks 5 \
     --order production --restart-at 2 --out vw-restart2-production.json
   ... --ticks 10 --order production --restart-at 3 --out vw-restart3-production.json
+
+The documents (for queue-rs/tests/math_observation.rs, the worker's
+comparison of its results with the engine's document): the same script,
+export and one BLAS thread, with --order production --documents. Per update
+they hold only the document the engine wrote, of every field the math
+steps' capture reads: those the restart recordings' "document" holds, and
+the representativeness and the consensus (Conversation._compute_repness run
+after the clusters, as the service's recompute does, then to_dict through
+the service's encoder), as plain JSON numbers; "pca" as its center and
+comps only. Recorded on the same x86 build box and packages as the two
+further restart recordings, on delphi/polismath as of this folder's commit;
+the option changes nothing else (on that box the 2-of-5 command above still
+writes vw-restart2-production.json byte for byte). No vote is in them.
+  vw-kswitch-documents.json: the cut of vw-kswitch-production.json.
+  vw-moderation-documents.json: the cut and moderation of
+    vw-moderation-production.json.
+  vw-restart-documents.json, vw-restart2-documents.json and
+    vw-restart3-documents.json: the cuts and restarts of the recordings
+    vw-restart-production.json, vw-restart2-production.json and
+    vw-restart3-production.json.
+Regenerate:
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -I make_recorded_witness.py \
+    --delphi delphi --votes-csv <the vw votes.csv> --order production \
+    --documents --ticks 10 --out vw-kswitch-documents.json
+  ... --ticks 5 --moderation "2:19,5;3:19;4:" --out vw-moderation-documents.json
+  ... --ticks 10 --restart-at 6 --out vw-restart-documents.json
+  ... --ticks 5 --restart-at 2 --out vw-restart2-documents.json
+  ... --ticks 10 --restart-at 3 --out vw-restart3-documents.json

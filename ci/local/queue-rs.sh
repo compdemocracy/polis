@@ -34,7 +34,8 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   # through the release's writer functions and writes the step's bytes.
   cargo test --locked -p polis-topic-map --features db-tests --test from_run_database
   # The math worker: the stored math state, the due query and admission, the
-  # worker mode and the three math steps. The steps' tests compare each
+  # worker mode, the three math steps and the line that compares each update
+  # with the Python engine's document. The steps' tests compare each
   # stored result with the crate's math-chain binary, run as a process; a
   # test can only find its own package's binaries, so it is built here and
   # named from cargo's own target directory (CARGO_TARGET_DIR, when set,
@@ -46,7 +47,7 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   export POLIS_MATH_CHAIN_BIN="$TARGET_DIR/debug/math-chain"
   cargo test --locked --features jobs-integration,graph-test-models \
     --test math_capture --test math_chains --test math_worker --test math_steps \
-    --test math_participation_load -- --test-threads 4
+    --test math_observation --test math_participation_load -- --test-threads 4
   # The comment scores' due query and admission (their own crate), on the same
   # database: their tests are built and run only with this feature.
   cargo clippy --locked -p polis-math-routing --all-targets --features jobs-integration -- -D warnings

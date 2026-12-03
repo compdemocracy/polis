@@ -1,0 +1,1115 @@
+//! The math worker's comparison with the Python engine's document, one line
+//! per update (`jobs::math::observe`, `math::compare`), against a throwaway
+//! PostgreSQL 17 holding the repository's whole release chain (applied by the
+//! migration runner), on the public vw export replayed as live votes of a
+//! made-up conversation (zid 1). Every valid vote is stored as
+//! `StorageConvention::CURRENT.encode(choice)`, decoded from the export by the
+//! contracts' own decoder with the export's declared agree value; no sign is
+//! spelled here.
+//!
+//! Python's documents are the engine's own, recorded update by update in
+//! production's order (`make_recorded_witness.py --order production
+//! --documents`, see the folder's PROVENANCE.txt): every field the capture
+//! reads, the representativeness and the consensus included, written to
+//! `math_main` (jsonb) and captured as in production, from the first update on.
+//! The lines are the ones the worker itself emits after each representativeness
+//! job. `math_steps.rs` holds the steps' results to the recordings value by
+//! value; here the question is what the line says.
+//!
+//! Run with `--features jobs-integration` and `POLIS_JOBS_TEST_DATABASE_URL`
+//! (a superuser DSN on a loopback port).
+#![cfg(feature = "jobs-integration")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, StorageConvention};
+use polis_pca_kmeans::{Pid, Tid, Vote};
+use polis_queue_adapter::{
+    jobs::{
+        config::{self, Load},
+        math::{
+            self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
+            due::{self, MathSettings},
+            observe::{self, MAX_LINE_BYTES, WINDOW},
+            steps::MathStep,
+            store::{self, JobContext, Output},
+        },
+    },
+    math::votes::ReadLimits,
+};
+use postgres::{Client, NoTls};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{Read as _, Write as _},
+    net::{Shutdown, TcpListener, TcpStream},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use uuid::Uuid;
+
+const ENV: &str = "test";
+const LABEL: &str = "prod";
+const ZID: i32 = 1;
+const LOGIN: &str = "polis_math_observation_test";
+const TEMPLATE: &str = "math_observation_release";
+/// The public vw export (agree = +1 in the export).
+const VW_VOTES: &str = include_str!("../polis-pca-kmeans/tests/fixtures/vw/votes.csv");
+/// Python's documents: ten updates across which the chosen k moves from 2 to
+/// 3, five updates with moderation, and the same export with the service's
+/// restart before update 6 of 10, 2 of 5 and 3 of 10.
+const KSWITCH: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-kswitch-documents.json");
+const MODERATION: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-moderation-documents.json");
+const RESTART: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart-documents.json");
+const RESTART_2: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart2-documents.json");
+const RESTART_3: &str =
+    include_str!("../polis-pca-kmeans/tests/fixtures/recorded/vw-restart3-documents.json");
+/// Votes get distinct `created` values from here, one millisecond apart in
+/// the export's time order, so each update's T is exact.
+const EPOCH_MS: i64 = 1_700_000_000_000;
+static BUILT: Mutex<bool> = Mutex::new(false);
+
+fn admin_url() -> String {
+    std::env::var("POLIS_JOBS_TEST_DATABASE_URL")
+        .expect("POLIS_JOBS_TEST_DATABASE_URL is required with --features jobs-integration")
+}
+
+fn url_for(db: &str, user: &str) -> String {
+    let base = admin_url();
+    let rest = base.split_once('@').map(|x| x.1).unwrap();
+    let host = rest.split('/').next().unwrap();
+    format!("postgresql://{user}@{host}/{db}")
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn ensure_template() {
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if *built {
+        return;
+    }
+    let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {TEMPLATE} WITH (FORCE)"))
+        .unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {TEMPLATE}"))
+        .unwrap();
+    let dsn = url_for(TEMPLATE, "postgres");
+    let release = polis_migrate::load(&root().join("../server/postgres/migrations")).unwrap();
+    let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
+    polis_migrate::apply(&mut runner, &release).unwrap();
+    drop(runner);
+    let mut t = Client::connect(&dsn, NoTls).unwrap();
+    t.batch_execute(
+        "INSERT INTO users DEFAULT VALUES;
+         INSERT INTO conversations(zid,owner,topic) SELECT 1,max(uid),'fixture one' FROM users;",
+    )
+    .unwrap();
+    drop(t);
+    admin
+        .batch_execute(&format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{LOGIN}') THEN
+                 CREATE ROLE {LOGIN} LOGIN; END IF;
+             END $$;
+             GRANT polis_queue_executor, polis_math_worker TO {LOGIN};"
+        ))
+        .unwrap();
+    *built = true;
+}
+
+/// The export's votes in time order (a stable sort), each given a distinct
+/// `created` in that order.
+fn export_votes() -> Vec<Vote> {
+    let export = StorageConvention {
+        agree: SOURCE_AGREE_EXPORT.parse().unwrap(),
+    };
+    let mut lines = VW_VOTES.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let at = |name: &str| header.iter().position(|h| *h == name).unwrap();
+    let (time, pid, tid, choice) = (
+        at("timestamp"),
+        at("voter-id"),
+        at("comment-id"),
+        at("vote"),
+    );
+    let mut rows: Vec<(i64, Vote)> = lines
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let cells: Vec<&str> = line.split(',').collect();
+            let t: i64 = cells[time].parse().unwrap();
+            let vote = Vote {
+                pid: Pid(cells[pid].parse().unwrap()),
+                tid: Tid(cells[tid].parse().unwrap()),
+                choice: export.decode(Some(cells[choice].parse().unwrap())).unwrap(),
+                created: 0,
+            };
+            (t, vote)
+        })
+        .collect();
+    rows.sort_by_key(|(t, _)| *t);
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, (_, v))| Vote {
+            created: EPOCH_MS + i as i64,
+            ..v
+        })
+        .collect()
+}
+
+/// T of each of `n` updates: the export cut at floor(k * votes / n).
+fn cuts(votes: &[Vote], n: usize) -> Vec<i64> {
+    (1..=n)
+        .map(|k| votes[(k * votes.len()) / n - 1].created)
+        .collect()
+}
+
+struct Db {
+    name: String,
+    su: Client,
+    /// Where the worker connects instead of the server itself.
+    through: Option<String>,
+}
+
+impl Db {
+    fn new() -> Self {
+        ensure_template();
+        let name = format!("s_{}", Uuid::new_v4().simple());
+        {
+            let _serial = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+            let mut tries = 0;
+            while let Err(e) =
+                admin.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}"))
+            {
+                tries += 1;
+                assert!(tries < 100, "{e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let su = Client::connect(&url_for(&name, "postgres"), NoTls).unwrap();
+        Db {
+            name,
+            su,
+            through: None,
+        }
+    }
+
+    fn login(&self) -> Client {
+        Client::connect(&url_for(&self.name, LOGIN), NoTls).unwrap()
+    }
+
+    fn worker_with(&self, kinds: &str, steps: Steps) -> math::Worker {
+        let url = match &self.through {
+            Some(at) => format!("postgresql://{LOGIN}@{at}/{}", self.name),
+            None => url_for(&self.name, LOGIN),
+        };
+        let m: HashMap<String, String> = [
+            ("POLIS_JOBS_ENABLED", "1".to_owned()),
+            ("QUEUE_DATABASE_URL", url),
+            ("QUEUE_ENV", ENV.to_owned()),
+            ("POLIS_JOBS_TRANSPORT", "loopback".to_owned()),
+            ("POLIS_JOBS_WORKER_CLASS", "math_compute".to_owned()),
+            ("POLIS_JOBS_MATH_WORKER", "1".to_owned()),
+            ("POLIS_JOBS_MATH_KINDS", kinds.to_owned()),
+            ("POLIS_JOBS_LEASE_SECONDS", "30".to_owned()),
+            ("POLIS_JOBS_HEARTBEAT_SECONDS", "5".to_owned()),
+            ("POLIS_JOBS_POLL_SECONDS", "1".to_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let cfg = match config::load(|k| m.get(k).cloned()).unwrap() {
+            Load::Ready(c) => *c,
+            Load::Disabled => panic!("disabled"),
+        };
+        math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// Every vote, stored through the convention, one statement each (the
+    /// votes trigger keeps one latest row per participant and comment).
+    fn store_votes(&mut self, votes: &[Vote]) {
+        let mut tx = self.su.transaction().unwrap();
+        let insert = tx
+            .prepare("INSERT INTO votes(zid,pid,tid,vote,created) VALUES($1,$2,$3,$4,$5)")
+            .unwrap();
+        for v in votes {
+            let stored = StorageConvention::CURRENT.encode(v.choice) as i16;
+            tx.execute(&insert, &[&ZID, &v.pid.0, &v.tid.0, &stored, &v.created])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Python's update `tick` with the document `data` as written.
+    fn python_document(&mut self, tick: i64, t: i64, data: &Value) {
+        self.su
+            .execute(
+                "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
+                 VALUES($1,$2,$3,$4,$5,1,$6)
+                 ON CONFLICT (zid,math_env) DO UPDATE SET data=EXCLUDED.data,
+                   last_vote_timestamp=EXCLUDED.last_vote_timestamp, math_tick=EXCLUDED.math_tick,
+                   modified=EXCLUDED.modified",
+                &[&ZID, &LABEL, data, &t, &tick, &(100 + tick)],
+            )
+            .unwrap();
+    }
+
+    fn count(&mut self, sql: &str) -> i64 {
+        self.su.query_one(sql, &[]).unwrap().get(0)
+    }
+
+    /// The stored result of one kind at one update.
+    fn result(&mut self, kind: MathKind, tick: i64) -> store::ResultRow {
+        let job: Uuid = self
+            .su
+            .query_one(
+                "SELECT r.job_id FROM math_job_results r JOIN math_job_chains c
+                 ON c.env=r.env AND c.root_job_id=r.root_job_id
+                 WHERE r.env=$1 AND r.zid=$2 AND c.kind=$3 AND r.order_key=$4",
+                &[&ENV, &ZID, &kind.name(), &tick],
+            )
+            .unwrap()
+            .get(0);
+        store::result(&mut self.su, ENV, job).unwrap().unwrap()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
+            let _ = admin.batch_execute(&format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.name
+            ));
+        }
+    }
+}
+
+fn settings(zids: &[i32]) -> MathSettings {
+    MathSettings {
+        env: ENV.into(),
+        math_env: LABEL.into(),
+        conversations: zids.iter().copied().collect(),
+        max_capture_bytes: 4 * 1024 * 1024,
+    }
+}
+
+/// Admission passes and worker passes until nothing is admitted and nothing
+/// is ready; every job must succeed. Returns how many jobs ran.
+fn drive(w: &mut math::Worker, s: &MathSettings) -> usize {
+    let mut ran = 0;
+    loop {
+        let report = w.admit(s).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let mut any = false;
+        while let Pass::Ran { outcome, job_id } = w.pass().unwrap() {
+            assert_eq!(outcome, Outcome::Succeeded, "job {job_id}");
+            any = true;
+            ran += 1;
+        }
+        if report.admitted().is_empty() && !any {
+            return ran;
+        }
+    }
+}
+
+/// A conversation replayed update by update through the worker, its
+/// observation lines kept.
+struct Replay {
+    db: Db,
+    w: math::Worker,
+    lines: Arc<Mutex<Vec<String>>>,
+    documents: Vec<Value>,
+    cuts: Vec<i64>,
+}
+
+impl Replay {
+    fn new(recording: &str) -> Self {
+        Self::with(recording, |_| Steps::built())
+    }
+
+    fn with(recording: &str, steps: impl FnOnce(&mut Db) -> Steps) -> Self {
+        let recording: Value = serde_json::from_str(recording).unwrap();
+        assert_eq!(
+            (&recording["order"], &recording["documents"]),
+            (&json!("production"), &json!(true))
+        );
+        let documents: Vec<Value> = recording["ticks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["document"].clone())
+            .collect();
+        let mut db = Db::new();
+        let votes = export_votes();
+        db.store_votes(&votes);
+        let cuts = cuts(&votes, documents.len());
+        let steps = steps(&mut db);
+        let mut w = db.worker_with("math_pca,math_kmeans,math_repness", steps);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let to = lines.clone();
+        w.observations_to(Box::new(move |l| to.lock().unwrap().push(l.to_owned())));
+        Self {
+            db,
+            w,
+            lines,
+            documents,
+            cuts,
+        }
+    }
+
+    /// Python writes its document of update `tick`, changed by `change`.
+    fn python_writes(&mut self, tick: usize, change: impl FnOnce(&mut Value)) {
+        let mut doc = self.documents[tick - 1].clone();
+        change(&mut doc);
+        self.db
+            .python_document(tick as i64, self.cuts[tick - 1], &doc);
+    }
+
+    /// One update from Python's document to the worker having nothing left to
+    /// do (every job must succeed); its line.
+    fn update(&mut self, tick: usize, change: impl FnOnce(&mut Value)) -> Value {
+        self.python_writes(tick, change);
+        let before = self.lines.lock().unwrap().len();
+        assert_eq!(drive(&mut self.w, &settings(&[ZID])), 3, "update {tick}");
+        let lines = self.lines.lock().unwrap();
+        assert_eq!(lines.len(), before + 1, "one line per update: {tick}");
+        let text = lines.last().unwrap();
+        println!("{text}");
+        assert!(
+            text.len() <= MAX_LINE_BYTES && !text.contains('\n'),
+            "{text}"
+        );
+        let line: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(line["event"], "math_shadow_observation");
+        assert_eq!(line["math_tick"], tick as i64, "{line}");
+        line
+    }
+
+    /// Updates `from` to `to` with Python's documents as recorded.
+    fn run(&mut self, from: usize, to: usize) -> Vec<Value> {
+        (from..=to).map(|t| self.update(t, |_| {})).collect()
+    }
+}
+
+fn names(line: &Value, key: &str) -> Vec<String> {
+    match line[key].as_str().unwrap() {
+        "none" => vec![],
+        s => s.split(',').map(str::to_owned).collect(),
+    }
+}
+
+fn unequal_is_expected(line: &Value) {
+    assert_ne!(line["verdict"], "differs", "{line}");
+    assert_ne!(line["verdict"], "not_compared", "{line}");
+}
+
+/// A chain seeded from Python's first document and followed update by update:
+/// past the window every line agrees, and no line differs.
+fn production_order(recording: &str) {
+    let mut r = Replay::new(recording);
+    let updates = r.documents.len();
+    let chain: String = {
+        let first = r.update(1, |_| {});
+        unequal_is_expected(&first);
+        assert_ne!(first["verdict"], "agrees", "a seed's own update");
+        assert_eq!(first["first_chain"], first["chain"]);
+        assert_eq!(names(&first, "window_reasons"), ["seeded"]);
+        first["chain"].as_str().unwrap().to_owned()
+    };
+    for tick in 2..=updates {
+        let line = r.update(tick, |_| {});
+        unequal_is_expected(&line);
+        let since = tick as i64 - 1;
+        assert_eq!(line["updates_since_seed"], since);
+        assert_eq!(line["skipped_since_seed"], 0);
+        assert_eq!(line["chain"], *chain, "one chain throughout");
+        if since > WINDOW as i64 {
+            assert_eq!(line["verdict"], "agrees", "update {tick}: {line}");
+            assert_eq!(names(&line, "window_reasons"), Vec::<String>::new());
+            assert_eq!(line["judged"], 1, "update {tick}: {line}");
+        } else {
+            assert_eq!(names(&line, "window_reasons"), ["seeded"], "update {tick}");
+            assert_eq!(line["judged"], 0, "update {tick}: {line}");
+        }
+        // What no path decides is equal at every update, the window included.
+        for key in [
+            "comments",
+            "column_order",
+            "row_order",
+            "in_conv",
+            "pca_center",
+            "consensus",
+            "consensus_stats",
+        ] {
+            assert_eq!(
+                line[format!("{key}_equal")],
+                true,
+                "update {tick}: {key}: {line}"
+            );
+        }
+    }
+    let root: i64 =
+        r.db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca' AND state='active'");
+    assert_eq!(root, 1);
+}
+
+#[test]
+fn ten_updates_in_productions_order_where_k_switches_agree_past_the_window_and_none_differs() {
+    production_order(KSWITCH);
+}
+
+#[test]
+fn five_updates_in_productions_order_with_moderation_and_none_differs() {
+    production_order(MODERATION);
+}
+
+/// Python's restart before update `at`: that update's line carries the
+/// re-seed as rebuilt, every later one within the window too, and no line
+/// differs.
+fn restart(recording: &str, at: usize) {
+    let mut r = Replay::new(recording);
+    let updates = r.documents.len();
+    let lines = r.run(1, updates);
+    for (i, line) in lines.iter().enumerate() {
+        let tick = i + 1;
+        unequal_is_expected(line);
+        let reasons = names(line, "window_reasons");
+        let rebuilt = reasons.contains(&"reseeded_rebuilt".to_owned());
+        assert_eq!(
+            rebuilt,
+            tick >= at && tick <= at + WINDOW,
+            "update {tick}: {reasons:?}"
+        );
+        let since = if tick < at { tick - 1 } else { tick - at };
+        assert_eq!(line["updates_since_seed"], since as i64, "update {tick}");
+        // More than 15 participants are over the threshold here, so the
+        // restart explains no difference in the in-conversation set.
+        assert!(!reasons.contains(&"restart_small_conversation".to_owned()));
+        assert_eq!(line["in_conv_equal"], true);
+        if since > WINDOW {
+            assert_eq!(line["verdict"], "agrees", "update {tick}: {line}");
+        }
+    }
+    assert_ne!(lines[at - 2]["chain"], lines[at - 1]["chain"]);
+    // The conversation is the same one in the lines before and after it.
+    for line in &lines {
+        assert_eq!(line["first_chain"], lines[0]["chain"], "{line}");
+    }
+}
+
+#[test]
+fn a_restart_before_update_6_of_10_is_a_line_labelled_rebuilt_and_none_differs() {
+    restart(RESTART, 6);
+}
+
+#[test]
+fn a_restart_before_update_2_of_5_is_a_line_labelled_rebuilt_and_none_differs() {
+    restart(RESTART_2, 2);
+}
+
+#[test]
+fn a_restart_before_update_3_of_10_is_a_line_labelled_rebuilt_and_none_differs() {
+    restart(RESTART_3, 3);
+}
+
+#[test]
+fn an_update_whose_chains_were_replaced_before_it_finished_has_no_line_and_no_failure() {
+    // Update 5's PCA has run and its k-means was not admitted when Python
+    // restarted and wrote update 6: the chain is seeded again at 6, and
+    // update 5 never gets its representativeness.
+    let mut r = Replay::new(RESTART);
+    r.run(1, 4);
+    r.python_writes(5, |_| {});
+    let s = settings(&[ZID]);
+    assert_eq!(r.w.admit(&s).unwrap().admitted().len(), 1);
+    assert!(matches!(
+        r.w.pass().unwrap(),
+        Pass::Ran {
+            outcome: Outcome::Succeeded,
+            ..
+        }
+    ));
+    let line = r.update(6, |_| {});
+    unequal_is_expected(&line);
+    assert!(names(&line, "window_reasons").contains(&"reseeded_rebuilt".to_owned()));
+    // Nothing anywhere speaks of update 5.
+    let ticks: Vec<i64> = r
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["math_tick"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ticks, [1, 2, 3, 4, 6]);
+    assert_eq!(
+        r.db.count("SELECT count(*) FROM polis_queue_jobs WHERE state IN ('dead','retry_wait')"),
+        0
+    );
+}
+
+/// Moves one base cluster from the document's first group to its second.
+fn move_a_base_cluster(doc: &mut Value) {
+    let groups = doc["group-clusters"].as_array_mut().unwrap();
+    let moved = groups[0]["members"].as_array_mut().unwrap().pop().unwrap();
+    groups[1]["members"].as_array_mut().unwrap().push(moved);
+}
+
+/// The first representativeness entry of the first group turned round.
+fn turn_an_entry_round(doc: &mut Value) {
+    let entry = &mut doc["repness"]["0"][0];
+    let other = if entry["repful-for"] == "agree" {
+        "disagree"
+    } else {
+        "agree"
+    };
+    entry["repful-for"] = json!(other);
+}
+
+fn shift_a_component(doc: &mut Value) {
+    let x = &mut doc["pca"]["comps"][1][0];
+    *x = json!(x.as_f64().unwrap() + 0.05);
+}
+
+/// Two comments in each other's place, with everything aligned to them.
+fn swap_two_columns(doc: &mut Value) {
+    doc["tids"].as_array_mut().unwrap().swap(0, 1);
+    doc["pca"]["center"].as_array_mut().unwrap().swap(0, 1);
+    for c in doc["pca"]["comps"].as_array_mut().unwrap() {
+        c.as_array_mut().unwrap().swap(0, 1);
+    }
+}
+
+/// Outside the window (updates 7 to 10, six and more after the seed) a
+/// constructed change of Python's document is a difference with no reason, and
+/// the line names the field.
+#[test]
+fn a_changed_document_past_the_window_differs_and_names_the_field() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 6);
+    type Change = fn(&mut Value);
+    let cases: [(Change, &[&str]); 4] = [
+        (move_a_base_cluster, &["groups", "repness"]),
+        (turn_an_entry_round, &["repness"]),
+        (shift_a_component, &["pca_comps"]),
+        (swap_two_columns, &["column_order"]),
+    ];
+    for (i, (change, fields)) in cases.into_iter().enumerate() {
+        let line = r.update(7 + i, change);
+        assert_eq!(line["verdict"], "differs", "{line}");
+        assert_eq!(names(&line, "unexplained"), fields, "{line}");
+        assert_eq!(names(&line, "differing"), fields, "{line}");
+        assert_eq!(names(&line, "window_reasons"), Vec::<String>::new());
+    }
+}
+
+/// The same changes inside the window. A seed explains the groups and the
+/// components; it gives the column order, so only an update passed over
+/// explains that (the next test); and the representativeness is explained
+/// only with the groups it is computed from.
+#[test]
+fn a_changed_document_in_the_window_differs_in_window_when_the_reason_explains_the_field() {
+    let mut r = Replay::new(KSWITCH);
+    let seeded = |line: &Value, verdict: &str, unexplained: &[&str]| {
+        assert_eq!(names(line, "window_reasons"), ["seeded"], "{line}");
+        assert_eq!(line["verdict"], verdict, "{line}");
+        assert_eq!(names(line, "unexplained"), unexplained, "{line}");
+    };
+    r.run(1, 1);
+    let line = r.update(2, |d| {
+        move_a_base_cluster(d);
+        turn_an_entry_round(d);
+    });
+    seeded(&line, "differs_in_window", &[]);
+    assert_eq!(names(&line, "differing"), ["groups", "repness"]);
+    assert_eq!(line["participants_in_another_base_cluster"], 0);
+    assert!(line["participants_in_another_group"].as_i64().unwrap() >= 1);
+    seeded(&r.update(3, shift_a_component), "differs_in_window", &[]);
+    seeded(&r.update(4, turn_an_entry_round), "differs", &["repness"]);
+    seeded(&r.update(5, swap_two_columns), "differs", &["column_order"]);
+}
+
+/// Python's update 3 is written and passed over (a surge: update 4 is there
+/// when the worker looks). The chain's path is then not Python's: the line of
+/// update 4 and those of the four after it say so (the chain's smoother is a
+/// step behind, so it takes the new k an update later than Python), and the
+/// column order stays explained after them.
+#[test]
+fn an_update_passed_over_is_a_reason_for_the_window_and_for_the_column_order_after_it() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.python_writes(3, |_| {});
+    let line = r.update(4, swap_two_columns);
+    assert_eq!(line["skipped_updates"], 1);
+    assert_eq!(line["skipped_since_seed"], 1);
+    assert_eq!(line["updates_since_seed"], 2);
+    assert_eq!(
+        names(&line, "window_reasons"),
+        ["seeded", "skipped_updates", "skipped_since_seed"]
+    );
+    assert_eq!(line["verdict"], "differs_in_window", "{line}");
+    assert!(names(&line, "differing").contains(&"column_order".to_owned()));
+    r.run(5, 8).iter().for_each(unequal_is_expected);
+    let line = r.update(9, swap_two_columns);
+    assert_eq!(names(&line, "window_reasons"), ["skipped_since_seed"]);
+    assert_eq!(line["verdict"], "differs_in_window", "{line}");
+    let line = r.update(10, shift_a_component);
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert_eq!(names(&line, "unexplained"), ["pca_comps"]);
+}
+
+/// A conversation that Python updates faster than its chains follow: every
+/// second update is written and passed over. The next admission finds the row
+/// order parted and seeds again, so no chain gets past its first update: each
+/// line starts from Python's own document, never says `agrees` and is never
+/// judged, and the conversation is many chains under one `first_chain`.
+#[test]
+fn a_conversation_updated_in_bursts_is_never_judged_and_is_one_conversation_in_the_lines() {
+    let mut r = Replay::new(KSWITCH);
+    let first = r.update(1, |_| {});
+    let conversation = first["first_chain"].clone();
+    assert_eq!(conversation, first["chain"]);
+    // The second update read still continues the first chain.
+    r.python_writes(2, |_| {});
+    let line = r.update(3, |_| {});
+    assert_eq!(
+        (&line["updates_since_seed"], &line["skipped_updates"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(
+        (&line["judged"], &line["chain"]),
+        (&json!(0), &conversation)
+    );
+    unequal_is_expected(&line);
+    let mut chains = vec![line["chain"].clone()];
+    for tick in [5, 7, 9] {
+        r.python_writes(tick - 1, |_| {});
+        let line = r.update(tick, |_| {});
+        assert_eq!(line["updates_since_seed"], 0, "{line}");
+        // The new chain's start vectors are two updates old, and its row order
+        // had parted.
+        assert_eq!(
+            names(&line, "window_reasons"),
+            ["reseeded_parted", "skipped_updates"],
+            "{line}"
+        );
+        // Everything is equal, and everything it is equal to was given.
+        assert_eq!(line["verdict"], "agrees_at_seed", "{line}");
+        assert_eq!(line["judged"], 0, "{line}");
+        assert_eq!(line["first_chain"], conversation, "{line}");
+        assert!(!chains.contains(&line["chain"]), "a new chain: {line}");
+        chains.push(line["chain"].clone());
+    }
+    assert_eq!(chains.len(), 4);
+}
+
+/// A participant who came into the conversation since the document before is
+/// left out of Python's document, with their base cluster.
+fn leave_out(doc: &mut Value, pid: &Value) {
+    let base = &mut doc["base-clusters"];
+    let at = base["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|m| *m == json!([pid]))
+        .expect("a base cluster of their own");
+    let id = base["id"][at].clone();
+    for key in ["id", "members", "x", "y", "count"] {
+        base[key].as_array_mut().unwrap().remove(at);
+    }
+    let without = |list: &mut Value, gone: &Value| {
+        list.as_array_mut().unwrap().retain(|v| v != gone);
+    };
+    without(&mut doc["in-conv"], pid);
+    for g in doc["group-clusters"].as_array_mut().unwrap() {
+        without(&mut g["members"], &id);
+    }
+}
+
+/// An update passed over cannot change who is in conversation once there were
+/// seven comments and fifteen participants in at the chain's first update, as
+/// here: Python's set one participant short after one is a difference, and not
+/// one of the update passed over.
+#[test]
+fn an_update_passed_over_does_not_excuse_the_in_conversation_set_here() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 1);
+    for (kind, fact, least) in [
+        (MathKind::Pca, "comments", 7),
+        (MathKind::Kmeans, "in_conv", 15),
+    ] {
+        let at_root = r.db.result(kind, 1).facts[fact].as_i64().unwrap();
+        assert!(at_root >= least, "{fact} {at_root}");
+    }
+    // Someone who came in since, so the list has lost no one.
+    let before = r.documents[0]["in-conv"].as_array().unwrap().clone();
+    let list = r.documents[2]["in-conv"].as_array().unwrap();
+    let new = list.iter().rfind(|p| !before.contains(p)).unwrap().clone();
+    r.python_writes(2, |_| {});
+    let line = r.update(3, |doc| leave_out(doc, &new));
+    assert_eq!(line["updates_since_seed"], 1, "the chain went on: {line}");
+    assert_eq!(
+        names(&line, "window_reasons"),
+        ["seeded", "skipped_updates"],
+        "{line}"
+    );
+    assert_eq!(line["participants_in_one_in_conv_only"], 1, "{line}");
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert!(names(&line, "unexplained").contains(&"in_conv".to_owned()));
+}
+
+/// Stands between the worker and the database, passing everything on. Once
+/// armed, the next COMMIT of a transaction that inserted a math result is let
+/// through to the server, and its answer is not let back: both ends are closed.
+struct LosesACommit {
+    armed: Arc<AtomicBool>,
+    lost: Arc<AtomicUsize>,
+    at: String,
+}
+
+impl LosesACommit {
+    fn before(server: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let (armed, lost) = (Arc::default(), Arc::default());
+        let of = (Arc::clone(&armed), Arc::clone(&lost));
+        // Lives as long as the test's process; a connection ends with either end.
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(upstream) = TcpStream::connect(&server) else {
+                    continue;
+                };
+                Self::relay(client, upstream, of.clone());
+            }
+        });
+        Self { armed, lost, at }
+    }
+
+    fn relay(client: TcpStream, server: TcpStream, of: (Arc<AtomicBool>, Arc<AtomicUsize>)) {
+        let has = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|w| w == text);
+        let both = || (client.try_clone().unwrap(), server.try_clone().unwrap());
+        let cut = Arc::new(AtomicBool::new(false));
+        let cutting = cut.clone();
+        let (armed, lost) = of;
+        let (mut from, mut to) = both();
+        std::thread::spawn(move || {
+            let (mut buffer, mut result) = (vec![0; 1 << 16], false);
+            while let Ok(n @ 1..) = from.read(&mut buffer) {
+                let sent = &buffer[..n];
+                result |= has(sent, b"INSERT INTO public.math_job_results");
+                if has(sent, b"COMMIT\0")
+                    && std::mem::take(&mut result)
+                    && armed.swap(false, Ordering::SeqCst)
+                {
+                    cutting.store(true, Ordering::SeqCst);
+                }
+                if to.write_all(sent).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+        });
+        let (mut to, mut from) = both();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 1 << 16];
+            while let Ok(n @ 1..) = from.read(&mut buffer) {
+                if cut.load(Ordering::SeqCst) {
+                    // The server has committed once it says so.
+                    if has(&buffer[..n], b"COMMIT\0") {
+                        lost.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                } else if to.write_all(&buffer[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+        });
+    }
+}
+
+/// The representativeness step, which arms the lost COMMIT in the computation
+/// of one update: the next result stored is its own.
+struct ThenTheCommit {
+    inner: MathStep,
+    armed: Arc<AtomicBool>,
+    at: i64,
+}
+
+impl Step for ThenTheCommit {
+    fn kind(&self) -> MathKind {
+        MathKind::Repness
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<Read, StepFailure> {
+        self.inner.read(db, job)
+    }
+
+    fn run(&self, job: &JobContext, read: Read) -> Result<Output, StepFailure> {
+        if job.order_key == self.at {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        self.inner.run(job, read)
+    }
+}
+
+/// The finish of update 2's representativeness commits and its answer is lost.
+/// The worker finds the result stored, so the job succeeded, and the update has
+/// its line like any other.
+#[test]
+fn a_finish_whose_commit_went_unanswered_still_has_its_line() {
+    let server = url_for("", "postgres");
+    let server = server.split('@').nth(1).unwrap().trim_end_matches('/');
+    let proxy = LosesACommit::before(server.to_owned());
+    let limits = ReadLimits::default;
+    let mut r = Replay::with(KSWITCH, |db| {
+        db.through = Some(proxy.at.clone());
+        Steps::new()
+            .with(Box::new(MathStep::new(MathKind::Pca, limits())))
+            .with(Box::new(MathStep::new(MathKind::Kmeans, limits())))
+            .with(Box::new(ThenTheCommit {
+                inner: MathStep::new(MathKind::Repness, limits()),
+                armed: proxy.armed.clone(),
+                at: 2,
+            }))
+    });
+    r.run(1, 1);
+    assert_eq!(proxy.lost.load(Ordering::SeqCst), 0);
+    // `update` holds every job of it to having succeeded, and to one line.
+    let line = r.update(2, |_| {});
+    assert_eq!(proxy.lost.load(Ordering::SeqCst), 1, "the answer was lost");
+    unequal_is_expected(&line);
+    assert_eq!(line["updates_since_seed"], 1);
+    assert_eq!(
+        line["job_id"],
+        r.db.result(MathKind::Repness, 2).job_id.to_string()
+    );
+    assert_eq!(r.update(3, |_| {})["updates_since_seed"], 2);
+}
+
+/// The id that outlives a new seed, at ten thousand chains under one key and
+/// as many under others: one step down the index of 000051, on the worker's
+/// login, with and without the planner's statistics.
+#[test]
+fn the_first_chain_of_a_key_is_one_index_lookup_at_ten_thousand_chains() {
+    let mut db = Db::new();
+    let key = due::chain_key(ZID, LABEL, MathKind::Pca, None);
+    db.su
+        .batch_execute(&format!(
+            "SET session_replication_role=replica;
+             CREATE TEMP TABLE c AS SELECT i, gen_random_uuid() AS root FROM generate_series(1,20000) i;
+             INSERT INTO math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,code_digest,output,output_sha256)
+               SELECT '{ENV}', root, {ZID}, root,
+                 CASE WHEN i<=10000 THEN '{key}' ELSE encode(sha256(convert_to('k'||i,'UTF8')),'hex') END,
+                 i, repeat('a',64), convert_to(repeat('x',1000),'UTF8'),
+                 encode(sha256(convert_to(repeat('x',1000),'UTF8')),'hex')
+               FROM c ORDER BY random();
+             SET session_replication_role=origin;",
+            key = key.as_str()
+        ))
+        .unwrap();
+    let oldest: Uuid = db
+        .su
+        .query_one("SELECT root FROM c WHERE i=1", &[])
+        .unwrap()
+        .get(0);
+    let mut login = db.login();
+    for analyzed in [false, true] {
+        if analyzed {
+            db.su.batch_execute("ANALYZE math_job_results").unwrap();
+        }
+        let found: Uuid = login
+            .query_one(observe::FIRST_CHAIN_SQL, &[&ENV, &key.as_str()])
+            .unwrap()
+            .get(0);
+        assert_eq!(found, oldest);
+        let sql = observe::FIRST_CHAIN_SQL
+            .replace("$1", &format!("'{ENV}'"))
+            .replace("$2", &format!("'{}'", key.as_str()));
+        let plan: Value = login
+            .query_one(
+                &format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        println!("{plan}");
+        let scan = &plan[0]["Plan"]["Plans"][0];
+        assert_eq!(scan["Node Type"], "Index Scan", "{plan}");
+        assert_eq!(scan["Index Name"], "math_job_results_newest", "{plan}");
+        assert_eq!(scan["Scan Direction"], "Backward", "{plan}");
+        let blocks = ["Shared Hit Blocks", "Shared Read Blocks"]
+            .map(|b| scan[b].as_i64().unwrap())
+            .iter()
+            .sum::<i64>();
+        assert!(blocks <= 8, "{blocks} blocks: {plan}");
+    }
+}
+
+/// The representativeness step, which changes the update's stored capture once
+/// it has read it: the comparison after it finds the capture as `sql` left it.
+struct ThenTheCapture {
+    inner: MathStep,
+    su_url: String,
+    sql: &'static str,
+    at: i64,
+}
+
+impl Step for ThenTheCapture {
+    fn kind(&self) -> MathKind {
+        MathKind::Repness
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<Read, StepFailure> {
+        let read = self.inner.read(db, job)?;
+        if job.order_key == self.at {
+            let digest = job.source_id.split_once(";capture:").unwrap().1;
+            let mut su = Client::connect(&self.su_url, NoTls).unwrap();
+            su.batch_execute(
+                "ALTER TABLE math_job_inputs DROP CONSTRAINT IF EXISTS math_job_inputs_check",
+            )
+            .unwrap();
+            assert_eq!(su.execute(self.sql, &[&digest]).unwrap(), 1);
+        }
+        Ok(read)
+    }
+
+    fn run(&self, job: &JobContext, read: Read) -> Result<Output, StepFailure> {
+        self.inner.run(job, read)
+    }
+}
+
+fn a_capture_gone_bad(sql: &'static str, reason: &str) {
+    let limits = ReadLimits::default;
+    let mut r = Replay::with(KSWITCH, |db| {
+        Steps::new()
+            .with(Box::new(MathStep::new(MathKind::Pca, limits())))
+            .with(Box::new(MathStep::new(MathKind::Kmeans, limits())))
+            .with(Box::new(ThenTheCapture {
+                inner: MathStep::new(MathKind::Repness, limits()),
+                su_url: url_for(&db.name, "postgres"),
+                sql,
+                at: 2,
+            }))
+    });
+    r.run(1, 1);
+    // `update` holds every job of it to having succeeded.
+    let line = r.update(2, |_| {});
+    assert_eq!(line["verdict"], "not_compared", "{line}");
+    assert_eq!(line["reason"], reason);
+    assert!(line["chain"].is_null() && line["groups_equal"].is_null());
+    assert_eq!(r.db.result(MathKind::Repness, 2).order_key, 2);
+    // The chain goes on from it, and the next update is compared again.
+    let line = r.update(3, |_| {});
+    unequal_is_expected(&line);
+    assert_eq!(line["updates_since_seed"], 2);
+    assert_eq!(
+        r.db.count("SELECT count(*) FROM math_job_chains WHERE state <> 'active'"),
+        0
+    );
+}
+
+#[test]
+fn an_unreadable_capture_is_not_compared_and_the_job_succeeds_and_the_loop_goes_on() {
+    a_capture_gone_bad(
+        "UPDATE math_job_inputs SET body='{}' WHERE digest=$1",
+        "capture_unreadable",
+    );
+}
+
+#[test]
+fn a_missing_capture_is_not_compared_and_the_job_succeeds_and_the_loop_goes_on() {
+    a_capture_gone_bad(
+        "DELETE FROM math_job_inputs WHERE digest=$1",
+        "capture_missing",
+    );
+}
+
+#[test]
+fn a_document_whose_representativeness_has_another_shape_is_not_compared() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 1);
+    let line = r.update(2, |d| d["repness"] = json!(7));
+    assert_eq!(line["verdict"], "not_compared", "{line}");
+    assert_eq!(line["reason"], "document_unreadable");
+    unequal_is_expected(&r.update(3, |_| {}));
+}
+
+#[test]
+fn the_comparison_writes_nothing() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    let repness = r.db.result(MathKind::Repness, 2);
+    // Everything the database holds of the jobs, before and after comparing
+    // the same update again on the worker's login.
+    let sql =
+        "SELECT (SELECT count(*) FROM math_job_inputs) + (SELECT count(*) FROM math_job_results)
+       + (SELECT count(*) FROM math_job_admissions) + (SELECT count(*) FROM math_job_chains)
+       + (SELECT count(*) FROM polis_queue_logs) + (SELECT count(*) FROM polis_queue_attempts)
+       + (SELECT sum(version) FROM polis_queue_jobs)::bigint";
+    let before = r.db.count(sql);
+    let ctx = JobContext {
+        env: ENV.into(),
+        job_id: repness.job_id,
+        zid: ZID,
+        kind: MathKind::Repness,
+        root_job_id: repness.root_job_id,
+        chain_key: repness.chain_key.clone(),
+        source_id: String::new(),
+        order_key: 2,
+        previous_job_id: None,
+        manifest: manifest(&mut r.db, &repness),
+    };
+    let mut db = r.db.login();
+    let again: Value = serde_json::from_str(&observe::observation(Some(&mut db), &ctx)).unwrap();
+    let mut first: Value = serde_json::from_str(r.lines.lock().unwrap().last().unwrap()).unwrap();
+    let mut again_without_times = again;
+    for line in [&mut first, &mut again_without_times] {
+        line.as_object_mut()
+            .unwrap()
+            .retain(|k, _| !k.ends_with("_ms"));
+    }
+    assert_eq!(
+        again_without_times, first,
+        "the same stored rows give the same line"
+    );
+    assert_eq!(r.db.count(sql), before);
+    assert!(!db.is_closed());
+}
+
+/// The admission manifest of a finished job, through its run record.
+fn manifest(db: &mut Db, result: &store::ResultRow) -> Vec<u8> {
+    let record = store::input(
+        &mut db.su,
+        ENV,
+        ZID,
+        result.input_digest.as_deref().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    store::input(
+        &mut db.su,
+        ENV,
+        ZID,
+        record["manifest_sha256"].as_str().unwrap(),
+    )
+    .unwrap()
+    .unwrap()
+}

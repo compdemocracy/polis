@@ -95,7 +95,8 @@ The flag works before or after subcommands and never changes your saved preferen
 When an operation targets an origin other than pol.is, a **Site: NAME (URL)**
 header on stderr identifies it, including a developer override of the prod URL.
 JSON mode has no header. Offline help, the questions guide, schema and shell
-completion do not select a site and stay independent of configuration.
+completion do not select a site and work without any configuration. They read it only
+to know which commands to list ([below](#commands-for-site-administrators)).
 
 You sign in separately at each site. Sign-ins and participant credentials are
 bound to the **site name and origin**, and account sign-ins also bind the issuer,
@@ -926,6 +927,14 @@ describe current Node behavior, including restrictions it does not enforce,
 and proposed permission improvements. Draft is a listing state, strict
 moderation controls visibility, and existing identities can bypass fresh-XID
 checks; the wizard does not present nonexistent permissions as working gates.
+
+## Commands for site administrators
+
+A few commands work only for a site's administrators. They appear after
+`polis auth login`, or `polis auth status` if you are already signed in, when the
+site says the account is one; for anyone else they are not part of the CLI. The
+answer is kept with the sign-in, so no other command asks. The site still checks
+every call. See [JSON output](docs/json-output.md#site-administrators-commands).
 
 ## Existing-site administrative operations
 

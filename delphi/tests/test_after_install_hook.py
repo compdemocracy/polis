@@ -80,6 +80,10 @@ FAKES = {
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
     "docker-compose": RECORD + 'case "$*" in *" ps -a --services") [ "${FAKE_COMPOSE_PS_FAILURE:-0}" != 1 ] || exit 1; printf "%s\\n" ${FAKE_COMPOSE_PS-}; exit 0;; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow-reads"*) [ "${FAKE_READS_START_FAILURE:-0}" != 1 ]; exit $?;; esac\n' + 'case "$*" in *"--profile rust-api down"*) rm -f "$HOME/rust-running";; *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" = 1 ] || touch "$HOME/rust-running";; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow"*) [ "${FAKE_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"up -d delphi-shadow delphi-shadow-scheduler "*) [ "${FAKE_DELPHI_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"shadow-graph-off.yml --profile delphi-shadow config"*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __compose_fail__ ] || exit 1;; esac\n'                      + 'case "$*" in *"up -d delphi-derived-worker "*) [ "${FAKE_DERIVED_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n'
+                      # `rm` refuses its whole list when a name is not in the Compose file, or fails.
+                      + 'case "$*" in *" rm -s -f "*) [ "${FAKE_COMPOSE_RM_FAILURE:-0}" != 1 ] || { echo "no such service" >&2; exit 1; };; esac\n'
+                      + 'case "$*" in *"up -d math-worker "*) [ "${FAKE_MATH_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; *" ps -a -q math-worker") echo f00d00000004;; esac\n'
+                      + 'case "$*" in *"up -d scores-worker "*) [ "${FAKE_SCORES_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; *" ps -a -q scores-worker") echo f00d00000005;; esac\n'
                       + 'case "$*" in *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" != 1 ];; esac\n',
     # JWKS_URI answers FAKE_JWKS_BODY, or fails as curl -f does on an error.
     "curl": RECORD + 'case "$*" in *instance-id*) echo i-0123456789abcdef0;; *jwks*) [ "${FAKE_JWKS_FETCH_FAILURE:-0}" != 1 ] || exit 22; printf "%s" "$FAKE_JWKS_BODY";; *) echo token;; esac\n',
@@ -104,7 +108,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -120,6 +124,19 @@ FAKES = {
         'if [ "$1" = login ]; then cat >/dev/null; fi\n'
         'if [ "$1" = "$FAKE_MIGRATION_FAILURE" ]; then exit 17; fi\n'
         'if [ "$1" = pull ] && [ "$2" = "$FAKE_PULL_FAILURE_REF" ]; then exit 17; fi\n'
+        # The comment scores worker's container a few seconds after its start, then the math worker's: up, unless a test says otherwise.
+        'if [ "$1" = inspect ] && [ "${@: -1}" = f00d00000005 ]; then [ "${FAKE_SCORES_WORKER_STATE-}" != __fail__ ] || exit 1; echo "${FAKE_SCORES_WORKER_STATE-running, 0 restarts, last exit code 0}"; exit 0; fi\n'
+        'if [ "$1 $2" = "logs f00d00000005" ]; then [ "${FAKE_SCORES_WORKER_LINES-}" != __fail__ ] || exit 1; echo "${FAKE_SCORES_WORKER_LINES-polis_jobs math started owner=o}" >&2; exit 0; fi\n'
+        'if [ "$1" = inspect ]; then [ "${FAKE_MATH_WORKER_STATE-}" != __fail__ ] || exit 1; echo "${FAKE_MATH_WORKER_STATE-running, 0 restarts, last exit code 0}"; fi\n'
+        'if [ "$1" = logs ]; then [ "${FAKE_MATH_WORKER_LINES-}" != __fail__ ] || exit 1; echo "${FAKE_MATH_WORKER_LINES-polis_jobs math started owner=o}" >&2; fi\n'
+        'if [ "$1" = rm ] && [ "${FAKE_DOCKER_RM_FAILURE:-0}" = 1 ]; then exit 1; fi\n'
+        'if [ "$1" = stop ] && [ "${FAKE_DOCKER_STOP_FAILURE:-0}" = 1 ]; then exit 1; fi\n'
+        # By label: the containers of LABELLED whose project and service both match exactly.
+        'case "$*" in "ps -aq --filter label=com.docker.compose.project="*" --filter label=com.docker.compose.service="*)\n'
+        '  [ "${FAKE_DOCKER_PS_FAILURE:-0}" != 1 ] || exit 1\n'
+        '  while read -r id project service; do\n'
+        '    if [ "$4 $6" = "label=com.docker.compose.project=$project label=com.docker.compose.service=$service" ]; then echo "$id"; fi\n'
+        '  done <<< "${FAKE_LABELLED-}"; exit 0;; esac\n'
         'if [ "$1" = ps ]; then\n'
         '  filter=""\n'
         '  while [ $# -gt 0 ]; do [ "$1" = --filter ] && filter="${2#name=}"; shift; done\n'
@@ -227,9 +244,11 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             env_extra=None, delphi_shadow_settings_wrong=None, delphi_shadow_start_failure=False,
             compose_ps="math-python", compose_ps_failure=False, hook_rules=(), graph_list_composed=None,
             derived_worker_wrong=None, derived_worker_start_failure=False,
+            math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
-            jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, **kw):
+            jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
+    env.update(fakes or {})
     if jwks_switches_on is not None:
         env["FAKE_JWKS_SWITCHES_ON"] = jwks_switches_on
     if jwks_uri is not None:
@@ -245,6 +264,13 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if derived_worker_wrong is not None:
         env["FAKE_DERIVED_WORKER_WRONG"] = derived_worker_wrong
     env["FAKE_DERIVED_WORKER_START_FAILURE"] = "1" if derived_worker_start_failure else "0"
+    if math_worker_wrong is not None:
+        env["FAKE_MATH_WORKER_WRONG"] = math_worker_wrong
+    env["FAKE_MATH_WORKER_START_FAILURE"] = "1" if math_worker_start_failure else "0"
+    if math_worker_state is not None:
+        env["FAKE_MATH_WORKER_STATE"] = math_worker_state
+    if math_worker_lines is not None:
+        env["FAKE_MATH_WORKER_LINES"] = math_worker_lines
     if env_extra is not None:
         env["FAKE_ENV_EXTRA"] = env_extra
     if graph_list_composed is not None:
@@ -1733,6 +1759,54 @@ def test_every_unnamed_service_left_running_is_removed_and_no_named_one(tmp_path
                                                     "rm -s -f delphi-shadow ollama", DELPHI_UP]
 
 
+# A rollback to this release: the box still has a service a later release
+# added, which this Compose file does not name, so `rm` refuses the whole list.
+# Beside its containers: one of the same service in another project, one whose
+# service name only begins the same, and this project's own two.
+LATER_SERVICES = "math-python delphi-shadow-graph later-worker"
+LABELLED = [("1a7e00000001", "polis", "later-worker"), ("1a7e00000002", "polis", "later-worker"),
+            ("1a7e00000003", "polis", "delphi-shadow-graph"), ("07e400000001", "other", "later-worker"),
+            ("07e400000002", "polis", "later-worker-2"), ("07e400000003", "polis", "math-python"),
+            ("07e400000004", "polis", "delphi")]
+
+
+def _deploy_with_a_later_service(tmp_path, fakes):
+    return _deploy(tmp_path, "delphi", compose_ps=LATER_SERVICES, fakes={
+        "FAKE_COMPOSE_RM_FAILURE": "1", "FAKE_LABELLED": "\n".join(map(" ".join, LABELLED)), **fakes})
+
+
+@pytest.mark.parametrize("fakes", [{}, {"FAKE_DOCKER_STOP_FAILURE": "1"}])
+def test_a_service_this_release_does_not_know_is_removed_by_its_labels(tmp_path, fakes):
+    proc, log = _deploy_with_a_later_service(tmp_path, fakes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    touched = [c for c in _calls(log, "docker") if c.startswith(("stop ", "rm ", "kill "))]
+    # Each stopped with its grace period, then removed, and no other container.
+    assert touched == [c for i in ("1a7e00000003", "1a7e00000001", "1a7e00000002")
+                       for c in (f"stop -t 60 {i}", f"rm -f {i}")]
+    compose = _compose(log)
+    assert compose[compose.index(DELPHI_DOWN):] == [
+        DELPHI_DOWN, DELPHI_PS, "rm -s -f delphi-shadow-graph later-worker", "config --format json", DELPHI_UP]
+    assert log.index("docker rm -f 1a7e00000002") < log.index(f"docker-compose {COMPOSE_FILES}{DELPHI_UP}")
+
+
+@pytest.mark.parametrize("fakes", [{"FAKE_DOCKER_RM_FAILURE": "1"}, {"FAKE_DOCKER_PS_FAILURE": "1"},
+                                   {"FAKE_PROJECT": ""}])
+def test_a_container_that_cannot_be_removed_by_its_labels_either_fails_the_deploy(tmp_path, fakes):
+    proc, log = _deploy_with_a_later_service(tmp_path, fakes)
+    assert proc.returncode != 0
+    assert not [c for c in _compose(log) if c.startswith("up")]
+    # The first that cannot be removed ends it; without a project name nothing is tried.
+    assert [c for c in _calls(log, "docker") if c.startswith(("stop ", "rm "))] == (
+        ["stop -t 60 1a7e00000003", "rm -f 1a7e00000003"] if "FAKE_DOCKER_RM_FAILURE" in fakes else [])
+
+
+def test_an_ordinary_removal_never_reads_the_labels(tmp_path):
+    proc, log = _deploy(tmp_path, "delphi", compose_ps="math-python delphi-shadow")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "config --format json" not in _compose(log)
+    assert not [c for c in _calls(log, "docker") if c.startswith(("ps ", "stop ", "rm "))]
+
+
 def test_a_failed_listing_fails_the_deploy_before_anything_starts(tmp_path):
     proc, log = _deploy(tmp_path, "delphi", compose_ps_failure=True)
     assert proc.returncode != 0
@@ -1903,6 +1977,248 @@ def test_switched_on_a_worker_left_running_is_removed_and_started_again(tmp_path
     assert proc.returncode == 0, proc.stdout + proc.stderr
     compose = _compose(log)
     assert compose.index(DERIVED_WORKER_RM) < compose.index(UNCHANGED["delphi"][0]) < compose.index(DERIVED_WORKER_UP)
+
+
+# --- The math worker: nothing without its exact line --------------------------
+# math-worker starts on the Delphi box only, on the exact line
+# POLIS_JOBS_MATH_WORKER=1, after its composed settings are read back; a few
+# seconds later the hook says whether it is up. Nothing about it ever fails the
+# deploy. Every Delphi deploy removes a container of it a previous deploy left.
+
+MATH_WORKER_UP = "up -d math-worker --no-build --force-recreate"
+MATH_WORKER_RM = "rm -s -f math-worker"
+MATH_WORKER_PS = "ps -a -q math-worker"
+MATH_WORKER_CONFIG = COMPOSE_FILES + ("--profile math-python --profile delphi-shadow --profile delphi-shadow-graph "
+                                      "--profile delphi-derived-worker --profile math-worker config --format json")
+MATH_WORKER_ON = "POLIS_JOBS_MATH_WORKER=1"
+MATH_WORKER_NOT_ON = "\n".join([
+    "POLIS_JOBS_MATH_WORKER=0", "POLIS_JOBS_MATH_WORKER=true", "POLIS_JOBS_MATH_WORKER=1 ", " POLIS_JOBS_MATH_WORKER=1",
+    "# POLIS_JOBS_MATH_WORKER=1", "POLIS_JOBS_MATH_CONVERSATIONS=1,2", "POLIS_MATH_QUEUE_ENV=math-1",
+    "POLIS_MATH_QUEUE_DATABASE_URL=postgresql://m:not-printed@db.example.invalid/polis"])
+MATH_WORKER_MARKS = re.compile(r"math-worker|MATH_WORKER|math worker")
+
+
+def _assert_no_math_worker(tmp_path, proc, log):
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not [line for line in log if MATH_WORKER_MARKS.search(line)], log
+    assert not MATH_WORKER_MARKS.search(proc.stdout + proc.stderr)
+    images = _box_dir(tmp_path) / "docker-compose.images.yml"
+    assert "math-worker" not in images.read_text()
+
+
+@pytest.mark.parametrize("extra", [None, MATH_WORKER_NOT_ON])
+@pytest.mark.parametrize("service_type,worker_class", [("server", None), ("delphi", None), ("math", None),
+                                                       ("delphi-large", "large"), ("delphi-worker", "delphi")])
+def test_without_the_math_workers_exact_line_a_deploy_does_nothing_about_it(tmp_path, service_type, worker_class, extra):
+    proc, log = _deploy(tmp_path, service_type, env_extra=extra, worker_class=worker_class)
+    _assert_no_math_worker(tmp_path, proc, log)
+    assert [c for c in _compose(log) if c.startswith("up")] == UNCHANGED.get(service_type, [])
+
+
+@pytest.mark.parametrize("service_type,worker_class", [("server", None), ("math", None),
+                                                       ("delphi-large", "large"), ("delphi-worker", "delphi")])
+def test_only_the_delphi_box_ever_starts_the_math_worker(tmp_path, service_type, worker_class):
+    proc, log = _deploy(tmp_path, service_type, env_extra=MATH_WORKER_ON, worker_class=worker_class)
+    _assert_no_math_worker(tmp_path, proc, log)
+
+
+@pytest.mark.parametrize("others", [None, "\n".join([WORKER_ON, SHADOW_ON])])
+def test_the_math_worker_starts_on_its_exact_line_on_the_releases_image(tmp_path, others):
+    proc, log = _deploy(tmp_path, "delphi", env_extra="\n".join(x for x in (others, MATH_WORKER_ON) if x))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(log, "docker-compose").count(MATH_WORKER_CONFIG) == 1
+    # Its settings are read back before the Delphi box replaces anything.
+    assert log.index(f"docker-compose {MATH_WORKER_CONFIG}") < log.index(f"docker-compose {COMPOSE_FILES}down")
+    ups = [c for c in _compose(log) if c.startswith("up")]
+    assert ups == UNCHANGED["delphi"] + ([DERIVED_WORKER_UP, DELPHI_SHADOW_UP] if others else []) + [MATH_WORKER_UP]
+    images = (_box_dir(tmp_path) / "docker-compose.images.yml").read_text()
+    assert f"  math-worker:\n    image: {IMAGES['delphi']}\n" in images
+    assert "POLIS_JOBS_MATH_WORKER=1: starting the math worker (math-worker)" in proc.stdout
+    # Looked at after a wait, and said.
+    compose = _compose(log)
+    assert compose.index(MATH_WORKER_UP) < compose.index(MATH_WORKER_PS)
+    assert log.index(f"docker-compose {COMPOSE_FILES}{MATH_WORKER_UP}") < log.index("sleep 10")
+    assert log.index("sleep 10") < log.index(f"docker-compose {COMPOSE_FILES}{MATH_WORKER_PS}")
+    assert [c for c in _calls(log, "docker") if c.startswith("inspect") and c.endswith(" f00d00000004")]
+    assert "The math worker is up 10 seconds after its start, logged in to its database" in proc.stdout.splitlines()
+    assert "math worker" not in proc.stderr
+
+
+@pytest.mark.parametrize("wrong,named", [("math-worker.QUEUE_DATABASE_URL",) * 2,
+                                         ("math-worker.POLIS_JOBS_MATH_CONVERSATIONS math-worker.volumes",) * 2,
+                                         ("__fail__", "unreadable")])
+def test_a_math_worker_whose_settings_cannot_work_is_not_started_and_the_deploy_goes_on(tmp_path, wrong, named):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=MATH_WORKER_ON, math_worker_wrong=wrong,
+                        compose_ps="math-python math-worker")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    compose = _compose(log)
+    assert [c for c in compose if c.startswith("up")] == UNCHANGED["delphi"]
+    # One an earlier deploy started does not keep running either.
+    assert compose.count(MATH_WORKER_RM) == 1
+    assert [line for line in proc.stderr.splitlines() if "math worker" in line] == [
+        f"The math worker's composed settings cannot work ({named}); not starting it"]
+    assert "math worker" not in proc.stdout
+
+
+def test_a_math_worker_that_fails_to_start_does_not_fail_the_deploy(tmp_path):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=MATH_WORKER_ON, math_worker_start_failure=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "The math worker did not start; the deploy continues without it" in proc.stderr
+    assert "is up" not in proc.stdout
+    assert MATH_WORKER_PS not in _compose(log)
+    # The deploy went on to its last step.
+    assert (tmp_path / "root/opt/polis/deployed-images.txt").read_text() == _manifest()
+
+
+@pytest.mark.parametrize("state,said", [
+    ("restarting, 6 restarts, last exit code 2",) * 2, ("running, 3 restarts, last exit code 0",) * 2,
+    ("restarting, 5 restarts, last exit code 3",) * 2, ("exited, 0 restarts, last exit code 0",) * 2,
+    ("__fail__", "its container cannot be read")])
+def test_a_math_worker_not_up_after_its_start_is_said_and_does_not_fail_the_deploy(tmp_path, state, said):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=MATH_WORKER_ON, math_worker_state=state)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"The math worker is not up 10 seconds after its start ({said}); its own log line says why" in proc.stderr
+    assert "Docker keeps restarting it, at most about once a minute; the deploy continues" in proc.stderr
+    assert "is up" not in proc.stdout
+    assert (tmp_path / "root/opt/polis/deployed-images.txt").read_text() == _manifest()
+
+
+# A wrong password or host does not end the process: it runs and tries again.
+@pytest.mark.parametrize("lines", ["polis_jobs math starting env=math-1 dsn=not-printed\n"
+                                   "polis_jobs math database unreachable at start: not-printed", "", "__fail__"])
+def test_a_math_worker_that_cannot_log_in_is_said_and_does_not_fail_the_deploy(tmp_path, lines):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=MATH_WORKER_ON, math_worker_lines=lines)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "but has not logged in to its database; it keeps trying" in proc.stderr
+    assert "is up" not in proc.stdout
+    # The worker's own lines stay in its own log.
+    assert "not-printed" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("extra", [None, "POLIS_JOBS_MATH_WORKER=0", "# POLIS_JOBS_MATH_WORKER=1"])
+def test_switching_the_math_worker_off_removes_its_container(tmp_path, extra):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=extra, compose_ps="math-python math-worker")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    compose = _compose(log)
+    assert compose.count(MATH_WORKER_RM) == 1
+    assert compose.index("down") < compose.index(MATH_WORKER_RM) < compose.index(UNCHANGED["delphi"][0])
+    assert MATH_WORKER_UP not in compose
+
+
+def test_an_old_math_worker_is_removed_before_the_new_one_starts(tmp_path):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=MATH_WORKER_ON, compose_ps="math-python math-worker")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    compose = _compose(log)
+    # Never math-python's container, which its own `up` replaces as before.
+    assert _compose_rm(compose) == [MATH_WORKER_RM]
+    assert compose.index(MATH_WORKER_RM) < compose.index(UNCHANGED["delphi"][0]) < compose.index(MATH_WORKER_UP)
+
+
+# --- The comment scores worker: as the math worker, on its own exact line -----
+# scores-worker starts on the Delphi box only, on the exact line
+# POLIS_JOBS_ROUTING_WORKER=1, with or without the math worker.
+
+SCORES_WORKER_UP = "up -d scores-worker --no-build --force-recreate"
+SCORES_WORKER_PS = "ps -a -q scores-worker"
+SCORES_WORKER_CONFIG = MATH_WORKER_CONFIG.replace("--profile math-worker", "--profile math-worker --profile scores-worker")
+SCORES_WORKER_ON = "POLIS_JOBS_ROUTING_WORKER=1"
+SCORES_WORKER_NOT_ON = "\n".join([
+    "POLIS_JOBS_ROUTING_WORKER=0", "POLIS_JOBS_ROUTING_WORKER=true", "POLIS_JOBS_ROUTING_WORKER=1 ",
+    " POLIS_JOBS_ROUTING_WORKER=1", "# POLIS_JOBS_ROUTING_WORKER=1", "POLIS_JOBS_ROUTING_CONVERSATIONS=1,2",
+    'POLIS_JOBS_ROUTING_RULES={"rule":"stored-weights/1","params":{},"terms":[]}',
+    "POLIS_MATH_QUEUE_DATABASE_URL=postgresql://m:not-printed@db.example.invalid/polis"])
+# The math worker's read-back names scores-worker as its one sibling, so a line
+# of this worker is its commands, its messages or its override, not any mention.
+SCORES_WORKER_MARKS = re.compile(r"(profile|-d|-q|-f) scores-worker|SCORES_WORKER|ROUTING_WORKER|comment scores worker")
+
+
+def _assert_no_scores_worker(tmp_path, proc, log):
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not [line for line in log if SCORES_WORKER_MARKS.search(line)], log
+    assert not SCORES_WORKER_MARKS.search(proc.stdout + proc.stderr)
+    assert "scores-worker" not in (_box_dir(tmp_path) / "docker-compose.images.yml").read_text()
+
+
+@pytest.mark.parametrize("extra", [None, SCORES_WORKER_NOT_ON, MATH_WORKER_ON])
+def test_without_the_scores_workers_exact_line_a_deploy_does_nothing_about_it(tmp_path, extra):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=extra)
+    _assert_no_scores_worker(tmp_path, proc, log)
+    assert [c for c in _compose(log) if c.startswith("up")] == (
+        UNCHANGED["delphi"] + ([MATH_WORKER_UP] if extra == MATH_WORKER_ON else []))
+
+
+@pytest.mark.parametrize("service_type,worker_class", [("server", None), ("math", None),
+                                                       ("delphi-large", "large"), ("delphi-worker", "delphi")])
+def test_only_the_delphi_box_ever_starts_the_scores_worker(tmp_path, service_type, worker_class):
+    proc, log = _deploy(tmp_path, service_type, env_extra=SCORES_WORKER_ON, worker_class=worker_class)
+    _assert_no_scores_worker(tmp_path, proc, log)
+
+
+@pytest.mark.parametrize("math", [False, True])
+def test_the_scores_worker_starts_with_or_without_the_math_worker_on_the_releases_image(tmp_path, math):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=SCORES_WORKER_ON + ("\n" + MATH_WORKER_ON if math else ""))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(log, "docker-compose").count(SCORES_WORKER_CONFIG) == 1
+    assert _calls(log, "docker-compose").count(MATH_WORKER_CONFIG) == int(math)
+    # Its settings are read back before the Delphi box replaces anything.
+    assert log.index(f"docker-compose {SCORES_WORKER_CONFIG}") < log.index(f"docker-compose {COMPOSE_FILES}down")
+    ups = [c for c in _compose(log) if c.startswith("up")]
+    assert ups == UNCHANGED["delphi"] + ([MATH_WORKER_UP] if math else []) + [SCORES_WORKER_UP]
+    images = (_box_dir(tmp_path) / "docker-compose.images.yml").read_text()
+    assert f"  scores-worker:\n    image: {IMAGES['delphi']}\n" in images
+    assert ("  math-worker:" in images) == math
+    assert "POLIS_JOBS_ROUTING_WORKER=1: starting the comment scores worker (scores-worker)" in proc.stdout
+    # Looked at after a wait, and said.
+    after = log[log.index(f"docker-compose {COMPOSE_FILES}{SCORES_WORKER_UP}"):]
+    assert after.index("sleep 10") < after.index(f"docker-compose {COMPOSE_FILES}{SCORES_WORKER_PS}")
+    assert [c for c in _calls(after, "docker") if c.startswith("inspect") and c.endswith(" f00d00000005")]
+    said = "The {} is up 10 seconds after its start, logged in to its database"
+    assert said.format("comment scores worker") in proc.stdout.splitlines()
+    assert (said.format("math worker") in proc.stdout.splitlines()) == math
+    assert "worker" not in proc.stderr
+
+
+@pytest.mark.parametrize("refused,started", [("SCORES", MATH_WORKER_UP), ("MATH", SCORES_WORKER_UP)])
+@pytest.mark.parametrize("wrong,named", [("x-worker.QUEUE_DATABASE_URL",) * 2, ("__fail__", "unreadable")])
+def test_one_of_the_two_refused_is_not_started_and_the_other_is(tmp_path, refused, started, wrong, named):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=f"{MATH_WORKER_ON}\n{SCORES_WORKER_ON}",
+                        compose_ps="math-python math-worker scores-worker", fakes={f"FAKE_{refused}_WORKER_WRONG": wrong})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    compose = _compose(log)
+    assert [c for c in compose if c.startswith("up")] == UNCHANGED["delphi"] + [started]
+    # Those an earlier deploy started are removed first, the refused one's too.
+    assert _compose_rm(compose) == ["rm -s -f math-worker scores-worker"]
+    name = {"SCORES": "comment scores worker", "MATH": "math worker"}[refused]
+    assert [line for line in proc.stderr.splitlines() if "worker" in line] == [
+        f"The {name}'s composed settings cannot work ({named}); not starting it"]
+
+
+@pytest.mark.parametrize("fakes,said", [
+    ({"FAKE_SCORES_WORKER_START_FAILURE": "1"}, "The comment scores worker did not start; the deploy continues without it"),
+    ({"FAKE_SCORES_WORKER_STATE": "restarting, 6 restarts, last exit code 2"},
+     "The comment scores worker is not up 10 seconds after its start (restarting, 6 restarts, last exit code 2); its own"),
+    ({"FAKE_SCORES_WORKER_STATE": "__fail__"}, "(its container cannot be read); its own log line says why"),
+    ({"FAKE_SCORES_WORKER_LINES": "polis_jobs math starting env=math-1 dsn=not-printed"},
+     "The comment scores worker is running 10 seconds after its start but has not logged in to its database"),
+    ({"FAKE_SCORES_WORKER_LINES": "__fail__"}, "but has not logged in to its database; it keeps trying"),
+])
+def test_a_scores_worker_that_is_not_up_is_said_and_does_not_fail_the_deploy(tmp_path, fakes, said):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=f"{MATH_WORKER_ON}\n{SCORES_WORKER_ON}", fakes=fakes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert said in proc.stderr and "comment scores worker is up" not in proc.stdout
+    assert "The math worker is up 10 seconds after its start, logged in to its database" in proc.stdout
+    assert "not-printed" not in proc.stdout + proc.stderr
+    assert (tmp_path / "root/opt/polis/deployed-images.txt").read_text() == _manifest()
+
+
+@pytest.mark.parametrize("extra", [None, "POLIS_JOBS_ROUTING_WORKER=0", SCORES_WORKER_ON])
+def test_an_old_scores_worker_is_removed_before_anything_starts(tmp_path, extra):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=extra, compose_ps="math-python scores-worker")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    compose = _compose(log)
+    assert _compose_rm(compose) == ["rm -s -f scores-worker"]
+    assert compose.index("down") < compose.index("rm -s -f scores-worker") < compose.index(UNCHANGED["delphi"][0])
+    assert (SCORES_WORKER_UP in compose) == (extra == SCORES_WORKER_ON)
 
 
 # --- The signing keys: fetched and mounted into the main polis-api alone ------

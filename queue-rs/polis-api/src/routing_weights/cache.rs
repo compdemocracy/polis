@@ -50,7 +50,7 @@ impl PlanHandle for PlanRef {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Poisoned;
 
-/// Counts of what lookups found, for one line of evidence; never a decision.
+/// Counts of what lookups and draws found, for one line of evidence; never a decision.
 #[derive(Debug, Default)]
 pub(crate) struct LookupCounts {
     pub(crate) hits: AtomicU64,
@@ -58,6 +58,8 @@ pub(crate) struct LookupCounts {
     pub(crate) no_plan: AtomicU64,
     pub(crate) lock_busy: AtomicU64,
     pub(crate) lock_poisoned: AtomicU64,
+    /// Of the hits, those whose plan refused the draw.
+    pub(crate) refused: AtomicU64,
 }
 
 /// The held plans.
