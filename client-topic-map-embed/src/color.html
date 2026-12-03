@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Topic map</title>
+{{CLIENT_ERRORS}}{{NOTICES}}
+<style>
+/* Roboto, variable weight, latin subset: SIL Open Font License 1.1, Copyright 2011 The Roboto Project Authors. */
+@font-face { font-family: "Roboto"; font-style: normal; font-weight: 100 900; font-stretch: 100%; src: url({{FONT_URL}}) format("woff2"); }
+html, body { margin: 0; height: 100%; background: #ffffff; color: #1f2328; overflow: hidden; }
+body { font: 400 15px Roboto, sans-serif; }
+#color-map svg { display: block; width: 100vw; height: 100vh; height: 100dvh; }
+#color-map:not([data-state="map"]) svg { display: none; }
+#color-map text { text-anchor: middle; paint-order: stroke; stroke-linejoin: round; }
+#color-map circle, #color-map text { pointer-events: none; }
+#color-map [role="status"] { margin: 0; padding: 16px; }
+#color-map [data-part="unnamed"] { position: fixed; left: 8px; bottom: 8px; max-width: calc(100vw - 16px); box-sizing: border-box;
+  margin: 0; padding: 6px 10px; background: #ffffff; border: 1px solid #b4b9c1; pointer-events: none; }
+#color-map [data-part="list"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main id="color-map" data-state="loading">
+<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><g data-part="ground"></g><g data-part="names"></g></svg>
+<p role="status"></p>
+<p data-part="unnamed" hidden></p>
+<div data-part="list" role="region" aria-label="Topics"></div>
+</main>
+<script src="{{SCRIPT_URL}}"></script>
+</body>
+</html>

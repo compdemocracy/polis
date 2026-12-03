@@ -41,6 +41,7 @@ still exist in this source tree.
 | `/bot*`, `/gov*`, `/createuser*`, `/contrib*`, `/inbox`, `/hk*`, `/s`, `/s/*`, `/inboxApiTest*`, `/pwreset*`, `/demo`, `/company` | Node; page retirement is separate |
 | `/football`, `/pdf`, `/nabi`, `/about` and their slash forms | Node's redirects, or existing `about` switch |
 | `/topicsVizReport/<id>` | The topic map page, `/static/topic-map/index.html` from the build (`client-topic-map-embed`), through Node to `STATIC_FILES_HOST`; the query is kept and the page reads the report id from its address |
+| `/topicColorMap/<id>` | The topic map in nested areas of colour, `/static/topic-map/color.html` from the same build, served the same way |
 | `/report/<id>`, `/narrativeReport/<id>`, `/stats/<id>`, `/commentsReport/<id>`, `/topicReport/<id>`, `/topicHierarchy/<id>`, `/collectiveStatements/<id>`, `/exportReport/<id>`, `/topicMapNarrativeReport/<id>`, `/topicStats/<id>` | Node's report shell/preload handler; preserve optional `r` and suffix matching |
 | `/embed`, `/embedPreprod`, `/embedReport`, `/embedReportPreprod`, `/styleguide`, `/dist/admin_bundle.js`, `/__webpack_hmr` | Node's existing registrations; page retirement is separate |
 | `/embed.js`, `/embedPreprod.js` | File-server; the live legacy embed script bypasses Node |
