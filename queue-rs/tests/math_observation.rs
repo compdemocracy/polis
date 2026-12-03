@@ -28,7 +28,7 @@ use polis_queue_adapter::{
         config::{self, Load},
         math::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
-            due::MathSettings,
+            due::{self, MathSettings},
             observe::{self, MAX_LINE_BYTES, WINDOW},
             steps::MathStep,
             store::{self, JobContext, Output},
@@ -40,8 +40,13 @@ use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io::{Read as _, Write as _},
+    net::{Shutdown, TcpListener, TcpStream},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -172,6 +177,8 @@ fn cuts(votes: &[Vote], n: usize) -> Vec<i64> {
 struct Db {
     name: String,
     su: Client,
+    /// Where the worker connects instead of the server itself.
+    through: Option<String>,
 }
 
 impl Db {
@@ -191,7 +198,11 @@ impl Db {
             }
         }
         let su = Client::connect(&url_for(&name, "postgres"), NoTls).unwrap();
-        Db { name, su }
+        Db {
+            name,
+            su,
+            through: None,
+        }
     }
 
     fn login(&self) -> Client {
@@ -199,9 +210,13 @@ impl Db {
     }
 
     fn worker_with(&self, kinds: &str, steps: Steps) -> math::Worker {
+        let url = match &self.through {
+            Some(at) => format!("postgresql://{LOGIN}@{at}/{}", self.name),
+            None => url_for(&self.name, LOGIN),
+        };
         let m: HashMap<String, String> = [
             ("POLIS_JOBS_ENABLED", "1".to_owned()),
-            ("QUEUE_DATABASE_URL", url_for(&self.name, LOGIN)),
+            ("QUEUE_DATABASE_URL", url),
             ("QUEUE_ENV", ENV.to_owned()),
             ("POLIS_JOBS_TRANSPORT", "loopback".to_owned()),
             ("POLIS_JOBS_WORKER_CLASS", "math_compute".to_owned()),
@@ -324,7 +339,7 @@ impl Replay {
         Self::with(recording, |_| Steps::built())
     }
 
-    fn with(recording: &str, steps: impl FnOnce(&Db) -> Steps) -> Self {
+    fn with(recording: &str, steps: impl FnOnce(&mut Db) -> Steps) -> Self {
         let recording: Value = serde_json::from_str(recording).unwrap();
         assert_eq!(
             (&recording["order"], &recording["documents"]),
@@ -340,7 +355,7 @@ impl Replay {
         let votes = export_votes();
         db.store_votes(&votes);
         let cuts = cuts(&votes, documents.len());
-        let steps = steps(&db);
+        let steps = steps(&mut db);
         let mut w = db.worker_with("math_pca,math_kmeans,math_repness", steps);
         let lines = Arc::new(Mutex::new(Vec::new()));
         let to = lines.clone();
@@ -408,6 +423,8 @@ fn production_order(recording: &str) {
     let chain: String = {
         let first = r.update(1, |_| {});
         unequal_is_expected(&first);
+        assert_ne!(first["verdict"], "agrees", "a seed's own update");
+        assert_eq!(first["first_chain"], first["chain"]);
         assert_eq!(names(&first, "window_reasons"), ["seeded"]);
         first["chain"].as_str().unwrap().to_owned()
     };
@@ -421,8 +438,10 @@ fn production_order(recording: &str) {
         if since > WINDOW as i64 {
             assert_eq!(line["verdict"], "agrees", "update {tick}: {line}");
             assert_eq!(names(&line, "window_reasons"), Vec::<String>::new());
+            assert_eq!(line["judged"], 1, "update {tick}: {line}");
         } else {
             assert_eq!(names(&line, "window_reasons"), ["seeded"], "update {tick}");
+            assert_eq!(line["judged"], 0, "update {tick}: {line}");
         }
         // What no path decides is equal at every update, the window included.
         for key in [
@@ -484,6 +503,10 @@ fn restart(recording: &str, at: usize) {
         }
     }
     assert_ne!(lines[at - 2]["chain"], lines[at - 1]["chain"]);
+    // The conversation is the same one in the lines before and after it.
+    for line in &lines {
+        assert_eq!(line["first_chain"], lines[0]["chain"], "{line}");
+    }
 }
 
 #[test]
@@ -648,6 +671,295 @@ fn an_update_passed_over_is_a_reason_for_the_window_and_for_the_column_order_aft
     let line = r.update(10, shift_a_component);
     assert_eq!(line["verdict"], "differs", "{line}");
     assert_eq!(names(&line, "unexplained"), ["pca_comps"]);
+}
+
+/// A conversation that Python updates faster than its chains follow: every
+/// second update is written and passed over. The next admission finds the row
+/// order parted and seeds again, so no chain gets past its first update: each
+/// line starts from Python's own document, never says `agrees` and is never
+/// judged, and the conversation is many chains under one `first_chain`.
+#[test]
+fn a_conversation_updated_in_bursts_is_never_judged_and_is_one_conversation_in_the_lines() {
+    let mut r = Replay::new(KSWITCH);
+    let first = r.update(1, |_| {});
+    let conversation = first["first_chain"].clone();
+    assert_eq!(conversation, first["chain"]);
+    // The second update read still continues the first chain.
+    r.python_writes(2, |_| {});
+    let line = r.update(3, |_| {});
+    assert_eq!(
+        (&line["updates_since_seed"], &line["skipped_updates"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(
+        (&line["judged"], &line["chain"]),
+        (&json!(0), &conversation)
+    );
+    unequal_is_expected(&line);
+    let mut chains = vec![line["chain"].clone()];
+    for tick in [5, 7, 9] {
+        r.python_writes(tick - 1, |_| {});
+        let line = r.update(tick, |_| {});
+        assert_eq!(line["updates_since_seed"], 0, "{line}");
+        // The new chain's start vectors are two updates old, and its row order
+        // had parted.
+        assert_eq!(
+            names(&line, "window_reasons"),
+            ["reseeded_parted", "skipped_updates"],
+            "{line}"
+        );
+        // Everything is equal, and everything it is equal to was given.
+        assert_eq!(line["verdict"], "agrees_at_seed", "{line}");
+        assert_eq!(line["judged"], 0, "{line}");
+        assert_eq!(line["first_chain"], conversation, "{line}");
+        assert!(!chains.contains(&line["chain"]), "a new chain: {line}");
+        chains.push(line["chain"].clone());
+    }
+    assert_eq!(chains.len(), 4);
+}
+
+/// A participant who came into the conversation since the document before is
+/// left out of Python's document, with their base cluster.
+fn leave_out(doc: &mut Value, pid: &Value) {
+    let base = &mut doc["base-clusters"];
+    let at = base["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|m| *m == json!([pid]))
+        .expect("a base cluster of their own");
+    let id = base["id"][at].clone();
+    for key in ["id", "members", "x", "y", "count"] {
+        base[key].as_array_mut().unwrap().remove(at);
+    }
+    let without = |list: &mut Value, gone: &Value| {
+        list.as_array_mut().unwrap().retain(|v| v != gone);
+    };
+    without(&mut doc["in-conv"], pid);
+    for g in doc["group-clusters"].as_array_mut().unwrap() {
+        without(&mut g["members"], &id);
+    }
+}
+
+/// An update passed over cannot change who is in conversation once there were
+/// seven comments and fifteen participants in at the chain's first update, as
+/// here: Python's set one participant short after one is a difference, and not
+/// one of the update passed over.
+#[test]
+fn an_update_passed_over_does_not_excuse_the_in_conversation_set_here() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 1);
+    for (kind, fact, least) in [
+        (MathKind::Pca, "comments", 7),
+        (MathKind::Kmeans, "in_conv", 15),
+    ] {
+        let at_root = r.db.result(kind, 1).facts[fact].as_i64().unwrap();
+        assert!(at_root >= least, "{fact} {at_root}");
+    }
+    // Someone who came in since, so the list has lost no one.
+    let before = r.documents[0]["in-conv"].as_array().unwrap().clone();
+    let list = r.documents[2]["in-conv"].as_array().unwrap();
+    let new = list.iter().rfind(|p| !before.contains(p)).unwrap().clone();
+    r.python_writes(2, |_| {});
+    let line = r.update(3, |doc| leave_out(doc, &new));
+    assert_eq!(line["updates_since_seed"], 1, "the chain went on: {line}");
+    assert_eq!(
+        names(&line, "window_reasons"),
+        ["seeded", "skipped_updates"],
+        "{line}"
+    );
+    assert_eq!(line["participants_in_one_in_conv_only"], 1, "{line}");
+    assert_eq!(line["verdict"], "differs", "{line}");
+    assert!(names(&line, "unexplained").contains(&"in_conv".to_owned()));
+}
+
+/// Stands between the worker and the database, passing everything on. Once
+/// armed, the next COMMIT of a transaction that inserted a math result is let
+/// through to the server, and its answer is not let back: both ends are closed.
+struct LosesACommit {
+    armed: Arc<AtomicBool>,
+    lost: Arc<AtomicUsize>,
+    at: String,
+}
+
+impl LosesACommit {
+    fn before(server: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let (armed, lost) = (Arc::default(), Arc::default());
+        let of = (Arc::clone(&armed), Arc::clone(&lost));
+        // Lives as long as the test's process; a connection ends with either end.
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(upstream) = TcpStream::connect(&server) else {
+                    continue;
+                };
+                Self::relay(client, upstream, of.clone());
+            }
+        });
+        Self { armed, lost, at }
+    }
+
+    fn relay(client: TcpStream, server: TcpStream, of: (Arc<AtomicBool>, Arc<AtomicUsize>)) {
+        let has = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|w| w == text);
+        let both = || (client.try_clone().unwrap(), server.try_clone().unwrap());
+        let cut = Arc::new(AtomicBool::new(false));
+        let cutting = cut.clone();
+        let (armed, lost) = of;
+        let (mut from, mut to) = both();
+        std::thread::spawn(move || {
+            let (mut buffer, mut result) = (vec![0; 1 << 16], false);
+            while let Ok(n @ 1..) = from.read(&mut buffer) {
+                let sent = &buffer[..n];
+                result |= has(sent, b"INSERT INTO public.math_job_results");
+                if has(sent, b"COMMIT\0")
+                    && std::mem::take(&mut result)
+                    && armed.swap(false, Ordering::SeqCst)
+                {
+                    cutting.store(true, Ordering::SeqCst);
+                }
+                if to.write_all(sent).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+        });
+        let (mut to, mut from) = both();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 1 << 16];
+            while let Ok(n @ 1..) = from.read(&mut buffer) {
+                if cut.load(Ordering::SeqCst) {
+                    // The server has committed once it says so.
+                    if has(&buffer[..n], b"COMMIT\0") {
+                        lost.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                } else if to.write_all(&buffer[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+        });
+    }
+}
+
+/// The representativeness step, which arms the lost COMMIT in the computation
+/// of one update: the next result stored is its own.
+struct ThenTheCommit {
+    inner: MathStep,
+    armed: Arc<AtomicBool>,
+    at: i64,
+}
+
+impl Step for ThenTheCommit {
+    fn kind(&self) -> MathKind {
+        MathKind::Repness
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<Read, StepFailure> {
+        self.inner.read(db, job)
+    }
+
+    fn run(&self, job: &JobContext, read: Read) -> Result<Output, StepFailure> {
+        if job.order_key == self.at {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        self.inner.run(job, read)
+    }
+}
+
+/// The finish of update 2's representativeness commits and its answer is lost.
+/// The worker finds the result stored, so the job succeeded, and the update has
+/// its line like any other.
+#[test]
+fn a_finish_whose_commit_went_unanswered_still_has_its_line() {
+    let server = url_for("", "postgres");
+    let server = server.split('@').nth(1).unwrap().trim_end_matches('/');
+    let proxy = LosesACommit::before(server.to_owned());
+    let limits = ReadLimits::default;
+    let mut r = Replay::with(KSWITCH, |db| {
+        db.through = Some(proxy.at.clone());
+        Steps::new()
+            .with(Box::new(MathStep::new(MathKind::Pca, limits())))
+            .with(Box::new(MathStep::new(MathKind::Kmeans, limits())))
+            .with(Box::new(ThenTheCommit {
+                inner: MathStep::new(MathKind::Repness, limits()),
+                armed: proxy.armed.clone(),
+                at: 2,
+            }))
+    });
+    r.run(1, 1);
+    assert_eq!(proxy.lost.load(Ordering::SeqCst), 0);
+    // `update` holds every job of it to having succeeded, and to one line.
+    let line = r.update(2, |_| {});
+    assert_eq!(proxy.lost.load(Ordering::SeqCst), 1, "the answer was lost");
+    unequal_is_expected(&line);
+    assert_eq!(line["updates_since_seed"], 1);
+    assert_eq!(
+        line["job_id"],
+        r.db.result(MathKind::Repness, 2).job_id.to_string()
+    );
+    assert_eq!(r.update(3, |_| {})["updates_since_seed"], 2);
+}
+
+/// The id that outlives a new seed, at ten thousand chains under one key and
+/// as many under others: one step down the index of 000051, on the worker's
+/// login, with and without the planner's statistics.
+#[test]
+fn the_first_chain_of_a_key_is_one_index_lookup_at_ten_thousand_chains() {
+    let mut db = Db::new();
+    let key = due::chain_key(ZID, LABEL, MathKind::Pca, None);
+    db.su
+        .batch_execute(&format!(
+            "SET session_replication_role=replica;
+             CREATE TEMP TABLE c AS SELECT i, gen_random_uuid() AS root FROM generate_series(1,20000) i;
+             INSERT INTO math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,code_digest,output,output_sha256)
+               SELECT '{ENV}', root, {ZID}, root,
+                 CASE WHEN i<=10000 THEN '{key}' ELSE encode(sha256(convert_to('k'||i,'UTF8')),'hex') END,
+                 i, repeat('a',64), convert_to(repeat('x',1000),'UTF8'),
+                 encode(sha256(convert_to(repeat('x',1000),'UTF8')),'hex')
+               FROM c ORDER BY random();
+             SET session_replication_role=origin;",
+            key = key.as_str()
+        ))
+        .unwrap();
+    let oldest: Uuid = db
+        .su
+        .query_one("SELECT root FROM c WHERE i=1", &[])
+        .unwrap()
+        .get(0);
+    let mut login = db.login();
+    for analyzed in [false, true] {
+        if analyzed {
+            db.su.batch_execute("ANALYZE math_job_results").unwrap();
+        }
+        let found: Uuid = login
+            .query_one(observe::FIRST_CHAIN_SQL, &[&ENV, &key.as_str()])
+            .unwrap()
+            .get(0);
+        assert_eq!(found, oldest);
+        let sql = observe::FIRST_CHAIN_SQL
+            .replace("$1", &format!("'{ENV}'"))
+            .replace("$2", &format!("'{}'", key.as_str()));
+        let plan: Value = login
+            .query_one(
+                &format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        println!("{plan}");
+        let scan = &plan[0]["Plan"]["Plans"][0];
+        assert_eq!(scan["Node Type"], "Index Scan", "{plan}");
+        assert_eq!(scan["Index Name"], "math_job_results_newest", "{plan}");
+        assert_eq!(scan["Scan Direction"], "Backward", "{plan}");
+        let blocks = ["Shared Hit Blocks", "Shared Read Blocks"]
+            .map(|b| scan[b].as_i64().unwrap())
+            .iter()
+            .sum::<i64>();
+        assert!(blocks <= 8, "{blocks} blocks: {plan}");
+    }
 }
 
 /// The representativeness step, which changes the update's stored capture once

@@ -29,23 +29,49 @@
 //! commit and the line is accepted: nothing is stored to write it again, and
 //! the next update's line reads the same chain.
 //!
-//! **The verdict.** `agrees`: every exact value equal and every float within
-//! the tolerance. `differs_in_window`: something differs and a named reason
-//! that holds for this update explains each difference. `differs`: some
-//! difference has none. `not_compared`. The fields, the tolerance, the
-//! reasons with the fields each explains, and what the comparison cannot tell
-//! are in `math::compare`; the facts behind the reasons are read here
-//! ([`reasons`]): the root of each chain and its tick (its admission), the
-//! last five results' facts (`skipped_updates`, `row_order`, `reseed`,
-//! `in_conv`), how many results the chain has, and a new PCA chain's admission
-//! manifest (`pca_start`).
+//! **The verdict.** "Agrees" is said only where something was tested.
+//! - `agrees`: every exact value equal and every float within its tolerance,
+//!   at least one update after the younger of the two chains was seeded.
+//! - `agrees_at_seed`: the same at a chain's first update. There the
+//!   in-conversation set, both orders, the base clusters and the groups all
+//!   started from Python's own document of that same update, so their agreement
+//!   tests little; a `differs` there is as real as anywhere, because the PCA's
+//!   centre, the representativeness and the consensus come from the votes.
+//! - `differs_in_window`: something differs and a named reason that holds for
+//!   this update explains each difference.
+//! - `differs`: some difference has none.
+//! - `not_compared`.
+//!
+//! The fields, the tolerances, the reasons with the fields each explains, and
+//! what the comparison cannot tell are in `math::compare`; the facts behind the
+//! reasons are read here ([`reasons`]): the root of each chain and its tick (its
+//! admission) and its first result's facts (`comments`, `in_conv`), the last
+//! five results' facts (`skipped_updates`, `row_order`, `reseed`, `in_conv`),
+//! how many results the chain has, and a new PCA chain's admission manifest
+//! (`pca_start`).
+//!
+//! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
+//! counted as evidence: `agrees` or `differs`, at least one update after the
+//! seed, and no reason in `window_reasons`. A conversation whose updates come
+//! faster than its chains follow is seeded again and again and may never have
+//! one. It then appears as many short chains, so the line also names the
+//! conversation by an id that says nothing about it and outlives a new seed:
+//! `first_chain`, the root job of the oldest PCA chain under the same chain key
+//! ([`FIRST_CHAIN_SQL`]). Never the chain key: it is a plain SHA-256 over a
+//! conversation number, which trying every number reverses. `first_chain` is on
+//! a `not_compared` line too, unless the read failed before it. It changes only
+//! when the oldest result does: when Python's tick starts again from a lower
+//! number than that result's (its math was deleted and started over), or once
+//! something deletes results.
 //!
 //! **The line** is one JSON object with the fixed keys of [`line`], all of
-//! them on every line, null where there is nothing to say. It never carries a
+//! them on every line, null where there is nothing to say (an `<field>_equal`
+//! of a float field too, when there was nothing to compare). It never carries a
 //! participant, a comment, a vote, a coordinate, a comment's text or the
-//! conversation: its ids are the queue's own (the PCA chain's root job and
-//! this job), its names come from closed lists, and its numbers are counts,
-//! ticks, times and largest differences (three significant digits).
+//! conversation: its ids are the queue's own (the PCA chain's root job, the
+//! oldest PCA chain's and this job), its names come from closed lists, and its
+//! numbers are counts, ticks, times and largest differences (three significant
+//! digits).
 //!
 //! This file and `math::compare` are not in the steps' code identity
 //! (`steps::code_digest`): they decide no stored byte.
@@ -56,7 +82,8 @@ use super::steps::RunRecord;
 use super::store::{self, ChainKey, JobContext, ResultRow};
 use crate::math::capture::Capture;
 use crate::math::compare::{
-    Compared, Field, PythonUpdate, Reason, RustUpdate, compare, unexplained,
+    Chain, Compared, Field, Held, PythonUpdate, Reason, RustUpdate, compare, in_conv_can_move,
+    unexplained,
 };
 use polis_pca_kmeans::kmeans::IN_CONV_GREEDY_N;
 use polis_pca_kmeans::smoother::GROUP_K_BUFFER;
@@ -83,6 +110,13 @@ const BOUNDS: &str = "SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='
      SET LOCAL idle_in_transaction_session_timeout='10s'; SET LOCAL TimeZone='UTC'";
 /// Once the read has taken this long, no further statement is started.
 const READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// The root job of the oldest chain under a chain key: the chain of the key's
+/// lowest update. One step down `math_job_results_newest` from its other end,
+/// however many chains and results the key has (the order is the index's own,
+/// reversed). Parameters: env, chain key.
+pub const FIRST_CHAIN_SQL: &str = "SELECT root_job_id FROM public.math_job_results \
+     WHERE env=$1 AND chain_key=$2 ORDER BY order_key,job_id DESC LIMIT 1";
 
 /// Why an update was not compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +186,13 @@ impl From<postgres::Error> for NotCompared {
 }
 
 /// The verdict's names, in the order of the module's notes.
-pub const VERDICTS: [&str; 4] = ["agrees", "differs_in_window", "differs", "not_compared"];
+pub const VERDICTS: [&str; 5] = [
+    "agrees",
+    "agrees_at_seed",
+    "differs_in_window",
+    "differs",
+    "not_compared",
+];
 
 /// One of a chain's last results, as its facts tell it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -178,24 +218,47 @@ pub struct ChainPast {
     pub skipped_since_seed: i64,
     /// This update and at most [`WINDOW`] before it, newest first.
     pub recent: Vec<PastUpdate>,
+    /// PCA: the comments at the chain's first update.
+    pub comments_at_root: Option<i64>,
+    /// k-means: the size of its in-conversation set at the chain's first update.
+    pub in_conv_at_root: Option<i64>,
     /// PCA: the chain began in the window and its first job's start vectors
     /// are older than the update before it (`Manifest::pca_start`).
     pub started_from_an_older_update: bool,
 }
 
-/// The reasons the stored rows give for this update.
-pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> BTreeSet<Reason> {
-    let mut out = BTreeSet::new();
-    let all = || pca.recent.iter().chain(&kmeans.recent);
+/// The reasons the stored rows give for this update, each with the fields it
+/// covers through the chain whose facts gave it.
+pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
+    let mut held = Held::new();
+    let can_move = in_conv_can_move(pca.comments_at_root, kmeans.in_conv_at_root);
+    let mut hold = |reason: Reason, covered: BTreeSet<Field>| {
+        held.entry(reason).or_default().extend(covered);
+    };
     // A k-means chain admitted after its PCA chain's first update carries no
     // class of its own; the PCA chain's is the one that counts then.
-    let class = all().find_map(|u| u.reseed);
-    if all().any(|u| u.root) {
-        out.insert(match class {
-            None => Reason::Seeded,
-            Some(Reseed::Rebuilt) => Reason::ReseededRebuilt,
-            Some(Reseed::Parted) => Reason::ReseededParted,
-        });
+    let class = pca
+        .recent
+        .iter()
+        .chain(&kmeans.recent)
+        .find_map(|u| u.reseed);
+    let seeded = match class {
+        None => Reason::Seeded,
+        Some(Reseed::Rebuilt) => Reason::ReseededRebuilt,
+        Some(Reseed::Parted) => Reason::ReseededParted,
+    };
+    for (chain, past) in [(Chain::Pca, pca), (Chain::Kmeans, kmeans)] {
+        let any = |fact: fn(&PastUpdate) -> bool| past.recent.iter().any(fact);
+        for (holds, reason) in [
+            (any(|u| u.root), seeded),
+            (any(|u| u.row_order_differs), Reason::RowOrder),
+            (any(|u| u.skipped > 0), Reason::SkippedUpdates),
+            (past.skipped_since_seed > 0, Reason::SkippedSinceSeed),
+        ] {
+            if holds {
+                hold(reason, reason.covers(chain, can_move));
+            }
+        }
     }
     let floor = i64::try_from(IN_CONV_GREEDY_N).unwrap_or(i64::MAX);
     if class == Some(Reseed::Rebuilt)
@@ -204,18 +267,19 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> BTreeSet<Reason> {
             .iter()
             .any(|u| u.root && u.in_conv.is_some_and(|n| n <= floor))
     {
-        out.insert(Reason::RestartSmallConversation);
+        let reason = Reason::RestartSmallConversation;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
     }
-    if all().any(|u| u.row_order_differs) {
-        out.insert(Reason::RowOrder);
+    if pca.started_from_an_older_update {
+        // Only where the new chain's power iteration began: what a seed of the
+        // PCA chain covers, and neither order nor the in-conversation set,
+        // which the seed gave.
+        hold(
+            Reason::SkippedUpdates,
+            Reason::Seeded.covers(Chain::Pca, false),
+        );
     }
-    if all().any(|u| u.skipped > 0) || pca.started_from_an_older_update {
-        out.insert(Reason::SkippedUpdates);
-    }
-    if pca.skipped_since_seed > 0 || kmeans.skipped_since_seed > 0 {
-        out.insert(Reason::SkippedSinceSeed);
-    }
-    out
+    held
 }
 
 /// Everything one comparison reads.
@@ -274,9 +338,21 @@ impl Reading<'_, '_> {
             .ok_or(NotCompared::RunRecordUnreadable)
     }
 
+    /// [`FIRST_CHAIN_SQL`] of the conversation's PCA chains, whose key is the
+    /// same whatever chain is the active one.
+    fn first_chain(&mut self, math_env: &str) -> Result<Option<Uuid>, NotCompared> {
+        self.in_time()?;
+        let key = due::chain_key(self.zid, math_env, MathKind::Pca, None);
+        let row = self
+            .tx
+            .query_opt(FIRST_CHAIN_SQL, &[&self.env, &key.as_str()])?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?)
+    }
+
     /// A chain up to `tick`: its last results' facts (an index range), the
     /// count of its results (the chain's own, so it grows with the updates
-    /// since its seed and never with other chains) and its root's tick.
+    /// since its seed and never with other chains), its first result's facts
+    /// and its root's tick.
     fn past(&mut self, key: &ChainKey, root: Uuid, tick: i64) -> Result<ChainPast, NotCompared> {
         self.in_time()?;
         let limit = i64::try_from(WINDOW + 1).unwrap_or(i64::MAX);
@@ -300,8 +376,20 @@ impl Reading<'_, '_> {
             .map_err(|_| NotCompared::ReadFailed)?
             .and_then(|a| due::tick_of(&a.source_id))
             .ok_or(NotCompared::ResultMismatch)?;
+        self.in_time()?;
+        let first: Option<Value> = self
+            .tx
+            .query_opt(
+                "SELECT facts FROM public.math_job_results WHERE env=$1 AND job_id=$2",
+                &[&self.env, &root],
+            )?
+            .map(|r| r.try_get(0))
+            .transpose()?;
+        let at_root = |name: &str| first.as_ref().and_then(|facts| facts[name].as_i64());
         let updates_since_seed = (results - 1).max(0);
         let mut past = ChainPast {
+            comments_at_root: at_root("comments"),
+            in_conv_at_root: at_root("in_conv"),
             updates_since_seed,
             skipped_since_seed: (tick - root_tick - updates_since_seed).max(0),
             ..ChainPast::default()
@@ -335,8 +423,13 @@ impl Reading<'_, '_> {
 /// Reads what a succeeded representativeness job's update and its chains are,
 /// in one bounded read-only transaction that ends before this returns. Only
 /// what the job's manifest and the run records name is read, so it is the
-/// update the job was for whatever was written since.
-pub fn read(db: &mut Client, ctx: &JobContext) -> Result<Material, NotCompared> {
+/// update the job was for whatever was written since. `first_chain` is set as
+/// soon as it is known, so that a read that fails after it still names it.
+pub fn read(
+    db: &mut Client,
+    ctx: &JobContext,
+    first_chain: &mut Option<Uuid>,
+) -> Result<Material, NotCompared> {
     let manifest = Manifest::parse(&ctx.manifest).map_err(|_| NotCompared::ManifestUnreadable)?;
     let upstream = manifest
         .upstream
@@ -357,6 +450,7 @@ pub fn read(db: &mut Client, ctx: &JobContext) -> Result<Material, NotCompared> 
         zid: ctx.zid,
         began: Instant::now(),
     };
+    *first_chain = reading.first_chain(&manifest.math_env)?;
     let repness = reading.result(ctx.job_id, None, tick)?;
     let kmeans = reading.result(
         id(&upstream.job_id)?,
@@ -394,7 +488,8 @@ pub fn read(db: &mut Client, ctx: &JobContext) -> Result<Material, NotCompared> 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Judged {
     pub compared: Compared,
-    pub reasons: BTreeSet<Reason>,
+    /// The reasons that hold, with the fields each covers here.
+    pub reasons: Held,
     /// The differing fields no reason explains.
     pub unexplained: BTreeSet<Field>,
     /// The PCA chain's first job.
@@ -412,12 +507,21 @@ pub struct Judged {
 impl Judged {
     pub fn verdict(&self) -> &'static str {
         if self.compared.differing().is_empty() {
-            VERDICTS[0]
+            VERDICTS[usize::from(self.updates_since_seed == 0)]
         } else if self.unexplained.is_empty() {
-            VERDICTS[1]
-        } else {
             VERDICTS[2]
+        } else {
+            VERDICTS[3]
         }
+    }
+
+    /// Whether this update says something about the engines that no seed and no
+    /// other reason had a part in: `agrees` or `differs`, at least one update
+    /// after the seed, and no reason at all.
+    pub fn is_judged(&self) -> bool {
+        [VERDICTS[0], VERDICTS[3]].contains(&self.verdict())
+            && self.updates_since_seed >= 1
+            && self.reasons.is_empty()
     }
 }
 
@@ -437,12 +541,19 @@ pub fn judge(m: &Material) -> Result<Judged, NotCompared> {
     let compared = compare(&rust, &python);
     let (pca, kmeans) = (&m.pca_past, &m.kmeans_past);
     let mut reasons = reasons(pca, kmeans);
+    let differing = compared.differing();
+    // An update passed over before the window has nothing left to explain once
+    // the fields it lastingly changes are equal.
+    reasons.retain(|reason, covered| {
+        *reason != Reason::SkippedSinceSeed || !covered.is_disjoint(&differing)
+    });
     if compared.consensus_tie {
-        reasons.insert(Reason::ConsensusTie);
+        let tie = Reason::ConsensusTie;
+        reasons.insert(tie, tie.covers(Chain::Pca, false));
     }
     let just_before = |past: &ChainPast| past.recent.first().map_or(0, |u| u.skipped);
     Ok(Judged {
-        unexplained: unexplained(&compared.differing(), &reasons),
+        unexplained: unexplained(&differing, &reasons, compared.repness_tie),
         compared,
         reasons,
         chain: m.pca.root_job_id,
@@ -472,9 +583,11 @@ fn rounded(diff: f64) -> f64 {
 /// The line: one JSON object. Its keys are always all here: those of the
 /// update and its verdict, then for each of [`Field::ALL`]
 /// `<field>_equal` and, for a float field, `<field>_max_diff`, then the
-/// three counts and the two times.
+/// three counts and the two times. `judged` is 1 or 0 on every line, a number
+/// so that a log query can add it up.
 pub fn line(
     ctx: &JobContext,
+    first_chain: Option<Uuid>,
     judged: &Result<Judged, NotCompared>,
     read_ms: u64,
     compare_ms: u64,
@@ -488,20 +601,22 @@ pub fn line(
     put("schema", json!(SCHEMA));
     put("env", json!(ctx.env));
     put("job_id", json!(ctx.job_id.to_string()));
+    put("first_chain", json!(first_chain.map(|id| id.to_string())));
     put("chain", json!(j.map(|j| j.chain.to_string())));
     put("math_tick", json!(ctx.order_key));
     put(
         "code",
         json!(j.map(|j| j.code_digest.chars().take(12).collect::<String>())),
     );
-    put("verdict", json!(j.map_or(VERDICTS[3], Judged::verdict)));
+    put("verdict", json!(j.map_or(VERDICTS[4], Judged::verdict)));
+    put("judged", json!(i32::from(j.is_some_and(Judged::is_judged))));
     put("reason", json!(judged.as_ref().err().map(|r| r.name())));
     put("updates_since_seed", json!(j.map(|j| j.updates_since_seed)));
     put("skipped_updates", json!(j.map(|j| j.skipped_updates)));
     put("skipped_since_seed", json!(j.map(|j| j.skipped_since_seed)));
     put(
         "window_reasons",
-        json!(j.map(|j| names(j.reasons.iter().map(|r| r.name())))),
+        json!(j.map(|j| names(j.reasons.keys().map(|r| r.name())))),
     );
     put(
         "differing",
@@ -517,9 +632,9 @@ pub fn line(
         let outcome = j.and_then(|j| j.compared.outcomes.get(&field));
         put(
             &format!("{}_equal", field.name()),
-            json!(outcome.map(|o| o.equal)),
+            json!(outcome.and_then(|o| o.said(field))),
         );
-        if field.is_float() {
+        if field.tolerance().is_some() {
             put(
                 &format!("{}_max_diff", field.name()),
                 json!(outcome.and_then(|o| o.max_diff).map(rounded)),
@@ -556,15 +671,30 @@ fn ms(since: Instant) -> u64 {
 /// `db` is the worker's connection, or none when there is none to be had.
 /// Never an error and never a panic.
 pub fn observation(db: Option<&mut Client>, ctx: &JobContext) -> String {
+    observed(
+        ctx,
+        |first_chain| match db {
+            Some(db) => read(db, ctx, first_chain),
+            None => Err(NotCompared::NoConnection),
+        },
+        judge,
+    )
+}
+
+/// `observation` with its two halves given, so that a test can have either of
+/// them panic.
+fn observed(
+    ctx: &JobContext,
+    read: impl FnOnce(&mut Option<Uuid>) -> Result<Material, NotCompared>,
+    judge: impl FnOnce(&Material) -> Result<Judged, NotCompared>,
+) -> String {
     let began = Instant::now();
-    let material = match db {
-        Some(db) => caught(|| read(db, ctx)),
-        None => Err(NotCompared::NoConnection),
-    };
+    let mut first_chain = None;
+    let material = caught(|| read(&mut first_chain));
     let read_ms = ms(began);
     let began = Instant::now();
     let judged = material.and_then(|m| caught(|| judge(&m)));
-    line(ctx, &judged, read_ms, ms(began))
+    line(ctx, first_chain, &judged, read_ms, ms(began))
 }
 
 #[cfg(test)]

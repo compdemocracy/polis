@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 const JOB: Uuid = Uuid::from_u128(0x1111_1111_1111_1111_1111_1111_1111_1111);
 const CHAIN: Uuid = Uuid::from_u128(0x2222_2222_2222_2222_2222_2222_2222_2222);
+const FIRST: Uuid = Uuid::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
 
 fn ctx() -> JobContext {
     JobContext {
@@ -38,11 +39,14 @@ fn row(output: Vec<u8>) -> ResultRow {
     }
 }
 
-/// A chain whose last updates show nothing: no seed in the window.
+/// A chain whose last updates show nothing: no seed in the window, and a
+/// conversation that was not small at its first.
 fn quiet() -> ChainPast {
     ChainPast {
         updates_since_seed: 9,
         recent: vec![PastUpdate::default(); WINDOW + 1],
+        comments_at_root: Some(7),
+        in_conv_at_root: Some(15),
         ..ChainPast::default()
     }
 }
@@ -55,6 +59,10 @@ fn with(age: usize, change: impl FnOnce(&mut PastUpdate)) -> ChainPast {
 }
 
 fn material(document: &Value, pca_past: ChainPast) -> Material {
+    material_with(document, pca_past, quiet())
+}
+
+fn material_with(document: &Value, pca_past: ChainPast, kmeans_past: ChainPast) -> Material {
     let (pca, kmeans, repness) = fixture::outputs();
     let capture = fixture::capture(document);
     Material {
@@ -65,14 +73,14 @@ fn material(document: &Value, pca_past: ChainPast) -> Material {
         kmeans: row(write_kmeans(&kmeans).unwrap()),
         repness: row(write_repness(&repness).unwrap()),
         pca_past,
-        kmeans_past: quiet(),
+        kmeans_past,
     }
 }
 
 #[test]
 fn the_reasons_are_the_facts_of_the_last_five_updates_of_the_chains() {
     let of = |pca: &ChainPast, kmeans: &ChainPast| -> Vec<&'static str> {
-        reasons(pca, kmeans).iter().map(|r| r.name()).collect()
+        reasons(pca, kmeans).keys().map(|r| r.name()).collect()
     };
     let none: [&str; 0] = [];
     assert_eq!(of(&quiet(), &quiet()), none);
@@ -151,7 +159,7 @@ fn the_verdict_follows_the_differences_and_the_reasons_that_explain_them() {
     // Nothing differs in the window either: it agrees there too.
     let inside = judged(same, seeded());
     assert_eq!(inside.verdict(), "agrees");
-    assert_eq!(inside.reasons, BTreeSet::from([Reason::Seeded]));
+    assert!(inside.reasons.keys().eq([&Reason::Seeded]));
 
     let outside = judged(fixture::move_a_base_cluster, quiet());
     assert_eq!(outside.verdict(), "differs");
@@ -165,6 +173,211 @@ fn the_verdict_follows_the_differences_and_the_reasons_that_explain_them() {
 
     let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
     assert_eq!(judged(center, seeded()).verdict(), "differs");
+}
+
+/// "Agrees" at a chain's first update is another verdict, and only what no
+/// seed and no reason had a part in is judged.
+#[test]
+fn a_chains_first_update_agrees_at_seed_and_is_not_judged() {
+    let first = || ChainPast {
+        updates_since_seed: 0,
+        recent: vec![PastUpdate {
+            root: true,
+            ..PastUpdate::default()
+        }],
+        ..quiet()
+    };
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let judged = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (judged.verdict(), judged.is_judged())
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    assert_eq!(verdict(same, first(), first()), ("agrees_at_seed", false));
+    // The younger of the two chains counts.
+    assert_eq!(verdict(same, quiet(), first()), ("agrees_at_seed", false));
+    // A difference there is one like any other.
+    assert_eq!(verdict(center, first(), first()), ("differs", false));
+    // Never judged at a seed, even if its reason were not found.
+    let no_reason = || ChainPast {
+        updates_since_seed: 0,
+        ..quiet()
+    };
+    assert_eq!(verdict(center, no_reason(), quiet()), ("differs", false));
+    // One update later the line says it agrees, in the window still.
+    let second = || ChainPast {
+        updates_since_seed: 1,
+        ..with(1, |u| u.root = true)
+    };
+    assert_eq!(verdict(same, second(), second()), ("agrees", false));
+    assert_eq!(verdict(same, quiet(), quiet()), ("agrees", true));
+    assert_eq!(verdict(center, quiet(), quiet()), ("differs", true));
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    assert_eq!(
+        verdict(groups, second(), quiet()),
+        ("differs_in_window", false)
+    );
+}
+
+/// Python's in-conversation set one participant short (and so its clusters),
+/// with one update passed over long ago or just now: excused only when the
+/// conversation was small at the chain's first update.
+#[test]
+fn an_update_passed_over_excuses_the_in_conversation_set_only_in_a_small_conversation() {
+    let mut d = fixture::document();
+    fixture::leave_a_participant_out(&mut d);
+    let long_ago = ChainPast {
+        skipped_since_seed: 1,
+        updates_since_seed: 5_000,
+        ..quiet()
+    };
+    let just_now = ChainPast {
+        skipped_since_seed: 1,
+        ..with(0, |u| u.skipped = 1)
+    };
+    for past in [long_ago, just_now] {
+        for (comments, in_conv, small) in [(7, 15, false), (6, 15, true), (7, 14, true)] {
+            let pca = ChainPast {
+                comments_at_root: Some(comments),
+                ..past.clone()
+            };
+            let kmeans = ChainPast {
+                in_conv_at_root: Some(in_conv),
+                ..past.clone()
+            };
+            let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+            assert!(j.compared.differing().contains(&Field::InConv));
+            assert_eq!(
+                (j.verdict(), j.unexplained.contains(&Field::InConv)),
+                if small {
+                    ("differs_in_window", false)
+                } else {
+                    ("differs", true)
+                },
+                "{comments} {in_conv}"
+            );
+        }
+    }
+}
+
+/// The PCA never reads the k-means: what only the k-means chain did excuses
+/// its own fields and no component.
+#[test]
+fn a_reason_of_the_kmeans_chain_alone_excuses_nothing_of_the_pca() {
+    let component: fn(&mut Value) = |d| {
+        let x = &mut d["pca"]["comps"][0][0];
+        *x = json!(x.as_f64().unwrap() + 0.3);
+    };
+    let columns: fn(&mut Value) = |d| {
+        d["tids"].as_array_mut().unwrap().swap(0, 3);
+        d["pca"]["center"].as_array_mut().unwrap().swap(0, 3);
+        for comp in d["pca"]["comps"].as_array_mut().unwrap() {
+            comp.as_array_mut().unwrap().swap(0, 3);
+        }
+    };
+    let rows: fn(&mut Value) = |d| d["in-conv"].as_array_mut().unwrap().swap(0, 1);
+    let skipped = || ChainPast {
+        skipped_since_seed: 1,
+        ..with(0, |u| u.skipped = 1)
+    };
+    let new = || with(1, |u| u.root = true);
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        judge(&material_with(&d, pca, kmeans)).unwrap().verdict()
+    };
+    for (change, seed_explains) in [(component, true), (columns, false), (rows, false)] {
+        assert_eq!(verdict(change, quiet(), skipped()), "differs");
+        assert_eq!(verdict(change, quiet(), new()), "differs");
+        assert_eq!(verdict(change, skipped(), quiet()), "differs_in_window");
+        let by_seed = if seed_explains {
+            "differs_in_window"
+        } else {
+            "differs"
+        };
+        assert_eq!(verdict(change, new(), quiet()), by_seed);
+        // Start vectors older than the update before are no more than that.
+        let stale = ChainPast {
+            started_from_an_older_update: true,
+            ..quiet()
+        };
+        assert_eq!(verdict(change, stale, quiet()), by_seed);
+    }
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    for kmeans in [skipped(), new()] {
+        assert_eq!(verdict(groups, quiet(), kmeans), "differs_in_window");
+    }
+}
+
+/// An update passed over before the window is named only while one of the two
+/// things it lastingly changes still differs, so the chain is judged again.
+#[test]
+fn an_old_update_passed_over_is_named_only_while_its_effect_is_there() {
+    let past = ChainPast {
+        skipped_since_seed: 3,
+        ..quiet()
+    };
+    let same = judge(&material(&fixture::document(), past.clone())).unwrap();
+    assert_eq!((same.verdict(), same.is_judged()), ("agrees", true));
+    assert_eq!(same.skipped_since_seed, 3);
+    let mut d = fixture::document();
+    d["tids"].as_array_mut().unwrap().swap(0, 3);
+    d["pca"]["center"].as_array_mut().unwrap().swap(0, 3);
+    for comp in d["pca"]["comps"].as_array_mut().unwrap() {
+        comp.as_array_mut().unwrap().swap(0, 3);
+    }
+    let parted = judge(&material(&d, past)).unwrap();
+    assert_eq!(
+        (parted.verdict(), parted.is_judged()),
+        ("differs_in_window", false)
+    );
+    assert!(parted.reasons.keys().eq([&Reason::SkippedSinceSeed]));
+}
+
+/// The whole of `observation` around a panic in either half: a line like any
+/// other, and the caller goes on.
+#[test]
+fn a_panic_in_the_read_or_in_the_comparison_is_a_line() {
+    let good = || material(&fixture::document(), quiet());
+    let of = |l: String| held_to_the_list(&l);
+    let first = |id: &mut Option<Uuid>| *id = Some(FIRST);
+    let fine = of(observed(
+        &ctx(),
+        |id| {
+            first(id);
+            Ok(good())
+        },
+        judge,
+    ));
+    assert_eq!(
+        (&fine["verdict"], &fine["judged"]),
+        (&json!("agrees"), &json!(1))
+    );
+    let compared = of(observed(
+        &ctx(),
+        |id| {
+            first(id);
+            Ok(good())
+        },
+        |_| panic!("a panic in the comparison"),
+    ));
+    let read = of(observed(
+        &ctx(),
+        |id| {
+            first(id);
+            panic!("a panic in the read")
+        },
+        judge,
+    ));
+    for l in [compared, read] {
+        assert_eq!(l["verdict"], "not_compared");
+        assert_eq!(l["reason"], "panicked");
+        assert_eq!(l["judged"], 0);
+        // The conversation's id was read before it.
+        assert_eq!(l["first_chain"], FIRST.to_string());
+    }
 }
 
 #[test]
@@ -218,10 +431,12 @@ fn keys() -> BTreeMap<String, Kind> {
         ("schema", Kind::OneOf(&[SCHEMA])),
         ("env", Kind::Env),
         ("job_id", Kind::Uuid),
+        ("first_chain", Kind::Uuid),
         ("chain", Kind::Uuid),
         ("math_tick", Kind::Int),
         ("code", Kind::Hex12),
         ("verdict", Kind::OneOf(&VERDICTS)),
+        ("judged", Kind::Int),
         ("reason", Kind::Names),
         ("updates_since_seed", Kind::Int),
         ("skipped_updates", Kind::Int),
@@ -330,6 +545,7 @@ fn names_no_one(line: &str) {
 fn a_line_has_the_fixed_keys_and_names_no_participant_comment_or_conversation() {
     let agrees = line(
         &ctx(),
+        Some(FIRST),
         &judge(&material(&fixture::document(), quiet())),
         3,
         1,
@@ -339,6 +555,7 @@ fn a_line_has_the_fixed_keys_and_names_no_participant_comment_or_conversation() 
     assert_eq!(v["verdict"], "agrees");
     assert_eq!(v["event"], "math_shadow_observation");
     assert_eq!(v["chain"], CHAIN.to_string());
+    assert_eq!(v["first_chain"], FIRST.to_string());
     assert_eq!(v["code"], "abababababab");
     assert_eq!(
         (&v["differing"], &v["window_reasons"]),
@@ -356,6 +573,7 @@ fn a_line_has_the_fixed_keys_and_names_no_participant_comment_or_conversation() 
     d["consensus"]["agree"].as_array_mut().unwrap().reverse();
     let differs = line(
         &ctx(),
+        Some(FIRST),
         &judge(&material(&d, with(0, |u| u.skipped = 1))),
         3,
         1,
@@ -367,8 +585,30 @@ fn a_line_has_the_fixed_keys_and_names_no_participant_comment_or_conversation() 
     assert_eq!(v["verdict"], "differs");
     assert_eq!(v["participants_in_another_group"], 1);
 
+    // Nothing to compare is null, not equal: Python has no clusters yet.
+    let mut d = fixture::document();
+    for key in ["id", "members", "x", "y", "count"] {
+        d["base-clusters"][key] = json!([]);
+    }
+    (d["in-conv"], d["group-clusters"]) = (json!([]), json!([]));
+    (d["repness"], d["consensus"]) = (json!(null), json!(null));
+    let empty = line(&ctx(), None, &judge(&material(&d, quiet())), 3, 1);
+    let v = held_to_the_list(&empty);
+    assert_eq!(v["verdict"], "differs");
+    for key in [
+        "base_centers",
+        "group_centers",
+        "repness_stats",
+        "consensus_stats",
+    ] {
+        assert!(v[format!("{key}_equal")].is_null(), "{key}: {empty}");
+        assert!(v[format!("{key}_max_diff")].is_null(), "{key}: {empty}");
+    }
+    assert_eq!(v["groups_equal"], false);
+    assert_eq!(v["pca_center_equal"], true);
+
     for reason in NotCompared::ALL {
-        let l = line(&ctx(), &Err(reason), 0, 0);
+        let l = line(&ctx(), None, &Err(reason), 0, 0);
         let v = held_to_the_list(&l);
         names_no_one(&l);
         assert_eq!(v["verdict"], "not_compared");
@@ -384,7 +624,7 @@ fn the_longest_possible_line_is_within_the_bound() {
         o.equal = false;
         o.max_diff = Some(-1.2345e-300);
     }
-    j.reasons = Reason::ALL.into_iter().collect();
+    j.reasons = Reason::ALL.map(|r| (r, BTreeSet::new())).into();
     j.unexplained = Field::ALL.into_iter().collect();
     j.compared.k_rust = Some(usize::MAX);
     j.compared.k_python = Some(usize::MAX);
@@ -397,8 +637,59 @@ fn the_longest_possible_line_is_within_the_bound() {
     let mut wide = ctx();
     wide.env = "e".repeat(64);
     wide.order_key = i64::MIN;
-    let l = line(&wide, &Ok(j), u64::MAX, u64::MAX);
+    let l = line(&wide, Some(FIRST), &Ok(j), u64::MAX, u64::MAX);
     assert!(l.len() <= MAX_LINE_BYTES, "{} bytes", l.len());
+}
+
+/// The log queries in the README name the line's keys, and no other.
+#[test]
+fn the_readmes_queries_name_the_lines_own_keys() {
+    let readme = include_str!("../../../../README.md");
+    let queries: Vec<&str> = readme
+        .split("```")
+        .filter(|block| block.contains("filter event = \"math_shadow_observation\""))
+        .collect();
+    assert_eq!(queries.len(), 5);
+    let keys = keys();
+    const WORDS: [&str; 19] = [
+        "filter",
+        "and",
+        "stats",
+        "count",
+        "count_distinct",
+        "sum",
+        "max",
+        "as",
+        "by",
+        "sort",
+        "asc",
+        "desc",
+        "fields",
+        "limit",
+        "timestamp",
+        "updates",
+        "chains",
+        "reached",
+        "judged_updates",
+    ];
+    for query in queries {
+        // Every other piece is inside quotes: a verdict, or the event.
+        for (i, piece) in query.split('"').enumerate() {
+            if i % 2 == 1 {
+                assert!(piece == EVENT || VERDICTS.contains(&piece), "{piece}");
+                continue;
+            }
+            for word in piece.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                assert!(
+                    word.is_empty()
+                        || word.bytes().all(|b| b.is_ascii_digit())
+                        || WORDS.contains(&word)
+                        || keys.contains_key(word),
+                    "{word} in {query}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

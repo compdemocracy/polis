@@ -76,6 +76,10 @@ pub fn outputs() -> (PcaOutput, KmeansOutput, Repness) {
 /// its centres through the library's axis function.
 pub fn document() -> Value {
     let (pca, km, rep) = outputs();
+    document_of(&pca, &km, &rep)
+}
+
+fn document_of(pca: &PcaOutput, km: &KmeansOutput, rep: &Repness) -> Value {
     let base = &km.state.base_clusters;
     let served = rep.to_document();
     json!({
@@ -146,6 +150,24 @@ pub fn move_a_base_cluster(document: &mut Value) {
         .push(moved);
 }
 
+/// The document as if its first base cluster's participants were not in
+/// conversation: out of the list, the base clusters and the groups.
+pub fn leave_a_participant_out(document: &mut Value) {
+    let base = &mut document["base-clusters"];
+    let gone = base["members"][0].as_array().unwrap().clone();
+    let id = base["id"][0].clone();
+    for key in ["id", "members", "x", "y", "count"] {
+        base[key].as_array_mut().unwrap().remove(0);
+    }
+    let keep = |list: &mut Value, gone: &[Value]| {
+        list.as_array_mut().unwrap().retain(|p| !gone.contains(p));
+    };
+    keep(&mut document["in-conv"], &gone);
+    for g in document["group-clusters"].as_array_mut().unwrap() {
+        keep(&mut g["members"], std::slice::from_ref(&id));
+    }
+}
+
 #[test]
 fn the_engines_own_document_of_the_same_update_agrees() {
     let c = compared(&document());
@@ -164,7 +186,7 @@ fn the_engines_own_document_of_the_same_update_agrees() {
     // Every float field had something to compare, and it was exact.
     for f in Field::ALL {
         let o = c.outcomes[&f];
-        assert_eq!(o.max_diff, f.is_float().then_some(0.0), "{}", f.name());
+        assert_eq!(o.max_diff, f.tolerance().map(|_| 0.0), "{}", f.name());
     }
 }
 
@@ -292,12 +314,79 @@ fn each_changed_part_of_a_document_names_its_field() {
     assert!(c.differing().contains(&Field::K));
 }
 
+/// A relative error of every value of one float field, through the whole
+/// comparison: the geometry is held to 1%, what is counted to 0.01%.
+#[test]
+fn what_is_counted_is_held_to_a_hundredth_of_a_percent_and_the_geometry_to_one() {
+    fn scale(v: &mut Value, by: f64) {
+        match v {
+            Value::Array(list) => list.iter_mut().for_each(|x| scale(x, by)),
+            _ => *v = json!(v.as_f64().unwrap() * by),
+        }
+    }
+    fn entries(v: &mut Value, by: f64, names: &[&str]) {
+        for list in v.as_object_mut().unwrap().values_mut() {
+            for entry in list.as_array_mut().unwrap() {
+                names.iter().for_each(|n| scale(&mut entry[*n], by));
+            }
+        }
+    }
+    type Change = fn(&mut Value, f64);
+    let fields: [(&str, Change, f64); 6] = [
+        (
+            "pca_center",
+            |d, by| scale(&mut d["pca"]["center"], by),
+            1e-4,
+        ),
+        (
+            "repness_stats",
+            |d, by| {
+                let stats = ["p-success", "p-test", "repness", "repness-test"];
+                entries(&mut d["repness"], by, &stats);
+            },
+            1e-4,
+        ),
+        (
+            "consensus_stats",
+            |d, by| entries(&mut d["consensus"], by, &["p-success", "p-test"]),
+            1e-4,
+        ),
+        ("pca_comps", |d, by| scale(&mut d["pca"]["comps"], by), 1e-2),
+        (
+            "base_centers",
+            |d, by| {
+                scale(&mut d["base-clusters"]["x"], by);
+                scale(&mut d["base-clusters"]["y"], by);
+            },
+            1e-2,
+        ),
+        (
+            "group_centers",
+            |d, by| {
+                for g in d["group-clusters"].as_array_mut().unwrap() {
+                    scale(&mut g["center"], by);
+                }
+            },
+            1e-2,
+        ),
+    ];
+    for (name, change, rel) in fields {
+        for (error, expected) in [(0.9 * rel, vec![]), (1.2 * rel, vec![name])] {
+            let mut d = document();
+            change(&mut d, 1.0 + error);
+            assert_eq!(differing(&d), expected, "{name} {error}");
+        }
+        let field = Field::ALL.into_iter().find(|f| f.name() == name).unwrap();
+        assert_eq!(field.tolerance().map(|t| (t.abs, t.rel)), Some((1e-6, rel)));
+    }
+}
+
 #[test]
 fn a_difference_is_held_to_the_retirement_comparers_tolerance() {
     let take = |rust: f64, python: f64| {
-        let mut f = Floats::new();
+        let mut f = Floats::new(GEOMETRY);
         f.take(rust, python);
-        f.0
+        f.outcome
     };
     assert!(take(1.0099, 1.0).equal);
     assert!(!take(1.0101, 1.0).equal);
@@ -372,6 +461,125 @@ fn consensus_entries_of_exactly_equal_rank_in_another_order_are_a_named_tie() {
 }
 
 #[test]
+fn another_comment_or_other_counts_in_the_consensus_is_never_a_tie() {
+    let entry = |tid: i32, n: u64| ConsensusEntry {
+        tid: Tid(tid),
+        n_success: n,
+        n_trials: 10,
+        p_success: n as f64 / 10.0,
+        p_test: 2.0,
+    };
+    let tie = |mine: Vec<ConsensusEntry>, theirs: Vec<ConsensusEntry>| {
+        let of = |agree| Consensus {
+            agree,
+            disagree: vec![],
+        };
+        let (equal, tie, _) = compare_consensus(&of(mine), &of(theirs));
+        assert!(!equal);
+        tie
+    };
+    let mine = || vec![entry(1, 9), entry(2, 8), entry(3, 8)];
+    assert!(tie(mine(), vec![entry(1, 9), entry(3, 8), entry(2, 8)]));
+    // The last one is a comment Rust does not list, with the same numbers.
+    assert!(!tie(mine(), vec![entry(1, 9), entry(2, 8), entry(4, 8)]));
+    // The same comments and the same ranks in the same places, but each has
+    // the other's counts.
+    assert!(!tie(mine(), vec![entry(2, 9), entry(1, 8), entry(3, 8)]));
+    // One comment twice.
+    assert!(!tie(mine(), vec![entry(1, 9), entry(2, 8), entry(2, 8)]));
+}
+
+/// A column order changes a representativeness list only among comments of
+/// exactly equal rank: the fixture's first group is given such a pair, and the
+/// document then has one of them in the other's place, or something else.
+#[test]
+fn another_column_order_explains_the_representativeness_only_among_equal_ranks() {
+    let (pca, km, mut rep) = outputs();
+    let (gid, list) = {
+        let (gid, list) = &mut rep.group_repness[0];
+        assert!(list.len() >= 3, "{list:?}");
+        // The second and third entries: equal in everything but the comment.
+        // A further comment no list has is their equal too.
+        let mut twin = list[1];
+        twin.stats.tid = list[2].stats.tid;
+        list[2] = twin;
+        (*gid, list.clone())
+    };
+    let outside = pca
+        .order
+        .cols
+        .iter()
+        .copied()
+        .filter(|t| list.iter().all(|e| e.stats.tid != *t))
+        .collect::<Vec<_>>();
+    let metric = list[1].stats.metric();
+    for row in rep.comment_repness.as_mut().unwrap() {
+        if row.gid == gid && [list[2].stats.tid, outside[0]].contains(&row.tid) {
+            row.repness = metric;
+        }
+    }
+    let order = |d: &mut Value| {
+        d["tids"].as_array_mut().unwrap().swap(0, 3);
+        d["pca"]["center"].as_array_mut().unwrap().swap(0, 3);
+        for comp in d["pca"]["comps"].as_array_mut().unwrap() {
+            comp.as_array_mut().unwrap().swap(0, 3);
+        }
+    };
+    let key = gid.to_string();
+    let left = |change: &dyn Fn(&mut Value)| -> (bool, Vec<Field>) {
+        let mut d = document_of(&pca, &km, &rep);
+        order(&mut d);
+        change(&mut d["repness"][&key]);
+        let rust = RustUpdate::new(pca.clone(), km.clone(), rep.clone()).unwrap();
+        let c = compare(&rust, &PythonUpdate::of(&capture(&d)).unwrap());
+        assert!(c.differing().contains(&Field::ColumnOrder));
+        let skip = Reason::SkippedSinceSeed;
+        let held = Held::from([(skip, skip.covers(Chain::Pca, false))]);
+        let left = unexplained(&c.differing(), &held, c.repness_tie);
+        (c.repness_tie, left.into_iter().collect())
+    };
+    assert_eq!(left(&|_| {}), (false, vec![]), "equal lists are no tie");
+    // The two exchanged, and the last of them another comment of their rank.
+    let swap = |l: &mut Value| l.as_array_mut().unwrap().swap(1, 2);
+    assert_eq!(left(&swap), (true, vec![]));
+    let other = |l: &mut Value| l[2]["tid"] = json!(outside[0].0);
+    assert_eq!(left(&other), (true, vec![]));
+
+    let never = (false, vec![Field::Repness]);
+    // A comment Rust ranks otherwise, with the numbers of the one it replaces.
+    assert_eq!(left(&|l| l[2]["tid"] = json!(outside[1].0)), never);
+    // An entry on the wrong side, with four votes too many.
+    let wrong = |l: &mut Value| {
+        let side = if l[1]["repful-for"] == "agree" {
+            "disagree"
+        } else {
+            "agree"
+        };
+        l[1]["repful-for"] = json!(side);
+        l[1]["n-trials"] = json!(l[1]["n-trials"].as_u64().unwrap() + 4);
+    };
+    assert_eq!(left(&wrong), never);
+    // A true tie does not hide it.
+    let both = |l: &mut Value| {
+        swap(l);
+        l[0]["n-success"] = json!(l[0]["n-success"].as_u64().unwrap() + 1);
+    };
+    assert_eq!(left(&both), never);
+    // A shorter list.
+    assert_eq!(left(&|l| drop(l.as_array_mut().unwrap().pop())), never);
+}
+
+#[test]
+fn nothing_to_compare_is_neither_equal_nor_not() {
+    let of = |equal, max_diff| Outcome { equal, max_diff };
+    assert_eq!(of(true, None).said(Field::BaseCenters), None);
+    assert_eq!(of(true, Some(0.0)).said(Field::BaseCenters), Some(true));
+    // One engine alone has a value: that was seen.
+    assert_eq!(of(false, None).said(Field::BaseCenters), Some(false));
+    assert_eq!(of(true, None).said(Field::Groups), Some(true));
+}
+
+#[test]
 fn a_document_of_another_shape_is_unreadable() {
     let refused = |f: fn(&mut Value)| {
         let mut d = document();
@@ -395,86 +603,109 @@ fn a_document_of_another_shape_is_unreadable() {
 }
 
 /// The module's table, written out: which fields each reason covers by
-/// itself. A field in no row is never excused by a reason alone.
+/// itself, by the chain whose facts give it, with the in-conversation set able
+/// to move and not. A field in no row is never excused by a reason alone.
 #[test]
 fn each_reason_covers_the_fields_of_the_table_and_no_other() {
-    let seed = vec![
-        "pca_comps",
-        "base_clusters",
-        "base_centers",
-        "k",
-        "groups",
-        "group_centers",
-    ];
-    let table: [(Reason, Vec<&str>); 8] = [
-        (Reason::Seeded, seed.clone()),
-        (Reason::ReseededRebuilt, seed.clone()),
-        (Reason::ReseededParted, seed),
+    use Field::{
+        BaseCenters, BaseClusters, ColumnOrder, Consensus, GroupCenters, Groups, InConv, K,
+        PcaComps, RowOrder,
+    };
+    let kmeans = [BaseClusters, BaseCenters, K, Groups, GroupCenters];
+    let and = |more: &[Field]| -> Vec<Field> { kmeans.iter().chain(more).copied().collect() };
+    let seed = (and(&[PcaComps]), and(&[]));
+    // The reason; by the PCA chain; by the k-means chain; and what each adds
+    // while the in-conversation set can move.
+    type Row = (Reason, (Vec<Field>, Vec<Field>), bool);
+    let table: [Row; 8] = [
+        (Reason::Seeded, seed.clone(), false),
+        (Reason::ReseededRebuilt, seed.clone(), false),
+        (Reason::ReseededParted, seed, false),
         (
             Reason::RowOrder,
-            vec!["row_order", "base_clusters", "k", "groups"],
+            (vec![RowOrder, BaseClusters, K, Groups], vec![]),
+            false,
         ),
         (
             Reason::SkippedUpdates,
-            vec![
-                "column_order",
-                "row_order",
-                "in_conv",
-                "pca_comps",
-                "base_clusters",
-                "base_centers",
-                "k",
-                "groups",
-                "group_centers",
-            ],
+            (and(&[ColumnOrder, RowOrder, PcaComps]), and(&[])),
+            true,
         ),
-        (Reason::SkippedSinceSeed, vec!["column_order", "in_conv"]),
+        (Reason::SkippedSinceSeed, (vec![ColumnOrder], vec![]), true),
         (
             Reason::RestartSmallConversation,
-            vec!["in_conv", "base_clusters"],
+            (vec![], vec![InConv, BaseClusters]),
+            false,
         ),
-        (Reason::ConsensusTie, vec!["consensus"]),
+        (
+            Reason::ConsensusTie,
+            (vec![Consensus], vec![Consensus]),
+            false,
+        ),
     ];
     assert_eq!(table.len(), Reason::ALL.len());
-    for (reason, covered) in table {
-        for field in Field::ALL {
-            let left = unexplained(&BTreeSet::from([field]), &BTreeSet::from([reason]));
-            assert_eq!(
-                left.is_empty(),
-                covered.contains(&field.name()),
-                "{} and {}",
-                reason.name(),
-                field.name()
-            );
+    for (reason, (by_pca, by_kmeans), moves) in table {
+        for (chain, fields) in [(Chain::Pca, by_pca), (Chain::Kmeans, by_kmeans)] {
+            for can_move in [false, true] {
+                let mut expected: BTreeSet<Field> = fields.iter().copied().collect();
+                if moves && can_move {
+                    expected.insert(InConv);
+                }
+                let covered = reason.covers(chain, can_move);
+                assert_eq!(covered, expected, "{} {chain:?} {can_move}", reason.name());
+                let held = Held::from([(reason, covered)]);
+                for field in Field::ALL {
+                    let left = unexplained(&BTreeSet::from([field]), &held, true);
+                    assert_eq!(left.is_empty(), expected.contains(&field));
+                }
+            }
         }
     }
 }
 
 #[test]
+fn the_in_conversation_set_can_move_only_while_the_conversation_is_small() {
+    // Fewer than 7 comments or fewer than 15 in conversation at the chain's
+    // first update.
+    assert!(in_conv_can_move(Some(6), Some(400)));
+    assert!(in_conv_can_move(Some(700), Some(14)));
+    assert!(!in_conv_can_move(Some(7), Some(15)));
+    // A fact that is not there excuses nothing.
+    assert!(!in_conv_can_move(None, None));
+    assert!(in_conv_can_move(None, Some(3)));
+}
+
+#[test]
 fn a_difference_is_explained_through_the_fields_it_is_computed_from() {
-    let left = |differing: &[Field], reasons: &[Reason]| -> Vec<Field> {
-        unexplained(
-            &differing.iter().copied().collect(),
-            &reasons.iter().copied().collect(),
-        )
-        .into_iter()
-        .collect()
+    let left = |differing: &[Field], reasons: &[Reason], can_move: bool| -> Vec<Field> {
+        let held: Held = reasons
+            .iter()
+            .map(|r| {
+                let mut fields = r.covers(Chain::Pca, can_move);
+                fields.extend(r.covers(Chain::Kmeans, can_move));
+                (*r, fields)
+            })
+            .collect();
+        unexplained(&differing.iter().copied().collect(), &held, false)
+            .into_iter()
+            .collect()
     };
     use Field::{BaseClusters, ColumnOrder, Groups, InConv, K, Repness, RepnessStats};
     // The representativeness follows the groups it is computed from, and is
     // never excused when they are equal.
-    assert_eq!(left(&[Groups, Repness], &[Reason::Seeded]), []);
-    assert_eq!(left(&[Repness], &[Reason::Seeded]), [Repness]);
-    assert_eq!(left(&[Groups, Repness], &[]), [Groups, Repness]);
-    // A lasting effect of an update passed over carries down the whole path;
-    // without it the groups are held to Python's.
+    assert_eq!(left(&[Groups, Repness], &[Reason::Seeded], false), []);
+    assert_eq!(left(&[Repness], &[Reason::Seeded], false), [Repness]);
+    assert_eq!(left(&[Groups, Repness], &[], false), [Groups, Repness]);
+    // A lasting effect of an update passed over carries down the whole path
+    // in a small conversation; without it the groups are held to Python's,
+    // and in a larger one the set itself is.
     let after_a_skip = [InConv, BaseClusters, K, Groups, Repness, RepnessStats];
-    assert_eq!(left(&after_a_skip, &[Reason::SkippedSinceSeed]), []);
-    assert_eq!(left(&[Groups], &[Reason::SkippedSinceSeed]), [Groups]);
-    assert_eq!(
-        left(&[ColumnOrder, Repness], &[Reason::SkippedSinceSeed]),
-        []
-    );
+    let skip = [Reason::SkippedSinceSeed];
+    assert_eq!(left(&after_a_skip, &skip, true), []);
+    assert_eq!(left(&after_a_skip, &skip, false), after_a_skip);
+    assert_eq!(left(&[Groups], &skip, true), [Groups]);
+    // The column order explains itself and no list that is more than a tie.
+    assert_eq!(left(&[ColumnOrder, Repness], &skip, true), [Repness]);
     // What no reason explains, with every reason but the tie holding.
     let all: Vec<Reason> = Reason::ALL
         .into_iter()
@@ -486,5 +717,5 @@ fn a_difference_is_explained_through_the_fields_it_is_computed_from() {
         Field::Consensus,
         Field::ConsensusStats,
     ];
-    assert_eq!(left(&Field::ALL, &all), never);
+    assert_eq!(left(&Field::ALL, &all, true), never);
 }

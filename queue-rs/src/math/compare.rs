@@ -18,17 +18,27 @@
 //! base cluster and group centres (of the clusters whose participants are the
 //! same), and the representativeness and consensus statistics.
 //!
-//! **The tolerance** is the one the Clojure engine's retirement used:
-//! `|rust - python| <= 1e-6 + 0.01 * |python|`, the defaults of
-//! `StepComparer` (`delphi/polismath/replay/stepcompare.py`,
-//! `abs_tolerance` 1e-6 and `rel_tolerance` 0.01, applied by
-//! `numpy.allclose`), with neither of that comparer's two allowances: a
-//! component of the opposite sign is a difference here (both engines start
-//! from the same stored components, so a flip would be a real one), and no
-//! share of outliers is let through. The crate's recorded tests hold
-//! projections to a tighter `1e-6 + 1e-4 * max`; that bound is for a chain
-//! replayed beside its own recording and is not used here. The line carries
-//! the largest difference itself, so a tighter reading needs no new code.
+//! **The tolerances** are the ones the Clojure engine's retirement used, as
+//! `|rust - python| <= abs + rel * |python|` ([`Tolerance`]):
+//! - [`GEOMETRY`], 1e-6 and 1%, for the PCA's components and the base cluster
+//!   and group centres: the defaults of `StepComparer`
+//!   (`delphi/polismath/replay/stepcompare.py`, `abs_tolerance` and
+//!   `rel_tolerance`) and the stage comparer's bound for the PCA and the
+//!   clusters (`delphi/polismath/replay/stagecompare.py`, `GEOM` in
+//!   `KEY_TOLERANCE`). They come out of iterations whose steps can differ.
+//! - [`COUNTED`], 1e-6 and 0.01%, for the PCA's centre, the representativeness
+//!   statistics and the consensus statistics: the stage comparer's `TIGHT`,
+//!   which `KEY_TOLERANCE` gives to the vote matrix, the representativeness and
+//!   the consensus because they are functions of integers. At 1% a mean over a
+//!   thousand votes could be several votes short and still pass.
+//!
+//! Neither of `StepComparer`'s two allowances is used: a component of the
+//! opposite sign is a difference here (both engines start from the same stored
+//! components, so a flip would be a real one), and no share of outliers is let
+//! through. The crate's recorded tests hold projections to `1e-6 + 1e-4 * max`;
+//! that bound is for a chain replayed beside its own recording and is not used
+//! here. The line carries the largest difference itself, so a tighter reading
+//! needs no new code.
 //!
 //! **By value, never by bits**: the document went through `jsonb`, which keeps
 //! no negative zero. **The axis**: the document's centres are read back to the
@@ -36,50 +46,71 @@
 //! (`polis_pca_kmeans::axis::restore_axis`, through `seed_from_document`, the
 //! same reading that seeds a chain); no sign is stated here.
 //!
-//! **The reasons** ([`Reason`]) and the fields each can change by itself
-//! ([`Reason::covers`]). "Window" is the update and the four before it, of
-//! the chain's own updates (`smoother::GROUP_K_BUFFER`).
+//! **The reasons** ([`Reason`]). A reason excuses only what it can cause, for
+//! only as long as it can cause it, and only through the chain whose stored
+//! facts gave it ([`Reason::covers`]): the PCA never reads the k-means, so
+//! nothing the k-means chain did excuses a PCA component or an order. "Window"
+//! is the update and the four before it, of the chain's own updates
+//! (`smoother::GROUP_K_BUFFER`). "K-means fields" are the base clusters and
+//! their centres, k, the groups and their centres.
 //!
-//! | reason | holds when | covers |
-//! |---|---|---|
-//! | `seeded` | a PCA or k-means chain started in the window from Python's document (no class) | PCA components, base clusters and centres, k, groups and centres |
-//! | `reseeded_rebuilt`, `reseeded_parted` | the same, seeded again, by its class | the same |
-//! | `row_order` | the PCA result's `row_order` fact is `differs` in the window | row order, base clusters, k, groups |
-//! | `skipped_updates` | a chain passed over Python updates in the window, a new PCA chain's `pca_start` older than the update before its own included | the in-conversation set, the column and row orders, PCA components, base clusters and centres, k, groups and centres |
-//! | `skipped_since_seed` | a chain passed over an update at any time since its seed | the in-conversation set, the column order |
-//! | `restart_small_conversation` | seeded again as rebuilt in the window, and the new k-means chain's first in-conversation set had at most 15 participants | the in-conversation set, base clusters |
-//! | `consensus_tie` | the consensus lists differ only among entries of exactly equal rank | consensus |
+//! | reason | holds when | covers, by the PCA chain's facts | covers, by the k-means chain's facts |
+//! |---|---|---|---|
+//! | `seeded` | a chain started in the window from Python's document (no class) | PCA components, k-means fields | k-means fields |
+//! | `reseeded_rebuilt`, `reseeded_parted` | the same, seeded again, by its class | the same | the same |
+//! | `row_order` | the PCA result's `row_order` fact is `differs` in the window | row order, base clusters, k, groups | nothing |
+//! | `skipped_updates` | the chain passed over Python updates in the window | column and row orders, PCA components, k-means fields; the in-conversation set while it can move | k-means fields; the in-conversation set while it can move |
+//! | `skipped_updates` | a new PCA chain's `pca_start` is older than the update before it | PCA components, k-means fields | nothing |
+//! | `skipped_since_seed` | the chain passed over an update at any time since its seed, and a field it covers still differs | column order; the in-conversation set while it can move | the in-conversation set while it can move |
+//! | `restart_small_conversation` | seeded again as rebuilt in the window, and the new k-means chain's first in-conversation set had at most 15 participants | nothing | the in-conversation set, base clusters |
+//! | `consensus_tie` | the consensus lists hold the same comments with the same counts, in another order among entries of exactly equal rank | consensus, by the comparison itself | |
+//!
+//! **While it can move** ([`in_conv_can_move`]): the chain's first update had
+//! fewer than 7 comments, or fewer than 15 participants in conversation. A
+//! participant is in conversation from `min(7, comments)` votes on, and a floor
+//! fills the set to 15 (`polis_pca_kmeans::kmeans::in_conversation`). Votes only
+//! accumulate. So once there are 7 comments and 15 participants in, the
+//! threshold is fixed and the floor never acts, and an update passed over
+//! cannot change who is in.
 //!
 //! Why each:
 //! - A seed re-runs its own update from Python's result of that update, so the
 //!   power iteration and both k-means levels take steps Python did not take;
 //!   the smoother's count and the groupings of the k not chosen are not in a
 //!   document (`polis_pca_kmeans::seed`). It does give the rows, the columns
-//!   and the in-conversation set, so it explains no difference in them.
+//!   and the in-conversation set, so it explains no difference in them; and for
+//!   the same reason an older `pca_start`, which is only where the first power
+//!   iteration begins, explains none either.
 //! - Row order decides how the k-means starts. It moves the PCA's sums only
 //!   within the tolerance.
 //! - An update passed over: Python stepped and the chain did not. Two of its
 //!   effects do not fade: Python's column order is the order of its separate
-//!   updates, and its in-conversation set keeps whoever an update admitted
-//!   (the vote threshold is lower while there are fewer than seven comments,
-//!   and the floor of 15 fills with the top voters of that update). They stay
-//!   until the chain is seeded again, hence `skipped_since_seed`.
+//!   updates, and, while the set can move, its in-conversation set keeps
+//!   whoever an update admitted. They stay until the chain is seeded again,
+//!   hence `skipped_since_seed`. When both are equal nothing is left of the
+//!   update passed over once the window is past, and the reason is not named.
 //! - After a restart Python has no in-conversation set and rebuilds it from
 //!   the threshold and the floor of 15. The floor acts only when fewer than 15
 //!   are over the threshold, and then the rebuilt set has at most 15.
-//! - The consensus rank is `p-success * p-test`; the engine's sort gives
-//!   exactly equal ranks in an order that depends on the machine
-//!   (`polis_pca_kmeans::repness`, "Failure" and "No floating-point sum").
+//! - The consensus rank is `p-success * p-test`; an x86 Python may order
+//!   exactly tied entries otherwise (`polis_pca_kmeans::repness`, "No
+//!   floating-point sum"). Another comment, or other counts, is never a tie.
 //!
 //! A difference is explained when a reason that holds covers its field, or
 //! when a field it is computed from ([`Field::computed_from`]) differs and is
 //! explained. So the representativeness is never excused by itself: from the
-//! same groups and the same column order it is integer counts, and it must be
-//! equal from the first update on. The comments, the PCA's centre (a mean of
+//! same groups it is integer counts, and it must be equal from the first update
+//! on. The column order decides only between comments of exactly equal rank, so
+//! it explains a representativeness difference only when that is all there is
+//! ([`Compared::repness_tie`]). The comments, the PCA's centre (a mean of
 //! votes) and the consensus statistics depend on no earlier update and nothing
 //! excuses them.
 //!
 //! **What this cannot tell.**
+//! - It covers the 15 fields above, not Python's whole document. The comment
+//!   priorities, the group votes, the group-aware consensus, the vote counts
+//!   and the comment projection and extremity are not in the capture. That the
+//!   line agrees does not say that Rust can write the whole document.
 //! - A Python restart that loses no in-conversation participant and leaves the
 //!   row order is invisible (no marker in the document): Python's smoother and
 //!   its groupings of the k not chosen start cold while the chain's stay warm.
@@ -87,16 +118,29 @@
 //!   read with that in mind.
 //! - A grouping of a k not chosen that started cold at a seed while Python's
 //!   was warm can still differ when that k is chosen after the window.
+//! - A k-means assignment decided by the last bit of a distance can go either
+//!   way in the two engines (the crate's README names the case). It is a
+//!   `differs` in the base clusters or the groups with no reason.
+//! - Two effects of another column order are not exact ties in the same lists
+//!   and so are a `differs`: which of several equally ranked comments is the
+//!   fifth of a consensus list, and which comment is a group's best agree when
+//!   one candidate's agreement is above the other groups' and another's is not
+//!   (the engine then compares by two measures, and the first one seen can win).
 //! - A vote that commits late, with `created` at or below the update's T, can
 //!   be in the votes the steps read and not in Python's update. The comments,
 //!   the centre or the counts then differ at that update, and nothing stored
 //!   says why.
 //! - A chain's updates passed over since its seed are the ticks it has no
-//!   result for. Nothing deletes results today; once something does, a deleted
-//!   result counts as an update passed over.
+//!   result for. An import raises the conversation's tick too
+//!   (`server/src/workers/import-processor.ts`), so one counts as an update
+//!   passed over although Python may have written no document at that tick.
+//!   Nothing deletes results today; once something does, a deleted result
+//!   counts as an update passed over.
 
 use crate::math::capture::{Capture, FIELDS};
-use polis_pca_kmeans::kmeans::{BaseCluster, GroupCluster, KmeansOutput, Point};
+use polis_pca_kmeans::kmeans::{
+    BaseCluster, GroupCluster, IN_CONV_GREEDY_N, IN_CONV_MIN_VOTES, KmeansOutput, Point,
+};
 use polis_pca_kmeans::repness::{
     Consensus, ConsensusEntry, Group, GroupId, Repness, ServedEntry, Side, unfold_groups,
 };
@@ -104,10 +148,30 @@ use polis_pca_kmeans::{PcaOutput, Pid, Seed, Tid, row_order_agrees, seed_from_do
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `StepComparer`'s `abs_tolerance`.
-pub const ABS_TOLERANCE: f64 = 1e-6;
-/// `StepComparer`'s `rel_tolerance`, of the Python value.
-pub const REL_TOLERANCE: f64 = 0.01;
+/// `|rust - python| <= abs + rel * |python|`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tolerance {
+    pub abs: f64,
+    pub rel: f64,
+}
+
+/// `StepComparer`'s defaults, and `stagecompare.py`'s `GEOM`.
+pub const GEOMETRY: Tolerance = Tolerance {
+    abs: 1e-6,
+    rel: 1e-2,
+};
+/// `stagecompare.py`'s `TIGHT`: what is a function of integers.
+pub const COUNTED: Tolerance = Tolerance {
+    abs: 1e-6,
+    rel: 1e-4,
+};
+
+impl Tolerance {
+    /// Never for a value that is not a finite number.
+    fn holds(self, rust: f64, python: f64) -> bool {
+        (rust - python).abs() <= self.abs + self.rel * python.abs() && python.is_finite()
+    }
+}
 
 /// One thing compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,29 +232,35 @@ impl Field {
         }
     }
 
-    /// Compared within the tolerance (the line then carries its largest
-    /// difference too); exactly otherwise.
-    pub fn is_float(self) -> bool {
-        matches!(
-            self,
-            Self::PcaCenter
-                | Self::PcaComps
-                | Self::BaseCenters
-                | Self::GroupCenters
-                | Self::RepnessStats
-                | Self::ConsensusStats
-        )
+    /// The tolerance a float field is compared within (the line then carries
+    /// its largest difference too); none for a field compared exactly.
+    pub fn tolerance(self) -> Option<Tolerance> {
+        match self {
+            Self::PcaComps | Self::BaseCenters | Self::GroupCenters => Some(GEOMETRY),
+            Self::PcaCenter | Self::RepnessStats | Self::ConsensusStats => Some(COUNTED),
+            Self::Comments
+            | Self::ColumnOrder
+            | Self::RowOrder
+            | Self::InConv
+            | Self::BaseClusters
+            | Self::K
+            | Self::Groups
+            | Self::Repness
+            | Self::Consensus => None,
+        }
     }
 
     /// The compared fields this one is computed from: a difference in one of
-    /// them that is explained explains this one too.
+    /// them that is explained explains this one too. (The representativeness
+    /// is computed from the column order too, which can change it only among
+    /// equal ranks: see `unexplained`.)
     pub fn computed_from(self) -> &'static [Field] {
         match self {
             Self::BaseClusters => &[Self::InConv, Self::RowOrder, Self::PcaComps],
             Self::BaseCenters | Self::GroupCenters => &[Self::PcaComps],
             Self::K => &[Self::BaseClusters],
             Self::Groups => &[Self::K, Self::BaseClusters],
-            Self::Repness => &[Self::Groups, Self::ColumnOrder],
+            Self::Repness => &[Self::Groups],
             // The counts of a group whose participants are the same still
             // depend on who else is clustered.
             Self::RepnessStats => &[Self::InConv],
@@ -207,7 +277,7 @@ impl Field {
 }
 
 /// A named reason a difference is expected at an update (see the module's
-/// table).
+/// table, which a test holds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     Seeded,
@@ -245,54 +315,107 @@ impl Reason {
         }
     }
 
-    /// The fields the reason can change by itself.
-    pub fn covers(self) -> &'static [Field] {
+    /// The fields the reason can change by itself when the stored facts of
+    /// `chain` give it. `in_conv_can_move` is the function of that name.
+    pub fn covers(self, chain: Chain, in_conv_can_move: bool) -> BTreeSet<Field> {
+        let pca = chain == Chain::Pca;
+        let mut fields = BTreeSet::new();
         match self {
-            Self::Seeded | Self::ReseededRebuilt | Self::ReseededParted => &[
-                Field::PcaComps,
-                Field::BaseClusters,
-                Field::BaseCenters,
-                Field::K,
-                Field::Groups,
-                Field::GroupCenters,
-            ],
-            Self::RowOrder => &[
-                Field::RowOrder,
-                Field::BaseClusters,
-                Field::K,
-                Field::Groups,
-            ],
-            Self::SkippedUpdates => &[
-                Field::InConv,
-                Field::ColumnOrder,
-                Field::RowOrder,
-                Field::PcaComps,
-                Field::BaseClusters,
-                Field::BaseCenters,
-                Field::K,
-                Field::Groups,
-                Field::GroupCenters,
-            ],
-            Self::SkippedSinceSeed => &[Field::InConv, Field::ColumnOrder],
-            Self::RestartSmallConversation => &[Field::InConv, Field::BaseClusters],
-            Self::ConsensusTie => &[Field::Consensus],
+            Self::Seeded | Self::ReseededRebuilt | Self::ReseededParted => {
+                fields.extend(KMEANS_FIELDS);
+                if pca {
+                    fields.insert(Field::PcaComps);
+                }
+            }
+            Self::RowOrder => {
+                if pca {
+                    fields.extend([
+                        Field::RowOrder,
+                        Field::BaseClusters,
+                        Field::K,
+                        Field::Groups,
+                    ]);
+                }
+            }
+            Self::SkippedUpdates => {
+                fields.extend(KMEANS_FIELDS);
+                if pca {
+                    fields.extend([Field::ColumnOrder, Field::RowOrder, Field::PcaComps]);
+                }
+                if in_conv_can_move {
+                    fields.insert(Field::InConv);
+                }
+            }
+            Self::SkippedSinceSeed => {
+                if pca {
+                    fields.insert(Field::ColumnOrder);
+                }
+                if in_conv_can_move {
+                    fields.insert(Field::InConv);
+                }
+            }
+            Self::RestartSmallConversation => {
+                if !pca {
+                    fields.extend([Field::InConv, Field::BaseClusters]);
+                }
+            }
+            // Seen by the comparison, not in a chain's facts.
+            Self::ConsensusTie => {
+                fields.insert(Field::Consensus);
+            }
         }
+        fields
     }
 }
 
+/// The chain whose stored facts give a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chain {
+    Pca,
+    Kmeans,
+}
+
+/// What the k-means computes besides the in-conversation set.
+pub const KMEANS_FIELDS: [Field; 5] = [
+    Field::BaseClusters,
+    Field::BaseCenters,
+    Field::K,
+    Field::Groups,
+    Field::GroupCenters,
+];
+
+/// Whether an update passed over can change who is in conversation: the
+/// chain's first update had fewer comments than the vote threshold or fewer
+/// participants in conversation than the floor (see the module's notes). A
+/// number that is not stored is no excuse.
+pub fn in_conv_can_move(comments_at_root: Option<i64>, in_conv_at_root: Option<i64>) -> bool {
+    let below = |n: Option<i64>, limit: usize| {
+        n.and_then(|n| usize::try_from(n).ok())
+            .is_some_and(|n| n < limit)
+    };
+    below(comments_at_root, IN_CONV_MIN_VOTES) || below(in_conv_at_root, IN_CONV_GREEDY_N)
+}
+
+/// The reasons that hold for an update, each with the fields it covers there.
+pub type Held = BTreeMap<Reason, BTreeSet<Field>>;
+
 /// The differing fields no reason explains: none, and every difference is
-/// expected; any, and the update differs.
-pub fn unexplained(differing: &BTreeSet<Field>, reasons: &BTreeSet<Reason>) -> BTreeSet<Field> {
-    fn explained(f: Field, differing: &BTreeSet<Field>, reasons: &BTreeSet<Reason>) -> bool {
-        reasons.iter().any(|r| r.covers().contains(&f))
+/// expected; any, and the update differs. `repness_tie` is the comparison's
+/// ([`Compared::repness_tie`]).
+pub fn unexplained(differing: &BTreeSet<Field>, held: &Held, repness_tie: bool) -> BTreeSet<Field> {
+    fn explained(f: Field, differing: &BTreeSet<Field>, held: &Held, repness_tie: bool) -> bool {
+        let by_order = (f == Field::Repness && repness_tie).then_some(Field::ColumnOrder);
+        held.values().any(|covered| covered.contains(&f))
             || f.computed_from()
                 .iter()
-                .any(|i| differing.contains(i) && explained(*i, differing, reasons))
+                .copied()
+                .chain(by_order)
+                .any(|i| differing.contains(&i) && explained(i, differing, held, repness_tie))
     }
     differing
         .iter()
         .copied()
-        .filter(|f| !explained(*f, differing, reasons))
+        .filter(|f| !explained(*f, differing, held, repness_tie))
         .collect()
 }
 
@@ -460,8 +583,12 @@ pub struct Compared {
     pub in_another_base_cluster: usize,
     /// Participants in one engine's in-conversation set only.
     pub in_one_in_conv_only: usize,
-    /// The consensus lists differ, and only among entries of equal rank.
+    /// The consensus lists differ, and only in the order of entries of exactly
+    /// equal rank.
     pub consensus_tie: bool,
+    /// The representativeness lists differ, and only among entries of exactly
+    /// equal rank: what another column order can change.
+    pub repness_tie: bool,
 }
 
 impl Compared {
@@ -474,32 +601,45 @@ impl Compared {
     }
 }
 
+impl Outcome {
+    /// Whether the field is equal; none when it is a float field and nothing
+    /// was there to compare.
+    pub fn said(&self, field: Field) -> Option<bool> {
+        let nothing = field.tolerance().is_some() && self.equal && self.max_diff.is_none();
+        (!nothing).then_some(self.equal)
+    }
+}
+
 /// Floats compared so far.
-struct Floats(Outcome);
+struct Floats {
+    tolerance: Tolerance,
+    outcome: Outcome,
+}
 
 impl Floats {
-    fn new() -> Self {
-        Self(Outcome {
-            equal: true,
-            max_diff: None,
-        })
+    fn new(tolerance: Tolerance) -> Self {
+        Self {
+            tolerance,
+            outcome: Outcome {
+                equal: true,
+                max_diff: None,
+            },
+        }
     }
 
     fn take(&mut self, rust: f64, python: f64) {
         let diff = (rust - python).abs();
         if !diff.is_finite() {
-            self.0.equal = false;
+            self.outcome.equal = false;
             return;
         }
-        self.0.max_diff = Some(self.0.max_diff.map_or(diff, |m| m.max(diff)));
-        if diff > ABS_TOLERANCE + REL_TOLERANCE * python.abs() {
-            self.0.equal = false;
-        }
+        self.outcome.max_diff = Some(self.outcome.max_diff.map_or(diff, |m| m.max(diff)));
+        self.outcome.equal &= self.tolerance.holds(rust, python);
     }
 
     /// One side has a value the other lacks.
     fn missing(&mut self) {
-        self.0.equal = false;
+        self.outcome.equal = false;
     }
 
     fn take_points(&mut self, rust: &Clusters, python: &Clusters) {
@@ -591,7 +731,7 @@ fn chosen(e: &ServedEntry) -> (Tid, &'static str, u64, u64, Option<u64>) {
 }
 
 fn compare_pca(rust: &PcaOutput, python: &PcaOutput) -> (Outcome, Outcome) {
-    let (mut center, mut comps) = (Floats::new(), Floats::new());
+    let (mut center, mut comps) = (Floats::new(COUNTED), Floats::new(GEOMETRY));
     let at: BTreeMap<Tid, usize> = python
         .order
         .cols
@@ -622,7 +762,7 @@ fn compare_pca(rust: &PcaOutput, python: &PcaOutput) -> (Outcome, Outcome) {
     for (r, p) in rust.pca.comps.iter().zip(&python.pca.comps) {
         side(&mut comps, r, p);
     }
-    (center.0, comps.0)
+    (center.outcome, comps.outcome)
 }
 
 /// The order of the comments both engines have.
@@ -630,7 +770,31 @@ fn common_order(cols: &[Tid], other: &BTreeSet<Tid>) -> Vec<Tid> {
     cols.iter().copied().filter(|t| other.contains(t)).collect()
 }
 
-fn compare_repness(rust: &RustUpdate, python: &PythonUpdate) -> (bool, Outcome) {
+/// Whether two lists of one group differ only among entries of exactly equal
+/// rank: the same numbers in the same places, and wherever another comment
+/// holds the place, Rust itself ranks the two exactly equal in this group
+/// (`rank`). A comment with other counts than Rust's has another rank, so a
+/// wrongly kept comment is no tie.
+fn tied(mine: &[ServedEntry], theirs: &[ServedEntry], rank: impl Fn(Tid) -> Option<f64>) -> bool {
+    let counts = |e: &ServedEntry| (e.repful_for.as_str(), e.n_success, e.n_trials, e.n_agree);
+    let floats = |e: &ServedEntry| [e.p_success, e.p_test, e.repness, e.repness_test];
+    let comments: BTreeSet<Tid> = theirs.iter().map(|e| e.tid).collect();
+    mine.len() == theirs.len()
+        && comments.len() == theirs.len()
+        && mine.iter().zip(theirs).all(|(r, p)| {
+            counts(r) == counts(p)
+                && (r.tid == p.tid
+                    || (rank(r.tid).is_some_and(|x| rank(p.tid) == Some(x))
+                        && floats(r)
+                            .into_iter()
+                            .zip(floats(p))
+                            .all(|(r, p)| COUNTED.holds(r, p))))
+        })
+}
+
+/// The representativeness lists: whether they are equal, whether they differ
+/// only among entries of equal rank, and their statistics.
+fn compare_repness(rust: &RustUpdate, python: &PythonUpdate) -> (bool, bool, Outcome) {
     let members = |groups: &[Group]| -> BTreeMap<GroupId, BTreeSet<Pid>> {
         groups
             .iter()
@@ -647,13 +811,22 @@ fn compare_repness(rust: &RustUpdate, python: &PythonUpdate) -> (bool, Outcome) 
         .collect();
     let served = rust.repness.served_repness();
     let mut equal = served.len() == python.repness.len();
-    let mut stats = Floats::new();
+    let mut tie = equal;
+    let mut stats = Floats::new(COUNTED);
+    let rows = rust.repness.comment_repness.as_deref().unwrap_or_default();
     for (gid, mine) in &served {
         let Some(theirs) = of_rust.get(gid).and_then(|m| by_members.get(m)) else {
-            equal = false;
+            (equal, tie) = (false, false);
             continue;
         };
-        equal &= mine.iter().map(chosen).eq(theirs.iter().map(chosen));
+        if !mine.iter().map(chosen).eq(theirs.iter().map(chosen)) {
+            equal = false;
+            tie &= tied(mine, theirs, |tid| {
+                rows.iter()
+                    .find(|r| r.gid == *gid && r.tid == tid)
+                    .map(|r| r.repness)
+            });
+        }
         for r in mine {
             for p in theirs
                 .iter()
@@ -666,14 +839,14 @@ fn compare_repness(rust: &RustUpdate, python: &PythonUpdate) -> (bool, Outcome) 
             }
         }
     }
-    (equal, stats.0)
+    (equal, !equal && tie, stats.outcome)
 }
 
-/// The consensus lists: whether they are equal, whether they differ only
-/// among entries of equal rank, and their statistics.
+/// The consensus lists: whether they are equal, whether they differ only in
+/// the order of entries of equal rank, and their statistics.
 fn compare_consensus(rust: &Consensus, python: &Consensus) -> (bool, bool, Outcome) {
     let (mut equal, mut tie) = (true, true);
-    let mut stats = Floats::new();
+    let mut stats = Floats::new(COUNTED);
     let discrete = |e: &ConsensusEntry| (e.tid, e.n_success, e.n_trials);
     let rank = |e: &ConsensusEntry| e.p_success * e.p_test;
     for (mine, theirs) in [
@@ -682,8 +855,12 @@ fn compare_consensus(rust: &Consensus, python: &Consensus) -> (bool, bool, Outco
     ] {
         if !mine.iter().map(discrete).eq(theirs.iter().map(discrete)) {
             equal = false;
-            // The same ranks in the same places, held by other comments.
-            tie &= mine.iter().map(rank).eq(theirs.iter().map(rank));
+            // The same ranks in the same places, and the same comments with the
+            // same counts in the list: only their order is another.
+            let entries =
+                |list: &[ConsensusEntry]| -> BTreeSet<_> { list.iter().map(discrete).collect() };
+            tie &= mine.iter().map(rank).eq(theirs.iter().map(rank))
+                && entries(mine) == entries(theirs);
         }
         for r in mine {
             for p in theirs.iter().filter(|p| p.tid == r.tid) {
@@ -692,7 +869,7 @@ fn compare_consensus(rust: &Consensus, python: &Consensus) -> (bool, bool, Outco
             }
         }
     }
-    (equal, !equal && tie, stats.0)
+    (equal, !equal && tie, stats.outcome)
 }
 
 /// One update of the three steps against Python's document of it.
@@ -738,21 +915,21 @@ pub fn compare(rust: &RustUpdate, python: &PythonUpdate) -> Compared {
         document_k(&their_km.group_clusters),
     );
     exact(Field::K, k_rust == k_python);
-    let (repness, repness_stats) = compare_repness(rust, python);
+    let (repness, repness_tie, repness_stats) = compare_repness(rust, python);
     exact(Field::Repness, repness);
     let (consensus, consensus_tie, consensus_stats) =
         compare_consensus(&rust.repness.consensus, &python.consensus);
     exact(Field::Consensus, consensus);
 
     let (center, comps) = compare_pca(&rust.pca, &python.seed.pca);
-    let (mut base_centers, mut group_centers) = (Floats::new(), Floats::new());
+    let (mut base_centers, mut group_centers) = (Floats::new(GEOMETRY), Floats::new(GEOMETRY));
     base_centers.take_points(&base, &their_base);
     group_centers.take_points(&groups, &their_groups);
     outcomes.extend([
         (Field::PcaCenter, center),
         (Field::PcaComps, comps),
-        (Field::BaseCenters, base_centers.0),
-        (Field::GroupCenters, group_centers.0),
+        (Field::BaseCenters, base_centers.outcome),
+        (Field::GroupCenters, group_centers.outcome),
         (Field::RepnessStats, repness_stats),
         (Field::ConsensusStats, consensus_stats),
     ]);
@@ -764,6 +941,7 @@ pub fn compare(rust: &RustUpdate, python: &PythonUpdate) -> Compared {
         in_another_base_cluster: placed_differently(&base, &their_base),
         in_one_in_conv_only,
         consensus_tie,
+        repness_tie,
     }
 }
 
