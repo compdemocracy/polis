@@ -82,6 +82,10 @@ pub struct StatedUpdate {
     pub order_key: i64,
     /// The SHA-256 of the stored output.
     pub output_sha256: [u8; 32],
+    /// How many math updates the job skipped: those between the chain's
+    /// previous result and this one that no job was run for. `None` when the
+    /// stored result does not state it; it decides nothing.
+    pub skipped_updates: Option<i64>,
     /// The chain's state as of the read.
     pub chain_state: ChainState,
 }

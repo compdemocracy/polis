@@ -36,14 +36,19 @@
 //! - **Its own login, and nothing wider.** The connection logs in with the
 //!   loader's own password file (`POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE`;
 //!   absent, the DSN's own password), never the API's. On every connect,
-//!   before it listens, it asks the server whether its session can read any
-//!   of the participation tables (`PARTICIPATION_TABLES`); if it can, the
-//!   login is wider than the reader role, and the loader logs it, counts it
-//!   and ends the session without reading anything.
+//!   before it listens, it asks the server whether its session can select
+//!   from anything in schema `public` but the one view (and the list of
+//!   migrations applied, which every login can read); if it can, the login
+//!   is wider than the reader role, and the loader logs it (naming one such
+//!   relation), counts it and ends the session without reading anything. The
+//!   session's search path is `pg_catalog` alone, so no role's own setting
+//!   puts another function in the question's place.
 //! - **Reserve before work.** Each read reserves, before it runs, its rows
 //!   at their largest and one plan's read at its peak
 //!   (`MAX_READ_PEAK_BYTES`), and keeps both until every row is gone; each
-//!   plan read is then held on a reservation of its own charge.
+//!   plan read is then held on a reservation of its own charge. A plan that
+//!   found no room beside the others' rows is read again alone once they are
+//!   gone.
 //! - **One log line per connect, per read, and per configured chain with no
 //!   stored weights**, as JSON on standard error: internal ids and counts,
 //!   never a participant, a comment or a weight.
@@ -90,22 +95,35 @@ pub(crate) const ROW_OVERHEAD: u64 = 4096;
 /// Reserved for the connection's own buffers while it is open.
 pub(crate) const CONNECTION_FIXED: u64 = 64 * 1024;
 
-/// Tables the loader's login must not be able to read: the participation
-/// path's. The API's own login can read them all; the reader role can read
-/// only the view. Asked by privilege, never read.
-pub(crate) const PARTICIPATION_TABLES: [&str; 4] = [
-    "public.votes",
-    "public.votes_latest_unique",
-    "public.comments",
-    "public.participants",
-];
+/// The session's settings before anything is asked. The search path is the
+/// system catalog alone: a role default cannot put a function, an operator or
+/// a relation of its own before the system's in any statement here, and the
+/// one relation read is named with its schema.
+fn session_settings() -> String {
+    format!(
+        "SET search_path = pg_catalog; \
+         SET default_transaction_read_only = on; \
+         SET statement_timeout = {ms}; SET lock_timeout = 1000; \
+         SET idle_in_transaction_session_timeout = {ms}; \
+         SET application_name = '{APPLICATION_NAME}'",
+        ms = STATEMENT_TIMEOUT.as_millis(),
+    )
+}
 
-/// Whether this session can select from any of the tables named in `$1`
-/// (the whole table or any column); a table that does not exist counts as
-/// not readable. Reads only the catalog.
+/// The first relation in schema `public` that this session can select from
+/// (the whole relation or any column) and the reader role should not: a
+/// table, view, materialized view, partitioned or foreign table. Two are left
+/// out by name: the view the loader reads, and `migrations`, the list of
+/// migrations applied, which the migration runner grants to every login
+/// (`polis-migrate`). No row means the login is the reader role's and no
+/// wider. Reads only the catalog, by privilege; the relation itself is never
+/// read.
 pub(crate) const WIDE_LOGIN_STATEMENT: &str = "\
-SELECT coalesce(bool_or(has_any_column_privilege(c.oid, 'SELECT')), false) \
-FROM unnest($1::text[]) AS t(name) JOIN pg_catalog.pg_class c ON c.oid = to_regclass(t.name)";
+SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = 'public' AND c.relkind IN ('r','v','m','p','f') \
+AND c.relname NOT IN ('math_routing_weights','migrations') \
+AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT') ORDER BY c.relname LIMIT 1";
 
 /// The one statement: for each wanted chain, the newest result among the
 /// chains of its key, the active chain's first, through the view; the
@@ -114,10 +132,12 @@ pub(crate) const READ_STATEMENT: &str = "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
 SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, uuid_send(r.root_job_id) AS root_job_id, \
  r.order_key::int8 AS order_key, r.output_sha256, r.chain_state, \
+ CASE WHEN jsonb_typeof(r.facts->'skipped_updates') = 'number' \
+ THEN left(r.facts->>'skipped_updates', 20) END AS skipped_updates, \
  octet_length(r.output)::int8 AS output_len, \
  CASE WHEN octet_length(r.output) <= $4::int4 THEN r.output END AS output \
 FROM want w CROSS JOIN LATERAL ( \
- SELECT v.job_id, v.root_job_id, v.order_key, v.output_sha256, v.chain_state, v.output \
+ SELECT v.job_id, v.root_job_id, v.order_key, v.output_sha256, v.chain_state, v.facts, v.output \
  FROM public.math_routing_weights v \
  WHERE v.env = $1::text AND v.chain_key = w.chain_key AND v.zid = w.zid \
  ORDER BY (v.chain_state = 'active') DESC, v.order_key DESC, v.job_id \
@@ -345,34 +365,28 @@ impl Loader {
     }
 
     fn serve(&mut self, client: &mut Client, failures: &mut u32) -> Result<(), Ended> {
-        client.batch_execute(&format!(
-            "SET default_transaction_read_only = on; \
-             SET statement_timeout = {}; SET lock_timeout = 1000; \
-             SET idle_in_transaction_session_timeout = {}; \
-             SET application_name = '{APPLICATION_NAME}'",
-            STATEMENT_TIMEOUT.as_millis(),
-            STATEMENT_TIMEOUT.as_millis()
-        ))?;
+        client.batch_execute(&session_settings())?;
         let backend: i32 = client
             .query_one("SELECT pg_backend_pid()", &[])?
             .try_get(0)?;
-        let tables: Vec<&str> = PARTICIPATION_TABLES.to_vec();
-        let wide: bool = client
-            .query_one(WIDE_LOGIN_STATEMENT, &[&tables])?
-            .try_get(0)?;
+        let wide: Option<String> = match client.query_opt(WIDE_LOGIN_STATEMENT, &[])? {
+            Some(row) => Some(row.try_get(0)?),
+            None => None,
+        };
         client.set_deadline(None);
         self.stats.connects.fetch_add(1, Ordering::Relaxed);
         self.stats
             .backend
             .store(u64::try_from(backend).unwrap_or(0), Ordering::Relaxed);
-        if wide {
-            // A login that can read what the participation path writes is
-            // not the reader role: refuse to go on with it.
+        if let Some(relation) = wide {
+            // A login that can read anything but the view is not the reader
+            // role: refuse to go on with it.
             self.stats.wide_login.fetch_add(1, Ordering::Relaxed);
             self.log(serde_json::json!({
                 "event": "routing_weights_login_too_wide",
                 "application_name": APPLICATION_NAME,
                 "backend_pid": backend,
+                "can_select": relation,
             }));
             return Err(Ended::Database);
         }
@@ -449,7 +463,10 @@ impl Loader {
     /// read at its peak, and keeps both until every row is gone, so the rows
     /// fetched and the plan being read are charged; each plan read is held
     /// on a reservation of its own charge. A budget that cannot take every
-    /// row at once reads them one chain at a time.
+    /// row at once reads them one chain at a time; a plan that finds no room
+    /// beside the others' rows is put aside and its chain read again alone
+    /// once those rows are gone. A chain read alone is never put aside, so it
+    /// is read at most once more.
     fn read(
         &mut self,
         client: &mut Client,
@@ -485,6 +502,7 @@ impl Loader {
         let rows = rows?;
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
         let (mut found, mut installed, mut unchanged, mut refused) = (BTreeSet::new(), 0, 0, 0);
+        let mut aside = Vec::new();
         for row in &rows {
             if let Some(key) = row_key(row) {
                 found.insert(key);
@@ -494,7 +512,11 @@ impl Loader {
                 continue;
             };
             let Some(part) = cache.reserve(held.charge())? else {
-                refused += 1;
+                if keys.len() > 1 {
+                    aside.push(*held.key());
+                } else {
+                    refused += 1;
+                }
                 continue;
             };
             match cache.install(PlanRef::new(held), part)? {
@@ -536,7 +558,11 @@ impl Loader {
             "installed": installed,
             "unchanged": unchanged,
             "refused": refused,
+            "read_again_alone": aside.len(),
         }));
+        for key in &aside {
+            self.read(client, std::slice::from_ref(key), trigger)?;
+        }
         Ok(())
     }
 
@@ -570,10 +596,22 @@ impl Loader {
                 .ok()?,
             order_key: row.try_get("order_key").ok()?,
             output_sha256: digest,
+            skipped_updates: skipped_updates(row),
             chain_state: ChainState::parse(row.try_get::<_, &str>("chain_state").ok()?)?,
         };
         Some(HeldPlan::new(key, update, plan))
     }
+}
+
+/// How many math updates the job skipped, as its stored facts state it;
+/// `None` when they do not, or not as a whole number of updates. It is a fact
+/// to report beside a draw, so a result without it is still served.
+fn skipped_updates(row: &postgres::Row) -> Option<i64> {
+    row.try_get::<_, Option<&str>>("skipped_updates")
+        .ok()??
+        .parse()
+        .ok()
+        .filter(|n| *n >= 0)
 }
 
 /// The chain a row names, if its two key columns read.

@@ -13,8 +13,8 @@ use polis_routing_equation::{
     BaseCounts, CommentId, MetaPolicy, ParamSet, SourceId, WEIGHT_CEILING,
 };
 use polis_routing_plan::{
-    MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, Plan,
-    PlanKind, RuleConfig, STORED_FORMAT, StoredPlan, StoredRefusal,
+    Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_STORED_BYTES,
+    MAX_STORED_RULE_TEXT, Plan, PlanKind, RuleConfig, STORED_FORMAT, StoredPlan, StoredRefusal,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -68,19 +68,24 @@ fn stored_plan_round_trips_bit_for_bit() {
     }
 }
 
-/// 10,000 units each, stored weights with a map and without, and uniform:
-/// the plan read back draws what the built plan draws, receipts equal by
-/// value and by their canonical text.
+/// 10,000 units each, stored weights with a map and without, uniform, and
+/// the floor under both meta policies: the plan read back draws what the
+/// built plan draws, receipts equal by value and by their canonical text; and
+/// so does the same plan read by the draw crate alone, which is how the web
+/// side holds it. Now and then a candidate is one the plan was built without.
 #[test]
 fn read_plan_draws_what_the_built_plan_draws() {
     let mut seen_map = false;
     let mut seen_no_map = false;
+    let mut seen_floor = false;
     for c in convos() {
-        for config in simple_configs() {
+        for config in simple_configs().into_iter().chain(floor_configs()) {
             let built = build(&c.value, &config);
             seen_map |= built.stored().is_some();
             seen_no_map |= built.kind() == PlanKind::StoredWeights && built.stored().is_none();
             let read = StoredPlan::read(&built.to_stored()).unwrap();
+            let alone = polis_routing_draw::StoredPlan::read(&built.to_stored()).unwrap();
+            assert_eq!(alone.candidate_bound(), built.candidate_bound());
             let mut rng = XorShift(17);
             let mut candidates = c.tids.clone();
             for k in 0..10_000 {
@@ -95,8 +100,20 @@ fn read_plan_draws_what_the_built_plan_draws() {
                     candidates.truncate(candidates.len().max(2) - 1);
                 }
                 let x = built.draw(&candidates, u);
-                let y = read.draw(&candidates, u).unwrap();
+                let y = read.draw(&candidates, u);
                 assert_eq!(x, y);
+                assert_eq!(x, alone.draw(&candidates, u));
+                seen_floor |= built.kind() == PlanKind::Floor && x.is_ok();
+                if k % 1_000 == 0 {
+                    let mut newer = candidates.clone();
+                    newer.push(1_000_000);
+                    let x = built.draw(&newer, u);
+                    if built.kind() == PlanKind::Floor {
+                        assert_eq!(x, Err(Fallback::NeedsBaseline));
+                    }
+                    assert_eq!(x, read.draw(&newer, u));
+                    assert_eq!(x, alone.draw(&newer, u));
+                }
                 assert_eq!(
                     x.map(|d| d.drawn().to_plain()),
                     y.map(|d| d.drawn().to_plain())
@@ -104,11 +121,11 @@ fn read_plan_draws_what_the_built_plan_draws() {
             }
         }
     }
-    assert!(seen_map && seen_no_map);
+    assert!(seen_map && seen_no_map && seen_floor);
 }
 
 /// The floor: write, read, write gives the same bytes, and the parts read
-/// back are the built plan's. Its draw is not in this crate yet.
+/// back are the built plan's.
 #[test]
 fn floor_stored_form_round_trips_bit_for_bit() {
     for c in convos() {
@@ -121,7 +138,7 @@ fn floor_stored_form_round_trips_bit_for_bit() {
             assert_eq!(read.rule(), &config);
             assert_eq!(read.source(), built.source());
             assert!(read.plan().is_none());
-            assert!(read.draw(&c.tids, 0.5).is_none());
+            assert_eq!(read.draw(&c.tids, 0.5), built.draw(&c.tids, 0.5));
             let f = read.floor().unwrap();
             let plan = built.floor().unwrap();
             let w = plan.weights();
@@ -150,6 +167,7 @@ fn floor_stored_form_round_trips_bit_for_bit() {
                 let id = CommentId::new(t as u32);
                 let parts = (exclude && f.meta().contains(&id)) || f.excluded().contains(&id);
                 assert_eq!(parts, plan.excludes(id));
+                assert_eq!(f.excludes(id), plan.excludes(id));
             }
         }
     }

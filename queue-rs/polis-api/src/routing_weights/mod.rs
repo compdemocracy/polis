@@ -12,15 +12,21 @@
 //!
 //! - `cache`: the held plans behind one lock; a request looks up with
 //!   `try_lock` only, so contention is a miss and a miss is today's draw.
+//! - `draw`: one draw over a held plan, for a conversation, a rule, the
+//!   request's candidate comments and its unit: the comment, with the facts
+//!   read with the plan, or a named miss.
 //! - `load`: the loader, on its own OS thread and its own single
 //!   connection (its own setting, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`;
 //!   absent, it does not start), which `LISTEN`s for new results and reads
 //!   them through migration 000051's view.
 
 pub(crate) mod cache;
+pub(crate) mod draw;
 pub(crate) mod load;
 
 #[cfg(test)]
 mod cache_tests;
+#[cfg(test)]
+mod draw_tests;
 #[cfg(all(test, feature = "db-tests"))]
 mod load_database_tests;

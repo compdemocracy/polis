@@ -4,8 +4,7 @@
 
 use super::cache::{PlanRef, RoutingWeightsCache};
 use super::load::{
-    ENV_CACHE_BYTES, ENV_DATABASE_URL, ENV_PASSWORD_FILE, PARTICIPATION_TABLES, Settings,
-    WIDE_LOGIN_STATEMENT,
+    ENV_CACHE_BYTES, ENV_DATABASE_URL, ENV_PASSWORD_FILE, Settings, WIDE_LOGIN_STATEMENT,
 };
 use polis_routing_draw::cache::{HeldPlan, Lookup, MissReason, StatedUpdate, WeightsKey};
 use polis_routing_draw::chain::{ChainState, routing_chain_key};
@@ -58,6 +57,7 @@ fn plan(k: WeightsKey, order_key: i64) -> PlanRef {
             root_job_id: [1; 16],
             order_key,
             output_sha256: [0; 32],
+            skipped_updates: None,
             chain_state: ChainState::Active,
         },
         StoredPlan::read(&bytes).unwrap(),
@@ -153,22 +153,20 @@ fn request_never_calls_note_seen() {
 }
 
 /// The loader never reads the math result: its statement names only the
-/// view, and the module names no math table. The one list of participation
-/// tables it names is asked about by privilege only: the statement that
-/// takes it reads the catalog and names no table of its own.
+/// view, and the module names no math table and none of the participation
+/// path's. The statement that asks how wide the login is reads the catalog
+/// alone, by privilege, with every function named in `pg_catalog`.
 #[test]
 fn loader_never_reads_math_main() {
     let load = include_str!("load.rs");
-    let list_start = load.find("pub(crate) const PARTICIPATION_TABLES").unwrap();
-    let list_end = list_start + load[list_start..].find("];").unwrap();
-    let without_list = format!("{}{}", &load[..list_start], &load[list_end..]);
-    let code: String = without_list
+    let code: String = load
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(PARTICIPATION_TABLES.contains(&"public.votes"));
-    assert!(WIDE_LOGIN_STATEMENT.contains("has_any_column_privilege"));
+    assert!(WIDE_LOGIN_STATEMENT.contains("pg_catalog.has_any_column_privilege("));
+    // Its two lists and that one call, and no other call.
+    assert_eq!(WIDE_LOGIN_STATEMENT.matches('(').count(), 3);
     assert!(!WIDE_LOGIN_STATEMENT.contains("public."));
     for name in [
         "math_main",

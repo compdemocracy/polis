@@ -14,11 +14,12 @@ use crate::reserve::{
     frames_terms, map, reservation_terms, retained_terms, sum_terms, vecs, worst_tally,
 };
 use crate::scan::Tally;
+use polis_routing_draw::plan_draw::draw_plan;
 use polis_routing_equation::importance::TermParams;
 use polis_routing_equation::{
-    Candidates, CommentId, Counts, DrawRefusal, Drawn, Factor, FloorParams, FloorPlan, Lane,
-    MetaPolicy, ParamSet, Scored, SourceId, StoredWeight, StoredWeights, Unit, ZERO_MASS_DONATION,
-    resolve, stored_weights_1, symmetric_gic_2, symmetric_gic_floor_2, uniform_1,
+    CommentId, Counts, Factor, FloorParams, FloorPlan, Lane, MetaPolicy, ParamSet, Scored,
+    SourceId, StoredWeight, StoredWeights, ZERO_MASS_DONATION, resolve, stored_weights_1,
+    symmetric_gic_2, symmetric_gic_floor_2, uniform_1,
 };
 use std::mem::size_of;
 
@@ -27,6 +28,9 @@ use std::mem::size_of;
 /// beside the stored form's reader in the draw crate, which bounds what it
 /// reads by them.
 pub use polis_routing_draw::stored::{MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES};
+/// A plan's draw and its closed refusals: in the draw crate, whose
+/// `StoredPlan::draw` is the same steps over a plan read back.
+pub use polis_routing_draw::{Fallback, PlanDraw};
 
 /// The longest source id the library admits (`SourceId::new`), charged for
 /// every source id a plan or a receipt holds.
@@ -202,121 +206,6 @@ pub struct Plan {
     variant: Variant,
 }
 
-/// A draw the plan made: the comment to fetch, as the database's id, and
-/// the library's receipt. Only a plan's own draw makes one; a fallback has
-/// no receipt and no chance of its own here.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlanDraw {
-    tid: i32,
-    drawn: Drawn,
-}
-
-impl PlanDraw {
-    /// The comment to fetch: the receipt's comment id, never an index into
-    /// the caller's list.
-    pub fn tid(&self) -> i32 {
-        self.tid
-    }
-    /// The receipt.
-    pub fn drawn(&self) -> &Drawn {
-        &self.drawn
-    }
-    pub fn into_drawn(self) -> Drawn {
-        self.drawn
-    }
-}
-
-/// Why the plan did not draw, so that the caller serves today's draw on the
-/// same unfiltered candidates and the same unit. Closed, and no variant
-/// carries a comment id. Three are invariant failures (`is_invariant`):
-/// proved impossible on what the draw accepts, to be counted and looked
-/// into, never treated as ordinary input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fallback {
-    /// More candidates than the plan's bound, or than the library's.
-    TooManyCandidates,
-    /// A candidate id that is negative.
-    InvalidCandidateId,
-    /// Every candidate is excluded by the plan; not the query running dry.
-    AllExcluded,
-    UnitOutOfRange,
-    Empty,
-    DuplicateCandidate,
-    UnsupportedLegacyWeight,
-    InvalidDrawWeight,
-    TotalBelowNormal,
-    ZeroMass,
-    NumericDegeneracy,
-    InvalidShare,
-    /// A candidate the plan has no facts for (a comment newer than the read).
-    NeedsBaseline,
-    /// Invariant: no candidate's interval held an admitted unit.
-    NoInterval,
-    /// Invariant: an excluded candidate reached the draw after the filter.
-    ExcludedCandidate,
-    /// Invariant: the receipt's comment id does not fit the database's id.
-    ReceiptIdOutOfRange,
-}
-
-impl Fallback {
-    /// The reason as it is recorded.
-    pub fn name(self) -> &'static str {
-        match self {
-            Fallback::TooManyCandidates => "too_many_candidates",
-            Fallback::InvalidCandidateId => "invalid_candidate_id",
-            Fallback::AllExcluded => "all_excluded",
-            Fallback::UnitOutOfRange => "unit_out_of_range",
-            Fallback::Empty => "empty",
-            Fallback::DuplicateCandidate => "duplicate_candidate",
-            Fallback::UnsupportedLegacyWeight => "unsupported_legacy_weight",
-            Fallback::InvalidDrawWeight => "invalid_draw_weight",
-            Fallback::TotalBelowNormal => "total_below_normal",
-            Fallback::ZeroMass => "zero_mass",
-            Fallback::NumericDegeneracy => "numeric_degeneracy",
-            Fallback::InvalidShare => "invalid_share",
-            Fallback::NeedsBaseline => "needs_baseline",
-            Fallback::NoInterval => "no_interval",
-            Fallback::ExcludedCandidate => "excluded_candidate",
-            Fallback::ReceiptIdOutOfRange => "receipt_id_out_of_range",
-        }
-    }
-
-    /// Whether this is an invariant failure rather than ordinary input.
-    pub fn is_invariant(self) -> bool {
-        matches!(
-            self,
-            Fallback::NoInterval | Fallback::ExcludedCandidate | Fallback::ReceiptIdOutOfRange
-        )
-    }
-
-    /// The library's refusal as a fallback reason. A `match` with no
-    /// wildcard: a refusal the library adds does not compile here until it
-    /// is given its own reason.
-    // Keep future library refusals a compile error, even when a wildcard
-    // would currently return the same reason as the last named variant.
-    #[deny(
-        clippy::wildcard_enum_match_arm,
-        clippy::match_wildcard_for_single_variants
-    )]
-    pub fn from_refusal(refusal: DrawRefusal) -> Self {
-        match refusal {
-            DrawRefusal::UnitOutOfRange => Fallback::UnitOutOfRange,
-            DrawRefusal::Empty => Fallback::Empty,
-            DrawRefusal::DuplicateCandidate(_) => Fallback::DuplicateCandidate,
-            DrawRefusal::TooManyCandidates(_) => Fallback::TooManyCandidates,
-            DrawRefusal::UnsupportedLegacyWeight(_) => Fallback::UnsupportedLegacyWeight,
-            DrawRefusal::InvalidDrawWeight(_) => Fallback::InvalidDrawWeight,
-            DrawRefusal::TotalBelowNormal => Fallback::TotalBelowNormal,
-            DrawRefusal::NoInterval => Fallback::NoInterval,
-            DrawRefusal::ZeroMass => Fallback::ZeroMass,
-            DrawRefusal::NumericDegeneracy(_) => Fallback::NumericDegeneracy,
-            DrawRefusal::InvalidShare => Fallback::InvalidShare,
-            DrawRefusal::ExcludedCandidate(_) => Fallback::ExcludedCandidate,
-            DrawRefusal::NeedsBaseline(_) => Fallback::NeedsBaseline,
-        }
-    }
-}
-
 fn excludes_meta(plan: &FloorPlan) -> bool {
     plan.params().base().base().meta_policy() == MetaPolicy::Exclude
 }
@@ -468,37 +357,24 @@ impl Plan {
     /// id. The caller's slice is never indexed with the receipt's index,
     /// which counts positions in the filtered list.
     pub fn draw(&self, sql_candidates: &[i32], unit: f64) -> Result<PlanDraw, Fallback> {
-        if sql_candidates.len() > self.candidate_bound() {
-            return Err(Fallback::TooManyCandidates);
-        }
-        let filter = match &self.variant {
-            Variant::Floor { plan, .. } if excludes_meta(plan) => Some(plan),
-            Variant::Floor { .. } | Variant::StoredWeights { .. } | Variant::Uniform { .. } => None,
+        // A floor under `meta_policy = exclude` drops what its plan excludes.
+        let excludes = |id: CommentId| match &self.variant {
+            Variant::Floor { plan, .. } => excludes_meta(plan) && plan.excludes(id),
+            Variant::StoredWeights { .. } | Variant::Uniform { .. } => false,
         };
-        let mut ids = Vec::with_capacity(sql_candidates.len());
-        for &tid in sql_candidates {
-            let id = CommentId::new(u32::try_from(tid).map_err(|_| Fallback::InvalidCandidateId)?);
-            if filter.is_some_and(|p| p.excludes(id)) {
-                continue;
-            }
-            ids.push(id);
-        }
-        if ids.is_empty() && !sql_candidates.is_empty() {
-            return Err(Fallback::AllExcluded);
-        }
-        let candidates = Candidates::new(ids).map_err(Fallback::from_refusal)?;
-        let unit = Unit::new(unit).map_err(Fallback::from_refusal)?;
-        let drawn = match &self.variant {
-            Variant::StoredWeights { map, source, .. } => {
-                stored_weights_1(map.as_ref(), &candidates, unit, source)
-            }
-            Variant::Uniform { source } => uniform_1(&candidates, unit, source),
-            Variant::Floor { plan, source, .. } => plan.draw(&candidates, unit, source, source),
-        }
-        .map_err(Fallback::from_refusal)?;
-        let tid =
-            i32::try_from(drawn.comment().get()).map_err(|_| Fallback::ReceiptIdOutOfRange)?;
-        Ok(PlanDraw { tid, drawn })
+        draw_plan(
+            sql_candidates,
+            unit,
+            self.candidate_bound(),
+            excludes,
+            |candidates, unit| match &self.variant {
+                Variant::StoredWeights { map, source, .. } => {
+                    stored_weights_1(map.as_ref(), candidates, unit, source)
+                }
+                Variant::Uniform { source } => uniform_1(candidates, unit, source),
+                Variant::Floor { plan, source, .. } => plan.draw(candidates, unit, source, source),
+            },
+        )
     }
 
     /// An upper bound, in bytes, on what this plan holds for as long as it
