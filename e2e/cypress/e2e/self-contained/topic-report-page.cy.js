@@ -20,11 +20,13 @@ describe('Topic report page', () => {
   let blocked
   let asked
   let reported
+  let mapAsked
 
   beforeEach(() => {
     blocked = []
     asked = []
     reported = []
+    mapAsked = []
     cy.intercept({ url: NON_LOCAL_URL }, (req) => {
       blocked.push(req.url)
       req.destroy()
@@ -62,6 +64,11 @@ describe('Topic report page', () => {
 
   it('shows how the groups differ, the statements and every topic; a sentence opens its comment, a topic its numbers', () => {
     withFixture('three-groups.report')
+    // Where the comments sit on the run's own map, for the small map beside a narrative report.
+    cy.intercept('GET', '**/api/v3/delphi/topicMap*', (req) => {
+      mapAsked.push(new URL(req.url).search)
+      req.reply({ statusCode: 200, body: { schema: 'polis-topic-map/1', points: { id: [0, 1, 2, 3, 4, 5, 6, 7, 8], x: [0, 1, 2, 3, 4, 5, 6, 7, 8], y: [3, 1, 4, 1, 5, 9, 2, 6, 5] } } })
+    })
     cy.visit(PAGE)
     drawn()
     cy.get('body').should('have.css', 'background-color', 'rgb(255, 255, 255)')
@@ -80,6 +87,8 @@ describe('Topic report page', () => {
 
     cy.get('#t-1_1 .sr-h').click()
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
+    cy.get('#t-1_1 .loc circle.in').should('have.length', 5)
+    cy.then(() => expect(mapAsked).to.deep.equal([`?report_id=${REPORT_ID}&job_id=00000000-0000-4000-8000-000000000001`]))
     cy.get('#t-0_1 .sr-h').click()
     cy.get('#t-0_1 .sr-b').should('be.visible').and('not.contain.text', 'Narrative report').find('.cr').should('have.length', 3)
 
