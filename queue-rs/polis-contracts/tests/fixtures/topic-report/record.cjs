@@ -4,10 +4,11 @@
 //   node queue-rs/polis-contracts/tests/fixtures/topic-report/record.cjs
 //
 // biodiversity.inputs.json: what a numbers job would read for this conversation:
-// the topics of its topic map, the comments of its export, everyone's latest
-// votes from votes.csv (read through the server's vote convention module), and
-// the groups and their votes from the recorded math result. Nobody could say
-// important when it ran, so "important" is 0 everywhere.
+// the topics of its topic map, the comments of its export and how many of all
+// were moderated out, everyone's latest votes from votes.csv (read through the
+// server's vote convention module), and the groups and their votes from the
+// recorded math result. Nobody could say important when it ran, so "important"
+// is 0 everywhere.
 //
 // biodiversity.product.json: for each comment, what the report's own code
 // (client-report/src/util/normalizeConsensus.js) works out from the same groups.
@@ -40,6 +41,9 @@ const map = JSON.parse(read("client-topic-map/test/fixtures/biodiversity.topic-m
 const math = JSON.parse(read(data + "r4tykwac8thvzv35jrn53_math_blob.json"));
 const named = (suffix) => csv(read(data + "2025-11-11-1704-r4tykwac8thvzv35jrn53-" + suffix));
 const comments = new Map(named("comments.csv").map((c) => [Number(c["comment-id"]), c]));
+// The export's "moderated": 1 is accepted, -1 moderated out, 0 not looked at.
+const moderatedOut = [...comments.values()].filter((c) => c.moderated === "-1").length;
+const waiting = [...comments.values()].filter((c) => c.moderated === "0").length;
 
 const latest = new Map();
 let first = Infinity, last = 0;
@@ -65,7 +69,13 @@ const inputs = {
   read_at_ms: last,
   // The recorded math result says neither its environment nor its tick.
   math: null,
-  conversation: { title: map.title, participants: voters.size, first_vote_ms: first, last_vote_ms: last },
+  conversation: {
+    title: map.title,
+    participants: voters.size,
+    comments: { submitted: comments.size, moderated_out: moderatedOut, waiting },
+    first_vote_ms: first,
+    last_vote_ms: last,
+  },
   groups: groups.map((id) => ({
     id,
     members: groupVotes[id]["n-members"],

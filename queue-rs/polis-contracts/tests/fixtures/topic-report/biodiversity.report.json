@@ -11,6 +11,11 @@
   "conversation": {
     "title": "Protecting and Restoring NZ’s Biodiversity",
     "participants": 536,
+    "comments": {
+      "submitted": 316,
+      "moderated_out": 162,
+      "waiting": 0
+    },
     "first_vote_ms": 1564963367000,
     "last_vote_ms": 1569214726000
   },

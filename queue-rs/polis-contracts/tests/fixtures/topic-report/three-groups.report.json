@@ -14,6 +14,11 @@
   "conversation": {
     "title": "What should our town do about its river?",
     "participants": 170,
+    "comments": {
+      "submitted": 15,
+      "moderated_out": 3,
+      "waiting": 2
+    },
     "first_vote_ms": 1764000000000,
     "last_vote_ms": 1764500000000
   },
@@ -183,7 +188,7 @@
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "numbers_sha256": "57c248dd9ad96be97aaea272ac81cc73525b0221ca8e96f05890dc50fb197557",
+      "numbers_sha256": "73fd433dcbef4d21bf66ea44a40338179b6aa1a6205fd8c25e27e3cbc29e9c7a",
       "input_tokens": 1000,
       "output_tokens": 100,
       "thinking_tokens": 40,
@@ -307,6 +312,21 @@
                 ]
               }
             ]
+          },
+          {
+            "title": "The summer fair",
+            "sentences": [
+              {
+                "clauses": [
+                  {
+                    "text": "Groups A and C would hold it by the river again; nobody in Group B has voted on that.",
+                    "citations": [
+                      6
+                    ]
+                  }
+                ]
+              }
+            ]
           }
         ],
         "made": {
@@ -319,7 +339,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "numbers_sha256": "57c248dd9ad96be97aaea272ac81cc73525b0221ca8e96f05890dc50fb197557",
+          "numbers_sha256": "73fd433dcbef4d21bf66ea44a40338179b6aa1a6205fd8c25e27e3cbc29e9c7a",
           "input_tokens": 1000,
           "output_tokens": 100,
           "thinking_tokens": 40,
@@ -373,7 +393,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-          "numbers_sha256": "57c248dd9ad96be97aaea272ac81cc73525b0221ca8e96f05890dc50fb197557",
+          "numbers_sha256": "73fd433dcbef4d21bf66ea44a40338179b6aa1a6205fd8c25e27e3cbc29e9c7a",
           "input_tokens": 1000,
           "output_tokens": 100,
           "thinking_tokens": 40,

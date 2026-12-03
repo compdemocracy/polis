@@ -81,9 +81,10 @@ pub fn inclusion(votes: &[Votes], members: &[u32], rule: &Rule) -> Inclusion {
     }
 }
 
-/// Whether every group leans the same way: an even one leans no way.
+/// Whether every group leans the same way, of two groups or more: an even one
+/// leans no way.
 pub fn same_side(groups: &[Votes]) -> bool {
-    !groups.is_empty()
+    groups.len() > 1
         && (groups.iter().all(|g| g.agree > g.disagree)
             || groups.iter().all(|g| g.agree < g.disagree))
 }
@@ -152,13 +153,14 @@ pub fn side(votes: &Votes, rule: &Rule) -> Side {
 
 /// The comments the groups are furthest apart on ([`Report::apart`]).
 fn apart(comments: &[Comment], rule: &Rule) -> Vec<i32> {
-    let one_side = |c: &Comment| {
+    let together = |c: &Comment| {
         c.sides.iter().all(|s| *s == Side::Agrees)
             || c.sides.iter().all(|s| s.bears_out(Side::Disagrees))
+            || (c.same_side && !c.sides.iter().any(|s| s.is_clear()))
     };
     let mut apart: Vec<&Comment> = comments
         .iter()
-        .filter(|c| c.sides.len() > 1 && c.inclusion == Inclusion::NotEnough && !one_side(c))
+        .filter(|c| c.sides.len() > 1 && c.inclusion == Inclusion::NotEnough && !together(c))
         .collect();
     apart.sort_by(|a, b| {
         compare(b.distance, a.distance)
@@ -214,9 +216,10 @@ fn share(important: u64, votes: u64, order: Order) -> Option<f64> {
 
 /// The document of these inputs, without texts. Refused when the inputs do
 /// not hold together: a group with more votes than members or than everyone,
-/// more people who said important than voted, a topic with a comment that is
-/// not there, ids out of order or twice, votes that say the opposite of the
-/// math's own reading of them ([`check_sign`]).
+/// more people who said important than voted, more comments than were
+/// submitted, a topic with a comment that is not there, ids out of order or
+/// twice, votes that say the opposite of the math's own reading of them
+/// ([`check_sign`]).
 pub fn work_out(inputs: &Inputs, rule: &Rule) -> Result<Report, Invalid> {
     check_rule(rule)?;
     check_inputs(inputs)?;
@@ -459,6 +462,14 @@ fn check_inputs(inputs: &Inputs) -> Result<(), Invalid> {
     if !ascending(inputs.comments.iter().map(|c| c.id)) {
         return invalid("the comments are out of order");
     }
+    let counted = inputs.comments.len() as u64
+        + u64::from(c.comments.moderated_out)
+        + u64::from(c.comments.waiting);
+    if counted > u64::from(c.comments.submitted) {
+        return invalid(
+            "the comments, the moderated out and the waiting are more than were submitted",
+        );
+    }
     for comment in &inputs.comments {
         check_comment(comment, inputs)?;
     }
@@ -497,8 +508,9 @@ fn check_inputs(inputs: &Inputs) -> Result<(), Invalid> {
 /// itself, and says of each representative comment whether its group agrees
 /// or disagrees more than the other groups do. Were these counts flipped, they
 /// would say the opposite of most. Most and not all, because the math may be a
-/// little older than the votes. It can say nothing with fewer than two groups,
-/// or with no representative comment.
+/// little older than the votes. One whose votes say neither does not count. It
+/// can say nothing with fewer than two groups, or with no representative
+/// comment that counts.
 fn check_sign(inputs: &Inputs) -> Result<(), Invalid> {
     if inputs.groups.len() < 2 {
         return Ok(());
@@ -511,7 +523,7 @@ fn check_sign(inputs: &Inputs) -> Result<(), Invalid> {
                 continue;
             };
             let more = agrees_more(&comment.groups, at);
-            all += 1;
+            all += usize::from(more != 0.0);
             against += usize::from(match r.by {
                 Answer::Agree => more < 0.0,
                 Answer::Disagree => more > 0.0,
@@ -528,8 +540,8 @@ fn check_sign(inputs: &Inputs) -> Result<(), Invalid> {
 }
 
 /// Over zero when the group at `at` stands out from the other groups more by
-/// agreeing than by disagreeing, under zero the other way. It is how the math
-/// chooses a representative comment's answer
+/// agreeing than by disagreeing, under zero the other way, and zero when
+/// neither. It is how the math chooses a representative comment's answer
 /// (`delphi/polismath/pca_kmeans_rep/repness.py`: `rat` less `rdt`, each
 /// `two_prop_test_vectorized`), so that the same votes give the same answer.
 fn agrees_more(groups: &[Votes], at: usize) -> f64 {

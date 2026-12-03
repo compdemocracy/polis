@@ -289,12 +289,20 @@ importance and the comments' moderation are read at one moment
 math's: `math` names that result (its environment and its tick, or null when
 they are not known).
 
+**The comments it does not hold.** `conversation.comments` says how many
+comments were `submitted`, how many of them were `moderated_out`, and how many
+are `waiting`: no moderator has looked at them, and participants are shown none
+until one does (0 where a comment is shown without that). With the comments in
+the document these are never more than were submitted, and can be fewer: a
+comment can be inactive or muted, or newer than the run.
+
 **What the inputs cannot hide.** They are refused when the groups have more
-votes than everyone, and, as a check on the sign, when the votes say the
-opposite of the math about most representative comments: the math read the
-votes by itself. That needs two groups and a representative comment. Nothing
-in the counts shows everyone's votes read later than the groups': the job that
-reads them has to test that it is one read.
+votes than everyone, when there are more comments than were submitted, and, as
+a check on the sign, when the votes say the opposite of the math about most
+representative comments: the math read the votes by itself. One whose votes say
+neither does not count. That needs two groups and a representative comment that
+counts. Nothing in the counts shows everyone's votes read later than the
+groups': the job that reads them has to test that it is one read.
 
 **The numbers.**
 
@@ -303,11 +311,11 @@ reads them has to test that it is one read.
 | `consensus` of a comment | Group-informed consensus: the mean over the groups of `(agree + 1) / (agree + disagree + 2)`, the number the report's topic pages show, bit for bit. 1 is all groups agree, 0 all groups disagree. |
 | `consensus_either_way` | The larger of that and the same number for disagreeing. |
 | `inclusion` | `agree` when `consensus` is 0.8 or more, `disagree` when the same number for disagreeing is (`consensus` 0.2 or less), both only with votes from at least 5% of every group; else `not_enough`, or `too_few_votes` when some group has too few. |
-| `same_side` | Every group leans the same way: in every group more agree than disagree, or in every group more disagree than agree. Only where this is true may a page or a text say "all groups agree" of a comment, or "all groups disagree". With three groups or more a comment can have enough consensus while one group is even or leans the other way. |
+| `same_side` | Every group leans the same way: in every group more agree than disagree, or in every group more disagree than agree. False with fewer than two groups: one group is not all of them. Only where this is true may a page or a text say "all groups agree" of a comment, or "all groups disagree". With three groups or more a comment can have enough consensus while one group is even or leans the other way. |
 | `distance` | How far apart the groups are on a comment: the highest group's share of agree less the lowest's. |
 | `sides` | What each group did with a comment at a 90% interval: `agrees`, `disagrees` or `nobody_agreed` (it disagrees, and nobody in it agreed). A group that is on no side is `too_few_votes` (three agrees and disagrees or fewer: it would be on no side were they all the same), `split` (40% to 60% of its agrees and disagrees are agrees) or `neither` (a lean its votes cannot say clearly). It is the stricter fact, and the text on how the groups differ goes by it: a group can lean with all the others and be on no side. |
 | `representative` of a group | The comments the math chose for it, and whether by agreeing or disagreeing. |
-| `apart` | The 40 comments the groups are furthest apart on, of those that are `not_enough` and where the groups are not all clearly agreeing or all clearly disagreeing. A united conversation has few, or none, and one with fewer than two groups has none. |
+| `apart` | The 40 comments the groups are furthest apart on, of those that are `not_enough` and that the groups are not together on. They are together when all clearly agree, when all clearly disagree, and when all lean the same way (`same_side`) with none of them clearly on a side: a comment few people voted on and nobody opposed, say. The list is by distance and no distance is too small for it, so in a united conversation it can end with comments the groups hardly differ on, such as one where a group is clearly on a side and the others lean the same way. One with fewer than two groups has none. |
 | `importance` | The share of votes that said important, plain. Null for everything when nobody in the conversation said it (fewer votes than the rule's `importance_least`, which is 1); `order` is then `consensus`. |
 | a topic's `consensus`, `consensus_either_way` | The means over its comments. |
 | a topic's `included` | Its comments with enough consensus, most important first, then by `consensus_either_way`, then by votes. A collective statement is written from the first ten. |
@@ -354,11 +362,14 @@ there are texts for the newest.
 **What a reader gets.** Comments can be held back after the document was stored
 (moderated out, say). `Report::for_reader` gives the same document without them:
 each one's words and votes, its id in every list, and every sentence that cites
-it. A paragraph with no sentence left goes, a text with none left is null, and a
-narrative can have no `lead`. The numbers, the topics and their order stay as
-they were stored, and `held_back` says how many comments were taken out (0 in a
-stored document). It is the last step, after the texts are in: such a form is
-not for `check`.
+it. A narrative's paragraph goes whole when one of its sentences does: its title
+cites nothing and can be about that comment, and the sentences after it can lean
+on it. A statement and what is said of each group keep their other sentences. A
+text with nothing left is null, and a narrative can have no `lead`. The numbers,
+the topics and their order stay as they were stored, so a topic's totals still
+count such a comment, and `held_back` says how many comments were taken out (0
+in a stored document). It is the last step, after the texts are in: such a form
+is not for `check`.
 
 **Checking one.** `Report::check` works every number out again from the stored
 document's own counts and rule and refuses a document that says otherwise.
@@ -377,7 +388,7 @@ document's own counts and rule and refuses a document that says otherwise.
   importance, how the groups differ, one narrative and one statement. How its
   texts were generated is placeholders.
 - `three-groups.reader.json`: the same as a reader gets it with comment 2 held
-  back. Its narrative has no lead.
+  back. Its narrative has no lead, and one of its two paragraphs.
 
 To write a document from a case file:
 `cargo run -p polis-contracts --example topic_report < case.json` (from

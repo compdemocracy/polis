@@ -105,9 +105,25 @@ pub struct Conversation {
     pub title: String,
     /// People with at least one vote in the conversation.
     pub participants: u32,
+    pub comments: CommentCounts,
     /// The first and the last vote, Unix milliseconds; null with no vote.
     pub first_vote_ms: Option<u64>,
     pub last_vote_ms: Option<u64>,
+}
+
+/// How many comments people wrote, and how many of them participants are not
+/// shown. The ones they are shown are the document's own ([`Report::comments`]).
+/// Together those can be fewer than were submitted: a comment can be inactive
+/// or muted, or newer than the run.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommentCounts {
+    /// All of the conversation, the owner's own included.
+    pub submitted: u32,
+    pub moderated_out: u32,
+    /// No moderator has looked at them, and participants are shown none until
+    /// one does. 0 where a comment is shown without that.
+    pub waiting: u32,
 }
 
 /// The rule the numbers were worked out with. It is in the document, so an
@@ -269,8 +285,10 @@ pub struct Report {
     pub groups: Vec<Group>,
     /// The comments the groups are furthest apart on, furthest first, at most
     /// [`Rule::apart_most`]: by [`Comment::distance`], of those whose
-    /// inclusion is `not_enough` and where the groups are not all clearly
-    /// agreeing or all clearly disagreeing. None with fewer than two groups.
+    /// inclusion is `not_enough`, and not one the groups are together on: all
+    /// clearly agreeing, all clearly disagreeing, or all leaning the same way
+    /// ([`Comment::same_side`]) with none of them clearly on a side. None with
+    /// fewer than two groups.
     pub apart: Vec<i32>,
     /// How the groups differ, in words. Absent until it is written.
     pub how_groups_differ: Option<GroupsText>,
@@ -462,10 +480,11 @@ pub struct Comment {
     pub inclusion: Inclusion,
     /// Whether every group leans the same way: in every group more agree than
     /// disagree, or in every group more disagree than agree. A group that is
-    /// even, or only passed, leans no way. Only where this is true may a text
-    /// or a page say "all groups agree" of a comment, or "all groups
-    /// disagree": with three groups or more a comment can have enough
-    /// consensus while one group is even or leans the other way.
+    /// even, or only passed, leans no way. False with fewer than two groups:
+    /// one group is not all of them. Only where this is true may a text or a
+    /// page say "all groups agree" of a comment, or "all groups disagree":
+    /// with three groups or more a comment can have enough consensus while one
+    /// group is even or leans the other way.
     pub same_side: bool,
     /// How far apart the groups are: the highest group's share of agree less
     /// the lowest's, the shares being those of `consensus`. Null with no
@@ -501,6 +520,11 @@ pub enum Side {
 }
 
 impl Side {
+    /// Whether the group is clearly on a side.
+    pub fn is_clear(self) -> bool {
+        matches!(self, Self::Agrees | Self::Disagrees | Self::NobodyAgreed)
+    }
+
     /// Whether a text may claim `claimed` of a group whose side is this one.
     /// A group in which nobody agreed also disagrees, and a split group is on
     /// neither side.
@@ -937,12 +961,15 @@ impl Report {
     /// The form a reader gets when comments of the stored document are held
     /// back now (moderated out since, say). The comment goes, with its words
     /// and its votes, and its id goes from every list. Every sentence that
-    /// cites it goes; a paragraph with no sentence left goes, and a text with
-    /// none left is null. [`Report::held_back`] counts the comments taken out.
+    /// cites it goes. A narrative's paragraph goes whole when one of its
+    /// sentences does: its title, which cites nothing, can be about that
+    /// comment, and the sentences after it can lean on it. A text with nothing
+    /// left is null. [`Report::held_back`] counts the comments taken out.
     ///
     /// Everything else stays as it was stored: the numbers, the topics and
     /// their order, and which document a text says it was written from. So the
-    /// totals still count the held back comments, a topic can have no comment
+    /// totals still count the held back comments, which
+    /// [`CommentCounts::moderated_out`] does not, a topic can have no comment
     /// left, and a narrative can have no lead.
     ///
     /// Once a comment is out, this form is not for [`Report::check`] or
@@ -970,10 +997,8 @@ impl Report {
             topic.included.retain(stays);
             if let Some(text) = &mut topic.narrative {
                 text.lead = text.lead.take().filter(|s| !s.cites(held_back));
-                for paragraph in &mut text.paragraphs {
-                    paragraph.sentences.retain(|s| !s.cites(held_back));
-                }
-                text.paragraphs.retain(|p| !p.sentences.is_empty());
+                text.paragraphs
+                    .retain(|p| !p.sentences.iter().any(|s| s.cites(held_back)));
                 if text.lead.is_none() && text.paragraphs.is_empty() {
                     topic.narrative = None;
                 }

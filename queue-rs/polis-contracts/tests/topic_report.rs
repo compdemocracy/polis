@@ -2,9 +2,9 @@
 //! conversation and on a small made-up one with three groups and texts.
 use polis_contracts::topic_report::{
     numbers::{consensus, consensus_either_way, distance, inclusion, same_side, side, work_out},
-    Answer, CommentInput, Conversation, GroupInput, GroupsText, Inclusion, Inputs, Made,
-    MathResult, Narrative, Order, Report, Representative, Rule, Run, Sentence, Side, Statement,
-    TextName, Texts, TopicInput, Votes,
+    Answer, CommentCounts, CommentInput, Conversation, GroupInput, GroupsText, Inclusion, Inputs,
+    Made, MathResult, Narrative, Order, Report, Representative, Rule, Run, Sentence, Side,
+    Statement, TextName, Texts, TopicInput, Votes,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -55,6 +55,10 @@ fn inputs(groups: usize, comments: Vec<CommentInput>, topics: Vec<TopicInput>) -
         conversation: Conversation {
             title: "t".into(),
             participants: 1000,
+            comments: CommentCounts {
+                submitted: comments.len() as u32,
+                ..CommentCounts::default()
+            },
             first_vote_ms: Some(1),
             last_vote_ms: Some(2),
         },
@@ -287,7 +291,9 @@ fn enough_consensus_is_not_always_every_group() {
         let flipped = groups.map(|v| votes(v.disagree, v.agree, v.pass));
         assert_eq!(same_side(&flipped), same);
     }
-    assert!(!same_side(&[]));
+    // One group is not all groups, nor is none.
+    assert!(same_side(&[most; 2]));
+    assert!(!same_side(&[most]) && !same_side(&[]));
 }
 
 #[test]
@@ -609,6 +615,15 @@ fn inputs_that_do_not_hold_together_are_refused() {
         ("more members than participants", |i| {
             i.conversation.participants = 99
         }),
+        ("more comments than were submitted", |i| {
+            i.conversation.comments.submitted = 1
+        }),
+        ("one moderated out that was not submitted", |i| {
+            i.conversation.comments.moderated_out = 1
+        }),
+        ("one waiting that was not submitted", |i| {
+            i.conversation.comments.waiting = 1
+        }),
         ("a math result of no environment", |i| {
             i.math = Some(MathResult {
                 env: " ".into(),
@@ -621,6 +636,15 @@ fn inputs_that_do_not_hold_together_are_refused() {
         change(&mut bad);
         assert!(work_out(&bad, &Rule::PRODUCT).is_err(), "{what}");
     }
+    // Fewer than were submitted is as it should be: one can be muted, say.
+    let mut more = good();
+    more.conversation.comments = CommentCounts {
+        submitted: 9,
+        moderated_out: 4,
+        waiting: 2,
+    };
+    let report = work_out(&more, &Rule::PRODUCT).unwrap();
+    assert_eq!(report.conversation.comments, more.conversation.comments);
     for bad in [
         Rule {
             consensus: 0.5,
@@ -698,6 +722,18 @@ fn votes_read_with_a_flipped_sign_are_refused() {
         let report = work_out(&inputs, &Rule::PRODUCT);
         assert_eq!(report.is_ok(), holds, "{against}");
     }
+    // Those whose votes say neither do not count, for or against: 2 and 3.
+    for neither in [2, 3] {
+        let votes = [votes(20, 20, 0), votes(7, 7, 1)];
+        inputs.comments[neither] = comment(neither as i32, 0, &votes);
+    }
+    for (against, holds) in [(0, true), (1, true), (2, false)] {
+        inputs.groups[0].representative = by(against);
+        let report = work_out(&inputs, &Rule::PRODUCT);
+        assert_eq!(report.is_ok(), holds, "{against} of two that count");
+    }
+    inputs.groups[0].representative = by(4).split_off(2);
+    work_out(&inputs, &Rule::PRODUCT).unwrap();
     // With one group there is nobody to stand out from.
     inputs.groups.truncate(1);
     inputs
@@ -1009,7 +1045,8 @@ fn a_reader_gets_the_stored_document_without_the_comments_held_back() {
     assert_eq!(two.held_back, 2);
     assert_eq!(back(&[2]).for_reader(&BTreeSet::from([2, 5])), two);
 
-    // 2 and 1 are the lead; 2, then 4 and 5, are the paragraph's sentences.
+    // The lead rests on 2 and 1; the first paragraph's sentences on 2, then on
+    // 4 and 5; the second paragraph on 6.
     let texts = |held_back: &[i32]| {
         let reader = back(held_back);
         let topic = reader.topics.into_iter().find(|t| t.id == "1_1").unwrap();
@@ -1018,33 +1055,50 @@ fn a_reader_gets_the_stored_document_without_the_comments_held_back() {
     let (narrative, statement, groups) = texts(&[1]);
     let narrative = narrative.unwrap();
     assert_eq!(narrative.lead, None);
-    assert_eq!(narrative.paragraphs[0].sentences.len(), 2);
+    let of = |of: &Report| {
+        let topic = of.topics.iter().find(|t| t.id == "1_1").unwrap();
+        topic.narrative.clone().unwrap()
+    };
+    let stored = of(&whole);
+    assert_eq!(
+        (
+            stored.paragraphs.len(),
+            stored.paragraphs[0].sentences.len()
+        ),
+        (2, 2)
+    );
+    assert_eq!(narrative.paragraphs, stored.paragraphs);
     let statement = statement.unwrap();
     assert_eq!(
         (statement.sentences.len(), statement.offered),
         (1, vec![2, 4, 5])
     );
     assert_eq!(groups, whole.how_groups_differ);
-    let (narrative, statement, _) = texts(&[2, 4]);
+    // A paragraph that loses one of its sentences goes whole, title and all,
+    // whichever it was. The lead and the other paragraph stay.
+    for lost in [4, 5] {
+        let left = of(&back(&[lost]));
+        assert_eq!(left.lead, stored.lead);
+        assert_eq!(left.paragraphs, stored.paragraphs[1..]);
+    }
+    let (narrative, statement, _) = texts(&[2]);
+    let narrative = narrative.unwrap();
+    assert_eq!(narrative.lead, None);
+    assert_eq!(narrative.paragraphs, stored.paragraphs[1..]);
+    // A statement keeps its other sentence.
+    assert_eq!(statement.unwrap().sentences.len(), 1);
+    // With no lead and no paragraph there is no narrative; with one there is.
+    let (narrative, statement, _) = texts(&[2, 6]);
     assert_eq!(narrative, None);
     assert_eq!(statement.unwrap().sentences.len(), 1);
-    let (narrative, statement, _) = texts(&[1, 4]);
-    assert_eq!(narrative.unwrap().paragraphs[0].sentences.len(), 1);
-    assert_eq!(statement, None);
+    let narrative = texts(&[4, 6]).0.unwrap();
+    assert!(narrative.lead.is_some() && narrative.paragraphs.is_empty());
+    assert_eq!(texts(&[1, 4]).1, None);
     // Group B's sentence rests on 3 and 5, Group A's on 3.
     let groups = texts(&[5]).2.unwrap();
     let sentences: Vec<usize> = groups.groups.iter().map(|g| g.sentences.len()).collect();
     assert_eq!((sentences, groups.offered), (vec![1, 0, 0], vec![3, 7]));
     assert_eq!(texts(&[3]).2, None);
-    // A paragraph that loses its sentences goes, and the lead can stay.
-    let mut only = whole.clone();
-    let at = only.topics.iter().position(|t| t.id == "1_1").unwrap();
-    let own = only.topics[at].narrative.as_mut().unwrap();
-    own.paragraphs[0].sentences.truncate(1);
-    own.lead = Some(sentence(&[1]));
-    let reader = only.for_reader(&BTreeSet::from([2]));
-    let left = reader.topics[at].narrative.as_ref().unwrap();
-    assert!(left.lead.is_some() && left.paragraphs.is_empty());
 }
 
 #[test]
@@ -1197,8 +1251,9 @@ fn small_groups_can_be_apart() {
     }
 }
 
-/// Where no group is on a side the comment is in, by its distance. Of two as
-/// far, the one with more votes, then the lower id. One group is not apart.
+/// Where no group is on a side the comment is in by its distance, unless they
+/// all lean the same way. Of two as far, the one with more votes, then the
+/// lower id. One group is not apart.
 #[test]
 fn which_comments_count_as_apart() {
     let even = votes(20, 20, 0);
@@ -1212,6 +1267,18 @@ fn which_comments_count_as_apart() {
             comment(5, 0, &[votes(22, 18, 1), votes(18, 22, 0)]),
             // Clear in one group and a lean in the other, enough consensus.
             comment(6, 0, &[votes(95, 2, 0), votes(9, 4, 0)]),
+            // Nobody is against it, or for it, and few say so.
+            comment(7, 0, &[votes(2, 0, 4), votes(1, 0, 4)]),
+            comment(8, 0, &[votes(0, 1, 4), votes(0, 2, 4)]),
+            // Both lean the same way, and their votes cannot say so clearly.
+            comment(9, 0, &[votes(24, 16, 0), votes(11, 10, 0)]),
+            // As much the same way, and clear in one group.
+            comment(10, 0, &[votes(9, 1, 0), votes(2, 0, 4)]),
+            comment(11, 0, &[votes(0, 2, 4), votes(1, 8, 0)]),
+            // Nobody is against it, and one group leans no way.
+            comment(12, 0, &[votes(2, 0, 4), votes(0, 0, 5)]),
+            // Nobody in the second group agreed, clearly.
+            comment(13, 0, &[votes(5, 8, 0), votes(0, 6, 0)]),
         ]
     };
     let report = numbers(2, comments(), vec![]);
@@ -1221,8 +1288,16 @@ fn which_comments_count_as_apart() {
     assert_eq!(sides(2), [Side::Disagrees, Side::NobodyAgreed]);
     assert_eq!(sides(6), [Side::Agrees, Side::Neither]);
     let not_enough = |id: usize| report.comments[id].inclusion == Inclusion::NotEnough;
-    assert!((0..6).all(not_enough) && !not_enough(6));
-    assert_eq!(report.apart, [5, 3, 4, 0]);
+    assert!((0..14).all(|id| not_enough(id) != (id == 6)));
+    let few = Side::TooFewVotes;
+    assert_eq!((sides(7), sides(8)), (vec![few; 2], vec![few; 2]));
+    assert_eq!(sides(9), [Side::Split, Side::Split]);
+    assert_eq!(
+        (sides(10), sides(11)),
+        (vec![Side::Agrees, few], vec![few, Side::Disagrees])
+    );
+    assert_eq!(sides(13), [Side::Neither, Side::NobodyAgreed]);
+    assert_eq!(report.apart, [13, 12, 5, 3, 4, 10, 11, 0]);
     let one = numbers(1, vec![comment(0, 0, &[even])], vec![]);
     assert_eq!(one.comments[0].inclusion, Inclusion::NotEnough);
     assert!(one.apart.is_empty());
