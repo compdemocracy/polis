@@ -1588,10 +1588,12 @@ Rust-only route: Node has no handler for this path, so a hand-back is its 404.
 The jobs store the numbers and each text by itself, and the route puts them
 together. Each stored document is checked whole and gets the texts that name it
 and hold; one that does not hold is left out and logged
-(`delphi_topic_report_left_out`, with ids and never words). The answer is always
-one document: the one with the largest share of its texts written, and of
-equals the newest. So readers keep the older report, whole, until as much of the
-newer one is written.
+(`delphi_topic_report_left_out`, with the conversation, the job and the
+document, and never words). The answer is always one document: the one with the
+largest share of its texts written, and of equals the newest. So readers keep the
+older report, whole, until as much of the newer one is written, and for good when
+one of its texts never is: `madeOfOlder` on `/health` counts the forms made of
+another document than the newest.
 
 Comments participants are not shown now (inactive, muted, moderated out, or not
 accepted under strict moderation: what `/api/v3/comments` leaves out) are taken
@@ -1612,13 +1614,16 @@ refuses without it) on its own read-only pool,
 `comments` and `conversations`, and the result store as the topic map's does):
 two connections, 50 ms to get one, 1 s a statement.
 
-The participation path shares nothing with it. A request takes one of four
-places before anything is read; with none free, no connection, or past its 3 s
+The participation path shares no connection and no place with it; it shares the
+CPU and the database server. A request takes one of four places before anything
+is read; with none free, no connection, or past its 3 s
 deadline it is 503 `polis_err_topic_report_busy` with `Retry-After: 1`. nginx
 lets 20 a second through, and 40 more at once, and answers the same itself over
 that. The connection goes back before anything is put together. One form is made
 at a time, off the runtime's threads, and the process then makes none for nine
-times as long as it took (at most 2 s); up to 64 forms and 16 MiB are kept.
+times as long as it took (at most 2 s); up to 64 forms and 16 MiB are kept, and a
+refusal as a form is. At most three requests make one or wait to, so one place is
+left for those whose form is kept.
 `slower_reads_cannot_occupy_next_statement_slots` holds this route's pool full
 beside the next comment. `delphiTopicReportServed`, `delphiTopicReportFallback`
 and `delphiTopicReport` are on `/health`.

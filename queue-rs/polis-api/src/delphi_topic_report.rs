@@ -37,8 +37,10 @@
 //! connection back before anything is put together. Putting a form together
 //! takes CPU the other routes need, so one is made at a time, off the
 //! runtime's threads, and after each the process makes none for
-//! [`REST`] times as long as it took. Forms are kept ([`FORMS_KEPT`]), so a
-//! form is made once until something it is made from changes.
+//! [`REST`] times as long as it took. What was made is kept ([`FORMS_KEPT`]),
+//! a refusal too, so it is made once until something it is made from changes.
+//! A place is left for what is already kept ([`MAX_MAKING`]). What the route
+//! does share with the other routes is the CPU and the database server.
 use crate::{
     http::{Outgoing, Request},
     route::{self, App, Res},
@@ -61,7 +63,7 @@ pub(crate) mod contract;
 pub(crate) mod document;
 pub use contract::PATH;
 use contract::{NoReport, Refused};
-use document::{GroupsText, Invalid, Narrative, Report, Statement, TextName, Texts};
+use document::{GroupsText, Invalid, Made, Narrative, Report, Statement, TextName, Texts};
 
 /// The env whose results are read: the one the topic map reads its named runs
 /// from, because a report is made from such a run.
@@ -81,12 +83,20 @@ pub const MAX_FORM_BYTES: usize = 1_572_864;
 /// Comments a conversation can show for a report of it to be served: the ids
 /// of those shown now are read.
 pub const MAX_SHOWN: usize = 25_000;
+/// Requests that are making a form or waiting to make one. Any other whose
+/// form is not kept is answered 503, so those whose form is kept have a place.
+pub const MAX_MAKING: usize = MAX_IN_FLIGHT - 1;
 /// After making a form the process makes none for this many times as long as
-/// it took, so over time at most a tenth of one CPU...
+/// it took: over time a tenth of one CPU, while a form takes 222 ms or less...
 pub const REST: u32 = 9;
-/// ...but never for longer than this, so that one form that a busy host made
-/// slowly does not close the route.
+/// ...because it never rests longer than this, so that one form a busy host
+/// made slowly does not close the route.
 pub const REST_MOST: Duration = Duration::from_secs(2);
+
+/// How long no form is made after one that took `took`.
+fn rest(took: Duration) -> Duration {
+    took.saturating_mul(REST).min(REST_MOST)
+}
 /// Forms a process keeps, least recently used out first: at most this many...
 pub const FORMS_KEPT: usize = 64;
 /// ...and at most this many bytes of them, the form and its gzip.
@@ -162,7 +172,13 @@ impl Stored {
 /// - the texts published for them: how the groups differ, each topic's
 ///   narrative and each topic's statement, newest first.
 ///
-/// Every row must name the job that published it, as the topic map's do.
+/// Every row must name the job that published it, as the topic map's do. A text
+/// that names none of the documents read is left out and counted, so it reads
+/// only the texts of those.
+///
+/// Every request calls it, also one whose form is kept. So when it reads the
+/// store, it should read the stored digests first, and the documents only when
+/// no form is kept for them.
 fn stored(
     _c: &mut postgres::Client,
     _env: &str,
@@ -171,7 +187,7 @@ fn stored(
 ) -> anyhow::Result<Stored> {
     #[cfg(test)]
     if let Some(stored) = lock(&_state.0.fixture).clone() {
-        return Ok(stored);
+        return Ok(stored());
     }
     Ok(Stored::default())
 }
@@ -191,6 +207,7 @@ fn shown(c: &mut postgres::Client, zid: i32) -> anyhow::Result<Vec<i32>> {
 
 /// What one request read.
 struct Read {
+    zid: i32,
     stored: Stored,
     shown: Vec<i32>,
 }
@@ -233,7 +250,7 @@ fn read(
     if shown.len() > MAX_SHOWN {
         return Ok(Found::TooLarge);
     }
-    Ok(Found::Read(Read { stored, shown }))
+    Ok(Found::Read(Read { zid, stored, shown }))
 }
 
 /// One document with its texts, before any comment is taken out.
@@ -244,21 +261,64 @@ pub(crate) struct Candidate {
     given: usize,
 }
 
-/// Something stored that is not in the answer, for the log. It names topics
-/// and comment ids and never a comment's or a text's words.
+/// Something stored that does not hold and so is not in the answer, for the
+/// log. It names jobs, topics and comment ids and never a comment's or a
+/// text's words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LeftOut {
     pub(crate) what: String,
+    /// The job that made the text, and the document it names.
+    pub(crate) job: Option<String>,
+    pub(crate) document: Option<String>,
     pub(crate) why: String,
 }
 
-/// The texts of `lists` that parse, each with the digest of the document it
-/// names. One that does not parse is left out.
-fn parse_texts<T: serde::de::DeserializeOwned>(
-    list: &[Vec<u8>],
-    what: &str,
-    left_out: &mut Vec<LeftOut>,
-) -> Vec<T> {
+impl LeftOut {
+    fn text(what: String, made: &Made, why: &str) -> Self {
+        Self {
+            what,
+            job: Some(made.job_id.clone()),
+            document: Some(made.numbers_sha256.clone()),
+            why: why.to_owned(),
+        }
+    }
+}
+
+/// A stored text of any kind.
+trait Text: serde::de::DeserializeOwned + Clone + PartialEq {
+    fn made(&self) -> &Made;
+    fn name(&self) -> String;
+}
+
+impl Text for GroupsText {
+    fn made(&self) -> &Made {
+        &self.made
+    }
+    fn name(&self) -> String {
+        "how the groups differ".into()
+    }
+}
+
+impl Text for Narrative {
+    fn made(&self) -> &Made {
+        &self.made
+    }
+    fn name(&self) -> String {
+        format!("narrative {}", self.topic)
+    }
+}
+
+impl Text for Statement {
+    fn made(&self) -> &Made {
+        &self.made
+    }
+    fn name(&self) -> String {
+        format!("statement {}", self.topic)
+    }
+}
+
+/// The texts of `list` that read as their type. One that does not is left out.
+fn parse_texts<T: Text>(list: &[Vec<u8>], what: &str, left_out: &mut Vec<LeftOut>) -> Vec<T> {
     list.iter()
         .filter_map(|bytes| match serde_json::from_slice(bytes) {
             Ok(text) => Some(text),
@@ -266,6 +326,8 @@ fn parse_texts<T: serde::de::DeserializeOwned>(
             Err(_) => {
                 left_out.push(LeftOut {
                     what: what.to_owned(),
+                    job: None,
+                    document: None,
                     why: "it does not read as its type".into(),
                 });
                 None
@@ -274,8 +336,78 @@ fn parse_texts<T: serde::de::DeserializeOwned>(
         .collect()
 }
 
+fn of<T: Text>(texts: &[T], sha: &str) -> Vec<T> {
+    texts
+        .iter()
+        .filter(|t| t.made().numbers_sha256 == sha)
+        .cloned()
+        .collect()
+}
+
+/// Which of `offered` (of one document, newest first) do not hold, when `holds`
+/// are the ones that are in it and `not_in` says why each other one is not, in
+/// the same order. One older than the text that is in its place is not in, and
+/// nothing is wrong with it.
+fn refused<T: Text>(offered: &[T], holds: &[&T], not_in: &[Invalid]) -> Vec<LeftOut> {
+    let mut not_in = not_in.iter();
+    let mut filled: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for text in offered {
+        let name = text.name();
+        if !filled.contains(&name) && holds.contains(&text) {
+            filled.insert(name);
+        } else if let Some(why) = not_in.next()
+            && !filled.contains(&name)
+        {
+            out.push(LeftOut::text(name, text.made(), &why.0));
+        }
+    }
+    out
+}
+
+/// The document with the texts of it that hold, and those that do not.
+fn with_texts(
+    report: &Report,
+    groups: &[GroupsText],
+    narratives: Vec<Narrative>,
+    statements: Vec<Statement>,
+) -> Result<(Report, Vec<LeftOut>), Invalid> {
+    let mut left_out = Vec::new();
+    let mut texts = Texts::default();
+    // There is one place for how the groups differ: the first that holds.
+    for text in groups {
+        let (_, not_in) = report.with_texts_that_hold(Texts {
+            how_groups_differ: Some(text.clone()),
+            ..Texts::default()
+        })?;
+        match not_in.first() {
+            None => {
+                texts.how_groups_differ = Some(text.clone());
+                break;
+            }
+            Some(not_in) => left_out.push(LeftOut::text(text.name(), &text.made, &not_in.why.0)),
+        }
+    }
+    texts.narratives = narratives.clone();
+    texts.statements = statements.clone();
+    let (report, not_in) = report.with_texts_that_hold(texts)?;
+    let why = |narrative: bool| -> Vec<Invalid> {
+        not_in
+            .iter()
+            .filter(|t| matches!(t.text, TextName::Narrative(_)) == narrative)
+            .map(|t| t.why.clone())
+            .collect()
+    };
+    let topics = &report.topics;
+    let holds: Vec<&Narrative> = topics.iter().filter_map(|t| t.narrative.as_ref()).collect();
+    left_out.extend(refused(&narratives, &holds, &why(true)));
+    let holds: Vec<&Statement> = topics.iter().filter_map(|t| t.statement.as_ref()).collect();
+    left_out.extend(refused(&statements, &holds, &why(false)));
+    Ok((report, left_out))
+}
+
 /// Each stored document that is whole, with the texts that name it and hold,
-/// newest first; and what was left out.
+/// newest first; and what does not hold.
 pub(crate) fn assemble(stored: &Stored) -> (Vec<Candidate>, Vec<LeftOut>) {
     let mut left_out = Vec::new();
     let groups: Vec<GroupsText> = parse_texts(
@@ -286,70 +418,44 @@ pub(crate) fn assemble(stored: &Stored) -> (Vec<Candidate>, Vec<LeftOut>) {
     let narratives: Vec<Narrative> = parse_texts(&stored.narratives, "a narrative", &mut left_out);
     let statements: Vec<Statement> = parse_texts(&stored.statements, "a statement", &mut left_out);
     let mut candidates = Vec::new();
+    let mut documents = BTreeSet::new();
     for (i, bytes) in stored.documents.iter().enumerate() {
+        let mut sha = None;
         let built = serde_json::from_slice::<Report>(bytes)
             .map_err(|_| Invalid("it does not read as a report".into()))
             .and_then(|report| {
+                let digest = sha.insert(report.numbers_sha256()?);
                 report.check()?;
-                let sha = report.numbers_sha256()?;
-                let of_it = |made: &document::Made| made.numbers_sha256 == sha;
-                // Of several for one place the first that holds is in; how the
-                // groups differ has one place, so the others are not offered.
-                let mut groups = groups.iter().filter(|t| of_it(&t.made)).cloned();
-                let mut texts = Texts {
-                    how_groups_differ: groups.next(),
-                    narratives: narratives
-                        .iter()
-                        .filter(|t| of_it(&t.made))
-                        .cloned()
-                        .collect(),
-                    statements: statements
-                        .iter()
-                        .filter(|t| of_it(&t.made))
-                        .cloned()
-                        .collect(),
-                };
-                let mut refused = Vec::new();
-                loop {
-                    let (report, not_held) = report.with_texts_that_hold(texts.clone())?;
-                    let next = not_held
-                        .iter()
-                        .any(|t| t.text == TextName::HowGroupsDiffer)
-                        .then(|| groups.next());
-                    match next {
-                        Some(Some(older)) => {
-                            refused.extend(
-                                not_held
-                                    .into_iter()
-                                    .filter(|t| t.text == TextName::HowGroupsDiffer),
-                            );
-                            texts.how_groups_differ = Some(older);
-                        }
-                        _ => {
-                            refused.extend(not_held);
-                            return Ok((report, refused));
-                        }
-                    }
-                }
+                with_texts(
+                    &report,
+                    &of(&groups, digest),
+                    of(&narratives, digest),
+                    of(&statements, digest),
+                )
             });
         match built {
             Ok((report, refused)) => {
-                left_out.extend(refused.into_iter().map(|t| LeftOut {
-                    what: match t.text {
-                        TextName::HowGroupsDiffer => "how the groups differ".into(),
-                        TextName::Narrative(topic) => format!("narrative {topic}"),
-                        TextName::Statement(topic) => format!("statement {topic}"),
-                    },
-                    why: t.why.0,
-                }));
+                left_out.extend(refused);
                 candidates.push(Candidate::of(report));
             }
             Err(why) => left_out.push(LeftOut {
                 what: format!("document {} of {}", i + 1, stored.documents.len()),
+                job: None,
+                document: sha.clone(),
                 why: why.0,
             }),
         }
+        documents.extend(sha);
     }
+    let mut unknown = |name: String, made: &Made| {
+        if !documents.contains(&made.numbers_sha256) {
+            let why = "the document it was written from is not among those stored";
+            left_out.push(LeftOut::text(name, made, why));
+        }
+    };
+    groups.iter().for_each(|t| unknown(t.name(), &t.made));
+    narratives.iter().for_each(|t| unknown(t.name(), &t.made));
+    statements.iter().for_each(|t| unknown(t.name(), &t.made));
     (candidates, left_out)
 }
 
@@ -373,36 +479,40 @@ impl Candidate {
 
 /// Which document is served, of candidates newest first: the one with the
 /// largest share of its texts written, and of equals the newest.
-pub(crate) fn choose(candidates: Vec<Candidate>) -> Option<Report> {
-    let mut best: Option<Candidate> = None;
-    for c in candidates {
+pub(crate) fn choose(candidates: &[Candidate]) -> Option<usize> {
+    let mut best: Option<(usize, &Candidate)> = None;
+    for (i, c) in candidates.iter().enumerate() {
         // written / given, compared across; a document given no text is 0.
-        let more = best
-            .as_ref()
-            .is_none_or(|b| c.written * b.given.max(1) > b.written * c.given.max(1));
-        if more {
-            best = Some(c);
+        if best.is_none_or(|(_, b)| c.written * b.given.max(1) > b.written * c.given.max(1)) {
+            best = Some((i, c));
         }
     }
-    best.map(|c| c.report)
+    best.map(|(i, _)| i)
 }
 
-/// A form ready to send, kept.
-struct Form {
-    /// What it was made from: [`Stored::digest`], the document's comments, and
-    /// those of them that were not shown.
-    stored: [u8; 32],
-    comments: Vec<i32>,
-    held_back: BTreeSet<i32>,
+/// The bytes of a form, ready to send.
+struct Body {
     plain: Vec<u8>,
     gzip: Vec<u8>,
     /// The SHA-256 of `plain`. It says nothing `plain` does not.
     tag: String,
 }
 
+/// What was made, kept: a form, or why there is none.
+struct Form {
+    /// What it was made from: [`Stored::digest`], the document's comments, and
+    /// those of them that were not shown. Without a document, no comments.
+    stored: [u8; 32],
+    comments: Vec<i32>,
+    held_back: BTreeSet<i32>,
+    body: Result<Body, Refused>,
+}
+
 impl Form {
     fn bytes(&self) -> usize {
-        self.plain.len() + self.gzip.len()
+        self.body
+            .as_ref()
+            .map_or(0, |b| b.plain.len() + b.gzip.len())
     }
 }
 
@@ -414,36 +524,48 @@ fn not_shown(comments: &[i32], shown: &[i32]) -> BTreeSet<i32> {
         .collect()
 }
 
+fn body(report: &Report, held_back: &BTreeSet<i32>) -> Result<Body, Refused> {
+    let plain =
+        serde_json::to_vec(&report.for_reader(held_back)).map_err(|_| Refused::Unreadable)?;
+    if plain.len() > MAX_FORM_BYTES {
+        return Err(Refused::TooLarge);
+    }
+    let gzip = crate::compress::node_stream(&plain, true)
+        .map_err(|_| Refused::Unreadable)?
+        .concat();
+    let tag = Sha256::digest(&plain)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Body { plain, gzip, tag })
+}
+
+/// What [`make`] says of its work.
+struct Making {
+    left_out: Vec<LeftOut>,
+    /// Whether a newer document than the one chosen is whole.
+    older: bool,
+}
+
 /// The form of what was read, made from nothing but that.
-fn make(read: &Read, stored: [u8; 32]) -> (Result<Form, Refused>, Vec<LeftOut>) {
+fn make(read: &Read, stored: [u8; 32]) -> (Form, Making) {
     let (candidates, left_out) = assemble(&read.stored);
-    let form = choose(candidates)
-        .ok_or(Refused::Unreadable)
-        .and_then(|report| {
-            let comments: Vec<i32> = report.comments.iter().map(|c| c.id).collect();
-            let held_back = not_shown(&comments, &read.shown);
-            let plain = serde_json::to_vec(&report.for_reader(&held_back))
-                .map_err(|_| Refused::Unreadable)?;
-            if plain.len() > MAX_FORM_BYTES {
-                return Err(Refused::TooLarge);
-            }
-            let gzip = crate::compress::node_stream(&plain, true)
-                .map_err(|_| Refused::Unreadable)?
-                .concat();
-            let tag = Sha256::digest(&plain)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            Ok(Form {
-                stored,
-                comments,
-                held_back,
-                plain,
-                gzip,
-                tag,
-            })
-        });
-    (form, left_out)
+    let chosen = choose(&candidates);
+    let report = chosen.and_then(|i| candidates.get(i)).map(|c| &c.report);
+    let comments: Vec<i32> = report
+        .map(|r| r.comments.iter().map(|c| c.id).collect())
+        .unwrap_or_default();
+    let held_back = not_shown(&comments, &read.shown);
+    let form = Form {
+        stored,
+        body: report
+            .ok_or(Refused::Unreadable)
+            .and_then(|report| body(report, &held_back)),
+        comments,
+        held_back,
+    };
+    let older = chosen.is_some_and(|i| i > 0);
+    (form, Making { left_out, older })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -456,14 +578,17 @@ struct Inner {
     sent: AtomicU64,
     not_modified: AtomicU64,
     made: AtomicU64,
+    made_of_older: AtomicU64,
     left_out: AtomicU64,
+    /// [`MAX_MAKING`].
+    making: Arc<Semaphore>,
     /// Held while a form is made. When the next may be.
     maker: Arc<tokio::sync::Mutex<Option<Instant>>>,
     /// Least recently used first.
     forms: Mutex<VecDeque<Arc<Form>>>,
     /// What a test says is stored.
     #[cfg(test)]
-    fixture: Mutex<Option<Stored>>,
+    fixture: Mutex<Option<Arc<dyn Fn() -> Stored + Send + Sync>>>,
 }
 
 /// The route's places, kept forms and counters. Nothing else takes them.
@@ -478,7 +603,9 @@ impl Default for State {
             sent: AtomicU64::new(0),
             not_modified: AtomicU64::new(0),
             made: AtomicU64::new(0),
+            made_of_older: AtomicU64::new(0),
             left_out: AtomicU64::new(0),
+            making: Arc::new(Semaphore::new(MAX_MAKING)),
             maker: Arc::default(),
             forms: Mutex::default(),
             #[cfg(test)]
@@ -528,6 +655,8 @@ impl State {
             ("sent", &self.0.sent),
             ("notModified", &self.0.not_modified),
             ("made", &self.0.made),
+            // Forms made of another document than the newest whole one.
+            ("madeOfOlder", &self.0.made_of_older),
             ("leftOut", &self.0.left_out),
         ] {
             body.set(
@@ -558,6 +687,9 @@ impl State {
         if let Some(form) = self.kept(&stored, &read.shown) {
             return Ok(form);
         }
+        let Ok(making) = self.0.making.clone().try_acquire_owned() else {
+            return Err(Refused::Busy);
+        };
         let mut maker = self.0.maker.clone().lock_owned().await;
         // Another request may have made it meanwhile.
         if let Some(form) = self.kept(&stored, &read.shown) {
@@ -568,30 +700,35 @@ impl State {
         }
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _place = place;
+            let _held = (place, making);
             let started = Instant::now();
-            let (form, left_out) = make(&read, stored);
-            state.0.made.fetch_add(1, Ordering::Relaxed);
-            for text in &left_out {
-                state.0.left_out.fetch_add(1, Ordering::Relaxed);
+            let (form, making) = make(&read, stored);
+            let count = |counter: &AtomicU64| counter.fetch_add(1, Ordering::Relaxed);
+            count(&state.0.made);
+            if making.older {
+                count(&state.0.made_of_older);
+            }
+            for text in &making.left_out {
+                count(&state.0.left_out);
                 eprintln!(
                     "{}",
                     serde_json::json!({
                         "event": "delphi_topic_report_left_out",
+                        "zid": read.zid,
                         "what": text.what,
+                        "job_id": text.job,
+                        "document": text.document,
                         "why": text.why,
                     })
                 );
             }
-            let form = form.map(Arc::new);
-            if let Ok(form) = &form {
-                state.keep(form.clone());
-            }
-            *maker = Some(Instant::now() + (started.elapsed() * REST).min(REST_MOST));
+            let form = Arc::new(form);
+            state.keep(form.clone());
+            *maker = Some(Instant::now() + rest(started.elapsed()));
             form
         })
         .await
-        .map_err(|_| Refused::Busy)?
+        .map_err(|_| Refused::Busy)
     }
 }
 
@@ -653,11 +790,15 @@ pub async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
             Err(_) => route::bad_gateway(),
         },
         Ok(Answer::Form(form)) => {
+            let body = match &form.body {
+                Ok(body) => body,
+                Err(refused) => return refuse(state, req, res, refused.clone()),
+            };
             let gzip = route::negotiate_gzip(req);
             let held = crate::delphi_topic_map::client_tags(req)
                 .iter()
-                .any(|tag| tag == "*" || *tag == form.tag);
-            let body = if held {
+                .any(|tag| tag == "*" || *tag == body.tag);
+            let bytes = if held {
                 state.0.not_modified.fetch_add(1, Ordering::Relaxed);
                 None
             } else {
@@ -665,12 +806,13 @@ pub async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
                 // The places bound the bytes still on their way to clients.
                 crate::http::hold_until_written(place);
                 Some(if gzip {
-                    form.gzip.clone()
+                    body.gzip.clone()
                 } else {
-                    form.plain.clone()
+                    body.plain.clone()
                 })
             };
-            route::stored_json(req, res, body, gzip, &format!("W/\"{}\"", form.tag), false)
+            let etag = format!("W/\"{}\"", body.tag);
+            route::stored_json(req, res, bytes, gzip, &etag, false)
         }
     }
 }

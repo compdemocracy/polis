@@ -75,8 +75,9 @@ fn with_older(newer: &Stored, older: &Stored) -> Stored {
 }
 
 fn served(stored: &Stored) -> (Option<Report>, Vec<LeftOut>) {
-    let (candidates, left_out) = assemble(stored);
-    (choose(candidates), left_out)
+    let (mut candidates, left_out) = assemble(stored);
+    let chosen = choose(&candidates).map(|i| candidates.swap_remove(i).report);
+    (chosen, left_out)
 }
 
 #[test]
@@ -98,9 +99,9 @@ fn a_comment_not_shown_now_takes_its_sentences_with_it() {
     let form = |shown: Vec<i32>| {
         let stored = take_apart(&report);
         let digest = stored.digest();
-        let (form, left_out) = make(&Read { stored, shown }, digest);
-        assert_eq!(left_out, []);
-        form.unwrap()
+        let (form, making) = make(&read_of(stored, &shown), digest);
+        assert_eq!(making.left_out, []);
+        form.body.unwrap()
     };
     // Comments newer than the report change nothing of it.
     let whole = form(all.iter().copied().chain([1000, 1001]).collect());
@@ -159,22 +160,14 @@ fn a_newer_document_is_served_when_as_much_of_it_is_written() {
 /// report that is given fewer is served once they are written.
 #[test]
 fn a_newer_document_with_fewer_texts_to_write_is_served_when_they_are() {
-    let candidate = |written, given, at| {
-        let mut report = report();
-        report.read_at_ms = at;
-        Candidate {
-            report,
-            written,
-            given,
-        }
+    let candidate = |written, given| Candidate {
+        report: report(),
+        written,
+        given,
     };
     let chosen = |list: &[(usize, usize)]| {
-        let list = list
-            .iter()
-            .enumerate()
-            .map(|(i, (w, g))| candidate(*w, *g, i as u64))
-            .collect();
-        choose(list).map(|r| r.read_at_ms)
+        let list: Vec<Candidate> = list.iter().map(|(w, g)| candidate(*w, *g)).collect();
+        choose(&list)
     };
     assert_eq!(chosen(&[(3, 3), (11, 11)]), Some(0));
     assert_eq!(chosen(&[(2, 3), (11, 11)]), Some(1));
@@ -209,12 +202,62 @@ fn a_text_that_does_not_hold_is_left_out_and_the_others_stay() {
         what,
         ["a statement", "how the groups differ", "narrative 9_9"]
     );
+    // Each says which job made it and which document it names.
+    let sha = report.numbers_sha256().unwrap();
+    for text in &left_out[1..] {
+        assert_eq!(text.document.as_ref(), Some(&sha));
+        assert!(text.job.is_some());
+    }
+    assert_eq!(
+        what,
+        ["a statement", "how the groups differ", "narrative 9_9"]
+    );
     assert!(!format!("{left_out:?}").contains("secret"));
     // With no other text on the groups there is none, and the rest stays.
     stored.how_groups_differ.truncate(1);
     let mut without = report;
     without.how_groups_differ = None;
     assert_eq!(served(&stored).0, Some(without));
+}
+
+/// What is stored and not in the answer is left out of the log when nothing is
+/// wrong with it, and in it when something is.
+#[test]
+fn only_what_does_not_hold_is_said_to_be_left_out() {
+    let report = report();
+    let good = take_apart(&report);
+    // An older text in every place, which would hold: not a word.
+    let mut older = report.clone();
+    for topic in &mut older.topics {
+        if let Some(t) = &mut topic.narrative {
+            t.made.job_id = "older".into();
+        }
+        if let Some(t) = &mut topic.statement {
+            t.made.job_id = "older".into();
+        }
+    }
+    older.how_groups_differ.as_mut().unwrap().made.job_id = "older".into();
+    let mut twice = with_older(&good, &take_apart(&older));
+    twice.documents.truncate(1);
+    assert_eq!(served(&twice), (Some(report.clone()), vec![]));
+    // Of three for one place, the newest wrong: that one, and only it.
+    let mut wrong = report
+        .topics
+        .iter()
+        .find_map(|t| t.narrative.clone())
+        .unwrap();
+    wrong.made.job_id = "wrong".into();
+    wrong.paragraphs.clear();
+    twice.narratives.insert(0, json(&wrong));
+    let (chosen, left_out) = served(&twice);
+    assert_eq!(chosen, Some(report.clone()));
+    let jobs: Vec<_> = left_out.iter().map(|t| t.job.as_deref()).collect();
+    assert_eq!(jobs, [Some("wrong")]);
+    // Texts of a document that is not stored: each of them.
+    let mut lost = good.clone();
+    lost.documents = vec![json(&later(&report))];
+    let texts = lost.how_groups_differ.len() + lost.narratives.len() + lost.statements.len();
+    assert_eq!(served(&lost).1.len(), texts);
 }
 
 #[test]
@@ -238,20 +281,14 @@ fn a_document_that_is_not_whole_is_never_served() {
         assert_eq!(left_out[0].what, "document 1 of 2");
         stored.documents = vec![bytes];
         let digest = stored.digest();
-        let (form, _) = make(
-            &Read {
-                stored,
-                shown: vec![],
-            },
-            digest,
-        );
-        assert_eq!(form.err(), Some(Refused::Unreadable));
+        let (form, _) = make(&read_of(stored, &[]), digest);
+        assert_eq!(form.body.err(), Some(Refused::Unreadable));
     }
 }
 
-impl std::fmt::Debug for Form {
+impl std::fmt::Debug for Body {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Form({})", self.tag)
+        write!(f, "Body({})", self.tag)
     }
 }
 
@@ -265,6 +302,7 @@ fn the_env_is_a_shadows() {
 
 fn read_of(stored: Stored, shown: &[i32]) -> Read {
     Read {
+        zid: 7,
         stored,
         shown: shown.to_vec(),
     }
@@ -329,6 +367,75 @@ async fn the_process_rests_after_making_a_form() {
 }
 
 #[test]
+fn the_rest_after_a_form_is_bounded() {
+    let ms = Duration::from_millis;
+    assert_eq!(rest(ms(10)), ms(90));
+    assert_eq!(rest(ms(222)), ms(1998));
+    assert_eq!(rest(ms(5000)), REST_MOST);
+}
+
+/// A stored report that is refused is refused again without being made again.
+#[tokio::test]
+async fn a_refusal_is_kept_as_a_form_is() {
+    let state = State::default();
+    let place = state.admit().unwrap();
+    let mut inputs = report().inputs().unwrap();
+    inputs.comments[0].text = "x".repeat(MAX_FORM_BYTES);
+    let long = document::numbers::work_out(&inputs, &report().rule).unwrap();
+    let broken = Stored {
+        documents: vec![b"{}".to_vec()],
+        ..Stored::default()
+    };
+    for (made, (stored, refused)) in [
+        (take_apart(&long), Refused::TooLarge),
+        (broken, Refused::Unreadable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let all: Vec<i32> = long.comments.iter().map(|c| c.id).collect();
+        for shown in [&all[..], &all[..], &[&all[..], &[1000]].concat()] {
+            let form = state.form(read_of(stored.clone(), shown), place.clone());
+            assert_eq!(form.await.unwrap().body.as_ref().err(), Some(&refused));
+        }
+        assert_eq!(state.0.made.load(Ordering::Relaxed) as usize, made + 1);
+    }
+}
+
+/// Requests that wait to make a form leave a place for the forms that are kept.
+#[tokio::test]
+async fn a_kept_form_is_answered_while_others_wait_to_be_made() {
+    let state = State::default();
+    let place = state.admit().unwrap();
+    let stored = take_apart(&report());
+    let all: Vec<i32> = report().comments.iter().map(|c| c.id).collect();
+    state
+        .form(read_of(stored.clone(), &all), place.clone())
+        .await
+        .unwrap();
+    let maker = state.0.maker.clone().lock_owned().await;
+    let waiting: Vec<_> = (0..MAX_MAKING)
+        .map(|n| {
+            let (state, place) = (state.clone(), place.clone());
+            let read = read_of(stored.clone(), &all[n + 1..]);
+            tokio::spawn(async move { state.form(read, place).await.is_ok() })
+        })
+        .collect();
+    while state.0.making.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let one_more = state.form(read_of(stored.clone(), &all[5..]), place.clone());
+    assert_eq!(one_more.await.err(), Some(Refused::Busy));
+    let kept = state.form(read_of(stored, &all), place).await;
+    assert!(kept.is_ok());
+    drop(maker);
+    for waited in waiting {
+        assert!(waited.await.unwrap());
+    }
+    assert_eq!(state.0.making.available_permits(), MAX_MAKING);
+}
+
+#[test]
 fn the_forms_kept_are_bounded_and_the_least_used_goes_first() {
     let state = State::default();
     let form = |n: u8, bytes| {
@@ -336,9 +443,11 @@ fn the_forms_kept_are_bounded_and_the_least_used_goes_first() {
             stored: [n; 32],
             comments: vec![],
             held_back: BTreeSet::new(),
-            plain: vec![0; bytes],
-            gzip: vec![],
-            tag: String::new(),
+            body: Ok(Body {
+                plain: vec![0; bytes],
+                gzip: vec![],
+                tag: String::new(),
+            }),
         })
     };
     for n in 0..FORMS_KEPT as u8 {
@@ -436,6 +545,10 @@ mod database {
         route::handle(app.clone(), request("GET", target, headers)).await
     }
 
+    fn stores(app: &App, stored: Stored) {
+        *lock(&app.delphi_topic_report.0.fixture) = Some(Arc::new(move || stored.clone()));
+    }
+
     fn served(out: &Outgoing) -> Report {
         assert_eq!(out.status, 200, "{}", String::from_utf8_lossy(&bytes(out)));
         serde_json::from_slice(&bytes(out)).unwrap()
@@ -456,7 +569,7 @@ mod database {
             String::from_utf8(bytes(&out)).unwrap(),
             r#"{"status":"success","message":"No topic report is stored for this conversation","report_id":"r1","reason":"not_stored"}"#
         );
-        *lock(&app.delphi_topic_report.0.fixture) = Some(take_apart(&report()));
+        stores(&app, take_apart(&report()));
         let out = ask(&app, TARGET, &[]).await;
         assert_eq!(served(&out), report());
         assert_eq!(
@@ -546,8 +659,28 @@ mod database {
         // Too much stored is refused, and nothing is cut short.
         let mut much = take_apart(&report());
         much.narratives.push(vec![b' '; MAX_STORED_BYTES]);
-        *lock(&app.delphi_topic_report.0.fixture) = Some(much);
+        stores(&app, much);
         assert_eq!(ask(&app, TARGET, &[]).await.status, 422);
+        let mut many = take_apart(&report());
+        many.documents = vec![many.documents[0].clone(); MAX_DOCUMENTS + 1];
+        stores(&app, many);
+        assert_eq!(ask(&app, TARGET, &[]).await.status, 422);
+        // A comment moderated out while the report is being read is out of it.
+        let config = db.config.clone();
+        *lock(&app.delphi_topic_report.0.fixture) = Some(Arc::new(move || {
+            let mut c = config.connect(postgres::NoTls).unwrap();
+            c.batch_execute("UPDATE conversations SET strict_moderation=false; UPDATE comments SET mod=-1 WHERE tid=2")
+                .unwrap();
+            take_apart(&report())
+        }));
+        let config = db.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = config.connect(postgres::NoTls).unwrap();
+            c.batch_execute("UPDATE comments SET mod=1").unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(served(&ask(&app, TARGET, &[]).await), reader);
         tokio::task::spawn_blocking(move || drop((app, db)))
             .await
             .unwrap();
@@ -559,7 +692,7 @@ mod database {
             .await
             .unwrap();
         let app = app(&db);
-        *lock(&app.delphi_topic_report.0.fixture) = Some(take_apart(&report()));
+        stores(&app, take_apart(&report()));
         let state = &app.delphi_topic_report;
         let held: Vec<Place> = (0..MAX_IN_FLIGHT).map(|_| state.admit().unwrap()).collect();
         let before = app
@@ -580,6 +713,15 @@ mod database {
         assert_eq!(before, after);
         drop(held);
         assert_eq!(served(&ask(&app, TARGET, &[]).await), report());
+        // A request that waits too long is answered, and lets its place go.
+        let maker = state.0.maker.clone().lock_owned().await;
+        stores(&app, take_apart(&later(&report())));
+        let asked = Instant::now();
+        assert_eq!(ask(&app, TARGET, &[]).await.status, 503);
+        assert!(asked.elapsed() >= DEADLINE);
+        assert_eq!(state.0.places.available_permits(), MAX_IN_FLIGHT);
+        assert_eq!(state.0.making.available_permits(), MAX_MAKING);
+        drop(maker);
         // A login that may not read what it needs is a 500 that names nothing.
         let config = db.config.clone();
         tokio::task::spawn_blocking(move || {
