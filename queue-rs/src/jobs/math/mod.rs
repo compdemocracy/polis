@@ -24,8 +24,22 @@
 //! connections, each statement bounded by statement and lock timeouts (the
 //! math connection's for its whole session), no transaction held across a
 //! step; a connection the server ended is replaced, never a reason to stop.
+//!
+//! After each representativeness job that succeeded, the update's results are
+//! compared with the Python engine's document and one line is logged
+//! (`observe`): reads only, whenever the worker runs, and nothing that goes
+//! wrong in it reaches the job, its chain or the loop.
+//!
+//! The loop (`run_program`) is shared by the programs that run math jobs: a
+//! `Program` says which steps it runs, how it admits, and what it does on the
+//! worker's connection once a job has committed. `polis-jobs` runs `Built`
+//! (the PCA, k-means and representativeness steps and their admission,
+//! through `run`); the routing weights job runs the same loop in a program
+//! of its own crate (`polis-math-routing`), which `polis-jobs` cannot
+//! contain because that crate depends on this one.
 pub mod admission;
 pub mod due;
+pub mod observe;
 pub mod steps;
 pub mod store;
 
@@ -176,9 +190,10 @@ impl Steps {
         self
     }
 
-    /// The steps built into this binary: the PCA, k-means and
-    /// representativeness steps (`steps::built`). A worker given a kind
-    /// with no step (routing weights, today) refuses to start.
+    /// The steps built into `polis-jobs`: the PCA, k-means and
+    /// representativeness steps (`steps::built`). A worker given a kind with
+    /// no step refuses to start: routing weights here, whose step is in its
+    /// own program.
     pub fn built() -> Self {
         steps::built()
     }
@@ -234,7 +249,8 @@ fn connect_math(connector: &Connector) -> Result<postgres::Client> {
     Ok(db)
 }
 
-fn line(message: &str) {
+/// One line of the math worker's log, on standard error.
+pub fn line(message: &str) {
     readiness::emit(&format!("polis_jobs math {message}"));
 }
 
@@ -274,6 +290,19 @@ pub enum Outcome {
     Failed { code: String, state: String },
 }
 
+/// What a program runs once a job's finishing transaction has committed as
+/// succeeded (the result row and the queue's success are then readable by
+/// every session), and only then: never for a failed, fenced or refused
+/// attempt. It is given the worker's own connection, outside any transaction,
+/// with the session's statement and lock timeouts, and the job that finished
+/// (its environment, conversation, kind and chain key). One statement on it
+/// is its own autocommit transaction, as a `NOTIFY` sent after the commit
+/// must be. The job has ended: nothing it does, a panic included, changes the
+/// job's outcome, its chain or the loop. It may be skipped (a connection that
+/// cannot be had, a process that stopped in between), so whatever it sends
+/// can only be a hint to read what is stored.
+pub type AfterCommit = Box<dyn FnMut(&mut postgres::Client, &JobContext) + Send>;
+
 /// A running math worker: its configuration, its two connections (the queue
 /// calls through `Rpc`, the math tables on `db`), its owner id and steps.
 pub struct Worker {
@@ -288,6 +317,9 @@ pub struct Worker {
     reaper: Reaper,
     /// Steps left running past their maximum by this process.
     abandoned_steps: usize,
+    /// Where the comparison's lines go: standard error, as every line does.
+    observations: Box<dyn FnMut(&str) + Send>,
+    after_commit: Option<AfterCommit>,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -348,6 +380,8 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
         abandoned_steps: 0,
+        observations: Box::new(readiness::emit),
+        after_commit: None,
         cfg: cfg.clone(),
     })
 }
@@ -366,11 +400,22 @@ impl Worker {
         self.abandoned_steps
     }
 
+    /// Sends the comparison's lines (`observe`) to `to` in place of standard
+    /// error, for the tests that read them.
+    pub fn observations_to(&mut self, to: Box<dyn FnMut(&str) + Send>) {
+        self.observations = to;
+    }
+
+    /// Sets what runs after each job's committed success (`AfterCommit`).
+    pub fn after_commit(&mut self, hook: AfterCommit) {
+        self.after_commit = Some(hook);
+    }
+
     /// The worker's own connection to the math tables. A connection the
     /// server ended (an idle or idle-in-transaction timeout, a restart, a
     /// failover) is found by a round trip before use and replaced, so it
     /// costs no attempt and never stops the worker.
-    fn db(&mut self) -> Result<&mut postgres::Client> {
+    pub fn db(&mut self) -> Result<&mut postgres::Client> {
         if self.db.is_closed() || self.db.is_valid(Duration::from_secs(5)).is_err() {
             self.db = connect_math(&self.connector)?;
         }
@@ -591,7 +636,40 @@ impl Worker {
                 return self.fail(lease, Some(&ctx), &failure);
             }
         };
+        if outcome == Outcome::Succeeded {
+            if ctx.kind == MathKind::Repness {
+                self.observe(&ctx);
+            }
+            self.committed(&ctx);
+        }
         Ok(outcome)
+    }
+
+    /// The program's own work after a committed success, if it has any.
+    fn committed(&mut self, ctx: &JobContext) {
+        let Some(mut hook) = self.after_commit.take() else {
+            return;
+        };
+        let ran = self.db().map(|db| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(db, ctx))).is_ok()
+        });
+        match ran {
+            Ok(true) => {}
+            Ok(false) => line(&format!("job {} after its commit: panicked", ctx.job_id)),
+            Err(e) => line(&format!(
+                "job {} after its commit: no connection: {e}",
+                ctx.job_id
+            )),
+        }
+        self.after_commit = Some(hook);
+    }
+
+    /// The comparison of the update a representativeness job just finished
+    /// with Python's document, and its one line (`observe`). The job has
+    /// committed: nothing here changes its outcome.
+    fn observe(&mut self, ctx: &JobContext) {
+        let line = observe::observation(self.db().ok(), ctx);
+        (self.observations)(&line);
     }
 
     /// A step's reads on the worker's connection; a connection that cannot
@@ -848,10 +926,90 @@ pub const EXIT_CONTRACT: i32 = 3;
 /// supervisor starts a fresh worker.
 pub const EXIT_STEP_ABANDONED: i32 = 4;
 
-/// Runs the math mode until SIGTERM or SIGINT; returns the exit code.
-/// `steps` builds the worker's steps (again after a start that could not
-/// reach the database).
+/// What one program runs on the worker's loop.
+pub trait Program {
+    /// Its steps, one per kind it runs (built again after a start that could
+    /// not reach the database). A configured kind without one is refused.
+    fn steps(&self) -> Steps;
+    /// Reads the settings of its admission, once, after the worker started;
+    /// an error ends the process as a refused configuration.
+    fn configure(&mut self, cfg: &Config) -> Result<()>;
+    /// One admission pass, run before every claim: so a chain whose job has
+    /// just finished is looked at again before the loop sleeps.
+    fn admit(&mut self, worker: &mut Worker) -> Result<()>;
+    /// What runs after each job's committed success, if anything.
+    fn after_commit(&mut self) -> Option<AfterCommit> {
+        None
+    }
+}
+
+/// `polis-jobs`' program: the steps given, admitted by `admission::pass` for
+/// the listed conversations.
+struct Built {
+    steps: fn() -> Steps,
+    settings: Option<due::MathSettings>,
+}
+
+impl Program for Built {
+    fn steps(&self) -> Steps {
+        (self.steps)()
+    }
+
+    /// The listed conversations and the served math label: an unset or
+    /// empty list admits nothing.
+    fn configure(&mut self, cfg: &Config) -> Result<()> {
+        let settings = due::MathSettings::from_env(&cfg.env, |k| std::env::var(k).ok())?;
+        line(&format!(
+            "admitting {} listed conversation(s) under label {:?}",
+            settings.conversations.len(),
+            settings.math_env
+        ));
+        self.settings = Some(settings);
+        Ok(())
+    }
+
+    fn admit(&mut self, worker: &mut Worker) -> Result<()> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| anyhow!("math_settings_missing"))?;
+        let report = worker.admit(settings)?;
+        for a in report.admitted() {
+            line(&format!(
+                "admitted {} job {} for conversation {} tick {}",
+                a.kind.name(),
+                a.job_id,
+                a.zid,
+                a.math_tick
+            ));
+        }
+        for (kind, zid, e) in &report.failed {
+            line(&format!(
+                "admission of {} for conversation {zid} failed this pass: {e}",
+                kind.name()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Runs the math mode of `polis-jobs` until SIGTERM or SIGINT; returns the
+/// exit code.
 pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
+    run_program(
+        cfg,
+        &mut Built {
+            steps,
+            settings: None,
+        },
+    )
+}
+
+/// Runs one program's loop until SIGTERM or SIGINT; returns the exit code.
+/// Each turn: the reaper and the sweeps when due, one admission pass, one
+/// claimed job. After a job the next turn starts at once; with nothing to run
+/// the loop sleeps the poll interval.
+pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
     shutdown::install();
     line(&format!(
         "starting env={} class={} kinds={} transport={} dsn={}",
@@ -869,7 +1027,7 @@ pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
         if shutdown::requested() {
             return 0;
         }
-        match start(&cfg, steps()) {
+        match start(&cfg, program.steps()) {
             Ok(w) => break w,
             Err(StartError::Config(e)) => {
                 line(&format!("config refused: {e}"));
@@ -886,20 +1044,13 @@ pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
         }
     };
     line(&format!("started owner={}", worker.owner()));
-    // The listed conversations and the served math label: an unset or
-    // empty list admits nothing.
-    let settings = match due::MathSettings::from_env(&cfg.env, |k| std::env::var(k).ok()) {
-        Ok(s) => s,
-        Err(e) => {
-            line(&format!("config refused: {e:#}"));
-            return EXIT_CONFIG;
-        }
-    };
-    line(&format!(
-        "admitting {} listed conversation(s) under label {:?}",
-        settings.conversations.len(),
-        settings.math_env
-    ));
+    if let Err(e) = program.configure(&cfg) {
+        line(&format!("config refused: {e:#}"));
+        return EXIT_CONFIG;
+    }
+    if let Some(hook) = program.after_commit() {
+        worker.after_commit(hook);
+    }
     let mut next_reap = Instant::now();
     while !shutdown::requested() {
         if Instant::now() >= next_reap {
@@ -908,25 +1059,8 @@ pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
                 line(&format!("reap failed: {e}"));
             }
         }
-        match worker.admit(&settings) {
-            Ok(report) => {
-                for a in report.admitted() {
-                    line(&format!(
-                        "admitted {} job {} for conversation {} tick {}",
-                        a.kind.name(),
-                        a.job_id,
-                        a.zid,
-                        a.math_tick
-                    ));
-                }
-                for (kind, zid, e) in &report.failed {
-                    line(&format!(
-                        "admission of {} for conversation {zid} failed this pass: {e}",
-                        kind.name()
-                    ));
-                }
-            }
-            Err(e) => line(&format!("admission pass failed: {e:#}")),
+        if let Err(e) = program.admit(&mut worker) {
+            line(&format!("admission pass failed: {e:#}"));
         }
         let passed = worker.pass();
         if worker.abandoned_steps() > 0 {
@@ -997,6 +1131,8 @@ mod tests {
             ("due.rs", include_str!("due.rs")),
             ("admission.rs", include_str!("admission.rs")),
             ("steps.rs", include_str!("steps.rs")),
+            ("observe.rs", include_str!("observe.rs")),
+            ("compare.rs", include_str!("../../math/compare.rs")),
         ] {
             // The test itself names what it forbids; read only the code above it.
             let code = source.split("#[cfg(test)]").next().unwrap_or(source);

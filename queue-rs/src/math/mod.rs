@@ -15,11 +15,16 @@
 //!   compiled in) into the fold's `Vote`, with the identity of the read
 //!   (T, the row count, a SHA-256 over the rows in a fixed order).
 //!
-//! Both take only `ACCESS SHARE` locks (plain `SELECT`s), which conflict with
+//! - `compare`: one update of the three steps against the document its capture
+//!   holds, a pure function (the worker's reads and log line around it are in
+//!   `jobs::math::observe`).
+//!
+//! The two readers take only `ACCESS SHARE` locks (plain `SELECT`s), which conflict with
 //! no insert and no other read: a vote, a comment or a next-comment request
 //! never waits on them.
 pub mod canonical;
 pub mod capture;
+pub mod compare;
 pub mod votes;
 
 use postgres::{Client, IsolationLevel, Transaction};
