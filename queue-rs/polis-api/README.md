@@ -1593,7 +1593,7 @@ document, and never words). The answer is always one document: the one with the
 largest share of its texts written, and of equals the newest. So readers keep the
 older report, whole, until as much of the newer one is written, and for good when
 one of its texts never is: `madeOfOlder` on `/health` counts the forms made of
-another document than the newest.
+another document than the newest whole one.
 
 Comments participants are not shown now (inactive, muted, moderated out, or not
 accepted under strict moderation: what `/api/v3/comments` leaves out) are taken

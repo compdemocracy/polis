@@ -449,7 +449,7 @@ pub(crate) fn assemble(stored: &Stored) -> (Vec<Candidate>, Vec<LeftOut>) {
     }
     let mut unknown = |name: String, made: &Made| {
         if !documents.contains(&made.numbers_sha256) {
-            let why = "the document it was written from is not among those stored";
+            let why = "the document it was written from is not among those read";
             left_out.push(LeftOut::text(name, made, why));
         }
     };
@@ -702,6 +702,8 @@ impl State {
         tokio::task::spawn_blocking(move || {
             let _held = (place, making);
             let started = Instant::now();
+            // Were the making to end any other way, the rest still follows it.
+            *maker = Some(started + REST_MOST);
             let (form, making) = make(&read, stored);
             let count = |counter: &AtomicU64| counter.fetch_add(1, Ordering::Relaxed);
             count(&state.0.made);

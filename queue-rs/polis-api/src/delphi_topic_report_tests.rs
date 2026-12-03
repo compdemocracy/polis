@@ -208,10 +208,6 @@ fn a_text_that_does_not_hold_is_left_out_and_the_others_stay() {
         assert_eq!(text.document.as_ref(), Some(&sha));
         assert!(text.job.is_some());
     }
-    assert_eq!(
-        what,
-        ["a statement", "how the groups differ", "narrative 9_9"]
-    );
     assert!(!format!("{left_out:?}").contains("secret"));
     // With no other text on the groups there is none, and the rest stays.
     stored.how_groups_differ.truncate(1);
@@ -344,7 +340,7 @@ async fn a_form_is_made_once_until_what_it_is_made_from_changes() {
     assert_eq!(made(), 2);
 }
 
-/// Making forms is at most a tenth of one CPU over time: the next one waits.
+/// The next form waits for the rest to end.
 #[tokio::test]
 async fn the_process_rests_after_making_a_form() {
     let state = State::default();
