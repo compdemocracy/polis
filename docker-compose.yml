@@ -975,6 +975,10 @@ services:
       # appends it to the project .env), the login that applied the
       # migrations and so can read the result store.
       - POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL:-${DATABASE_URL:-}}
+      # The topic report's own read-only pool (two connections; it reads
+      # nothing unless POLIS_API_DELPHI_TOPIC_REPORT_READS=1), on the same
+      # terms as the topic map's.
+      - POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL:-${DATABASE_URL:-}}
       # The comment list's own read-only pools (GET /api/v3/comments: two
       # connections for rows, one for totals and moderator checks; they read
       # nothing unless POLIS_API_COMMENT_READS=1, which only the env file

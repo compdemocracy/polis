@@ -1576,6 +1576,53 @@ made, `maxRewriting` at most at once, `formsReused`, `formsKept` and
 reads none of them; it reads named fields only (`status`, `mathEnv`,
 `routing`, `pools.common`, `postVotes`, `version`, `commit`).
 
+### Topic report (off by default)
+
+`GET` and `HEAD /api/v3/delphi/topicReport?report_id=…` answer the topic
+report of the report's conversation: one `polis-topic-report/1` document, its
+numbers and its texts (`polis-contracts/src/topic_report`, and the README
+there). With nothing stored the answer is 200 with `reason: not_stored` and no
+`schema`. The answers are `polis-contracts/src/delphi_topic_report.rs`. A
+Rust-only route: Node has no handler for this path, so a hand-back is its 404.
+
+The jobs store the numbers and each text by itself, and the route puts them
+together. Each stored document is checked whole and gets the texts that name it
+and hold; one that does not hold is left out and logged
+(`delphi_topic_report_left_out`, with ids and never words). The answer is always
+one document: the one with the largest share of its texts written, and of
+equals the newest. So readers keep the older report, whole, until as much of the
+newer one is written.
+
+Comments participants are not shown now (inactive, muted, moderated out, or not
+accepted under strict moderation: what `/api/v3/comments` leaves out) are taken
+out of it with every sentence that cites them. The numbers stay as they were
+worked out. Everyone gets this form, moderators too; the route reads no
+identity. The ETag is the SHA-256 of the form sent.
+
+**Where it is stored** is one function, `stored` in
+`src/delphi_topic_report.rs`. It finds nothing yet: the result store's catalog
+has no family for the numbers. So the route, switched on today, answers
+`not_stored` for every conversation.
+
+Both switches default off: `POLIS_API_DELPHI_TOPIC_REPORT_READS=1` in polis-api
+and `RUST_API_ROUTES=delphiTopicReport` in nginx. It reads the env that
+`POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` names (the named runs' env; startup
+refuses without it) on its own read-only pool,
+`POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` (a login that reads `reports`,
+`comments` and `conversations`, and the result store as the topic map's does):
+two connections, 50 ms to get one, 1 s a statement.
+
+The participation path shares nothing with it. A request takes one of four
+places before anything is read; with none free, no connection, or past its 3 s
+deadline it is 503 `polis_err_topic_report_busy` with `Retry-After: 1`. nginx
+lets 20 a second through, and 40 more at once, and answers the same itself over
+that. The connection goes back before anything is put together. One form is made
+at a time, off the runtime's threads, and the process then makes none for nine
+times as long as it took (at most 2 s); up to 64 forms and 16 MiB are kept.
+`slower_reads_cannot_occupy_next_statement_slots` holds this route's pool full
+beside the next comment. `delphiTopicReportServed`, `delphiTopicReportFallback`
+and `delphiTopicReport` are on `/health`.
+
 ### Statement importance (off by default)
 
 `GET /api/v3/statements/importance?conversation_id=…` returns

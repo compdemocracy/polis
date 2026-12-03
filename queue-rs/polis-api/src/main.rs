@@ -44,6 +44,7 @@ mod delphi_reports;
 mod delphi_result_read;
 mod delphi_run_read;
 mod delphi_topic_map;
+mod delphi_topic_report;
 mod delphi_topics;
 mod delphi_visualizations;
 mod domain_whitelist;
@@ -355,6 +356,15 @@ fn health_response(
         js::Js::Num(app.delphi_topic_map_fallback.load(Ordering::Relaxed) as f64),
     );
     body.set("delphiTopicMap", app.delphi_topic_map.health());
+    body.set(
+        "delphiTopicReportServed",
+        js::Js::Num(app.delphi_topic_report_served.load(Ordering::Relaxed) as f64),
+    );
+    body.set(
+        "delphiTopicReportFallback",
+        js::Js::Num(app.delphi_topic_report_fallback.load(Ordering::Relaxed) as f64),
+    );
+    body.set("delphiTopicReport", app.delphi_topic_report.health());
     body.set(
         "collectiveStatementServed",
         js::Js::Num(app.collective_statement_served.load(Ordering::Relaxed) as f64),
@@ -788,6 +798,7 @@ async fn dispatch_at_clock(
         | votes_read::ME_PATH
         | votes_famous::PATH
         | delphi_topic_map::PATH
+        | delphi_topic_report::PATH
         | delphi_entitlements::PATH
         | delphi_narrative_keys::PATH
         | metadata_answers::PATH => route::handle(app, req).await,
@@ -1221,6 +1232,24 @@ async fn startup() -> Result<Startup> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[]".into());
         state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+    }
+    if std::env::var("POLIS_API_DELPHI_TOPIC_REPORT_READS")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        // The topic report reads the same env's results as the topic map's
+        // shadow side, on its own pool, and no identity.
+        let dsn = std::env::var("POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL").context(
+            "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL is required for topic report reads",
+        )?;
+        state.delphi_topic_report_env = delphi_topic_report::env_from_setting(
+            std::env::var(delphi_topic_report::ENV).ok().as_deref(),
+        )?;
+        state.delphi_topic_report_db = Some(db::Pool::new(
+            config::connector_for_dsn(&dsn, "polis-api-delphi-topic-report/1")?,
+            delphi_topic_report::pool_limits(),
+        ));
     }
     if std::env::var("POLIS_API_COLLECTIVE_STATEMENT_READS")
         .ok()
