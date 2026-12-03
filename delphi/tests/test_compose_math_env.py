@@ -20,8 +20,11 @@ not an ancestor. ``scripts/test-deploy-hooks.sh`` copies the compose files,
 hooks and Dockerfile into the explicit checkout root in both CI and local runs.
 """
 
+import json
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -770,3 +773,410 @@ def test_delphi_aws_keys_are_only_passed_through(env):
     if not env:
         assert "AWS_ACCESS_KEY_ID" not in resolved
         assert "AWS_SECRET_ACCESS_KEY" not in resolved
+
+
+# --- The math worker (math-worker) --------------------------------------------
+# `polis-jobs` as worker class math_compute: PCA, k-means and representativeness,
+# each its own job, for a closed list of conversations, off unless one line is
+# set. It follows math-python's label and changes nothing about math-python.
+
+MATH_WORKER = "math-worker"
+SCORES_WORKER = "scores-worker"
+# An environment document with every other job daemon's settings in it, and the
+# math worker's own beside them. No value here is a real one.
+MATH_WORKER_DOCUMENT = {
+    "DATABASE_URL": "postgres://web:not-printed@db.internal:5432/polis?sslmode=require",
+    "QUEUE_DATABASE_URL": "postgresql://queue_login:not-printed@db.internal:5432/polis",
+    "MATH_CAPACITY_QUEUE_DSN": "postgresql://capacity_login:not-printed@db.internal:5432/polis",
+    "MATH_CAPACITY_QUEUE_ENV": "capacity-1",
+    "DELPHI_RESULT_ENV": "served-1",
+    "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem",
+    "POLIS_JOBS_HOST_ALLOWLIST": "db.internal",
+    "MATH_ENV": "python",
+    "POLIS_JOBS_MATH_WORKER": "1",
+    "POLIS_JOBS_MATH_CONVERSATIONS": "101,202, 303",
+    "POLIS_MATH_QUEUE_DATABASE_URL": "postgresql://math_login:not-printed@db.internal:5432/polis",
+}
+
+
+@requires_checkout
+def test_the_math_worker_is_off_in_an_environment_without_its_settings():
+    worker = _service(MATH_WORKER)
+    assert worker["profiles"] == [MATH_WORKER]
+    assert worker["command"] == ["polis-jobs"]
+    assert worker["image"] == _service("math-python")["image"]
+    assert worker["build"] == _service("math-python")["build"]
+    # Every other daemon's settings, none of the math worker's own.
+    others = {k: v for k, v in MATH_WORKER_DOCUMENT.items() if not k.startswith(("POLIS_JOBS_MATH", "POLIS_MATH"))}
+    assert _environment("docker-compose.yml", MATH_WORKER, others) == {
+        "POLIS_JOBS_ENABLED": "1", "POLIS_JOBS_MATH_WORKER": "0", "POLIS_JOBS_WORKER_CLASS": "math_compute",
+        "POLIS_JOBS_MATH_KINDS": "math_pca,math_kmeans,math_repness", "POLIS_JOBS_MATH_CONVERSATIONS": "",
+        "POLIS_JOBS_MATH_ENV": "python", "POLIS_JOBS_MATH_STEP_MAX_SECONDS": "", "QUEUE_ENV": "math-1",
+        "QUEUE_DATABASE_URL": "", "POLIS_JOBS_TRANSPORT": "tls", "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem",
+        "POLIS_JOBS_HOST_ALLOWLIST": "db.internal"}
+    # No env_file: a key that is not listed never reaches it. The largest
+    # capture is not listed because the worker refuses an empty value for it.
+    assert "env_file" not in worker
+
+
+@requires_checkout
+def test_the_math_worker_on_has_its_own_login_env_list_and_math_pythons_label():
+    on = _environment("docker-compose.yml", MATH_WORKER, dict(MATH_WORKER_DOCUMENT, MATH_PYTHON_ENV=PROBE,
+                                                              POLIS_MATH_QUEUE_ENV="math-2"))
+    assert on["POLIS_JOBS_MATH_WORKER"] == "1"
+    assert on["POLIS_JOBS_MATH_CONVERSATIONS"] == "101,202, 303"
+    assert on["QUEUE_DATABASE_URL"] == MATH_WORKER_DOCUMENT["POLIS_MATH_QUEUE_DATABASE_URL"]
+    assert on["QUEUE_ENV"] == "math-2"
+    assert on["POLIS_JOBS_MATH_ENV"] == PROBE
+    assert _environment("docker-compose.yml", "math-python", {"MATH_PYTHON_ENV": PROBE})["MATH_ENV"] == PROBE
+    # The readers' label does not move it.
+    assert _environment("docker-compose.yml", MATH_WORKER, {"MATH_ENV": PROBE})["POLIS_JOBS_MATH_ENV"] == "python"
+
+
+@requires_checkout
+def test_no_other_service_names_a_math_worker_setting():
+    document = yaml.safe_load((CHECKOUT / "docker-compose.yml").read_text())
+    for name, service in document["services"].items():
+        if name != MATH_WORKER:
+            text = yaml.safe_dump(service)
+            if name == SCORES_WORKER:  # one login and one queue env, two programs
+                for shared in ("POLIS_MATH_QUEUE_DATABASE_URL", "POLIS_MATH_QUEUE_ENV"):
+                    assert text.count(shared) == 1
+                    text = text.replace(shared, "")
+            assert "POLIS_JOBS_MATH" not in text and "POLIS_MATH" not in text, name
+
+
+@requires_checkout
+def test_the_math_worker_keeps_nothing_on_the_box_and_is_bounded():
+    worker = _service(MATH_WORKER)
+    assert not {"volumes", "ports", "network_mode", "depends_on"} & set(worker)
+    assert worker["read_only"] is True
+    assert worker["tmpfs"] == ["/tmp:size=16m,mode=1777"]
+    assert worker["cap_drop"] == ["ALL"]
+    assert worker["security_opt"] == ["no-new-privileges:true"]
+    assert worker["deploy"] == {"resources": {"limits": {"memory": "2g", "cpus": 1}}}
+    assert (worker["cpu_shares"], worker["oom_score_adj"]) == (2, 1000)
+    assert worker["stop_grace_period"] == "60s"
+    # Back after a restart of the box or of Docker, where it exits 0, like the
+    # box's other daemons.
+    assert worker["restart"] == "unless-stopped" == _service("math-python")["restart"]
+    # Its lines go where every container's go: the Docker daemon's own driver.
+    assert "logging" not in worker and "logging" not in _service("math-python")
+
+
+class _Overlay(yaml.SafeLoader):
+    """Reads an overlay that uses Compose's !reset tag."""
+
+
+_Overlay.add_constructor("!reset", lambda loader, node: ("reset", loader.construct_sequence(node)))
+
+
+@requires_checkout
+def test_on_one_machine_the_math_worker_reaches_the_postgres_container_on_loopback():
+    path = CHECKOUT / "docker-compose.dev.yml"
+    services = yaml.load(path.read_text(), Loader=_Overlay)["services"]
+    worker = services[MATH_WORKER]
+    # Still behind its profile: `make start` names the profile only when the
+    # env file has the switch at 1.
+    assert "profiles" not in worker
+    assert worker["network_mode"] == "service:postgres" and worker["networks"] == ("reset", [])
+    composed = {e.partition("=")[0]: e.partition("=")[2] for e in worker["environment"]}
+    assert composed["POLIS_JOBS_TRANSPORT"] == "loopback"
+    # The label the overlay's math-python writes.
+    writer = {e.partition("=")[0]: e.partition("=")[2] for e in services["math-python"]["environment"]}
+    assert composed["POLIS_JOBS_MATH_ENV"] == writer["MATH_ENV"]
+
+
+def _math_worker_program() -> str:
+    """The jq program of the deploy hook's read-back of math-worker."""
+    (line,) = [line for line in AFTER_INSTALL_PATH.read_text().splitlines()
+               if line.lstrip().startswith("MATH_WORKER_WRONG=$(")]
+    assert line.count("'") == 2, "the read-back's jq program is not one single-quoted argument"
+    return line.split("'")[1]
+
+
+def _math_worker_composed(document, changes=None) -> dict:
+    """What the hook reads: every service the read-back's profiles compose
+    that names a job queue login or env, with this document."""
+    names = ("delphi", "math-python", "delphi-shadow", "delphi-shadow-graph", "delphi-shadow-scheduler",
+             "delphi-derived-worker", MATH_WORKER, SCORES_WORKER)
+    services = {name: {"environment": _environment("docker-compose.yml", name, document)} for name in names}
+    # The server takes the whole document (env_file).
+    services["server"] = {"environment": dict(document)}
+    services[MATH_WORKER]["command"] = _service(MATH_WORKER)["command"]
+    for key, value in (changes or {}).items():
+        if key in ("command", "volumes"):
+            services[MATH_WORKER][key] = value
+        else:
+            services[MATH_WORKER]["environment"][key] = value
+    return {"services": services}
+
+
+def _math_worker_wrong(document, changes=None) -> str:
+    proc = subprocess.run(["jq", "-r", _math_worker_program()], text=True, capture_output=True,
+                          input=json.dumps(_math_worker_composed(document, changes)))
+    assert proc.returncode == 0, proc.stderr
+    # Names only: no value of any setting.
+    assert not re.search(r"not-printed|db\.internal|login|101|202", proc.stdout + proc.stderr)
+    assert proc.stdout.endswith("\n")
+    return proc.stdout[:-1]
+
+
+requires_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="runs the hook's jq program with the real jq")
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+@pytest.mark.parametrize("extra", [
+    {}, {"POLIS_MATH_QUEUE_ENV": "math-2"}, {"POLIS_JOBS_MATH_STEP_MAX_SECONDS": "math_pca=60"},
+    {"POLIS_JOBS_MATH_CONVERSATIONS": "101"}, {"POLIS_JOBS_MATH_CONVERSATIONS": " 101 ,202,"},
+    {"POLIS_JOBS_MATH_CONVERSATIONS": "2147483647"}, {"MATH_PYTHON_ENV": PROBE, "MATH_ENV": PROBE},
+    # With none of the other daemons set up at all.
+    {"QUEUE_DATABASE_URL": "", "MATH_CAPACITY_QUEUE_DSN": "", "DELPHI_RESULT_ENV": "", "MATH_CAPACITY_QUEUE_ENV": ""},
+])
+def test_the_hooks_math_worker_read_back_passes_settings_that_can_work(extra):
+    assert _math_worker_wrong({**MATH_WORKER_DOCUMENT, **extra}) == ""
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+@pytest.mark.parametrize("extra,changes,named", [
+    ({}, {"command": ["polis-delphi-shadow", "daemon"]}, "command"),
+    ({}, {"command": None}, "command"),
+    ({}, {"POLIS_JOBS_ENABLED": "0"}, "POLIS_JOBS_ENABLED"),
+    ({"POLIS_JOBS_MATH_WORKER": "0"}, None, "POLIS_JOBS_MATH_WORKER"),
+    ({"POLIS_JOBS_MATH_WORKER": "true"}, None, "POLIS_JOBS_MATH_WORKER"),
+    ({}, {"POLIS_JOBS_WORKER_CLASS": "delphi"}, "POLIS_JOBS_WORKER_CLASS"),
+    ({}, {"POLIS_JOBS_MATH_KINDS": "math_pca"}, "POLIS_JOBS_MATH_KINDS"),
+    *[({"POLIS_JOBS_MATH_CONVERSATIONS": bad}, None, "POLIS_JOBS_MATH_CONVERSATIONS") for bad in (
+        "", " , ", "2demo", "101 202", "101,0", "-5", "101,202,101", "101,0101", "2147483648", "1.5", "1e3",
+        ",".join(str(n) for n in range(1, 1002)))],
+    # The label is math-python's and the readers': one of them moved alone.
+    ({"MATH_ENV": "prod"}, None, "POLIS_JOBS_MATH_ENV"),
+    ({"MATH_ENV": ""}, None, "POLIS_JOBS_MATH_ENV"),
+    ({"MATH_PYTHON_ENV": PROBE}, None, "POLIS_JOBS_MATH_ENV"),
+    ({}, {"POLIS_JOBS_MATH_ENV": "prod"}, "POLIS_JOBS_MATH_ENV"),
+    # An env of another service, or one the shadow's storage budget counts.
+    *[({"POLIS_MATH_QUEUE_ENV": bad}, None, "QUEUE_ENV") for bad in (
+        "served-1", "capacity-1", "shadow-delphi-1", "shadow-graph-1", "shadow-math-1", "Math 1", "m" * 65)],
+    # No login, or one another service has (whatever the rest of the URL says).
+    *[({"POLIS_MATH_QUEUE_DATABASE_URL": bad}, None, "QUEUE_DATABASE_URL") for bad in (
+        "", "  ", MATH_WORKER_DOCUMENT["QUEUE_DATABASE_URL"], MATH_WORKER_DOCUMENT["DATABASE_URL"],
+        "postgres://queue_login:another@db.internal/polis?sslmode=require", "postgresql://web@db.internal/polis",
+        "postgresql://capacity_login@db.internal/polis", "host=db.internal user=queue_login dbname=polis")],
+    ({"MATH_CAPACITY_QUEUE_DSN": "host=db.internal user=math_login password=not-printed dbname=polis"}, None,
+     "QUEUE_DATABASE_URL"),
+    ({"POLIS_JOBS_TRANSPORT": "loopback"}, None, "POLIS_JOBS_TRANSPORT"),
+    ({"POLIS_JOBS_TRANSPORT": "local"}, None, "POLIS_JOBS_TRANSPORT"),
+    ({"POLIS_JOBS_CA_FILE": ""}, None, "POLIS_JOBS_CA_FILE"),
+    ({"POLIS_JOBS_HOST_ALLOWLIST": " , "}, None, "POLIS_JOBS_HOST_ALLOWLIST"),
+    ({}, {"DATABASE_URL": MATH_WORKER_DOCUMENT["DATABASE_URL"]}, "DATABASE_URL"),
+    ({}, {"volumes": [{"type": "volume", "source": "x", "target": "/var/lib/x"}]}, "volumes"),
+])
+def test_the_hooks_math_worker_read_back_names_each_wrong_setting_and_no_value(extra, changes, named):
+    assert _math_worker_wrong({**MATH_WORKER_DOCUMENT, **extra}, changes) == f"{MATH_WORKER}.{named}"
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+def test_the_hooks_math_worker_read_back_names_several_and_survives_a_missing_service():
+    document = {**MATH_WORKER_DOCUMENT, "POLIS_JOBS_MATH_CONVERSATIONS": "", "POLIS_MATH_QUEUE_DATABASE_URL": ""}
+    assert _math_worker_wrong(document) == (
+        f"{MATH_WORKER}.POLIS_JOBS_MATH_CONVERSATIONS {MATH_WORKER}.QUEUE_DATABASE_URL")
+    proc = subprocess.run(["jq", "-r", _math_worker_program()], input='{"services": {}}', text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert f"{MATH_WORKER}.command" in proc.stdout.split()
+    assert f"{MATH_WORKER}.QUEUE_DATABASE_URL" in proc.stdout.split()
+
+
+# --- The comment scores worker (scores-worker) --------------------------------
+# `polis-routing-jobs`: the math worker's loop with one job of its own, a
+# process of its own, off unless its own line is set. It has the math worker's
+# login and queue env (one login, two programs) and its own list and rules.
+
+STORED_WEIGHTS = '{"rule":"stored-weights/1","params":{},"terms":[]}'
+SCORES_WORKER_DOCUMENT = {
+    **{k: v for k, v in MATH_WORKER_DOCUMENT.items() if not k.startswith("POLIS_JOBS_MATH")},
+    "POLIS_JOBS_ROUTING_WORKER": "1",
+    "POLIS_JOBS_ROUTING_CONVERSATIONS": "101, 303",
+    "POLIS_JOBS_ROUTING_RULES": STORED_WEIGHTS,
+}
+
+
+@requires_checkout
+def test_the_scores_worker_is_off_in_an_environment_without_its_settings():
+    worker = _service(SCORES_WORKER)
+    assert worker["profiles"] == [SCORES_WORKER]
+    assert worker["command"] == ["polis-routing-jobs"]
+    assert worker["image"] == _service("math-python")["image"]
+    assert worker["build"] == _service("math-python")["build"]
+    # Every other daemon's settings, the math worker's own included: the switch,
+    # the list and the rules are its own, the login and the queue env are shared.
+    assert _environment("docker-compose.yml", SCORES_WORKER, MATH_WORKER_DOCUMENT) == {
+        "POLIS_JOBS_ROUTING_WORKER": "0", "POLIS_JOBS_ROUTING_CONVERSATIONS": "", "POLIS_JOBS_ROUTING_RULES": "",
+        "POLIS_JOBS_ROUTING_EVERY_UPDATES": "1", "POLIS_JOBS_ROUTING_MATH_ENV": "python", "QUEUE_ENV": "math-1",
+        "QUEUE_DATABASE_URL": MATH_WORKER_DOCUMENT["POLIS_MATH_QUEUE_DATABASE_URL"], "POLIS_JOBS_TRANSPORT": "tls",
+        "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem", "POLIS_JOBS_HOST_ALLOWLIST": "db.internal"}
+    # No env_file: a key that is not listed never reaches it. The largest
+    # capture is not listed because the program refuses an empty value for it.
+    assert "env_file" not in worker
+
+
+@requires_checkout
+def test_the_scores_worker_and_the_math_worker_have_one_login_env_and_label():
+    document = dict(SCORES_WORKER_DOCUMENT, MATH_PYTHON_ENV=PROBE, POLIS_MATH_QUEUE_ENV="math-2")
+    scores, math = (_environment("docker-compose.yml", name, document) for name in (SCORES_WORKER, MATH_WORKER))
+    assert scores["POLIS_JOBS_ROUTING_WORKER"] == "1" and math["POLIS_JOBS_MATH_WORKER"] == "0"
+    assert scores["POLIS_JOBS_ROUTING_CONVERSATIONS"] == "101, 303" and math["POLIS_JOBS_MATH_CONVERSATIONS"] == ""
+    assert scores["POLIS_JOBS_ROUTING_RULES"] == STORED_WEIGHTS
+    for shared in ("QUEUE_DATABASE_URL", "QUEUE_ENV", "POLIS_JOBS_TRANSPORT", "POLIS_JOBS_CA_FILE",
+                   "POLIS_JOBS_HOST_ALLOWLIST"):
+        assert scores[shared] == math[shared] != "", shared
+    assert scores["QUEUE_ENV"] == "math-2"
+    assert scores["POLIS_JOBS_ROUTING_MATH_ENV"] == math["POLIS_JOBS_MATH_ENV"] == PROBE
+    # The readers' label does not move it.
+    assert _environment("docker-compose.yml", SCORES_WORKER, {"MATH_ENV": PROBE})["POLIS_JOBS_ROUTING_MATH_ENV"] == "python"
+
+
+@requires_checkout
+def test_no_other_service_names_a_scores_worker_setting():
+    document = yaml.safe_load((CHECKOUT / "docker-compose.yml").read_text())
+    for name, service in document["services"].items():
+        assert (name == SCORES_WORKER) == ("POLIS_JOBS_ROUTING" in yaml.safe_dump(service)), name
+
+
+@requires_checkout
+def test_the_scores_worker_is_hardened_as_the_math_worker_with_its_own_memory():
+    scores, math = _service(SCORES_WORKER), _service(MATH_WORKER)
+    own = ("command", "environment", "deploy", "profiles")
+    assert {k: v for k, v in scores.items() if k not in own} == {k: v for k, v in math.items() if k not in own}
+    assert scores["deploy"] == {"resources": {"limits": {"memory": "512m", "cpus": 1}}}
+    path = CHECKOUT / "docker-compose.dev.yml"
+    overlay = yaml.load(path.read_text(), Loader=_Overlay)["services"]
+    assert {k: v for k, v in overlay[SCORES_WORKER].items() if k != "environment"} == {
+        k: v for k, v in overlay[MATH_WORKER].items() if k != "environment"}
+    assert [e.replace("POLIS_JOBS_MATH_ENV", "POLIS_JOBS_ROUTING_MATH_ENV") for e in overlay[MATH_WORKER]["environment"]
+            ] == overlay[SCORES_WORKER]["environment"]
+
+
+@requires_checkout
+def test_the_image_holds_the_scores_worker_and_its_build_runs_it_once():
+    dockerfile = (CHECKOUT / "delphi/Dockerfile").read_text()
+    # Built by a command of its own, so that its features reach no other program's build.
+    assert "&& cargo build --release --locked -p polis-math-routing --bin polis-routing-jobs \\\n" in dockerfile
+    assert dockerfile.count("polis-math-routing --bin") == 1 and "&& /polis-routing-jobs --version\n" in dockerfile
+    assert "COPY --from=polis-jobs /polis-routing-jobs /usr/local/bin/polis-routing-jobs" in dockerfile
+
+
+def _scores_worker_program() -> str:
+    """The jq program of the deploy hook's read-back of scores-worker."""
+    (line,) = [line for line in AFTER_INSTALL_PATH.read_text().splitlines()
+               if line.lstrip().startswith("SCORES_WORKER_WRONG=$(")]
+    assert line.count("'") == 2, "the read-back's jq program is not one single-quoted argument"
+    # Both workers' profiles are composed, so each is there to be compared with.
+    assert "--profile math-worker --profile scores-worker config" in line
+    return line.split("'")[1]
+
+
+def _scores_worker_wrong(document, changes=None) -> str:
+    composed = _math_worker_composed(document)
+    composed["services"][SCORES_WORKER]["command"] = _service(SCORES_WORKER)["command"]
+    for key, value in (changes or {}).items():
+        target = composed["services"][SCORES_WORKER]
+        (target if key in ("command", "volumes") else target["environment"])[key] = value
+    proc = subprocess.run(["jq", "-r", _scores_worker_program()], text=True, capture_output=True, input=json.dumps(composed))
+    assert proc.returncode == 0, proc.stderr
+    # Names only: no value of any setting.
+    assert not re.search(r"not-printed|db\.internal|login|101|303|stored-weights", proc.stdout + proc.stderr)
+    assert proc.stdout.endswith("\n")
+    return proc.stdout[:-1]
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+@pytest.mark.parametrize("extra", [
+    {}, {"POLIS_MATH_QUEUE_ENV": "math-2"}, {"POLIS_JOBS_ROUTING_EVERY_UPDATES": "20"},
+    {"POLIS_JOBS_ROUTING_CONVERSATIONS": "2147483647"}, {"MATH_PYTHON_ENV": PROBE, "MATH_ENV": PROBE},
+    # A rule with its count policy; two rules.
+    {"POLIS_JOBS_ROUTING_RULES": STORED_WEIGHTS + "\tbase-counts:lag-0"},
+    {"POLIS_JOBS_ROUTING_RULES": STORED_WEIGHTS + "\n" + STORED_WEIGHTS.replace("stored-weights", "uniform") + "\n"},
+    # The math worker on as well, on its own list.
+    {"POLIS_JOBS_MATH_WORKER": "1", "POLIS_JOBS_MATH_CONVERSATIONS": "101,202"},
+    # Both on, or this one alone, with none of the other daemons set up at all.
+    {"QUEUE_DATABASE_URL": "", "MATH_CAPACITY_QUEUE_DSN": "", "DELPHI_RESULT_ENV": "", "MATH_CAPACITY_QUEUE_ENV": ""},
+])
+def test_the_hooks_scores_worker_read_back_passes_settings_that_can_work(extra):
+    document = {**SCORES_WORKER_DOCUMENT, **extra}
+    assert _scores_worker_wrong(document) == ""
+    # The math worker's read-back, with this worker composed beside it.
+    both = {**document, "POLIS_JOBS_MATH_WORKER": "1", "POLIS_JOBS_MATH_CONVERSATIONS": "101,202"}
+    assert _math_worker_wrong(both) == ""
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+@pytest.mark.parametrize("extra,changes,named", [
+    ({}, {"command": ["polis-jobs"]}, "command"),
+    ({}, {"command": None}, "command"),
+    ({"POLIS_JOBS_ROUTING_WORKER": "0"}, None, "POLIS_JOBS_ROUTING_WORKER"),
+    ({"POLIS_JOBS_ROUTING_WORKER": "true"}, None, "POLIS_JOBS_ROUTING_WORKER"),
+    # The program refuses an empty entry, which the math worker passes over.
+    *[({"POLIS_JOBS_ROUTING_CONVERSATIONS": bad}, None, "POLIS_JOBS_ROUTING_CONVERSATIONS") for bad in (
+        "", " , ", "101,303,", "2demo", "101 303", "101,0", "-5", "101,303,101", "101,0101", "2147483648", "1.5",
+        ",".join(str(n) for n in range(1, 1002)))],
+    # No rule, a rule's name alone, one whose quotes were lost, a second line that is none.
+    *[({"POLIS_JOBS_ROUTING_RULES": bad}, None, "POLIS_JOBS_ROUTING_RULES") for bad in (
+        "", " \n ", "stored-weights/1", "{rule:stored-weights/1,params:{},terms:[]}", "{}", '{"rule":1}', "[1]", "7",
+        STORED_WEIGHTS + "\nstored-weights/1")],
+    *[({"POLIS_JOBS_ROUTING_EVERY_UPDATES": bad}, None, "POLIS_JOBS_ROUTING_EVERY_UPDATES") for bad in (
+        "0", "-1", "1.5", " ", "many", "4294967296")],
+    ({"MATH_ENV": "prod"}, None, "POLIS_JOBS_ROUTING_MATH_ENV"),
+    ({"MATH_ENV": ""}, None, "POLIS_JOBS_ROUTING_MATH_ENV"),
+    ({"MATH_PYTHON_ENV": PROBE}, None, "POLIS_JOBS_ROUTING_MATH_ENV"),
+    *[({"POLIS_MATH_QUEUE_ENV": bad}, None, "QUEUE_ENV") for bad in (
+        "served-1", "capacity-1", "shadow-math-1", "Math 1", "m" * 65)],
+    # The math worker alone may have its login.
+    *[({"POLIS_MATH_QUEUE_DATABASE_URL": bad}, None, "QUEUE_DATABASE_URL") for bad in (
+        "", "  ", MATH_WORKER_DOCUMENT["QUEUE_DATABASE_URL"], MATH_WORKER_DOCUMENT["DATABASE_URL"],
+        "postgres://queue_login:another@db.internal/polis?sslmode=require", "postgresql://capacity_login@db.internal/polis",
+        "host=db.internal user=queue_login dbname=polis")],
+    ({"POLIS_JOBS_TRANSPORT": "loopback"}, None, "POLIS_JOBS_TRANSPORT"),
+    ({"POLIS_JOBS_CA_FILE": ""}, None, "POLIS_JOBS_CA_FILE"),
+    ({"POLIS_JOBS_HOST_ALLOWLIST": " , "}, None, "POLIS_JOBS_HOST_ALLOWLIST"),
+    ({}, {"DATABASE_URL": MATH_WORKER_DOCUMENT["DATABASE_URL"]}, "DATABASE_URL"),
+    ({}, {"volumes": [{"type": "volume", "source": "x", "target": "/var/lib/x"}]}, "volumes"),
+])
+def test_the_hooks_scores_worker_read_back_names_each_wrong_setting_and_no_value(extra, changes, named):
+    assert _scores_worker_wrong({**SCORES_WORKER_DOCUMENT, **extra}, changes) == f"{SCORES_WORKER}.{named}"
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+@pytest.mark.parametrize("worker", [MATH_WORKER, SCORES_WORKER])
+def test_only_the_two_workers_may_share_the_login_and_the_env(worker):
+    # The same login and env on any third service is still refused, for both.
+    document = {**SCORES_WORKER_DOCUMENT, "POLIS_JOBS_MATH_WORKER": "1", "POLIS_JOBS_MATH_CONVERSATIONS": "101"}
+    composed = _math_worker_composed(document)
+    composed["services"][SCORES_WORKER]["command"] = _service(SCORES_WORKER)["command"]
+    program = {MATH_WORKER: _math_worker_program, SCORES_WORKER: _scores_worker_program}[worker]()
+    for key, value in (("QUEUE_DATABASE_URL", "postgresql://math_login@db.internal/polis"), ("QUEUE_ENV", "math-1")):
+        other = {"services": {**composed["services"], "scores-worker-2": {"environment": {key: value}}}}
+        proc = subprocess.run(["jq", "-r", program], text=True, capture_output=True, input=json.dumps(other))
+        assert (proc.returncode, proc.stdout) == (0, f"{worker}.{key}\n")
+
+
+@requires_checkout
+@requires_after_install
+@requires_jq
+def test_the_hooks_scores_worker_read_back_names_several_and_survives_a_missing_service():
+    document = {**SCORES_WORKER_DOCUMENT, "POLIS_JOBS_ROUTING_RULES": "", "POLIS_MATH_QUEUE_DATABASE_URL": ""}
+    assert _scores_worker_wrong(document) == f"{SCORES_WORKER}.POLIS_JOBS_ROUTING_RULES {SCORES_WORKER}.QUEUE_DATABASE_URL"
+    proc = subprocess.run(["jq", "-r", _scores_worker_program()], input='{"services": {}}', text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert {f"{SCORES_WORKER}.command", f"{SCORES_WORKER}.QUEUE_DATABASE_URL"} <= set(proc.stdout.split())

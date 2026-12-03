@@ -13,8 +13,10 @@
 //! here reads a clock, a file, the network or the environment, and no
 //! participant id is read: a plan holds comment ids and source ids only.
 
-use crate::draw::{StoredWeight, StoredWeights};
+use crate::draw::{CorrectedProvenance, StoredWeight, StoredWeights, stored_weights_1};
+use crate::floor::{draw_stored_floor, uniform_1};
 use crate::params::{BaseCounts, FloorParams, MetaPolicy};
+use crate::plan_draw::{Fallback, PlanDraw, draw_plan};
 use crate::registry::{ParamSet, resolve};
 use crate::types::{CommentId, SourceId, WEIGHT_CEILING};
 use core::cmp::Ordering;
@@ -358,6 +360,33 @@ impl StoredFloor {
     pub fn meta(&self) -> &[CommentId] {
         &self.meta
     }
+    /// A scored comment's weight.
+    pub fn weight(&self, id: CommentId) -> Option<f64> {
+        let at = self.scored.binary_search_by_key(&id, |(i, _)| *i).ok()?;
+        self.scored.get(at).map(|(_, w)| *w)
+    }
+    /// Whether the plan excludes `id`, as the built plan's `excludes` does:
+    /// under `meta_policy = exclude` a meta comment of the plan, under any
+    /// policy a comment its weights list as excluded.
+    pub fn excludes(&self, id: CommentId) -> bool {
+        (self.excludes_meta() && self.meta.binary_search(&id).is_ok())
+            || self.excluded.binary_search(&id).is_ok()
+    }
+    fn excludes_meta(&self) -> bool {
+        self.params.base().base().meta_policy() == MetaPolicy::Exclude
+    }
+    /// What computed the weights, as the built plan's receipt names it. The
+    /// terms are none: the reader refuses a floor with any.
+    pub(crate) fn provenance(&self) -> CorrectedProvenance {
+        CorrectedProvenance {
+            params: ParamSet::SymmetricGic2(*self.params.base()),
+            base_counts: self.base_counts.clone(),
+            current_extremity: self.current_extremity.clone(),
+            current_groups: self.current_groups.clone(),
+            terms: Vec::new(),
+            term_source: self.term_source.clone(),
+        }
+    }
 
     fn read(r: &mut Reader<'_>, params: FloorParams) -> Result<Self, StoredRefusal> {
         let share = r.f64()?;
@@ -612,10 +641,48 @@ impl StoredPlan {
             StoredBody::StoredWeights { .. } | StoredBody::Uniform => None,
         }
     }
-    /// The rule, its digest, the source and the body, for a caller that
-    /// wraps them in its own type (the plan crate's `StoredPlan`).
-    pub fn into_parts(self) -> (StoredRule, [u8; 32], SourceId, StoredBody) {
-        (self.rule, self.digest, self.source, self.body)
+
+    /// The most candidates this plan draws over: `MAX_EXCLUDE_META_COMMENTS`
+    /// for a floor with `meta_policy = exclude`, else `MAX_PLAN_CANDIDATES`.
+    pub fn candidate_bound(&self) -> usize {
+        match &self.body {
+            StoredBody::Floor(f) if f.excludes_meta() => MAX_EXCLUDE_META_COMMENTS,
+            StoredBody::Floor(_) | StoredBody::StoredWeights { .. } | StoredBody::Uniform => {
+                MAX_PLAN_CANDIDATES
+            }
+        }
+    }
+
+    /// Draws once, as the plan this one was stored from draws: the same
+    /// steps (`plan_draw::draw_plan`) and the same library draw, with the
+    /// same receipt. A pure function of the plan, the candidates and the
+    /// unit; every refusal is a reason to draw today's way.
+    ///
+    /// A candidate the plan holds no score for is the rule's to decide, not
+    /// this function's: `stored-weights/1` counts it as 1
+    /// (`stored_weights_1`, as today's draw does), `uniform/1` reads no
+    /// score, and the floor counts it as 1 only when the plan lists it as
+    /// unscored, and refuses the draw (`NeedsBaseline`) for a comment the
+    /// plan does not know.
+    pub fn draw(&self, sql_candidates: &[i32], unit: f64) -> Result<PlanDraw, Fallback> {
+        // A floor under `meta_policy = exclude` drops what it excludes.
+        let excludes = |id: CommentId| match &self.body {
+            StoredBody::Floor(f) => f.excludes_meta() && f.excludes(id),
+            StoredBody::StoredWeights { .. } | StoredBody::Uniform => false,
+        };
+        draw_plan(
+            sql_candidates,
+            unit,
+            self.candidate_bound(),
+            excludes,
+            |candidates, unit| match &self.body {
+                StoredBody::StoredWeights { map, .. } => {
+                    stored_weights_1(map.as_ref(), candidates, unit, &self.source)
+                }
+                StoredBody::Uniform => uniform_1(candidates, unit, &self.source),
+                StoredBody::Floor(f) => draw_stored_floor(f, candidates, unit, &self.source),
+            },
+        )
     }
 
     /// An upper bound, in bytes, on what this plan holds for as long as it

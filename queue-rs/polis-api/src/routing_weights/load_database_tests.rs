@@ -14,13 +14,19 @@
 
 use super::cache::RoutingWeightsCache;
 use super::cache_tests::{stored_weights_bytes, stored_weights_digest};
-use super::load::{APPLICATION_NAME, Chain, Hooks, Loader, LogSink, Stage, Stats, spawn};
+use super::draw::draw;
+use super::draw_tests::StoredDraws;
+use super::load::{
+    APPLICATION_NAME, CONNECTION_FIXED, Chain, Hooks, Loader, LogSink, ROW_OVERHEAD, Stage, Stats,
+    spawn,
+};
 use polis_queue_adapter::jobs::config::TransportKind;
 use polis_queue_adapter::jobs::transport::Connector;
-use polis_routing_draw::cache::{Lookup, WeightsKey};
+use polis_routing_draw::cache::{CACHE_FIXED, ENTRY_OVERHEAD, Lookup, SLOT_OVERHEAD, WeightsKey};
 use polis_routing_draw::chain::{ChainState, NOTIFY_CHANNEL, Notice};
+use polis_routing_draw::{MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, StoredPlan};
 use postgres::{Client, NoTls};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +43,15 @@ struct Db {
     app: String,
     reader: String,
     wide: String,
+}
+
+/// What a result states: its chain, its root job and job, and its order key.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    chain: &'a Chain,
+    root: u8,
+    job: u8,
+    order_key: i64,
 }
 
 impl Db {
@@ -151,14 +166,18 @@ impl Db {
 
     /// A chain record.
     fn chain(&self, root: u8, state: &str) {
-        let key = chain().key().chain_key.to_hex();
+        self.chain_of(&chain(), root, state);
+    }
+
+    fn chain_of(&self, chain: &Chain, root: u8, state: &str) {
+        let key = chain.key().chain_key.to_hex();
         let mut su = self.su();
         su.batch_execute("SET session_replication_role = replica")
             .unwrap();
         su.execute(
             "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state) \
              VALUES($1,$2::text::uuid,$3,'routing_weights',$4,$5)",
-            &[&ENV, &uuid(root), &ZID, &key, &state],
+            &[&ENV, &uuid(root), &chain.zid, &key, &state],
         )
         .unwrap();
     }
@@ -213,14 +232,42 @@ impl Drop for Db {
 /// Writes a result of chain `root`, job `job`, at `order_key`, as the
 /// superuser with foreign keys off for this session.
 fn insert_result(su: &mut Client, root: u8, job: u8, order_key: i64) {
-    let key = chain().key().chain_key.to_hex();
     let output = stored_weights_bytes(&format!("plan-source/1:{order_key}"), 25);
+    let chain = &chain();
+    let at = At {
+        chain,
+        root,
+        job,
+        order_key,
+    };
+    insert_output(su, at, &output, &serde_json::json!({"skipped_updates": 2}));
+}
+
+/// Writes one result with this output and these facts.
+fn insert_output(su: &mut Client, at: At<'_>, output: &[u8], facts: &serde_json::Value) {
+    let At {
+        chain,
+        root,
+        job,
+        order_key,
+    } = at;
+    let key = chain.key().chain_key.to_hex();
+    let facts = facts.to_string();
     su.batch_execute("SET session_replication_role = replica")
         .unwrap();
     su.execute(
-        "INSERT INTO public.math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,code_digest,output,output_sha256) \
-         VALUES($1,$2::text::uuid,$3,$4::text::uuid,$5,$6,repeat('c',64),$7,encode(sha256($7),'hex'))",
-        &[&ENV, &uuid(job), &ZID, &uuid(root), &key, &order_key, &output],
+        "INSERT INTO public.math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,code_digest,output,output_sha256,facts) \
+         VALUES($1,$2::text::uuid,$3,$4::text::uuid,$5,$6,repeat('c',64),$7,encode(sha256($7),'hex'),$8::text::jsonb)",
+        &[
+            &ENV,
+            &uuid(job),
+            &chain.zid,
+            &uuid(root),
+            &key,
+            &order_key,
+            &output,
+            &facts,
+        ],
     )
     .unwrap();
 }
@@ -279,10 +326,20 @@ impl Running {
         hooks: Option<Box<dyn Hooks>>,
         log: Option<LogSink>,
     ) -> Self {
-        let key = chain().key();
-        let cache = Arc::new(RoutingWeightsCache::new(64 * 1024 * 1024, [key]).unwrap());
+        Self::start_chains(connector, vec![chain()], 64 * 1024 * 1024, hooks, log)
+    }
+
+    fn start_chains(
+        connector: Connector,
+        chains: Vec<Chain>,
+        budget: u64,
+        hooks: Option<Box<dyn Hooks>>,
+        log: Option<LogSink>,
+    ) -> Self {
+        let keys: Vec<WeightsKey> = chains.iter().map(Chain::key).collect();
+        let cache = Arc::new(RoutingWeightsCache::new(budget, keys).unwrap());
         let mut loader =
-            Loader::new(connector, ENV.into(), [chain()], Arc::clone(&cache)).with_backoff(quick);
+            Loader::new(connector, ENV.into(), chains, Arc::clone(&cache)).with_backoff(quick);
         if let Some(h) = hooks {
             loader = loader.with_hooks(h);
         }
@@ -309,6 +366,14 @@ impl Running {
             )),
             Lookup::Miss(_) => None,
         }
+    }
+
+    /// What a draw over the test chain's plan says it drew from: the math
+    /// update, the updates skipped and the chain's state.
+    fn drew_from(&self) -> (i64, Option<i64>, ChainState) {
+        let d = draw(&self.cache, &chain(), &[1, 2, 3], 0.5).unwrap();
+        let u = d.update();
+        (u.order_key, u.skipped_updates, u.chain_state)
     }
 
     fn wait(&self, what: &str, ok: impl Fn(&Self) -> bool) {
@@ -371,6 +436,7 @@ fn after_a_tick_reset_the_active_chain_is_served() {
     db.notify();
     run.wait("the new chain's plan", |r| r.held().map(|h| h.0) == Some(2));
     assert_eq!(run.held(), Some((2, job_bytes(20), ChainState::Active)));
+    assert_eq!(run.drew_from(), (2, Some(2), ChainState::Active));
 }
 
 /// A stopped chain alone keeps serving its newest result, with its state.
@@ -383,6 +449,7 @@ fn stopped_chain_keeps_serving_its_newest_result() {
     let run = Running::start(&db, None);
     run.wait("a plan", |r| r.held().is_some());
     assert_eq!(run.held(), Some((8, job_bytes(11), ChainState::Stopped)));
+    assert_eq!(run.drew_from(), (8, Some(2), ChainState::Stopped));
 }
 
 /// Each notified result is read once and held once; a second notice of the
@@ -630,17 +697,14 @@ fn a_notice_flood_never_starves_the_reads() {
     flood.join().unwrap();
 }
 
-/// A login that can read the votes table is not the reader role: the loader
-/// logs it, ends the session before it listens, and never holds a plan.
-#[test]
-fn a_login_that_can_read_votes_never_installs_a_plan() {
-    let db = Db::new();
-    db.chain(1, "active");
-    db.result(1, 10, 1);
+/// Starts the loader as the wide login, given the reader role and `grants`,
+/// and checks that it refuses every session: nothing listened for, read or
+/// held, and a line naming `relation`. The login is gone afterwards.
+fn a_wide_login_is_refused(db: &Db, grants: &str, relation: &str) {
     db.su()
         .batch_execute(&format!(
-            "CREATE ROLE {w} LOGIN; GRANT polis_routing_reader TO {w}; \
-             GRANT SELECT ON public.votes TO {w};",
+            "CREATE ROLE {w} LOGIN; GRANT polis_routing_reader TO {w}; {}",
+            grants.replace("$login", &db.wide),
             w = db.wide
         ))
         .unwrap();
@@ -656,16 +720,270 @@ fn a_login_that_can_read_votes_never_installs_a_plan() {
     assert_eq!(run.n(|s| &s.listens), 0);
     assert_eq!(run.n(|s| &s.reads), 0);
     assert!(run.n(|s| &s.failures) >= 1);
-    let lines = lines.lock().unwrap().clone();
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("\"event\":\"routing_weights_login_too_wide\"")),
-        "{lines:?}"
-    );
-    // The reader login, on the same database, loads the same result.
+    let line: serde_json::Value = serde_json::from_str(&lines.lock().unwrap()[0]).unwrap();
+    assert_eq!(line["event"], "routing_weights_login_too_wide");
+    assert_eq!(line["can_select"], relation);
+    drop(run);
+    db.su()
+        .batch_execute(&format!("DROP OWNED BY {w}; DROP ROLE {w}", w = db.wide))
+        .unwrap();
+}
+
+/// A login that can read the votes (the API's own can) never listens, reads
+/// or holds anything; the reader login on the same database loads.
+#[test]
+fn a_login_that_can_read_votes_never_installs_a_plan() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(&db, "GRANT SELECT ON public.votes TO $login;", "votes");
     let reader = Running::start(&db, None);
     reader.wait("the plan", |r| r.held().is_some());
+}
+
+/// Nor does a login that can read only the users table, which no list of the
+/// participation path's tables names; one column is enough.
+#[test]
+fn a_login_that_can_read_only_users_never_installs_a_plan() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(
+        &db,
+        "GRANT SELECT(email) ON public.users TO $login;",
+        "users",
+    );
+}
+
+/// A role whose own search path puts another function of the same name before
+/// the system's is refused all the same.
+#[test]
+fn a_search_path_cannot_hide_a_wide_login() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(
+        &db,
+        "GRANT SELECT ON public.votes TO $login; \
+         CREATE SCHEMA before_system; GRANT USAGE ON SCHEMA before_system TO $login; \
+         CREATE FUNCTION before_system.has_any_column_privilege(oid, text) RETURNS boolean \
+         LANGUAGE sql AS 'SELECT false'; \
+         ALTER ROLE $login SET search_path = before_system, pg_catalog;",
+        "votes",
+    );
+}
+
+/// Nor does a login that can read only a view a person made over what
+/// participants did.
+#[test]
+fn a_login_that_can_read_only_an_ordinary_view_never_installs_a_plan() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(
+        &db,
+        "CREATE VIEW public.who_voted AS SELECT zid, pid FROM public.votes; \
+         GRANT SELECT ON public.who_voted TO $login;",
+        "who_voted",
+    );
+}
+
+/// An extension in `public` that grants its own views to every login, as
+/// `pg_stat_statements` does, does not make the reader login wide; and it
+/// hides no login that is: one that can read the users, the votes or an
+/// ordinary view is refused, by that relation's name.
+#[test]
+fn an_extensions_views_neither_refuse_the_reader_nor_hide_a_wide_login() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    db.su()
+        .batch_execute(
+            "CREATE EXTENSION pg_stat_statements SCHEMA public; \
+             CREATE VIEW public.who_voted AS SELECT zid, pid FROM public.votes;",
+        )
+        .unwrap();
+    let granted: bool = db
+        .su()
+        .query_one(
+            "SELECT has_table_privilege($1::text::name, 'public.pg_stat_statements', 'SELECT')",
+            &[&db.reader],
+        )
+        .unwrap()
+        .get(0);
+    assert!(granted, "the extension grants its view to every login");
+    let reader = Running::start(&db, None);
+    reader.wait("the plan", |r| r.held().is_some());
+    assert_eq!(reader.n(|s| &s.wide_login), 0);
+    drop(reader);
+    for (grant, relation) in [
+        ("GRANT SELECT(email) ON public.users TO $login;", "users"),
+        ("GRANT SELECT ON public.votes TO $login;", "votes"),
+        ("GRANT SELECT ON public.who_voted TO $login;", "who_voted"),
+    ] {
+        a_wide_login_is_refused(&db, grant, relation);
+    }
+}
+
+/// A relation a person made is asked about even when it has the name of an
+/// installed extension's own: here the extension is in another schema, and
+/// the view of its name in `public` shows who voted.
+#[test]
+fn a_persons_view_with_an_extensions_name_is_refused() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(
+        &db,
+        "CREATE SCHEMA elsewhere; CREATE EXTENSION pg_stat_statements SCHEMA elsewhere; \
+         CREATE VIEW public.pg_stat_statements AS SELECT zid, pid FROM public.votes; \
+         GRANT SELECT ON public.pg_stat_statements TO $login;",
+        "pg_stat_statements",
+    );
+}
+
+/// The plan the rule side built and stored, read back through the loader,
+/// draws what the plan as built drew: the same comment, the same refusal and
+/// the same receipt, for every rule the stored form carries, over every
+/// committed candidate list and unit.
+#[test]
+fn stored_plan_loaded_draws_as_built() {
+    let db = Db::new();
+    let fixture = StoredDraws::read();
+    let chains: Vec<Chain> = (100..)
+        .zip(&fixture.plans)
+        .map(|(zid, p)| p.chain(zid))
+        .collect();
+    for ((n, chain), plan) in (1u8..).zip(&chains).zip(&fixture.plans) {
+        db.chain_of(chain, n, "active");
+        let at = At {
+            chain,
+            root: n,
+            job: 100 + n,
+            order_key: i64::from(n),
+        };
+        // Facts of another shape state no number of skipped updates, and the
+        // plan is served all the same.
+        let facts = match n {
+            1 => serde_json::json!({"skipped_updates": 4}),
+            2 => serde_json::json!({}),
+            3 => serde_json::json!({"skipped_updates": "4"}),
+            4 => serde_json::json!({"skipped_updates": -1}),
+            _ => serde_json::json!({"skipped_updates": 1.5}),
+        };
+        insert_output(&mut db.su(), at, &plan.stored, &facts);
+    }
+    let run = Running::start_chains(db.connector(), chains.clone(), 64 * 1024 * 1024, None, None);
+    run.wait("every plan", |r| {
+        r.n(|s| &s.installs) == chains.len() as u64
+    });
+    let mut drew = 0;
+    for ((n, chain), plan) in (1i64..).zip(&chains).zip(&fixture.plans) {
+        drew += plan.check(&fixture.units, |candidates, unit| {
+            let d = draw(&run.cache, chain, candidates, unit)?;
+            assert_eq!(d.update().order_key, n);
+            assert_eq!(d.update().skipped_updates, (n == 1).then_some(4));
+            assert_eq!(d.update().chain_state, ChainState::Active);
+            Ok(d)
+        });
+    }
+    assert!(drew > 1_000, "{drew}");
+    assert_eq!(run.n(|s| &s.reads), 1, "no draw started a read");
+}
+
+/// The bytes a read of `n` chains takes before its statement.
+fn read_reservation(n: u64) -> u64 {
+    n * (MAX_STORED_BYTES as u64 + ROW_OVERHEAD) + MAX_READ_PEAK_BYTES
+}
+
+/// The budget's own charges with `n` chains and the connection open.
+fn standing(n: u64) -> u64 {
+    CACHE_FIXED + n * SLOT_OVERHEAD + CONNECTION_FIXED
+}
+
+/// A budget that takes two chains' rows and a read's peak, but not both plans
+/// beside them, still holds both after one connect: the one that found no
+/// room is read again alone.
+#[test]
+fn a_plan_without_room_beside_the_others_rows_is_read_again_alone() {
+    let db = Db::new();
+    let chains: Vec<Chain> = [ZID, ZID + 1]
+        .into_iter()
+        .map(|zid| Chain { zid, ..chain() })
+        .collect();
+    let output = stored_weights_bytes("plan-source/1:1", 25);
+    let charge = StoredPlan::read(&output).unwrap().charged_bytes() + ENTRY_OVERHEAD;
+    for (n, chain) in (1u8..).zip(&chains) {
+        db.chain_of(chain, n, "active");
+        let at = At {
+            chain,
+            root: n,
+            job: 10 + n,
+            order_key: 1,
+        };
+        insert_output(&mut db.su(), at, &output, &serde_json::json!({}));
+    }
+    let budget = standing(2) + read_reservation(2) + 2 * charge - 1;
+    let run = Running::start_chains(db.connector(), chains, budget, None, None);
+    run.wait("both plans", |r| r.n(|s| &s.installs) == 2);
+    assert_eq!(run.n(|s| &s.reads), 2);
+    assert_eq!(run.n(|s| &s.refused), 0);
+}
+
+/// A plan that never fits is read once and refused, not read for ever: with
+/// room for one chain's read and for no plan beside it, one connect reads each
+/// of two chains once, alone, and holds neither. Should the bound go, the log
+/// sink ends the loader's thread after a few reads, so this test fails by its
+/// counts and the process lives.
+#[test]
+fn a_plan_that_never_fits_is_not_read_for_ever() {
+    let db = Db::new();
+    let chains: Vec<Chain> = [ZID, ZID + 1]
+        .into_iter()
+        .map(|zid| Chain { zid, ..chain() })
+        .collect();
+    let output = stored_weights_bytes("plan-source/1:1", 25);
+    for (n, chain) in (1u8..).zip(&chains) {
+        db.chain_of(chain, n, "active");
+        let at = At {
+            chain,
+            root: n,
+            job: 10 + n,
+            order_key: 1,
+        };
+        insert_output(&mut db.su(), at, &output, &serde_json::json!({}));
+    }
+    let lines = AtomicU64::new(0);
+    let sink: LogSink = Arc::new(move |l: &str| {
+        let n = lines.fetch_add(1, Ordering::SeqCst);
+        assert!(n < 10, "a plan that never fits is read for ever: {l}");
+    });
+    let budget = standing(2) + read_reservation(1);
+    let run = Running::start_chains(db.connector(), chains, budget, None, Some(sink));
+    run.wait("both chains read", |r| r.n(|s| &s.reads) >= 2);
+    // Long enough for the loader to be waiting for notices again.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(run.n(|s| &s.reads), 2);
+    assert_eq!(run.n(|s| &s.refused), 2);
+    assert_eq!(run.n(|s| &s.installs), 0);
+    assert_eq!(run.n(|s| &s.connects), 1);
+}
+
+/// A read takes its row at its largest and a read's peak before it runs: one
+/// byte short of both, nothing is read; with room for the plan too, it is.
+#[test]
+fn a_read_reserves_its_row_and_its_peak() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    let budget = standing(1) + read_reservation(1);
+    let short = Running::start_chains(db.connector(), vec![chain()], budget - 1, None, None);
+    short.wait("a refused read", |r| r.n(|s| &s.refused) == 1);
+    assert_eq!(short.n(|s| &s.reads), 0);
+    drop(short);
+    let enough = budget + 64 * 1024;
+    let run = Running::start_chains(db.connector(), vec![chain()], enough, None, None);
+    run.wait("the plan", |r| r.held().is_some());
 }
 
 /// The loader's lines: one when it listens (its backend and the chains

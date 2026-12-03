@@ -115,7 +115,7 @@ fn missing_delphi_claim_is_a_refusal_not_an_uncertain_write() {
         v["error"]["action"]
             .as_str()
             .unwrap()
-            .contains("polis delphi access grant"),
+            .contains("ask a site administrator"),
         "{v}"
     );
     let requests = s.join().unwrap();

@@ -16,7 +16,10 @@ COPY --from=queue-rs . .
 # (polismath/delphi_storage/topic_map.py); `polis-topic-map from-run` makes
 # the map of a run stored before that. polis-topic-names, the topic namer,
 # is built beside them too: a run given --namer calls it to name its topics
-# (umap_narrative/topic_namer.py).
+# (umap_narrative/topic_namer.py). polis-routing-jobs, the comment scores
+# worker (docker-compose.yml: scores-worker), is built by a command of its own:
+# in one command cargo gives a shared dependency every package's features, and
+# polis-math-routing's would change how the other four are compiled.
 RUN --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
     cargo build --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
       --bin polis-jobs --bin polis-delphi-shadow --bin polis-topic-map --bin polis-topic-names \
@@ -28,7 +31,10 @@ RUN --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
  && /polis-jobs --version && /polis-delphi-shadow --version \
  && /polis-topic-map 2>&1 | grep -q "polis-topic-map store" \
  && /polis-topic-map 2>&1 | grep -q "polis-topic-map derived-worker" \
- && /polis-topic-map 2>&1 | grep -q "polis-topic-map shadow-scheduler"
+ && /polis-topic-map 2>&1 | grep -q "polis-topic-map shadow-scheduler" \
+ && cargo build --release --locked -p polis-math-routing --bin polis-routing-jobs \
+ && cp target/release/polis-routing-jobs /polis-routing-jobs \
+ && /polis-routing-jobs --version
 
 # Explicit reference binary; never copied into the final image.
 FROM polis-jobs AS polis-jobs-test
@@ -177,6 +183,9 @@ COPY --from=polis-jobs /polis-topic-map /usr/local/bin/polis-topic-map
 # The topic namer. Nothing runs it unless a run is given --namer, and no
 # admission gives one yet.
 COPY --from=polis-jobs /polis-topic-names /usr/local/bin/polis-topic-names
+# The comment scores worker. Nothing starts it but the profile-gated
+# scores-worker service; it exits 0 at once unless POLIS_JOBS_ROUTING_WORKER=1.
+COPY --from=polis-jobs /polis-routing-jobs /usr/local/bin/polis-routing-jobs
 
 # Copy source code from builder stage (already built into the package)
 COPY --from=builder /app/polismath/ ./polismath/

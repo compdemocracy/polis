@@ -317,7 +317,7 @@ fn account_signins_are_separate_even_for_aliases_on_the_same_origin() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for _ in 0..4 {
+        while requests.len() < 4 {
             let start = std::time::Instant::now();
             let mut socket = loop {
                 match listener.accept() {
@@ -343,7 +343,11 @@ fn account_signins_are_separate_even_for_aliases_on_the_same_origin() {
                 assert!(n > 0);
                 bytes.extend_from_slice(&buf[..n]);
             }
-            requests.push(String::from_utf8(bytes).unwrap());
+            let request = String::from_utf8(bytes).unwrap();
+            // Asked after a sign-in and by auth status (tests/site_admin.rs).
+            if !request.starts_with("GET /api/v3/delphi/entitlements?caller=me ") {
+                requests.push(request);
+            }
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
         }
         requests

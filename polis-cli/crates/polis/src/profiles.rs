@@ -330,7 +330,7 @@ fn persist(site: &str, url: &str, record: &SavedToken, keychain: bool) -> Result
     if keychain && keychain_supported() {
         let value = serde_json::to_string(record).unwrap();
         if keychain_set(site, url, &value).is_ok() {
-            write_record(site, url, &SavedToken::pointer(site, url))?;
+            write_record(site, url, &record.to_pointer())?;
             return Ok(STORAGE_KEYCHAIN);
         }
     }
@@ -459,6 +459,13 @@ struct SavedToken {
     /// A secret-free pointer: the record itself is in the macOS Keychain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     keychain: bool,
+    /// The site said this sign-in is a site administrator's. It decides what the
+    /// CLI shows, never what the site allows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    site_admin: bool,
+    /// For an environment token's answer only: which token was asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_sha256: Option<String>,
 }
 impl SavedToken {
     fn record(site: &str, url: &str, token: &str, session: Option<Session>) -> Self {
@@ -469,6 +476,8 @@ impl SavedToken {
             token: Some(token.into()),
             session,
             keychain: false,
+            site_admin: false,
+            token_sha256: None,
         }
     }
     fn tombstone(site: &str, url: &str) -> Self {
@@ -479,6 +488,15 @@ impl SavedToken {
             token: None,
             session: None,
             keychain: false,
+            site_admin: false,
+            token_sha256: None,
+        }
+    }
+    /// What the file keeps when this record itself goes to the Keychain.
+    fn to_pointer(&self) -> Self {
+        Self {
+            site_admin: self.site_admin,
+            ..Self::pointer(&self.site, &self.origin)
         }
     }
     fn pointer(site: &str, url: &str) -> Self {
@@ -721,17 +739,71 @@ pub fn store_session(
     if let Some(refresh) = &session.refresh_token {
         validate_token(refresh)?;
     }
+    let mut record = SavedToken::record(site, url, token, Some(session));
     let keychain = if rotation {
-        file_read(site, url)?.is_some_and(|p| p.keychain)
+        let previous = file_read(site, url)?;
+        // The same account, so the same answer. A new sign-in is asked again.
+        record.site_admin = previous.as_ref().is_some_and(|p| p.site_admin);
+        previous.is_some_and(|p| p.keychain)
     } else {
         keychain_allowed()
     };
-    persist(
-        site,
-        url,
-        &SavedToken::record(site, url, token, Some(session)),
-        keychain,
-    )
+    persist(site, url, &record, keychain)
+}
+
+// Whether the site said this sign-in is a site administrator's. Kept on the
+// file record (the secret-free pointer when the sign-in is in the Keychain), so
+// reading it never needs the Keychain. A token from the environment has no
+// record of its own: its answer is kept beside the sign-in, for that token only.
+fn override_scope(url: &str) -> String {
+    format!("{url}#token-override")
+}
+fn token_digest(token: &str) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(token.as_bytes()))
+}
+/// The kept answer. Reads one small file; anything unexpected is no.
+pub fn site_admin(site: &str, url: &str) -> bool {
+    let read = |scope: &str| file_read_mode(site, scope, false).ok().flatten();
+    if token_override_present(site) {
+        let Ok(Some(token)) = token_override(site) else {
+            return false;
+        };
+        return read(&override_scope(url)).is_some_and(|r| {
+            r.site_admin && r.token_sha256.as_deref() == Some(token_digest(&token).as_str())
+        });
+    }
+    read(url).is_some_and(|r| {
+        r.site_admin
+            && if r.keychain {
+                keychain_supported()
+            } else {
+                r.token.is_some()
+            }
+    })
+}
+/// Keep the site's answer about `token`, if it is still the one in use.
+pub fn store_site_admin(site: &str, url: &str, token: &str, answer: bool) -> Result<()> {
+    let _lock = credential_lock(site, url)?;
+    if token_override_present(site) {
+        let scope = override_scope(url);
+        if file_read(site, &scope)?.is_none() && !answer {
+            return Ok(());
+        }
+        let mut record = SavedToken::tombstone(site, &scope);
+        record.site_admin = answer;
+        record.token_sha256 = answer.then(|| token_digest(token));
+        return write_record(site, &scope, &record);
+    }
+    let current = load(site, url)?.and_then(|r| r.token);
+    let Some(mut record) = file_read(site, url)? else {
+        return Ok(());
+    };
+    if current.as_deref() != Some(token) || record.site_admin == answer {
+        return Ok(());
+    }
+    record.site_admin = answer;
+    write_record(site, url, &record)
 }
 
 // Participant records always use the owner-only file, never the account token
@@ -891,6 +963,32 @@ mod file_store_tests {
                 );
                 assert!(!file_read(site, url).unwrap().unwrap().keychain);
             }
+            // The site administrator answer: kept through a refresh, dropped by a
+            // new sign-in, and never given to a token it was not about.
+            let sign_in = |access: &str, rotation: bool| {
+                let _lock = credential_lock(site, url).unwrap();
+                let session = Session {
+                    issuer: "http://127.0.0.1:12345/".into(),
+                    client_id: "fixture-client".into(),
+                    audience: "users".into(),
+                    expires_at: 123456,
+                    refresh_token: Some("fixture-refresh".into()),
+                };
+                store_session(site, url, access, session, rotation).unwrap();
+            };
+            sign_in("fixture-first", false);
+            assert!(!site_admin(site, url));
+            store_site_admin(site, url, "fixture-first", true).unwrap();
+            assert!(site_admin(site, url));
+            let kept = file_read(site, url).unwrap().unwrap();
+            let pointer = kept.to_pointer();
+            assert!(pointer.site_admin && pointer.keychain && pointer.token.is_none());
+            sign_in("fixture-refreshed", true);
+            assert!(site_admin(site, url));
+            sign_in("fixture-second", false);
+            assert!(!site_admin(site, url));
+            store_site_admin(site, url, "fixture-refreshed", true).unwrap();
+            assert!(!site_admin(site, url));
             write_record(site, url, &SavedToken::pointer(site, url)).unwrap();
             store_file(site, url, "fixture-file").unwrap();
             assert_eq!(token(site, url).unwrap().as_deref(), Some("fixture-file"));
