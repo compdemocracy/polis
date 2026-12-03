@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { lane, lettersAt } from "../src/groups.js";
 import { interval } from "../src/marks.js";
 import { finding, method, notUsed, readDocument, status, votesAxis } from "../src/report.js";
 import { days, modelName, smart } from "../src/words.js";
@@ -38,6 +39,30 @@ test("what had enough consensus, as one sentence", () => {
   const many = { ...t, statement: { ...t.statement, offered: [2, 1, 4] }, cites: [2, 1, 4] };
   assert.match(finding(town, many), /\. The 3 most important are in the statement$/);
   assert.match(finding(town, { ...many, cites: [2, 1] }), /\. The 3 most important could go in the statement$/);
+});
+
+test("where nobody could say important, what chose is consensus", () => {
+  const doc = fixture("three-groups.report");
+  doc.order = "consensus";
+  const t = doc.topics.find((x) => x.statement);
+  t.statement.offered = t.statement.offered.slice(0, 3);
+  const report = readDocument(doc);
+  assert.match(finding(report, report.topicById.get(t.id)), /\. The 3 with the most consensus (are in|could go in) the statement$/);
+  assert.doesNotMatch(finding({ ...report, heldBack: 1 }, report.topicById.get(t.id)), /The 3/, "not once a comment was taken out");
+});
+
+test("the groups' letters never cover one another and stay on their lane, at every width", () => {
+  for (const shares of [[0.5, 0.5], [0.02, 0.98], [0.9, 0.95, 0.99, 0.97, 0.94], [0, 0.1, 0.2, 0.3, 0.4], [0.5, 0.62, 0.74, 0.86, 1], [1, 1, 1]]) {
+    for (const W of [100, 108, 240, 330]) {
+      const at = lettersAt(shares, W);
+      assert.deepEqual(at.map((p) => p.i).sort(), shares.map((_, i) => i));
+      const x = at.map((p) => p.x);
+      assert.ok(Math.min(...x) >= 0 && Math.max(...x) <= W, `${shares} on ${W}: ${x}`);
+      for (let i = 1; i < x.length; i++) assert.ok(x[i] - x[i - 1] >= 18 - 1e-9, `${shares} on ${W}: ${x}`);
+    }
+  }
+  assert.deepEqual(lettersAt([0.1, 0.8], 200).map((p) => p.x), [20, 160], "where there is room, at its share");
+  assert.equal(lane(town, town.byId.get(3), 240).split('class="ab"').length - 1, 3);
 });
 
 test("a comment taken out after the report was made is nowhere, and a topic with none left is not shown", () => {

@@ -9,24 +9,30 @@ import { capital, esc, num, plural, spelled } from "./words.js";
 const apart = (c) => (c.stand === "opposed" ? "op" : c.stand === "few" ? "few" : "near");
 const NEAR = { op: "clearly on opposite sides", near: "not clearly", few: "too few votes to say" };
 
-/* A group's letter at its share of agree. Letters that would lie on one another stand side by side at their middle. */
-function lane(report, c) {
-  const places = c.share.map((s, i) => ({ label: esc(report.groups[i].label), at: 100 * s })).sort((a, b) => a.at - b.at);
+/* Where each group's letter stands on a lane W wide: at its share of agree, and
+   beside one another where they would lie on one another, never past an end. */
+const LETTER = 18;
+export function lettersAt(shares, W) {
+  const near = Math.max(LETTER, 0.075 * W);
+  const place = (items) => {
+    const half = ((items.length - 1) * LETTER) / 2;
+    const mid = items.reduce((a, p) => a + p.x, 0) / items.length;
+    const at = Math.max(half, Math.min(W - half, mid));
+    return { items, from: at - half, to: at + half };
+  };
   const runs = [];
-  for (const p of places) {
-    const run = runs[runs.length - 1];
-    if (run && p.at - run[run.length - 1].at < 7.5) run.push(p);
-    else runs.push([p]);
+  for (const p of shares.map((s, i) => ({ i, x: s * W })).sort((a, b) => a.x - b.x)) {
+    let run = place([p]);
+    while (runs.length && run.from - runs[runs.length - 1].to < near) run = place([...runs.pop().items, ...run.items]);
+    runs.push(run);
   }
-  const letters = runs
-    .map((run) => {
-      const mid = run.reduce((a, p) => a + p.at, 0) / run.length;
-      return run.map((p, j) => `<b class="ab" style="left:${mid.toFixed(1)}%;margin-left:${(j - (run.length - 1) / 2) * 18 - 9}px">${p.label}</b>`).join("");
-    })
-    .join("");
-  const lo = places[0].at;
-  const hi = places[places.length - 1].at;
-  return `<span class="lane ${apart(c)}"><i class="half"></i><i class="ln" style="left:${lo.toFixed(1)}%;width:${(hi - lo).toFixed(1)}%"></i>${letters}</span>`;
+  return runs.flatMap((run) => run.items.map((p, j) => ({ i: p.i, x: run.from + j * LETTER })));
+}
+export function lane(report, c, W) {
+  const letters = lettersAt(c.share, W).map((p) => `<b class="ab" style="left:${p.x.toFixed(1)}px">${esc(report.groups[p.i].label)}</b>`);
+  const lo = 100 * Math.min(...c.share);
+  const hi = 100 * Math.max(...c.share);
+  return `<i class="half"></i><i class="ln" style="left:${lo.toFixed(1)}%;width:${(hi - lo).toFixed(1)}%"></i>${letters.join("")}`;
 }
 
 function rung(report, c) {
@@ -34,7 +40,7 @@ function rung(report, c) {
   const counts = each.map(([l, v]) => `<span><b>${l}</b> ${num(v[0])} agree, ${num(v[1])} disagree<span class="ps2">, ${num(v[2])} pass</span></span>`).join("");
   const said = `${esc(c.text)} ${each.map(([l, v]) => `Group ${l}: ${v[0]} agree, ${v[1]} disagree, ${v[2]} pass.`).join(" ")} ${report.byImportance ? `${c.important} of ${c.voters} voters said important. ` : ""}${capital(status(report, c))}. Show the votes.`;
   const important = report.byImportance ? `<span class="im">${num(c.important)} of ${num(c.voters)}</span>` : "";
-  return `<li class="lr big"><button type="button" class="lb" data-comment="${c.id}" aria-expanded="false" aria-label="${said}"><span class="tx">${esc(c.text)}</span><span class="cnt">${counts}</span>${lane(report, c)}${important}</button></li>`;
+  return `<li class="lr big"><button type="button" class="lb" data-comment="${c.id}" aria-expanded="false" aria-label="${said}"><span class="tx">${esc(c.text)}</span><span class="cnt">${counts}</span><span class="lane ${apart(c)}" data-lane="${c.id}"></span>${important}</button></li>`;
 }
 
 function ladder(report, comments) {
@@ -66,16 +72,17 @@ export function groupsSection(report) {
     return `<article class="card gc"><header><h3>Group ${esc(g.label)}</h3><p class="label">${num(g.members)} of the ${num(report.grouped)} people in a group</p></header>${said}</article>`;
   };
 
-  const most = Math.max(...lists.map((l) => l.length));
   const shared = chosen.filter((c) => lists.every((l) => l.includes(c.id)));
   const onAll = !shared.length ? "" : ` ${capital(spelled(shared.length))} ${shared.length === 1 ? "is" : "are"} on every group’s list${shared.every((c) => c.stand === "opposed") ? `, because the groups stand on opposite sides of ${shared.length === 1 ? "it" : "them"}` : ""}.`;
   const agreed = report.comments.filter((c) => c.stand === "agree").length;
-  const statements = report.statements.length ? ' <a href="#statements">The collective statements</a> are about those.' : "";
+  // Said only where it is so: a statement can also rest on a comment all groups disagree with.
+  const about = report.statements.length && report.statements.every((t) => t.cites.every((id) => report.byId.get(id).stand === "agree"));
+  const statements = about ? ' <a href="#statements">The collective statements</a> are about those.' : "";
   return (
     '<section id="differ"><h2>How the groups differ</h2><p class="intro">People are in a group because of how they voted, and nothing else.</p>' +
     (written ? `<div class="gs">${report.groups.map(groupCard).join("")}</div>` : "") +
     (chosen.length
-      ? `<figure class="plate fig"><figcaption>The comments most representative of the groups</figcaption><p class="sub">Polis’s math chooses up to ${spelled(most)} for each group: the comments it voted on most unlike everyone else.${onAll}</p>${ladder(report, chosen)}</figure>`
+      ? `<figure class="plate fig"><figcaption>The comments most representative of the groups</figcaption><p class="sub">Polis’s math chooses them: for each group, the comments it voted on most unlike everyone else.${onAll}</p>${ladder(report, chosen)}</figure>`
       : "") +
     (agreed ? `<p class="after">On ${num(agreed)} of the ${plural(report.comments.length, "comment")}, all groups agree.${statements}</p>` : "") +
     "</section>"

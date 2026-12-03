@@ -36,6 +36,7 @@ html {
   }
 }
 body {
+  overflow-wrap: anywhere;
   margin: 0;
   background: var(--ground);
   color: var(--ink);
@@ -244,7 +245,7 @@ main {
   margin: 6px 0 0 !important;
 }
 .km-t {
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .bars {
   display: grid;
@@ -1953,6 +1954,7 @@ p + .tw {
   color: var(--ink);
 }
 .lane {
+  min-width: 0;
   position: relative;
   display: block;
   height: 20px;
@@ -1983,6 +1985,7 @@ p + .tw {
 }
 .ab {
   position: absolute;
+  margin-left: -9px;
   top: 1px;
   width: 18px;
   height: 18px;
@@ -2004,6 +2007,7 @@ p + .tw {
   color: var(--ink2);
 }
 .ll .ab {
+  margin-left: 0;
   position: static;
   display: inline-block;
   margin-right: 3px;
@@ -2141,6 +2145,21 @@ p + .tw {
 /* ---- more than two groups: the bars fill as many rows as they need ---- */
 .bars.many {
   grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+}
+
+/* ---- an opened comment or a long word never widens the page ---- */
+.unit,
+.card,
+.card > *,
+.cols > *,
+.tp > *,
+.bars > * {
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  .fan .cap {
+    white-space: normal;
+  }
 }
 
 .message {

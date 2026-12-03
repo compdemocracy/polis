@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { howPage } from "../src/how.js";
-import { overviewPage, topicBody, topicByTopic } from "../src/overview.js";
+import { everyComment, overviewPage, topicBody, topicByTopic } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { statementPage } from "../src/statement.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
@@ -86,6 +86,37 @@ test("what was taken out is counted, and its words are nowhere", () => {
   const report = readDocument(fixture("three-groups.reader"));
   assert.ok(!allPages(report).includes(stored));
   assert.match(textOf(howPage(report, links)), /the 9 that participants were shown.*Since then 1 comment was taken out of it/);
+});
+
+test("once a comment was taken out, a statement's page does not say what the model was given or used", () => {
+  const report = readDocument(fixture("three-groups.reader"));
+  const text = textOf(statementPage(report, links, report.topicById.get("1_1")));
+  absent(text, /could go in|the model chose|All are used|This one has|Given/);
+  assert.match(text, /Since then 1 comment was taken out of this report, with every sentence that rested on it\./);
+});
+
+test("that the statements are about what all groups agree on is said only where it is so", () => {
+  const doc = fixture("three-groups.report");
+  absent(textOf(overviewPage(readDocument(doc), links)), /are about those/, "a comment all groups disagree with is in the statement");
+  doc.topics.find((t) => t.statement).statement.sentences.pop();
+  assert.match(textOf(overviewPage(readDocument(doc), links)), /The collective statements are about those\./);
+});
+
+test("the orders offered are those that mean something", () => {
+  const orders = (doc) => [...everyComment(readDocument(doc), readDocument(doc).topics[0], "agreed", () => "").matchAll(/data-comments="([a-z]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(orders(fixture("three-groups.report")), ["important", "agreed", "divided"]);
+  assert.deepEqual(orders(fixture("biodiversity.report")), ["agreed", "divided"]);
+  assert.deepEqual(orders(withGroups(fixture("biodiversity.report"), 1)), ["agreed"]);
+  assert.deepEqual(orders(withGroups(fixture("biodiversity.report"), 0)), ["voted"]);
+});
+
+test("one of everything is said as one", () => {
+  const doc = fixture("three-groups.report");
+  doc.topics = doc.topics.filter((t) => t.id === "0_2").map((t) => ({ ...t, inside: null }));
+  doc.comments = doc.comments.filter((c) => c.id === 6);
+  doc.groups.forEach((g) => (g.representative = []));
+  doc.how_groups_differ = null;
+  absent(textOf(allPages(readDocument(doc))), /\b1 (comments|topics|votes)\b/);
 });
 
 test("people's and a model's words are text, never markup", () => {

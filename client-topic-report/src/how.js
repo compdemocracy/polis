@@ -1,6 +1,6 @@
 /* /conversationReport/<report id>/how: what ran, in order, from what the report
    itself records. Nothing is said here that the document or its contract does
-   not hold. */
+   not hold, but for the last step, which is true of any report. */
 import { code, seconds, thresholdWords } from "./statement.js";
 import { at, day, esc, list, modelName, num, plural } from "./words.js";
 
@@ -27,7 +27,7 @@ export function howPage(report, links) {
   const layers = new Set(report.topics.map((t) => t.level)).size;
   step(
     "A pipeline found the topics",
-    `Each comment’s words became numbers (an embedding), and comments that say similar things were clustered${layers > 1 ? " at several levels of detail, so a topic can sit inside another" : ""}. Two clusters with exactly the same comments are one topic here, which leaves ${plural(report.topics.length, "topic")}.`,
+    `Each comment’s words became numbers (an embedding), and comments that say similar things were clustered${layers > 1 ? " at several levels of detail, so a topic can sit inside another" : ""}. Two clusters with exactly the same comments are one topic here, which leaves ${plural(report.topicsMade, "topic")}.`,
     `Job id ${code(report.run.job_id)}${report.run.created_at ? `, ${day(Date.parse(report.run.created_at))}` : ""}.${report.run.topic_model && report.run.topic_model !== "none" ? ` The topics were named by ${esc(modelName(report.run.topic_model))}.` : ""}`,
   );
   step(
@@ -43,7 +43,7 @@ export function howPage(report, links) {
     const { made, offered } = report.difference;
     step(
       `${esc(modelName(made.model))} generated how the groups differ`,
-      `One call for all groups together, from ${plural(offered.length, "comment")}: those the math chose as most representative of each group, and those the groups are furthest apart on. ${at(made.started_at_ms)}, ${seconds(made)}, ${num(made.output_tokens)} tokens generated. Job id ${code(made.job_id)}.`,
+      `One call for all groups together, from ${report.heldBack ? "the comments of two kinds" : plural(offered.length, "comment")}: those the math chose as most representative of each group, and those the groups are furthest apart on. ${at(made.started_at_ms)}, ${seconds(made)}, ${num(made.output_tokens)} tokens generated. Job id ${code(made.job_id)}.`,
     );
   }
   if (report.narratives.length) {
@@ -56,7 +56,7 @@ export function howPage(report, links) {
   if (report.statements.length) {
     step(
       `${models(report.statements.map((t) => t.statement))} generated the statements`,
-      "One call for each statement, from the comments that could go in. Each statement’s own page says what was used.",
+      `One call for each statement, from the comments that could go in. Each statement’s own page says ${report.heldBack ? "more. The counts are of the comments still in this report" : "what was used"}.`,
       table(["Statement", "Enough consensus to include", "Could go in", "In it"], report.statements.map((t) => [`<a href="${links.statement(t.id)}">${esc(t.name)}</a>`, num(t.included.length), num(t.statement.offered.length), num(t.cites.length)])),
     );
   }
@@ -70,6 +70,6 @@ export function howPage(report, links) {
   const items = steps.map(([title, body], i) => `<li id="step-${i + 1}"><h2>${title}</h2>${body}</li>`).join("");
   return (
     `<main class="stats vals how"><nav class="crumb"><a href="${links.report}">${report.statements.length ? "All collective statements" : "The report"}</a></nav>` +
-    `<header class="top"><h1>How was this generated?</h1><p class="desc">${esc(report.title)}. What ran, in order, from the records kept of it.</p></header><ol class="steps2">${items}</ol></main>`
+    `<header class="top"><h1>How was this generated?</h1><p class="desc">${esc(report.title)}</p><p class="desc">What ran, in order, from the records kept of it.</p></header><ol class="steps2">${items}</ol></main>`
   );
 }

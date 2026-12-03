@@ -154,6 +154,7 @@ export function readDocument(doc) {
     dates: days(doc.conversation.first_vote_ms, doc.conversation.last_vote_ms),
     submitted: doc.conversation.comments,
     heldBack: doc.held_back,
+    topicsMade: doc.topics.length,
     readAt: doc.read_at_ms,
     run: doc.run,
     math: doc.math,
@@ -201,9 +202,10 @@ export function finding(report, t) {
   if (n === 1) return `The one comment on this topic ${had ? "had" : "did not have"} high enough consensus to include` + (rejected.length ? `, because ${report.say.disagree}` : "");
   let s = (had === 0 ? `None of the ${n}` : had === n ? `All ${n}` : `${had} of ${n}`) + " comments on this topic had high enough consensus to include";
   if (rejected.length) s += rejected.every((c) => c.sameSide || report.groups.length === 1) ? `, ${rejected.length} of them because ${report.say.disagree}` : `, ${rejected.length} of them on disagreeing`;
-  if (t.statement && had > t.statement.offered.length) {
+  // What the model was given is not known any more once a comment was taken out.
+  if (t.statement && !report.heldBack && had > t.statement.offered.length) {
     const offered = t.statement.offered.length;
-    s += `. The ${offered} most important ${t.cites.length === offered ? "are in" : "could go in"} the statement`;
+    s += `. The ${offered} ${report.byImportance ? "most important" : "with the most consensus"} ${t.cites.length === offered ? "are in" : "could go in"} the statement`;
   }
   return s;
 }

@@ -2,6 +2,7 @@
    reads the report once, draws the page the address names, and answers what is
    chosen on it. */
 import { locator, scatter, swarm } from "./charts.js";
+import { lane } from "./groups.js";
 import { evidence, picture, pictureButton } from "./marks.js";
 import { howPage } from "./how.js";
 import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
@@ -45,11 +46,17 @@ function drawScatter(el, again = false) {
   el.dataset.width = W;
   el.innerHTML = scatter(report, W, places, measure);
 }
-const drawChart = (el) => (el.hasAttribute("data-scatter") ? drawScatter(el) : drawSwarm(el));
+function drawLane(el) {
+  const W = Math.floor(el.clientWidth);
+  if (!W || el.dataset.width === String(W)) return;
+  el.dataset.width = W;
+  el.innerHTML = lane(report, report.byId.get(Number(el.dataset.lane)), W);
+}
+const drawChart = (el) => (el.hasAttribute("data-scatter") ? drawScatter(el) : el.hasAttribute("data-lane") ? drawLane(el) : drawSwarm(el));
 // In the next frame: a chart changes its own height, which the observer would report as a loop.
 const resized = new ResizeObserver((entries) => requestAnimationFrame(() => entries.forEach((e) => drawChart(e.target))));
 function watch(inside) {
-  all("[data-swarm], [data-scatter]", inside).forEach((el) => {
+  all("[data-swarm], [data-scatter], [data-lane]", inside).forEach((el) => {
     drawChart(el);
     resized.observe(el);
   });
@@ -99,7 +106,9 @@ function openFromDot(d) {
     if (t.statement && t.included.some((c) => c.id === id)) {
       const p = document.createElement("p");
       p.className = "inst";
-      p.textContent = t.cites.includes(id) ? "It is in the collective statement." : "It had enough consensus to include. The collective statement does not use it.";
+      // Once a comment was taken out of the report, with its sentences, what the model used is not known.
+      const not = report.heldBack ? "It is not in the collective statement." : "The collective statement does not use it.";
+      p.textContent = t.cites.includes(id) ? "It is in the collective statement." : `It had enough consensus to include. ${not}`;
       el.append(p);
     }
     chart.after(el);
@@ -117,7 +126,8 @@ function fillPlaces(inside) {
     const drawn = on ? locator(report, t, on) : "";
     if (!drawn) return;
     const among = report.comments.filter((c) => on.has(c.id)).length;
-    el.innerHTML = `${drawn}<figcaption>Its ${plural(t.comments.length, "comment")}, among all ${num(among)} placed by their wording</figcaption>`;
+    const own = t.comments.filter((c) => on.has(c.id)).length;
+    el.innerHTML = `${drawn}<figcaption>Its ${plural(own, "comment")}, among all ${num(among)} placed by their wording</figcaption>`;
     el.hidden = false;
   });
 }
@@ -135,13 +145,22 @@ function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expan
     fillPlaces(body);
   }
 }
-function go(topicId) {
-  const row = document.getElementById("t-" + topicId);
-  if (!row) return;
-  showView("first");
-  openRow(row, true);
-  history.replaceState(null, "", `${location.pathname}${location.search}#t-${topicId}`);
-  row.scrollIntoView();
+/* Goes to what the address's # names: a topic, opened, or a section. */
+function goToHash(behavior) {
+  const id = location.hash.slice(1);
+  const el = /^[a-z]+(-[0-9]+_[0-9]+)?$/.test(id) ? document.getElementById(id) : null;
+  if (!el || !root.contains(el)) return;
+  if (el.closest('[data-view="first"]')) showView("first");
+  el.scrollIntoView({ behavior });
+  if (!el.matches(".sr")) return;
+  openRow(el, true);
+  el.scrollIntoView({ behavior });
+  el.querySelector(".sr-h").focus({ preventScroll: true });
+}
+/* A step that Back undoes. */
+function go(id) {
+  if (location.hash !== "#" + id) history.pushState(null, "", "#" + id);
+  goToHash("auto");
 }
 function sort(b) {
   const [, , order] = topicOrders(report).find(([key]) => key === b.dataset.sort);
@@ -162,7 +181,9 @@ function sort(b) {
 /* ---- every comment of a topic, when it is opened ---- */
 function fillComments(details, order) {
   const t = report.topicById.get(details.dataset.every);
+  const again = details.contains(document.activeElement) && document.activeElement.matches("[data-comments]");
   details.querySelector("div").innerHTML = everyComment(report, t, order, (c) => pictureButton(report, c, drawing));
+  if (again) details.querySelector(`[data-comments="${order}"]`).focus({ preventScroll: true });
 }
 
 /* ---- the choices at the top ---- */
@@ -211,7 +232,7 @@ const ACTIONS = [
   ["[data-dot]", openFromDot],
   ["[data-comment]", openFromButton],
   ["[data-share]", share],
-  ["[data-go]", (el) => go(el.dataset.go)],
+  ["[data-go]", (el) => go("t-" + el.dataset.go)],
   [".sr-h", (el) => openRow(el.closest(".sr"))],
   ["[data-sort]", sort],
   ["[data-comments]", (el) => fillComments(el.closest(".every"), el.dataset.comments)],
@@ -245,10 +266,10 @@ const ACTIONS = [
 
 function listen() {
   document.addEventListener("click", (event) => {
-    const link = event.target.closest('a[href^="#t-"]');
+    const link = event.target.closest('a[href^="#"]:not(.totop)');
     if (link) {
       event.preventDefault();
-      go(link.getAttribute("href").slice(3));
+      go(link.getAttribute("href").slice(1));
       return;
     }
     for (const [selector, act] of ACTIONS) {
@@ -259,6 +280,7 @@ function listen() {
       }
     }
   });
+  window.addEventListener("popstate", () => goToHash("instant"));
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeComment();
   });
@@ -300,10 +322,7 @@ function draw() {
   watch(root);
   if (address.view === "report") {
     if (new URLSearchParams(location.search).get("order") === "topic" && report.statements.length) showView("topic");
-    const at = /^#t-([0-9]+_[0-9]+)$/.exec(location.hash);
-    const section = /^#(differ|statements|table|read|groups|made|s-[0-9]+_[0-9]+)$/.exec(location.hash);
-    if (at) go(at[1]);
-    else if (section && document.getElementById(section[1])) document.getElementById(section[1]).scrollIntoView({ behavior: "instant" });
+    goToHash("instant");
   }
   root.dataset.state = "report";
 }

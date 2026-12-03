@@ -51,15 +51,19 @@ export function statementPage(report, links, t) {
     (had > offered
       ? `At most ${report.rule.statement_most} comments fit in a statement, and ${had} had enough consensus. ${report.byImportance ? `Importance chose: the ${offered} with the largest share of voters who said important.` : `The ${offered} with the most consensus could go in.`}`
       : `At most ${report.rule.statement_most} comments fit in a statement, so all ${offered} could go in.`) + (t.cites.length === offered ? " All are used." : ` ${t.cites.length} ${t.cites.length === 1 ? "is" : "are"} used; the model chose.`);
+  // Once a comment was taken out, what is left does not say what the model was given or used.
+  const chosen = report.heldBack
+    ? row("Since then", `${plural(report.heldBack, "comment")} ${report.heldBack === 1 ? "was" : "were"} taken out of this report, with every sentence that rested on ${report.heldBack === 1 ? "it" : "them"}. This page shows what is left, so it does not say how many comments the model was given or used.`)
+    : row("Given", given) + row("Choosing", choosing);
+  const reach = `${thresholdWords(report)} A topic needs ${plural(report.rule.statement_least, "such comment")}.${report.heldBack ? "" : ` This one has ${had}.`}`;
   const narrative = t.narrative ? row("Narrative report", `Its own call: ${modelWords(t.narrative.made)}, ${seconds(t.narrative.made)} from ${at(t.narrative.made.started_at_ms)}, ${tokens(t.narrative.made)}`) : "";
   const others = report.statements.length < 2 ? "" : `<nav class="sec oth" aria-label="Collective statements"><h2>The others</h2><ul>${report.statements.map((o) => `<li><a href="${links.statement(o.id)}"${o === t ? ' aria-current="page"' : ""}>${esc(o.name)}</a></li>`).join("")}</ul></nav>`;
   return (
     `<main class="stats vals one"><nav class="crumb"><a href="${links.report}">All collective statements</a></nav>${card(report, links, t, { alone: true })}` +
     `<section class="sec"><h2>Each part and the comment it comes from</h2><ol class="trace">${trace}</ol></section>${notIn}` +
     `<section class="sec"><h2>How this one was generated</h2><dl class="fx">${madeRows(t.statement.made)}` +
-    row("Given", given) +
-    row("Inclusion threshold", `${thresholdWords(report)} A topic needs ${report.rule.statement_least} such comments. This one has ${had}.`) +
-    row("Choosing", choosing) +
+    row("Inclusion threshold", reach) +
+    chosen +
     row("Checked", "By a program: every part names a comment of this topic that had enough consensus to include.") +
     `${narrative}</dl><p class="nx"><a href="${links.how}">How was this generated?</a> The whole process.</p></section>${others}</main>`
   );

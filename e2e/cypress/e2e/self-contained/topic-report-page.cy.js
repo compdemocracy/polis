@@ -129,6 +129,32 @@ describe('Topic report page', () => {
     expectQuiet()
   })
 
+  it('at the width of a phone, a comment opened in a statement and a long word do not widen the page; Back undoes going to a topic', () => {
+    cy.viewport(390, 844)
+    cy.readFile(`${FIXTURES}/three-groups.report.json`).then((doc) => {
+      doc.comments.find((c) => c.id === 4).text = `https://localhost/${'a'.repeat(160)}`
+      answerWith({ statusCode: 200, body: doc })
+    })
+    cy.visit(PAGE)
+    drawn()
+    cy.get('#s-1_1 .ev-b').each((button) => {
+      cy.wrap(button).click()
+      cy.get('#s-1_1 .ev').should('have.length', 1)
+      cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
+    })
+    cy.contains('[data-order]', 'Topic by topic').click()
+    cy.get('.scatter').should('not.be.visible')
+    cy.contains('[data-order]', 'Statements first').click()
+    cy.get('[data-scatter] circle[data-go="0_0"]').click({ force: true })
+    cy.location('hash').should('equal', '#t-0_0')
+    cy.get('#t-0_0 .sr-b').should('be.visible')
+    cy.focused().should('have.class', 'sr-h')
+    cy.go('back')
+    cy.location('hash').should('equal', '')
+    cy.get('#statements').should('exist')
+    expectQuiet()
+  })
+
   it('with the route switched off (Node answers 404), says quietly that there is no report yet', () => {
     cy.visit(PAGE)
     cy.contains('[role=status]', 'No topic report is stored for this conversation yet.', { timeout: 20000 })

@@ -27,11 +27,11 @@ function header(report) {
   const fact = (value, words, cls = "") => `<li><b${cls}>${value}</b><span>${words}</span></li>`;
   const sizes = report.groups.map((g, i) => `${esc(g.label)}, ${num(g.members)}${i ? "" : " people"}`).join("; ");
   const facts = [
-    fact(num(report.people), "people voted"),
-    fact(num(report.comments.length), "comments"),
-    fact(num(report.votes), "votes"),
+    fact(num(report.people), report.people === 1 ? "person voted" : "people voted"),
+    fact(num(report.comments.length), report.comments.length === 1 ? "comment" : "comments"),
+    fact(num(report.votes), report.votes === 1 ? "vote" : "votes"),
     report.groups.length ? fact(num(report.groups.length), `opinion group${report.groups.length === 1 ? "" : "s"}: ${sizes}`) : "",
-    fact(num(report.topics.length), "topics"),
+    fact(num(report.topics.length), report.topics.length === 1 ? "topic" : "topics"),
     report.byImportance ? fact(pct(report.importance), "of votes said important", ' class="imp"') : "",
   ].join("");
   return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1 tabindex="-1">${esc(report.title)}</h1></div><div class="side">${order}${options}</div></div><ul class="facts six">${facts}</ul></header>`;
@@ -82,14 +82,19 @@ export function topicBody(report, links, t) {
   return `<div class="in">${narrative}${figure(report, t)}${t.chart ? every(t, "in this topic ") : ""}</div>`;
 }
 
-/* Every comment of a topic, in one of three orders. */
+/* Every comment of a topic, in one of a few orders. */
 const unknownLast = (v) => (v === null ? -1 : v);
-export const COMMENT_ORDERS = {
+const COMMENT_ORDERS = {
   important: ["Most important", (a, b) => unknownLast(b.steady) - unknownLast(a.steady) || b.voters - a.voters],
   agreed: ["Most agreed", (a, b) => unknownLast(b.consensus) - unknownLast(a.consensus)],
+  voted: ["Most votes", (a, b) => b.voters - a.voters],
   divided: ["Most divided", (a, b) => (b.stand === "opposed") - (a.stand === "opposed") || unknownLast(b.distance) - unknownLast(a.distance)],
 };
-export const commentOrders = (report) => Object.keys(COMMENT_ORDERS).filter((k) => k !== "important" || report.byImportance);
+/* Those that mean something here: by consensus takes a group, by division two. */
+export function commentOrders(report) {
+  const n = report.groups.length;
+  return [report.byImportance && "important", n > 0 ? "agreed" : "voted", n > 1 && "divided"].filter(Boolean);
+}
 export function everyComment(report, t, order, button) {
   const orders = commentOrders(report).map((k) => `<button type="button" data-comments="${k}" ${pressed(k === order)}>${COMMENT_ORDERS[k][0]}</button>`);
   const items = t.comments
