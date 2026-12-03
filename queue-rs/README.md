@@ -197,8 +197,9 @@ carries the session's statement, lock and idle timeouts, and a connection
 the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
 and `polis_math_worker`; it refuses any other. No step is built into the
 binary for `routing_weights` yet, so a worker given that kind refuses to
-start (exit 2). Tests: `tests/math_worker.rs` (with
-`--features jobs-integration`, as below).
+start (exit 2). Compose runs it as the profile-gated `math-worker` service
+([docs/configuration.md](../docs/configuration.md), Math Worker). Tests:
+`tests/math_worker.rs` (with `--features jobs-integration`, as below).
 
 **The PCA, k-means and representativeness steps** (`src/jobs/math/steps.rs`,
 with `polis-pca-kmeans`). Each pass of the math mode runs the due query and
@@ -220,6 +221,105 @@ and the code digest (`steps::code_digest`: the SHA-256 of the source that
 decides a stored byte). A rerun of a job gives equal bytes. Tests:
 `tests/math_steps.rs` (also needs `POLIS_MATH_CHAIN_BIN`, the crate's
 `math-chain` binary, which each step's bytes must equal).
+
+**Each update compared with Python's, one log line** (`src/jobs/math/observe.rs`,
+`src/math/compare.rs`). Right after a representativeness job's finishing
+transaction has committed as succeeded (it is the last job of its update), the
+worker compares the update's three stored results with the Python engine's own
+document, as the update's stored capture holds it, and logs one bare-JSON line
+on stderr, `"event":"math_shadow_observation"`. It runs whenever the math worker
+runs; there is no switch of its own. It reads only the job tables, in one
+bounded read-only transaction that ends before anything is compared, writes
+nothing and keeps nothing; whatever goes wrong in it becomes a line and never
+reaches the job, its chain or the loop. `verdict` is one of:
+
+- `agrees`: the chosen k, the groups and base clusters (as sets of
+  participants), the in-conversation set, the row and column orders, and the
+  representativeness and consensus comments with their order, direction and
+  counts are equal; the PCA's components and the cluster centres are within
+  `1e-6 + 0.01 * |python|`, and the PCA's centre and the representativeness and
+  consensus statistics, which are functions of integers, within
+  `1e-6 + 0.0001 * |python|` (the bounds of `stepcompare.py` and
+  `stagecompare.py` in `delphi/polismath/replay`);
+- `agrees_at_seed`: the same at a chain's first update, where most of it was
+  given: the chain had just started from Python's document of that same update.
+  It is not evidence that the engines agree;
+- `differs_in_window`: something differs and `window_reasons` explains each
+  difference: the chain was seeded, or seeded again, at most four updates ago;
+  its row order was not Python's; it passed over Python updates; and so on. A
+  reason explains only what it can cause, for as long as it can cause it. The
+  table of reasons and the fields each explains is in `src/math/compare.rs`;
+- `differs`: a difference no reason explains; `unexplained` names the fields;
+- `not_compared`: `reason` says why.
+
+**What `agrees` does not say.** The line covers 15 fields, not Python's whole
+document. The comment priorities, the group votes, the group-aware consensus,
+the vote counts and the comment projection and extremity are not compared, so no
+number of these lines says that Rust can write the whole document. And a k-means
+assignment that hangs on the last bit of a distance can go either way in the two
+engines: that is a `differs` with no reason. The rest of what the comparison
+cannot tell is in the notes of `src/math/compare.rs`.
+
+Beside the verdict: `judged`, 1 for an update that counts as evidence (`agrees`
+or `differs`, at least one update after the seed, `window_reasons` `none`) and 0
+for every other; the PCA chain's root job (`chain`), the root job of the
+conversation's oldest PCA chain (`first_chain`, which stays the same when a
+chain is seeded again) and this job (`job_id`); the update's `math_tick`, the
+steps' code digest (`code`), the updates since the seed and the ones passed over
+(an import raises Python's tick too and is counted among them), k for each
+engine, `<field>_equal` for every field (null when there was nothing to compare)
+and `<field>_max_diff` for the floats, counts of participants placed
+differently, and how long reading and comparing took. Never a participant, a
+comment, a vote, a coordinate, a text or the conversation. An update whose chains
+were replaced before its representativeness ran has no line; that is expected
+just before a re-seed.
+
+In CloudWatch Logs Insights, the lines by verdict and reason:
+
+```
+filter event = "math_shadow_observation"
+| stats count(*) as updates, count_distinct(chain) as chains by verdict, window_reasons
+| sort verdict asc, updates desc
+```
+
+Every `differs` line:
+
+```
+filter event = "math_shadow_observation" and verdict = "differs"
+| fields @timestamp, first_chain, chain, job_id, math_tick, code, unexplained, differing, window_reasons, updates_since_seed, skipped_updates, skipped_since_seed, k_rust, k_python, participants_in_another_group, participants_in_another_base_cluster, participants_in_one_in_conv_only, pca_center_max_diff, pca_comps_max_diff, base_centers_max_diff, group_centers_max_diff, repness_stats_max_diff, consensus_stats_max_diff
+| sort @timestamp asc
+| limit 10000
+```
+
+The updates not compared, by reason:
+
+```
+filter event = "math_shadow_observation" and verdict = "not_compared"
+| stats count(*) as updates by reason
+```
+
+How far each chain got after its seed. A conversation updated in bursts appears
+here as many short chains:
+
+```
+filter event = "math_shadow_observation" and verdict != "not_compared"
+| stats max(updates_since_seed) as reached, count(*) as updates by chain
+| sort reached asc
+```
+
+Which conversations have never had a judged update: the rows with
+`judged_updates` 0, which come first. One row is one conversation. A conversation
+with no line at all has no row, so the rows are counted against the list in
+`POLIS_JOBS_MATH_CONVERSATIONS`; a row with no `first_chain` is the lines whose
+read failed before it:
+
+```
+filter event = "math_shadow_observation"
+| stats sum(judged) as judged_updates, count(*) as updates, count_distinct(chain) as chains, max(updates_since_seed) as reached by first_chain
+| sort judged_updates asc, updates desc
+```
+
+Tests: `tests/math_observation.rs` (with `--features jobs-integration`).
 
 **When the PCA, k-means and representativeness chains are due**
 (`src/jobs/math/due.rs`, `src/jobs/math/admission.rs`; called by the math

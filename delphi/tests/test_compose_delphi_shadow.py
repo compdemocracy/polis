@@ -294,12 +294,13 @@ def test_the_shadow_yields_cpu_and_memory_to_every_other_service():
     # services included, keeps Docker's default weight and OOM adjustment (or
     # sets a higher weight and a lower adjustment), so under contention the
     # shadow gets the smallest share of a CPU, and when the box runs out of
-    # memory it is killed first. The optional graph executor and the derived
-    # topic map worker are shadow work too: each carries exactly the shadow's
-    # weight and OOM adjustment, and every other service outranks them.
+    # memory it is killed first. The optional graph executor, the derived
+    # topic map worker and the math worker serve no one either: each carries
+    # exactly the shadow's weight and OOM adjustment, and every other service
+    # outranks them.
     services, _ = _services()
     shadow = services["delphi-shadow"]
-    shadow_daemons = ("delphi-shadow", "delphi-shadow-graph", "delphi-derived-worker")
+    shadow_daemons = ("delphi-shadow", "delphi-shadow-graph", "delphi-derived-worker", "math-worker")
     for name in shadow_daemons:
         assert services[name]["cpu_shares"] == shadow["cpu_shares"], name
         assert services[name]["oom_score_adj"] == shadow["oom_score_adj"], name

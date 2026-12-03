@@ -71,6 +71,14 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
       through the same encoder) that the math steps' capture reads, as
       plain JSON numbers, exactly as the service stores them; the file
       records "restart_at": R.
+  ... --documents : with --order production (and --restart-at R, when given),
+      record per update only 'document': what the engine's document holds of
+      every field the math steps' capture reads, the representativeness and
+      the consensus included (Conversation._compute_repness runs after the
+      clusters, as the service's recompute does, then to_dict through the
+      service's encoder), as plain JSON numbers; 'pca' as its 'center' and
+      'comps' only, as the capture reads it. Beside it 'tick',
+      'n_votes_so_far' and 'restarted'. The file records "documents": true.
   ... --pca-only --out <file.json> : per update only the PCA (center, comps,
       components in full, digests of the centre and projections, start vectors,
       row and column order), for the ordered-arithmetic comparison (run on the
@@ -206,6 +214,8 @@ def clusters(cs):
 # (queue-rs/src/math/capture.rs, FIELDS) that a seed and the row order use.
 DOCUMENT_FIELDS = ('tids', 'in-conv', 'pca', 'base-clusters', 'group-clusters',
                    'mod-out', 'meta-tids')
+# With --documents, every field the capture reads.
+CAPTURE_FIELDS = DOCUMENT_FIELDS + ('repness', 'consensus')
 
 
 def served_document(conv, encode):
@@ -285,9 +295,9 @@ def run(a):
     from polismath.pca_kmeans_rep.clusters import calculate_silhouette_sklearn
     import polismath.pca_kmeans_rep.repness as rep
     import pandas
-    if a.restart_at:
+    if a.restart_at or a.documents:
         if a.order != 'production':
-            sys.exit('--restart-at needs --order production')
+            sys.exit('--restart-at and --documents need --order production')
         # The service's encoder (database/postgres.py, encode_math_blob) is
         # json.dumps with this default; that module needs a database driver.
         from polismath.utils.serialization import convert_numpy_types
@@ -395,6 +405,17 @@ def run(a):
                 written = served_document(conv, encode_math_blob)
                 tick['document'] = {k: written.get(k) for k in DOCUMENT_FIELDS}
                 tick['restarted'] = i + 1 == a.restart_at
+            if a.documents:
+                with contextlib.redirect_stdout(sys.stderr):
+                    conv._compute_repness()
+                    written = served_document(conv, encode_math_blob)
+                document = {k: written.get(k) for k in CAPTURE_FIELDS}
+                document['pca'] = {k: written['pca'][k] for k in ('center', 'comps')}
+                ticks.append({'tick': i + 1, 'n_votes_so_far': cuts[i + 1],
+                              'restarted': bool(a.restart_at) and i + 1 == a.restart_at,
+                              'document': document})
+                print(f"tick {i+1}: smoother {sm}", file=sys.stderr)
+                continue
             if recorder:
                 tick['kmeans_calls'] = recorder.calls
             if a.repness:
@@ -413,6 +434,9 @@ def run(a):
             doc['order'] = 'production'
         if a.restart_at:
             doc['restart_at'] = a.restart_at
+        if a.documents:
+            doc['documents'] = True
+            doc['machine'] = platform.machine()
         if a.repness:
             doc.update({'pandas': pandas.__version__, 'python': sys.version.split()[0],
                         'machine': platform.machine(), 'cuts': cuts[1:]})
@@ -430,6 +454,7 @@ def main():
     ap.add_argument('--steps', action='store_true')
     ap.add_argument('--pca-only', action='store_true')
     ap.add_argument('--repness', action='store_true')
+    ap.add_argument('--documents', action='store_true')
     ap.add_argument('--cuts')
     ap.add_argument('--order', choices=['time', 'production'], default='time')
     ap.add_argument('--restart-at', type=int, default=0)

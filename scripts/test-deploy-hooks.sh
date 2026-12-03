@@ -22,6 +22,7 @@ inputs=(
   deploy/build-on-box.sh
   docker-compose.yml
   docker-compose.derived.yml
+  docker-compose.dev.yml
   docker-compose.test.yml
   delphi/Dockerfile
   delphi/.dockerignore
