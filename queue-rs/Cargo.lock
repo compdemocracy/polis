@@ -1523,6 +1523,7 @@ name = "polis-math-routing"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "polis-migrate",
  "polis-pca-kmeans",
  "polis-queue-adapter",

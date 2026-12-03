@@ -32,6 +32,10 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 polis-migrate = { path = "../polis-migrate" }
+# tests/participation_load.rs includes the math worker's load test, which reads
+# the box's load average and checks its data's digest.
+libc = "0.2"
+sha2 = "0.10"
 
 [build-dependencies]
 # The code identity: a digest of the routing crates' sources (build.rs).
