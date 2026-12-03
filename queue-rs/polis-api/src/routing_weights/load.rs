@@ -37,12 +37,13 @@
 //!   loader's own password file (`POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE`;
 //!   absent, the DSN's own password), never the API's. On every connect,
 //!   before it listens, it asks the server whether its session can select
-//!   from anything in schema `public` but the one view (and the list of
-//!   migrations applied, which every login can read); if it can, the login
-//!   is wider than the reader role, and the loader logs it (naming one such
-//!   relation), counts it and ends the session without reading anything. The
-//!   session's search path is `pg_catalog` alone, so no role's own setting
-//!   puts another function in the question's place.
+//!   from anything in schema `public` but the one view, the list of
+//!   migrations applied (which every login can read) and the relations that
+//!   belong to an installed extension; if it can, the login is wider than the
+//!   reader role, and the loader logs it (naming one such relation), counts it
+//!   and ends the session without reading anything. The session's search path
+//!   is `pg_catalog` alone, so no role's own setting puts another function in
+//!   the question's place.
 //! - **Reserve before work.** Each read reserves, before it runs, its rows
 //!   at their largest and one plan's read at its peak
 //!   (`MAX_READ_PEAK_BYTES`), and keeps both until every row is gone; each
@@ -115,14 +116,20 @@ fn session_settings() -> String {
 /// table, view, materialized view, partitioned or foreign table. Two are left
 /// out by name: the view the loader reads, and `migrations`, the list of
 /// migrations applied, which the migration runner grants to every login
-/// (`polis-migrate`). No row means the login is the reader role's and no
-/// wider. Reads only the catalog, by privilege; the relation itself is never
-/// read.
+/// (`polis-migrate`). The relations that belong to an installed extension
+/// (`pg_stat_statements` and postgis grant theirs to every login) are left out
+/// by that membership, never by name, so a relation a person made is asked
+/// about whatever it is called. No row means the login is the reader role's
+/// and no wider. Reads only the catalog, by privilege; the relation itself is
+/// never read.
 pub(crate) const WIDE_LOGIN_STATEMENT: &str = "\
 SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
 WHERE n.nspname = 'public' AND c.relkind IN ('r','v','m','p','f') \
 AND c.relname NOT IN ('math_routing_weights','migrations') \
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid \
+AND d.deptype = 'e') \
 AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT') ORDER BY c.relname LIMIT 1";
 
 /// The one statement: for each wanted chain, the newest result among the
@@ -458,23 +465,38 @@ impl Loader {
         }
     }
 
-    /// One statement for `keys`, then each row checked and held. Before the
-    /// statement runs it reserves every row at its largest and one plan's
-    /// read at its peak, and keeps both until every row is gone, so the rows
-    /// fetched and the plan being read are charged; each plan read is held
-    /// on a reservation of its own charge. A budget that cannot take every
-    /// row at once reads them one chain at a time; a plan that finds no room
-    /// beside the others' rows is put aside and its chain read again alone
-    /// once those rows are gone. A chain read alone is never put aside, so it
-    /// is read at most once more.
+    /// Reads `keys` in one statement, then each chain that found no room
+    /// beside the others once more, alone. Nothing a chain read alone answers
+    /// is read again, so no chain is read more than twice.
     fn read(
         &mut self,
         client: &mut Client,
         keys: &[WeightsKey],
         trigger: &str,
     ) -> Result<(), Ended> {
+        for key in self.read_once(client, keys, trigger)? {
+            self.read_once(client, &[key], trigger)?;
+        }
+        Ok(())
+    }
+
+    /// One statement for `keys`, then each row checked and held; returns the
+    /// chains to read again alone. Before the statement runs it reserves every
+    /// row at its largest and one plan's read at its peak, and keeps both until
+    /// every row is gone, so the rows fetched and the plan being read are
+    /// charged; each plan read is held on a reservation of its own charge. A
+    /// budget that cannot take every row at once returns every chain, unread; a
+    /// plan that finds no room beside the others' rows is put aside and its
+    /// chain returned, once those rows are gone. A chain read alone is never
+    /// returned: what does not fit then is refused.
+    fn read_once(
+        &mut self,
+        client: &mut Client,
+        keys: &[WeightsKey],
+        trigger: &str,
+    ) -> Result<Vec<WeightsKey>, Ended> {
         if keys.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let per_row = u64::try_from(MAX_STORED_BYTES)
             .unwrap_or(u64::MAX)
@@ -485,13 +507,10 @@ impl Loader {
         let cache = Arc::clone(&self.cache);
         let Some(rows_and_read) = cache.reserve(all)? else {
             if keys.len() > 1 {
-                for key in keys {
-                    self.read(client, std::slice::from_ref(key), trigger)?;
-                }
-            } else {
-                self.stats.refused.fetch_add(1, Ordering::Relaxed);
+                return Ok(keys.to_vec());
             }
-            return Ok(());
+            self.stats.refused.fetch_add(1, Ordering::Relaxed);
+            return Ok(Vec::new());
         };
         let zids: Vec<i32> = keys.iter().map(|k| k.zid).collect();
         let chain_keys: Vec<String> = keys.iter().map(|k| k.chain_key.to_hex()).collect();
@@ -560,10 +579,7 @@ impl Loader {
             "refused": refused,
             "read_again_alone": aside.len(),
         }));
-        for key in &aside {
-            self.read(client, std::slice::from_ref(key), trigger)?;
-        }
-        Ok(())
+        Ok(aside)
     }
 
     fn log(&self, line: serde_json::Value) {

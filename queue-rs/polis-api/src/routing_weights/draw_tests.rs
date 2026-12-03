@@ -183,16 +183,20 @@ fn request_never_takes_a_blocking_lock() {
     let cache = Arc::new(cache);
     let held = cache.locked().unwrap();
     let (c, ch) = (Arc::clone(&cache), chain.clone());
-    let (busy, took) = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
         let start = Instant::now();
         let busy = (0..1000)
             .filter(|_| draw(&c, &ch, &[1, 2], 0.5) == Err(Miss::Lookup(MissReason::LockBusy)))
             .count();
-        (busy, start.elapsed())
-    })
-    .join()
-    .unwrap();
+        let _ = tx.send((busy, start.elapsed()));
+    });
+    // A draw that waits for the lock fails here by the limit; the lock is let
+    // go before anything is asserted, so nothing hangs.
+    let answered = rx.recv_timeout(Duration::from_secs(5));
     drop(held);
+    t.join().unwrap();
+    let (busy, took) = answered.expect("no answer while the lock was held: a draw waited for it");
     assert_eq!(busy, 1000);
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert!(draw(&cache, &chain, &[1, 2], 0.5).is_ok());

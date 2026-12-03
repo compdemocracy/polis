@@ -91,6 +91,7 @@ fn request_never_takes_a_blocking_lock() {
     let c = Arc::new(loaded(k));
     let held = c.locked().unwrap();
     let c2 = Arc::clone(&c);
+    let (tx, rx) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {
         let start = Instant::now();
         let mut busy = 0;
@@ -99,10 +100,14 @@ fn request_never_takes_a_blocking_lock() {
                 busy += 1;
             }
         }
-        (busy, start.elapsed())
+        let _ = tx.send((busy, start.elapsed()));
     });
-    let (busy, took) = t.join().unwrap();
+    // A lookup that waits for the lock fails here by the limit; the lock is
+    // let go before anything is asserted, so nothing hangs.
+    let answered = rx.recv_timeout(Duration::from_secs(5));
     drop(held);
+    t.join().unwrap();
+    let (busy, took) = answered.expect("no answer while the lock was held: a lookup waited for it");
     assert_eq!(busy, 1000);
     assert!(took < Duration::from_millis(500), "{took:?}");
     assert!(matches!(c.lookup(&k), Lookup::Hit(_)));
@@ -165,8 +170,14 @@ fn loader_never_reads_math_main() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(WIDE_LOGIN_STATEMENT.contains("pg_catalog.has_any_column_privilege("));
-    // Its two lists and that one call, and no other call.
-    assert_eq!(WIDE_LOGIN_STATEMENT.matches('(').count(), 3);
+    // Its two lists, the one subquery and that one call, and no other call.
+    assert_eq!(WIDE_LOGIN_STATEMENT.matches('(').count(), 4);
+    for name in ["pg_class", "pg_namespace", "pg_depend", "regclass", "text "] {
+        let named = WIDE_LOGIN_STATEMENT.matches(name).count();
+        let qualified = format!("pg_catalog.{name}");
+        assert!(named > 0, "{name}");
+        assert_eq!(WIDE_LOGIN_STATEMENT.matches(&qualified).count(), named);
+    }
     assert!(!WIDE_LOGIN_STATEMENT.contains("public."));
     for name in [
         "math_main",

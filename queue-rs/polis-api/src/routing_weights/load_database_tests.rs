@@ -26,7 +26,7 @@ use polis_routing_draw::cache::{CACHE_FIXED, ENTRY_OVERHEAD, Lookup, SLOT_OVERHE
 use polis_routing_draw::chain::{ChainState, NOTIFY_CHANNEL, Notice};
 use polis_routing_draw::{MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, StoredPlan};
 use postgres::{Client, NoTls};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -699,7 +699,7 @@ fn a_notice_flood_never_starves_the_reads() {
 
 /// Starts the loader as the wide login, given the reader role and `grants`,
 /// and checks that it refuses every session: nothing listened for, read or
-/// held, and a line naming `relation`.
+/// held, and a line naming `relation`. The login is gone afterwards.
 fn a_wide_login_is_refused(db: &Db, grants: &str, relation: &str) {
     db.su()
         .batch_execute(&format!(
@@ -723,6 +723,10 @@ fn a_wide_login_is_refused(db: &Db, grants: &str, relation: &str) {
     let line: serde_json::Value = serde_json::from_str(&lines.lock().unwrap()[0]).unwrap();
     assert_eq!(line["event"], "routing_weights_login_too_wide");
     assert_eq!(line["can_select"], relation);
+    drop(run);
+    db.su()
+        .batch_execute(&format!("DROP OWNED BY {w}; DROP ROLE {w}", w = db.wide))
+        .unwrap();
 }
 
 /// A login that can read the votes (the API's own can) never listens, reads
@@ -766,6 +770,75 @@ fn a_search_path_cannot_hide_a_wide_login() {
          LANGUAGE sql AS 'SELECT false'; \
          ALTER ROLE $login SET search_path = before_system, pg_catalog;",
         "votes",
+    );
+}
+
+/// Nor does a login that can read only a view a person made over what
+/// participants did.
+#[test]
+fn a_login_that_can_read_only_an_ordinary_view_never_installs_a_plan() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(
+        &db,
+        "CREATE VIEW public.who_voted AS SELECT zid, pid FROM public.votes; \
+         GRANT SELECT ON public.who_voted TO $login;",
+        "who_voted",
+    );
+}
+
+/// An extension in `public` that grants its own views to every login, as
+/// `pg_stat_statements` does, does not make the reader login wide; and it
+/// hides no login that is: one that can read the users, the votes or an
+/// ordinary view is refused, by that relation's name.
+#[test]
+fn an_extensions_views_neither_refuse_the_reader_nor_hide_a_wide_login() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    db.su()
+        .batch_execute(
+            "CREATE EXTENSION pg_stat_statements SCHEMA public; \
+             CREATE VIEW public.who_voted AS SELECT zid, pid FROM public.votes;",
+        )
+        .unwrap();
+    let granted: bool = db
+        .su()
+        .query_one(
+            "SELECT has_table_privilege($1::text::name, 'public.pg_stat_statements', 'SELECT')",
+            &[&db.reader],
+        )
+        .unwrap()
+        .get(0);
+    assert!(granted, "the extension grants its view to every login");
+    let reader = Running::start(&db, None);
+    reader.wait("the plan", |r| r.held().is_some());
+    assert_eq!(reader.n(|s| &s.wide_login), 0);
+    drop(reader);
+    for (grant, relation) in [
+        ("GRANT SELECT(email) ON public.users TO $login;", "users"),
+        ("GRANT SELECT ON public.votes TO $login;", "votes"),
+        ("GRANT SELECT ON public.who_voted TO $login;", "who_voted"),
+    ] {
+        a_wide_login_is_refused(&db, grant, relation);
+    }
+}
+
+/// A relation a person made is asked about even when it has the name of an
+/// installed extension's own: here the extension is in another schema, and
+/// the view of its name in `public` shows who voted.
+#[test]
+fn a_persons_view_with_an_extensions_name_is_refused() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 1);
+    a_wide_login_is_refused(
+        &db,
+        "CREATE SCHEMA elsewhere; CREATE EXTENSION pg_stat_statements SCHEMA elsewhere; \
+         CREATE VIEW public.pg_stat_statements AS SELECT zid, pid FROM public.votes; \
+         GRANT SELECT ON public.pg_stat_statements TO $login;",
+        "pg_stat_statements",
     );
 }
 
@@ -855,6 +928,45 @@ fn a_plan_without_room_beside_the_others_rows_is_read_again_alone() {
     run.wait("both plans", |r| r.n(|s| &s.installs) == 2);
     assert_eq!(run.n(|s| &s.reads), 2);
     assert_eq!(run.n(|s| &s.refused), 0);
+}
+
+/// A plan that never fits is read once and refused, not read for ever: with
+/// room for one chain's read and for no plan beside it, one connect reads each
+/// of two chains once, alone, and holds neither. Should the bound go, the log
+/// sink ends the loader's thread after a few reads, so this test fails by its
+/// counts and the process lives.
+#[test]
+fn a_plan_that_never_fits_is_not_read_for_ever() {
+    let db = Db::new();
+    let chains: Vec<Chain> = [ZID, ZID + 1]
+        .into_iter()
+        .map(|zid| Chain { zid, ..chain() })
+        .collect();
+    let output = stored_weights_bytes("plan-source/1:1", 25);
+    for (n, chain) in (1u8..).zip(&chains) {
+        db.chain_of(chain, n, "active");
+        let at = At {
+            chain,
+            root: n,
+            job: 10 + n,
+            order_key: 1,
+        };
+        insert_output(&mut db.su(), at, &output, &serde_json::json!({}));
+    }
+    let lines = AtomicU64::new(0);
+    let sink: LogSink = Arc::new(move |l: &str| {
+        let n = lines.fetch_add(1, Ordering::SeqCst);
+        assert!(n < 10, "a plan that never fits is read for ever: {l}");
+    });
+    let budget = standing(2) + read_reservation(1);
+    let run = Running::start_chains(db.connector(), chains, budget, None, Some(sink));
+    run.wait("both chains read", |r| r.n(|s| &s.reads) >= 2);
+    // Long enough for the loader to be waiting for notices again.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(run.n(|s| &s.reads), 2);
+    assert_eq!(run.n(|s| &s.refused), 2);
+    assert_eq!(run.n(|s| &s.installs), 0);
+    assert_eq!(run.n(|s| &s.connects), 1);
 }
 
 /// A read takes its row at its largest and a read's peak before it runs: one

@@ -2437,7 +2437,9 @@ computes nothing and reads no math result. Dormant: nothing calls it yet.
   the session's search path is `pg_catalog` alone); if it can, it logs
   `routing_weights_login_too_wide` with the first such relation's name
   (`can_select`) and ends the session, holding nothing. A relation granted
-  to `PUBLIC` counts, an extension's view among them.
+  to `PUBLIC` counts, unless it belongs to an installed extension
+  (`pg_stat_statements`, postgis): those are left out by the catalog's record
+  of what the extension owns, never by name.
   One OS thread, one connection, shared with no pool a vote, a comment or a
   next-comment request uses; autocommit, TCP keepalives, a 5 s statement
   timeout.
