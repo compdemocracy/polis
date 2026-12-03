@@ -134,7 +134,7 @@ pages = ['/', '/4fixture', '/4fixture/suffix', '/m/4fixture/topics', '/polis_sit
          '/football', '/pdf', '/nabi', '/privacy', '/tos', '/donate', '/demo', '/company', '/embed',
          '/embedPreprod', '/embedReport', '/embedReportPreprod', '/styleguide', '/about',
          '/__webpack_hmr', '/dist/admin_bundle.js']
-for family in ['report', 'narrativeReport', 'stats', 'commentsReport', 'topicReport', 'topicsVizReport',
+for family in ['report', 'narrativeReport', 'stats', 'commentsReport', 'topicReport', 'topicsVizReport', 'conversationReport',
                'topicHierarchy', 'collectiveStatements', 'exportReport', 'topicMapNarrativeReport', 'topicStats']:
     pages += [f'/{family}/r4fixture', f'/{family}/4fixture/suffix']
 for path in pages:
@@ -153,6 +153,8 @@ for path in ['/topicsVizReport/r4fixture?job_id=fixture', '/topicsVizReport/4fix
 node_log = docker('logs', prefix + '-node')
 assert 'GET /static/topic-map/index.html?job_id=fixture ' in node_log, 'the topic map page must reach Node as its static file, query kept'
 assert 'GET /topicsVizReport/' not in node_log, 'the topic map page must not reach the report shell'
+assert 'GET /static/topic-report/index.html ' in node_log, 'the topic report page must reach Node as its static file'
+assert 'GET /conversationReport/' not in node_log, 'Node has no page at /conversationReport'
 print(f'ok {len(pages)} page samples (GET/HEAD), both embed scripts and alpha assets', flush=True)
 
 output = os.environ.get('NGINX_RENDERED_DIR')
