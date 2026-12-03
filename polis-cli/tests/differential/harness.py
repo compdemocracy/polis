@@ -6,6 +6,7 @@ routing counts. Used by the fixed-scenario loop (run.py here) and by the
 generated-sequence loop (polis-cli/tests/fuzz/run.py). Standard library only.
 Errors name the operation, never its arguments or response values.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -233,9 +234,20 @@ class Cli:
             (d/'profiles.json').write_text(json.dumps({'default':'local','sites':{'local':self.stack.origin}}))
         return d
 
+    def mark_site_admin(self,directory,token):
+        """What polis auth status keeps once a site has said this environment
+        token is a site administrator's. Without it the CLI has no such
+        commands; this stack cannot give the answer (the write switch is off)."""
+        scope=self.stack.origin+'#token-override'
+        parent=directory/'credentials';parent.mkdir(mode=0o700,exist_ok=True)
+        record=parent/(str(uuid.uuid5(uuid.NAMESPACE_URL,json.dumps(['local',scope],separators=(',',':'))))+'.json')
+        record.touch(mode=0o600)
+        record.write_text(json.dumps({'site':'local','origin':scope,'token':None,'site_admin':True,'token_sha256':hashlib.sha256(token.encode()).hexdigest()}))
+
     def invoke(self,row,fixture_uuid=None):
         tokens=self.stack.tokens
         e=dict(self.child,POLIS_CONFIG_DIR=str(self.config(row.get('actor','owner'))))
+        if row.get('actor')=='admin':self.mark_site_admin(self.config('admin'),tokens['admin'])
         if row.get('actor','owner') in ['owner','admin']:e['POLIS_TOKEN_LOCAL']=tokens[row.get('actor','owner')]
         # Used only by the explicit fixture-ids CLI build. A normal
         # binary ignores this and will fail the seed receipt comparison.

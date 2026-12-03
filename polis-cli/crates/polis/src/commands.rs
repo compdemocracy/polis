@@ -30,6 +30,16 @@ const GROUPS: &[(&str, &str, &str)] = &[
  ("mcp", "Connect a desktop agent over stdio", "serve"),
  ("support", "Contact the project and contribute", "contact contribute"),
 ];
+static SITE_ADMIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether this run's command tree carries the site administrator's commands.
+/// Set once, before the tree is first built; off until then.
+pub fn show_site_admin(yes: bool) {
+    SITE_ADMIN.store(yes, std::sync::atomic::Ordering::Relaxed);
+}
+fn visible(path: &str) -> bool {
+    SITE_ADMIN.load(std::sync::atomic::Ordering::Relaxed)
+        || !crate::site_admin::COMMANDS.contains(&path)
+}
 fn arg(name: &str, help: &str) -> Arg {
     Arg::new(name.to_owned())
         .long(name.to_owned())
@@ -281,9 +291,9 @@ fn leaf(path: &str) -> Command {
         "delphi access list" => {
             "List the accounts that hold the Polis 2 permission (site administrators only)"
         }
-        "delphi access grant" => "Give an account the Polis 2 permission, by account number",
+        "delphi access grant" => "Give an account the Polis 2 permission, by email or account number",
         "delphi access revoke" => {
-            "Remove the Polis 2 permission from an account, by account number"
+            "Remove the Polis 2 permission from an account, by email or account number"
         }
         "delphi key add" => {
             "Seal your own model API key on this machine and give Polis only the sealed copy (not live yet)"
@@ -417,12 +427,12 @@ fn leaf(path: &str) -> Command {
  "delphi key revoke" => c.arg(pos("credential-id",true).help("The credential id from polis delphi key list")).after_help("EXAMPLES\n  polis delphi key revoke 0b6c5c8e-2f43-4c1d-9a51-3e7f2d9c1a04\n\nNOT LIVE YET. No site serves these routes yet (GET, POST and DELETE /api/v3/delphi/narrative/keys), and pol.is ships no sealing key, so add stops before reading anything and list and revoke exit 8. They are built against the sealed-key contract so they work unchanged when a site turns them on.\n\nPolis runs narratives on your own model API key, under your own provider limit; it never pays for, pools, lends or tops up model use. Marks the key revoked and deletes the sealed copy from the site's database. Database backups keep the sealed copy until they age out: revoke the key at the provider too, the only revocation nobody at Polis can undo.\n\nExit 0 revoked; 2 not a credential id; 3 sign in first; 4 the site refused; 8 not live on this site; 7 no answer: run polis delphi key list."),
  "delphi access list" | "delphi access grant" | "delphi access revoke" => {
   if path != "delphi access list" {
-   c=c.arg(pos("uid",true).help("Account number (uid): a decimal from 1 to 2147483647"));
+   c=c.arg(pos("account",true).help("The account's email, or its account number (uid): a decimal from 1 to 2147483647"));
   }
   if path == "delphi access grant" {
    c=c.arg(arg("source","Where the permission came from; the site records site_admin when omitted").value_parser(["site_admin","auth0_role"]));
   }
-  c.after_help("EXAMPLES\n  polis delphi access list\n  polis delphi access grant 1234\n  polis delphi access grant 1234 --source auth0_role --json\n  polis delphi access revoke 1234\n\nLists, gives and removes the Polis 2 permission on the selected site, one row per account, through GET, POST and DELETE /api/v3/delphi/entitlements. Only a site administrator of that site may call it; the site decides. Accounts are named by account number only, never by email. The list prints each row's account number, when it was given (UTC), the account that gave it, its source and the account's email as the site sends it; --json returns the site's answer unchanged under data.\n\nGiving never overwrites a row that exists: it reports the row unchanged, with its source. To change a source, remove and give again. Giving and removing are safe to repeat. No automatic retry. The account number is checked before any credential is read or request sent (exit 2).\n\nExit 0 success; 3 the site needs a site administrator's sign-in; 4 the site refused (not a site administrator, no account with that number, a malformed request), with the site's code; 8 the route is not enabled on this site, nothing was changed; 7 a give or remove got no answer, or the site could not confirm it: re-run the same command; 1 the site could not read the rows, or its answer was incomplete. No token is printed.")
+  c.after_help("EXAMPLES\n  polis delphi access list\n  polis delphi access grant person@example.org\n  polis delphi access grant 1234\n  polis delphi access grant 1234 --source auth0_role --json\n  polis delphi access revoke person@example.org\n\nLists, gives and removes the Polis 2 permission on the selected site, one row per account, through GET, POST and DELETE /api/v3/delphi/entitlements. Only a site administrator of that site may call it; the site decides. An account is named by its email or its account number. The site finds the account an email belongs to and refuses an email that no account has, or more than one; the receipt shows the account it found. An email is what the account's holder set, not proof of who they are: give by email to someone who already has an account, and compare the number when it matters. The list prints each row's account number, when it was given (UTC), the account that gave it, its source and the account's email as the site sends it; --json returns the site's answer unchanged under data.\n\nGiving never overwrites a row that exists: it reports the row unchanged, with its source. To change a source, remove and give again. Giving and removing are safe to repeat. No automatic retry. The email or account number is checked before any credential is read or request sent (exit 2).\n\nExit 0 success; 3 the site needs a site administrator's sign-in; 4 the site refused (not a site administrator, no account with that email or number, more than one account with that email, a malformed request), with the site's code; 8 the route is not enabled on this site, nothing was changed; 7 a give or remove got no answer, or the site could not confirm it: re-run the same command; 1 the site could not read the rows, or its answer was incomplete. No token is printed.")
  },
  _ => c,
  };
@@ -505,6 +515,7 @@ report exports, stored Delphi results, and raw API.\nThe full product surface is
                 }
             }
         }
+        declared.retain(|op| visible(&format!("{group} {}", op.replace('/', " "))));
         for op in &declared {
             if let Some((parent, child)) = op.split_once('/') {
                 nested.entry(parent).or_default().push(child);
@@ -549,7 +560,7 @@ report exports, stored Delphi results, and raw API.\nThe full product surface is
     ])));
     root = root.subcommand(Command::new("update").about("Install the latest stable CLI release, keeping polis.prev")
         .arg(arg("release-base-url", "Release list URL; overrides POLIS_RELEASE_BASE_URL"))
-        .after_help("Explicit update only; never runs during other commands. Uses HTTPS release assets and SHA256 checksums, validates the platform and manifest, then atomically replaces the running executable. Keeps the previous executable as polis.prev. Requires a writable installation directory and a regular executable named polis. No sign-in or site configuration is read. Release source is independent of --site. See polis-cli/docs/releases.md for the release API, trust and rollback."));
+        .after_help("Explicit update only; never runs during other commands. Uses HTTPS release assets and SHA256 checksums, validates the platform and manifest, then atomically replaces the running executable. Keeps the previous executable as polis.prev. Requires a writable installation directory and a regular executable named polis. No sign-in or site configuration is needed or used. Release source is independent of --site. See polis-cli/docs/releases.md for the release API, trust and rollback."));
     root = root.subcommand(leaf("questions").after_help(crate::questions::text()));
     for name in ["browse", "tutorial"] {
         root = root.subcommand(leaf(name).arg(pos("target", false)));
@@ -568,6 +579,9 @@ pub fn tree() -> String {
         let mut first = true;
         for leaf in leaves.split_whitespace() {
             let leaf = leaf.replace('/', " ");
+            if !visible(&format!("{group} {leaf}")) {
+                continue;
+            }
             if !first && line.len() + leaf.len() + 3 > 96 {
                 lines.push(line);
                 line = "                 ".into();
@@ -582,7 +596,10 @@ pub fn tree() -> String {
         lines.push(line);
     }
     lines.push("  Additional site operations (use help/schema for arguments):".into());
-    for o in crate::admin::operations() {
+    for o in crate::admin::operations()
+        .iter()
+        .filter(|o| visible(&o.command))
+    {
         lines.push(format!("    {}", o.command));
     }
     lines.join("\n")

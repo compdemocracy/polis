@@ -60,19 +60,24 @@ pub fn guidance(code: &'static str) -> Guidance {
         "polis_err_treevite_not_conversation_owner" | "polis_err_sending_invite_not_conversation_owner" =>
             ("forbidden", "This operation requires the conversation owner or a moderator on the owner's site.", "Check the selected site and sign in as the conversation owner or a moderator; an enabled account alone is insufficient."),
         "polis_err_delphi_jobs_delphi_disabled" =>
-            ("forbidden", "Polis 2 is not enabled for this account.", "No job was queued. Check the selected site; a site administrator gives the permission with polis delphi access grant."),
+            ("forbidden", "Polis 2 is not enabled for this account.", "No job was queued. Check the selected site; ask a site administrator of this site for the permission."),
         "polis_err_votes_bulk_delphi_disabled" =>
             ("forbidden", "Polis 2 is not enabled for this account.", "No votes were imported. Check the selected site and that you are signed in with an account that has Polis 2."),
-        // The Polis 2 permission route (polis delphi access). Kept ahead of the
+        // The Polis 2 permission route. Nothing here names a command: an account
+        // without the permission can reach these through a raw request. Kept ahead of the
         // "auth" catch-all below; the CLI sets each exit from the HTTP status.
         "polis_err_delphi_entitlements_bad_request" =>
-            ("invalid_input", "The site refused the request as malformed.", "Check the account number and --source with polis delphi access --help; nothing was changed."),
+            ("invalid_input", "The site refused the request as malformed.", "Check the account (its email or uid) and the source; an older site takes only a uid. Nothing was changed."),
         "polis_err_delphi_entitlements_auth_required" =>
             ("auth_required", "The site needs a site administrator's sign-in for the Polis 2 permission.", "Run polis auth login for the selected site as a site administrator; nothing was changed."),
         "polis_err_delphi_entitlements_not_site_admin" =>
             ("forbidden", "Only a site administrator can list, give or remove the Polis 2 permission.", "Sign in as a site administrator of the selected site; nothing was changed."),
         "polis_err_delphi_entitlements_no_account" =>
             ("account_not_found", "No account has that number on this site.", "Check the account number (uid) on the selected site; nothing was changed."),
+        "polis_err_delphi_entitlements_no_account_email" =>
+            ("account_not_found", "No account has that email on this site.", "Check the email as polis account view shows it to its holder, or use the account number (uid); nothing was changed."),
+        "polis_err_delphi_entitlements_email_ambiguous" =>
+            ("account_ambiguous", "More than one account has that email on this site.", "Use the account number (uid) instead; nothing was changed."),
         "polis_err_delphi_entitlements_method" =>
             ("invalid_input", "The site refused the request method for the Polis 2 permission.", "Check that this CLI release matches the site; nothing was changed."),
         "polis_err_delphi_entitlements_read" =>
@@ -199,19 +204,17 @@ mod tests {
         );
     }
     #[test]
-    fn the_polis_2_refusals_name_the_permission_and_only_the_job_refusal_names_the_grant_command() {
+    fn the_polis_2_refusals_name_the_permission_and_neither_names_a_site_administrators_command() {
         // The vote import reads the sign-in role, not the permission row, so a
         // grant would not help there and its refusal must not suggest one.
-        for (code, nothing, names_grant) in [
+        for (code, nothing) in [
             (
                 "polis_err_delphi_jobs_delphi_disabled",
                 "No job was queued.",
-                true,
             ),
             (
                 "polis_err_votes_bulk_delphi_disabled",
                 "No votes were imported.",
-                false,
             ),
         ] {
             let body = json!({"error": code, "message": code, "status": 403});
@@ -220,11 +223,8 @@ mod tests {
             assert_eq!(g.code, "forbidden");
             assert_eq!(g.message, "Polis 2 is not enabled for this account.");
             assert!(g.action.starts_with(nothing), "{code}");
-            assert_eq!(
-                g.action.contains("polis delphi access grant"),
-                names_grant,
-                "{code}"
-            );
+            // A site administrator's command is never suggested to anyone else.
+            assert!(!g.action.contains("delphi access"), "{code}");
         }
     }
     #[test]
@@ -235,6 +235,8 @@ mod tests {
             (code::AUTH_REQUIRED, "auth_required"),
             (code::NOT_SITE_ADMIN, "forbidden"),
             (code::NO_ACCOUNT, "account_not_found"),
+            (code::NO_ACCOUNT_EMAIL, "account_not_found"),
+            (code::EMAIL_AMBIGUOUS, "account_ambiguous"),
             (code::METHOD, "invalid_input"),
             (code::READ, "server_error"),
             (code::WRITE, "server_error"),
@@ -246,6 +248,7 @@ mod tests {
             let g = guidance(wire);
             assert_eq!(g.code, kind, "{wire}");
             assert_eq!(g.upstream_code, wire);
+            assert!(!g.action.contains("delphi access"), "{wire}");
         }
     }
     #[test]

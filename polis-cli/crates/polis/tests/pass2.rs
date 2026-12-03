@@ -42,7 +42,8 @@ fn server(
     std::fs::write(dir.join("profiles.json"),json!({"default":"local","sites":{"local":format!("http://{}",listener.local_addr().unwrap())}}).to_string()).unwrap();
     std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for (status, body) in responses {
+        let mut responses = responses.into_iter().peekable();
+        while responses.peek().is_some() {
             let start = std::time::Instant::now();
             let mut socket = loop {
                 match listener.accept() {
@@ -78,7 +79,16 @@ fn server(
                     }
                 }
             }
-            requests.push(String::from_utf8(bytes).unwrap());
+            let request = String::from_utf8(bytes).unwrap();
+            // Asked after a sign-in and by auth status (tests/site_admin.rs);
+            // not one of this test's exchanges.
+            let (status, body) =
+                if request.starts_with("GET /api/v3/delphi/entitlements?caller=me ") {
+                    (200, json!({"site_admin":false}))
+                } else {
+                    requests.push(request);
+                    responses.next().unwrap()
+                };
             let body = body.to_string();
             write!(socket,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }

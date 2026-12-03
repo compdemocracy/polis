@@ -2,6 +2,8 @@
 
 This reconciles all 77 initially missing application routes against the current client and existing Node behavior. It lists dedicated operations, earlier client coverage, and retired/excluded behavior separately. It does not change server permissions or promise success for a disabled provider, operator gate, or absent store.
 
+`polis conversation started`, `polis conversation activity` and `polis ops conversations list` exist only for a site administrator's sign-in ([how](json-output.md#site-administrators-commands)).
+
 | Method | Route | Command or disposition |
 |---|---|---|
 | GET | `/api/v3/testConnection` | `polis node doctor` |
