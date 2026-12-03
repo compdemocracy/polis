@@ -30,6 +30,7 @@ use crate::CODE_DIGEST;
 use crate::admission::ADMISSION_SCHEMA;
 use crate::capture::{ROUTING_CAPTURE_SCHEMA, RoutingCapture};
 use crate::decode;
+use crate::due::split_again;
 use crate::settings::rule_hex;
 use polis_queue_adapter::jobs::math::store::{self, JobContext, Output};
 use polis_queue_adapter::jobs::math::{MathKind, Read, Step, StepFailure};
@@ -100,7 +101,9 @@ pub struct CaptureRef {
     /// The stored capture's digest and schema.
     pub sha256: String,
     pub schema: String,
-    /// The job's source id: the tick and the capture's digest.
+    /// The job's source id as the update it names: the tick and the
+    /// capture's digest, without the builds that did it again after a lost
+    /// job, so the same update gives the same record.
     pub source_id: String,
     pub math_tick: i64,
     /// T: the update's `last_vote_timestamp`.
@@ -178,7 +181,10 @@ impl RoutingStep {
             || m.refused.is_some()
             || m.capture.schema != ROUTING_CAPTURE_SCHEMA
             || m.capture.math_tick != job.order_key
-            || job.source_id != format!("tick:{};capture:{}", m.capture.math_tick, m.capture.sha256)
+            || split_again(&job.source_id).map(|(update, _)| update)
+                != Some(
+                    format!("tick:{};capture:{}", m.capture.math_tick, m.capture.sha256).as_str(),
+                )
             || m.previous.as_ref().map(|p| p.job_id.clone())
                 != job.previous_job_id.map(|id| id.to_string())
         {
@@ -218,6 +224,8 @@ impl RoutingStep {
     /// The computation: no connection, no clock, no file.
     fn compute(&self, job: &JobContext, b: Bound) -> Result<Output, StepFailure> {
         let m = b.manifest;
+        let (update, _) =
+            split_again(&job.source_id).ok_or_else(|| permanent("routing_manifest_mismatch"))?;
         let capture = RoutingCapture::from_stored(&b.capture)
             .map_err(|_| permanent("routing_capture_unreadable"))?;
         if sha256_hex(&b.capture) != m.capture.sha256
@@ -271,7 +279,7 @@ impl RoutingStep {
             capture: CaptureRef {
                 sha256: m.capture.sha256,
                 schema: m.capture.schema,
-                source_id: job.source_id.clone(),
+                source_id: update.to_owned(),
                 math_tick: m.capture.math_tick,
                 t: m.capture.t,
             },

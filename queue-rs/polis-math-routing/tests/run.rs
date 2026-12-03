@@ -11,7 +11,8 @@
 use polis_math_routing::{
     CODE_DIGEST,
     admission::{self, PassReport},
-    program::{self, Load, Routing},
+    due::{self, Decision, Start},
+    program::{self, Load, Notices, Routing},
     read_pool::ReadPool,
     settings::{RoutingSettings, rule_hex},
     step::{RUN_SCHEMA, RoutingStep, RunRecord},
@@ -29,17 +30,23 @@ use polis_queue_adapter::{
 };
 use polis_routing_draw::{
     ConsensusForm, FloorParams, GicParams, MAX_STORED_BYTES, MetaPolicy, StoredBody, StoredPlan,
-    StoredWeight, SymmetricGicParams, SymmetricParams, chain::routing_chain_key,
+    StoredWeight, SymmetricGicParams, SymmetricParams,
+    chain::{self, NOTIFY_CHANNEL, Notice, routing_chain_key},
 };
 use polis_routing_plan::{RuleConfig, SourceLimits};
-use postgres::{Client, NoTls};
+use postgres::{Client, NoTls, fallible_iterator::FallibleIterator};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    net::TcpListener,
+    io::{Read as _, Write as _},
+    net::{Shutdown, TcpListener, TcpStream},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -159,20 +166,30 @@ impl Db {
 
     /// The program and its worker, as the process makes them.
     fn program(&self, rules: &[RuleConfig]) -> (Routing, math::Worker) {
-        let m = self.environment(rules, &[]);
+        self.program_with(rules, &[])
+    }
+
+    fn program_with(&self, rules: &[RuleConfig], more: &[(&str, &str)]) -> (Routing, math::Worker) {
+        let m = self.environment(rules, more);
         let (cfg, settings) = match program::load(|k| m.get(k).cloned()).unwrap() {
             Load::Ready(cfg, settings) => (cfg, settings),
             Load::Disabled => panic!("off"),
         };
         let mut program = Routing::connected(&cfg, settings).unwrap();
         program.configure(&cfg).unwrap();
-        let worker = math::start(&cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut worker = math::start(&cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
+        worker.after_commit(program.after_commit().unwrap());
         (program, worker)
     }
 
-    /// The same worker with another step in place of routing's.
+    /// The same worker with another step in place of routing's, and nothing
+    /// that runs after a commit.
     fn worker_with(&self, step: Box<dyn Step>) -> math::Worker {
-        let m = self.environment(&[RuleConfig::StoredWeights1], &[]);
+        self.worker_of(step, &[])
+    }
+
+    fn worker_of(&self, step: Box<dyn Step>, more: &[(&str, &str)]) -> math::Worker {
+        let m = self.environment(&[RuleConfig::StoredWeights1], more);
         let cfg = match program::load(|k| m.get(k).cloned()).unwrap() {
             Load::Ready(cfg, _) => cfg,
             Load::Disabled => panic!("off"),
@@ -1049,4 +1066,662 @@ fn what_runs_after_a_commit_sees_the_result_and_cannot_change_the_outcome() {
     }
     assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);
     assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 4);
+}
+
+#[test]
+fn the_result_names_the_build_that_ran_the_job() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let job = admit_one(&db);
+    // An earlier build admitted it: its manifest names that build.
+    let mut ctx = db.context(job.job_id);
+    let mut manifest: Value = serde_json::from_slice(&ctx.manifest).unwrap();
+    let earlier = "ab".repeat(32);
+    assert_eq!(manifest["code_digest"], json!(CODE_DIGEST));
+    manifest["code_digest"] = json!(earlier);
+    ctx.manifest = serde_json::to_vec(&manifest).unwrap();
+    let step = RoutingStep::new(SourceLimits::default());
+    let read = step.read(&mut db.login(), &ctx).unwrap();
+    let out = step.run(&ctx, read).unwrap();
+    assert_eq!(out.code_digest, CODE_DIGEST);
+    let record = RunRecord::parse(&out.input.unwrap()).unwrap();
+    assert_eq!(record.code_digest, CODE_DIGEST);
+}
+
+// ---------------------------------------------------------------- a lost job
+
+/// What a job whose process died leaves: its lease ends, and the reaper of
+/// any worker of the class ends it.
+fn expire(su: &mut Client, job: Uuid) {
+    su.execute(
+        "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2",
+        &[&ENV, &job],
+    )
+    .unwrap();
+    su.query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])
+        .unwrap();
+}
+
+/// Claims the one waiting job and loses it.
+fn lose(db: &mut Db, w: &mut math::Worker) -> Uuid {
+    let job = w.claim().unwrap().expect("a job to lose").job_id;
+    expire(&mut db.su, job);
+    assert_eq!(db.job_state(job), "dead");
+    job
+}
+
+/// Nothing is due, however often it is asked.
+fn nothing_due(db: &Db) {
+    for _ in 0..3 {
+        let report = admit(db, &settings(&[RuleConfig::StoredWeights1]));
+        assert!(report.acted.is_empty(), "{report:?}");
+    }
+}
+
+/// What another build would decide from the stored rows.
+fn decided_by(db: &Db, code: &str) -> Decision {
+    let s = settings(&[RuleConfig::StoredWeights1]);
+    let views = due::read_views(&mut db.login(), &s).unwrap();
+    due::decide(&views[0], s.every_updates, code)
+}
+
+#[test]
+fn a_job_lost_at_the_last_update_is_done_again_once() {
+    // The chain's first job, and a later one; stopped by the sweep first, or
+    // by the due query itself.
+    for (later, swept) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut db = Db::new();
+        let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+        db.python(1, &document(1));
+        let mut last = 1;
+        if later {
+            admit_one(&db);
+            run_queued(&mut w);
+            last = 2;
+            db.python(last, &document(last));
+        }
+        let lost = admit_one(&db);
+        assert_eq!(lose(&mut db, &mut w), lost.job_id);
+        if swept {
+            w.reap().unwrap();
+            assert_eq!(db.chain(lost.root_job_id).state, ChainState::Stopped);
+        }
+        // Nothing recorded why: nobody lived to.
+        assert_eq!(db.chain(lost.root_job_id).last_failure_reason, None);
+        // Another process, asked after a restart: the same update, once.
+        let again = admit_one(&db);
+        assert!(again.after_a_lost_job && !lost.after_a_lost_job);
+        assert_eq!(
+            (
+                again.math_tick,
+                again.previous_job_id,
+                again.skipped_updates
+            ),
+            (last, None, 0)
+        );
+        assert_ne!(again.root_job_id, lost.root_job_id);
+        assert_eq!(again.capture_digest, lost.capture_digest);
+        assert_eq!(
+            again.source_id,
+            format!("{};again:{}", lost.source_id, &CODE_DIGEST[..12])
+        );
+        assert_eq!(db.chain(lost.root_job_id).state, ChainState::Stopped);
+        nothing_due(&db);
+        assert_eq!(run_queued(&mut w), [again.job_id]);
+        let row = db.result(again.job_id);
+        assert_eq!(row.order_key, last);
+        assert_eq!(stored_scores(&read_plan(&row)), priorities(&document(last)));
+        // The record names the update as any job's does.
+        assert_eq!(db.record(again.job_id).capture.source_id, lost.source_id);
+        nothing_due(&db);
+        // And the chain goes on from it.
+        db.python(last + 1, &document(last + 1));
+        let next = admit_one(&db);
+        assert_eq!(next.previous_job_id, Some(again.job_id));
+        assert!(!next.source_id.contains("again"));
+        assert_eq!(run_queued(&mut w), [next.job_id]);
+    }
+}
+
+#[test]
+fn a_second_loss_at_one_update_waits_for_the_next_input() {
+    let mut db = Db::new();
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    for tick in [1, 2] {
+        // Lost every time: one repeat for each update, then nothing.
+        db.python(tick, &document(tick));
+        let first = admit_one(&db);
+        assert!(!first.after_a_lost_job);
+        lose(&mut db, &mut w);
+        assert!(admit_one(&db).after_a_lost_job);
+        lose(&mut db, &mut w);
+        w.reap().unwrap();
+        // Days later, and by another process: the same answer.
+        db.su
+            .batch_execute(
+                "UPDATE math_job_chains SET created_at=created_at-interval '9 days', updated_at=updated_at-interval '9 days'",
+            )
+            .unwrap();
+        let report = admit(&db, &settings(&[RuleConfig::StoredWeights1]));
+        assert!(report.acted.is_empty(), "{report:?}");
+        nothing_due(&db);
+        assert_eq!(
+            db.count("SELECT count(*) FROM math_job_admissions"),
+            2 * tick
+        );
+    }
+    db.python(3, &document(3));
+    let next = admit_one(&db);
+    assert_eq!(run_queued(&mut w), [next.job_id]);
+}
+
+#[test]
+fn a_refused_update_is_not_done_again() {
+    for code in [Some("routing_plan_refused"), None] {
+        let mut db = Db::new();
+        db.python(1, &document(1));
+        let job = admit_one(&db);
+        let mut w = db.worker_with(during(move |_| match code {
+            Some(code) => Some(StepFailure::permanent(code)),
+            None => panic!("a step that panics"),
+        }));
+        assert!(matches!(w.pass().unwrap(), Pass::Ran { .. }));
+        assert_eq!(
+            db.chain(job.root_job_id).last_failure_reason.as_deref(),
+            Some(code.unwrap_or("math_step_panicked"))
+        );
+        nothing_due(&db);
+        // Without the recorded reason it cannot be told from a lost job: it
+        // is run once more, and then the reason is there.
+        db.su
+            .batch_execute("UPDATE math_job_chains SET last_failure_reason=NULL")
+            .unwrap();
+        assert!(admit_one(&db).after_a_lost_job);
+        assert!(matches!(w.pass().unwrap(), Pass::Ran { .. }));
+        nothing_due(&db);
+        assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
+    }
+}
+
+#[test]
+fn a_job_the_database_went_away_under_is_done_again_once() {
+    for reason in due::LOST_REASONS {
+        let mut db = Db::new();
+        db.python(1, &document(1));
+        let job = admit_one(&db);
+        let mut w = db.worker_with(during(move |_| Some(StepFailure::retry(reason))));
+        assert!(matches!(w.pass().unwrap(), Pass::Ran { .. }));
+        assert_eq!(
+            db.chain(job.root_job_id).last_failure_reason.as_deref(),
+            Some(reason)
+        );
+        assert!(admit_one(&db).after_a_lost_job);
+        assert!(matches!(w.pass().unwrap(), Pass::Ran { .. }));
+        nothing_due(&db);
+        assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
+    }
+}
+
+#[test]
+fn a_new_build_redoes_a_lost_root() {
+    let other = "ab".repeat(32);
+    let mut db = Db::new();
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    db.python(1, &document(1));
+    admit_one(&db);
+    for _ in 0..2 {
+        // This build's job, then its one repeat: a new build is due after either.
+        lose(&mut db, &mut w);
+        w.reap().unwrap();
+        assert!(
+            matches!(
+                decided_by(&db, &other),
+                Decision::Act {
+                    end: None,
+                    start: Some(Start::Root)
+                }
+            ),
+            "{:?}",
+            decided_by(&db, &other)
+        );
+        if matches!(decided_by(&db, CODE_DIGEST), Decision::Act { .. }) {
+            admit_one(&db);
+        }
+    }
+    assert!(matches!(decided_by(&db, CODE_DIGEST), Decision::NotDue(_)));
+    assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
+}
+
+// ---------------------------------------------------------------- the notice
+
+fn stored_key() -> chain::ChainKey {
+    routing_chain_key(ZID, LABEL, &RuleConfig::StoredWeights1.digest())
+}
+
+/// A session that listens and reads as the web loader does: its role, its
+/// channel, its statement and the shared notice type.
+struct Listener {
+    client: Client,
+    statement: String,
+}
+
+impl Listener {
+    fn new(db: &Db) -> Self {
+        let mut client = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+        client
+            .batch_execute(&format!(
+                "SET ROLE polis_routing_reader; LISTEN {NOTIFY_CHANNEL}"
+            ))
+            .unwrap();
+        Self {
+            client,
+            statement: loader_statement(),
+        }
+    }
+
+    /// The next notification's payload.
+    fn next(&mut self) -> String {
+        let n = self
+            .client
+            .notifications()
+            .timeout_iter(Duration::from_secs(30))
+            .next()
+            .unwrap()
+            .expect("a notification");
+        assert_eq!(n.channel(), NOTIFY_CHANNEL);
+        n.payload().to_owned()
+    }
+
+    /// Nothing was sent since the last one read: notifications arrive in the
+    /// order their transactions committed, so a mark sent now comes first.
+    fn nothing_more(&mut self, db: &mut Db) {
+        let mark = Uuid::new_v4().to_string();
+        db.su
+            .execute("SELECT pg_notify($1,$2)", &[&NOTIFY_CHANNEL, &mark])
+            .unwrap();
+        assert_eq!(self.next(), mark);
+    }
+
+    /// The newest result of the chain, read as the loader reads it.
+    fn newest(&mut self) -> (i64, StoredPlan) {
+        let row = self
+            .client
+            .query_one(
+                &self.statement,
+                &[
+                    &ENV,
+                    &vec![ZID],
+                    &vec![stored_key().to_hex()],
+                    &(MAX_STORED_BYTES as i32),
+                ],
+            )
+            .unwrap();
+        let output: Vec<u8> = row.get("output");
+        (row.get("order_key"), StoredPlan::read(&output).unwrap())
+    }
+}
+
+fn counts(n: &Notices) -> (u64, u64, u64) {
+    (
+        n.sent.load(Ordering::Relaxed),
+        n.failed.load(Ordering::Relaxed),
+        n.unmade.load(Ordering::Relaxed),
+    )
+}
+
+#[test]
+fn completion_notifies_once_after_commit() {
+    let mut db = Db::new();
+    // A commit that takes a while: a notice sent before it would be read here
+    // while the result is not there yet.
+    db.su
+        .batch_execute(
+            "CREATE FUNCTION public.slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON public.math_job_results
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.slow_commit();",
+        )
+        .unwrap();
+    let mut listener = Listener::new(&db);
+    // The program itself, as a process.
+    let running = Running::start(&db.environment(&[RuleConfig::StoredWeights1], &[]));
+    for tick in 1..=3 {
+        db.python(tick, &document(tick));
+        let payload = listener.next();
+        let (order_key, plan) = listener.newest();
+        assert_eq!(order_key, tick, "the result the notice is of");
+        assert_eq!(stored_scores(&plan), priorities(&document(tick)));
+        assert_eq!(Notice::parse(&payload).unwrap().chain_key, stored_key());
+        listener.nothing_more(&mut db);
+    }
+    let (code, log) = running.stop();
+    assert_eq!(code, Some(0), "{log}");
+    assert_eq!(log.matches("notice sent").count(), 3, "{log}");
+    listener.nothing_more(&mut db);
+}
+
+#[test]
+fn the_web_loader_parses_what_the_worker_sends() {
+    let mut db = Db::new();
+    let mut listener = Listener::new(&db);
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    db.python(1, &document(1));
+    let job = admit_one(&db);
+    run_queued(&mut w);
+    let payload = listener.next();
+    // The draw crate's reader, which is the loader's.
+    assert_eq!(
+        Notice::parse(&payload),
+        Some(Notice {
+            env: ENV.into(),
+            zid: ZID,
+            chain_key: stored_key(),
+        })
+    );
+    assert_eq!(job.chain_key.as_str(), stored_key().to_hex());
+    let source = std::fs::read_to_string(
+        repository().join("queue-rs/polis-api/src/routing_weights/load.rs"),
+    )
+    .unwrap();
+    for used in [
+        "use polis_routing_draw::chain::{",
+        "LISTEN {NOTIFY_CHANNEL}",
+        "Notice::parse(n.payload())",
+        "notice.env == self.env",
+    ] {
+        assert!(source.contains(used), "{used}");
+    }
+    // What it names, and nothing else: no participant, comment or score.
+    let fields: BTreeMap<String, Value> = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        fields.keys().collect::<Vec<_>>(),
+        ["chain_key", "env", "schema_version", "zid"]
+    );
+    // The longest environment name the worker takes still makes a notice. One
+    // that did not would send nothing, not an empty notice: counted.
+    let mut ctx = db.context(job.job_id);
+    ctx.env = "e".repeat(64);
+    assert!(Notice::parse(&program::payload(&ctx).unwrap()).is_some());
+    ctx.env = "e".repeat(600);
+    assert_eq!(program::payload(&ctx), None);
+    let told = Arc::new(Notices::default());
+    program::notify(told.clone())(&mut db.login(), &ctx);
+    assert_eq!(counts(&told), (0, 0, 1));
+    listener.nothing_more(&mut db);
+}
+
+#[test]
+fn a_lost_lease_write_sends_no_notification() {
+    // Found when the result is finished (the queue refuses it), and found
+    // before, by the heartbeat, so that no finish is tried.
+    for early in [false, true] {
+        let mut db = Db::new();
+        // Sequences do not roll back: whether a finish was tried.
+        db.su
+            .batch_execute(
+                "CREATE SEQUENCE public.finishes;
+                 CREATE FUNCTION public.a_finish() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                 BEGIN PERFORM nextval('public.finishes'); RETURN NULL; END $$;
+                 CREATE TRIGGER a_finish AFTER INSERT ON public.math_job_results
+                   FOR EACH ROW EXECUTE FUNCTION public.a_finish();",
+            )
+            .unwrap();
+        let mut listener = Listener::new(&db);
+        db.python(1, &document(1));
+        let job = admit_one(&db);
+        let su = url_for(&db.name, "postgres");
+        let mut w = db.worker_of(
+            during(move |job| {
+                expire(&mut Client::connect(&su, NoTls).unwrap(), job.job_id);
+                if early {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                None
+            }),
+            &[
+                ("POLIS_JOBS_LEASE_SECONDS", "10"),
+                (
+                    "POLIS_JOBS_HEARTBEAT_SECONDS",
+                    if early { "1" } else { "3" },
+                ),
+            ],
+        );
+        let told = Arc::new(Notices::default());
+        let ran = Arc::new(AtomicBool::new(false));
+        let (mut send, called) = (program::notify(told.clone()), ran.clone());
+        w.after_commit(Box::new(move |db, job| {
+            called.store(true, Ordering::SeqCst);
+            send(db, job);
+        }));
+        assert_eq!(
+            w.pass().unwrap(),
+            Pass::Ran {
+                job_id: job.job_id,
+                outcome: Outcome::Fenced
+            }
+        );
+        assert_eq!(
+            db.scalar::<bool>("SELECT is_called FROM public.finishes", &[]),
+            !early
+        );
+        assert!(!ran.load(Ordering::SeqCst), "early: {early}");
+        assert_eq!(counts(&told), (0, 0, 0));
+        assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+        listener.nothing_more(&mut db);
+    }
+}
+
+#[test]
+fn a_failed_job_sends_no_notification() {
+    for fail in ["routing_plan_refused", "routing_reads_failed", "panic"] {
+        let mut db = Db::new();
+        let mut listener = Listener::new(&db);
+        db.python(1, &document(1));
+        admit_one(&db);
+        let mut w = db.worker_with(during(move |_| match fail {
+            "panic" => panic!("a step that panics"),
+            "routing_reads_failed" => Some(StepFailure::retry(fail)),
+            _ => Some(StepFailure::permanent(fail)),
+        }));
+        let told = Arc::new(Notices::default());
+        w.after_commit(program::notify(told.clone()));
+        let Pass::Ran { outcome, .. } = w.pass().unwrap() else {
+            panic!("idle")
+        };
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(counts(&told), (0, 0, 0));
+        listener.nothing_more(&mut db);
+    }
+}
+
+/// Where a connection between the worker and the database is cut, once.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    /// The finishing COMMIT reaches the database; its answer does not reach
+    /// the worker.
+    CommitAnswer,
+    /// The finishing COMMIT never reaches the database.
+    Commit,
+    /// The NOTIFY never reaches the database.
+    Notify,
+}
+
+/// A connection of the worker's, relayed to the database until the cut.
+fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) {
+    let has = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+    let swallow = Arc::new(AtomicBool::new(false));
+    let (answered, answer) = mpsc::channel();
+    let (mut from, mut to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+    let quiet = swallow.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 1 << 16];
+        while let Ok(n) = from.read(&mut buf) {
+            if quiet.load(Ordering::SeqCst) {
+                let _ = answered.send(());
+                break;
+            }
+            if n == 0 || to.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
+    let (mut from, mut to) = (client, server);
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 1 << 16];
+        let mut finishing = false;
+        while let Ok(n) = from.read(&mut buf) {
+            let bytes = &buf[..n];
+            finishing |= has(bytes, b"public.pq_finalize");
+            let here = match cut {
+                Cut::Notify => has(bytes, b"pg_notify"),
+                _ => finishing && has(bytes, b"COMMIT\0"),
+            };
+            if here && !done.swap(true, Ordering::SeqCst) {
+                if cut == Cut::CommitAnswer {
+                    swallow.store(true, Ordering::SeqCst);
+                    to.write_all(bytes).unwrap();
+                    answer.recv().unwrap();
+                }
+                break;
+            }
+            if n == 0 || to.write_all(bytes).is_err() {
+                break;
+            }
+        }
+        let _ = from.shutdown(Shutdown::Both);
+        let _ = to.shutdown(Shutdown::Both);
+    });
+}
+
+/// The worker's DSN through a relay that cuts one connection once; whether
+/// it has.
+fn cut_once(db: &Db, cut: Cut) -> (String, Arc<AtomicBool>) {
+    let direct = url_for(&db.name, LOGIN);
+    let (_, rest) = direct.split_once('@').unwrap();
+    let (address, name) = rest.split_once('/').unwrap();
+    let address = address.to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let done = Arc::new(AtomicBool::new(false));
+    let cutting = done.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(client), Ok(server)) = (client, TcpStream::connect(&address)) else {
+                break;
+            };
+            relay(client, server, cut, cutting.clone());
+        }
+    });
+    (
+        format!("postgresql://{LOGIN}@127.0.0.1:{port}/{name}"),
+        done,
+    )
+}
+
+#[test]
+fn an_uncertain_commit_notifies_only_if_it_happened() {
+    for (cut, happened) in [(Cut::CommitAnswer, true), (Cut::Commit, false)] {
+        let mut db = Db::new();
+        let mut listener = Listener::new(&db);
+        let (dsn, done) = cut_once(&db, cut);
+        let (program, mut w) = db.program_with(
+            &[RuleConfig::StoredWeights1],
+            &[("QUEUE_DATABASE_URL", &dsn)],
+        );
+        let told = program.notices();
+        db.python(1, &document(1));
+        let mut job = admit_one(&db);
+        let Pass::Ran { outcome, .. } = w.pass().unwrap() else {
+            panic!("idle")
+        };
+        assert!(done.load(Ordering::SeqCst), "the connection was cut");
+        if happened {
+            assert_eq!(outcome, Outcome::Succeeded);
+        } else {
+            // Nothing committed and nothing sent: a lost job, done again.
+            assert_eq!(outcome, Outcome::Fenced);
+            assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+            assert_eq!(counts(&told), (0, 0, 0));
+            listener.nothing_more(&mut db);
+            expire(&mut db.su, job.job_id);
+            job = admit_one(&db);
+            assert!(job.after_a_lost_job);
+            assert_eq!(run_queued(&mut w), [job.job_id]);
+        }
+        assert_eq!(Notice::parse(&listener.next()).unwrap().zid, ZID);
+        assert_eq!(listener.newest().0, 1);
+        assert_eq!(counts(&told), (1, 0, 0));
+        listener.nothing_more(&mut db);
+    }
+}
+
+/// A full notification queue cannot be made here: it is the whole server's,
+/// so filling it would fail the admissions of every other test (the queue
+/// notifies as it enqueues). What the worker meets is the same: the database
+/// answers its one statement with an error, after the result has committed.
+/// Here it answers so because the login may not call `pg_notify` while the
+/// job runs. Sent inside the finishing transaction, that error would undo the
+/// result, and this test would fail.
+#[test]
+fn a_full_notification_queue_never_fails_a_completion() {
+    let mut db = Db::new();
+    let mut listener = Listener::new(&db);
+    let (program, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    let told = program.notices();
+    for tick in [1, 2] {
+        db.python(tick, &document(tick));
+        let job = admit_one(&db);
+        db.su
+            .batch_execute("REVOKE EXECUTE ON FUNCTION pg_notify(text,text) FROM PUBLIC")
+            .unwrap();
+        assert_eq!(run_queued(&mut w), [job.job_id]);
+        db.su
+            .batch_execute("GRANT EXECUTE ON FUNCTION pg_notify(text,text) TO PUBLIC")
+            .unwrap();
+        assert_eq!(db.job_state(job.job_id), "succeeded");
+        assert_eq!(db.result(job.job_id).order_key, tick);
+    }
+    assert_eq!(counts(&told), (0, 2, 0));
+    listener.nothing_more(&mut db);
+    // The next one that can be sent is, and reading on it gives the newest.
+    db.python(3, &document(3));
+    admit_one(&db);
+    run_queued(&mut w);
+    listener.next();
+    assert_eq!(listener.newest().0, 3);
+    assert_eq!(counts(&told), (1, 2, 0));
+    // One chain, never stopped, no failure on it.
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state='active' AND last_failure_reason IS NULL"),
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);
+}
+
+#[test]
+fn a_connection_lost_under_the_notice_changes_nothing() {
+    let mut db = Db::new();
+    let mut listener = Listener::new(&db);
+    let (dsn, done) = cut_once(&db, Cut::Notify);
+    let (program, mut w) = db.program_with(
+        &[RuleConfig::StoredWeights1],
+        &[("QUEUE_DATABASE_URL", &dsn)],
+    );
+    let told = program.notices();
+    db.python(1, &document(1));
+    let job = admit_one(&db);
+    assert_eq!(run_queued(&mut w), [job.job_id]);
+    assert!(done.load(Ordering::SeqCst), "the connection was cut");
+    assert_eq!(db.job_state(job.job_id), "succeeded");
+    assert_eq!(counts(&told), (0, 1, 0));
+    listener.nothing_more(&mut db);
+    // The worker opens another, and the next job's notice is sent on it.
+    db.python(2, &document(2));
+    let next = admit_one(&db);
+    assert_eq!(next.previous_job_id, Some(job.job_id));
+    assert_eq!(run_queued(&mut w), [next.job_id]);
+    listener.next();
+    assert_eq!(listener.newest().0, 2);
+    assert_eq!(counts(&told), (1, 1, 0));
 }

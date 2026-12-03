@@ -17,6 +17,8 @@
 //! - an active chain whose newest job is dead or cancelled: it is stopped
 //!   with that reason, and a new root is due when a new one would be after a
 //!   stopped chain (below);
+//! - a chain, ended or just stopped, whose newest job was LOST: a new root is
+//!   due at once, once per build (below);
 //! - an active chain whose newest admitted or refused tick is above the
 //!   stored tick: the tick went down; the chain is superseded and a new root
 //!   is due;
@@ -31,6 +33,28 @@
 //!   stored tick has moved at least k updates past the newest tick it
 //!   admitted or refused, or went below it, or when its newest result names
 //!   another code identity.
+//!
+//! A lost job is one whose input was never refused: its process died, its
+//! lease ended, or the database went away under it. Two stored facts say so,
+//! and no clock does: the queue's state of the job is `dead`, and the chain's
+//! `last_failure_reason` is empty (nobody lived to record a failure: the
+//! reaper ended the job) or one of `LOST_REASONS` (the worker's own names for
+//! a read or a finish the database did not answer, or a step that was never
+//! started). Any other recorded reason is the step's answer to this input (a
+//! refusal, a panic, a step past its maximum) and waits for the next input. A
+//! chain has one such reason to hold, its newest job's: a job has one attempt,
+//! so the first failure ends the chain. When the reason is absent because its own write was lost (the
+//! process died between ending the attempt and recording why), the job counts
+//! as lost: a refused input is then run once more for nothing, never more.
+//! When the queue no longer holds the job there is no `dead` to read, and the
+//! chain waits for the next input.
+//!
+//! What bounds it is stored too: the new root's source id names the same
+//! update and, after `;again:`, the first characters of the code identity
+//! that does it again, beside those the lost job's source id already named.
+//! A build that a lost job's source id names does not do it again, so a job
+//! that is lost every time ends after one repeat for each build, also while
+//! two builds run side by side.
 //!
 //! The code identity compared is the one this build carries
 //! (`crate::CODE_DIGEST`), the same constant the admission records and the
@@ -50,14 +74,14 @@ use uuid::Uuid;
 pub const DUE_SQL: &str = "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
 SELECT w.zid, w.chain_key, m.math_tick::int8 AS math_tick, m.modified::int8 AS modified, \
-       c.root_job_id, c.state, c.refused_order_key, \
+       c.root_job_id, c.state, c.refused_order_key, c.last_failure_reason, \
        t.job_id AS tail_job_id, t.source_id AS tail_source_id, q.state AS tail_state, \
        tr.output_sha256 AS tail_output_sha256, tr.code_digest AS tail_code_digest, \
        nr.code_digest AS newest_code_digest \
 FROM want w \
 LEFT JOIN public.math_main m ON m.zid = w.zid AND m.math_env = $4::text \
 LEFT JOIN LATERAL ( \
-  SELECT c.root_job_id, c.state, c.refused_order_key, c.chain_key \
+  SELECT c.root_job_id, c.state, c.refused_order_key, c.last_failure_reason, c.chain_key \
   FROM public.math_job_chains c \
   WHERE c.env = $1::text AND c.zid = w.zid AND c.kind = 'routing_weights' \
     AND c.chain_key = w.chain_key \
@@ -76,10 +100,45 @@ LEFT JOIN LATERAL ( \
   ORDER BY r.order_key DESC, r.job_id LIMIT 1) nr ON true \
 ORDER BY m.modified ASC NULLS LAST, w.zid, w.chain_key";
 
+/// What the math worker records on a chain when the database went away under
+/// its job (the job's context, the step's reads or the finish), or when the
+/// step's thread could not be started. None of them says anything about the
+/// input.
+pub const LOST_REASONS: [&str; 5] = [
+    "math_context_unreadable",
+    "math_reads_failed",
+    "routing_reads_failed",
+    "math_finish_failed",
+    "math_step_not_started",
+];
+
+/// Before the builds that did a lost job again, in a source id.
+const AGAIN: &str = ";again:";
+/// How much of a build's code identity names it there.
+const BUILD_LEN: usize = 12;
+/// The most builds a source id names (it holds 256 characters).
+const MAX_AGAIN: usize = 8;
+
+/// A source id as the update it names and the builds that did it again after
+/// a lost job (none, for most). None when what follows `;again:` is not a
+/// list of builds.
+pub fn split_again(source_id: &str) -> Option<(&str, Vec<&str>)> {
+    let Some((update, builds)) = source_id.split_once(AGAIN) else {
+        return Some((source_id, vec![]));
+    };
+    let builds: Vec<&str> = builds.split(',').collect();
+    let named = |b: &&str| {
+        b.len() == BUILD_LEN && b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    (builds.len() <= MAX_AGAIN && builds.iter().all(named)).then_some((update, builds))
+}
+
 /// A chain's newest job, as the due query read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tail {
     pub job_id: Uuid,
+    /// The update it was admitted for (and the builds that did it again).
+    pub source_id: String,
     /// The `math_tick` its source id names.
     pub tick: i64,
     /// Its queue state; none when the queue no longer holds it.
@@ -94,8 +153,39 @@ pub struct ChainRead {
     pub root_job_id: Uuid,
     pub state: ChainState,
     pub refused_order_key: Option<i64>,
+    /// The reason its newest failed attempt recorded; none when none was.
+    pub last_failure_reason: Option<String>,
     pub tail: Option<Tail>,
     pub newest_code_digest: Option<String>,
+}
+
+impl ChainRead {
+    /// Whether the newest job ended without its input being refused (see the
+    /// module's account of the two facts read here).
+    fn lost(&self) -> bool {
+        self.tail.as_ref().and_then(|t| t.state.as_deref()) == Some("dead")
+            && self
+                .last_failure_reason
+                .as_deref()
+                .is_none_or(|r| LOST_REASONS.contains(&r))
+    }
+
+    /// The builds a root that does the lost newest job again names: those its
+    /// source id names and this one. None when the job was not lost, when the
+    /// stored update has since been refused, when this build already did it
+    /// again, or when there is no room to name it.
+    fn again(&self, tick: i64, code: &str) -> Option<String> {
+        if !self.lost() || self.refused_order_key.is_some_and(|r| tick <= r) {
+            return None;
+        }
+        let (_, mut builds) = split_again(&self.tail.as_ref()?.source_id)?;
+        let mine = code.get(..BUILD_LEN)?;
+        if builds.contains(&mine) || builds.len() >= MAX_AGAIN {
+            return None;
+        }
+        builds.push(mine);
+        Some(format!("{AGAIN}{}", builds.join(",")))
+    }
 }
 
 /// What the due query read for one conversation and rule.
@@ -225,6 +315,7 @@ pub fn read_views(
                             .ok_or_else(|| anyhow!("routing_source_id_without_tick {job_id}"))?;
                         Some(Tail {
                             job_id,
+                            source_id: source,
                             tick,
                             state: row.try_get("tail_state")?,
                             output_sha256: row.try_get("tail_output_sha256")?,
@@ -236,6 +327,7 @@ pub fn read_views(
                     root_job_id,
                     state: chain_state(&state)?,
                     refused_order_key: row.try_get("refused_order_key")?,
+                    last_failure_reason: row.try_get("last_failure_reason")?,
                     tail,
                     newest_code_digest: row.try_get("newest_code_digest")?,
                 })
@@ -310,6 +402,19 @@ fn restart(tick: i64, base: Option<i64>, k: i64, newest_code: Option<&str>, code
     moved || newest_code.is_some_and(|c| c != code)
 }
 
+/// What the source id of a due root ends with when it is due only because
+/// the chain's newest job was lost, at the captured `tick`; none when it is
+/// due by the update or by the code identity.
+pub fn again(due: &Due, tick: i64, k: u32, code: &str) -> Option<String> {
+    let chain = due.view.chain.as_ref()?;
+    let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
+    let newest_code = chain.newest_code_digest.as_deref();
+    if restart(tick, base, i64::from(k.max(1)), newest_code, code) {
+        return None;
+    }
+    chain.again(tick, code)
+}
+
 /// The rule, over what the due query read. `k` is the number of updates
 /// that make a chain due again; `code` the worker's code identity.
 pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
@@ -328,8 +433,10 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
     };
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
     let newest_code = chain.newest_code_digest.as_deref();
+    let new_root =
+        || restart(tick, base, k, newest_code, code) || chain.again(tick, code).is_some();
     if chain.state != ChainState::Active {
-        return if restart(tick, base, k, newest_code, code) {
+        return if new_root() {
             Decision::Act {
                 end: None,
                 start: Some(Start::Root),
@@ -354,7 +461,7 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
             tail_job_id: tail.job_id,
             reason: format!("job {} is {state}", tail.job_id),
         };
-        let start = restart(tick, Some(base), k, newest_code, code).then_some(Start::Root);
+        let start = new_root().then_some(Start::Root);
         return Decision::Act {
             end: Some(end),
             start,
@@ -426,8 +533,12 @@ mod tests {
             root_job_id: Uuid::from_u128(1),
             state,
             refused_order_key: refused,
+            last_failure_reason: tail
+                .is_some_and(|(_, s)| s == "dead")
+                .then(|| "routing_plan_refused".into()),
             tail: tail.map(|(tick, s)| Tail {
                 job_id: Uuid::from_u128(2),
+                source_id: format!("tick:{tick};capture:ab"),
                 tick,
                 state: Some(s.into()),
                 output_sha256: (s == "succeeded").then(|| "ab".repeat(32)),
@@ -512,6 +623,153 @@ mod tests {
         assert_eq!(refusal_home(&d, 6, 1, CODE), None);
     }
 
+    /// A chain whose newest job, admitted as `source`, was lost: the reason
+    /// its worker recorded, if any.
+    fn lost(state: ChainState, source: &str, reason: Option<&str>) -> ChainRead {
+        let mut c = chain(state, Some((5, "dead")), None);
+        c.last_failure_reason = reason.map(Into::into);
+        c.newest_code_digest = None;
+        if let Some(t) = c.tail.as_mut() {
+            t.source_id = source.into();
+        }
+        c
+    }
+
+    const SOURCE: &str = "tick:5;capture:ab";
+
+    #[test]
+    fn a_lost_job_is_due_once_more_and_a_refused_one_is_not() {
+        let reasons = std::iter::once(None).chain(LOST_REASONS.map(Some));
+        for (reason, state) in reasons.flat_map(|r| {
+            [
+                (r, ChainState::Active),
+                (r, ChainState::Stopped),
+                (r, ChainState::Superseded),
+            ]
+        }) {
+            let c = lost(state, SOURCE, reason);
+            let d = decide(&view(Some(5), Some(c.clone())), 1, CODE);
+            assert_eq!(starts(&d), Some(&Start::Root), "{reason:?} {state:?}");
+            assert_eq!(ends(&d).is_some(), state == ChainState::Active);
+            let due = due_of(view(Some(5), Some(c)), CODE);
+            assert_eq!(
+                again(&due, 5, 1, CODE).as_deref(),
+                Some(";again:0123456789ab")
+            );
+            // Python wrote in between: the root is the next update's own.
+            assert_eq!(again(&due, 6, 1, CODE), None);
+        }
+        // What the step answered, and a job the queue no longer holds.
+        for reason in [
+            "routing_plan_refused",
+            "math_step_panicked",
+            "math_step_timed_out",
+            "math_finish_refused",
+        ] {
+            let c = lost(ChainState::Stopped, SOURCE, Some(reason));
+            let d = decide(&view(Some(5), Some(c)), 1, CODE);
+            assert!(matches!(d, Decision::NotDue(_)), "{reason}: {d:?}");
+        }
+        for state in [None, Some("cancelled"), Some("succeeded")] {
+            let mut c = lost(ChainState::Stopped, SOURCE, None);
+            if let Some(t) = c.tail.as_mut() {
+                t.state = state.map(Into::into);
+            }
+            let d = decide(&view(Some(5), Some(c)), 1, CODE);
+            assert!(matches!(d, Decision::NotDue(_)), "{state:?}: {d:?}");
+        }
+        // The stored update was refused after the loss; fewer than k updates
+        // passed since the loss.
+        let mut c = lost(ChainState::Stopped, SOURCE, None);
+        c.refused_order_key = Some(6);
+        assert!(matches!(
+            decide(&view(Some(6), Some(c)), 1, CODE),
+            Decision::NotDue(_)
+        ));
+        let c = lost(ChainState::Stopped, SOURCE, None);
+        let due = due_of(view(Some(6), Some(c)), CODE);
+        assert!(again(&due, 6, 3, CODE).is_some());
+    }
+
+    #[test]
+    fn a_job_lost_every_time_is_repeated_once_by_each_build_and_stops() {
+        let many: Vec<String> = (0..20u8)
+            .map(|n| polis_queue_adapter::math::sha256_hex(&[n]))
+            .collect();
+        for (builds, repeats) in [
+            (vec![CODE], 1),
+            (vec![CODE, OTHER], 2),
+            (many.iter().map(String::as_str).collect(), MAX_AGAIN),
+        ] {
+            let mut source = SOURCE.to_owned();
+            let mut started = 0;
+            // Every build looks again and again, and whatever is started is lost.
+            for turn in 0..200 {
+                let code = builds[turn % builds.len()];
+                let v = view(Some(5), Some(lost(ChainState::Stopped, &source, None)));
+                let Decision::Act { start, end: None } = decide(&v, 1, code) else {
+                    continue;
+                };
+                assert_eq!(start, Some(Start::Root));
+                started += 1;
+                let mark = again(&due_of(v, code), 5, 1, code);
+                source = format!("{SOURCE}{}", mark.unwrap_or_default());
+                assert!(source.len() <= 256);
+                assert_eq!(tick_of(&source), Some(5));
+                assert_eq!(
+                    split_again(&source).map(|(u, b)| (u, b.len())),
+                    Some((SOURCE, started))
+                );
+            }
+            assert_eq!(started, repeats);
+        }
+    }
+
+    #[test]
+    fn a_source_id_that_names_no_build_after_again_is_not_read() {
+        assert_eq!(split_again(SOURCE), Some((SOURCE, vec![])));
+        for bad in [
+            "",
+            "0123456789a",
+            "0123456789AB",
+            "0123456789ab,",
+            "0123456789ab;x",
+        ] {
+            assert_eq!(
+                split_again(&format!("{SOURCE};again:{bad}")),
+                None,
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The names the math worker and the step record when the database went
+    /// away, read from where they record them.
+    #[test]
+    fn the_lost_reasons_are_the_ones_recorded_for_a_database_that_went_away() {
+        let worker = include_str!("../../src/jobs/math/mod.rs");
+        let step = include_str!("step.rs");
+        for reason in LOST_REASONS {
+            let recorded = format!("StepFailure::retry(\"{reason}\")");
+            assert!(
+                worker.contains(&recorded) || step.contains(&recorded),
+                "{reason}"
+            );
+        }
+        // The other two a worker calls passing are the step's own.
+        let passing: std::collections::BTreeSet<&str> = [worker, step]
+            .iter()
+            .filter_map(|s| s.split("#[cfg(test)]").next())
+            .flat_map(|s| s.split("StepFailure::retry(\"").skip(1))
+            .filter_map(|s| s.split('"').next())
+            .collect();
+        let others: Vec<&str> = passing
+            .into_iter()
+            .filter(|r| !LOST_REASONS.contains(r))
+            .collect();
+        assert_eq!(others, ["math_step_panicked", "math_step_timed_out"]);
+    }
+
     #[test]
     fn source_ids_name_their_tick() {
         assert_eq!(tick_of("tick:41;capture:ab"), Some(41));
@@ -575,7 +833,7 @@ mod tests {
 
     #[test]
     fn the_rule_ends_chains_on_stored_facts_only() {
-        // A dead or cancelled newest job stops the chain; a new root waits for the next update.
+        // A refused (dead) or cancelled newest job stops the chain; a new root waits for the next update.
         for s in ["dead", "cancelled"] {
             let d = decide(
                 &view(Some(5), Some(chain(ChainState::Active, Some((5, s)), None))),

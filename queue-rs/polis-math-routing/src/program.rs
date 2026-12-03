@@ -15,6 +15,10 @@
 //! queue's environment, the lease and the poll interval are the settings of
 //! `polis-jobs` under the same names; the class and the kind are not
 //! settings here.
+//!
+//! After each job that committed as succeeded it sends one `NOTIFY` on the
+//! draw crate's channel (`notify`), so that a program holding that chain's
+//! scores reads the new ones at once.
 use crate::admission::{self, Outcome, PassReport};
 use crate::due::End;
 use crate::read_pool::ReadPool;
@@ -23,9 +27,12 @@ use crate::step::RoutingStep;
 use crate::{CODE_DIGEST, KIND};
 use anyhow::Result;
 use polis_queue_adapter::jobs::config::{self, Config};
-use polis_queue_adapter::jobs::math::{self, Program, Steps, Worker, line};
+use polis_queue_adapter::jobs::math::store::JobContext;
+use polis_queue_adapter::jobs::math::{self, AfterCommit, Program, Steps, Worker, line};
 use polis_queue_adapter::jobs::transport::Connector;
+use polis_routing_draw::chain::{ChainKey, NOTIFY_CHANNEL, Notice};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The one switch: only the exact string `1` turns the program on.
 pub const ENV_SWITCH: &str = "POLIS_JOBS_ROUTING_WORKER";
@@ -65,15 +72,89 @@ pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Load, String> {
     Ok(Load::Ready(cfg, settings))
 }
 
+/// What became of the notices of this process's committed jobs. For its log
+/// only: nothing reads them to decide anything.
+#[derive(Debug, Default)]
+pub struct Notices {
+    pub sent: AtomicU64,
+    /// Refused by the database, or its connection was lost.
+    pub failed: AtomicU64,
+    /// No payload a loader would read could be made, so none was sent.
+    pub unmade: AtomicU64,
+}
+
+/// The notice of one job: the queue's environment, the conversation's
+/// internal id and the chain key. No participant, no comment, no score. None
+/// when no loader would read it (`Notice::payload`).
+pub fn payload(job: &JobContext) -> Option<String> {
+    Notice {
+        env: job.env.clone(),
+        zid: job.zid,
+        chain_key: ChainKey::parse_hex(job.chain_key.as_str())?,
+    }
+    .payload()
+}
+
+/// What runs after each committed success: one `NOTIFY`, a statement and a
+/// transaction of its own on the worker's connection, whose session bounds
+/// every statement and lock wait (`store::SESSION_OPTIONS`). The result is
+/// already readable when it is sent, and it can fail without touching the
+/// job: PostgreSQL refuses a notifying transaction when its notification
+/// queue is full, which inside the finishing transaction would undo the
+/// result. A notice that is not sent is one log line; the chain's next one,
+/// or the read a loader makes whenever it connects, makes it good.
+pub fn notify(counts: Arc<Notices>) -> AfterCommit {
+    fn more(counter: &AtomicU64) -> u64 {
+        counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    Box::new(move |db, job| {
+        let Some(payload) = payload(job) else {
+            let n = more(&counts.unmade);
+            line(&format!(
+                "error: job {} notice not made: no loader would read it ({n} since start)",
+                job.job_id
+            ));
+            return;
+        };
+        match db.execute(
+            "SELECT pg_catalog.pg_notify($1::text, $2::text)",
+            &[&NOTIFY_CHANNEL, &payload],
+        ) {
+            Ok(_) => {
+                more(&counts.sent);
+                line(&format!("job {} notice sent", job.job_id));
+            }
+            Err(e) => {
+                let n = more(&counts.failed);
+                line(&format!(
+                    "job {} notice not sent ({n} since start): {:#}",
+                    job.job_id,
+                    anyhow::Error::from(e)
+                ));
+            }
+        }
+    })
+}
+
 /// The routing program on the worker's loop.
 pub struct Routing {
     settings: RoutingSettings,
     pool: ReadPool,
+    notices: Arc<Notices>,
 }
 
 impl Routing {
     pub fn new(settings: RoutingSettings, pool: ReadPool) -> Self {
-        Self { settings, pool }
+        Self {
+            settings,
+            pool,
+            notices: Arc::default(),
+        }
+    }
+
+    /// The counts of this program's notices.
+    pub fn notices(&self) -> Arc<Notices> {
+        self.notices.clone()
     }
 
     /// The program as the process runs it: both read sessions on the worker's
@@ -115,6 +196,10 @@ impl Program for Routing {
         }
         Ok(())
     }
+
+    fn after_commit(&mut self) -> Option<AfterCommit> {
+        Some(notify(self.notices()))
+    }
 }
 
 /// What one admission pass did, a line each; nothing for a pass that did
@@ -137,12 +222,17 @@ fn lines(report: &PassReport) -> Vec<String> {
         }
         match &acted.outcome {
             Outcome::Admitted(a) => out.push(format!(
-                "admitted {} job {} for conversation {} tick {} ({} skipped)",
+                "admitted {} job {} for conversation {} tick {} ({} skipped{})",
                 KIND.name(),
                 a.job_id,
                 a.zid,
                 a.math_tick,
-                a.skipped_updates
+                a.skipped_updates,
+                if a.after_a_lost_job {
+                    ", again after a lost job"
+                } else {
+                    ""
+                }
             )),
             Outcome::Refused(r) => out.push(format!(
                 "refused {} for conversation {} tick {}: {}",
