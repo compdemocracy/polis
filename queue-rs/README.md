@@ -221,6 +221,46 @@ decides a stored byte). A rerun of a job gives equal bytes. Tests:
 `tests/math_steps.rs` (also needs `POLIS_MATH_CHAIN_BIN`, the crate's
 `math-chain` binary, which each step's bytes must equal).
 
+**Each update compared with Python's, one log line** (`src/jobs/math/observe.rs`,
+`src/math/compare.rs`). Right after a representativeness job's finishing
+transaction has committed as succeeded (it is the last job of its update), the
+worker compares the update's three stored results with the Python engine's own
+document, as the update's stored capture holds it, and logs one bare-JSON line
+on stderr, `"event":"math_shadow_observation"`. It runs whenever the math worker
+runs; there is no switch of its own. It reads only the job tables, in one
+bounded read-only transaction that ends before anything is compared, writes
+nothing and keeps nothing; whatever goes wrong in it becomes a line and never
+reaches the job, its chain or the loop. `verdict` is one of:
+
+- `agrees`: the chosen k, the groups and base clusters (as sets of
+  participants), the in-conversation set, the row and column orders, and the
+  representativeness and consensus comments with their order, direction and
+  counts are equal; the PCA, the centres and the statistics are within
+  `1e-6 + 0.01 * |python|` (the tolerance of `delphi/polismath/replay/stepcompare.py`);
+- `differs_in_window`: something differs and `window_reasons` explains each
+  difference: the chain was seeded, or seeded again, at most four updates ago;
+  its row order was not Python's; it passed over Python updates; and so on. The
+  table of reasons and the fields each explains is in `src/math/compare.rs`;
+- `differs`: a difference no reason explains; `unexplained` names the fields;
+- `not_compared`: `reason` says why.
+
+Beside them: the PCA chain's root job (`chain`) and this job (`job_id`), the
+update's `math_tick`, the steps' code digest (`code`), the updates since the seed
+and the ones passed over, k for each engine, `<field>_equal` for every field and
+`<field>_max_diff` for the floats, counts of participants placed differently, and
+how long reading and comparing took. Never a participant, a comment, a vote, a
+coordinate, a text or the conversation. An update whose chains were replaced
+before its representativeness ran has no line; that is expected just before a
+re-seed. To count the lines in CloudWatch Logs Insights:
+
+```
+filter event = "math_shadow_observation"
+| stats count(*) as updates, count_distinct(chain) as chains by verdict, window_reasons
+| sort verdict asc, updates desc
+```
+
+Tests: `tests/math_observation.rs` (with `--features jobs-integration`).
+
 **When the PCA, k-means and representativeness chains are due**
 (`src/jobs/math/due.rs`, `src/jobs/math/admission.rs`; called by the math
 mode's loop on every pass). Only the conversations listed in `POLIS_JOBS_MATH_CONVERSATIONS` (empty

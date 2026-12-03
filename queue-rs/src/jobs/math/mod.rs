@@ -24,8 +24,14 @@
 //! connections, each statement bounded by statement and lock timeouts (the
 //! math connection's for its whole session), no transaction held across a
 //! step; a connection the server ended is replaced, never a reason to stop.
+//!
+//! After each representativeness job that succeeded, the update's results are
+//! compared with the Python engine's document and one line is logged
+//! (`observe`): reads only, whenever the worker runs, and nothing that goes
+//! wrong in it reaches the job, its chain or the loop.
 pub mod admission;
 pub mod due;
+pub mod observe;
 pub mod steps;
 pub mod store;
 
@@ -288,6 +294,8 @@ pub struct Worker {
     reaper: Reaper,
     /// Steps left running past their maximum by this process.
     abandoned_steps: usize,
+    /// Where the comparison's lines go: standard error, as every line does.
+    observations: Box<dyn FnMut(&str) + Send>,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -348,6 +356,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
         abandoned_steps: 0,
+        observations: Box::new(readiness::emit),
         cfg: cfg.clone(),
     })
 }
@@ -364,6 +373,12 @@ impl Worker {
     /// Steps this process left running past their maximum.
     pub fn abandoned_steps(&self) -> usize {
         self.abandoned_steps
+    }
+
+    /// Sends the comparison's lines (`observe`) to `to` in place of standard
+    /// error, for the tests that read them.
+    pub fn observations_to(&mut self, to: Box<dyn FnMut(&str) + Send>) {
+        self.observations = to;
     }
 
     /// The worker's own connection to the math tables. A connection the
@@ -591,7 +606,18 @@ impl Worker {
                 return self.fail(lease, Some(&ctx), &failure);
             }
         };
+        if outcome == Outcome::Succeeded && ctx.kind == MathKind::Repness {
+            self.observe(&ctx);
+        }
         Ok(outcome)
+    }
+
+    /// The comparison of the update a representativeness job just finished
+    /// with Python's document, and its one line (`observe`). The job has
+    /// committed: nothing here changes its outcome.
+    fn observe(&mut self, ctx: &JobContext) {
+        let line = observe::observation(self.db().ok(), ctx);
+        (self.observations)(&line);
     }
 
     /// A step's reads on the worker's connection; a connection that cannot
@@ -997,6 +1023,8 @@ mod tests {
             ("due.rs", include_str!("due.rs")),
             ("admission.rs", include_str!("admission.rs")),
             ("steps.rs", include_str!("steps.rs")),
+            ("observe.rs", include_str!("observe.rs")),
+            ("compare.rs", include_str!("../../math/compare.rs")),
         ] {
             // The test itself names what it forbids; read only the code above it.
             let code = source.split("#[cfg(test)]").next().unwrap_or(source);
