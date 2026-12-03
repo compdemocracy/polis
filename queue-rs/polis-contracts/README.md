@@ -269,6 +269,69 @@ and encodes back to its own bytes.
 unchanged `delphi_job_result` types; the `delphi-run/1` companion supplies
 per-family producer provenance. The two route switches remain off by default.
 
+## `polis-topic-report/1`
+
+The topic report of one conversation: one stored document per conversation
+and Delphi run, of one moment. It holds the run's topics in the report's
+order, the comments participants are shown, the votes on them by opinion
+group, the numbers the votes give, and each topic's narrative report and
+collective statement where they are written. No route serves it and no job
+stores it yet. The types are in `src/topic_report/mod.rs`, the numbers in
+`src/topic_report/numbers.rs`.
+
+**Votes are named counts** (`{"agree": 30, "disagree": 5, "pass": 13}`), never
+signed numbers. Whoever reads stored votes decodes them with the storage
+convention before they come here. A document holds no participant.
+
+**The numbers.**
+
+| Number | What it is |
+|---|---|
+| `consensus` of a comment | Group-informed consensus: the mean over the groups of `(agree + 1) / (agree + disagree + 2)`, the number the report's topic pages show, bit for bit. 1 is all groups agree, 0 all groups disagree. |
+| `consensus_either_way` | The larger of that and the same number for disagreeing. |
+| `inclusion` | `agree` when `consensus` is 0.8 or more, `disagree` when the same number for disagreeing is (`consensus` 0.2 or less), both only with votes from at least 5% of every group; else `not_enough`, or `too_few_votes` when some group has too few. |
+| `same_side` | Every group leans the same way. With three groups or more a comment can have enough consensus while one group leans the other way: only where this is true may a page or a text say "all groups". |
+| `importance` | The share of votes that said important, plain. Null for everything when nobody in the conversation said it (`order` is then `consensus`). |
+| a topic's `consensus`, `consensus_either_way` | The means over its comments. |
+| a topic's `included` | Its comments with enough consensus, most important first, then by `consensus_either_way`, then by votes. A collective statement is written from the first ten. |
+| a topic's `chosen` | Which texts the rule gives it: a narrative report for the top third of the topics, at least 3 and at most 10; a collective statement for those of them with 3 comments or more to include. |
+
+Topics are ordered by importance, then by `consensus_either_way`, then by
+votes. A topic that holds exactly the comments of a finer one is that topic's
+other name (`also`), not a second topic. The thresholds are in the document
+(`rule`), so an older document still says what its numbers mean.
+
+Where this differs from the report's topic pages
+(`client-report/src/util/consensusThreshold.js`): a comment all groups
+disagree with can be included, and a voter is counted once in the share of a
+group that voted (the pages add agrees and disagrees to a count that already
+holds them).
+
+**The texts.** A narrative or a statement is sentences of clauses, and every
+clause cites at least one comment: of its topic for a narrative, of the
+comments the rule offers for a statement. Each text carries how it was
+generated (`made`: the job, the model, the effort, the prompt's digest, the
+tokens, the times) and the digest of the document it was written from
+(`numbers_sha256`, which texts do not change). `Report::with_texts` refuses a
+text written from another document.
+
+**Checking one.** `Report::check` works every number out again from the
+document's own counts and rule and refuses a document that says otherwise.
+
+**Fixtures**, under `tests/fixtures/topic-report/`:
+
+- `biodiversity.report.json`: a public conversation, two groups, numbers only,
+  and nobody could say important. `record.cjs` makes its inputs from the public
+  data in this repository, and records the consensus the report's own
+  JavaScript gives each comment, which the test compares to the last bit.
+- `three-groups.report.json`: a small made-up conversation with three groups,
+  importance, one narrative and one statement. How its texts were generated is
+  placeholders.
+
+To write a document from a case file:
+`cargo run -p polis-contracts --example topic_report < case.json` (from
+`polis-cli/`).
+
 ## Reading the clustering and the run a result belongs to (`delphi_provenance`)
 
 No wire format is defined here. This module reads, as types, the identity a
