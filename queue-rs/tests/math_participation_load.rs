@@ -73,6 +73,12 @@
 //!   step's wall time and its peak heap (a counting allocator in this test
 //!   binary); the process's peak resident size.
 //!
+//! `series` is the loaded test's body. polis-math-routing's
+//! tests/participation_load.rs includes this file and runs the same series with
+//! the comment scores program running through each loaded window beside the
+//! math worker (`Beside`); this package cannot, because that crate depends on
+//! it.
+//!
 //! The loaded test is ignored by default (the fast test runs in
 //! ci/local/queue-rs.sh). Run it by hand, on a quiet box:
 //!
@@ -300,6 +306,10 @@ const LABEL: &str = "prod";
 /// A second label, for the capture-size document only: the due query reads
 /// LABEL, so this row never starts a chain.
 const SIZE_LABEL: &str = "capture-size";
+/// A third label, for a second program: the Python-sized document, whose
+/// updates only that program follows, so that what the math worker and the
+/// next-comment reads are given is the same with it and without it.
+const BESIDE_LABEL: &str = "beside";
 const ZID: i32 = 1;
 const CODE: &str = "loadconv";
 const LOGIN: &str = "polis_math_load_test";
@@ -308,7 +318,32 @@ const TEMPLATE: &str = "math_load_release";
 /// apart in the export's time order.
 const EPOCH_MS: i64 = 1_700_000_000_000;
 
-fn report(line: impl AsRef<str>) {
+/// Where a second program runs: the throwaway database, as its superuser and
+/// as the workers' login, and the queue env, math label and conversation it is
+/// given.
+#[allow(dead_code)] // read only by the crate that has a second program
+pub struct Site {
+    pub superuser: String,
+    pub login: String,
+    pub env: &'static str,
+    pub label: &'static str,
+    pub zid: i32,
+}
+
+/// A second program, run through each loaded window beside the math worker: it
+/// is given the site and the phase's name, returns when the flag goes false,
+/// and says what went wrong.
+pub type Beside = dyn Fn(&Site, &str, &AtomicBool) -> Vec<String> + Sync;
+
+/// Ends the second program's window, also when the window panics.
+struct Through<'a>(&'a AtomicBool);
+impl Drop for Through<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn report(line: impl AsRef<str>) {
     println!("math participation load: {}", line.as_ref());
 }
 
@@ -358,8 +393,13 @@ fn url_for(db: &str, user: &str) -> String {
     format!("postgresql://{user}@{host}/{db}")
 }
 
-fn root() -> PathBuf {
+/// The repository's migrations, from whichever package is being tested.
+fn migrations() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|dir| dir.join("server/postgres/migrations"))
+        .find(|dir| dir.is_dir())
+        .expect("the repository's server/postgres/migrations")
 }
 
 struct Db {
@@ -377,7 +417,7 @@ impl Db {
             .batch_execute(&format!("CREATE DATABASE {TEMPLATE}"))
             .unwrap();
         let dsn = url_for(TEMPLATE, "postgres");
-        let release = polis_migrate::load(&root().join("../server/postgres/migrations")).unwrap();
+        let release = polis_migrate::load(&migrations()).unwrap();
         let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
         polis_migrate::apply(&mut runner, &release).unwrap();
         drop(runner);
@@ -1610,6 +1650,12 @@ fn participation_statements_are_the_rust_routes_own() {
 #[test]
 #[ignore = "the loaded series: needs POLIS_MATH_LOAD_EXPORT (the pinned public export), PostgreSQL on disk and a quiet box; run by hand with --ignored (see the header)"]
 fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap() {
+    series(None);
+}
+
+/// The whole series: the data, the cold update, the measurements and the two
+/// phases, with a second program in the loaded windows if there is one.
+pub fn series(beside: Option<&Beside>) {
     let export_dir = std::env::var("POLIS_MATH_LOAD_EXPORT").expect(
         "POLIS_MATH_LOAD_EXPORT: the folder holding the public export's votes.csv and comments.csv",
     );
@@ -1668,6 +1714,9 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap(
     if cold_ok {
         let data = python_sized_document(&mut db, &loaded, &results);
         capture_size(&mut db, &data, loaded.t);
+        if beside.is_some() {
+            db.python_document(BESIDE_LABEL, 1, loaded.t, &data);
+        }
     } else {
         report("the cold update did not finish all three steps: no python-sized capture measured");
     }
@@ -1678,10 +1727,26 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap(
     let mut latency = vec![];
     let mut worker = vec![];
     let mut busy = vec![];
+    let site = Site {
+        superuser: db.url("postgres"),
+        login: db.url(LOGIN),
+        env: ENV,
+        label: BESIDE_LABEL,
+        zid: ZID,
+    };
     for (shape, seeds) in [(PACED, (0x5eed, 0xb05e)), (SURGE, (0x5e1f, 0xb10c))] {
         warm_up(&db, &loaded, shape);
         let control = control_window(&db, &loaded, shape, seeds.0, window);
-        let phase = loaded_window(&mut db, &mut w, &settings, &loaded, shape, seeds.1, window);
+        let running = AtomicBool::new(true);
+        let (phase, other) = thread::scope(|scope| {
+            let through = Through(&running);
+            let (site, running) = (&site, &running);
+            let second = beside.map(|run| scope.spawn(move || run(site, shape.name, running)));
+            let phase = loaded_window(&mut db, &mut w, &settings, &loaded, shape, seeds.1, window);
+            drop(through);
+            (phase, second.map(|s| s.join().unwrap()).unwrap_or_default())
+        });
+        worker.extend(other);
         latency.extend(compare(shape, &control, &phase.window));
         committed.extend(control.committed);
         committed.extend(phase.window.committed);
