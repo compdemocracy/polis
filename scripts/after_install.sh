@@ -834,7 +834,28 @@ elif [ "$SERVICE_FROM_FILE" == "delphi" ]; then
   done
   if [ "${#DELPHI_UNNAMED[@]}" -gt 0 ]; then
     echo "Removing containers of services this box no longer runs: ${DELPHI_UNNAMED[*]}"
-    "${COMPOSE[@]}" rm -s -f "${DELPHI_UNNAMED[@]}"
+    if ! "${COMPOSE[@]}" rm -s -f "${DELPHI_UNNAMED[@]}"; then
+      # Compose refuses the whole list for one name this release's file does not
+      # have: a service a later release added, on a rollback to this one. Remove
+      # by the two labels Compose wrote on the containers, this project's name
+      # and the exact service name, so nothing but the listed services'
+      # containers matches. Stop each first: none is killed without its grace
+      # period. Each result is read into a variable, so a command that fails
+      # (and a container that still cannot be removed) ends the deploy here.
+      DELPHI_PROJECT=$("${COMPOSE[@]}" config --format json | jq -r '.name // empty')
+      if [ -z "$DELPHI_PROJECT" ]; then
+        echo "The Compose project has no name; cannot remove these containers by label" >&2
+        exit 1
+      fi
+      echo "Compose did not remove them; removing them by their labels (project $DELPHI_PROJECT)"
+      for service in "${DELPHI_UNNAMED[@]}"; do
+        DELPHI_UNNAMED_IDS=$(sudo docker ps -aq --filter "label=com.docker.compose.project=$DELPHI_PROJECT" --filter "label=com.docker.compose.service=$service")
+        for id in $DELPHI_UNNAMED_IDS; do
+          sudo docker stop -t 60 "$id" > /dev/null || true
+          sudo docker rm -f "$id" > /dev/null
+        done
+      done
+    fi
   fi
   "${COMPOSE[@]}" up -d "${DELPHI_SERVICES[@]}" --no-build --force-recreate
 elif [ "$SERVICE_FROM_FILE" == "delphi-large" ]; then
@@ -906,11 +927,12 @@ fi
 # The math worker, likewise optional and Delphi-only. The Delphi role has
 # already removed any container of it a previous deploy started, so an old
 # worker never runs beside this one. `up -d` returns before the worker has
-# checked its settings and its login. A refusal there only ends its process,
-# and a database it cannot reach or log in to leaves it running and trying
-# again. So a few seconds later this looks at the container, and for the
-# worker's own line that it started (written once it has logged in), and says
-# in the deploy log whether it is up. It never fails the deploy.
+# checked its settings and its login. A refusal there ends its process, which
+# Docker starts again, at most about once a minute; a database it cannot reach
+# or log in to leaves it running and trying again. So a few seconds later this
+# looks at the container, and for the worker's own line that it started
+# (written once it has logged in), and says in the deploy log whether it is up.
+# It never fails the deploy.
 if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$MATH_WORKER_SELECTED" = 1 ]; then
   echo "POLIS_JOBS_MATH_WORKER=1: starting the math worker (math-worker)"
   if "${COMPOSE[@]}" up -d math-worker --no-build --force-recreate; then
@@ -924,7 +946,7 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$MATH_WORKER_SELECTED" = 1 ]; then
         *) echo "The math worker is running 10 seconds after its start but has not logged in to its database; it keeps trying, and its own log line says why; the deploy continues" >&2 ;;
       esac
     else
-      echo "The math worker is not up 10 seconds after its start ($MATH_WORKER_STATE); its own log line says why (exit 2: a setting or the login is refused; 3: the database lacks its tables); the deploy continues without it" >&2
+      echo "The math worker is not up 10 seconds after its start ($MATH_WORKER_STATE); its own log line says why (exit 2: a setting or the login is refused; 3: the database lacks its tables); Docker keeps restarting it, at most about once a minute; the deploy continues" >&2
     fi
   else
     echo "The math worker did not start; the deploy continues without it" >&2

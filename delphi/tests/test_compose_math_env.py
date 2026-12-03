@@ -852,9 +852,9 @@ def test_the_math_worker_keeps_nothing_on_the_box_and_is_bounded():
     assert worker["deploy"] == {"resources": {"limits": {"memory": "2g", "cpus": 1}}}
     assert (worker["cpu_shares"], worker["oom_score_adj"]) == (2, 1000)
     assert worker["stop_grace_period"] == "60s"
-    # Down when it exits 0 (switched off); a refused setting (2) does not
-    # restart forever.
-    assert worker["restart"] == "on-failure:10"
+    # Back after a restart of the box or of Docker, where it exits 0, like the
+    # box's other daemons.
+    assert worker["restart"] == "unless-stopped" == _service("math-python")["restart"]
     # Its lines go where every container's go: the Docker daemon's own driver.
     assert "logging" not in worker and "logging" not in _service("math-python")
 

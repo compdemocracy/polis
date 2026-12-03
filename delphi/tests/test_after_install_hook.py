@@ -80,6 +80,8 @@ FAKES = {
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
     "docker-compose": RECORD + 'case "$*" in *" ps -a --services") [ "${FAKE_COMPOSE_PS_FAILURE:-0}" != 1 ] || exit 1; printf "%s\\n" ${FAKE_COMPOSE_PS-}; exit 0;; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow-reads"*) [ "${FAKE_READS_START_FAILURE:-0}" != 1 ]; exit $?;; esac\n' + 'case "$*" in *"--profile rust-api down"*) rm -f "$HOME/rust-running";; *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" = 1 ] || touch "$HOME/rust-running";; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow"*) [ "${FAKE_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"up -d delphi-shadow delphi-shadow-scheduler "*) [ "${FAKE_DELPHI_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"shadow-graph-off.yml --profile delphi-shadow config"*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __compose_fail__ ] || exit 1;; esac\n'                      + 'case "$*" in *"up -d delphi-derived-worker "*) [ "${FAKE_DERIVED_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n'
+                      # `rm` refuses its whole list when a name is not in the Compose file, or fails.
+                      + 'case "$*" in *" rm -s -f "*) [ "${FAKE_COMPOSE_RM_FAILURE:-0}" != 1 ] || { echo "no such service" >&2; exit 1; };; esac\n'
                       + 'case "$*" in *"up -d math-worker "*) [ "${FAKE_MATH_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; *" ps -a -q math-worker") echo f00d00000004;; esac\n'
                       + 'case "$*" in *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" != 1 ];; esac\n',
     # JWKS_URI answers FAKE_JWKS_BODY, or fails as curl -f does on an error.
@@ -105,7 +107,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -124,6 +126,14 @@ FAKES = {
         # The math worker's container a few seconds after its start: up, unless a test says otherwise.
         'if [ "$1" = inspect ]; then [ "${FAKE_MATH_WORKER_STATE-}" != __fail__ ] || exit 1; echo "${FAKE_MATH_WORKER_STATE-running, 0 restarts, last exit code 0}"; fi\n'
         'if [ "$1" = logs ]; then [ "${FAKE_MATH_WORKER_LINES-}" != __fail__ ] || exit 1; echo "${FAKE_MATH_WORKER_LINES-polis_jobs math started owner=o}" >&2; fi\n'
+        'if [ "$1" = rm ] && [ "${FAKE_DOCKER_RM_FAILURE:-0}" = 1 ]; then exit 1; fi\n'
+        'if [ "$1" = stop ] && [ "${FAKE_DOCKER_STOP_FAILURE:-0}" = 1 ]; then exit 1; fi\n'
+        # By label: the containers of LABELLED whose project and service both match exactly.
+        'case "$*" in "ps -aq --filter label=com.docker.compose.project="*" --filter label=com.docker.compose.service="*)\n'
+        '  [ "${FAKE_DOCKER_PS_FAILURE:-0}" != 1 ] || exit 1\n'
+        '  while read -r id project service; do\n'
+        '    if [ "$4 $6" = "label=com.docker.compose.project=$project label=com.docker.compose.service=$service" ]; then echo "$id"; fi\n'
+        '  done <<< "${FAKE_LABELLED-}"; exit 0;; esac\n'
         'if [ "$1" = ps ]; then\n'
         '  filter=""\n'
         '  while [ $# -gt 0 ]; do [ "$1" = --filter ] && filter="${2#name=}"; shift; done\n'
@@ -233,8 +243,9 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             derived_worker_wrong=None, derived_worker_start_failure=False,
             math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
-            jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, **kw):
+            jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
+    env.update(fakes or {})
     if jwks_switches_on is not None:
         env["FAKE_JWKS_SWITCHES_ON"] = jwks_switches_on
     if jwks_uri is not None:
@@ -1745,6 +1756,54 @@ def test_every_unnamed_service_left_running_is_removed_and_no_named_one(tmp_path
                                                     "rm -s -f delphi-shadow ollama", DELPHI_UP]
 
 
+# A rollback to this release: the box still has a service a later release
+# added, which this Compose file does not name, so `rm` refuses the whole list.
+# Beside its containers: one of the same service in another project, one whose
+# service name only begins the same, and this project's own two.
+LATER_SERVICES = "math-python delphi-shadow-graph later-worker"
+LABELLED = [("1a7e00000001", "polis", "later-worker"), ("1a7e00000002", "polis", "later-worker"),
+            ("1a7e00000003", "polis", "delphi-shadow-graph"), ("07e400000001", "other", "later-worker"),
+            ("07e400000002", "polis", "later-worker-2"), ("07e400000003", "polis", "math-python"),
+            ("07e400000004", "polis", "delphi")]
+
+
+def _deploy_with_a_later_service(tmp_path, fakes):
+    return _deploy(tmp_path, "delphi", compose_ps=LATER_SERVICES, fakes={
+        "FAKE_COMPOSE_RM_FAILURE": "1", "FAKE_LABELLED": "\n".join(map(" ".join, LABELLED)), **fakes})
+
+
+@pytest.mark.parametrize("fakes", [{}, {"FAKE_DOCKER_STOP_FAILURE": "1"}])
+def test_a_service_this_release_does_not_know_is_removed_by_its_labels(tmp_path, fakes):
+    proc, log = _deploy_with_a_later_service(tmp_path, fakes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    touched = [c for c in _calls(log, "docker") if c.startswith(("stop ", "rm ", "kill "))]
+    # Each stopped with its grace period, then removed, and no other container.
+    assert touched == [c for i in ("1a7e00000003", "1a7e00000001", "1a7e00000002")
+                       for c in (f"stop -t 60 {i}", f"rm -f {i}")]
+    compose = _compose(log)
+    assert compose[compose.index(DELPHI_DOWN):] == [
+        DELPHI_DOWN, DELPHI_PS, "rm -s -f delphi-shadow-graph later-worker", "config --format json", DELPHI_UP]
+    assert log.index("docker rm -f 1a7e00000002") < log.index(f"docker-compose {COMPOSE_FILES}{DELPHI_UP}")
+
+
+@pytest.mark.parametrize("fakes", [{"FAKE_DOCKER_RM_FAILURE": "1"}, {"FAKE_DOCKER_PS_FAILURE": "1"},
+                                   {"FAKE_PROJECT": ""}])
+def test_a_container_that_cannot_be_removed_by_its_labels_either_fails_the_deploy(tmp_path, fakes):
+    proc, log = _deploy_with_a_later_service(tmp_path, fakes)
+    assert proc.returncode != 0
+    assert not [c for c in _compose(log) if c.startswith("up")]
+    # The first that cannot be removed ends it; without a project name nothing is tried.
+    assert [c for c in _calls(log, "docker") if c.startswith(("stop ", "rm "))] == (
+        ["stop -t 60 1a7e00000003", "rm -f 1a7e00000003"] if "FAKE_DOCKER_RM_FAILURE" in fakes else [])
+
+
+def test_an_ordinary_removal_never_reads_the_labels(tmp_path):
+    proc, log = _deploy(tmp_path, "delphi", compose_ps="math-python delphi-shadow")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "config --format json" not in _compose(log)
+    assert not [c for c in _calls(log, "docker") if c.startswith(("ps ", "stop ", "rm "))]
+
+
 def test_a_failed_listing_fails_the_deploy_before_anything_starts(tmp_path):
     proc, log = _deploy(tmp_path, "delphi", compose_ps_failure=True)
     assert proc.returncode != 0
@@ -2010,12 +2069,13 @@ def test_a_math_worker_that_fails_to_start_does_not_fail_the_deploy(tmp_path):
 
 @pytest.mark.parametrize("state,said", [
     ("restarting, 6 restarts, last exit code 2",) * 2, ("running, 3 restarts, last exit code 0",) * 2,
-    ("exited, 10 restarts, last exit code 3",) * 2, ("exited, 0 restarts, last exit code 0",) * 2,
+    ("restarting, 5 restarts, last exit code 3",) * 2, ("exited, 0 restarts, last exit code 0",) * 2,
     ("__fail__", "its container cannot be read")])
 def test_a_math_worker_not_up_after_its_start_is_said_and_does_not_fail_the_deploy(tmp_path, state, said):
     proc, log = _deploy(tmp_path, "delphi", env_extra=MATH_WORKER_ON, math_worker_state=state)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert f"The math worker is not up 10 seconds after its start ({said}); its own log line says why" in proc.stderr
+    assert "Docker keeps restarting it, at most about once a minute; the deploy continues" in proc.stderr
     assert "is up" not in proc.stdout
     assert (tmp_path / "root/opt/polis/deployed-images.txt").read_text() == _manifest()
 

@@ -878,14 +878,13 @@ services:
         limits:
           memory: 2g
           cpus: 1
-    # It exits 0 with its switch off or on a shutdown, and stays down. It exits
-    # 4 after a step ran past its maximum (its thread cannot be stopped), and
-    # the restart is a fresh worker. A refused setting or login exits 2 and a
-    # database without its tables exits 3: ten restarts, over about two
-    # minutes, then it stays down. Docker counts restarts over the container's
-    # life, and every deploy makes a new container. An unreachable database is
-    # retried inside the process.
-    restart: on-failure:10
+    # It comes back after a restart of the box or of Docker, where a shutdown
+    # makes it exit 0. It exits 4 after a step ran past its maximum (its thread
+    # cannot be stopped), and the restart is a fresh worker. A refused setting
+    # or login exits 2 and a database without its tables exits 3: Docker starts
+    # it again after a delay that doubles up to a minute, and it says why in its
+    # log each time. An unreachable database is retried inside the process.
+    restart: unless-stopped
     profiles:
       - math-worker
 
