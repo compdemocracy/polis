@@ -148,6 +148,11 @@ impl Db {
         )
     }
 
+    /// The reader login's URL, as a deployment's setting has it.
+    pub(crate) fn reader_url(&self) -> String {
+        self.url(&self.reader)
+    }
+
     /// The loader's connector: the reader login, over loopback.
     pub(crate) fn connector(&self) -> Connector {
         self.connector_as(&self.reader)

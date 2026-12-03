@@ -8,14 +8,16 @@
 //! Every valid fixture vote is written through `append`, the writer's own
 //! sign-aware path (the vote-sign rules); no vote value is ever logged.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::database_tests::{connector, fixture, observer_for};
+use super::database_tests::{connector, field, fixture, observer_for};
 use super::*;
-use crate::routing_weights::load::{Chain, LogSink};
+use crate::routing_weights::load::{Chain, ENV_DATABASE_URL, LogSink};
 use crate::routing_weights::load_database_tests::{At, Db, ENV, insert_output};
 use crate::routing_weights::start::tests::{conversations, digest, lines};
-use crate::routing_weights::start::{Start, StoredScores};
+use crate::routing_weights::start::{ENV_QUEUE_ENV, Start, StoredScores};
 use observe::compare::{Compare, ROUTING_KEYS, STORED_KEYS, Stored};
-use polis_routing_draw::chain::{NOTIFY_CHANNEL, Notice};
+use polis_routing_draw::chain::{NOTIFY_CHANNEL, Notice, hex};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Stdio};
 use std::time::Instant;
 
 type Lines = Arc<Mutex<Vec<Value>>>;
@@ -71,8 +73,9 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// The shadow's app on `db`, with the comparison listing the fixture's code
-/// (and one no conversation has), and the loader started as the shadow role
-/// starts it, over `loader`.
+/// (and one no conversation has), and the loader started over `loader` with a
+/// short backoff and the test's own log. The shadow role's own start is
+/// `the_shadow_role_starts_the_loader_for_its_own_math_label`.
 fn started(
     db: &Database,
     keys: &Signing,
@@ -137,6 +140,171 @@ fn copies() -> Vec<Value> {
         .into_iter()
         .map(|tid| vote_body("2fixture", tid, VoteChoice::Agree))
         .collect()
+}
+
+/// Set in the child process that is the shadow role.
+const CHILD: &str = "POLIS_STORED_SCORES_SHADOW_TEST";
+
+/// The shadow role in a process of its own, and every line it prints.
+struct Process {
+    child: Child,
+    lines: Lines,
+}
+
+impl Process {
+    fn start(settings: &[(&str, &str)]) -> Self {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::the_shadow_role_starts_the_loader_for_its_own_math_label");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .envs(settings.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = Lines::default();
+        let streams: [Box<dyn Read + Send>; 2] = [
+            Box::new(child.stdout.take().unwrap()),
+            Box::new(child.stderr.take().unwrap()),
+        ];
+        for stream in streams {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let line = serde_json::from_str(&line).unwrap_or(Value::String(line));
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+        Self { child, lines }
+    }
+
+    /// The first line `wanted` accepts, waiting for it.
+    fn line(&self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let lines = self.lines.lock().unwrap().clone();
+            if let Some(line) = lines.iter().find(|line| wanted(line)) {
+                return line.clone();
+            }
+            assert!(Instant::now() < until, "never printed {what}: {lines:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn event(&self, event: &str) -> Value {
+        self.line(event, |line| line["event"] == event)
+    }
+
+    /// Sends one copy as nginx's mirror does; its observation line.
+    fn copy(&self, address: &str, token: &str, body: &Value) -> Value {
+        let (id, body) = (request_id(), body.to_string());
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST {PATH} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nX-Forwarded-Proto: https\r\nX-Request-Id: {id}\r\nX-Polis-Shadow: votesShadow\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.contains(" 204 "), "{answer}");
+        self.line("the copy's line", |line| {
+            line["message"] == "shadow_observation" && line["request_id"] == id
+        })
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The loader as production starts it: the shadow role's own `run`, in a
+/// process with a deployment's settings and nothing of a test's. The loader
+/// begins, for the math label the selection itself reads, and holds the stored
+/// scores; and copies sent to the listener, with more than one comment to
+/// choose from, say the same choice at the same update.
+#[test]
+fn the_shadow_role_starts_the_loader_for_its_own_math_label() {
+    if std::env::var_os(CHILD).is_some() {
+        runtime().block_on(shadow::run()).unwrap();
+        return;
+    }
+    let keys = signing();
+    let db = fixture("stored_scores_started");
+    let scores_db = Db::new();
+    scores_db.chain_of(&chain(), 1, "active");
+    // The fixture's math result is update 7.
+    store(&scores_db, 10, 7);
+    let mut node = db.connect();
+    // The shadow role reads it as it starts; the fixture's schema is older.
+    node.batch_execute(
+        "CREATE TABLE IF NOT EXISTS treevite_login_codes(zid integer, pid integer, revoked boolean)",
+    )
+    .unwrap();
+    let mut votes =
+        url::Url::parse(&std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap()).unwrap();
+    votes.set_path(db.config.get_dbname().unwrap());
+    let process = Process::start(&[
+        ("POLIS_API_ROLE", "shadow"),
+        ("POLIS_API_SHADOW_LISTEN", "127.0.0.1:0"),
+        ("POLIS_API_SHADOW_MAX_PER_SECOND", "8"),
+        ("POLIS_API_POST_VOTES", "observe"),
+        ("POLIS_API_POST_VOTES_DATABASE_URL", votes.as_str()),
+        ("POLIS_API_DATABASE_URL", votes.as_str()),
+        ("DATABASE_URL", votes.as_str()),
+        ("POLIS_API_DB_TRANSPORT", "loopback"),
+        ("MATH_ENV", "test"),
+        ("NODE_ENV", "production"),
+        ("TZ", "UTC"),
+        ("TOPICAL_COMMENT_RATIO", "0"),
+        ("SHOULD_USE_TRANSLATION_API", "false"),
+        ("JWT_PUBLIC_KEY", &keys.pem),
+        ("POLIS_JWT_ISSUER", "fixture"),
+        ("POLIS_JWT_AUDIENCE", "fixture"),
+        (observe::compare::SWITCH, "2fixture 2unknown"),
+        (ENV_DATABASE_URL, &scores_db.reader_url()),
+        (ENV_QUEUE_ENV, ENV),
+    ]);
+    let listening = process.event("shadow_listening");
+    let starting = process.event("routing_weights_starting");
+    let load = process.event("routing_weights_load");
+    assert_eq!(load["installed"], 1, "no plan held: {starting} {load}");
+    for (key, value) in [
+        ("env", json!(ENV)),
+        ("math_env", json!("test")),
+        ("rule_sha256", json!(hex(&digest()))),
+        ("conversations_listed", json!(2)),
+        ("conversations_found", json!(1)),
+    ] {
+        assert_eq!(starting[key], value, "{starting}");
+    }
+
+    let member = token(&keys, "2fixture");
+    for tid in [2, 4, 6] {
+        // Node's own row, which the copy's is read back against.
+        append(&mut node, &actor(), &field(tid, VoteChoice::Agree)).unwrap();
+        let body = vote_body("2fixture", tid, VoteChoice::Agree);
+        // On a busy machine a copy can miss a bound of the admission's or the
+        // comparison's: its line then says so, and it is sent again.
+        let line = (0..5)
+            .map(|_| process.copy(listening["address"].as_str().unwrap(), &member, &body))
+            .find(|line| {
+                line["routing_stored"]
+                    .as_str()
+                    .is_some_and(|word| word != "timed_out" && word != "no_selection")
+            })
+            .expect("a copy compared within its bounds");
+        assert_eq!(line["routing_stored"], "agrees", "{line}");
+        assert_eq!(line["routing_stored_behind"], "0", "{line}");
+        assert_eq!(line["agrees_with_today"], true, "{line}");
+        assert_ne!(line["routing_candidates_band"], "1", "nothing to choose");
+    }
 }
 
 /// A copy of a listed conversation, from start to line. Before any result is

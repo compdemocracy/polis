@@ -22,7 +22,8 @@
 //! stored bytes, the notice, the load, the draw. For `stored-weights/1` the
 //! stored scores are the math engine's own, so where both sides are for the
 //! same update the two choices must be the same: `differs_at_equal_update`
-//! is a defect on that path, whatever the conversation. One `COMPARE_BOUND`
+//! is a defect on that path, whatever the conversation, with the one exception
+//! at `Against`. One `COMPARE_BOUND`
 //! covers both draws, and the second can take nothing from the first: a
 //! result the first has reached stands whatever becomes of the second. A miss
 //! is a word on the line, never a wait, a read or another draw in its place.
@@ -501,6 +502,19 @@ impl Stored {
 
 /// The math update the stored scores are for, against the one today's
 /// weights came from.
+///
+/// The two are compared by number, and a conversation's numbers can start
+/// again from lower ones (its stored update counter went down; a restart of
+/// the math engine does not do that). `Superseded` says so, but as of the
+/// loader's last read of the conversation, and the loader reads on connecting
+/// and on the notice of a new result, not when a chain is superseded. Until
+/// then the held scores are of the old numbers: another update that has their
+/// number is called equal to them, and a later one behind by a count across
+/// the two. A false "equal" lasts until the math engine's next update, the
+/// conversation's next result loaded, or a reconnection after the chain was
+/// superseded, whichever is first. No time bounds it: with no more votes and
+/// the scores job off or refused it does not end. Nothing held with either
+/// side tells the two numberings apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Against {
     Equal,
@@ -509,8 +523,8 @@ pub(crate) enum Against {
     /// The scores are for a later update than the weights today's draw read.
     Ahead,
     /// Not comparable: today's draw read no stored math, or the scores are of
-    /// a chain whose update numbers have since started again from lower ones
-    /// (superseded), so the same number is another update.
+    /// a chain the loader read as superseded (its update numbers have started
+    /// again from lower ones), so the same number is another update.
     Unknown,
 }
 

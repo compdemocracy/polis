@@ -2013,9 +2013,9 @@ once the loader's settings could be read:
   today's draw used. `differs_when_behind`, `differs_when_ahead`: it is not, and
   the scores are for an earlier update, or a later one.
   `differs_update_unknown`: it is not, and the updates cannot be compared
-  (today's draw read no stored math, or the conversation's update numbers have
-  started again since the scores were made). Otherwise the word for why
-  nothing was drawn: `not_started`, `no_plan` (nothing stored or loaded yet),
+  (today's draw read no stored math, or the loader has read that the
+  conversation's update numbers started again since the scores were made).
+  Otherwise the word for why nothing was drawn: `not_started`, `no_plan` (nothing stored or loaded yet),
   `not_configured`, `lock_busy`, `lock_poisoned`, a refusal by name
   (`needs_baseline` and the others of `Fallback`), `timed_out`, `task_failed`,
   or the first comparison's own `no_selection`, `too_many_candidates` or
@@ -2023,12 +2023,33 @@ once the loader's settings could be read:
 - `routing_stored_behind`: how many math updates the scores are behind the
   weights today's draw used, in a band: `0`, `1`, `2_9`, `10_99`, `ge_100`, or
   `ahead`.
-- `routing_stored_p_band`: the chance the choice had, in decades.
+- `routing_stored_p_band`: the chance the stored draw's own choice had, in
+  decades; not the chance those scores gave today's choice.
 
 For `stored-weights/1` the stored scores are the math engine's own weights, so
 at the same update the two choices must be the same: **one
 `differs_at_equal_update` for that rule is a defect** in what captured, stored,
-loaded or drew them. For any other rule it is the rule choosing differently.
+loaded or drew them, with the one exception below. For any other rule it is the
+rule choosing differently.
+
+`agrees` at `0` shows that the scores are right only where there was something
+to choose: with one candidate (`routing_candidates_band` `1`) any scores give
+today's choice, so count without those copies.
+
+**The exception: a false "equal".** Updates are compared by number. If a
+conversation's stored update counter goes down (a restart of the math engine
+does not do that), its numbers start again, and the scores held are still of the
+old ones. A copy at an update whose number is the held one's is then compared as
+equal though it is another update: `differs_at_equal_update`, or `agrees` at
+`0`. It lasts while today's update keeps that one number, and ends at the first of
+three things: the math engine's next update of the conversation (the scores are
+then called behind, by a count across the two numberings); its next result
+stored and loaded; the loader reconnecting after the scores worker has
+superseded the old chain. Nothing else tells the loader, so there is no limit in
+time: in a conversation where voting has stopped, with the worker off or its
+jobs refused, it does not end. `differs_at_equal_update` for one conversation
+whose `weights_tick` went down since its scores were loaded is this and not a
+defect.
 
 No participant, comment id, vote, unit, weight or candidate list is written.
 One 100 ms bound covers both draws, and the first draw's result stands if the
@@ -2036,7 +2057,8 @@ second is slow or fails. `routingCompare` gains `storedScores`: the digest, the
 loader's counts, and how many draws agreed and differed, at the same update and
 otherwise.
 
-Tests: `stored_scores` in this crate. The committed bytes
+Tests: `stored_scores` in this crate; one of them starts the shadow role itself,
+in a process with a deployment's settings. The committed bytes
 (`polis-routing-draw/tests/fixtures/stored-scores-1.json`) are written and
 checked by the scores side, from the priorities beside them.
 

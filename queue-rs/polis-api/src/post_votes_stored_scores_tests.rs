@@ -318,6 +318,32 @@ async fn the_second_draw_never_changes_the_first() {
     ));
 }
 
+/// A copy waits 100 ms for both draws together, and not 150. The two timers are
+/// on one clock and the comparison's is set first, so a machine that stalls
+/// moves both and fails nothing.
+#[tokio::test]
+async fn a_copy_waits_one_hundred_milliseconds_for_both_draws() {
+    let c = named("small");
+    let compare = comparing(StoredScores::holding(
+        ZID,
+        Some((&c.stored, 7, ChainState::Active)),
+    ));
+    *compare.between.lock().unwrap() = Some(Between::Sleep(COMPARE_BOUND * 10));
+    let mut selection = selected(&c, 7, &c.tids, 0.5);
+    let mut run = std::pin::pin!(compare.run(Some(&mut selection), 0.5));
+    tokio::select! {
+        biased;
+        routing = &mut run => panic!("ended at once: {routing:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let longer = tokio::time::sleep(Duration::from_millis(150));
+    tokio::select! {
+        biased;
+        _ = &mut run => {}
+        () = longer => panic!("a copy still waits after 150 ms"),
+    }
+}
+
 /// The second draw's keys are the closed list, after the routing keys, and
 /// every value is a word or the rule's digest: no participant, comment,
 /// weight, unit or chance can be one of them. Without it the line and
