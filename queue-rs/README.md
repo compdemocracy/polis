@@ -197,8 +197,9 @@ carries the session's statement, lock and idle timeouts, and a connection
 the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
 and `polis_math_worker`; it refuses any other. No step is built into the
 binary for `routing_weights` yet, so a worker given that kind refuses to
-start (exit 2). Tests: `tests/math_worker.rs` (with
-`--features jobs-integration`, as below).
+start (exit 2). Compose runs it as the profile-gated `math-worker` service
+([docs/configuration.md](../docs/configuration.md), Math Worker). Tests:
+`tests/math_worker.rs` (with `--features jobs-integration`, as below).
 
 **The PCA, k-means and representativeness steps** (`src/jobs/math/steps.rs`,
 with `polis-pca-kmeans`). Each pass of the math mode runs the due query and

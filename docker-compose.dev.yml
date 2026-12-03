@@ -40,6 +40,18 @@ services:
       - MATH_ENV=${MATH_PYTHON_ENV:-${MATH_ENV:-dev}}
       - MATH_POLLER_ALLOW_HOSTNAME_IDENTITY=1
 
+  math-worker:
+    # Off unless .env says POLIS_JOBS_MATH_WORKER=1 (docs/configuration.md,
+    # Math Worker). It follows the label the dev math-python writes. It speaks
+    # to a database without TLS only on a loopback address, and the Postgres
+    # container has no TLS, so here it shares that container's network and
+    # reaches it at 127.0.0.1:5432.
+    network_mode: "service:postgres"
+    networks: !reset []
+    environment:
+      - POLIS_JOBS_MATH_ENV=${MATH_PYTHON_ENV:-${MATH_ENV:-dev}}
+      - POLIS_JOBS_TRANSPORT=loopback
+
   postgres:
     restart: no
     ports:
