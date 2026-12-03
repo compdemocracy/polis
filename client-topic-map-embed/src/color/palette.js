@@ -9,12 +9,14 @@
  * - The ground is white, and no hue falls between orange and green, because
  *   the pale tints of yellow and tan read as cream.
  *
- * Which hue an outermost topic takes follows what the topic holds, never its
- * number, its size or its place on this map: the topics take the hues in the
+ * Which hue an outermost topic takes follows what the topics hold, never their
+ * numbers, their sizes or their places on this map: they take the hues in the
  * order of their earliest comment (the lowest comment id). A comment keeps its
  * id for ever and new comments get higher ones, so when a conversation grows
- * and is mapped again, a topic that keeps its earliest comment keeps its place
- * in the order, and a topic made of new comments comes after the old ones.
+ * and is mapped again, the hues hold while every outermost topic keeps its
+ * earliest comment, and a topic made of new comments comes after the old ones.
+ * A hue is a place in that order: holding back one topic's earliest comment, or
+ * an outermost topic splitting or merging, can change the hues of several.
  * The stored map carries no identity of a topic from one run to the next; when
  * it does, that identity belongs here instead.
  */

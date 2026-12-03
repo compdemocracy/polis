@@ -103,6 +103,18 @@ test("a map with no topic, one comment or none draws what there is", () => {
   assert.equal(draw(empty).ground, "");
 });
 
+test("a topic squeezed to a sliver between two others keeps its area", () => {
+  const doc = nested(1);
+  for (const x of [7, 7.09, 7.18]) {
+    const t = doc.topics.push({ id: `0_${doc.topics.length}`, level: 0, name: `At ${x}` }) - 1;
+    doc.points.id.push(doc.points.id.length);
+    doc.points.x.push(x);
+    doc.points.y.push(2.5);
+    doc.points.topic[0].push(t);
+  }
+  for (const [W, H] of [[1440, 900], [390, 844]]) assertDrawn(doc, W, H, `a sliver at ${W}`);
+});
+
 test("a comment held back from this reader is a bare grey point", () => {
   // The form the route sends: positions last, no id, no topic at any layer.
   const doc = copy(stored);
@@ -139,6 +151,12 @@ test("a topic's parent is the nearest coarser topic that holds most of its comme
   assert.equal(id(topics.find((t) => t.id === "0_1").up), "1_0");
   assert.deepEqual(pathTo(topics, topics.find((t) => t.id === "0_1")).map((t) => t.id), ["2_0", "1_0", "0_1"]);
   assert.equal(topics.find((t) => t.id === "0_1").name, "Layer 0 topic 1", "its name without its number");
+});
+
+test("a map where a topic's level is not its row's is refused", () => {
+  const doc = nested(3);
+  doc.topics.find((t) => t.id === "1_0").level = 0;
+  assert.throws(() => topicTree(doc), /level/);
 });
 
 test("a coarse topic whose comments are all in finer topics that belong elsewhere keeps its own ground", () => {

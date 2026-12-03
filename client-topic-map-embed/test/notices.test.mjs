@@ -91,6 +91,7 @@ test("the colour map page is built beside it: its own script, the same font and 
   const js = readFileSync(join(OUT, script), "utf8");
   assert.match(js, /^\/\*! Topic colour map page\.[^*]*\/static\/topic-map\/NOTICE\.txt \*\//);
   assert.doesNotMatch(js, /https?:\/\//);
+  assert.doesNotMatch(js, /\(\?<[=!]/, "no lookbehind: Safari before 16.4 would run none of the script");
   assert.doesNotMatch(js, /api\/v3\/(?!delphi\/topicMap)/, "it asks for the map and nothing else");
   for (const f of ["color.html", script]) assert.ok(JSON.parse(readFileSync(join(OUT, f + ".headersJson"), "utf8"))["Cache-Control"]);
 });

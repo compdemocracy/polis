@@ -134,7 +134,13 @@ export function* topicAreas({ topics, layers }, W, H, px, py) {
       });
     }
   }
-  for (const t of topics) smooth(areas[t.i]);
+  for (const t of topics) {
+    const a = areas[t.i];
+    const before = a.g.slice();
+    smooth(a);
+    // A sliver too thin to smooth stays as it was: no topic loses its area here.
+    if (!a.g.some((v) => v > 0)) a.g = before;
+  }
   return { grid, areas };
 }
 

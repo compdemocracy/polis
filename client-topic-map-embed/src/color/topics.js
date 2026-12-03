@@ -33,6 +33,8 @@ export function topicTree(doc) {
     for (let k = 0; k < n; k++) {
       const t = topics[rows[layer][k]];
       if (!t) continue;
+      // Such a topic could become its own parent.
+      if (t.layer !== layer) throw new Error("a topic's level is not its row's");
       t.points.push(k);
       finest[k] = t.i;
       if (Number.isInteger(id[k]) && id[k] < t.first) t.first = id[k];

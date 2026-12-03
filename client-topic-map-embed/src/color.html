@@ -16,7 +16,7 @@ body { font: 400 15px Roboto, sans-serif; }
 #color-map circle, #color-map text { pointer-events: none; }
 #color-map [role="status"] { margin: 0; padding: 16px; }
 #color-map [data-part="unnamed"] { position: fixed; left: 8px; bottom: 8px; max-width: calc(100vw - 16px); box-sizing: border-box;
-  margin: 0; padding: 6px 10px; background: #ffffff; border: 1px solid #b4b9c1; pointer-events: none; }
+  margin: 0; padding: 6px 10px; background: #ffffff; border: 1px solid #b4b9c1; pointer-events: none; overflow-wrap: anywhere; }
 #color-map [data-part="list"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 [hidden] { display: none; }
 </style>
@@ -25,7 +25,7 @@ body { font: 400 15px Roboto, sans-serif; }
 <main id="color-map" data-state="loading">
 <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><g data-part="ground"></g><g data-part="names"></g></svg>
 <p role="status"></p>
-<p data-part="unnamed" hidden></p>
+<p data-part="unnamed" dir="auto" hidden></p>
 <div data-part="list" role="region" aria-label="Topics"></div>
 </main>
 <script src="{{SCRIPT_URL}}"></script>

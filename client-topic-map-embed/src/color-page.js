@@ -56,6 +56,7 @@ function topicList(topics, ids) {
   const ul = document.createElement("ul");
   for (const i of ids) {
     const li = document.createElement("li");
+    li.dir = "auto";
     li.textContent = topics[i].name;
     if (topics[i].kids.length) li.append(topicList(topics, topics[i].kids));
     ul.append(li);
@@ -83,6 +84,7 @@ async function draw() {
         svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
         ground.innerHTML = step.value.ground;
         names.innerHTML = "";
+        say("map", ""); // the loading message stays until there is something to see
         named = new Set(tree.topics.map((t) => t.i)); // not known yet: say nothing
         hush();
       }
@@ -146,7 +148,6 @@ async function main() {
         tree.topics.filter((t) => t.up < 0).map((t) => t.i),
       ),
     );
-    say("map", "");
     svg.addEventListener("pointermove", point);
     svg.addEventListener("pointerdown", point);
     svg.addEventListener("pointerleave", (event) => event.pointerType === "mouse" && hush());

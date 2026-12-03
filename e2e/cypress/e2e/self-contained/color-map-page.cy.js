@@ -82,7 +82,8 @@ describe('Topic colour map page', () => {
       expectDrawn(long)
       cy.get('#color-map [data-part=unnamed]').should('not.be.visible')
       cy.get('#color-map path[data-topic=0]').trigger('pointerdown', { force: true })
-      cy.get('#color-map [data-part=unnamed]').should('be.visible').and('contain.text', 'W'.repeat(80))
+      // Not 'be.visible': taps pass through the note to the map under it, which Cypress takes for being covered.
+      cy.get('#color-map [data-part=unnamed]').should('contain.text', 'W'.repeat(80)).and('not.have.attr', 'hidden')
     })
   })
 

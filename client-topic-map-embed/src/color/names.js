@@ -39,7 +39,8 @@ export function pieces(name) {
   const out = [];
   for (const word of name.split(/\s+/).filter(Boolean)) {
     word
-      .split(/(?<=\p{L}-)(?=\p{L})/u)
+      .replace(/(\p{L}-)(?=\p{L})/gu, "$1\n") // a word holds no line break of its own
+      .split("\n")
       .flatMap((part) => (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(part) ? unspaced(part) : [part]))
       .forEach((text, i) => out.push({ text, space: i === 0 && out.length > 0 }));
   }
