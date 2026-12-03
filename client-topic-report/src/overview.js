@@ -25,16 +25,17 @@ function header(report) {
     (report.groups.length ? `<div><p class="label">Votes after a sentence</p><div class="seg mgs">${drawings}</div></div>` : "") +
     "</div>";
   const fact = (value, words, cls = "") => `<li><b${cls}>${value}</b><span>${words}</span></li>`;
+  const counted = (n, word) => fact(num(n), word + (n === 1 ? "" : "s"));
   const sizes = report.groups.map((g, i) => `${esc(g.label)}, ${num(g.members)}${i ? "" : " people"}`).join("; ");
   const facts = [
     fact(num(report.people), report.people === 1 ? "person voted" : "people voted"),
-    fact(num(report.comments.length), report.comments.length === 1 ? "comment" : "comments"),
-    fact(num(report.votes), report.votes === 1 ? "vote" : "votes"),
+    counted(report.comments.length, "comment"),
+    counted(report.votes, "vote"),
     report.groups.length ? fact(num(report.groups.length), `opinion group${report.groups.length === 1 ? "" : "s"}: ${sizes}`) : "",
-    fact(num(report.topics.length), report.topics.length === 1 ? "topic" : "topics"),
+    counted(report.topics.length, "topic"),
     report.byImportance ? fact(pct(report.importance), "of votes said important", ' class="imp"') : "",
   ].join("");
-  return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1 tabindex="-1">${esc(report.title)}</h1></div><div class="side">${order}${options}</div></div><ul class="facts six">${facts}</ul></header>`;
+  return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${order}${options}</div></div><ul class="facts six">${facts}</ul></header>`;
 }
 
 /* ---- the plot ---- */
@@ -83,12 +84,13 @@ export function topicBody(report, links, t) {
 }
 
 /* Every comment of a topic, in one of a few orders. */
-const unknownLast = (v) => (v === null ? -1 : v);
+/* What is not known counts as least; of equals the comment more people voted on is first. */
+const known = (v) => (v === null ? 0 : v);
 const COMMENT_ORDERS = {
-  important: ["Most important", (a, b) => unknownLast(b.steady) - unknownLast(a.steady) || b.voters - a.voters],
-  agreed: ["Most agreed", (a, b) => unknownLast(b.consensus) - unknownLast(a.consensus)],
+  important: ["Most important", (a, b) => known(b.steady) - known(a.steady) || b.voters - a.voters],
+  agreed: ["Most agreed", (a, b) => known(b.consensus) - known(a.consensus) || b.voters - a.voters],
   voted: ["Most votes", (a, b) => b.voters - a.voters],
-  divided: ["Most divided", (a, b) => (b.stand === "opposed") - (a.stand === "opposed") || unknownLast(b.distance) - unknownLast(a.distance)],
+  divided: ["Most divided", (a, b) => (b.stand === "opposed") - (a.stand === "opposed") || known(b.distance) - known(a.distance)],
 };
 /* Those that mean something here: by consensus takes a group, by division two. */
 export function commentOrders(report) {

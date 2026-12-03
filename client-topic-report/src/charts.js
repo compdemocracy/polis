@@ -39,7 +39,7 @@ export function swarm(report, topic, W, { cites = null, numbered = false } = {})
   const dots = topic.comments.map((c) => {
     const r = radius(c);
     const R = r + (cited.has(c.id) ? (n > 100 ? 2 : 2.8) : 0);
-    const zone = c.consensus >= line ? 1 : c.consensus <= 1 - line ? -1 : 0;
+    const zone = c.consensus >= line ? "right" : c.consensus <= 1 - line ? "left" : "middle";
     return { c, r, R, zone, ring: cited.has(c.id), x: x(c.consensus), y: y(c.voters), x0: x(c.consensus), y0: y(c.voters) };
   });
 
@@ -75,8 +75,8 @@ export function swarm(report, topic, W, { cites = null, numbered = false } = {})
         o.x += (o.x0 - o.x) * 0.04;
         o.y += (o.y0 - o.y) * 0.04;
       }
-      if (o.zone === 1) o.x = Math.max(o.x, xr + o.R + 1);
-      else if (o.zone === -1) o.x = Math.min(o.x, xl - o.R - 1);
+      if (o.zone === "right") o.x = Math.max(o.x, xr + o.R + 1);
+      else if (o.zone === "left") o.x = Math.min(o.x, xl - o.R - 1);
       else o.x = Math.max(xl + o.R + 1, Math.min(xr - o.R - 1, o.x));
       o.x = Math.max(left + o.R + 1, Math.min(W - o.R - 1, o.x));
       o.y = Math.max(top + o.R, Math.min(bottom - o.R - 1, o.y));
