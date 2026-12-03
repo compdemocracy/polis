@@ -90,11 +90,12 @@
 //! `UPDATE conversations`.
 use super::MathKind;
 use super::due::{self, Due, End, MathSettings, Start, upstream_of};
+use super::pace::Pace;
 use super::store::{self, Admit, AdmitRequest, ChainEnd, ChainKey, ChainState, RefusedInput};
 use crate::math::canonical::canonical_json;
 use crate::math::capture::{self, CAPTURE_SCHEMA, Capture, CaptureError};
-use crate::math::sha256_hex;
 use crate::math::votes::first_appearance_order;
+use crate::math::{described, of_the_document, of_the_server, sha256_hex, sql_state};
 use anyhow::{Result, anyhow, bail, ensure};
 use polis_pca_kmeans::state::read_pca;
 use polis_pca_kmeans::votes::StorageConvention;
@@ -102,6 +103,7 @@ use polis_pca_kmeans::{Pid, carried_order_agrees, in_conv_lost, row_order_agrees
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::time::Instant;
 use uuid::Uuid;
 
 /// The schema of a math step's admission manifest.
@@ -344,6 +346,10 @@ pub struct PassReport {
     /// Conversations the due query could not read, and chains whose action
     /// failed; the next pass reads them again.
     pub failed: Vec<(MathKind, i32, String)>,
+    /// The database's own failure (a lost connection, a shutdown, too many
+    /// connections), by its SQLSTATE: the pass ended there. It refuses no
+    /// update; the loop waits before it asks again.
+    pub database: Option<String>,
 }
 
 impl PassReport {
@@ -356,24 +362,55 @@ impl PassReport {
             })
             .collect()
     }
+
+    /// The updates refused, with the kind of the chain each is recorded on.
+    pub fn refused(&self) -> Vec<(MathKind, &Refused)> {
+        self.acted
+            .iter()
+            .filter_map(|a| match &a.outcome {
+                Outcome::Refused(x) => Some((a.kind, x)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// One pass: the due query, then each due chain acted on, oldest waiting
 /// update first. A conversation the due query could not read, and a chain
 /// whose action fails, are reported (`PassReport::failed`) and the pass goes
-/// on.
+/// on; a failure of the database itself ends it (`PassReport::database`).
 pub fn pass(db: &mut Client, settings: &MathSettings) -> Result<PassReport> {
+    pass_paced(db, settings, &mut Pace::none())
+}
+
+/// `pass`, waiting after the due query and after each chain acted on as
+/// `pace` says, with no transaction open; it ends early when the wait says to
+/// stop. What is left is due again at the next due query.
+pub fn pass_paced(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> Result<PassReport> {
+    let started = Instant::now();
     let read = due::due(db, settings)?;
     let mut report = PassReport {
         acted: vec![],
         failed: read.failed,
+        database: None,
     };
+    if !pace.after(started.elapsed()) {
+        return Ok(report);
+    }
     for d in read.due {
+        let started = Instant::now();
         match act(db, settings, &d) {
             Ok(acted) => report.acted.push(acted),
-            Err(e) => report
-                .failed
-                .push((d.view.kind, d.view.zid, format!("{e:#}"))),
+            Err(e) => match of_the_server(&e) {
+                Some(why) => {
+                    report.database = Some(why);
+                    break;
+                }
+                None => report.failed.push((d.view.kind, d.view.zid, described(&e))),
+            },
+        }
+        if !pace.after(started.elapsed()) {
+            break;
         }
     }
     Ok(report)
@@ -613,7 +650,9 @@ fn admit_pca(
     let code = code_digest();
     for _ in 0..ROUNDS {
         let mut tx = bounded(db)?;
-        tx.batch_execute("SET LOCAL statement_timeout='2s'")?;
+        // The lock's own bound is the shorter one: a wait for a lock (a
+        // migration's) is the database's, never taken for the document's.
+        tx.batch_execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='1s'")?;
         let read = capture::read_capture_in(
             &mut tx,
             view.zid,
@@ -667,9 +706,15 @@ fn admit_pca(
                     OnActive::Record,
                 );
             }
-            Err(e @ CaptureError::Database(_)) => return Err(anyhow!("{e}")),
+            Err(CaptureError::Database(e)) if of_the_document(&e) => {
+                drop(tx);
+                return refuse_unread(db, settings, due, start, "capture_unreadable", &e);
+            }
+            Err(CaptureError::Database(e)) => {
+                return Err(anyhow::Error::new(e).context("math_capture_database"));
+            }
         };
-        tx.batch_execute("SET LOCAL statement_timeout='30s'")?;
+        tx.batch_execute("SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'")?;
         let tick = capture.math_tick();
         if !still_due(due, tick) {
             return Ok(Outcome::Skipped(no_newer(tick)));
@@ -704,7 +749,15 @@ fn admit_pca(
                 (None, Some(rows)) => match carried_order_agrees(rows, listed) {
                     Ok(()) => None,
                     Err(why) => {
-                        let read = first_appearance_order(&mut tx, view.zid, capture.t())?;
+                        let read = first_appearance_order(&mut tx, view.zid, capture.t());
+                        let read = match read {
+                            Err(e) if of_the_document(&e) => {
+                                drop(tx);
+                                let reason = "row_order_unreadable";
+                                return refuse_unread(db, settings, due, &start, reason, &e);
+                            }
+                            read => read?,
+                        };
                         let class = if row_order_agrees(&read, listed) {
                             Reseed::Rebuilt
                         } else {
@@ -821,6 +874,39 @@ fn admit_pca(
         }
     }
     bail!("math_admission_contended")
+}
+
+/// Refuses an update whose document (or whose votes' order) the database
+/// could not read: the statement ran out of its time, or the bytes are not
+/// what it reads (`of_the_document`). It is stored as every refusal is, with
+/// the reason and the SQLSTATE, so the update is not read again at the next
+/// pass; the next update Python writes is tried.
+///
+/// A statement that failed gave no tick, so the refusal names the one the due
+/// query read. When Python wrote a newer update in between, that newer one is
+/// above the tick recorded, so it is still due and is tried once on its own.
+fn refuse_unread(
+    db: &mut Client,
+    settings: &MathSettings,
+    due: &Due,
+    start: &Start,
+    reason: &str,
+    e: &postgres::Error,
+) -> Result<Outcome> {
+    let Some(tick) = due.view.math_tick else {
+        bail!("math_refusal_without_tick: {reason}");
+    };
+    let code = sql_state(e).unwrap_or("none");
+    refuse(
+        db,
+        settings,
+        due,
+        start,
+        tick,
+        &format!("tick:{tick};unread:{code}"),
+        &format!("{reason}: SQLSTATE {code}"),
+        OnActive::Record,
+    )
 }
 
 fn no_newer(tick: i64) -> String {
@@ -992,7 +1078,7 @@ pub const CAPTURE_NOT_STORED: &str = "capture not stored";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnActive {
     /// Records the refused update on it; it continues from its newest job
-    /// at the next update (a capture too large or malformed).
+    /// at the next update (a capture too large, malformed or unread).
     Record,
     /// Records the refused update on it and stops it with the reason (a
     /// capture no longer stored: nothing can continue from it).

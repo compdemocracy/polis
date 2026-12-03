@@ -41,8 +41,8 @@
 //! Every lookup is by an index except one: the newest ended chain of a key
 //! with no active chain (000051 indexes only active chains), read in one
 //! scan per kind and only where the rule needs it. One conversation's slow
-//! statement or unreadable row skips that conversation for the pass, logged
-//! and reported, never the others.
+//! statement or unreadable row skips that conversation for the pass, reported,
+//! never the others.
 //!
 //! The same rows give the same answer to any worker after any restart:
 //! nothing is kept by a process or on a box.
@@ -474,14 +474,10 @@ pub type Failure = (MathKind, i32, String);
 /// One listed chain to read: (zid, chain key, upstream root, upstream key).
 type Wanted = (i32, ChainKey, Option<Uuid>, Option<ChainKey>);
 
-/// Records and logs a conversation skipped this pass.
+/// Records a conversation skipped this pass; the program logs it once, not
+/// every pass.
 fn skipped(failed: &mut Vec<Failure>, kind: MathKind, zid: i32, e: &anyhow::Error) {
-    let why = format!("{e:#}");
-    crate::jobs::readiness::emit(&format!(
-        "polis_jobs math due: conversation {zid} {} skipped this pass: {why}",
-        kind.name()
-    ));
-    failed.push((kind, zid, why));
+    failed.push((kind, zid, crate::math::described(e)));
 }
 
 /// Runs `read` over every item at once under a savepoint; when that

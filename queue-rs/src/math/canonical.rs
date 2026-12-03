@@ -4,11 +4,13 @@
 //! floats as the shortest form that reads back to the same bits; the parse is
 //! exact because the root package enables serde_json's `float_roundtrip`),
 //! strings with only the escapes JSON requires. The same parsed value always
-//! gives the same bytes, whatever key order it was read in. The capture reads
-//! a `jsonb` column, whose numbers are stored as `numeric`, so its bytes are
-//! stable; the same document read from a `json` column could give other
-//! bytes, since `numeric` turns `-0.0` into `0.0` and `1e+16` into an integer
-//! and `json` keeps the text as written.
+//! gives the same bytes, whatever key order it was read in. A document stored
+//! in a `json` column and the same one stored in a `jsonb` column give the same
+//! bytes except for two ways of writing a number, because `json` keeps the text
+//! as written and `jsonb` stores a `numeric`: a negative zero (`-0.0`, which
+//! `jsonb` stores as `0.0`) and a float written with an exponent and no
+//! fraction left (`1e+16`, which `jsonb` stores as an integer). Each column's
+//! own bytes are stable.
 use serde_json::Value;
 
 /// The canonical bytes of `value`.

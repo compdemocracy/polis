@@ -13,9 +13,10 @@ use polis_queue_adapter::{
     jobs::{
         config::{self, Load},
         math::{
-            self, MathKind, Pass, Step, StepFailure, Steps,
+            self, Built, MathKind, Pass, Program, Step, StepFailure, Steps, Stop, Worker,
             admission::{self, Acted, Admitted, CAPTURE_NOT_STORED, Manifest, Outcome, PassReport},
             due::{self, End, MathSettings},
+            pace::Pace,
             store::{self, ChainState, JobContext, Output},
         },
     },
@@ -26,7 +27,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Barrier, Mutex},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -96,6 +100,8 @@ fn ensure_template() {
 struct Db {
     name: String,
     su: Client,
+    /// The table Python's updates are written to.
+    rows: &'static str,
 }
 
 impl Db {
@@ -115,7 +121,11 @@ impl Db {
             }
         }
         let su = Client::connect(&url_for(&name, "postgres"), NoTls).unwrap();
-        Db { name, su }
+        Db {
+            name,
+            su,
+            rows: "math_main",
+        }
     }
 
     /// The worker's own connection.
@@ -125,6 +135,11 @@ impl Db {
 
     /// The math worker mode, running the three kinds with stand-in steps.
     fn worker(&self, steps: Steps) -> math::Worker {
+        let cfg = self.config(&[]);
+        math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    fn config(&self, more: &[(&'static str, &str)]) -> config::Config {
         let m: HashMap<String, String> = [
             ("POLIS_JOBS_ENABLED", "1".to_owned()),
             ("QUEUE_DATABASE_URL", url_for(&self.name, LOGIN)),
@@ -141,24 +156,53 @@ impl Db {
             ("POLIS_JOBS_POLL_SECONDS", "1".to_owned()),
         ]
         .into_iter()
+        .chain(more.iter().map(|(k, v)| (*k, (*v).to_owned())))
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
-        let cfg = match config::load(|k| m.get(k).cloned()).unwrap() {
+        match config::load(|k| m.get(k).cloned()).unwrap() {
             Load::Ready(c) => *c,
             Load::Disabled => panic!("disabled"),
-        };
-        math::start(&cfg, steps).unwrap_or_else(|e| panic!("{e:?}"))
+        }
+    }
+
+    /// From here the column is `json`, as production's is, and a document that
+    /// names `seconds` takes that long each time it is fetched. The tick and
+    /// `modified` beside it are read at once.
+    fn slow_documents(&mut self) {
+        self.su
+            .batch_execute(
+                "ALTER TABLE math_main RENAME TO math_main_rows;
+                 ALTER TABLE math_main_rows ALTER COLUMN data TYPE json USING data::json;
+                 CREATE FUNCTION slow_document(d json) RETURNS json LANGUAGE plpgsql STABLE AS
+                   'BEGIN PERFORM pg_sleep((d->>''seconds'')::float8)
+                      WHERE d->>''seconds'' IS NOT NULL; RETURN d; END';
+                 CREATE VIEW math_main AS SELECT zid, math_env, slow_document(data) AS data,
+                   last_vote_timestamp, math_tick, caching_tick, modified FROM math_main_rows;
+                 GRANT SELECT ON math_main TO polis_math_worker;",
+            )
+            .unwrap();
+        self.rows = "math_main_rows";
+    }
+
+    /// Python's update whose document takes `seconds` to fetch.
+    fn slow_tick(&mut self, zid: i32, tick: i64, seconds: f64) {
+        let mut data = document(tick);
+        data["seconds"] = json!(seconds);
+        self.math(zid, LABEL, tick, 100 + tick, &data);
     }
 
     /// Python's update of one conversation under a label, written whole.
     fn math(&mut self, zid: i32, label: &str, tick: i64, modified: i64, data: &Value) {
         self.su
             .execute(
-                "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
-                 VALUES($1,$2,$3,$4,$5,7,$6)
-                 ON CONFLICT (zid,math_env) DO UPDATE SET data=EXCLUDED.data,
-                   last_vote_timestamp=EXCLUDED.last_vote_timestamp, math_tick=EXCLUDED.math_tick,
-                   modified=EXCLUDED.modified",
+                &format!(
+                    "INSERT INTO {}(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
+                     VALUES($1,$2,$3,$4,$5,7,$6)
+                     ON CONFLICT (zid,math_env) DO UPDATE SET data=EXCLUDED.data,
+                       last_vote_timestamp=EXCLUDED.last_vote_timestamp, math_tick=EXCLUDED.math_tick,
+                       modified=EXCLUDED.modified",
+                    self.rows
+                ),
                 &[&zid, &label, data, &(1000 + tick), &tick, &modified],
             )
             .unwrap();
@@ -1226,4 +1270,309 @@ fn one_conversations_unreadable_chain_is_skipped_and_the_others_admitted() {
         (1, 1, 3),
         "{r:?}"
     );
+}
+
+/// What the refusal of an update says, on the chain it is recorded on.
+fn refusal(db: &mut Db, root: Uuid) -> (Option<i64>, Option<String>, Option<String>) {
+    let row = db
+        .su
+        .query_one(
+            "SELECT refused_order_key, refused_source_id, refused_reason FROM math_job_chains
+             WHERE env=$1 AND root_job_id=$2",
+            &[&ENV, &root],
+        )
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[test]
+fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until_the_next() {
+    let mut db = Db::new();
+    db.slow_documents();
+    let s = settings(&[1, 2]);
+    // Conversation 2 has a chain; conversation 1 has none.
+    db.tick(2, 1);
+    let two = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    db.slow_tick(1, 5, 30.0);
+    db.slow_tick(2, 2, 30.0);
+    let r = pass(&db, &s);
+    let refused: Vec<(i32, i64, &str, Uuid)> = r
+        .refused()
+        .into_iter()
+        .map(|(_, x)| (x.zid, x.math_tick, x.reason.as_str(), x.root_job_id))
+        .collect();
+    let why = "capture_unreadable: SQLSTATE 57014";
+    assert_eq!(refused.len(), 2, "{r:?}");
+    let of = |zid| *refused.iter().find(|x| x.0 == zid).unwrap();
+    let one = of(1).3;
+    assert_eq!(of(1), (1, 5, why, one));
+    assert_eq!(of(2), (2, 2, why, two.root_job_id));
+    assert!(r.database.is_none());
+    for (root, tick) in [(one, 5), (two.root_job_id, 2)] {
+        assert_eq!(
+            refusal(&mut db, root),
+            (
+                Some(tick),
+                Some(format!("tick:{tick};unread:57014")),
+                Some(why.into())
+            )
+        );
+    }
+    assert_eq!(db.chain(one).state, ChainState::Stopped);
+    assert_eq!(db.chain(two.root_job_id).state, ChainState::Active);
+    // Neither document is read again, by this process or another.
+    let started = Instant::now();
+    for _ in 0..5 {
+        let r = pass(&db, &s);
+        assert!(
+            r.acted.iter().all(|a| a.kind != MathKind::Pca),
+            "not tried again: {r:?}"
+        );
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
+        2
+    );
+    // The next update is tried: 1 is refused again on the same record, 2 goes
+    // on from its newest job, past the update refused.
+    db.slow_tick(1, 6, 30.0);
+    db.tick(2, 3);
+    let r = pass(&db, &s);
+    assert_eq!(r.refused().len(), 1, "{r:?}");
+    assert_eq!(
+        (r.refused()[0].1.math_tick, r.refused()[0].1.root_job_id),
+        (6, one)
+    );
+    let a = the_one(&r, MathKind::Pca);
+    assert_eq!(
+        (a.zid, a.math_tick, a.previous_job_id, a.skipped_updates),
+        (2, 3, Some(two.job_id), 1)
+    );
+    // And once it can be read, 1 has its chain.
+    db.tick(1, 7);
+    let a = the_one(&pass(&db, &s), MathKind::Pca);
+    assert_eq!((a.zid, a.math_tick, a.previous_job_id), (1, 7, None));
+    db.assert_no_orphan();
+}
+
+#[test]
+fn a_lost_connection_is_not_a_refusal() {
+    let mut db = Db::new();
+    db.slow_documents();
+    let s = settings(&[1, 2]);
+    db.slow_tick(1, 1, 1.5);
+    db.slow_tick(2, 1, 1.5);
+    // The server ends the session while it reads the first document.
+    let url = url_for(&db.name, "postgres");
+    let killer = std::thread::spawn(move || {
+        let mut su = Client::connect(&url, NoTls).unwrap();
+        for _ in 0..200 {
+            let n = su
+                .execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                     WHERE datname=current_database() AND usename=$1 AND wait_event='PgSleep'",
+                    &[&LOGIN],
+                )
+                .unwrap();
+            if n > 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no session was reading a document");
+    });
+    let r = admission::pass(&mut db.login(), &s).unwrap();
+    killer.join().unwrap();
+    assert_eq!(r.database.as_deref(), Some("SQLSTATE 57P01"), "{r:?}");
+    assert!(r.acted.is_empty() && r.failed.is_empty(), "{r:?}");
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 0);
+    // Nor is a wait for a lock (a migration's) that ran out.
+    let mut c = db.login();
+    let due = due::due(&mut c, &s).unwrap().due;
+    let mut migration = db_admin(&db);
+    let mut held = migration.transaction().unwrap();
+    held.batch_execute("LOCK TABLE math_main_rows IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let e = admission::act(&mut c, &s, &due[0]).unwrap_err();
+    assert_eq!(
+        polis_queue_adapter::math::of_the_server(&e).as_deref(),
+        Some("SQLSTATE 55P03"),
+        "{e:#}"
+    );
+    held.rollback().unwrap();
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 0);
+    // The same updates are admitted at the next pass.
+    let r = pass(&db, &s);
+    assert_eq!(admitted(&r, MathKind::Pca).len(), 2, "{r:?}");
+}
+
+fn db_admin(db: &Db) -> Client {
+    Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap()
+}
+
+/// Runs the worker's own loop over `program` until `done` or `limit`;
+/// returns how long it ran.
+fn drive(
+    cfg: &config::Config,
+    program: &mut dyn Program,
+    limit: Duration,
+    done: impl Fn() -> bool + Send + Sync + 'static,
+) -> Duration {
+    let mut worker = math::start(cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
+    let started = Instant::now();
+    let stop: Stop = Arc::new(move || started.elapsed() > limit || done());
+    assert_eq!(math::drive(cfg, &mut worker, program, &stop), 0);
+    started.elapsed()
+}
+
+fn fixed_steps() -> Steps {
+    due::KINDS.into_iter().fold(Steps::new(), |steps, kind| {
+        steps.with(Box::new(Fixed {
+            kind,
+            fail: None,
+            seen: Seen::default(),
+        }))
+    })
+}
+
+#[test]
+fn the_loop_waits_in_proportion_to_its_reads() {
+    // Ten conversations, each with a document that takes 100 ms to fetch, all
+    // due at once: the worker's first pass over its list.
+    const DOCUMENTS: i32 = 10;
+    const FETCH: f64 = 0.1;
+    for (pace, most) in [("3", 0.25), ("9", 0.10)] {
+        let mut db = Db::new();
+        db.slow_documents();
+        db.su
+            .batch_execute(&format!(
+                "INSERT INTO conversations(zid,owner,topic)
+                 SELECT g,(SELECT max(uid) FROM users),'fixture' FROM generate_series(3,{DOCUMENTS}) g"
+            ))
+            .unwrap();
+        for zid in 1..=DOCUMENTS {
+            db.slow_tick(zid, 1, FETCH);
+        }
+        let zids: Vec<i32> = (1..=DOCUMENTS).collect();
+        let cfg = db.config(&[("POLIS_JOBS_DATABASE_PACE", pace)]);
+        let mut program = Built::with(fixed_steps, Some(settings(&zids)));
+        let url = url_for(&db.name, "postgres");
+        let su = Mutex::new(Client::connect(&url, NoTls).unwrap());
+        let admitted = move || {
+            let n: i64 = su
+                .lock()
+                .unwrap()
+                .query_one("SELECT count(*) FROM math_job_admissions", &[])
+                .unwrap()
+                .get(0);
+            n >= i64::from(DOCUMENTS)
+        };
+        let took = drive(&cfg, &mut program, Duration::from_secs(60), admitted);
+        // The database slept for the fetches; the rest is the worker's wait.
+        let busy = f64::from(DOCUMENTS) * FETCH;
+        let share = busy / took.as_secs_f64();
+        assert!(
+            share <= most * 1.15 && share > most * 0.4,
+            "pace {pace}: {share:.3} of {took:?}"
+        );
+        assert_eq!(db.jobs(MathKind::Pca), i64::from(DOCUMENTS));
+    }
+}
+
+#[test]
+fn a_newly_listed_fifty_conversations_never_make_the_first_pass_a_burst() {
+    // A worker that follows two conversations, up to date, is started again
+    // with fifty more on its list, each with a document that takes 50 ms to
+    // fetch: all fifty are due at once.
+    const FOLLOWED: i32 = 2;
+    const LISTED: i32 = 52;
+    const FETCH: f64 = 0.05;
+    let mut db = Db::new();
+    db.slow_documents();
+    db.su
+        .batch_execute(&format!(
+            "INSERT INTO conversations(zid,owner,topic)
+             SELECT g,(SELECT max(uid) FROM users),'fixture' FROM generate_series(3,{LISTED}) g"
+        ))
+        .unwrap();
+    for zid in 1..=LISTED {
+        db.slow_tick(zid, 1, FETCH);
+    }
+    let followed: Vec<i32> = (1..=FOLLOWED).collect();
+    while !pass(&db, &settings(&followed)).acted.is_empty() {
+        finish(&db, &[]);
+    }
+    let all: Vec<i32> = (1..=LISTED).collect();
+    let mut program = Built::with(fixed_steps, Some(settings(&all)));
+    let su = Mutex::new(db_admin(&db));
+    let roots = "SELECT count(*) FROM math_job_chains WHERE kind='math_pca'";
+    let cfg = db.config(&[]);
+    drive(&cfg, &mut program, Duration::from_secs(60), move || {
+        let n: i64 = su.lock().unwrap().query_one(roots, &[]).unwrap().get(0);
+        n >= i64::from(LISTED)
+    });
+    // When each newly listed conversation's chain was made, in order.
+    let at: Vec<f64> = db
+        .su
+        .query(
+            "SELECT extract(epoch FROM created_at)::float8 FROM math_job_chains
+             WHERE kind='math_pca' AND zid > $1 ORDER BY created_at",
+            &[&FOLLOWED],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(at.len() as i32, LISTED - FOLLOWED);
+    // After every single one the worker waited three times its own work, so
+    // no two come closer than four fetches: in no stretch of the pass, however
+    // short, is the database read more than a quarter of the time.
+    let gaps: Vec<f64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    let closest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(closest >= 4.0 * FETCH * 0.98, "{closest:.3} s: {gaps:?}");
+    // Each was taken once, and the two followed before are as they were.
+    assert_eq!(db.jobs(MathKind::Pca), i64::from(LISTED));
+}
+
+/// A program that counts its passes; each fails while `failing`.
+struct Counting {
+    passes: Arc<AtomicUsize>,
+    failing: Arc<AtomicBool>,
+}
+
+impl Program for Counting {
+    fn steps(&self) -> Steps {
+        fixed_steps()
+    }
+    fn configure(&mut self, _cfg: &config::Config) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn admit(&mut self, _worker: &mut Worker, _pace: &mut Pace) -> anyhow::Result<()> {
+        self.passes.fetch_add(1, Ordering::Relaxed);
+        anyhow::ensure!(
+            !self.failing.load(Ordering::Relaxed),
+            "too many connections"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn a_worker_asks_once_an_interval_when_idle_and_less_often_while_the_database_fails() {
+    let db = Db::new();
+    let cfg = db.config(&[("POLIS_JOBS_POLL_SECONDS", "1")]);
+    let mut passes = [0; 2];
+    for (i, failing) in [false, true].into_iter().enumerate() {
+        let mut program = Counting {
+            passes: Arc::default(),
+            failing: Arc::new(AtomicBool::new(failing)),
+        };
+        drive(&cfg, &mut program, Duration::from_millis(6_500), || false);
+        passes[i] = program.passes.load(Ordering::Relaxed);
+    }
+    // Every second: at 0 to 6 s. Failing, after 1, 2 and 4 s: at 0, 1 and 3 s.
+    assert!((5..=7).contains(&passes[0]), "idle: {passes:?}");
+    assert!((2..=3).contains(&passes[1]), "failing: {passes:?}");
 }

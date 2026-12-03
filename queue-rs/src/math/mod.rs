@@ -55,6 +55,75 @@ fn read_only(
     Ok(tx)
 }
 
+/// The SQLSTATE an error of the database carries. None when the connection
+/// itself failed, or when the answer could not be read.
+pub fn sql_state(e: &postgres::Error) -> Option<&str> {
+    e.code().map(postgres::error::SqlState::code)
+}
+
+/// A database error by its SQLSTATE, never by its message, which can quote a
+/// value; an error with no SQLSTATE by its own words, which quote none.
+pub fn named(e: &postgres::Error) -> String {
+    match sql_state(e) {
+        Some(code) => format!("SQLSTATE {code}"),
+        None => e.to_string(),
+    }
+}
+
+/// Whether an error of a statement that reads one stored document belongs to
+/// that document: the same statement over the same bytes would fail again.
+/// - `57014`: the statement timeout;
+/// - class `22`: the bytes are not what the statement reads;
+/// - class `54`: a limit the document passes (nested too deeply, too long);
+/// - class `XX`: the stored bytes cannot be fetched.
+pub fn of_the_document(e: &postgres::Error) -> bool {
+    sql_state(e).is_some_and(|c| {
+        c == "57014" || c.starts_with("22") || c.starts_with("54") || c.starts_with("XX")
+    })
+}
+
+/// The server's or the connection's failure in an error, by its SQLSTATE or
+/// its own words: a lost connection, a shutdown, too many connections, a
+/// read-only server, a lock not given in time. Nothing about the conversation
+/// being read, so it is answered by waiting. None for any other error.
+pub fn of_the_server(e: &anyhow::Error) -> Option<String> {
+    let e = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<postgres::Error>())?;
+    let theirs = match sql_state(e) {
+        Some(c) => {
+            c.starts_with("08")
+                || c.starts_with("53")
+                || (c.starts_with("57") && c != "57014")
+                || c.starts_with("58")
+                || c == "25006"
+                || c == "55P03"
+        }
+        // The connection failed, or could not be made. A value that could not
+        // be read is about the row.
+        None => {
+            e.is_closed()
+                || std::error::Error::source(e).is_some_and(|s| s.is::<std::io::Error>())
+                || e.to_string().starts_with("error connecting")
+        }
+    };
+    theirs.then(|| named(e))
+}
+
+/// An error for the log: its own words down to the database's, and the
+/// database's by SQLSTATE only (`named`).
+pub fn described(e: &anyhow::Error) -> String {
+    let mut words = vec![];
+    for cause in e.chain() {
+        if let Some(db) = cause.downcast_ref::<postgres::Error>() {
+            words.push(named(db));
+            break;
+        }
+        words.push(cause.to_string());
+    }
+    words.join(": ")
+}
+
 /// Lowercase hex SHA-256 of exact bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     crate::jobs::sha256_hex(bytes)

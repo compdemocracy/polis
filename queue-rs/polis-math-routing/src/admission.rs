@@ -32,13 +32,16 @@ use crate::read_pool::{ReadPool, Session};
 use crate::settings::{RoutingSettings, rule_hex};
 use anyhow::{Result, anyhow};
 use polis_pca_kmeans::votes::StorageConvention;
+use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::{
     self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
+use polis_queue_adapter::math::{described, of_the_document, of_the_server, sql_state};
 use polis_routing_plan::RuleConfig;
 use postgres::Client;
 use serde_json::{Value, json};
+use std::time::Instant;
 use uuid::Uuid;
 
 /// The schema of the admission manifest of a routing weights job.
@@ -112,6 +115,10 @@ pub struct PassReport {
     /// Chains whose action failed, with the error; the next pass reads them
     /// again.
     pub failed: Vec<(i32, ChainKey, String)>,
+    /// The database's own failure (a lost connection, a shutdown, too many
+    /// connections), by its SQLSTATE: the pass ended there. It refuses no
+    /// update; the loop waits before it asks again.
+    pub database: Option<String>,
 }
 
 impl PassReport {
@@ -138,20 +145,47 @@ impl PassReport {
 
 /// One pass: the due query on the read pool, then each due chain acted on,
 /// oldest waiting update first. A chain whose action fails is reported and
-/// the pass goes on.
+/// the pass goes on; a failure of the database itself ends it
+/// (`PassReport::database`).
 pub fn pass(
     db: &mut Client,
     pool: &mut ReadPool,
     settings: &RoutingSettings,
 ) -> Result<PassReport> {
+    pass_paced(db, pool, settings, &mut Pace::none())
+}
+
+/// `pass`, waiting after the due query and after each chain acted on as
+/// `pace` says, with no transaction open; it ends early when the wait says to
+/// stop. What is left is due again at the next due query.
+pub fn pass_paced(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    pace: &mut Pace,
+) -> Result<PassReport> {
+    let started = Instant::now();
     let due = due::due(pool.session(Session::Due)?, settings)?;
     let mut report = PassReport::default();
+    if !pace.after(started.elapsed()) {
+        return Ok(report);
+    }
     for d in due {
+        let started = Instant::now();
         match act(db, pool, settings, &d) {
             Ok(acted) => report.acted.push(acted),
-            Err(e) => report
-                .failed
-                .push((d.view.zid, d.view.chain_key.clone(), format!("{e:#}"))),
+            Err(e) => match of_the_server(&e) {
+                Some(why) => {
+                    report.database = Some(why);
+                    break;
+                }
+                None => report
+                    .failed
+                    .push((d.view.zid, d.view.chain_key.clone(), described(&e))),
+            },
+        }
+        if !pace.after(started.elapsed()) {
+            break;
         }
     }
     Ok(report)
@@ -238,7 +272,32 @@ pub fn act(
             )?;
             return Ok(acted(ended, refused));
         }
-        Err(e @ CaptureError::Database(_)) => return Err(anyhow!("{e}")),
+        Err(CaptureError::Database(e)) if of_the_document(&e) => {
+            // The database could not read this document (the statement ran
+            // out of its time, or the bytes are not what it reads): a refused
+            // update like any other, so it is not read again at the next
+            // pass. The failed statement gave no tick, so the refusal names
+            // the due query's; a newer update Python wrote in between is
+            // above it and is tried on its own.
+            let Some(tick) = view.math_tick else {
+                return Err(anyhow!("routing_refusal_without_tick"));
+            };
+            let code = sql_state(&e).unwrap_or("none");
+            let refused = refuse(
+                db,
+                settings,
+                due,
+                start,
+                tick,
+                &format!("tick:{tick};unread:{code}"),
+                &format!("capture_unreadable: SQLSTATE {code}"),
+                &rule,
+            )?;
+            return Ok(acted(ended, refused));
+        }
+        Err(CaptureError::Database(e)) => {
+            return Err(anyhow::Error::new(e).context("routing_capture_database"));
+        }
     };
     let tick = capture.math_tick();
     if !still_due(due, tick, settings) {

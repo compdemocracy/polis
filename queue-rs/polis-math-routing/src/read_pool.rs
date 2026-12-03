@@ -19,10 +19,12 @@ use postgres::Client;
 use std::time::Duration;
 
 /// What each session is set to when it opens: the role it reads as, read
-/// only for every transaction, and the bounds on every statement.
+/// only for every transaction, and the bounds on every statement (no parallel
+/// query, so a statement never takes more than one of the database's CPUs).
 pub const SESSION_SQL: &str = "SET ROLE polis_math_worker; \
      SET default_transaction_read_only = on; SET statement_timeout = '2s'; \
-     SET lock_timeout = '1s'; SET idle_in_transaction_session_timeout = '2s'";
+     SET lock_timeout = '1s'; SET idle_in_transaction_session_timeout = '2s'; \
+     SET max_parallel_workers_per_gather = 0";
 
 /// Which of the two sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
