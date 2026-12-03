@@ -195,9 +195,11 @@ update one job. The caller names the job its manifest was built after
 and nothing is written. Every statement on the worker's math connection
 carries the session's statement, lock and idle timeouts, and a connection
 the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
-and `polis_math_worker`; it refuses any other. No step is built into the
-binary for `routing_weights` yet, so a worker given that kind refuses to
-start (exit 2). Compose runs it as the profile-gated `math-worker` service
+and `polis_math_worker`; it refuses any other. `routing_weights` has no
+step in this binary, so a worker given that kind refuses to start (exit 2):
+that job runs on the same loop (`math::run_program`) in a program of its own,
+`polis-routing-jobs` (`polis-math-routing/README.md`). Compose runs this
+binary as the profile-gated `math-worker` service
 ([docs/configuration.md](../docs/configuration.md), Math Worker). Tests:
 `tests/math_worker.rs` (with `--features jobs-integration`, as below).
 

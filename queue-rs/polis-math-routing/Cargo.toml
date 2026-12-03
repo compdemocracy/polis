@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 license = "AGPL-3.0-or-later"
-description = "The routing weights job on the math worker: when it is due (a query over stored rows), its admission with the capture it reads, its chain records, and the decode of a capture into the routing plan's frames."
+description = "The routing weights job on the math worker: when it is due (a query over stored rows), its admission with the capture it reads, its chain records, its run (the plan built from the stored capture, in its stored form) and the program that runs it."
 
 [features]
 default = []
@@ -21,13 +21,21 @@ anyhow = "1"
 polis-queue-adapter = { path = ".." }
 # The storage convention the admission manifest names.
 polis-pca-kmeans = { path = "../polis-pca-kmeans" }
+# The stored form's reader: the step reads its output back as a program that
+# only draws will.
+polis-routing-draw = { path = "../polis-routing-draw" }
 polis-routing-plan = { path = "../polis-routing-plan" }
 postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 polis-migrate = { path = "../polis-migrate" }
+# tests/participation_load.rs includes the math worker's load test, which reads
+# the box's load average and checks its data's digest.
+libc = "0.2"
+sha2 = "0.10"
 
 [build-dependencies]
 # The code identity: a digest of the routing crates' sources (build.rs).

@@ -13,6 +13,8 @@
 //! storage convention), enqueues the job with the manifest's digest as its
 //! input, and records the chain link; its source id is
 //! `tick:<math_tick>;capture:<sha256>`. The run reads exactly what was bound.
+//! A root due only because the chain's newest job was lost (`crate::due`) also
+//! names this build there, `;again:<build>`, so this build admits it once.
 //!
 //! A chain record is locked `FOR SHARE` by the admission and an admission
 //! never lands in a chain that is not active; two admitters of one update
@@ -63,6 +65,8 @@ pub struct Admitted {
     pub manifest_digest: String,
     /// The Python updates between the previous job's tick and this one's.
     pub skipped_updates: i64,
+    /// True when this build does a lost job's update again.
+    pub after_a_lost_job: bool,
     /// False when another admitter had admitted the same update first.
     pub new: bool,
 }
@@ -257,7 +261,7 @@ pub fn act(
         )?;
         return Ok(acted(ended, refused));
     }
-    let outcome = admit(db, settings, view, start, &capture, &stored, &rule)?;
+    let outcome = admit(db, settings, due, start, &capture, &stored, &rule)?;
     Ok(acted(ended, outcome))
 }
 
@@ -361,12 +365,13 @@ fn manifest(
 fn admit(
     db: &mut Client,
     settings: &RoutingSettings,
-    view: &ChainView,
+    due: &Due,
     start: &Start,
     capture: &RoutingCapture,
     stored: &[u8],
     rule: &RuleConfig,
 ) -> Result<Outcome> {
+    let view = &due.view;
     let tick = capture.math_tick();
     let (previous, expected_previous, skipped) = match start {
         Start::Root => (Value::Null, None, 0),
@@ -388,7 +393,15 @@ fn admit(
         Value::Null,
         skipped,
     );
-    let source_id = format!("tick:{tick};capture:{capture_digest}");
+    let again = match start {
+        Start::Root => due::again(due, tick, settings.every_updates, CODE_DIGEST),
+        Start::After(_) => None,
+    };
+    let after_a_lost_job = again.is_some();
+    let source_id = format!(
+        "tick:{tick};capture:{capture_digest}{}",
+        again.unwrap_or_default()
+    );
     let inputs: [&[u8]; 1] = [stored];
     let req = AdmitRequest {
         zid: view.zid,
@@ -416,6 +429,7 @@ fn admit(
             capture_digest,
             manifest_digest: polis_queue_adapter::math::sha256_hex(&body),
             skipped_updates: skipped,
+            after_a_lost_job,
             new: a.new,
         }),
         Admit::Stale(_) => Outcome::Skipped("the chain moved since the due query".into()),
