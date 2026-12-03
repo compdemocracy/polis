@@ -835,7 +835,8 @@ fn main() -> ExitCode {
         );
     }
     profiles::noninteractive(root.get_flag("no-interactive"));
-    // Help and schema never depend on credentials or profile files.
+    // Help and schema need no credentials or profile files. What they list was
+    // decided above, from the saved answer alone.
     if matches!(
         root.subcommand_name(),
         Some("help" | "schema" | "agent" | "completion" | "tutorial" | "questions")

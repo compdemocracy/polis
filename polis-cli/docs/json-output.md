@@ -66,7 +66,8 @@ files are artifacts; the stdout envelope contains their path/type/byte count.
 
 No output file is overwritten, including symlinks. JSON syntax/CSV conversion
 failure publishes no output file. Per-request timeout is 1–300 seconds and the
-body bound is 8 MiB. Completions/manuals work without reading profiles or tokens.
+body bound is 8 MiB. Completions/manuals need no profile or sign-in and make no request; they read the
+saved site administrator answer, when there is one, to decide which commands to list.
 Use `polis completion bash|zsh|fish|powershell|elvish` for raw scripts; with `--json`
 the script is in `data.help`. `polis help tutorial` returns its text the same way.
 
@@ -200,13 +201,15 @@ mode is separate and cannot be combined with size options.
 A few commands call routes that answer only a site administrator's account. The
 CLI shows them only after the selected site has said that the signed-in account
 is one: `auth login` and `auth status` ask once
-(`GET /api/v3/delphi/entitlements?caller=me`) and keep the answer with the
-sign-in, owner-only, per site. For a site administrator `data` then also has
+(`GET /api/v3/delphi/entitlements?caller=me`; where a site does not serve that,
+`GET /api/v3/conversations/recently_started`, which refuses everyone else) and keep
+the answer with the sign-in, owner-only, per site. For a site administrator `data` then also has
 `site_administrator: true` and `site_administrator_commands`, the list of them;
 for anyone else `data` is unchanged. No other command asks, so `help`, `schema`,
 completion and every ordinary command start without a request. Someone already
 signed in runs `polis auth status` once. A token from the environment has its own
-answer, for that token only.
+answer, for that token only; while one is set, `auth login` asks about it and not
+about the sign-in it saves.
 
 This decides only what the CLI shows. The site checks every call itself.
 
@@ -231,7 +234,9 @@ email or by its account number (uid, a decimal from 1 to 2147483647); anything
 else is refused with exit 2 before any credential is read or request sent. The
 site finds the account an email belongs to, matching it as typed or in lower
 case. An email that no account has, or that more than one has, is refused and
-nothing is changed. `data.uid` is always the account the site found.
+nothing is changed. `data.uid` is always the account the site found. An account's
+holder can set its email without confirming it, so give by email to someone who
+already has an account, and compare the account number when it matters.
 
 `data` is the site's answer, checked against its shape and returned unchanged:
 

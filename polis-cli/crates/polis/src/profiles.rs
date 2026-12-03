@@ -330,9 +330,7 @@ fn persist(site: &str, url: &str, record: &SavedToken, keychain: bool) -> Result
     if keychain && keychain_supported() {
         let value = serde_json::to_string(record).unwrap();
         if keychain_set(site, url, &value).is_ok() {
-            let mut pointer = SavedToken::pointer(site, url);
-            pointer.site_admin = record.site_admin;
-            write_record(site, url, &pointer)?;
+            write_record(site, url, &record.to_pointer())?;
             return Ok(STORAGE_KEYCHAIN);
         }
     }
@@ -492,6 +490,13 @@ impl SavedToken {
             keychain: false,
             site_admin: false,
             token_sha256: None,
+        }
+    }
+    /// What the file keeps when this record itself goes to the Keychain.
+    fn to_pointer(&self) -> Self {
+        Self {
+            site_admin: self.site_admin,
+            ..Self::pointer(&self.site, &self.origin)
         }
     }
     fn pointer(site: &str, url: &str) -> Self {
@@ -790,11 +795,11 @@ pub fn store_site_admin(site: &str, url: &str, token: &str, answer: bool) -> Res
         record.token_sha256 = answer.then(|| token_digest(token));
         return write_record(site, &scope, &record);
     }
+    let current = load(site, url)?.and_then(|r| r.token);
     let Some(mut record) = file_read(site, url)? else {
         return Ok(());
     };
-    let current = record.keychain || record.token.as_deref() == Some(token);
-    if !current || record.site_admin == answer {
+    if current.as_deref() != Some(token) || record.site_admin == answer {
         return Ok(());
     }
     record.site_admin = answer;
@@ -958,6 +963,32 @@ mod file_store_tests {
                 );
                 assert!(!file_read(site, url).unwrap().unwrap().keychain);
             }
+            // The site administrator answer: kept through a refresh, dropped by a
+            // new sign-in, and never given to a token it was not about.
+            let sign_in = |access: &str, rotation: bool| {
+                let _lock = credential_lock(site, url).unwrap();
+                let session = Session {
+                    issuer: "http://127.0.0.1:12345/".into(),
+                    client_id: "fixture-client".into(),
+                    audience: "users".into(),
+                    expires_at: 123456,
+                    refresh_token: Some("fixture-refresh".into()),
+                };
+                store_session(site, url, access, session, rotation).unwrap();
+            };
+            sign_in("fixture-first", false);
+            assert!(!site_admin(site, url));
+            store_site_admin(site, url, "fixture-first", true).unwrap();
+            assert!(site_admin(site, url));
+            let kept = file_read(site, url).unwrap().unwrap();
+            let pointer = kept.to_pointer();
+            assert!(pointer.site_admin && pointer.keychain && pointer.token.is_none());
+            sign_in("fixture-refreshed", true);
+            assert!(site_admin(site, url));
+            sign_in("fixture-second", false);
+            assert!(!site_admin(site, url));
+            store_site_admin(site, url, "fixture-refreshed", true).unwrap();
+            assert!(!site_admin(site, url));
             write_record(site, url, &SavedToken::pointer(site, url)).unwrap();
             store_file(site, url, "fixture-file").unwrap();
             assert_eq!(token(site, url).unwrap().as_deref(), Some("fixture-file"));

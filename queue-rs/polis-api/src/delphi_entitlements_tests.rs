@@ -427,10 +427,23 @@ fn an_email_finds_its_one_account_for_a_give_and_a_removal() {
 #[test]
 fn an_email_is_never_looked_up_for_anyone_but_a_site_administrator() {
     let db = Db::new("email_refused");
-    let e = db.entitlements();
+    // The pool the lookup uses is down: reaching it would be a 500, as it is for
+    // the site administrator, who does reach it.
+    let e = Entitlements::with_pools(
+        warm(db::Pool::new(db.connector(), read_limits())),
+        down(read_limits(), false),
+        warm(db::Pool::writer(db.connector(), write_limits())),
+    );
     let mut signer = None;
     let app = app(&mut signer);
     let member = signer.as_ref().unwrap().bearer("fixture|member");
+    let admin = signer.as_ref().unwrap().bearer("fixture|admin");
+    let lookup = Some(json!({"email": "grantee@example.invalid"}));
+    refused(
+        &call(&e, &app, &request("POST", Some(&admin), lookup)),
+        500,
+        code::READ,
+    );
     for method in ["POST", "DELETE"] {
         // An email that has an account and one that has none are answered
         // alike: the answer cannot tell a member which emails have accounts.

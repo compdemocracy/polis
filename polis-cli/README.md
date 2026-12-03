@@ -95,7 +95,8 @@ The flag works before or after subcommands and never changes your saved preferen
 When an operation targets an origin other than pol.is, a **Site: NAME (URL)**
 header on stderr identifies it, including a developer override of the prod URL.
 JSON mode has no header. Offline help, the questions guide, schema and shell
-completion do not select a site and stay independent of configuration.
+completion do not select a site and work without any configuration. They read it only
+to know which commands to list ([below](#commands-for-site-administrators)).
 
 You sign in separately at each site. Sign-ins and participant credentials are
 bound to the **site name and origin**, and account sign-ins also bind the issuer,

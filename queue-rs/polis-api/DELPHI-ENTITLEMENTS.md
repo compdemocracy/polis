@@ -17,7 +17,7 @@ A caller whose `Authorization: Bearer <OIDC access token>` verifies against `POL
 | `POST` | `{"uid": 1..2147483647}` or `{"email": "..."}`, and `"source"?: "site_admin" \| "auth0_role"` (default `site_admin`) | `200 {"uid","changed","row"}`; a row already held is returned unchanged with `changed: false`, its source never overwritten |
 | `DELETE` | `{"uid": 1..2147483647}` or `{"email": "..."}` | `200 {"uid","changed","row"}`; `changed: false` and `row: null` when there was no row |
 
-An email is resolved to its account only after the caller is known to be a site administrator, so nobody else can learn which emails have accounts. It matches `users.email` as written or in lower case, by the unique index, never by a scan: an account stored with capitals is found only when they are typed as stored. One match is the account; none is 404 and more than one is 409, and neither writes anything. The answer always carries the uid.
+An email is resolved to its account only after the caller is known to be a site administrator, so nobody else can learn which emails have accounts. It matches `users.email` as written or in lower case, by the unique index, never by a scan: an account stored with capitals is found only when they are typed as stored. One match is the account; none is 404 and more than one is 409, and neither writes anything. The answer always carries the uid. `users.email` is what the account holds, which its holder can change without confirming it: give by email to someone who already has an account, and compare the uid when it matters.
 
 `?caller=me` lets a client decide what to show. It is never the lock: every list, give and removal checks the caller again.
 

@@ -54,34 +54,60 @@ fn selected(args: &[String]) -> Option<&str> {
     None
 }
 
+/// A Node route every Polis site has, answering only its site administrators.
+/// From the year 2100 on there is nothing for it to list.
+const OLDER_SITE: (&str, &str, &str) = (
+    "/api/v3/conversations/recently_started",
+    "sinceUnixTimestamp",
+    "4102444800",
+);
+
+/// What the site says about this client's account. None when it did not answer.
+fn ask(client: &Client) -> Option<bool> {
+    let get = |path: &str, key: &str, value: &str| {
+        client.request("GET", path, &[(key.into(), value.into())], None, false)
+    };
+    let refusal = |e: &polis_contracts::Error| {
+        e.upstream["status"]
+            .as_u64()
+            .filter(|s| (400..500).contains(s) && *s != 429)
+    };
+    let (key, value) = CALLER_QUERY;
+    match get(PATH, key, value) {
+        Ok(value) => {
+            return Some(
+                serde_json::from_value::<CallerResponse>(value)
+                    .is_ok_and(|caller| caller.site_admin),
+            )
+        }
+        // The route is off here (404), or older than the question (400).
+        Err(e) if matches!(refusal(&e), Some(400 | 404)) => {}
+        Err(e) => return refusal(&e).map(|_| false),
+    }
+    let (path, key, value) = OLDER_SITE;
+    match get(path, key, value) {
+        Ok(value) => Some(value.is_array()),
+        Err(e) => refusal(&e).map(|_| false),
+    }
+}
+
 /// Ask the site about the account now signed in, and keep the answer. True only
-/// for a site administrator; a site that cannot be asked changes nothing and
-/// never fails the command that asked.
+/// when a site administrator's answer is kept; a site that cannot be asked
+/// changes nothing and never fails the command that asked.
 fn refresh(config: &profiles::Config, site: &str, timeout: u64) -> bool {
-    let ask = || {
+    let kept = || {
         let url = config.url(site).ok()?;
         // The token the site has just accepted. Nothing is refreshed here.
         let token = profiles::token(site, url).ok()??;
         let ca = config.auth(site).ok()?.ca_file;
-        let client = Client::with_ca(
-            url,
-            Some(token.clone()),
-            timeout.min(ASK_SECONDS),
-            ca.as_deref(),
-        )
-        .ok()?;
-        let (key, value) = CALLER_QUERY;
-        let answer = match client.request("GET", PATH, &[(key.into(), value.into())], None, false) {
-            Ok(value) => serde_json::from_value::<CallerResponse>(value)
-                .is_ok_and(|caller| caller.site_admin),
-            // Refused, or a site without the question: not an administrator here.
-            Err(e) if matches!(e.upstream["status"].as_u64(), Some(400..=428 | 430..=499)) => false,
-            Err(_) => return Some(profiles::site_admin(site, url)),
-        };
-        profiles::store_site_admin(site, url, &token, answer).ok()?;
-        Some(answer)
+        let seconds = timeout.min(ASK_SECONDS);
+        let client = Client::with_ca(url, Some(token.clone()), seconds, ca.as_deref()).ok()?;
+        if let Some(answer) = ask(&client) {
+            profiles::store_site_admin(site, url, &token, answer).ok()?;
+        }
+        Some(profiles::site_admin(site, url))
     };
-    ask().unwrap_or(false)
+    kept().unwrap_or(false)
 }
 
 /// Add to a sign-in's receipt what a site administrator can now use. Anyone

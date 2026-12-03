@@ -75,7 +75,7 @@ pub fn guidance(code: &'static str) -> Guidance {
         "polis_err_delphi_entitlements_no_account" =>
             ("account_not_found", "No account has that number on this site.", "Check the account number (uid) on the selected site; nothing was changed."),
         "polis_err_delphi_entitlements_no_account_email" =>
-            ("account_not_found", "No account has that email on this site.", "Check the email as the account signs in with it, or use its account number (uid); nothing was changed."),
+            ("account_not_found", "No account has that email on this site.", "Check the email as polis account view shows it to its holder, or use the account number (uid); nothing was changed."),
         "polis_err_delphi_entitlements_email_ambiguous" =>
             ("account_ambiguous", "More than one account has that email on this site.", "Use the account number (uid) instead; nothing was changed."),
         "polis_err_delphi_entitlements_method" =>
@@ -204,7 +204,7 @@ mod tests {
         );
     }
     #[test]
-    fn the_polis_2_refusals_name_the_permission_and_only_the_job_refusal_names_the_grant_command() {
+    fn the_polis_2_refusals_name_the_permission_and_neither_names_a_site_administrators_command() {
         // The vote import reads the sign-in role, not the permission row, so a
         // grant would not help there and its refusal must not suggest one.
         for (code, nothing) in [

@@ -119,8 +119,8 @@
     "path": "/api/v3/conversations/recently_started",
     "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Populated developer results remain Node; staged Rust serves empty results and refusals.",
-    "expected_requests": 1,
+    "scope": "Populated developer results remain Node; staged Rust serves empty results and refusals. The permission route is not served in this fixture, so auth login and auth status each ask here whether the owner is a site administrator; the owner is refused.",
+    "expected_requests": 3,
     "expected_node_handoffs": 1
   },
   "recentActivity": {

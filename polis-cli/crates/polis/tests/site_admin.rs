@@ -27,6 +27,9 @@ const HIDDEN: &[&str] = &[
     "ops conversations list",
 ];
 const ASKED: &str = "GET /api/v3/delphi/entitlements?caller=me HTTP/1.1";
+/// Asked next only where the site does not know the first question.
+const ASKED_OLDER: &str =
+    "GET /api/v3/conversations/recently_started?sinceUnixTimestamp=4102444800 HTTP/1.1";
 
 struct Out {
     exit: i32,
@@ -73,8 +76,10 @@ fn run(dir: &Path, env: &[(&str, &str)], args: &[&str], stdin: Option<&str>) -> 
 struct Site {
     origin: String,
     seen: mpsc::Receiver<String>,
-    answer: std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>,
+    answer: Slot,
+    older: Slot,
 }
+type Slot = std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>;
 
 impl Site {
     fn new(answer: Option<(u16, Value)>) -> Self {
@@ -84,7 +89,9 @@ impl Site {
             answer.map(|(status, body)| (status, body.to_string())),
         ));
         let (tx, seen) = mpsc::channel();
-        let shared = answer.clone();
+        // Until told otherwise the older route refuses, as it does most accounts.
+        let older: Slot = std::sync::Arc::new(std::sync::Mutex::new(Some((403, "{}".into()))));
+        let (shared, shared_older) = (answer.clone(), older.clone());
         // Ends with the test process.
         std::thread::spawn(move || {
             for socket in listener.incoming() {
@@ -104,6 +111,8 @@ impl Site {
                 let line = head.lines().next().unwrap_or("").to_owned();
                 let reply = if line == ASKED {
                     shared.lock().unwrap().clone()
+                } else if line == ASKED_OLDER {
+                    shared_older.lock().unwrap().clone()
                 } else {
                     Some((200, "{}".to_owned()))
                 };
@@ -117,7 +126,11 @@ impl Site {
             origin,
             seen,
             answer,
+            older,
         }
+    }
+    fn older(&self, answer: Option<(u16, Value)>) {
+        *self.older.lock().unwrap() = answer.map(|(status, body)| (status, body.to_string()));
     }
     fn now(&self, answer: Option<(u16, Value)>) {
         *self.answer.lock().unwrap() = answer.map(|(status, body)| (status, body.to_string()));
@@ -350,6 +363,55 @@ fn a_site_that_cannot_answer_never_fails_the_sign_in() {
         assert_eq!(receipt["state"], "authenticated");
         assert!(receipt.get("site_administrator").is_none(), "{receipt}");
         assert!(!shown(t.path(), &[], None));
+    }
+}
+
+#[test]
+fn a_site_without_the_permission_route_is_asked_another_way() {
+    for missing in [400, 404] {
+        for (older, shows) in [
+            (Some((200, json!([]))), true),
+            (Some((200, json!([{"topic":"x"}]))), true),
+            (
+                Some((403, json!({"error":"polis_err_no_access_for_this_user"}))),
+                false,
+            ),
+            (Some((401, json!({}))), false),
+            (Some((404, json!({}))), false),
+            // Not what the route answers.
+            (Some((200, json!({}))), false),
+            (None, false),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let site = Site::new(Some((missing, json!({}))));
+            site.older(older.clone());
+            profiles(t.path(), &[("local", &site)]);
+            let receipt = login(t.path(), TOKEN);
+            assert_eq!(receipt["state"], "authenticated");
+            assert_eq!(
+                receipt.get("site_administrator").is_some(),
+                shows,
+                "{missing} then {older:?}: {receipt}"
+            );
+            assert_eq!(shown(t.path(), &[], None), shows);
+            let requests = site.requests();
+            assert_eq!(requests[1..], [ASKED.to_owned(), ASKED_OLDER.to_owned()]);
+        }
+    }
+    // A site that answers the first question is never asked the second.
+    for answer in [
+        yes(),
+        no(),
+        Some((403, json!({}))),
+        Some((500, json!({}))),
+        None,
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let site = Site::new(answer);
+        site.older(Some((200, json!([]))));
+        profiles(t.path(), &[("local", &site)]);
+        login(t.path(), TOKEN);
+        assert!(!site.requests().iter().any(|r| r == ASKED_OLDER));
     }
 }
 
