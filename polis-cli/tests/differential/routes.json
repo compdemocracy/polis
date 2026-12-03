@@ -119,8 +119,8 @@
     "path": "/api/v3/conversations/recently_started",
     "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Populated developer results remain Node; staged Rust serves empty results and refusals.",
-    "expected_requests": 1,
+    "scope": "Populated developer results remain Node; staged Rust serves empty results and refusals. The permission route is not served in this fixture, so auth login and auth status each ask here whether the owner is a site administrator; the owner is refused.",
+    "expected_requests": 3,
     "expected_node_handoffs": 1
   },
   "recentActivity": {
@@ -450,10 +450,10 @@
   "delphiEntitlements": {
     "path": "/api/v3/delphi/entitlements",
     "minimum_rust_successes": 0,
-    "expected_requests": 3,
-    "expected_node_handoffs": 3,
-    "commands": ["delphi access list", "delphi access grant", "delphi access revoke"],
-    "scope": "Rust-only Polis 2 permission route (GET, POST, DELETE). Its write switch is unset in this fixture, so polis-api has no handler and each of the three CLI requests hands back with its 502; nginx sends it to Node, whose answer for this path is 404, and the CLI exits 8 in both phases. No Rust answer is claimed; polis-api's database tests and the route's conformance run serve it with the switch on, and the nginx routing test covers its selector."
+    "expected_requests": 5,
+    "expected_node_handoffs": 5,
+    "commands": ["delphi access list", "delphi access grant", "delphi access revoke", "auth login", "auth status"],
+    "scope": "Rust-only Polis 2 permission route (GET, POST, DELETE), and the question auth login and auth status each ask it once (GET ?caller=me). Its write switch is unset in this fixture, so polis-api has no handler and each of the five CLI requests hands back with its 502; nginx sends it to Node, whose answer for this path is 404, and the CLI exits 8 in both phases. No Rust answer is claimed; polis-api's database tests and the route's conformance run serve it with the switch on, and the nginx routing test covers its selector."
   },
   "delphiLogs": {
     "path": "/api/v3/delphi/logs",

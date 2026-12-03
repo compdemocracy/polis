@@ -58,7 +58,8 @@ def main():
             workspace=Path(directory)
             cli=Cli(binary,stack,workspace)
             invoke=cli.invoke
-            nodes=census(invoke({'command':'schema','args':['schema']})['json']['data'])
+            # As the site administrator: only that schema has every command.
+            nodes=census(invoke({'command':'schema','args':['schema'],'actor':'admin'})['json']['data'])
             rows=cases();check_census(nodes,rows)
             rows.insert(18,dict(command='math view',scenario='math view subset',args=['math','view','--conversation','2p027generated','--key','math_tick'],expected_exit=0,scope='live',actor='owner'))
             rows.insert(19,dict(command='conversation list',scenario='conversation list owner pagination',args=['conversation','list','--sort','newest','--limit','10'],expected_exit=0,scope='rust-only',contract='owner-list',actor='owner'))
