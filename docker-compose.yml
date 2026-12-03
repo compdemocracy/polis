@@ -878,8 +878,14 @@ services:
     env_file:
       - ${SERVER_ENV_FILE:-.env}
     environment:
-      # The routing comparison runs only in polis-api-shadow: empty here.
+      # The routing comparison, and the stored comment scores it draws from,
+      # run only in polis-api-shadow: empty here.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
+      - POLIS_API_ROUTING_COMPARE_RULE=
+      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=
+      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=
+      - POLIS_API_ROUTING_WEIGHTS_ENV=
+      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=
       # Empty: READ_ONLY_DATABASE_URL, else DATABASE_URL, from the env file,
       # which is how Node picks the database for this route.
       - POLIS_API_DATABASE_URL=${POLIS_API_DATABASE_URL:-}
@@ -988,6 +994,19 @@ services:
       # The routing comparison: conversation codes, empty (off) unless the
       # env file lists them. Read only by this process.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=${POLIS_API_ROUTING_COMPARE_CONVERSATIONS:-}
+      # The same comparison, drawn once more from the scores the comment scores
+      # worker stored (queue-rs/polis-api/README.md, "Drawn again from stored
+      # scores"). Off unless the database URL is set: a login of its own, a
+      # member of polis_routing_reader and nothing else, with its password in
+      # the URL, as the primary's is above. The rule is stored-weights/1 unless
+      # named. The scores are read under the queue env the worker stores them
+      # under, from the one key both read. At most 64 MiB is held, beside the
+      # priorities cache's 128 MiB and within the memory limit below.
+      - POLIS_API_ROUTING_COMPARE_RULE=${POLIS_API_ROUTING_COMPARE_RULE:-}
+      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}
+      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=${POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE:-}
+      - POLIS_API_ROUTING_WEIGHTS_ENV=${POLIS_MATH_QUEUE_ENV:-math-1}
+      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=${POLIS_API_ROUTING_PLAN_CACHE_BYTES:-67108864}
       # The process mints nothing: it verifies with the public key alone.
       - JWT_PRIVATE_KEY=
       - JWT_PRIVATE_KEY_PATH=
@@ -1034,6 +1053,11 @@ services:
       - POLIS_API_POST_VOTES=
       - POLIS_API_POST_VOTES_IDENTITY=
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
+      - POLIS_API_ROUTING_COMPARE_RULE=
+      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=
+      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=
+      - POLIS_API_ROUTING_WEIGHTS_ENV=
+      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=
       - POLIS_API_POST_COMMENTS=
       # The three lanes' switches: empty (off); see above.
       - POLIS_API_VOTES_READS=

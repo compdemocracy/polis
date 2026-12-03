@@ -96,6 +96,26 @@ impl Observer {
         }
     }
 
+    /// Starts loading the stored scores the routing comparison draws from as
+    /// well, when its settings are there (`routing_weights::start`). Called by
+    /// the shadow role's start and nothing else. It returns at once, and
+    /// nothing that fails there fails here: without the scores a copy is
+    /// compared as it is today.
+    pub(crate) fn start_stored_scores(&mut self, math_env: &str) {
+        let Some(compare) = self.compare.as_deref_mut() else {
+            return;
+        };
+        let Some(start) = crate::routing_weights::start::Start::from_settings(
+            |key| std::env::var(key).ok(),
+            math_env,
+            crate::routing_weights::start::log(),
+        ) else {
+            return;
+        };
+        compare.stored = Some(compare::Stored::new(start.scores()));
+        tokio::spawn(start.run(self.readback.clone(), compare.codes().to_vec()));
+    }
+
     /// The identity decision for a copy the vote observer has finished with.
     /// None: identity is not observed, or this is not an identity copy.
     pub(crate) async fn identity_decision(
@@ -470,6 +490,7 @@ async fn select(
                 }
                 let mut selection = Selection::new(voted);
                 selection.compare = compare;
+                selection.zid = a.zid;
                 let selected =
                     next_selecting(c, &a, &env, unit, lang.as_deref(), Some(&mut selection));
                 a.follow_on.record_selection(selection_started.elapsed());
