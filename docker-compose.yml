@@ -810,6 +810,84 @@ services:
     profiles:
       - delphi-derived-worker
 
+  # The math worker (docs/configuration.md, Math Worker): `polis-jobs` as
+  # worker class `math_compute`. For each conversation listed in
+  # POLIS_JOBS_MATH_CONVERSATIONS, and no other, each update math-python writes
+  # is followed by three jobs, each its own job in the graph: PCA, k-means and
+  # representativeness. Each stores its result in the job tables. Nothing
+  # serves those results: math-python stays the math engine and the one writer
+  # of math_main, and this worker takes no lock of its. OFF: profile-gated; the
+  # deploy hook starts it on the Delphi box only on the exact line
+  # POLIS_JOBS_MATH_WORKER=1, and the process exits 0 at once unless that
+  # switch is 1.
+  #   Database: a login of its own (POLIS_MATH_QUEUE_DATABASE_URL), a member
+  #   of polis_queue_executor and polis_math_worker and nothing more: the
+  #   worker refuses to start (exit 2) on a login that holds more, so the other
+  #   daemons' QUEUE_DATABASE_URL is never used here, nor DATABASE_URL.
+  #   Box: it keeps nothing on the box. No volume, a read-only root and a
+  #   small tmpfs /tmp; what is due, running or kept is a query on Postgres.
+  #   Resources: one job at a time on one thread, so one CPU; the lowest CPU
+  #   weight and the highest OOM score, like the shadow. Memory: measured on a
+  #   conversation of 1.03 million votes, the largest step (PCA) peaks at about
+  #   0.95 GiB (k-means 0.5, representativeness 0.55), so the ceiling is 2 GiB.
+  #   Logs: no logging entry, so its lines go where the host's Docker daemon
+  #   sends every container's, math-python's included.
+  math-worker:
+    image: 050917022930.dkr.ecr.us-east-1.amazonaws.com/polis/delphi:latest
+    build:
+      context: ./delphi
+      additional_contexts:
+        queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+      target: final
+    labels:
+      polis_tag: ${TAG:-dev}
+    command: ["polis-jobs"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    environment:
+      - POLIS_JOBS_ENABLED=1
+      - POLIS_JOBS_MATH_WORKER=${POLIS_JOBS_MATH_WORKER:-0}
+      - POLIS_JOBS_WORKER_CLASS=math_compute
+      - POLIS_JOBS_MATH_KINDS=math_pca,math_kmeans,math_repness
+      # Numeric conversation ids (zid), comma-separated. Empty: none.
+      - POLIS_JOBS_MATH_CONVERSATIONS=${POLIS_JOBS_MATH_CONVERSATIONS:-}
+      # The label whose updates it follows: the one math-python writes.
+      - POLIS_JOBS_MATH_ENV=${MATH_PYTHON_ENV:-python}
+      # Optional, kind=seconds pairs; empty is the worker's own 900 s a step.
+      - POLIS_JOBS_MATH_STEP_MAX_SECONDS=${POLIS_JOBS_MATH_STEP_MAX_SECONDS:-}
+      # The env its jobs and results are kept under. Never a shadow- env (the
+      # Delphi shadow's storage budget counts the jobs of every one) and never
+      # another service's, so no other daemon or scheduler reads its rows.
+      - QUEUE_ENV=${POLIS_MATH_QUEUE_ENV:-math-1}
+      - QUEUE_DATABASE_URL=${POLIS_MATH_QUEUE_DATABASE_URL:-}
+      - POLIS_JOBS_TRANSPORT=${POLIS_JOBS_TRANSPORT:-tls}
+      - POLIS_JOBS_CA_FILE=${POLIS_JOBS_CA_FILE:-}
+      - POLIS_JOBS_HOST_ALLOWLIST=${POLIS_JOBS_HOST_ALLOWLIST:-}
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    networks:
+      - "polis-net"
+    # A shutdown is seen between jobs; a job stopped mid-way is retried by
+    # any worker after its lease (120 s), under a new attempt.
+    stop_grace_period: 60s
+    cpu_shares: 2
+    oom_score_adj: 1000
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+          cpus: 1
+    # It comes back after a restart of the box or of Docker, where a shutdown
+    # makes it exit 0. It exits 4 after a step ran past its maximum (its thread
+    # cannot be stopped), and the restart is a fresh worker. A refused setting
+    # or login exits 2 and a database without its tables exits 3: Docker starts
+    # it again after a delay that doubles up to a minute, and it says why in its
+    # log each time. An unreachable database is retried inside the process.
+    restart: unless-stopped
+    profiles:
+      - math-worker
+
   postgres:
     restart: always
     build:
