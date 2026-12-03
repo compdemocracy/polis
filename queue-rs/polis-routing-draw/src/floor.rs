@@ -30,6 +30,7 @@ use crate::draw::{
 };
 use crate::params::FloorParams;
 use crate::registry::ParamSet;
+use crate::stored::StoredFloor;
 use crate::types::WEIGHT_CEILING;
 use crate::types::{CommentId, DrawRefusal, MAX_CANDIDATES, ParamError, SourceId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -239,15 +240,33 @@ pub fn resolve_ids<K: Ord + Copy, V>(
     weight: impl Fn(&V) -> f64,
     unscored: &BTreeSet<K>,
 ) -> Result<(Vec<f64>, usize), Unresolved<K>> {
+    resolve_with(
+        ids,
+        |id| meta.is_some_and(|m| m.contains(&id)) || excluded.contains(&id),
+        |id| scored.get(&id).map(&weight),
+        |id| unscored.contains(&id),
+    )
+}
+
+/// The resolution itself, however the sets are held: an excluded candidate
+/// is refused first, then a scored one has its weight, then one listed as
+/// unscored counts as 1 (counted), and any other needs a baseline. This is
+/// where the floor decides what a comment with no score is worth.
+fn resolve_with<K: Copy>(
+    ids: &[K],
+    excluded: impl Fn(K) -> bool,
+    scored: impl Fn(K) -> Option<f64>,
+    unscored: impl Fn(K) -> bool,
+) -> Result<(Vec<f64>, usize), Unresolved<K>> {
     let mut base = Vec::with_capacity(ids.len());
     let mut mapped = 0usize;
     for &id in ids {
-        if meta.is_some_and(|m| m.contains(&id)) || excluded.contains(&id) {
+        if excluded(id) {
             return Err(Unresolved::Excluded(id));
         }
-        if let Some(v) = scored.get(&id) {
-            base.push(weight(v));
-        } else if unscored.contains(&id) {
+        if let Some(weight) = scored(id) {
+            base.push(weight);
+        } else if unscored(id) {
             mapped += 1;
             base.push(1.0);
         } else {
@@ -255,6 +274,13 @@ pub fn resolve_ids<K: Ord + Copy, V>(
         }
     }
     Ok((base, mapped))
+}
+
+fn refusal(u: Unresolved<CommentId>) -> DrawRefusal {
+    match u {
+        Unresolved::Excluded(id) => DrawRefusal::ExcludedCandidate(id),
+        Unresolved::NeedsBaseline(id) => DrawRefusal::NeedsBaseline(id),
+    }
 }
 
 /// Which floor rule draws, with its parameters: `symmetric-gic-floor/1` over
@@ -338,10 +364,7 @@ impl<'a, V> FloorParts<'a, V> {
             self.weight,
             self.unscored,
         )
-        .map_err(|u| match u {
-            Unresolved::Excluded(id) => DrawRefusal::ExcludedCandidate(id),
-            Unresolved::NeedsBaseline(id) => DrawRefusal::NeedsBaseline(id),
-        })
+        .map_err(refusal)
     }
 
     /// The full marginal vector for these candidates, with the effective
@@ -390,51 +413,104 @@ impl<'a, V> FloorParts<'a, V> {
         provenance: impl FnOnce() -> WeightProvenance,
         input_source: &SourceId,
     ) -> Result<Drawn, DrawRefusal> {
-        let m = floor_marginals(self.rule.params().floor_share(), base)?;
-        let pick = stable_cdf(&m.draw_weights, unit)?;
-        let i = pick.index();
-        let comment = candidates
-            .ids()
-            .get(i)
-            .copied()
-            .ok_or(DrawRefusal::NoInterval)?;
-        let (Some(u), Some(w)) = (m.uniform.get(i), m.weighted.get(i)) else {
-            return Err(DrawRefusal::NoInterval);
-        };
-        Ok(Drawn {
-            comment,
-            index: i,
-            random_n: pick.random_n(),
-            probability: pick.probability(),
-            rule: self.rule.param_set(),
-            draw_mode: DrawMode::StableCdf1,
-            weights: WeightsUsed::Map {
-                source: weights_source.clone(),
-                provenance: provenance(),
-            },
-            lanes: vec![
-                Lane {
-                    lane: "uniform",
-                    share: m.uniform_share,
-                    normaliser: m.uniform_normaliser,
-                    contribution: *u,
-                },
-                Lane {
-                    lane: "weights",
-                    share: m.weighted_share,
-                    normaliser: m.weighted_normaliser,
-                    contribution: *w,
-                },
-            ],
-            sampled_lane: None,
-            flags: DrawFlags {
-                absent_mapped_to_one: mapped,
-                donations: m.donations.clone(),
-                ..DrawFlags::default()
-            },
-            candidate_count: candidates.len(),
-            candidate_order_digest: candidates.order_digest(),
-            input_source: input_source.clone(),
-        })
+        draw_floor(
+            self.rule,
+            base,
+            mapped,
+            candidates,
+            unit,
+            weights_source,
+            provenance,
+            input_source,
+        )
     }
+}
+
+/// The floor's draw after the resolution, for parts held in any form.
+#[allow(clippy::too_many_arguments)]
+fn draw_floor(
+    rule: FloorRule,
+    base: &[f64],
+    mapped: usize,
+    candidates: &Candidates,
+    unit: Unit,
+    weights_source: &SourceId,
+    provenance: impl FnOnce() -> WeightProvenance,
+    input_source: &SourceId,
+) -> Result<Drawn, DrawRefusal> {
+    let m = floor_marginals(rule.params().floor_share(), base)?;
+    let pick = stable_cdf(&m.draw_weights, unit)?;
+    let i = pick.index();
+    let comment = candidates
+        .ids()
+        .get(i)
+        .copied()
+        .ok_or(DrawRefusal::NoInterval)?;
+    let (Some(u), Some(w)) = (m.uniform.get(i), m.weighted.get(i)) else {
+        return Err(DrawRefusal::NoInterval);
+    };
+    Ok(Drawn {
+        comment,
+        index: i,
+        random_n: pick.random_n(),
+        probability: pick.probability(),
+        rule: rule.param_set(),
+        draw_mode: DrawMode::StableCdf1,
+        weights: WeightsUsed::Map {
+            source: weights_source.clone(),
+            provenance: provenance(),
+        },
+        lanes: vec![
+            Lane {
+                lane: "uniform",
+                share: m.uniform_share,
+                normaliser: m.uniform_normaliser,
+                contribution: *u,
+            },
+            Lane {
+                lane: "weights",
+                share: m.weighted_share,
+                normaliser: m.weighted_normaliser,
+                contribution: *w,
+            },
+        ],
+        sampled_lane: None,
+        flags: DrawFlags {
+            absent_mapped_to_one: mapped,
+            donations: m.donations.clone(),
+            ..DrawFlags::default()
+        },
+        candidate_count: candidates.len(),
+        candidate_order_digest: candidates.order_digest(),
+        input_source: input_source.clone(),
+    })
+}
+
+/// The floor's draw over the parts a stored plan holds, each an ascending
+/// list looked up by binary search: `FloorParts::draw`'s resolution and draw,
+/// with the plan's own source as the weights' and the input's, as a built
+/// plan's draw names them.
+pub(crate) fn draw_stored_floor(
+    floor: &StoredFloor,
+    candidates: &Candidates,
+    unit: Unit,
+    source: &SourceId,
+) -> Result<Drawn, DrawRefusal> {
+    let (base, mapped) = resolve_with(
+        candidates.ids(),
+        |id| floor.excludes(id),
+        |id| floor.weight(id),
+        |id| floor.unscored().binary_search(&id).is_ok(),
+    )
+    .map_err(refusal)?;
+    draw_floor(
+        FloorRule::Floor2(*floor.params()),
+        &base,
+        mapped,
+        candidates,
+        unit,
+        source,
+        || WeightProvenance::Corrected(floor.provenance()),
+        source,
+    )
 }
