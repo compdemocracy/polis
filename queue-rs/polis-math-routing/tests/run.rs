@@ -23,6 +23,7 @@ use polis_queue_adapter::{
         math::{
             self, MathKind, Outcome, Pass, Program, Read, StartError, Step, StepFailure, Steps,
             due::MathSettings,
+            pace::Pace,
             store::{self, AdmitRequest, ChainKey, ChainState, JobContext, Output},
         },
     },
@@ -669,7 +670,7 @@ fn permanent_failure_stops_the_chain_with_a_reason() {
     assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 1);
     // Nothing on the same update; the next one starts a new chain, which a
     // tick that goes down supersedes while its job waits: the sweep cancels it.
-    program.admit(&mut w).unwrap();
+    program.admit(&mut w, &mut Pace::none()).unwrap();
     assert_eq!(w.pass().unwrap(), Pass::Idle);
     db.python(3, &document(3));
     let third = admit_one(&db);
@@ -861,7 +862,7 @@ fn the_stored_output_is_read_by_the_web_loaders_statement_and_reader() {
     let (mut program, mut w) = db.program(&rules);
     for tick in [1, 2] {
         db.python(tick, &document(tick));
-        program.admit(&mut w).unwrap();
+        program.admit(&mut w, &mut Pace::none()).unwrap();
         assert_eq!(run_queued(&mut w).len(), 3);
     }
     let statement = loader_statement();
@@ -976,7 +977,7 @@ fn each_program_claims_and_admits_only_its_own_kinds() {
     let (mut program, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     for tick in 1..=3 {
         db.python(tick, &document(tick));
-        program.admit(&mut w).unwrap();
+        program.admit(&mut w, &mut Pace::none()).unwrap();
         started.extend(run_queued(&mut w));
     }
     assert_eq!(started.len(), 3);
@@ -1049,7 +1050,7 @@ fn what_runs_after_a_commit_sees_the_result_and_cannot_change_the_outcome() {
     }));
     for tick in [1, 2] {
         db.python(tick, &document(tick));
-        program.admit(&mut w).unwrap();
+        program.admit(&mut w, &mut Pace::none()).unwrap();
         assert_eq!(run_queued(&mut w).len(), 1);
     }
     let key = routing_chain_key(ZID, LABEL, &RuleConfig::StoredWeights1.digest()).to_hex();
@@ -1061,7 +1062,7 @@ fn what_runs_after_a_commit_sees_the_result_and_cannot_change_the_outcome() {
     w.after_commit(Box::new(|_, _| panic!("after the commit")));
     for tick in [3, 4] {
         db.python(tick, &document(tick));
-        program.admit(&mut w).unwrap();
+        program.admit(&mut w, &mut Pace::none()).unwrap();
         assert_eq!(run_queued(&mut w).len(), 1);
     }
     assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);

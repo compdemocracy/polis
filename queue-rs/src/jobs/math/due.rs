@@ -40,19 +40,26 @@
 //!
 //! Every lookup is by an index except one: the newest ended chain of a key
 //! with no active chain (000051 indexes only active chains), read in one
-//! scan per kind and only where the rule needs it. One conversation's slow
-//! statement or unreadable row skips that conversation for the pass, logged
-//! and reported, never the others.
+//! scan per kind and only where the rule needs it. One conversation's
+//! unreadable row skips that conversation for the pass, reported, never the
+//! others: when a statement over the whole list fails, the conversations are
+//! read again one at a time, each in a snapshot of its own, with the worker's
+//! wait after each (`read_views`). A statement that runs out of its time, or
+//! the server's own failure, ends that: the database is asked again later.
 //!
 //! The same rows give the same answer to any worker after any restart:
-//! nothing is kept by a process or on a box.
+//! nothing is kept on a box, and a process keeps only which conversations it
+//! leaves alone for a few minutes because they failed (`Pace::set_aside`).
 use super::MathKind;
+use super::pace::Pace;
 use super::store::{ChainKey, ChainState};
 use crate::math::canonical::canonical_json;
-use anyhow::{Context, Result, anyhow, ensure};
+use crate::math::{described, of_the_database, of_the_server};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use postgres::{Client, IsolationLevel, Row, Transaction};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::time::Instant;
 use uuid::Uuid;
 
 /// The version of the chain key's identity form.
@@ -175,7 +182,7 @@ const TAIL_COLUMNS: &str = "t.job_id AS tail_job_id, t.source_id AS tail_source_
 /// - the newest job's queue state (primary key) and result (primary key).
 ///
 /// A root source id whose tick is not a number is an error in the
-/// statement, for that conversation alone (`isolated`). `$1` the queue env.
+/// statement, for that conversation alone (`read_views`). `$1` the queue env.
 const TAIL_JOINS: &str = "\
 LEFT JOIN public.math_job_admissions ra ON ra.env = $1::text AND ra.job_id = c.root_job_id \
 LEFT JOIN LATERAL ( \
@@ -474,55 +481,15 @@ pub type Failure = (MathKind, i32, String);
 /// One listed chain to read: (zid, chain key, upstream root, upstream key).
 type Wanted = (i32, ChainKey, Option<Uuid>, Option<ChainKey>);
 
-/// Records and logs a conversation skipped this pass.
+/// Records a conversation skipped this pass; the program logs it once, not
+/// every pass.
 fn skipped(failed: &mut Vec<Failure>, kind: MathKind, zid: i32, e: &anyhow::Error) {
-    let why = format!("{e:#}");
-    crate::jobs::readiness::emit(&format!(
-        "polis_jobs math due: conversation {zid} {} skipped this pass: {why}",
-        kind.name()
-    ));
-    failed.push((kind, zid, why));
+    failed.push((kind, zid, described(e)));
 }
 
-/// Runs `read` over every item at once under a savepoint; when that
-/// statement fails (one conversation's slow statement or bad row), runs it
-/// again for each item alone under its own savepoint, so the failure is that
-/// conversation's only: it is recorded in `failed` and skipped this pass,
-/// and the others are read. All in the caller's one snapshot.
-fn isolated<W>(
-    tx: &mut Transaction<'_>,
-    kind: MathKind,
-    items: &[W],
-    zid: impl Fn(&W) -> i32,
-    failed: &mut Vec<Failure>,
-    mut read: impl FnMut(&mut Transaction<'_>, &[W]) -> Result<Vec<Row>>,
-) -> Result<Vec<Row>> {
-    if items.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut all = tx.savepoint("math_due_all")?;
-    match read(&mut all, items) {
-        Ok(rows) => {
-            all.commit()?;
-            return Ok(rows);
-        }
-        Err(_) => all.rollback()?,
-    }
-    let mut rows = vec![];
-    for one in items.chunks(1) {
-        let mut sp = tx.savepoint("math_due_one")?;
-        match read(&mut sp, one) {
-            Ok(r) => {
-                sp.commit()?;
-                rows.extend(r);
-            }
-            Err(e) => {
-                sp.rollback()?;
-                skipped(failed, kind, zid(&one[0]), &e);
-            }
-        }
-    }
-    Ok(rows)
+/// One conversation and kind, as the log names it and `Pace` sets it aside.
+pub fn about(kind: MathKind, zid: i32) -> String {
+    format!("{} for conversation {zid}", kind.name())
 }
 
 /// A chain and its newest job from a row of `due_sql` or `ended_sql`.
@@ -606,8 +573,8 @@ fn ended_row(row: &Row) -> Result<((i32, String), Option<ChainRead>)> {
     Ok(((zid, key.as_str().to_owned()), chain_read(row)?))
 }
 
-/// One kind's views. A conversation whose rows cannot be read is recorded in
-/// `failed` and has no view this pass.
+/// One kind's views. A conversation whose rows cannot be decoded is recorded
+/// in `failed` and has no view; a statement that fails is the caller's.
 fn read_kind(
     tx: &mut Transaction<'_>,
     settings: &MathSettings,
@@ -615,34 +582,27 @@ fn read_kind(
     wanted: &[Wanted],
     failed: &mut Vec<Failure>,
 ) -> Result<Vec<View>> {
-    let sql = due_sql();
-    let rows = isolated(
-        tx,
-        kind,
-        wanted,
-        |w| w.0,
-        failed,
-        |c, part| {
-            let zids: Vec<i32> = part.iter().map(|w| w.0).collect();
-            let keys: Vec<String> = part.iter().map(|w| w.1.as_str().to_owned()).collect();
-            let roots: Vec<Option<Uuid>> = part.iter().map(|w| w.2).collect();
-            let up_keys: Vec<Option<String>> = part
-                .iter()
-                .map(|w| w.3.as_ref().map(|k| k.as_str().to_owned()))
-                .collect();
-            Ok(c.query(
-                sql.as_str(),
-                &[
-                    &settings.env,
-                    &zids,
-                    &keys,
-                    &settings.math_env,
-                    &roots,
-                    &kind.name(),
-                    &up_keys,
-                ],
-            )?)
-        },
+    if wanted.is_empty() {
+        return Ok(vec![]);
+    }
+    let zids: Vec<i32> = wanted.iter().map(|w| w.0).collect();
+    let keys: Vec<String> = wanted.iter().map(|w| w.1.as_str().to_owned()).collect();
+    let roots: Vec<Option<Uuid>> = wanted.iter().map(|w| w.2).collect();
+    let up_keys: Vec<Option<String>> = wanted
+        .iter()
+        .map(|w| w.3.as_ref().map(|k| k.as_str().to_owned()))
+        .collect();
+    let rows = tx.query(
+        due_sql().as_str(),
+        &[
+            &settings.env,
+            &zids,
+            &keys,
+            &settings.math_env,
+            &roots,
+            &kind.name(),
+            &up_keys,
+        ],
     )?;
     let mut views = Vec::with_capacity(rows.len());
     for row in rows {
@@ -653,25 +613,20 @@ fn read_kind(
     }
     // The newest ended chain, where there is no active one and the rule
     // compares it with a source tick.
-    let need: Vec<(i32, ChainKey)> = views
+    let (zids, keys): (Vec<i32>, Vec<String>) = views
         .iter()
         .filter(|v| v.chain.is_none() && v.source_tick().is_some_and(|t| t >= 0))
-        .map(|v| (v.zid, v.chain_key.clone()))
-        .collect();
+        .map(|v| (v.zid, v.chain_key.as_str().to_owned()))
+        .unzip();
     let before = failed.len();
-    let sql = ended_sql();
-    let rows = isolated(
-        tx,
-        kind,
-        &need,
-        |w| w.0,
-        failed,
-        |c, part| {
-            let zids: Vec<i32> = part.iter().map(|w| w.0).collect();
-            let keys: Vec<String> = part.iter().map(|w| w.1.as_str().to_owned()).collect();
-            Ok(c.query(sql.as_str(), &[&settings.env, &zids, &keys, &kind.name()])?)
-        },
-    )?;
+    let rows = if zids.is_empty() {
+        vec![]
+    } else {
+        tx.query(
+            ended_sql().as_str(),
+            &[&settings.env, &zids, &keys, &kind.name()],
+        )?
+    };
     let mut ended = std::collections::BTreeMap::new();
     for row in rows {
         match ended_row(&row) {
@@ -709,19 +664,24 @@ fn active_roots(views: &[View]) -> Vec<(i32, Uuid, ChainKey)> {
 pub struct Read {
     pub views: Vec<View>,
     pub failed: Vec<Failure>,
+    /// The statement over the whole list ran out of its time and each
+    /// conversation alone did not: the database is slow, by SQLSTATE.
+    pub slow: Option<String>,
 }
 
-/// Reads every listed conversation's three chains in one read-only snapshot
-/// (REPEATABLE READ, statement timeout 2 s, lock timeout 1 s) on the
-/// worker's own connection, committed before anything is acted on. A
-/// downstream kind is read only where its upstream chain is active. One
-/// conversation's slow statement or unreadable row skips that conversation
-/// this pass (`Read::failed`), never the others.
-pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Read> {
-    let mut read = Read::default();
-    if settings.conversations.is_empty() {
-        return Ok(read);
-    }
+/// Reads the given conversations' three chains in one read-only snapshot
+/// (REPEATABLE READ, statement timeout 2 s, lock timeout 1 s) on the worker's
+/// own connection, committed before anything is acted on. A downstream kind is
+/// read only where its upstream chain is active; what `pace` has set aside is
+/// not read. The statement that failed, if one did, with its kind: `read`
+/// then holds the kinds before it.
+fn snapshot(
+    db: &mut Client,
+    settings: &MathSettings,
+    zids: &[i32],
+    pace: &Pace,
+    read: &mut Read,
+) -> Result<Option<(MathKind, anyhow::Error)>> {
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -732,37 +692,89 @@ pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Read> {
          SET LOCAL idle_in_transaction_session_timeout='2s'",
     )?;
     let env = settings.math_env.as_str();
-    let pca_wanted: Vec<Wanted> = settings
-        .conversations
+    let mut wanted: Vec<Wanted> = zids
         .iter()
         .map(|&zid| (zid, chain_key(zid, env, MathKind::Pca, None), None, None))
         .collect();
-    let pca = read_kind(
-        &mut tx,
-        settings,
-        MathKind::Pca,
-        &pca_wanted,
-        &mut read.failed,
-    )?;
-    let mut upstream = active_roots(&pca);
-    read.views.extend(pca);
-    for kind in [MathKind::Kmeans, MathKind::Repness] {
-        let wanted: Vec<Wanted> = upstream
-            .iter()
-            .map(|(zid, root, up_key)| {
-                (
-                    *zid,
-                    chain_key(*zid, env, kind, Some(*root)),
-                    Some(*root),
-                    Some(up_key.clone()),
-                )
-            })
-            .collect();
-        let views = read_kind(&mut tx, settings, kind, &wanted, &mut read.failed)?;
-        upstream = active_roots(&views);
+    for (i, kind) in KINDS.into_iter().enumerate() {
+        wanted.retain(|w| !pace.is_aside(&about(kind, w.0)));
+        let views = match read_kind(&mut tx, settings, kind, &wanted, &mut read.failed) {
+            Ok(views) => views,
+            Err(e) => return Ok(Some((kind, e))),
+        };
+        if let Some(&below) = KINDS.get(i + 1) {
+            wanted = active_roots(&views)
+                .into_iter()
+                .map(|(zid, root, up_key)| {
+                    let key = chain_key(zid, env, below, Some(root));
+                    (zid, key, Some(root), Some(up_key))
+                })
+                .collect();
+        }
         read.views.extend(views);
     }
     tx.commit()?;
+    Ok(None)
+}
+
+/// Reads every listed conversation's three chains (`snapshot`), and waits
+/// after it as `pace` says, with no transaction open.
+///
+/// When a statement over the whole list fails, the conversations are read
+/// again one at a time, with the wait after each, so that one unreadable row
+/// is that conversation's only (`Read::failed`). That stops, with an error, at
+/// the first that meets the database's own failure (`of_the_database`: a
+/// statement that ran out of its time, a lost connection), or once the pass
+/// has used its database time (`Pace::pass_is_over`): whatever the length of
+/// the list, a slow database is asked twice, not once for each conversation.
+/// The conversation whose statement ran out of its time is set aside, so the
+/// next pass reads the others without it.
+pub fn read_views(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> Result<Read> {
+    let all: Vec<i32> = settings.conversations.iter().copied().collect();
+    let mut read = Read::default();
+    if all.is_empty() {
+        return Ok(read);
+    }
+    let started = Instant::now();
+    let ran = snapshot(db, settings, &all, pace, &mut read);
+    let go_on = pace.after(started.elapsed());
+    let Some((_, first)) = ran? else {
+        return Ok(read);
+    };
+    if of_the_server(&first).is_some() {
+        return Err(first);
+    }
+    let mut read = Read {
+        slow: of_the_database(&first),
+        ..Read::default()
+    };
+    if !go_on {
+        return Ok(read);
+    }
+    for (n, &zid) in all.iter().enumerate() {
+        if pace.pass_is_over() {
+            bail!(
+                "math_due_slow: the pass used its database time after {n} of {} conversations \
+                 read one at a time",
+                all.len()
+            );
+        }
+        let started = Instant::now();
+        let ran = snapshot(db, settings, &[zid], pace, &mut read);
+        let go_on = pace.after(started.elapsed());
+        if let Some((kind, e)) = ran? {
+            if of_the_database(&e).is_some() {
+                if of_the_server(&e).is_none() {
+                    pace.set_aside(about(kind, zid), described(&e));
+                }
+                return Err(e);
+            }
+            skipped(&mut read.failed, kind, zid, &e);
+        }
+        if !go_on {
+            break;
+        }
+    }
     Ok(read)
 }
 
@@ -771,25 +783,36 @@ pub fn read_views(db: &mut Client, settings: &MathSettings) -> Result<Read> {
 pub struct DueRead {
     pub due: Vec<Due>,
     pub failed: Vec<Failure>,
+    /// As `Read::slow`.
+    pub slow: Option<String>,
 }
 
 /// The due query and the rule: every chain to be ended or started, oldest
 /// waiting update first (`math_main.modified`), PCA before k-means before
 /// representativeness within one conversation.
 pub fn due(db: &mut Client, settings: &MathSettings) -> Result<DueRead> {
-    let read = read_views(db, settings)?;
-    let mut due: Vec<Due> = read
-        .views
-        .into_iter()
-        .filter_map(|view| match decide(&view) {
-            Decision::NotDue(_) => None,
-            Decision::Act { ends, start } => Some(Due { view, ends, start }),
-        })
-        .collect();
+    due_paced(db, settings, &mut Pace::none())
+}
+
+/// `due`, waiting as `pace` says (`read_views`). A conversation that could
+/// not be read is set aside; one that was, and has nothing to do, is well.
+pub fn due_paced(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> Result<DueRead> {
+    let read = read_views(db, settings, pace)?;
+    for (kind, zid, why) in &read.failed {
+        pace.set_aside(about(*kind, *zid), why.clone());
+    }
+    let mut due: Vec<Due> = vec![];
+    for view in read.views {
+        match decide(&view) {
+            Decision::NotDue(_) => pace.is_well(&about(view.kind, view.zid)),
+            Decision::Act { ends, start } => due.push(Due { view, ends, start }),
+        }
+    }
     due.sort_by_key(|d| (d.view.modified.is_none(), d.view.modified, d.view.zid));
     Ok(DueRead {
         due,
         failed: read.failed,
+        slow: read.slow,
     })
 }
 

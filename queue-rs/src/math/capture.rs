@@ -5,8 +5,8 @@
 //! The document's other fields are not read (`LEFT_OUT` names the large ones
 //! an earlier form of the capture copied).
 //!
-//! Every value is taken by name and cast to `json` in the statement, so the
-//! read is the same on a `json` or a `jsonb` column. The projection's size is
+//! The document is read once, as `json`, and every value is taken by name, so
+//! the read is the same on a `json` or a `jsonb` column. The projection's size is
 //! checked in the statement: past the limit only its length leaves the
 //! database. A row whose `math_tick` is negative (the column's default, before
 //! any math committed) is refused, and its document is not sent.
@@ -70,9 +70,16 @@ pub const SERVED_AXIS: [&str; 4] = [
 ];
 
 /// The one statement. `$1` the conversation, `$2` the math label, `$3` the
-/// projection limit in bytes. The projection is built once, in the lateral
-/// subquery; the outer select sends it only when the tick is committed and
-/// the projection fits.
+/// projection limit in bytes.
+///
+/// The document is read once. `json_to_record` takes it as its one argument,
+/// so it is fetched, decompressed and parsed one time, and gives the named
+/// fields as they are written; the document's other fields are passed over.
+/// (Each `m.data -> 'field'` on a `json` column would fetch and parse the
+/// whole document again.) `OFFSET 0` keeps the planner from writing the
+/// projection into the outer select, where it would be built once for each of
+/// the three places that name it. The outer select sends the projection only
+/// when the tick is committed and it fits.
 pub const CAPTURE_SQL: &str = "\
 SELECT m.math_tick, m.last_vote_timestamp, m.caching_tick, m.modified, \
        octet_length(p.doc)::bigint AS doc_bytes, \
@@ -80,18 +87,22 @@ SELECT m.math_tick, m.last_vote_timestamp, m.caching_tick, m.modified, \
             THEN p.doc END AS doc \
 FROM public.math_main m \
 CROSS JOIN LATERAL (SELECT json_build_object( \
-    'mod-out', (m.data -> 'mod-out')::json, \
-    'meta-tids', (m.data -> 'meta-tids')::json, \
-    'in-conv', (m.data -> 'in-conv')::json, \
-    'tids', (m.data -> 'tids')::json, \
+    'mod-out', d.\"mod-out\", \
+    'meta-tids', d.\"meta-tids\", \
+    'in-conv', d.\"in-conv\", \
+    'tids', d.\"tids\", \
     'pca', json_build_object( \
-        'center', (m.data -> 'pca' -> 'center')::json, \
-        'comps', (m.data -> 'pca' -> 'comps')::json), \
-    'base-clusters', (m.data -> 'base-clusters')::json, \
-    'group-clusters', (m.data -> 'group-clusters')::json, \
-    'repness', (m.data -> 'repness')::json, \
-    'consensus', (m.data -> 'consensus')::json \
-  )::text AS doc) p \
+        'center', d.\"pca\" -> 'center', \
+        'comps', d.\"pca\" -> 'comps'), \
+    'base-clusters', d.\"base-clusters\", \
+    'group-clusters', d.\"group-clusters\", \
+    'repness', d.\"repness\", \
+    'consensus', d.\"consensus\" \
+  )::text AS doc \
+  FROM json_to_record(m.data::json) AS d( \
+    \"mod-out\" json, \"meta-tids\" json, \"in-conv\" json, \"tids\" json, \"pca\" json, \
+    \"base-clusters\" json, \"group-clusters\" json, \"repness\" json, \"consensus\" json) \
+  OFFSET 0) p \
 WHERE m.zid = $1::integer AND m.math_env = $2::text";
 
 /// The limits of one capture read.
@@ -163,7 +174,7 @@ impl fmt::Display for CaptureError {
                 field,
                 math_tick: None,
             } => write!(f, "math_capture_shape: {field}"),
-            Self::Database(e) => write!(f, "math_capture_database: {e}"),
+            Self::Database(e) => write!(f, "math_capture_database: {}", super::named(e)),
         }
     }
 }

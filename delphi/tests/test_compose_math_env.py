@@ -811,7 +811,8 @@ def test_the_math_worker_is_off_in_an_environment_without_its_settings():
     assert _environment("docker-compose.yml", MATH_WORKER, others) == {
         "POLIS_JOBS_ENABLED": "1", "POLIS_JOBS_MATH_WORKER": "0", "POLIS_JOBS_WORKER_CLASS": "math_compute",
         "POLIS_JOBS_MATH_KINDS": "math_pca,math_kmeans,math_repness", "POLIS_JOBS_MATH_CONVERSATIONS": "",
-        "POLIS_JOBS_MATH_ENV": "python", "POLIS_JOBS_MATH_STEP_MAX_SECONDS": "", "QUEUE_ENV": "math-1",
+        "POLIS_JOBS_MATH_ENV": "python", "POLIS_JOBS_MATH_STEP_MAX_SECONDS": "", "POLIS_JOBS_DATABASE_PACE": "",
+        "QUEUE_ENV": "math-1",
         "QUEUE_DATABASE_URL": "", "POLIS_JOBS_TRANSPORT": "tls", "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem",
         "POLIS_JOBS_HOST_ALLOWLIST": "db.internal"}
     # No env_file: a key that is not listed never reaches it. The largest
@@ -1017,7 +1018,8 @@ def test_the_scores_worker_is_off_in_an_environment_without_its_settings():
     # the list and the rules are its own, the login and the queue env are shared.
     assert _environment("docker-compose.yml", SCORES_WORKER, MATH_WORKER_DOCUMENT) == {
         "POLIS_JOBS_ROUTING_WORKER": "0", "POLIS_JOBS_ROUTING_CONVERSATIONS": "", "POLIS_JOBS_ROUTING_RULES": "",
-        "POLIS_JOBS_ROUTING_EVERY_UPDATES": "1", "POLIS_JOBS_ROUTING_MATH_ENV": "python", "QUEUE_ENV": "math-1",
+        "POLIS_JOBS_ROUTING_EVERY_UPDATES": "1", "POLIS_JOBS_ROUTING_MATH_ENV": "python", "POLIS_JOBS_DATABASE_PACE": "",
+        "QUEUE_ENV": "math-1",
         "QUEUE_DATABASE_URL": MATH_WORKER_DOCUMENT["POLIS_MATH_QUEUE_DATABASE_URL"], "POLIS_JOBS_TRANSPORT": "tls",
         "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem", "POLIS_JOBS_HOST_ALLOWLIST": "db.internal"}
     # No env_file: a key that is not listed never reaches it. The largest
