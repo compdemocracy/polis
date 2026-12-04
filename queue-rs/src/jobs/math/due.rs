@@ -306,6 +306,8 @@ pub struct Tail {
     pub job_id: Uuid,
     /// The `math_tick` its source id names.
     pub tick: i64,
+    /// A never-computed root recording an unread capture, not a real job.
+    pub capture_timeout_placeholder: bool,
     /// Its queue state; none when the queue no longer holds it.
     pub state: Option<String>,
     /// Its result's output digest: present exactly when it succeeded.
@@ -339,6 +341,19 @@ pub struct ChainRead {
     pub refused_reason: Option<String>,
     pub retry_ready: bool,
     pub tail: Option<Tail>,
+}
+
+impl ChainRead {
+    /// A real admission consumes a deferred capture even if the job later
+    /// fails. Only an unread placeholder can retry an already admitted tick.
+    pub fn pending_capture_retry(&self) -> bool {
+        retry_attempt(self.refused_reason.as_deref()).is_some()
+            && self.refused_order_key.is_some_and(|tick| {
+                self.tail
+                    .as_ref()
+                    .is_none_or(|tail| tail.tick < tick || tail.capture_timeout_placeholder)
+            })
+    }
 }
 
 /// A timeout is deferred, not a judgment of the document. The existing
@@ -537,6 +552,9 @@ fn chain_read(row: &Row) -> Result<Option<ChainRead>> {
                 job_id,
                 tick: tick_of(&source)
                     .ok_or_else(|| anyhow!("math_source_id_without_tick {job_id}"))?,
+                capture_timeout_placeholder: source
+                    .split_once(';')
+                    .is_some_and(|(_, rest)| rest == "unread:57014"),
                 state: row.try_get("tail_state")?,
                 output_sha256: row.try_get("tail_output_sha256")?,
             })
@@ -893,14 +911,7 @@ fn decide_own(view: &View) -> std::result::Result<Act, NotDue> {
         return Ok((vec![], Some(Start::Root)));
     };
     let retry = retry_attempt(chain.refused_reason.as_deref()).is_some();
-    // Once a result covers the deferred update, the marker is historical.
-    let pending_retry = retry
-        && chain.refused_order_key.is_some_and(|t| {
-            chain
-                .tail
-                .as_ref()
-                .is_none_or(|tail| tail.output_sha256.is_none() || tail.tick < t)
-        });
+    let pending_retry = chain.pending_capture_retry();
     if pending_retry && !chain.retry_ready {
         return Err(NotDue::Waiting);
     }
@@ -1010,6 +1021,7 @@ mod tests {
             tail: tail.map(|(tick, s)| Tail {
                 job_id: Uuid::from_u128(2),
                 tick,
+                capture_timeout_placeholder: false,
                 state: s.map(str::to_owned),
                 output_sha256: (s == Some("succeeded")).then(|| "ab".repeat(32)),
             }),

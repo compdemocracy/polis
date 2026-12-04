@@ -1454,6 +1454,40 @@ fn a_capture_timeout_recovers_at_the_same_update_with_and_without_a_chain() {
 }
 
 #[test]
+fn a_capture_retry_cannot_restart_a_permanent_failure_at_the_same_update() {
+    for recovered_result in [false, true] {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        db.tick(1, 1);
+        let first = the_one(&pass(&db, &s), MathKind::Pca);
+        finish(&db, &[]);
+        db.slow_tick(1, 2, 30.0);
+        let root = deferred(&pass(&db, &s)).root_job_id;
+        assert_eq!(root, first.root_job_id);
+        db.tick(1, 2);
+        age_retry(&mut db, root, 61);
+        let recovered = the_one(&pass(&db, &s), MathKind::Pca);
+        assert_eq!(recovered.root_job_id, root);
+        if recovered_result {
+            finish(&db, &[]);
+            db.tick(1, 3);
+            assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        }
+        finish(&db, &[MathKind::Pca]);
+        assert_eq!(db.chain(root).state, ChainState::Stopped);
+        age_retry(&mut db, root, 901);
+        for _ in 0..2 {
+            // Fresh connection and pacing state simulate a restart.
+            let again = pass(&db, &s);
+            assert!(admitted(&again, MathKind::Pca).is_empty(), "{again:?}");
+        }
+        db.tick(1, if recovered_result { 4 } else { 3 });
+        assert_ne!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+    }
+}
+
+#[test]
 fn repeated_capture_timeouts_back_off_durably_and_stop_growing_at_fifteen_minutes() {
     let mut db = Db::new();
     db.slow_documents();
@@ -1516,6 +1550,57 @@ fn an_old_timeout_refusal_recovers_without_a_new_source_update() {
 }
 
 #[test]
+fn a_narrow_list_completes_while_forty_six_old_jobs_remain_parked() {
+    let mut db = Db::new();
+    db.conversations(49);
+    for zid in 1..=49 {
+        db.tick(zid, 1);
+    }
+    let old: Vec<i32> = (4..=49).collect();
+    let old_jobs = admitted(&pass(&db, &settings(&old)), MathKind::Pca);
+    assert_eq!(old_jobs.len(), 46);
+    let seen: Seen = Arc::default();
+    let steps = due::KINDS.into_iter().fold(Steps::new(), |steps, kind| {
+        steps.with(Box::new(Fixed {
+            kind,
+            fail: None,
+            seen: seen.clone(),
+        }))
+    });
+    let mut worker = db.worker(steps);
+    let listed = settings(&[1, 2, 3]);
+    for _ in 0..70 {
+        worker.admit(&listed).unwrap();
+        worker.pass().unwrap();
+    }
+    assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 9);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|job| (1..=3).contains(&job.zid))
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'"),
+        46
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state='active'"),
+        55
+    );
+    for job in old_jobs {
+        let row = db
+            .su
+            .query_one(
+                "SELECT attempt_count, parked_attempt_count FROM polis_queue_jobs WHERE job_id=$1",
+                &[&job.job_id],
+            )
+            .unwrap();
+        assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 1));
+    }
+}
+
+#[test]
 fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_resume() {
     let mut db = Db::new();
     db.tick(2, 1);
@@ -1533,6 +1618,11 @@ fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_res
     // More parks than the attempt budget, including a restarted worker and
     // an empty list: the queue must never turn this job dead or cancel it.
     for _ in 0..4 {
+        let before_park: f64 = db
+            .su
+            .query_one("SELECT extract(epoch FROM clock_timestamp())::float8", &[])
+            .unwrap()
+            .get(0);
         let mut w = db.worker(steps());
         w.admit(&settings(&[])).unwrap();
         assert_eq!(w.pass().unwrap(), Pass::Idle);
@@ -1543,6 +1633,34 @@ fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_res
         assert_eq!(state, ("parked".into(), 0));
         assert!(seen.lock().unwrap().is_empty());
         assert_eq!(db.chain(other.root_job_id).state, ChainState::Active);
+        let attempts_before: i32 = db
+            .su
+            .query_one(
+                "SELECT attempt_count FROM polis_queue_jobs WHERE job_id=$1",
+                &[&other.job_id],
+            )
+            .unwrap()
+            .get(0);
+        let delayed: bool = db.su.query_one(
+            "SELECT extract(epoch FROM eligible_at)::float8 >= $2::float8 + 900 FROM polis_queue_jobs WHERE job_id=$1",
+            &[&other.job_id, &before_park],
+        ).unwrap().get(0);
+        assert!(delayed, "parking must retain the full fifteen-minute delay");
+        db.su
+            .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &other.job_id])
+            .unwrap();
+        let mut restarted = db.worker(steps());
+        restarted.admit(&settings(&[])).unwrap();
+        assert_eq!(restarted.pass().unwrap(), Pass::Idle);
+        let row = db
+            .su
+            .query_one(
+                "SELECT state, attempt_count FROM polis_queue_jobs WHERE job_id=$1",
+                &[&other.job_id],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "parked");
+        assert_eq!(row.get::<_, i32>(1), attempts_before);
         // Production waits for eligible_at; only this test moves its clock.
         db.su
             .execute(
@@ -1933,27 +2051,55 @@ fn the_loop_waits_after_the_reaper_and_its_sweeps() {
     assert!(took >= Duration::from_secs(4), "{took:?}");
 }
 
-/// When the worker's login was asleep in a statement of this database, in
-/// seconds since the first look, until `stop`: (from, to) of each. A look in
-/// which it was not seen asleep for less than 0.2 s ends no statement.
+/// Identify a statement by its backend and query start, not by the time
+/// between observer samples. Scheduling a sample late cannot split one
+/// statement into two and invent a pacing violation (or merge two queries).
+fn record_sleep(spans: &mut Vec<(f64, f64)>, last: &mut Option<String>, key: String, now: f64) {
+    if last.as_ref() == Some(&key) {
+        spans.last_mut().unwrap().1 = now;
+    } else {
+        spans.push((now, now));
+        *last = Some(key);
+    }
+}
+
+#[test]
+fn sleep_observations_follow_statement_identity_across_delayed_samples() {
+    let mut spans = vec![];
+    let mut last = None;
+    record_sleep(&mut spans, &mut last, "first".into(), 0.0);
+    record_sleep(&mut spans, &mut last, "first".into(), 0.5);
+    assert_eq!(spans, [(0.0, 0.5)]);
+    record_sleep(&mut spans, &mut last, "second".into(), 0.6);
+    assert_eq!(spans, [(0.0, 0.5), (0.6, 0.6)]);
+}
+
+/// Observed spans of each statement sleeping in this database.
 fn asleep(url: String, stop: Arc<AtomicBool>) -> Vec<(f64, f64)> {
     let mut su = Client::connect(&url, NoTls).unwrap();
     let started = Instant::now();
-    let mut spans: Vec<(f64, f64)> = vec![];
+    let mut spans = vec![];
+    let mut last = None;
     while !stop.load(Ordering::Relaxed) {
-        let n: i64 = su
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-                 AND usename=$1 AND state='active' AND wait_event='PgSleep'",
+        let rows = su
+            .query(
+                "SELECT pid::text || ':' || query_start::text FROM pg_stat_activity
+             WHERE datname=current_database() AND usename=$1
+               AND state='active' AND wait_event='PgSleep' ORDER BY query_start, pid",
                 &[&LOGIN],
             )
-            .unwrap()
-            .get(0);
-        let now = started.elapsed().as_secs_f64();
-        match spans.last_mut() {
-            _ if n == 0 => {}
-            Some(last) if now - last.1 < 0.2 => last.1 = now,
-            _ => spans.push((now, now)),
+            .unwrap();
+        assert!(
+            rows.len() <= 1,
+            "more than one worker statement is sleeping"
+        );
+        if let Some(row) = rows.first() {
+            record_sleep(
+                &mut spans,
+                &mut last,
+                row.get(0),
+                started.elapsed().as_secs_f64(),
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }

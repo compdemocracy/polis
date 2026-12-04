@@ -930,13 +930,7 @@ fn refuse_unread(
             .view
             .chain
             .as_ref()
-            .filter(|c| {
-                c.refused_order_key.is_some_and(|t| {
-                    c.tail
-                        .as_ref()
-                        .is_none_or(|tail| tail.output_sha256.is_none() || tail.tick < t)
-                })
-            })
+            .filter(|c| c.pending_capture_retry())
             .and_then(|c| due::retry_attempt(c.refused_reason.as_deref()))
             .unwrap_or(0);
         format!(
