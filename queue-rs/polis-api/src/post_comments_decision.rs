@@ -11,9 +11,9 @@
 //! as in any other (moderation state is read when comments are listed). What
 //! it changes is what Node does after the insert: it counts the conversation's
 //! unmoderated comments and emails its moderators, and it does not upsert the
-//! notification task. This crate sends no email, so the live handler must
-//! never store a comment in a strict conversation; it hands that request to
-//! Node. The types here make that a property of the code: the insert takes a
+//! notification task. Unless the moderators' email is switched on
+//! (`post_comments_email`), the live handler must never store a comment in a
+//! strict conversation; it hands that request to Node. The types here make that a property of the code: the insert takes a
 //! `Writable`, the only constructor of a `Writable` is in `decide`, and
 //! `decide` builds one only for a conversation that is not strict. A strict
 //! conversation's comment is a `Modelled`: the same row, readable for
@@ -228,6 +228,17 @@ impl Decision {
         }
     }
 
+    /// `live`, for the live handler with the moderators' email switched on
+    /// (`post_comments_email::SWITCH`): a strict conversation's comment is
+    /// written too, and the handler sends the email after it is stored.
+    /// Every other decision is `live`'s. Observe mode never calls this.
+    pub(crate) fn live_emailing(self) -> Live {
+        match self.outcome {
+            Outcome::Store(Store::Strict(Modelled(row))) => Live::Write(Writable(row)),
+            _ => self.live(),
+        }
+    }
+
     /// What observe mode compares with what Node did. Node's answers without
     /// a write are `live`'s; a comment Node stores is `Stored` whether or not
     /// the conversation has strict moderation, with what Node does after the
@@ -313,6 +324,41 @@ mod tests {
             CommentText::new("generated".into()),
             vote,
         )
+    }
+
+    /// With the moderators' email switched on, a strict conversation's
+    /// comment is written, with the row Node stores; a duplicate and a closed
+    /// conversation are answered as before, and an ordinary comment is
+    /// written as before.
+    #[test]
+    fn with_the_email_a_strict_conversation_is_written_and_nothing_else_changes() {
+        for active in [true, false] {
+            for strict in [true, false] {
+                for duplicate in [true, false] {
+                    let emailing =
+                        decided(active, strict, duplicate, Some(VoteChoice::Agree)).live_emailing();
+                    match (duplicate, active) {
+                        (true, _) => assert!(matches!(
+                            emailing,
+                            Live::Answer(409, "polis_err_post_comment_duplicate")
+                        )),
+                        (false, false) => assert!(matches!(
+                            emailing,
+                            Live::Answer(403, "polis_err_conversation_is_closed")
+                        )),
+                        (false, true) => {
+                            let Live::Write(writable) = emailing else {
+                                panic!("an open conversation's comment is written");
+                            };
+                            let row = writable.row();
+                            assert_eq!((row.zid, row.pid, row.uid), (1, 2, 3));
+                            assert_eq!(row.vote, Some(VoteChoice::Agree));
+                            assert_eq!(row.moderation(), UNMODERATED);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Every combination of what admission can read. The live handler gets a

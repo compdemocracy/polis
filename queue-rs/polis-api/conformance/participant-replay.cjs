@@ -6,6 +6,14 @@ const net = require("node:net");
 const zlib = require("node:zlib");
 
 const REJECTED_COMMENT_MOD = -1;
+// The legacy participation client's participant number before it has one.
+const UNKNOWN_PARTICIPANT_ID = -1;
+// The participant a Node-issued token names (its payload's pid claim).
+function tokenPid(token) {
+  const pid=JSON.parse(Buffer.from(token.split(".")[1],"base64url").toString()).pid;
+  if(!Number.isInteger(pid)) throw Error("participant token without a pid claim");
+  return pid;
+}
 const NODE = { host: "server", port: 5000 };
 const RUST = { host: "polis-api", port: 5100 };
 const ARCHIVE = "/app/characterization/artifacts/baseline.json.gz";
@@ -140,6 +148,9 @@ async function main(){
     for(const [name,suffix] of [["plain",""],["page","&limit=2&offset=1"]])add(`${kind}/${f.key}/comments/${name}`,"comments",f,suffix,t);
     for(const [name,suffix] of [["plain",""],["without","&without=0,1,2"],["unavailable","&initial_tid=2147483647"]])add(`${kind}/${f.key}/next/${name}`,"nextComment",f,suffix,t);
     add(`${kind}/${f.key}/head`,"nextComment",f,"",t,true,"HEAD");
+    // The legacy participation client's form: its own participant number, or
+    // the unknown one, beside the token, and limit=1, which Node never reads.
+    for(const [name,suffix] of [["legacy-own",`&not_voted_by_pid=${tokenPid(t)}&limit=1`],["legacy-unknown",`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1`],["legacy-own-without",`&not_voted_by_pid=${tokenPid(t)}&limit=1&without%5B%5D=0`]])add(`${kind}/${f.key}/next/${name}`,"nextComment",f,suffix,t);
   }
   const f=fixtures.find(f=>f.shape==="content-edges");
   const other=fixtures.find(x=>x.capability!==f.capability);
@@ -155,6 +166,9 @@ async function main(){
     for(const suffix of ["&xid=fixture","&pid=1","&unknown=1"])
       add(`${route}/boundary/${suffix}`,route,f,suffix,tokens[`anonymous-${f.zid}`],false);
   }
+  // A participant number that is not the token's own: Node answers with the
+  // token's participant; Rust hands it back.
+  add("nextComment/boundary/legacy-other-pid","nextComment",f,`&not_voted_by_pid=${tokenPid(tokens[`anonymous-${f.zid}`])+1}&limit=1`,tokens[`anonymous-${f.zid}`],false);
   const pg=require("/app/node_modules/pg");
   const db=new pg.Client({host:"postgres",user:"postgres",database:"p027"});await db.connect();
   // Reuse unchanged sign-aware vote fixtures, without adding vote rows.

@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 license = "AGPL-3.0-or-later"
-description = "The main math's vote matrix, PCA and k-means as a pure library with one fixed order of arithmetic (dormant; nothing calls it)."
+description = "The main math's vote matrix, PCA, k-means and representativeness as a pure library with one fixed order of arithmetic (run by the math worker, off unless switched on)."
 
 [lib]
 name = "polis_pca_kmeans"

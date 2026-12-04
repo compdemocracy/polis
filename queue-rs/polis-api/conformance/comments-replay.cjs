@@ -194,7 +194,7 @@ async function main() {
     }
     if (result.fallback) {
       const query = new URL(target, "http://localhost").searchParams;
-      const moved = result.nodeStatus === 200 && !headers.some(([n]) => ["authorization","cookie","content-length","transfer-encoding"].includes(n.toLowerCase())) && !query.has("report_id") && !["true","t","1","on"].includes((query.get("moderation") || "").toLowerCase());
+      const moved = result.nodeStatus === 200 && !headers.some(([n]) => ["authorization","content-length","transfer-encoding"].includes(n.toLowerCase())) && !query.has("report_id") && !["true","t","1","on"].includes((query.get("moderation") || "").toLowerCase());
       if (moved) result.unexpectedFallback = true;
     }
     delete result.node; delete result.rust; delete result.nodeRaw;

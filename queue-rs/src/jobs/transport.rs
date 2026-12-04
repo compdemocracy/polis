@@ -192,6 +192,20 @@ impl Connector {
             Self::Plain(config) => config.connect(NoTls)?,
         })
     }
+
+    /// `connect`, with server settings for the whole session given as the
+    /// startup `options` (`-c name=value` pairs, as libpq takes them).
+    pub fn connect_with_options(&self, options: &str) -> Result<Client> {
+        let with = |config: &PgConfig| {
+            let mut config = config.clone();
+            config.options(options);
+            config
+        };
+        Ok(match self {
+            Self::Tls(config, tls) => with(config).connect(MakeTlsConnector::new(tls.clone()))?,
+            Self::Plain(config) => with(config).connect(NoTls)?,
+        })
+    }
 }
 
 #[cfg(test)]

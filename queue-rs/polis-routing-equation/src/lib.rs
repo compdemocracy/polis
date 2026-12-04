@@ -16,14 +16,12 @@
 pub mod basic_math;
 pub mod corrected;
 pub mod draw;
-mod dupkeys;
 pub mod floor;
 pub mod frames;
 pub mod historical;
 pub mod importance;
 pub mod importance_nearby;
 pub mod latest;
-mod receipt;
 pub mod registry;
 pub mod types;
 
@@ -34,11 +32,13 @@ pub use corrected::{
 };
 pub use draw::{
     Candidates, Cdf, CorrectedProvenance, DrawFlags, DrawMode, Drawn, Lane, MIN_TOTAL,
-    StoredWeight, StoredWeights, Unit, WeightProvenance, WeightsUsed, cdf, stored_weights_1,
+    StoredWeight, StoredWeights, StoredWeightsFrom, Unit, WeightProvenance, WeightsUsed, cdf,
+    stored_weights_1,
 };
 pub use floor::{
-    DEGENERACY_RATIO, FloorMarginals, FloorParams, FloorPlan, ZERO_MASS_DONATION, floor_marginals,
-    stable_cdf, symmetric_gic_floor_1, symmetric_gic_floor_2, uniform_1,
+    DEGENERACY_RATIO, FloorMarginals, FloorParams, FloorParts, FloorPlan, FloorRule,
+    ZERO_MASS_DONATION, floor_marginals, stable_cdf, symmetric_gic_floor_1, symmetric_gic_floor_2,
+    uniform_1,
 };
 pub use frames::{
     CommentMarks, CurrentFrames, CurrentGroupFrame, EveryoneFrame, GroupMarks, ImportanceMarks,

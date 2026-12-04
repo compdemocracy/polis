@@ -537,6 +537,13 @@ const ROUTES: &[Route] = &[
         ["POLIS_API_DELPHI_ENTITLEMENT_WRITES"],
         "delphi_entitlements::PATH"
     ),
+    exact!(
+        delphi_narrative_keys,
+        ["GET", "POST", "DELETE"],
+        crate::delphi_narrative_keys::PATH,
+        ["POLIS_API_DELPHI_NARRATIVE_KEY_WRITES"],
+        "delphi_narrative_keys::PATH"
+    ),
     Route {
         family: "health",
         methods: &["GET"],

@@ -66,7 +66,8 @@ files are artifacts; the stdout envelope contains their path/type/byte count.
 
 No output file is overwritten, including symlinks. JSON syntax/CSV conversion
 failure publishes no output file. Per-request timeout is 1–300 seconds and the
-body bound is 8 MiB. Completions/manuals work without reading profiles or tokens.
+body bound is 8 MiB. Completions/manuals need no profile or sign-in and make no request; they read the
+saved site administrator answer, when there is one, to decide which commands to list.
 Use `polis completion bash|zsh|fish|powershell|elvish` for raw scripts; with `--json`
 the script is in `data.help`. `polis help tutorial` returns its text the same way.
 
@@ -195,20 +196,47 @@ adds PARTICIPANTS, STATEMENTS and VOTES columns. Other commands and the default
 list do not perform these additional reads. Cursor/date-sort/min-participants
 mode is separate and cannot be combined with size options.
 
+### Site administrators' commands
+
+A few commands call routes that answer only a site administrator's account. The
+CLI shows them only after the selected site has said that the signed-in account
+is one: `auth login` and `auth status` ask once
+(`GET /api/v3/delphi/entitlements?caller=me`; where a site does not serve that,
+`GET /api/v3/conversations/recently_started`, which refuses everyone else) and keep
+the answer with the sign-in, owner-only, per site. For a site administrator `data` then also has
+`site_administrator: true` and `site_administrator_commands`, the list of them;
+for anyone else `data` is unchanged. No other command asks, so `help`, `schema`,
+completion and every ordinary command start without a request. Someone already
+signed in runs `polis auth status` once. A token from the environment has its own
+answer, for that token only; while one is set, `auth login` asks about it and not
+about the sign-in it saves.
+
+This decides only what the CLI shows. The site checks every call itself.
+
 ### The Polis 2 permission: `delphi access`
 
     polis delphi access list --json
+    polis delphi access grant person@example.org --json
     polis delphi access grant 1234 --json
     polis delphi access grant 1234 --source auth0_role --json
-    polis delphi access revoke 1234 --json
+    polis delphi access revoke person@example.org --json
+
+These commands exist only for a site administrator (see
+[Site administrators' commands](#site-administrators-commands)). For anyone else
+they are unknown commands (exit 2), and `help`, `schema` and completion do not
+list them.
 
 These list, give and remove the Polis 2 permission on the selected site, one row
 per account, through `GET`, `POST` and `DELETE /api/v3/delphi/entitlements`. Only
 a site administrator of that site may call the route; the site decides, and the
-route exists only where its operator has turned it on. Accounts are named by
-account number (uid, a decimal from 1 to 2147483647) and never by email; an
-invalid number is refused with exit 2 before any credential is read or request
-sent.
+route exists only where its operator has turned it on. An account is named by its
+email or by its account number (uid, a decimal from 1 to 2147483647); anything
+else is refused with exit 2 before any credential is read or request sent. The
+site finds the account an email belongs to, matching it as typed or in lower
+case. An email that no account has, or that more than one has, is refused and
+nothing is changed. `data.uid` is always the account the site found. An account's
+holder can set its email without confirming it, so give by email to someone who
+already has an account, and compare the account number when it matters.
 
 `data` is the site's answer, checked against its shape and returned unchanged:
 
@@ -231,9 +259,9 @@ to repeat, and nothing is retried automatically.
 | Exit | When |
 |---|---|
 | 0 | Success, including a give or remove that changed nothing |
-| 2 | The account number or `--source` is invalid; nothing was sent |
+| 2 | The email, account number or `--source` is invalid, or this sign-in is not a site administrator's and the command does not exist; nothing was sent |
 | 3 | The site needs a site administrator's sign-in (HTTP 401) |
-| 4 | The site refused: not a site administrator (403), no account with that number (404), a malformed request (400) |
+| 4 | The site refused: not a site administrator (403), no account with that email or number (404), more than one account with that email (409), a malformed request (400) |
 | 8 | `capability_unavailable`: the site answered 404 without the route's own code, so the route is not enabled there; nothing was changed |
 | 7 | A give or remove got no answer, or the site could not confirm it (500 with the write code, 503 busy): re-run the same command |
 | 1 | The site could not read the rows (500 with the read code, or any 5xx on `list`), or its answer was incomplete |

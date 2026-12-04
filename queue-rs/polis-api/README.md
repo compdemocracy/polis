@@ -373,7 +373,8 @@ Plain lists retain their existing participant-token admission. Moderation lists
 also admit already-mapped OIDC users through the existing static JWKS verifier
 (`POLIS_API_READ_JWKS_FILE`, `AUTH_ISSUER`, `AUTH_AUDIENCE`, `AUTH_NAMESPACE`).
 Verified users use Node's site-moderator predicate and configured `ADMIN_UIDS`.
-No identity claims from query parameters confer authority. Cookies, unsupported
+No identity claims from query parameters confer authority. A Cookie header is
+ignored, as Node ignores it: Node reads no cookie. Unsupported
 credentials, absent mappings, report enrichment, provider-dependent `mod_gt`
 values and failures retain the 502 handoff to Node; no user or membership is created.
 
@@ -406,9 +407,24 @@ fixture conformance, not production-load or activation approval.
 are separate gates, both off by default. The process requires an explicit
 `POLIS_API_NEXT_COMMENT_DATABASE_URL` primary read DSN. Bodyless GET/HEAD
 requests may carry only `conversation_id`, `without`, and `initial_tid`.
-Authorization, cookies, language and identity parameters, unknown parameters,
-other methods and request bodies stay with Node. No participant resolution,
+Authorization, language and identity parameters, unknown parameters,
+other methods and request bodies stay with Node; a Cookie header is ignored, as
+Node ignores it. No participant resolution,
 translation, topical-storage call or write is performed by this Rust branch.
+
+The legacy participation client's form is read too. It sends
+`not_voted_by_pid` (its participant number, or minus one before it has
+one) and `limit=1` beside `conversation_id`, `lang` and `without` (sent as
+`without[]`). Node reads no `limit` on this route, so any value is ignored
+here. Minus one names no participant and reads as the plain anonymous read.
+Node resolves a participant number through `resolve_pidThing` and then
+prefers the token's participant (`req.p.pid ?? req.p.not_voted_by_pid`); with
+no token it trusts the number as sent. Rust does not: a participant number is
+served only beside a verified participant token (`POLIS_API_PARTICIPANT_READS`)
+and only when it is that token's own participant, and is otherwise handed back
+as `pid_parameter`. So is any other spelling: one Node's `parseInt` reads
+its own way (`01`, `1.5`, `5abc`, `-2`), and a repeat or an array, which
+Node reads as no number at all (the anonymous read).
 
 Normal weighted selection requires `TOPICAL_COMMENT_RATIO=0` in both Node and
 Rust. Preserve the same value when configuring the processes. Any other Rust
@@ -475,7 +491,7 @@ is no longer read.
 
 The shared polis-auth verifier requires an exact conversation-code binding and
 an existing matching `(zid, uid, pid)` membership. PID zero is supported. XID,
-provider bearer tokens, cookies, identity query overrides, missing participants,
+provider bearer tokens, identity query overrides, missing participants,
 other-conversation tokens, Treevite and unsupported shapes return the counted
 502 handoff to Node. An already-voted `initial_tid` also hands back to Node;
 ordinary selection excludes existing votes and returns currentPid. No participant,
@@ -1794,7 +1810,7 @@ process stops accepting connections, serves the connections the kernel had
 already completed, and hands back (502, marked on `POST /api/v3/votes` and
 `POST /api/v3/comments`) any write it has not yet dispatched. It exits as soon
 as no request is being read or answered, no dispatched write is running and no
-notification is queued, or after 5 s, printing `polis_api_stopping` and then
+notification is queued, or after 14.5 s, printing `polis_api_stopping` and then
 `polis_api_stopped` (whether it drained, and what it left). The shadow role
 prints `shadow_stopping`, stops accepting copies, and waits at most 7.5 s for
 the observations it has begun to print their lines: a copy's line follows its
@@ -1807,8 +1823,18 @@ the observation had found; then `shadow_stopped` gives the counts (`kept`,
 stored by the first look is always kept, and of those waiting for the second
 look, the ones that arrived at least 2.5 s before the stop: three in four, with
 copies arriving evenly. Blocking work still running is not waited for more
-than 0.5 s after that, so a stop ends inside Compose's 10 s window before
-SIGKILL.
+than 0.5 s after that, so a stop ends inside its window before SIGKILL: 16 s
+for polis-api (its `stop_grace_period` in docker-compose.yml), Compose's
+default 10 s for the two shadow services.
+
+Why 14.5 s: a vote dispatched just before the stop resolves on its writer
+(commits or rolls back) within 14 s: up to 5 s waiting for a writer
+connection, up to 5 s setting one up (or checking an idle one), then the vote
+transaction's three statements and its COMMIT, at most 1 s each (the writer
+pool's statement timeout; a lock wait is 100 ms of it). The drain waits that
+and half a second more, so the stop never cuts a dispatched vote before its
+COMMIT: a vote answered 202 (outcome unknown) at its 1 s deadline is stored,
+or not, before the process exits. An idle process still exits at once.
 
 Before rolling back to a release at or before 2.42.2, stop the service explicitly
 on each web host, using the current Compose files and project:
@@ -1926,6 +1952,115 @@ library pick's probability, in decades), `routing_candidates_band` and
 participant, comment id, vote, unit, weight or candidate list is written.
 `/health` gains `routingCompare` (the rule, the list's size, the digest and
 the counts) only when the key is set.
+
+#### Drawn again from stored scores (opt-in, with the list above)
+
+A comment scores job (the worker on the box that runs the math) stores every
+comment's score for a conversation, and the loader ("Comment routing plans",
+below) holds the newest stored scores in this process. With the loader on, a
+listed copy has a second draw, in the same task and with the same candidates
+and unit, from those scores, and its choice is compared with today's too. This
+is the whole path the scores take, seen end to end: the math engine's update
+read, the job, the stored bytes, the notice, the load and the draw. It serves
+no one.
+
+The settings, read only by the shadow role with the list above set:
+
+- `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`: the switch. The primary (a replica
+  cannot `LISTEN`), as a login that is a member of `polis_routing_reader` and
+  of nothing else, under the same transport settings as the other
+  connections. Its password is in the URL, as in the shadow's other database
+  URLs, or in the file `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` names,
+  which a container needs mounted. Unset or empty is off, and the line,
+  `/health` and the connections are as described above.
+- `POLIS_API_ROUTING_COMPARE_RULE`: the rule whose stored scores are drawn from:
+  its canonical text, as the scores worker's rule list has it, or its name
+  (`stored-weights/1`, `uniform/1`, `symmetric-gic-floor/2`) for the rule with
+  its default parameters. Unset: `stored-weights/1`.
+- `POLIS_API_ROUTING_WEIGHTS_ENV`: the queue env the scores are stored under,
+  the worker's `QUEUE_ENV`. Compose makes both from `POLIS_MATH_QUEUE_ENV`
+  (default `math-1`).
+- `POLIS_API_ROUTING_PLAN_CACHE_BYTES`: the most the loader holds. Compose gives
+  this service 64 MiB, which fits its memory limit; the program's own default
+  is 256 MiB.
+
+Compose gives them to `polis-api-shadow` alone and pins them empty on
+`polis-api` and `polis-api-shadow-reads`; the deploy hook refuses a composition
+that has one of them on another polis-api service.
+
+**What can go wrong stays here.** A wrong setting is one
+`routing_weights_not_started` line whose `reason` is a word for the setting and
+never its value (`compare_rule`, `queue_env`, `cache_bytes`,
+`cache_bytes_too_small`, `database_connection`,
+`no_listed_conversation_exists`, `loader_thread`). A refused login or a lost
+connection is a `routing_weights_session_ended` line and the loader's backoff.
+The process starts, and every copy is observed and compared as above, whatever
+happens to the loader.
+
+**The list is codes, the scores are by number.** The numbers are read once, at
+the start, in one statement on the read-back's connection, and again only after
+a failed read (`routing_weights_conversations_not_read`, then the backoff). A
+code's number never changes. So a copy adds no statement and no lookup: it uses
+the conversation number its own admission found.
+
+**What the line says.** Four keys, after the eight above, on every listed copy
+once the loader's settings could be read:
+
+- `routing_stored_rule`: which rule, as the SHA-256 of its canonical text (the
+  loader's lines call it `rule_sha256`).
+- `routing_stored`: `agrees`: the choice is today's. `differs_at_equal_update`:
+  it is not, though the scores are for the same math update as the weights
+  today's draw used. `differs_when_behind`, `differs_when_ahead`: it is not, and
+  the scores are for an earlier update, or a later one.
+  `differs_update_unknown`: it is not, and the updates cannot be compared
+  (today's draw read no stored math, or the loader has read that the
+  conversation's update numbers started again since the scores were made).
+  Otherwise the word for why nothing was drawn: `not_started`, `no_plan` (nothing stored or loaded yet),
+  `not_configured`, `lock_busy`, `lock_poisoned`, a refusal by name
+  (`needs_baseline` and the others of `Fallback`), `timed_out`, `task_failed`,
+  or the first comparison's own `no_selection`, `too_many_candidates` or
+  `shed`.
+- `routing_stored_behind`: how many math updates the scores are behind the
+  weights today's draw used, in a band: `0`, `1`, `2_9`, `10_99`, `ge_100`, or
+  `ahead`.
+- `routing_stored_p_band`: the chance the stored draw's own choice had, in
+  decades; not the chance those scores gave today's choice.
+
+For `stored-weights/1` the stored scores are the math engine's own weights, so
+at the same update the two choices must be the same: **one
+`differs_at_equal_update` for that rule is a defect** in what captured, stored,
+loaded or drew them, with the one exception below. For any other rule it is the
+rule choosing differently.
+
+`agrees` at `0` shows that the scores are right only where there was something
+to choose: with one candidate (`routing_candidates_band` `1`) any scores give
+today's choice, so count without those copies.
+
+**The exception: a false "equal".** Updates are compared by number. If a
+conversation's stored update counter goes down (a restart of the math engine
+does not do that), its numbers start again, and the scores held are still of the
+old ones. A copy at an update whose number is the held one's is then compared as
+equal though it is another update: `differs_at_equal_update`, or `agrees` at
+`0`. It lasts while today's update keeps that one number, and ends at the first of
+three things: the math engine's next update of the conversation (the scores are
+then called behind, by a count across the two numberings); its next result
+stored and loaded; the loader reconnecting after the scores worker has
+superseded the old chain. Nothing else tells the loader, so there is no limit in
+time: in a conversation where voting has stopped, with the worker off or its
+jobs refused, it does not end. `differs_at_equal_update` for one conversation
+whose `weights_tick` went down since its scores were loaded is this and not a
+defect.
+
+No participant, comment id, vote, unit, weight or candidate list is written.
+One 100 ms bound covers both draws, and the first draw's result stands if the
+second is slow or fails. `routingCompare` gains `storedScores`: the digest, the
+loader's counts, and how many draws agreed and differed, at the same update and
+otherwise.
+
+Tests: `stored_scores` in this crate; one of them starts the shadow role itself,
+in a process with a deployment's settings. The committed bytes
+(`polis-routing-draw/tests/fixtures/stored-scores-1.json`) are written and
+checked by the scores side, from the priorities beside them.
 
 ### Identity, observed on a copy of a vote (opt-in)
 
@@ -2092,9 +2227,10 @@ web deploy and its validation refuse either service composed otherwise.
 Each of the three handlers records why it hands a request back to Node: one
 word of a closed set. A live request's answer is unchanged by this, byte for
 byte: the hand-back is the same 502, and the reason goes only to a copy's
-record. The reasons:
+record. A Cookie header is never a reason: Node reads no cookie, so none of
+the three does either. The reasons:
 
-- Any of the three: `unconfigured`, `shape_method`, `shape_body`, `cookie`,
+- Any of the three: `unconfigured`, `shape_method`, `shape_body`,
   `no_conversation_id`, `shape_conversation_id`, `unknown_conversation`,
   `not_a_participant`, `pool_busy` (no connection came free within the pool's
   acquire timeout), `database` (a connection or a statement failed), `deadline`.
@@ -2117,9 +2253,14 @@ record. The reasons:
   `param_voting_patterns`, `param_mod_gt`, `moderation_mod_gt`,
   `moderation_pid`, `param_pid`, `param_tids`, `param_mod`, `param_limit`,
   `param_offset`, `negative_offset`.
-- `GET /api/v3/nextComment`: `lang` (the query carries the language and no
-  other key outside the three the read models), `pid_parameter` (a participant
-  number), `lang_and_pid`, `xid`, `query_key`, `param_without`,
+- `GET /api/v3/nextComment`: `lang` (the query names a language and the
+  translation provider is not off: `SHOULD_USE_TRANSLATION_API` is not exactly
+  `false`), `param_lang` (a language that is not one plain ASCII string of 1
+  to 10 characters, or that starts or ends with a space), `pid_parameter` (a
+  `pid` key; a `not_voted_by_pid` that is not minus one or a plain participant
+  number; a participant number with no token, or not the token's own), `xid`,
+  `query_key`,
+  `param_without`,
   `param_initial_tid`, `plain_off`, `initial_voted`, and for a token the
   verifier refused, its class: `credential_kind` (an external-id
   participant's), `account_token` (a signed-in account's), `credential_scope`
@@ -2385,130 +2526,79 @@ before any read because Node returns an unbounded array; missing `mod` hands
 back because this route serves one moderation state per request. Omitted
 `offset` defaults to zero. The replay lists both omission differences.
 
-## Comment routing plans: the cache's wrapper (dormant)
+## Comment routing plans
 
-`src/routing_plan/cache.rs`. The plan cache itself is a pure state machine in
-`polis-routing-plan` (its README, "The plan cache"); this is the process state
-it leaves to its caller. Nothing in polis-api constructs or calls it: no
-route, handler, startup step, pool or thread, and no setting is read. The
-routes are byte for byte what they were; the module is compiled and its tests
-run, nothing more.
+The dormant plan cache and source loader that were under `src/routing_plan/`
+(and their two tests) left polis-api when the draw moved into its own crate,
+`polis-routing-draw`. Their replacement, `src/routing_weights/`, only loads
+and holds weights a routing-weights job stored, and draws from them; it
+computes nothing and reads no math result. Its one caller is the vote shadow's
+comparison ("Drawn again from stored scores", above), which serves no one; a
+process that serves participants never starts the loader.
 
-- **One lock, which a request never waits on.** One `Mutex` around the one
-  cache per process. A lookup takes it with `try_lock` only: held, the lookup
-  misses `lock_busy`; poisoned, `lock_poisoned`; never a wait, never a panic.
-  Under the lock it reads the clock and calls the core's lookup, which
-  allocates and frees nothing (a hit clones one `Arc`), and it releases the
-  lock before any draw. A request's reservation (`try_reserve`) is the same:
-  a held lock takes nothing. The builder side (`publish`, `evict_lru`,
-  `clear`, `set_config`, `record_failure`, `reclaim`) takes the lock as
-  briefly as the core allows; every request that meets it misses
-  `lock_busy`, so each is measured (`builder_side_calls_hold_the_lock_briefly`
-  prints them).
-- **A reservation returns its bytes to its one cache.** `Reserved` holds the
-  cache it came from and gives its bytes back there when it is dropped, on
-  every path including unwinding. It never waits: with the lock held it hands
-  the core's token to a bounded channel that the next builder-side call
-  drains (charged for the cache's life); if that channel is full the bytes
-  stay charged and are counted (`returns_lost`), an over-charge, never an
-  under-charge. Publishing, cutting down (`shrink`) and growing (`grow`),
-  both of which keep when the reservation was taken, are methods of the
-  reservation, so no call can send one cache's bytes to another, and the
-  core's token is never handed out.
-- **Growing a reservation is builder side only.** `Reserved::grow(to)` grows
-  a build's one reservation to a later stage's bound in its own cache,
-  keeping when it was taken, so a build is still dated from its first
-  reservation (never one released and taken again). It takes the lock with
-  `lock()` on the builder's own thread, as `shrink` and `publish` do, and
-  first drains the return channel. `Ok(true)` is grown; `Ok(false)` is
-  refused at once and unchanged (over one share, does not fit the budget, or
-  less than it holds), and the builder then drops it so its bytes go back.
-  While a grow holds the lock, a request's lookup misses `lock_busy` and
-  serves today's draw, the same brief window `shrink` and `publish` already
-  make; nothing on a request waits. The time under the lock is constant: the
-  drain is at most `RETURN_SLOTS` releases and the core's `grow` is two
-  comparisons and one checked addition, with nothing proportional to the
-  plans, fences or failures the cache holds. No route and no
-  participation-path handler calls it (`grow_is_builder_side_only`).
-- **The budget is read once.** `POLIS_API_ROUTING_PLAN_CACHE_BYTES`, read by
-  `cache_bytes_from_env` when the cache is made: absent or empty is 256 MiB
-  (the most accepted); otherwise a whole number of bytes from 1 MiB to
-  256 MiB, and anything else is a startup error.
-- **The configuration digest covers the rule and its parameters.**
-  `Settings::digest` is the SHA-256 of a canonical encoding of the mode, the
-  rule's canonical text with every parameter, its count policy, the
-  conversation allowlist (as a set) and every setting a plan depends on, so
-  two rules, or two parameter sets of one rule, never share a digest, and a
-  plan built under one is never served under the other.
-- **The clock** is `Instant`, from one origin taken when the cache is made,
-  read after the lock is taken; never the wall clock. The backoff's jitter is
-  drawn before the lock.
-- **Shutdown** (`shutdown`, after the caller has drained its requests and
-  observers) stops lookups, disables the configuration and destroys every plan
-  nothing borrows; a borrowed plan is destroyed by a later `reclaim`.
-- **A cache, nothing more.** Everything is in memory. Losing it at any moment
-  loses plans that are rebuilt from the stored math result; every lookup then
-  misses and the caller serves today's draw.
+- **Its own connection.** `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` (a login
+  granted only `polis_routing_reader`, which reads the view
+  `math_routing_weights` and nothing else); absent, the loader does not start,
+  and it never falls back to another database setting. Its password comes
+  from its own `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` (absent: the
+  DSN's own password), never from `POLIS_API_DB_PASSWORD_FILE`. On every
+  connect, before it listens, it asks whether its session can select from any
+  relation in schema `public` but that view and `migrations`, which the
+  migration runner lets every login read (by privilege; nothing is read;
+  the session's search path is `pg_catalog` alone); if it can, it logs
+  `routing_weights_login_too_wide` with the first such relation's name
+  (`can_select`) and ends the session, holding nothing. A relation granted
+  to `PUBLIC` counts, unless it belongs to an installed extension
+  (`pg_stat_statements`, postgis): those are left out by the catalog's record
+  of what the extension owns, never by name.
+  One OS thread, one connection, shared with no pool a vote, a comment or a
+  next-comment request uses; autocommit, TCP keepalives, a 5 s statement
+  timeout.
+- **An event or a connect, nothing else.** On each connect it `LISTEN`s on
+  `polis_routing_weights_v1`, then reads every configured chain once in one
+  statement; afterwards each notification for a configured chain reads that
+  chain once. Each wait for notifications is bounded by the clock (500 ms),
+  so a stream of notifications never holds back the pending reads or the
+  stop flag. No timer and no request triggers a read. After a failed read
+  the next connect waits the named backoff (30 s, doubling to 30 minutes);
+  meanwhile the plans held keep serving with the update they state.
+- **The request path gains a memory lookup and a draw only**
+  (`routing_weights::draw::draw`, over
+  `routing_weights::cache::RoutingWeightsCache::lookup`): given the
+  conversation, the rule, the request's candidates and its unit, the comment
+  the stored weights pick, with the math update they are for, the updates
+  skipped (when the stored facts state them) and the chain's state; or a named
+  miss. `try_lock`, so a held lock is a miss (`lock_busy`); no plan held
+  (`no_plan`) and a refusal of the stored plan (`needs_baseline`, for a floor
+  asked about a comment newer than it, and the others of `Fallback`) are
+  misses too, and every miss is today's draw. No miss is for time passed.
+- **Budget.** `POLIS_API_ROUTING_PLAN_CACHE_BYTES` (default 256 MiB): every
+  held and retired plan, every chain's slot and every read's reservation is
+  charged; one chain may take at most a quarter. A read reserves its rows at
+  their largest and one plan's read at its peak (`MAX_READ_PEAK_BYTES`) and
+  keeps both until its rows are gone, so a read in progress is charged too. A
+  plan that finds no room beside the others' rows is read again alone.
+- **Log lines** (JSON on standard error; internal ids and counts only):
+  `routing_weights_starting` once, when the loader starts (the rule's digest,
+  the env, how many conversations are listed and how many were found);
+  `routing_weights_listening` once per connect, after `LISTEN` succeeded
+  (application name, backend pid, channel, env, chains configured);
+  `routing_weights_load` once per read (connect or notice; chains asked, with
+  and without weights, installed, unchanged, refused, read again alone);
+  `routing_weights_session_ended` for each session that failed (`reason`:
+  `sqlstate_` and the server's code, `login_too_wide`, `connection` or
+  `cache_budget`; how many in a row; the seconds until the next try); and
+  `routing_weights_no_stored_weights` for each configured chain a read found
+  no row for (zid, math label, rule digest, chain key), so a chain whose key
+  never matches a stored row is visible.
 
-Tests: `cargo test -p polis-api routing_plan` (the lock, the reservation,
-the budget, the digest, the lock hold, shutdown) and
-`cargo test -p polis-api --test routing_plan_cache_allocation`, which compiles
-the module on its own under a counting allocator: nothing is allocated or
-freed between taking and releasing the lock on any lookup outcome, and the
-wrapper's charge covers what it holds.
-
-## Comment routing plans: the source loader (dormant)
-
-`src/routing_plan/load.rs` reads one conversation's stored math result and
-turns it into a plan in the cache above. Nothing calls it: no route, no
-startup step, no thread is started and no connection is opened, and no
-setting is read.
-
-- **One statement.** `SOURCE_STATEMENT` reads, from the conversation's
-  current `math_main` row, the `math_env`, `math_tick` and
-  `last_vote_timestamp` columns, the database's `now()`, and a projection of
-  the stored result: its own values under `group-votes`,
-  `pca.comment-extremity`, `tids`, `meta-tids`, `comment-priorities`,
-  `group-clusters` and `base-clusters`, nothing derived. One statement is one
-  snapshot, so the row's identity and its content cannot come from two math
-  updates. The projection's length is checked in the statement: past the
-  loader's bound only the length is sent. Every value is cast to `json` and
-  every column is named, so the statement is the same on a `jsonb` column and
-  on a `json` one, in any column order. Read only; it reads no vote (the
-  group counts are the math engine's).
-- **Reserve before each step, on one reservation.** A build first reserves
-  only its receive buffer (the rule's byte bound) before anything is read;
-  the connection's own charge covers the largest byte bound of any rule.
-  The fence is read after that; an unfenced conversation is read from the
-  primary, never a replica. Then, on that same reservation, grown or cut
-  down in place and never released and taken again (so a build that began
-  before a fence was forgotten is still refused at publication): cut down to
-  the bytes received; an allocation-free measuring pass; grown by the
-  measured parse charge, and the parse; the plan's key taken and the buffer
-  dropped; resized to what the projection holds and the frames stage, and
-  the frames; the projection dropped; resized to the build stage from the
-  frames' real counts, and the build; cut down to the plan's charge, its
-  slot and its fence; published. A refused grow (after reclaiming and
-  evicting one plan, once) drops what is held, releases the reservation and
-  records the failure before any content key, so the conversation backs off
-  and is not read again at once. A full fence table: evict one plan, publish
-  once more. Each rule's byte bound is 8 MiB, an eighth of one
-  conversation's share of the default budget (64 MiB), so the read holds at
-  most the buffer and the connection's charge (about a quarter of a share)
-  before measuring. At the constructed 40,000-comment witness (7.5 MB, five
-  groups) the largest stage is the floor's build stage, about 38.9 MB; the
-  stored weights' is the parse, about 15.3 MB. A longer projection is
-  `Oversized` (only its length is read) and keeps today's draw, as does a
-  source whose own stage does not fit.
-- **Its own thread and its own connection.** The loader runs on one OS
-  thread of its own and holds at most one connection, opened by its own
-  connector, read only, with a 5 s statement timeout and bounded setup and
-  I/O; it shares no pool with votes, comments or the next comment. A failure
-  drops the connection and is remembered by the cache's negative cache, so
-  a load is never retried in a loop.
-- **Closed outcomes.** Every load ends in one `Outcome`; none carries a
-  comment id, a participant, comment text or a vote.
-
-The database tests (`--features db-tests`) build their own `math_main` in a
-schema of their own in both shapes, `jsonb` in the migrations' column order
-and `json` in an older one.
+Tests: `cargo test -p polis-api routing_weights` (no database), and with
+`--features db-tests` and `POLIS_API_TEST_DATABASE_URL` the loader against a
+database built by the release migrations, reading as a `polis_routing_reader`
+login. `stored_plan_loaded_draws_as_built` draws from committed stored plans
+(`polis-routing-draw/tests/fixtures/stored-draws-1.json`), which the rule side
+writes and checks. polis-api depends on the draw crate alone: `ci/local/polis-api.sh`
+and `tests/no_rule_evaluation_crate.rs` refuse a build that reaches
+`polis-routing-equation` or `polis-routing-plan`, and the script refuses a
+polis-api source that calls the draw crate's hidden constructors (its README,
+"The hidden items").

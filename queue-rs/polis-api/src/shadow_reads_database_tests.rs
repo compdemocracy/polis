@@ -275,6 +275,238 @@ fn a_copys_line_reports_the_answer_as_classes_and_counts() {
     drop(app);
 }
 
+/// Node reads no cookie, so a request that carries the analytics cookies a
+/// browser sends with every request is answered exactly as the same request
+/// without them: served live by the read, with the same status, headers and
+/// bytes, and a copy's line says the same of it. Nothing is written.
+#[test]
+fn an_analytics_cookie_is_answered_as_without_it() {
+    const ANALYTICS: &str =
+        "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+    let fixture = Fixture::new("analytics_cookie");
+    let before = fixture.digest();
+    let app = Arc::new(lanes_app(fixture.connector(), &Route::ALL, 1000, None));
+    let rt = runtime();
+    rt.block_on(async {
+        let base = format!("conversation_id={CODE}");
+        let live = |route: Route, query: String, cookie: bool| {
+            let app = app.clone();
+            async move {
+                let mut req = copy(route, Some(&query), &[], "");
+                let mut headers = vec![("host", "localhost"), ("x-forwarded-proto", "https")];
+                if cookie {
+                    headers.push(("cookie", ANALYTICS));
+                }
+                req.headers = Headers::from_raw(headers);
+                route::handle(app, req).await
+            }
+        };
+        // Answers with no draw in them: the same bytes every time.
+        for (route, query) in [
+            (Route::Votes, format!("{base}&pid={ONE}")),
+            (Route::Votes, format!("{base}&pid={NOBODY}")),
+            (Route::Comments, base.clone()),
+            (Route::Comments, format!("{base}&tids=3")),
+            (Route::Comments, format!("{base}&limit=2")),
+            (Route::NextComment, format!("{base}&initial_tid=2")),
+            (Route::NextComment, format!("{base}&without=0,1,2,3,4")),
+        ] {
+            let case = format!("{} {query}", route.name());
+            let bare = live(route, query.clone(), false).await;
+            let with = live(route, query, true).await;
+            assert_eq!(bare.status, 200, "{case}");
+            assert_eq!(with.status, bare.status, "{case}");
+            assert_eq!(with.headers, bare.headers, "{case}");
+            assert_eq!(with.close, bare.close, "{case}");
+            let (crate::http::Body::Fixed(with), crate::http::Body::Fixed(bare)) =
+                (with.body, bare.body)
+            else {
+                panic!("a fixed body expected: {case}")
+            };
+            assert_eq!(with, bare, "{case}");
+        }
+        // A copy's line, with and without them, a drawn next comment among
+        // them.
+        let votes = shadow::Lane::new(1000);
+        for (route, query) in [
+            (Route::Votes, format!("{base}&pid={ONE}")),
+            (Route::Comments, base.clone()),
+            (Route::NextComment, base.clone()),
+        ] {
+            let mut lines = vec![];
+            for extra in [&[][..], &[("cookie", ANALYTICS)][..]] {
+                let id = request_id();
+                let req = copy(route, Some(&query), extra, &id);
+                assert_eq!(accept_copy(&app, &votes, req).await, 204);
+                let line = observation(&id).await;
+                lines.push(
+                    [
+                        "outcome",
+                        "status",
+                        "reason",
+                        "zid",
+                        "rows",
+                        "selected",
+                        "remaining",
+                        "total",
+                        "weights_tick",
+                    ]
+                    .map(|key| line[key].clone()),
+                );
+            }
+            assert_eq!(lines[0], lines[1], "{}", route.name());
+            assert_eq!(lines[0][0], "would_serve", "{}", route.name());
+        }
+    });
+    assert_eq!(fixture.digest(), before, "a read changed a row");
+    drop(rt);
+    drop(app);
+}
+
+/// The legacy participation client's request as its browser sends it: its
+/// form (`not_voted_by_pid` and `limit`), a participant token whose own
+/// number it names (or, before it has one, the anonymous number and no
+/// token), and the analytics cookies. Each is answered exactly as the same
+/// request without the cookies: live with the same status, headers and bytes
+/// where nothing is drawn, a drawn one served to the token's participant,
+/// and a copy's line the same both ways. Nothing is written.
+#[test]
+fn the_legacy_clients_request_with_a_token_and_analytics_cookies_is_answered_as_without_them() {
+    use crate::next_comment::ANONYMOUS_PARTICIPANT_ID;
+    const ANALYTICS: &str =
+        "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+    const UID: i64 = 41;
+    let fixture = Fixture::new("legacy_cookie");
+    {
+        // ONE is a participant of the fixture conversation, as its token says.
+        let mut c = fixture.config.connect(postgres::NoTls).unwrap();
+        c.batch_execute(&format!(
+            "ALTER TABLE conversations ADD COLUMN treevite_enabled boolean;
+             CREATE TABLE participants(zid integer,pid integer,uid integer);
+             INSERT INTO participants(zid,pid,uid) VALUES({ZID},{ONE},{UID});"
+        ))
+        .unwrap();
+    }
+    let before = fixture.digest();
+    let keys = signing();
+    let token = bearer(
+        &keys,
+        &json!({"uid":UID,"pid":ONE,"conversation_id":CODE,"sub":format!("anon:{UID}"),
+            "iss":"fixture","aud":"fixture","iat":1600000000_u64,"exp":4100000000_u64,
+            "anonymous_participant":true}),
+    );
+    let app = Arc::new(lanes_app(
+        fixture.connector(),
+        &Route::ALL,
+        1000,
+        Some(&keys.public),
+    ));
+    let rt = runtime();
+    rt.block_on(async {
+        let member = format!("conversation_id={CODE}&not_voted_by_pid={ONE}&limit=1");
+        let anonymous =
+            format!("conversation_id={CODE}&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1");
+        let live = |query: String, token: Option<String>, cookie: bool| {
+            let app = app.clone();
+            async move {
+                let mut req = copy(Route::NextComment, Some(&query), &[], "");
+                let mut headers = vec![
+                    ("host", "localhost".to_owned()),
+                    ("x-forwarded-proto", "https".to_owned()),
+                    ("cache-control", "max-age=0".to_owned()),
+                ];
+                if let Some(token) = token {
+                    headers.push(("authorization", token));
+                }
+                if cookie {
+                    headers.push(("cookie", ANALYTICS.to_owned()));
+                }
+                req.headers = Headers::from_raw(headers.iter().map(|(k, v)| (*k, v.as_str())));
+                route::handle(app, req).await
+            }
+        };
+        // Nothing drawn: an eligible initial comment, and every unvoted
+        // comment left out (jQuery's `without[]`), so the same bytes each time.
+        for (query, token) in [
+            (format!("{member}&initial_tid=2"), Some(token.clone())),
+            (
+                format!("{member}&without%5B%5D=1&without%5B%5D=2&without%5B%5D=3&without%5B%5D=4"),
+                Some(token.clone()),
+            ),
+            (format!("{anonymous}&initial_tid=2"), None),
+        ] {
+            let case = format!("{query} token={}", token.is_some());
+            let bare = live(query.clone(), token.clone(), false).await;
+            let with = live(query, token, true).await;
+            assert_eq!(bare.status, 200, "{case}");
+            assert_eq!(with.status, bare.status, "{case}");
+            assert_eq!(with.headers, bare.headers, "{case}");
+            assert_eq!(with.close, bare.close, "{case}");
+            let (crate::http::Body::Fixed(with), crate::http::Body::Fixed(bare)) =
+                (with.body, bare.body)
+            else {
+                panic!("a fixed body expected: {case}")
+            };
+            assert_eq!(with, bare, "{case}");
+        }
+        // The plain form, drawn: served to the token's own participant with
+        // the cookies too. A loaded machine can run a read past its 75 ms
+        // deadline, so up to five are sent and one must be served.
+        let mut served = None;
+        for _ in 0..5 {
+            let out = live(member.clone(), Some(token.clone()), true).await;
+            if out.status == 200 {
+                served = Some(out);
+                break;
+            }
+        }
+        let served = served.expect("the legacy request with its cookies was never served");
+        let crate::http::Body::Fixed(body) = served.body else {
+            panic!("a fixed body expected")
+        };
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["currentPid"], ONE, "{body}");
+        assert!(body["tid"].is_number(), "{body}");
+        // A copy's line, with and without the cookies, for the member's and
+        // the anonymous form.
+        let votes = shadow::Lane::new(1000);
+        for (query, token) in [(member.clone(), Some(token.clone())), (anonymous, None)] {
+            let mut lines = vec![];
+            for cookie in [false, true] {
+                let mut extra = vec![("cache-control", "max-age=0")];
+                if let Some(token) = &token {
+                    extra.push(("authorization", token.as_str()));
+                }
+                if cookie {
+                    extra.push(("cookie", ANALYTICS));
+                }
+                let id = request_id();
+                let req = copy(Route::NextComment, Some(&query), &extra, &id);
+                assert_eq!(accept_copy(&app, &votes, req).await, 204);
+                let line = observation(&id).await;
+                lines.push(
+                    [
+                        "outcome",
+                        "status",
+                        "reason",
+                        "zid",
+                        "selected",
+                        "remaining",
+                        "total",
+                        "weights_tick",
+                    ]
+                    .map(|key| line[key].clone()),
+                );
+            }
+            assert_eq!(lines[0], lines[1], "{query}");
+            assert_eq!(lines[0][0], "would_serve", "{query}");
+        }
+    });
+    assert_eq!(fixture.digest(), before, "a read changed a row");
+    drop(rt);
+    drop(app);
+}
+
 /// Every session a lane holds is read-only: each pool of each lane refuses a
 /// write, and so does the pool the handler reads from, which is the same one.
 #[test]

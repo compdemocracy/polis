@@ -8,7 +8,7 @@ This document provides a comprehensive guide on how to set up, run, and test the
 2. [Package Installation](#package-installation)
 3. [Running Tests](#running-tests)
 4. [Using the System](#using-the-system)
-5. [Working with Notebooks](#working-with-notebooks)
+5. Working with Notebooks: the analysis notebooks moved to [compdemocracy/analysis](https://github.com/compdemocracy/analysis/tree/master/polis-delphi-notebooks-moved-2026-12-02) on 2026-12-02
 6. [Command-line Interface](#command-line-interface)
 7. [Troubleshooting](#troubleshooting)
 

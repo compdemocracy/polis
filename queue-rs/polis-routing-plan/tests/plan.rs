@@ -10,8 +10,8 @@ mod support;
 
 use polis_routing_equation::{
     Candidates, CommentId, DrawRefusal, HistoricalCountFrame, HistoricalParams, MetaComments,
-    MetaPolicy, ParamSet, RuleId, SourceId, StoredWeights, Unit, historical_1, stored_weights_1,
-    symmetric_gic_2, symmetric_gic_floor_2, uniform_1,
+    MetaPolicy, ParamSet, RuleId, SourceId, StoredWeights, StoredWeightsFrom, Unit, historical_1,
+    stored_weights_1, symmetric_gic_2, symmetric_gic_floor_2, uniform_1,
 };
 use polis_routing_equation::{Counts, Extremity, ExtremityFrame};
 use polis_routing_plan::{

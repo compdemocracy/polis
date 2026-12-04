@@ -1207,6 +1207,10 @@ async fn main_role_hands_back_without_writer() {
 mod compare_db;
 
 #[cfg(feature = "db-tests")]
+#[path = "post_votes_stored_scores_db_tests.rs"]
+mod stored_scores_db;
+
+#[cfg(feature = "db-tests")]
 mod database_tests {
     use super::*;
     use postgres::error::SqlState;
