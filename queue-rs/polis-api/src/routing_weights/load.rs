@@ -50,9 +50,9 @@
 //!   plan read is then held on a reservation of its own charge. A plan that
 //!   found no room beside the others' rows is read again alone once they are
 //!   gone.
-//! - **One log line per connect, per read, and per configured chain with no
-//!   stored weights**, as JSON on standard error: internal ids and counts,
-//!   never a participant, a comment or a weight.
+//! - **One log line per connect, per failed session, per read, and per
+//!   configured chain with no stored weights**, as JSON on standard error:
+//!   internal ids and counts, never a participant, a comment or a weight.
 //!
 //! What it never does: read `math_main` or any math result, parse a
 //! projection, compute or build a plan, read a vote, keep a clock that
@@ -233,7 +233,7 @@ pub(crate) struct Stats {
 /// Where the loader's log lines go: standard error in production.
 pub(crate) type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
-fn to_stderr(line: &str) {
+pub(crate) fn to_stderr(line: &str) {
     eprintln!("{line}");
 }
 
@@ -257,13 +257,20 @@ impl Hooks for NoHooks {}
 #[derive(Debug)]
 pub(crate) enum Ended {
     Stopped,
-    Database,
+    /// With a word for what failed, for the log line: never the server's or
+    /// the driver's text, which can quote the connection's settings.
+    Database(String),
     Poisoned,
 }
 
 impl From<postgres::Error> for Ended {
-    fn from(_: postgres::Error) -> Self {
-        Ended::Database
+    fn from(e: postgres::Error) -> Self {
+        // A refused login and a refused statement carry the server's code;
+        // anything else is the connection itself.
+        Ended::Database(match e.code() {
+            Some(code) => format!("sqlstate_{}", code.code()),
+            None => "connection".into(),
+        })
     }
 }
 
@@ -287,7 +294,7 @@ pub(crate) struct Loader {
 }
 
 /// The named backoff after a failed read, with this process's jitter.
-fn backoff(failures: u32) -> Duration {
+pub(crate) fn backoff(failures: u32) -> Duration {
     let jitter = u16::try_from(std::process::id() % 1000).unwrap_or(0);
     Duration::from_nanos(retry_delay_ns(failures, jitter))
 }
@@ -320,17 +327,15 @@ impl Loader {
     pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn with_hooks(mut self, hooks: Box<dyn Hooks>) -> Self {
         self.hooks = hooks;
         self
     }
-    #[cfg(test)]
     pub(crate) fn with_log(mut self, log: LogSink) -> Self {
         self.log = log;
         self
     }
-    #[cfg(test)]
     pub(crate) fn with_backoff(mut self, backoff: fn(u32) -> Duration) -> Self {
         self.backoff = backoff;
         self
@@ -338,16 +343,25 @@ impl Loader {
 
     /// Runs sessions until stopped: each failure waits the backoff (in
     /// slices, so a stop is seen), and a session that read successfully
-    /// resets the count.
+    /// resets the count. Each failure is one line.
     pub(crate) fn run(mut self) {
         let mut failures = 0u32;
         while !self.stop.load(Ordering::Relaxed) {
             match self.session(&mut failures) {
                 Ended::Stopped | Ended::Poisoned => return,
-                Ended::Database => {
+                Ended::Database(reason) => {
                     self.stats.failures.fetch_add(1, Ordering::Relaxed);
                     failures = failures.saturating_add(1);
-                    let until = Instant::now() + (self.backoff)(failures);
+                    let wait = (self.backoff)(failures);
+                    self.log(serde_json::json!({
+                        "event": "routing_weights_session_ended",
+                        "application_name": APPLICATION_NAME,
+                        "env": self.env,
+                        "reason": reason,
+                        "failures": failures,
+                        "retry_seconds": wait.as_secs(),
+                    }));
+                    let until = Instant::now() + wait;
                     while Instant::now() < until && !self.stop.load(Ordering::Relaxed) {
                         std::thread::sleep(WAIT_SLICE.min(until - Instant::now()));
                     }
@@ -359,11 +373,17 @@ impl Loader {
     fn session(&mut self, failures: &mut u32) -> Ended {
         let cache = Arc::clone(&self.cache);
         let Ok(Some(_charge)) = cache.reserve(CONNECTION_FIXED) else {
-            return Ended::Database;
+            return Ended::Database("cache_budget".into());
         };
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let Ok(mut client) = self.connector.connect_bounded(deadline, IO_TIMEOUT) else {
-            return Ended::Database;
+        let mut client = match self.connector.connect_bounded(deadline, IO_TIMEOUT) {
+            Ok(client) => client,
+            Err(e) => {
+                return match e.downcast::<postgres::Error>() {
+                    Ok(e) => e.into(),
+                    Err(_) => Ended::Database("connection".into()),
+                };
+            }
         };
         match self.serve(&mut client, failures) {
             Ok(()) => Ended::Stopped,
@@ -395,7 +415,7 @@ impl Loader {
                 "backend_pid": backend,
                 "can_select": relation,
             }));
-            return Err(Ended::Database);
+            return Err(Ended::Database("login_too_wide".into()));
         }
         // LISTEN first, then read: nothing that lands between is missed.
         client.batch_execute(&format!("LISTEN {NOTIFY_CHANNEL}"))?;
@@ -456,7 +476,7 @@ impl Loader {
                 }
             }
             if client.is_closed() {
-                return Err(Ended::Database);
+                return Err(Ended::Database("connection".into()));
             }
             for key in pending {
                 self.read(client, &[key], "notice")?;
@@ -638,7 +658,7 @@ fn row_key(row: &postgres::Row) -> Option<WeightsKey> {
     })
 }
 
-/// Starts the loader on its own named OS thread. Nothing calls this yet.
+/// Starts the loader on its own named OS thread (`super::start`).
 pub(crate) fn spawn(loader: Loader) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("polis-api-routing-weights-loader".into())

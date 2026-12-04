@@ -844,6 +844,9 @@ def test_no_other_service_names_a_math_worker_setting():
                 for shared in ("POLIS_MATH_QUEUE_DATABASE_URL", "POLIS_MATH_QUEUE_ENV"):
                     assert text.count(shared) == 1
                     text = text.replace(shared, "")
+            if name == "polis-api-shadow":  # reads the scores under the queue env they are stored under
+                assert text.count("POLIS_MATH_QUEUE_ENV") == 1
+                text = text.replace("POLIS_MATH_QUEUE_ENV", "")
             assert "POLIS_JOBS_MATH" not in text and "POLIS_MATH" not in text, name
 
 

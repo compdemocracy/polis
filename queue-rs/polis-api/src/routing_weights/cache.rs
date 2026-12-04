@@ -15,7 +15,7 @@
 
 use polis_routing_draw::cache::{
     HeldPlan, Installed, Lookup, MissReason, PlanCache, PlanHandle, Refused, Reservation,
-    StatedUpdate, WeightsKey,
+    WeightsKey,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -72,12 +72,6 @@ pub(crate) struct RoutingWeightsCache {
 pub(crate) struct Reserved<'a> {
     cache: &'a RoutingWeightsCache,
     reservation: Option<Reservation>,
-}
-
-impl Reserved<'_> {
-    pub(crate) fn bytes(&self) -> u64 {
-        self.reservation.as_ref().map_or(0, Reservation::bytes)
-    }
 }
 
 impl Drop for Reserved<'_> {
@@ -146,27 +140,6 @@ impl RoutingWeightsCache {
             cache: self,
             reservation: Some(r),
         }))
-    }
-
-    /// Moves `n` bytes of `from` into a reservation of their own.
-    pub(crate) fn split<'a>(
-        &'a self,
-        from: &mut Reserved<'a>,
-        n: u64,
-    ) -> Result<Option<Reserved<'a>>, Poisoned> {
-        let Some(r) = from.reservation.as_mut() else {
-            return Ok(None);
-        };
-        let part = self.locked()?.split(r, n);
-        Ok(part.map(|p| Reserved {
-            cache: self,
-            reservation: Some(p),
-        }))
-    }
-
-    /// The stated update held for `key`, if any.
-    pub(crate) fn held_update(&self, key: &WeightsKey) -> Result<Option<StatedUpdate>, Poisoned> {
-        Ok(self.locked()?.held_update(key).cloned())
     }
 
     /// Holds `plan`, charged from `reserved`. A full retired list is
