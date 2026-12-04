@@ -1953,6 +1953,115 @@ participant, comment id, vote, unit, weight or candidate list is written.
 `/health` gains `routingCompare` (the rule, the list's size, the digest and
 the counts) only when the key is set.
 
+#### Drawn again from stored scores (opt-in, with the list above)
+
+A comment scores job (the worker on the box that runs the math) stores every
+comment's score for a conversation, and the loader ("Comment routing plans",
+below) holds the newest stored scores in this process. With the loader on, a
+listed copy has a second draw, in the same task and with the same candidates
+and unit, from those scores, and its choice is compared with today's too. This
+is the whole path the scores take, seen end to end: the math engine's update
+read, the job, the stored bytes, the notice, the load and the draw. It serves
+no one.
+
+The settings, read only by the shadow role with the list above set:
+
+- `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`: the switch. The primary (a replica
+  cannot `LISTEN`), as a login that is a member of `polis_routing_reader` and
+  of nothing else, under the same transport settings as the other
+  connections. Its password is in the URL, as in the shadow's other database
+  URLs, or in the file `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` names,
+  which a container needs mounted. Unset or empty is off, and the line,
+  `/health` and the connections are as described above.
+- `POLIS_API_ROUTING_COMPARE_RULE`: the rule whose stored scores are drawn from:
+  its canonical text, as the scores worker's rule list has it, or its name
+  (`stored-weights/1`, `uniform/1`, `symmetric-gic-floor/2`) for the rule with
+  its default parameters. Unset: `stored-weights/1`.
+- `POLIS_API_ROUTING_WEIGHTS_ENV`: the queue env the scores are stored under,
+  the worker's `QUEUE_ENV`. Compose makes both from `POLIS_MATH_QUEUE_ENV`
+  (default `math-1`).
+- `POLIS_API_ROUTING_PLAN_CACHE_BYTES`: the most the loader holds. Compose gives
+  this service 64 MiB, which fits its memory limit; the program's own default
+  is 256 MiB.
+
+Compose gives them to `polis-api-shadow` alone and pins them empty on
+`polis-api` and `polis-api-shadow-reads`; the deploy hook refuses a composition
+that has one of them on another polis-api service.
+
+**What can go wrong stays here.** A wrong setting is one
+`routing_weights_not_started` line whose `reason` is a word for the setting and
+never its value (`compare_rule`, `queue_env`, `cache_bytes`,
+`cache_bytes_too_small`, `database_connection`,
+`no_listed_conversation_exists`, `loader_thread`). A refused login or a lost
+connection is a `routing_weights_session_ended` line and the loader's backoff.
+The process starts, and every copy is observed and compared as above, whatever
+happens to the loader.
+
+**The list is codes, the scores are by number.** The numbers are read once, at
+the start, in one statement on the read-back's connection, and again only after
+a failed read (`routing_weights_conversations_not_read`, then the backoff). A
+code's number never changes. So a copy adds no statement and no lookup: it uses
+the conversation number its own admission found.
+
+**What the line says.** Four keys, after the eight above, on every listed copy
+once the loader's settings could be read:
+
+- `routing_stored_rule`: which rule, as the SHA-256 of its canonical text (the
+  loader's lines call it `rule_sha256`).
+- `routing_stored`: `agrees`: the choice is today's. `differs_at_equal_update`:
+  it is not, though the scores are for the same math update as the weights
+  today's draw used. `differs_when_behind`, `differs_when_ahead`: it is not, and
+  the scores are for an earlier update, or a later one.
+  `differs_update_unknown`: it is not, and the updates cannot be compared
+  (today's draw read no stored math, or the loader has read that the
+  conversation's update numbers started again since the scores were made).
+  Otherwise the word for why nothing was drawn: `not_started`, `no_plan` (nothing stored or loaded yet),
+  `not_configured`, `lock_busy`, `lock_poisoned`, a refusal by name
+  (`needs_baseline` and the others of `Fallback`), `timed_out`, `task_failed`,
+  or the first comparison's own `no_selection`, `too_many_candidates` or
+  `shed`.
+- `routing_stored_behind`: how many math updates the scores are behind the
+  weights today's draw used, in a band: `0`, `1`, `2_9`, `10_99`, `ge_100`, or
+  `ahead`.
+- `routing_stored_p_band`: the chance the stored draw's own choice had, in
+  decades; not the chance those scores gave today's choice.
+
+For `stored-weights/1` the stored scores are the math engine's own weights, so
+at the same update the two choices must be the same: **one
+`differs_at_equal_update` for that rule is a defect** in what captured, stored,
+loaded or drew them, with the one exception below. For any other rule it is the
+rule choosing differently.
+
+`agrees` at `0` shows that the scores are right only where there was something
+to choose: with one candidate (`routing_candidates_band` `1`) any scores give
+today's choice, so count without those copies.
+
+**The exception: a false "equal".** Updates are compared by number. If a
+conversation's stored update counter goes down (a restart of the math engine
+does not do that), its numbers start again, and the scores held are still of the
+old ones. A copy at an update whose number is the held one's is then compared as
+equal though it is another update: `differs_at_equal_update`, or `agrees` at
+`0`. It lasts while today's update keeps that one number, and ends at the first of
+three things: the math engine's next update of the conversation (the scores are
+then called behind, by a count across the two numberings); its next result
+stored and loaded; the loader reconnecting after the scores worker has
+superseded the old chain. Nothing else tells the loader, so there is no limit in
+time: in a conversation where voting has stopped, with the worker off or its
+jobs refused, it does not end. `differs_at_equal_update` for one conversation
+whose `weights_tick` went down since its scores were loaded is this and not a
+defect.
+
+No participant, comment id, vote, unit, weight or candidate list is written.
+One 100 ms bound covers both draws, and the first draw's result stands if the
+second is slow or fails. `routingCompare` gains `storedScores`: the digest, the
+loader's counts, and how many draws agreed and differed, at the same update and
+otherwise.
+
+Tests: `stored_scores` in this crate; one of them starts the shadow role itself,
+in a process with a deployment's settings. The committed bytes
+(`polis-routing-draw/tests/fixtures/stored-scores-1.json`) are written and
+checked by the scores side, from the priorities beside them.
+
 ### Identity, observed on a copy of a vote (opt-in)
 
 `POLIS_API_POST_VOTES_IDENTITY=observe` adds identity observation to the vote
@@ -2423,7 +2532,9 @@ The dormant plan cache and source loader that were under `src/routing_plan/`
 (and their two tests) left polis-api when the draw moved into its own crate,
 `polis-routing-draw`. Their replacement, `src/routing_weights/`, only loads
 and holds weights a routing-weights job stored, and draws from them; it
-computes nothing and reads no math result. Dormant: nothing calls it yet.
+computes nothing and reads no math result. Its one caller is the vote shadow's
+comparison ("Drawn again from stored scores", above), which serves no one; a
+process that serves participants never starts the loader.
 
 - **Its own connection.** `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` (a login
   granted only `polis_routing_reader`, which reads the view
@@ -2468,10 +2579,15 @@ computes nothing and reads no math result. Dormant: nothing calls it yet.
   keeps both until its rows are gone, so a read in progress is charged too. A
   plan that finds no room beside the others' rows is read again alone.
 - **Log lines** (JSON on standard error; internal ids and counts only):
+  `routing_weights_starting` once, when the loader starts (the rule's digest,
+  the env, how many conversations are listed and how many were found);
   `routing_weights_listening` once per connect, after `LISTEN` succeeded
   (application name, backend pid, channel, env, chains configured);
   `routing_weights_load` once per read (connect or notice; chains asked, with
-  and without weights, installed, unchanged, refused, read again alone); and
+  and without weights, installed, unchanged, refused, read again alone);
+  `routing_weights_session_ended` for each session that failed (`reason`:
+  `sqlstate_` and the server's code, `login_too_wide`, `connection` or
+  `cache_budget`; how many in a row; the seconds until the next try); and
   `routing_weights_no_stored_weights` for each configured chain a read found
   no row for (zid, math label, rule digest, chain key), so a chain whose key
   never matches a stored row is visible.

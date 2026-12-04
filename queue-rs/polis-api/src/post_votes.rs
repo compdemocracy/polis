@@ -1011,6 +1011,9 @@ pub(super) struct Selection {
     pub(super) compare: bool,
     /// The weights the draw used, when `compare` asked for them.
     pub(super) weights: Option<observe::compare::DrawWeights>,
+    /// The conversation, for the stored scores the comparison may draw from;
+    /// 0, which is no conversation, until the shadow sets it.
+    pub(super) zid: i32,
 }
 
 impl Selection {

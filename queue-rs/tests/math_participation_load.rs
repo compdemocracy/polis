@@ -73,7 +73,24 @@
 //!   step's wall time and its peak heap (a counting allocator in this test
 //!   binary); the process's peak resident size.
 //!
-//! The loaded test is ignored by default (the fast test runs in
+//! `series` is the loaded test's body. polis-math-routing's
+//! tests/participation_load.rs includes this file and runs the same series with
+//! the comment scores program running through each loaded window beside the
+//! math worker (`Beside`); this package cannot, because that crate depends on
+//! it.
+//!
+//! `participation_is_answered_while_the_worker_starts_on_a_small_database` is
+//! the same question in production's shape: the database's container has two
+//! CPUs, the document column is `json`, 51 conversations are listed, the
+//! largest (and its document of about 9 MB) among them, and the worker's own
+//! loop (`math::drive`, with its default pace and interval) starts on all of
+//! them at once inside the measured window, which lasts until every update's
+//! three jobs are stored. Beside the latency it holds the share of the
+//! database's CPU the worker took: the container's CPU time per second of the
+//! loaded window less that of the control, at most `MAX_SHARE`. The other
+//! documents are made up; the votes are the same export's.
+//!
+//! The loaded tests are ignored by default (the fast test runs in
 //! ci/local/queue-rs.sh). Run it by hand, on a quiet box:
 //!
 //! 1. The export, pinned, into one folder:
@@ -88,6 +105,9 @@
 //!    POLIS_MATH_LOAD_EXPORT=<the folder> POLIS_MATH_LOAD_SECONDS=120 cargo test --locked --release
 //!    --features jobs-integration --test math_participation_load -- --ignored --nocapture --test-threads 1`.
 //!
+//! For the small database, add `--cpus 2` to the `docker run` (the test reads
+//! the container's own limit and refuses any other) and name that test.
+//!
 //! POLIS_MATH_LOAD_SECONDS is each of the four windows (default 60); a run
 //! adds about 40 s of loading, the cold update and warm-ups, and needs about
 //! 6 GiB of memory (the loader's).
@@ -101,7 +121,10 @@ use polis_pca_kmeans::{Pid, Tid, VoteChoice};
 use polis_queue_adapter::{
     jobs::{
         config::{self, Load},
-        math::{self, MathKind, Outcome, Pass, Steps, due::MathSettings},
+        math::{
+            self, Built, MathKind, Outcome, Pass, Program, Steps, Stop, admission,
+            due::{self, MathSettings},
+        },
     },
     math::{
         capture::{self, CAPTURE_SQL, CaptureError, CaptureLimits, DEFAULT_PROJECTION_LIMIT},
@@ -265,18 +288,23 @@ struct Shape {
     readers: usize,
     /// One request per `PERIOD` per connection, or closed loop.
     paced: bool,
+    /// The math tick whose weights the next-comment requests hold already, or
+    /// -2: every request reads them.
+    known_tick: i64,
 }
 const PACED: Shape = Shape {
     name: "paced",
     voters: VOTERS,
     readers: READERS,
     paced: true,
+    known_tick: -2,
 };
 const SURGE: Shape = Shape {
     name: "surge",
     voters: SURGE_VOTERS,
     readers: SURGE_READERS,
     paced: false,
+    known_tick: -2,
 };
 
 /// The public export, pinned: the openData commit and each file's sha256.
@@ -300,6 +328,10 @@ const LABEL: &str = "prod";
 /// A second label, for the capture-size document only: the due query reads
 /// LABEL, so this row never starts a chain.
 const SIZE_LABEL: &str = "capture-size";
+/// A third label, for a second program: the Python-sized document, whose
+/// updates only that program follows, so that what the math worker and the
+/// next-comment reads are given is the same with it and without it.
+const BESIDE_LABEL: &str = "beside";
 const ZID: i32 = 1;
 const CODE: &str = "loadconv";
 const LOGIN: &str = "polis_math_load_test";
@@ -308,7 +340,32 @@ const TEMPLATE: &str = "math_load_release";
 /// apart in the export's time order.
 const EPOCH_MS: i64 = 1_700_000_000_000;
 
-fn report(line: impl AsRef<str>) {
+/// Where a second program runs: the throwaway database, as its superuser and
+/// as the workers' login, and the queue env, math label and conversation it is
+/// given.
+#[allow(dead_code)] // read only by the crate that has a second program
+pub struct Site {
+    pub superuser: String,
+    pub login: String,
+    pub env: &'static str,
+    pub label: &'static str,
+    pub zid: i32,
+}
+
+/// A second program, run through each loaded window beside the math worker: it
+/// is given the site and the phase's name, returns when the flag goes false,
+/// and says what went wrong.
+pub type Beside = dyn Fn(&Site, &str, &AtomicBool) -> Vec<String> + Sync;
+
+/// Ends the second program's window, also when the window panics.
+struct Through<'a>(&'a AtomicBool);
+impl Drop for Through<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn report(line: impl AsRef<str>) {
     println!("math participation load: {}", line.as_ref());
 }
 
@@ -358,8 +415,13 @@ fn url_for(db: &str, user: &str) -> String {
     format!("postgresql://{user}@{host}/{db}")
 }
 
-fn root() -> PathBuf {
+/// The repository's migrations, from whichever package is being tested.
+fn migrations() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|dir| dir.join("server/postgres/migrations"))
+        .find(|dir| dir.is_dir())
+        .expect("the repository's server/postgres/migrations")
 }
 
 struct Db {
@@ -377,7 +439,7 @@ impl Db {
             .batch_execute(&format!("CREATE DATABASE {TEMPLATE}"))
             .unwrap();
         let dsn = url_for(TEMPLATE, "postgres");
-        let release = polis_migrate::load(&root().join("../server/postgres/migrations")).unwrap();
+        let release = polis_migrate::load(&migrations()).unwrap();
         let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
         polis_migrate::apply(&mut runner, &release).unwrap();
         drop(runner);
@@ -414,6 +476,13 @@ impl Db {
     }
 
     fn worker(&self) -> math::Worker {
+        let cfg = self.config(Some("1"));
+        math::start(&cfg, Steps::built()).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// The worker's configuration, its wait between polls the one given or
+    /// the program's own.
+    fn config(&self, poll: Option<&str>) -> config::Config {
         let m: HashMap<String, String> = [
             ("POLIS_JOBS_ENABLED", "1".to_owned()),
             ("QUEUE_DATABASE_URL", self.url(LOGIN)),
@@ -427,16 +496,15 @@ impl Db {
             ),
             ("POLIS_JOBS_LEASE_SECONDS", "120".to_owned()),
             ("POLIS_JOBS_HEARTBEAT_SECONDS", "5".to_owned()),
-            ("POLIS_JOBS_POLL_SECONDS", "1".to_owned()),
         ]
         .into_iter()
+        .chain(poll.map(|p| ("POLIS_JOBS_POLL_SECONDS", p.to_owned())))
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
-        let cfg = match config::load(|k| m.get(k).cloned()).unwrap() {
+        match config::load(|k| m.get(k).cloned()).unwrap() {
             Load::Ready(c) => *c,
             Load::Disabled => panic!("disabled"),
-        };
-        math::start(&cfg, Steps::built()).unwrap_or_else(|e| panic!("{e:?}"))
+        }
     }
 
     /// Python's update with the given tick and document, under a label.
@@ -600,6 +668,37 @@ struct Loaded {
     t: i64,
 }
 
+/// Votes of one conversation, each through the convention, in batches that
+/// never repeat a participant and comment; returns the statements it took.
+fn store_votes(su: &mut Client, zid: i32, votes: &[ExportVote]) -> usize {
+    let insert = "INSERT INTO votes(zid,pid,tid,vote,created)
+                  SELECT $1, p, t, v, c FROM unnest($2::int[], $3::int[], $4::smallint[], $5::bigint[]) AS x(p,t,v,c)";
+    let mut tx = su.transaction().unwrap();
+    let mut batch: (Vec<i32>, Vec<i32>, Vec<i16>, Vec<i64>) = Default::default();
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let mut statements = 1;
+    for v in votes {
+        if batch.0.len() == 10_000 || !seen.insert((v.pid.0, v.tid.0)) {
+            tx.execute(insert, &[&zid, &batch.0, &batch.1, &batch.2, &batch.3])
+                .unwrap();
+            statements += 1;
+            batch = Default::default();
+            seen.clear();
+            seen.insert((v.pid.0, v.tid.0));
+        }
+        batch.0.push(v.pid.0);
+        batch.1.push(v.tid.0);
+        batch
+            .2
+            .push(StorageConvention::CURRENT.encode(v.choice) as i16);
+        batch.3.push(v.created);
+    }
+    tx.execute(insert, &[&zid, &batch.0, &batch.1, &batch.2, &batch.3])
+        .unwrap();
+    tx.commit().unwrap();
+    statements
+}
+
 /// Users, participants and comments (their triggers off, as the vote path's
 /// own load tests stage them), then every vote through the convention, in
 /// batches that never repeat a participant and comment (the table's rule
@@ -649,31 +748,7 @@ fn load(db: &mut Db, export: &Export) -> Loaded {
              ALTER TABLE comments ENABLE TRIGGER USER;",
         )
         .unwrap();
-    let insert = "INSERT INTO votes(zid,pid,tid,vote,created)
-                  SELECT $1, p, t, v, c FROM unnest($2::int[], $3::int[], $4::smallint[], $5::bigint[]) AS x(p,t,v,c)";
-    let mut tx = db.su.transaction().unwrap();
-    let mut batch: (Vec<i32>, Vec<i32>, Vec<i16>, Vec<i64>) = Default::default();
-    let mut seen: HashSet<(i32, i32)> = HashSet::new();
-    let mut statements = 1;
-    for v in &export.votes {
-        if batch.0.len() == 10_000 || !seen.insert((v.pid.0, v.tid.0)) {
-            tx.execute(insert, &[&ZID, &batch.0, &batch.1, &batch.2, &batch.3])
-                .unwrap();
-            statements += 1;
-            batch = Default::default();
-            seen.clear();
-            seen.insert((v.pid.0, v.tid.0));
-        }
-        batch.0.push(v.pid.0);
-        batch.1.push(v.tid.0);
-        batch
-            .2
-            .push(StorageConvention::CURRENT.encode(v.choice) as i16);
-        batch.3.push(v.created);
-    }
-    tx.execute(insert, &[&ZID, &batch.0, &batch.1, &batch.2, &batch.3])
-        .unwrap();
-    tx.commit().unwrap();
+    let statements = store_votes(&mut db.su, ZID, &export.votes);
     db.su.batch_execute("VACUUM ANALYZE").unwrap();
     let rows: i64 = db
         .su
@@ -1183,7 +1258,15 @@ fn vote(
 
 /// One next comment for an existing participant, as the route reads it.
 /// `tids_sql` is `NEXT_TIDS` with the route's moderation constant in place.
-fn next(c: &mut Client, tids_sql: &str, pid: i32, rng: &mut Rng) -> Result<(), postgres::Error> {
+/// `known` is the math tick whose weights the request already holds (the
+/// route's cache), or -2 for none.
+fn next(
+    c: &mut Client,
+    tids_sql: &str,
+    pid: i32,
+    known: i64,
+    rng: &mut Rng,
+) -> Result<(), postgres::Error> {
     let zid: i32 = c.query_one(NEXT_ZID, &[&CODE])?.get(0);
     let strict = c
         .query_one(NEXT_STRICT, &[&zid])?
@@ -1199,7 +1282,7 @@ fn next(c: &mut Client, tids_sql: &str, pid: i32, rng: &mut Rng) -> Result<(), p
         &[
             (&zid, Type::INT4),
             (&LABEL, Type::TEXT),
-            (&-2i64, Type::INT8),
+            (&known, Type::INT8),
         ],
     )?;
     c.query_one(NEXT_COUNTS, &[&zid, &Some(pid)])?;
@@ -1268,7 +1351,7 @@ fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Par
                             Err(e) => Some(format!("refused: {e}")),
                         }
                     }
-                    Kind::Next => match next(&mut c, &tids_sql, pid, &mut rng) {
+                    Kind::Next => match next(&mut c, &tids_sql, pid, shape.known_tick, &mut rng) {
                         Ok(()) if started.elapsed() > NEXT_DEADLINE => Some("deadline".into()),
                         Ok(()) => None,
                         Err(e) => Some(format!("error: {e}")),
@@ -1610,6 +1693,12 @@ fn participation_statements_are_the_rust_routes_own() {
 #[test]
 #[ignore = "the loaded series: needs POLIS_MATH_LOAD_EXPORT (the pinned public export), PostgreSQL on disk and a quiet box; run by hand with --ignored (see the header)"]
 fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap() {
+    series(None);
+}
+
+/// The whole series: the data, the cold update, the measurements and the two
+/// phases, with a second program in the loaded windows if there is one.
+pub fn series(beside: Option<&Beside>) {
     let export_dir = std::env::var("POLIS_MATH_LOAD_EXPORT").expect(
         "POLIS_MATH_LOAD_EXPORT: the folder holding the public export's votes.csv and comments.csv",
     );
@@ -1668,6 +1757,9 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap(
     if cold_ok {
         let data = python_sized_document(&mut db, &loaded, &results);
         capture_size(&mut db, &data, loaded.t);
+        if beside.is_some() {
+            db.python_document(BESIDE_LABEL, 1, loaded.t, &data);
+        }
     } else {
         report("the cold update did not finish all three steps: no python-sized capture measured");
     }
@@ -1678,10 +1770,26 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap(
     let mut latency = vec![];
     let mut worker = vec![];
     let mut busy = vec![];
+    let site = Site {
+        superuser: db.url("postgres"),
+        login: db.url(LOGIN),
+        env: ENV,
+        label: BESIDE_LABEL,
+        zid: ZID,
+    };
     for (shape, seeds) in [(PACED, (0x5eed, 0xb05e)), (SURGE, (0x5e1f, 0xb10c))] {
         warm_up(&db, &loaded, shape);
         let control = control_window(&db, &loaded, shape, seeds.0, window);
-        let phase = loaded_window(&mut db, &mut w, &settings, &loaded, shape, seeds.1, window);
+        let running = AtomicBool::new(true);
+        let (phase, other) = thread::scope(|scope| {
+            let through = Through(&running);
+            let (site, running) = (&site, &running);
+            let second = beside.map(|run| scope.spawn(move || run(site, shape.name, running)));
+            let phase = loaded_window(&mut db, &mut w, &settings, &loaded, shape, seeds.1, window);
+            drop(through);
+            (phase, second.map(|s| s.join().unwrap()).unwrap_or_default())
+        });
+        worker.extend(other);
         latency.extend(compare(shape, &control, &phase.window));
         committed.extend(control.committed);
         committed.extend(phase.window.committed);
@@ -1730,4 +1838,313 @@ fn participation_is_answered_as_when_idle_while_the_math_worker_runs_at_its_cap(
         latency.is_empty(),
         "participation waited on the math worker: {latency:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The worker's start, on a database the size of production's.
+
+/// How many conversations are listed, the largest among them.
+const LISTED: i32 = 51;
+/// The comments of the made-up conversations' documents, largest first; the
+/// rest have `SMALL_COMMENTS`. The first is the export's own conversation.
+const LARGE_COMMENTS: [usize; 5] = [7_730, 7_700, 9_000, 5_500, 4_500];
+const SMALL_COMMENTS: usize = 400;
+/// The most of one CPU the worker may take on average: a quarter, and what the
+/// wall clock cannot see (the server's own work on the writes it causes).
+const MAX_SHARE: f64 = 0.30;
+/// The same for a worker with nothing due.
+const MAX_IDLE_SHARE: f64 = 0.01;
+
+/// The database container's CPU time so far, in seconds.
+fn cpu_seconds(su: &mut Client) -> f64 {
+    let text: String = su
+        .query_one("SELECT pg_read_file('/sys/fs/cgroup/cpu.stat')", &[])
+        .unwrap()
+        .get(0);
+    let usec = text
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))
+        .expect("the container's usage_usec");
+    usec.trim().parse::<f64>().unwrap() / 1e6
+}
+
+/// Python's document of a conversation with no PCA yet (a chain from it starts
+/// cold), with the other fields a document of `comments` comments has, so that
+/// it is as long as Python's: per comment a hundred base clusters' counts,
+/// four groups' votes, a priority.
+fn full_length_document(zid: i32, comments: usize, moderated_out: &[i32]) -> String {
+    let mut d = cold_document(1, moderated_out);
+    let counts = |t: usize, m: usize| (1..=100).map(|b| (t * b) % m).collect::<Vec<_>>();
+    let per_comment = |f: &dyn Fn(usize) -> Value| -> Map<String, Value> {
+        (0..comments).map(|t| (t.to_string(), f(t))).collect()
+    };
+    d["zid"] = json!(zid);
+    d["votes-base"] = json!(per_comment(
+        &|t| json!({"A": counts(t, 37), "D": counts(t, 11), "S": counts(t, 97)})
+    ));
+    d["comment-priorities"] = json!(per_comment(&|t| json!(0.123_456_789_012_345 + t as f64)));
+    d["group-votes"] = (0..4)
+        .map(|g| {
+            let votes = per_comment(&|t| json!({"A": t % 91, "D": t % 73, "S": t % 211}));
+            (g.to_string(), json!({"n-members": 500, "votes": votes}))
+        })
+        .collect::<Map<String, Value>>()
+        .into();
+    d.to_string()
+}
+
+/// How many of the listed conversations' jobs have stored a result, by kind.
+fn stored_results(su: &mut Client) -> BTreeMap<String, i64> {
+    su.query(
+        "SELECT c.kind, count(*) FROM math_job_results r JOIN math_job_chains c
+           ON c.env=r.env AND c.root_job_id=r.root_job_id WHERE r.env=$1 GROUP BY c.kind",
+        &[&ENV],
+    )
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+#[test]
+#[ignore = "production's shape: needs POLIS_MATH_LOAD_EXPORT (the pinned public export), PostgreSQL on disk in a container of two CPUs and a quiet box; run by hand with --ignored (see the header)"]
+fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
+    let export_dir = std::env::var("POLIS_MATH_LOAD_EXPORT").expect("POLIS_MATH_LOAD_EXPORT");
+    let window = Duration::from_secs(
+        std::env::var("POLIS_MATH_LOAD_SECONDS")
+            .ok()
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(60),
+    );
+    check_export(&export_dir);
+    let mut db = Db::new();
+    let limit: String = db
+        .su
+        .query_one("SELECT pg_read_file('/sys/fs/cgroup/cpu.max')", &[])
+        .unwrap()
+        .get(0);
+    // Two, as production's; a harder case can be asked for by name.
+    let cpus: f64 = std::env::var("POLIS_MATH_LOAD_CPUS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(2.0);
+    let has = match limit.split_whitespace().collect::<Vec<_>>()[..] {
+        [quota, period] => quota
+            .parse()
+            .ok()
+            .map(|q: f64| q / period.parse::<f64>().unwrap()),
+        _ => None,
+    };
+    assert_eq!(
+        has,
+        Some(cpus),
+        "the database's container must have {cpus} CPUs (docker run --cpus {cpus})"
+    );
+    db.su
+        .batch_execute("ALTER TABLE math_main ALTER COLUMN data TYPE json USING data::json")
+        .unwrap();
+    let export = read_export(&export_dir);
+    let loaded = load(&mut db, &export);
+    self_check(&mut db, &export);
+    db.su
+        .batch_execute(&format!(
+            "INSERT INTO conversations(zid,owner,topic)
+             SELECT g, (SELECT min(uid) FROM users), 'load fixture' FROM generate_series(2,{LISTED}) g"
+        ))
+        .unwrap();
+    let mut bytes = vec![];
+    for zid in ZID..=LISTED {
+        let n = (zid - ZID) as usize;
+        // The other conversations are the export's first votes: 60,000, then
+        // half as many, a third, and so on, at least 2,000.
+        let t = if zid == ZID {
+            loaded.t
+        } else {
+            let votes = &export.votes[..(60_000 / n).max(2_000)];
+            store_votes(&mut db.su, zid, votes);
+            votes.last().unwrap().created
+        };
+        let comments = LARGE_COMMENTS.get(n).copied().unwrap_or(SMALL_COMMENTS);
+        let moderated: &[i32] = if zid == ZID {
+            &loaded.moderated_out
+        } else {
+            &[]
+        };
+        let data = full_length_document(zid, comments, moderated);
+        bytes.push(data.len());
+        db.su
+            .execute(
+                "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
+                 VALUES($1,$2,$3::text::json,$4,1,1,$5)",
+                &[&zid, &LABEL, &data, &t, &(100 + i64::from(zid))],
+            )
+            .unwrap();
+    }
+    drop(export);
+    for upkeep in ["VACUUM ANALYZE", "CHECKPOINT"] {
+        db.su.batch_execute(upkeep).unwrap();
+    }
+    report(format!(
+        "small database: cpus={cpus}; column=json; listed={LISTED}; document_bytes_largest={:?}; smallest={}",
+        &bytes[..LARGE_COMMENTS.len()],
+        bytes.iter().min().unwrap()
+    ));
+    let settings = MathSettings {
+        env: ENV.into(),
+        math_env: LABEL.into(),
+        conversations: (ZID..=LISTED).collect(),
+        max_capture_bytes: DEFAULT_PROJECTION_LIMIT,
+    };
+
+    // What each read costs here, alone.
+    first_fetch(&db, loaded.t);
+    for zid in 1..=LARGE_COMMENTS.len() as i32 {
+        let (started, cpu) = (Instant::now(), cpu_seconds(&mut db.su));
+        let read = capture::read_capture(&mut db.login(), zid, LABEL, &CaptureLimits::default());
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let cpu = cpu_seconds(&mut db.su) - cpu;
+        report(format!(
+            "capture of a {} byte json document: ms={ms:.1}; database_cpu_ms={:.1}; {}",
+            bytes[zid as usize - 1],
+            cpu * 1000.0,
+            if read.is_ok() { "read" } else { "REFUSED" }
+        ));
+        assert!(read.is_ok(), "{read:?}");
+    }
+
+    // Participation alone, then while the worker starts on the whole list.
+    let shape = Shape {
+        name: "small database",
+        known_tick: 1,
+        ..PACED
+    };
+    warm_up(&db, &loaded, shape);
+    let before = cpu_seconds(&mut db.su);
+    let control = control_window(&db, &loaded, shape, 0x5eed, window);
+    let control_cpu = (cpu_seconds(&mut db.su) - before) / control.elapsed.as_secs_f64();
+
+    let cfg = db.config(None);
+    let ending = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (cfg, settings, ending) = (cfg.clone(), settings.clone(), ending.clone());
+        thread::spawn(move || {
+            let mut program = Built::with(Steps::built, Some(settings));
+            let mut w = math::start(&cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
+            let stop: Stop = Arc::new(move || ending.load(Ordering::Relaxed));
+            math::drive(&cfg, &mut w, &mut program, &stop)
+        })
+    };
+    report(format!(
+        "{} loaded: start; load_average={}; pace={}; poll_s={}",
+        shape.name,
+        load_average(),
+        cfg.math_pace,
+        cfg.poll.as_secs()
+    ));
+    let load = start_participation(&db, &loaded, shape, 0xb05e);
+    let started = Instant::now();
+    let first = cpu_seconds(&mut db.su);
+    let (mut last, mut at, mut steepest, mut admitted_s) = (first, Instant::now(), 0.0f64, None);
+    let all = 3 * i64::from(LISTED);
+    let mut stored = BTreeMap::new();
+    while stored.values().sum::<i64>() < all && started.elapsed() < Duration::from_secs(1_800) {
+        thread::sleep(Duration::from_secs(10));
+        let now = cpu_seconds(&mut db.su);
+        let share = (now - last) / at.elapsed().as_secs_f64() - control_cpu;
+        (last, at) = (now, Instant::now());
+        steepest = steepest.max(share);
+        stored = stored_results(&mut db.su);
+        let pca: i64 = db
+            .su
+            .query_one(
+                "SELECT count(*) FROM math_job_chains WHERE env=$1 AND kind='math_pca'",
+                &[&ENV],
+            )
+            .unwrap()
+            .get(0);
+        if pca >= i64::from(LISTED) && admitted_s.is_none() {
+            admitted_s = Some(started.elapsed().as_secs());
+        }
+        report(format!(
+            "{} at {} s: worker_share={share:.3}; pca_chains={pca}; results={stored:?}",
+            shape.name,
+            started.elapsed().as_secs()
+        ));
+    }
+    let elapsed = started.elapsed();
+    let loaded_cpu = (cpu_seconds(&mut db.su) - first) / elapsed.as_secs_f64();
+    let (samples, committed, overruns) = load.finish();
+    let busy = Window {
+        samples,
+        committed,
+        overruns,
+        elapsed,
+    };
+    let share = loaded_cpu - control_cpu;
+    report(format!(
+        "{} database CPUs busy: control={control_cpu:.3}; loaded={loaded_cpu:.3}; worker={share:.3} (at most {MAX_SHARE}); steepest_10_s={steepest:.3}; all_admitted_by_s={admitted_s:?}; first_pass_s={:.0}",
+        shape.name,
+        elapsed.as_secs_f64()
+    ));
+
+    // Nothing due: the worker running, participation gone.
+    thread::sleep(Duration::from_secs(35));
+    let idle = Instant::now();
+    let idle_before = cpu_seconds(&mut db.su);
+    thread::sleep(window.max(Duration::from_secs(60)));
+    let with_worker = (cpu_seconds(&mut db.su) - idle_before) / idle.elapsed().as_secs_f64();
+    ending.store(true, Ordering::Relaxed);
+    assert_eq!(worker.join().unwrap(), 0);
+    let idle = Instant::now();
+    let idle_before = cpu_seconds(&mut db.su);
+    thread::sleep(Duration::from_secs(30));
+    let without = (cpu_seconds(&mut db.su) - idle_before) / idle.elapsed().as_secs_f64();
+    let mut c = db.login();
+    for _ in 0..3 {
+        due::due(&mut c, &settings).unwrap();
+    }
+    let (started, before) = (Instant::now(), cpu_seconds(&mut db.su));
+    for _ in 0..100 {
+        assert!(due::due(&mut c, &settings).unwrap().due.is_empty());
+    }
+    report(format!(
+        "{} idle: worker={:.4} of one CPU (at most {MAX_IDLE_SHARE}); one due query over {LISTED} with stored chains: ms={:.2}; database_cpu_ms={:.2}",
+        shape.name,
+        with_worker - without,
+        started.elapsed().as_secs_f64() * 10.0,
+        (cpu_seconds(&mut db.su) - before) * 10.0
+    ));
+    let idle_share = with_worker - without;
+
+    let mut failures = compare(shape, &control, &busy);
+    assert_none_lost(&mut db, &control.committed);
+    assert_none_lost(&mut db, &busy.committed);
+    let refused: i64 = db
+        .su
+        .query_one(
+            "SELECT count(*) FROM math_job_chains WHERE refused_order_key IS NOT NULL OR state <> 'active'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    if refused > 0 || stored.values().sum::<i64>() != all {
+        failures.push(format!(
+            "{refused} chains refused or ended; results {stored:?}"
+        ));
+    }
+    if share > MAX_SHARE {
+        failures.push(format!(
+            "the worker took {share:.3} of a CPU of the database"
+        ));
+    }
+    if idle_share > MAX_IDLE_SHARE {
+        failures.push(format!(
+            "the idle worker took {idle_share:.4} of a CPU of the database"
+        ));
+    }
+    let again = admission::pass(&mut c, &settings).unwrap();
+    assert!(
+        again.acted.is_empty() && again.failed.is_empty(),
+        "{again:?}"
+    );
+    assert!(failures.is_empty(), "{failures:?}");
 }

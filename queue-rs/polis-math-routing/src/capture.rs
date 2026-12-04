@@ -1,8 +1,9 @@
 //! Routing's own capture: one read-only statement over one `math_main` row,
 //! giving the update's tick, T (`last_vote_timestamp`), `modified`, and the
 //! seven keys of the Python engine's document that the routing plan reads
-//! (`polis-routing-plan`, `Projection::parse`), each taken by name and cast
-//! to `json`, so the read is the same on a `json` or a `jsonb` column:
+//! (`polis-routing-plan`, `Projection::parse`), each taken by name from the
+//! document read once as `json`, so the read is the same on a `json` or a
+//! `jsonb` column:
 //! `group-votes`, `pca` holding only `comment-extremity`, `tids`,
 //! `meta-tids`, `comment-priorities`, `group-clusters`, and
 //! `base-clusters` holding only `id` and `members`.
@@ -53,31 +54,41 @@ pub const ROUTING_KEYS: [&str; 7] = [
 /// the projection fits. A `base-clusters` that is not an object, a
 /// `members` that is not a list, or a member entry that is not a list is
 /// passed on as stored, for the plan crate to refuse.
+///
+/// The document is read once: `json_to_record` takes it as its one argument,
+/// so it is fetched, decompressed and parsed one time. (Each
+/// `m.data -> 'key'` on a `json` column would fetch and parse the whole
+/// document again.) `OFFSET 0` keeps the planner from writing the projection
+/// into the outer select, where it would be built once for each of the three
+/// places that name it.
 pub const ROUTING_CAPTURE_SQL: &str = "\
 SELECT m.math_tick, m.last_vote_timestamp, m.modified, \
        octet_length(p.doc)::bigint AS doc_bytes, \
        CASE WHEN m.math_tick >= 0 AND octet_length(p.doc) <= $3::integer \
             THEN p.doc END AS doc \
 FROM public.math_main m \
-CROSS JOIN LATERAL (SELECT (m.data -> 'base-clusters')::json AS v) b \
 CROSS JOIN LATERAL (SELECT json_build_object( \
-    'group-votes', (m.data -> 'group-votes')::json, \
+    'group-votes', d.\"group-votes\", \
     'pca', json_build_object( \
-        'comment-extremity', (m.data -> 'pca' -> 'comment-extremity')::json), \
-    'tids', (m.data -> 'tids')::json, \
-    'meta-tids', (m.data -> 'meta-tids')::json, \
-    'comment-priorities', (m.data -> 'comment-priorities')::json, \
-    'group-clusters', (m.data -> 'group-clusters')::json, \
-    'base-clusters', CASE WHEN json_typeof(b.v) = 'object' THEN json_build_object( \
-        'id', b.v -> 'id', \
-        'members', CASE WHEN json_typeof(b.v -> 'members') = 'array' THEN ( \
+        'comment-extremity', d.\"pca\" -> 'comment-extremity'), \
+    'tids', d.\"tids\", \
+    'meta-tids', d.\"meta-tids\", \
+    'comment-priorities', d.\"comment-priorities\", \
+    'group-clusters', d.\"group-clusters\", \
+    'base-clusters', CASE WHEN json_typeof(d.\"base-clusters\") = 'object' THEN json_build_object( \
+        'id', d.\"base-clusters\" -> 'id', \
+        'members', CASE WHEN json_typeof(d.\"base-clusters\" -> 'members') = 'array' THEN ( \
             SELECT coalesce(json_agg(CASE WHEN json_typeof(e.v) = 'array' \
                 THEN array_to_json(array_fill(0, ARRAY[json_array_length(e.v)])) \
                 ELSE e.v END ORDER BY e.o), '[]'::json) \
-            FROM json_array_elements(b.v -> 'members') WITH ORDINALITY AS e(v, o)) \
-          ELSE b.v -> 'members' END) \
-      ELSE b.v END \
-  )::text AS doc) p \
+            FROM json_array_elements(d.\"base-clusters\" -> 'members') WITH ORDINALITY AS e(v, o)) \
+          ELSE d.\"base-clusters\" -> 'members' END) \
+      ELSE d.\"base-clusters\" END \
+  )::text AS doc \
+  FROM json_to_record(m.data::json) AS d( \
+    \"group-votes\" json, \"pca\" json, \"tids\" json, \"meta-tids\" json, \
+    \"comment-priorities\" json, \"group-clusters\" json, \"base-clusters\" json) \
+  OFFSET 0) p \
 WHERE m.zid = $1::integer AND m.math_env = $2::text";
 
 /// Why a routing capture is refused.
@@ -123,7 +134,11 @@ impl fmt::Display for CaptureError {
             Self::Shape { field, math_tick } => {
                 write!(f, "routing_capture_shape: {field}, math_tick {math_tick}")
             }
-            Self::Database(e) => write!(f, "routing_capture_database: {e}"),
+            Self::Database(e) => write!(
+                f,
+                "routing_capture_database: {}",
+                polis_queue_adapter::math::named(e)
+            ),
         }
     }
 }

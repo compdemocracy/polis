@@ -52,6 +52,16 @@ services:
       - POLIS_JOBS_MATH_ENV=${MATH_PYTHON_ENV:-${MATH_ENV:-dev}}
       - POLIS_JOBS_TRANSPORT=loopback
 
+  scores-worker:
+    # Off unless .env says POLIS_JOBS_ROUTING_WORKER=1 (docs/configuration.md,
+    # Comment Scores Worker). Its label and its way to the Postgres container
+    # are the math worker's, for the math worker's reasons.
+    network_mode: "service:postgres"
+    networks: !reset []
+    environment:
+      - POLIS_JOBS_ROUTING_MATH_ENV=${MATH_PYTHON_ENV:-${MATH_ENV:-dev}}
+      - POLIS_JOBS_TRANSPORT=loopback
+
   postgres:
     restart: no
     ports:

@@ -14,7 +14,8 @@ use polis_pca_kmeans::votes::{SEMANTIC_AGREE, StorageConvention};
 use polis_pca_kmeans::{Order, Tid, VoteChoice, fold};
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::capture::{
-    CaptureError, CaptureLimits, DEFAULT_PROJECTION_LIMIT, FIELDS, LEFT_OUT, read_capture,
+    CAPTURE_SQL, Capture, CaptureError, CaptureLimits, DEFAULT_PROJECTION_LIMIT, FIELDS, LEFT_OUT,
+    read_capture,
 };
 use polis_queue_adapter::math::votes::{ReadLimits, VotesError, VotesRead, read_votes_up_to};
 use postgres::{Client, NoTls};
@@ -555,4 +556,233 @@ fn readers_hold_no_transaction_and_write_nothing() {
         .unwrap()
         .get(0);
     assert_eq!(read_only, "off");
+}
+
+/// The statement as it was before it read the document once: each value by
+/// its own `->` on the column, which fetched and parsed a `json` document
+/// again each time. Kept here only to hold the one that replaced it to it.
+const FIRST_CAPTURE_SQL: &str = "\
+SELECT m.math_tick, m.last_vote_timestamp, m.caching_tick, m.modified, \
+       octet_length(p.doc)::bigint AS doc_bytes, \
+       CASE WHEN m.math_tick >= 0 AND octet_length(p.doc) <= $3::integer \
+            THEN p.doc END AS doc \
+FROM public.math_main m \
+CROSS JOIN LATERAL (SELECT json_build_object( \
+    'mod-out', (m.data -> 'mod-out')::json, \
+    'meta-tids', (m.data -> 'meta-tids')::json, \
+    'in-conv', (m.data -> 'in-conv')::json, \
+    'tids', (m.data -> 'tids')::json, \
+    'pca', json_build_object( \
+        'center', (m.data -> 'pca' -> 'center')::json, \
+        'comps', (m.data -> 'pca' -> 'comps')::json), \
+    'base-clusters', (m.data -> 'base-clusters')::json, \
+    'group-clusters', (m.data -> 'group-clusters')::json, \
+    'repness', (m.data -> 'repness')::json, \
+    'consensus', (m.data -> 'consensus')::json \
+  )::text AS doc) p \
+WHERE m.zid = $1::integer AND m.math_env = $2::text";
+
+/// Documents Python wrote: its writer's own row, and the whole stored
+/// documents of the two public conversations.
+fn recorded() -> Vec<(String, String)> {
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let fixture = repository.join("delphi/tests/poller/fixtures/math-main-priorities.json");
+    let row: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    let mut out = vec![(
+        "the Python writer's row".to_owned(),
+        row["math_main"].to_string(),
+    )];
+    for folder in std::fs::read_dir(repository.join("delphi/real_data")).unwrap() {
+        let folder = folder.unwrap().path();
+        if !folder.is_dir() {
+            continue;
+        }
+        for path in std::fs::read_dir(folder).unwrap() {
+            let path = path.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.ends_with("_math_blob.json") {
+                out.push((name, std::fs::read_to_string(path).unwrap()));
+            }
+        }
+    }
+    assert_eq!(
+        out.len(),
+        3,
+        "the writer's row and the two public documents"
+    );
+    out
+}
+
+/// A document whose centre is the numbers given, as written.
+fn with_numbers(numbers: &str) -> String {
+    format!(
+        r#"{{"tids": [1, 2], "mod-out": [2], "meta-tids": [], "in-conv": [5, 3], "votes-base": {{"1": {{"A": [1]}}}},
+            "pca": {{"center": [{numbers}], "comps": [[1.0, 0.0]], "comment-projection": [[{numbers}]]}},
+            "base-clusters": {{"x": [{numbers}], "id": [0]}}, "group-clusters": [], "repness": {{}}, "consensus": {{}}}}"#
+    )
+}
+
+/// Every way JSON lets a number be written that both columns keep.
+const NUMBERS: &str = "0, -1, 7, 2147483648, 9007199254740993, 18446744073709551615, 0.5, -0.25, 1.50, 0.0, \
+     0.1234567890123456789012345, -1.5e-05, 1e-7, 1e-300, 4.9e-324, 12345.678e-2";
+
+/// The captures of one document, by the statement as it was and as it is, on
+/// whichever type the column has.
+fn both(c: &mut Client, data: &str) -> [Result<Vec<u8>, String>; 2] {
+    let column: String = c
+        .query_one(
+            "SELECT data_type::text FROM information_schema.columns
+             WHERE table_name='math_main' AND column_name='data'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    c.batch_execute("TRUNCATE math_main").unwrap();
+    c.execute(
+        &format!(
+            "INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick,caching_tick,modified)
+             VALUES($1,$2,$3::text::{column},1000,4,7,99)"
+        ),
+        &[&ZID, &ENV, &data],
+    )
+    .unwrap();
+    [FIRST_CAPTURE_SQL, CAPTURE_SQL].map(|sql| {
+        let row = c
+            .query_one(sql, &[&ZID, &ENV, &DEFAULT_PROJECTION_LIMIT])
+            .map_err(|e| polis_queue_adapter::math::named(&e))?;
+        let doc: String = row.get("doc");
+        assert_eq!(row.get::<_, i64>("doc_bytes"), doc.len() as i64);
+        Capture::from_row(
+            ZID,
+            ENV,
+            row.get("math_tick"),
+            row.get("last_vote_timestamp"),
+            row.get("caching_tick"),
+            row.get("modified"),
+            &doc,
+        )
+        .map(|c| c.canonical_bytes())
+        .map_err(|e| e.to_string())
+    })
+}
+
+const TO_JSON: &str = "ALTER TABLE math_main ALTER COLUMN data TYPE json USING data::json";
+
+#[test]
+fn the_old_and_new_statement_give_the_same_capture() {
+    let db = Db::new();
+    let mut c = db.admin();
+    let each = |value: &str| {
+        let fields = FIELDS.map(|f| format!("\"{f}\": {value}"));
+        format!("{{{}}}", fields.join(","))
+    };
+    let mut documents = recorded();
+    for (name, data) in [
+        ("every number both columns keep", with_numbers(NUMBERS)),
+        (
+            "the numbers each column keeps its own way",
+            with_numbers("-0.0, 1e+16, 1e22, 1.5E+3, -0, 1.7976931348623157e308"),
+        ),
+        ("a number no float holds", with_numbers("1e400")),
+        ("no field at all", "{}".into()),
+        ("every field null", each("null")),
+        ("every field a string", each(r#""\u00e9 \"q\" \n \\""#)),
+        ("every field true", each("true")),
+        ("pca a list", r#"{"pca": [1, 2], "repness": "x"}"#.into()),
+        (
+            "pca a number",
+            r#"{"pca": 5, "repness": {"0": ["\u00e9"]}}"#.into(),
+        ),
+        (
+            "a field named twice",
+            r#"{"tids": [1], "tids": [2, 3], "pca": {"center": [1], "center": [2]}}"#.into(),
+        ),
+        (
+            "fields inside other fields",
+            r#"{"votes-base": {"tids": [9], "pca": {"center": [9]}}, "tids": [1]}"#.into(),
+        ),
+    ] {
+        documents.push((name.to_owned(), data));
+    }
+    for column in ["jsonb", "json"] {
+        if column == "json" {
+            c.batch_execute("TRUNCATE math_main").unwrap();
+            c.batch_execute(TO_JSON).unwrap();
+        }
+        let mut read = 0;
+        for (name, data) in &documents {
+            let [before, now] = both(&mut c, data);
+            assert_eq!(now, before, "{name} on a {column} column");
+            read += usize::from(now.is_ok());
+        }
+        assert!(read >= 8, "{read} documents captured on a {column} column");
+    }
+}
+
+#[test]
+fn the_capture_of_a_json_and_a_jsonb_column_is_the_same_bytes() {
+    let (a, b) = (Db::new(), Db::new());
+    let (mut on_jsonb, mut on_json) = (a.admin(), b.admin());
+    on_json.batch_execute(TO_JSON).unwrap();
+    let text = |r: Result<Vec<u8>, String>| String::from_utf8(r.unwrap()).unwrap();
+    let mut documents = recorded();
+    documents.push(("the numbers".into(), with_numbers(NUMBERS)));
+    let mut with_a_negative_zero = vec![];
+    for (name, data) in &documents {
+        let [_, jsonb] = both(&mut on_jsonb, data);
+        let [_, json] = both(&mut on_json, data);
+        let (mut json, jsonb) = (text(json), text(jsonb));
+        if json != jsonb {
+            with_a_negative_zero.push(name.as_str());
+            for end in [',', ']', '}'] {
+                json = json.replace(&format!("-0.0{end}"), &format!("0.0{end}"));
+            }
+        }
+        assert!(json == jsonb, "{name}");
+    }
+    // Python writes a negative zero now and then (the writer's own row has
+    // one): the one difference between the columns in what it wrote here.
+    assert_eq!(with_a_negative_zero, ["the Python writer's row"]);
+    // The two ways of writing a number that differ, as they did before: jsonb
+    // stores a numeric, which has no negative zero and no exponent, and json
+    // keeps the text. The stored capture is each column's own.
+    for (number, on_a_json, on_a_jsonb) in [
+        ("-0.0", "-0.0", "0.0"),
+        ("1e+16", "1e+16", "10000000000000000"),
+    ] {
+        let data = with_numbers(number);
+        let [_, jsonb] = both(&mut on_jsonb, &data);
+        let [_, json] = both(&mut on_json, &data);
+        let (json, jsonb) = (text(json), text(jsonb));
+        let centre = |n: &str| format!("\"center\":[{n}]");
+        assert!(json.contains(&centre(on_a_json)), "{json}");
+        assert!(jsonb.contains(&centre(on_a_jsonb)), "{jsonb}");
+    }
+}
+
+#[test]
+fn the_statement_reads_the_document_once() {
+    // A document that takes 150 ms to fetch, whoever asks for it: one read is
+    // 150 ms, and the thirty of the statement as it was are 4.5 s.
+    let db = Db::new();
+    let mut c = db.admin();
+    db.math_main(Some(4), 1000, &document(4));
+    c.batch_execute(
+        "ALTER TABLE math_main RENAME TO math_main_rows;
+         ALTER TABLE math_main_rows ALTER COLUMN data TYPE json USING data::json;
+         CREATE FUNCTION fetched(d json) RETURNS json LANGUAGE plpgsql STABLE AS
+           'BEGIN PERFORM pg_sleep(0.15); RETURN d; END';
+         CREATE VIEW math_main AS SELECT zid, math_env, fetched(data) AS data,
+           last_vote_timestamp, math_tick, caching_tick, modified FROM math_main_rows;",
+    )
+    .unwrap();
+    let mut took = |sql: &str| {
+        let started = std::time::Instant::now();
+        c.query_one(sql, &[&ZID, &ENV, &DEFAULT_PROJECTION_LIMIT])
+            .unwrap();
+        started.elapsed().as_millis()
+    };
+    let (now, before) = (took(CAPTURE_SQL), took(FIRST_CAPTURE_SQL));
+    assert!((150..300).contains(&now), "{now} ms");
+    assert!(before >= 4_500, "{before} ms");
 }
