@@ -388,6 +388,10 @@ pub struct Worker {
     pub cfg: Config,
     pub owner: String,
     rpc: Rpc,
+    /// Park at the calculation boundary to observe database session ownership.
+    #[cfg(feature = "db-tests")]
+    #[doc(hidden)]
+    pub before_calculation: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn args(v: &[Value]) -> Vec<Value> {
@@ -401,6 +405,8 @@ impl Worker {
             owner: uuid::Uuid::new_v4().to_string(),
             cfg,
             rpc,
+            #[cfg(feature = "db-tests")]
+            before_calculation: None,
         })
     }
 
@@ -491,6 +497,10 @@ impl Worker {
         reply: Value,
         crash: Option<CrashAt>,
     ) -> Result<Pass, String> {
+        // Both ordinary and uncertain claims reach here. Neither the claim
+        // nor an earlier publication/reaper session may survive computation.
+        // Result publication (or failure) reconnects through the same RPC.
+        self.rpc.release();
         let attempt = attempt.to_owned();
         if reply["outcome"] != "owned" {
             return Ok(Pass::Idle);
@@ -560,6 +570,10 @@ impl Worker {
         let (source_job, conversation, family, wire, outcome, parts) =
             if let Some((zid, inputs)) = numbers {
                 drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
                 let wire = crate::report_numbers::select(&inputs, zid, job)
                     .map_err(|_| Fail::Permanent("report_numbers_invalid"))?;
                 (
@@ -574,6 +588,10 @@ impl Worker {
                 let (source, read) =
                     read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
                 drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
                 let made = make(&read, job)?;
                 let (outcome, parts) = match &made.outcome {
                     Outcome::Map { .. } => (

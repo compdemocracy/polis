@@ -3328,8 +3328,135 @@ mod report_numbers_job {
     const ATOM_DOWN: &str =
         include_str!("../../../server/postgres/drafts/topic-report-numbers/atom.down.sql");
 
+    // Re-enter this test in a child process with only connection settings.
+    // Neither the captured inputs nor a Worker can survive between attempts.
+    fn worker_process(phase: &str) {
+        use std::time::{Duration, Instant};
+        let database = std::env::var("POLIS_REPORT_TEST_DATABASE").unwrap();
+        let login = std::env::var("POLIS_REPORT_TEST_LOGIN").unwrap();
+        let url = url_for(&database, &login);
+        let get = move |k: &str| match k {
+            "QUEUE_DATABASE_URL" => Some(url.clone()),
+            "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+            _ => None,
+        };
+        let connector = std::sync::Arc::new(worker::connector(&get).unwrap());
+        let read_connector = connector.clone();
+        let mut worker = worker::Worker::new(worker::Config {
+            env: ENV.into(),
+            connector,
+            reader: Box::new(move |deadline| {
+                read_connector
+                    .connect_bounded(deadline, Duration::from_secs(2))
+                    .map_err(|e| e.to_string())
+            }),
+            lease_seconds: 10,
+            bounds: worker::Bounds::default(),
+        })
+        .unwrap();
+        worker.before_calculation = Some(Box::new(move || {
+            let mut observer = Client::connect(&url_for(&database, "postgres"), NoTls).unwrap();
+            let expiry = |observer: &mut Client| -> f64 {
+                observer.query_one(
+                    "SELECT extract(epoch FROM locked_until)::float8 FROM polis_queue_jobs WHERE env=$1 AND state='running' AND stage='delphi_derived'",
+                    &[&ENV],
+                ).unwrap().get(0)
+            };
+            let sessions = |observer: &mut Client| -> i64 {
+                // Include claim, input-reader and heartbeat sessions, not just
+                // the reader. The observer is a separate administrative login.
+                observer.query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=$1 AND application_name='polis-topic-map-derived/1'",
+                    &[&login],
+                ).unwrap().get(0)
+            };
+            let mut previous = expiry(&mut observer);
+            let released = |observer: &mut Client, boundary: &str| {
+                // Backend exit is asynchronous. Allow it to finish, but less
+                // than the two-second heartbeat interval: a cached idle
+                // session must fail even when the next renewal would use it.
+                let until = Instant::now() + Duration::from_secs(1);
+                while sessions(observer) != 0 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(
+                    sessions(observer),
+                    0,
+                    "worker retained a session {boundary}"
+                );
+            };
+            released(&mut observer, "before calculation");
+            for _ in 0..2 {
+                let until = Instant::now() + Duration::from_secs(6);
+                loop {
+                    let current = expiry(&mut observer);
+                    if current > previous {
+                        previous = current;
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "heartbeat did not renew while calculation was parked"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                released(&mut observer, "after heartbeat renewal");
+            }
+        }));
+        match phase {
+            "put" => assert!(matches!(
+                worker.pass_until(Some(worker::CrashAt::AfterPut)).unwrap(),
+                worker::Pass::Crashed { .. }
+            )),
+            "finish" => {
+                worker.reap().unwrap();
+                let mut admin = Client::connect(
+                    &url_for(
+                        &std::env::var("POLIS_REPORT_TEST_DATABASE").unwrap(),
+                        "postgres",
+                    ),
+                    NoTls,
+                )
+                .unwrap();
+                admin.execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE env=$1 AND stage='delphi_derived'", &[&ENV]).unwrap();
+                assert!(
+                    matches!(worker.pass().unwrap(), worker::Pass::Stored { outcome, .. } if outcome == "numbers")
+                );
+            }
+            _ => panic!("unknown worker test phase"),
+        }
+        assert!(
+            worker.before_calculation.is_none(),
+            "calculation was observed"
+        );
+    }
+
+    fn run_worker_process(db: &Db, phase: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "report_numbers_job::report_numbers_capture_store_retry_and_draft_reversal",
+                "--nocapture",
+            ])
+            .env("POLIS_REPORT_TEST_PROCESS", phase)
+            .env("POLIS_REPORT_TEST_DATABASE", &db.name)
+            .env("POLIS_REPORT_TEST_LOGIN", &db.login)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "worker process {phase} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn report_numbers_capture_store_retry_and_draft_reversal() {
+        if let Ok(phase) = std::env::var("POLIS_REPORT_TEST_PROCESS") {
+            worker_process(&phase);
+            return;
+        }
         let db = Db::new();
         let mut admin = db.admin();
         // Drafts are not part of the release migration chain.
@@ -3482,39 +3609,12 @@ mod report_numbers_job {
             .unwrap()
             .unwrap();
         assert_eq!(stored_atom, captured);
-        let url = url_for(&db.name, &db.login);
-        let get = move |k: &str| match k {
-            "QUEUE_DATABASE_URL" => Some(url.clone()),
-            "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
-            _ => None,
-        };
-        let connector = std::sync::Arc::new(worker::connector(&get).unwrap());
-        let read_connector = connector.clone();
-        let mut worker = worker::Worker::new(worker::Config {
-            env: ENV.into(),
-            connector,
-            reader: Box::new(move |deadline| {
-                read_connector
-                    .connect_bounded(deadline, std::time::Duration::from_secs(2))
-                    .map_err(|e| e.to_string())
-            }),
-            lease_seconds: 60,
-            bounds: worker::Bounds::default(),
-        })
-        .unwrap();
-        assert!(matches!(
-            worker.pass_until(Some(worker::CrashAt::AfterPut)).unwrap(),
-            worker::Pass::Crashed { .. }
-        ));
+        run_worker_process(&db, "put");
         admin.execute("UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid",&[&ENV,&job_id]).unwrap();
-        worker.reap().unwrap();
-        admin.execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid",&[&ENV,&job_id]).unwrap();
-        assert!(
-            matches!(worker.pass().unwrap(),worker::Pass::Stored{outcome,..} if outcome=="numbers")
-        );
+        run_worker_process(&db, "finish");
         let rows = admin.query("SELECT f.codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2 ORDER BY b.batch_id",&[&job_id,&job::FAMILY]).unwrap();
         let expected = job::select(&captured, 1424, job_id).unwrap();
-        assert!(!rows.is_empty());
+        assert_eq!(rows.len(), 2, "both processes stored their own attempt");
         for row in rows {
             assert_eq!(row.get::<_, String>(0), expected);
         }

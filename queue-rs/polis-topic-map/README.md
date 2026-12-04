@@ -171,6 +171,12 @@ process with its own connection; no participation route, pool, CPU worker or
 request queue waits for it. The connection closes before calculation and queue
 admission. Votes and comments committed during capture continue normally.
 
+The derived worker also releases its claim session before reading inputs and
+closes the input reader before calculation. Heartbeats open a session only for
+each bounded renewal call and release it before waiting again. Publication
+opens a fresh queue session and retains the existing lease fence. Retries read
+the PostgreSQL snapshot again, including after the worker process exits.
+
 All current participant-visible comments are counted, including comments outside
 the topic run's clusters; each topic is restricted to comments still visible.
 Strict moderation, inactive and muted comments follow the existing selection
