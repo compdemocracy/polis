@@ -2687,6 +2687,19 @@ fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() 
         "members' reads, append, first contact, identity reads (admission), the second look's pool"
     );
 
+    // A COMMIT refusal, but every status read fails: the writer
+    // cannot confirm the rollback and must not permit replay. The person
+    // sees an error even though neither their identity nor vote was stored.
+    let before = person_and_vote(&stage);
+    let unresolved = Counted::Unresolved.read();
+    let (out, reply, _) = first_vote_with(&rt, &app, on(9), Some(Fault::StatusReadFails));
+    assert_eq!(person_and_vote(&stage), before);
+    assert_eq!(answer_of(&out, &reply), Answer::Failed, "{reply}");
+    assert_eq!(out.status, 500);
+    assert!(!marked_for_node(&out));
+    assert!(!reply.contains("token"));
+    assert!(Counted::Unresolved.read() > unresolved);
+
     // Not landed: refused at COMMIT, and the session ended during COMMIT.
     // Nothing was stored: handed back, marked, for Node to store once.
     for (state, tid) in [
