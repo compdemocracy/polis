@@ -77,6 +77,25 @@ test("the built page installs the client error reporter, as every client does, i
   assert.equal(html.split("<script").length - 1, 2, "the reporter, then the page's script");
 });
 
+test("the colour map page is built beside it: its own script, the same font and notices, the reporter first, and no other host", () => {
+  // The page the test above built.
+  const html = readFileSync(join(OUT, "color.html"), "utf8");
+  const script = readdirSync(OUT).find((f) => /^color\.[0-9a-f]{16}\.js$/.test(f));
+  assert.ok(html.includes(`<script src="/static/topic-map/${script}"></script>`));
+  assert.doesNotMatch(html, /\{\{|page\.[0-9a-f]{16}\.js/);
+  assert.match(html, /<!-- The licences of the code and the font this page carries: \/static\/topic-map\/NOTICE\.txt -->/);
+  const font = readdirSync(OUT).find((f) => f.endsWith(".woff2"));
+  assert.ok(html.includes(`src: url("/static/topic-map/${font}")`));
+  const install = html.indexOf('window.PolisClientErrors.install({"client":"report"');
+  assert.ok(install > 0 && install < html.indexOf("@font-face"));
+  const js = readFileSync(join(OUT, script), "utf8");
+  assert.match(js, /^\/\*! Topic colour map page\.[^*]*\/static\/topic-map\/NOTICE\.txt \*\//);
+  assert.doesNotMatch(js, /https?:\/\//);
+  assert.doesNotMatch(js, /\(\?<[=!]/, "no lookbehind: Safari before 16.4 would run none of the script");
+  assert.doesNotMatch(js, /api\/v3\/(?!delphi\/topicMap)/, "it asks for the map and nothing else");
+  for (const f of ["color.html", script]) assert.ok(JSON.parse(readFileSync(join(OUT, f + ".headersJson"), "utf8"))["Cache-Control"]);
+});
+
 test("the standalone file carries the notices whole", () => {
   const dir = mkdtempSync(join(tmpdir(), "topic-map-notices-"));
   try {

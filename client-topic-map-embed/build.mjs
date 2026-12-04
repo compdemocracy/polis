@@ -6,7 +6,9 @@
 //     package's NOTICE, client-topic-map's NOTICE and the font's OFL), each
 //     with the .headersJson sidecar the file-server and the static asset
 //     deploy read. nginx serves index.html at /topicsVizReport/<report id>.
-//     The script and the page name NOTICE.txt.
+//     The script and the page name NOTICE.txt. Beside them color.html and
+//     color.<hash>.js, the map in nested areas of colour, which nginx serves
+//     at /topicColorMap/<report id>; it shares the font and the notices.
 //
 //   node build.mjs --standalone <document.json | runs.json> <out.html>
 //     one HTML file with the script, the font and the document inlined: it
@@ -50,9 +52,12 @@ const banner = (where) =>
   `@solidjs/signals (MIT, Copyright (c) 2023-2025 Ryan Carniato) and client-topic-map, which carries work of datamapplot, ` +
   `deck.gl and mjolnir.js (MIT) and Python's textwrap (PSF License), with the Roboto font (SIL OFL 1.1). Full notices: ${where} */`;
 
-async function bundle(where) {
+// The colour map's script is this repository's own code, with no Solid in it.
+const colorBanner = (where) => `/*! Topic colour map page. Shown in the Roboto font (SIL OFL 1.1). Full notices: ${where} */`;
+
+async function bundle(where, entry = "page.js", firstLine = banner) {
   const result = await build({
-    entryPoints: [join(here, "src", "page.js")],
+    entryPoints: [join(here, "src", entry)],
     bundle: true,
     write: false,
     format: "iife",
@@ -60,7 +65,7 @@ async function bundle(where) {
     target: ["es2020"],
     minify: true,
     legalComments: "none", // the notices travel whole in NOTICE.txt, named by the banner
-    banner: { js: banner(where) },
+    banner: { js: firstLine(where) },
     define: { "process.env.NODE_ENV": '"production"' },
     logLevel: "warning",
   });
@@ -76,8 +81,8 @@ export function clientErrorPrelude(env = process.env) {
   return `<script>${scriptSafe(require(PRELUDE)(REPORTER, "report", build, "/"))}</script>\n`;
 }
 
-function page(fontUrl, scriptUrl, documentScript, noticesHtml, clientErrors = "") {
-  return readFileSync(join(here, "src", "index.html"), "utf8")
+function page(fontUrl, scriptUrl, documentScript, noticesHtml, clientErrors = "", template = "index.html") {
+  return readFileSync(join(here, "src", template), "utf8")
     .replace("{{CLIENT_ERRORS}}", () => clientErrors)
     .replace("{{NOTICES}}", () => noticesHtml)
     .replace("{{FONT_URL}}", () => fontUrl)
@@ -132,7 +137,20 @@ async function main(args) {
     clientErrorPrelude(),
   );
   writeWithHeaders(join(out, "index.html"), html, { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "no-cache" });
-  console.log(`wrote dist/${PUBLIC_DIR}: index.html, ${jsName} (${js.length} bytes), ${fontName}, ${NOTICE_NAME}`);
+
+  const colorJs = await bundle(`/${PUBLIC_DIR}/${NOTICE_NAME}`, "color-page.js", colorBanner);
+  const colorName = `color.${hash(colorJs)}.js`;
+  writeWithHeaders(join(out, colorName), colorJs, { "Content-Type": "application/javascript", "Cache-Control": YEAR });
+  const colorHtml = page(
+    `"/${PUBLIC_DIR}/${fontName}"`,
+    `<script src="/${PUBLIC_DIR}/${colorName}"></script>`,
+    "",
+    `<!-- The licences of the code and the font this page carries: /${PUBLIC_DIR}/${NOTICE_NAME} -->`,
+    clientErrorPrelude(),
+    "color.html",
+  );
+  writeWithHeaders(join(out, "color.html"), colorHtml, { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "no-cache" });
+  console.log(`wrote dist/${PUBLIC_DIR}: index.html, ${jsName} (${js.length} bytes), color.html, ${colorName} (${colorJs.length} bytes), ${fontName}, ${NOTICE_NAME}`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
