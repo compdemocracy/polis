@@ -68,7 +68,7 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use store::{ChainEnd, ContextRefused, Finish, JobContext, Lease, Output};
+use store::{ChainEnd, ContextRefused, Finish, JobContext, Lease, Output, Settled};
 use uuid::Uuid;
 
 /// The kinds of math job, checked here: a new kind is a new variant, never a
@@ -296,12 +296,18 @@ pub enum Outcome {
     /// was written, the attempt ended at once, and the queue put the job in
     /// this state (`retry_wait`, `dead`, ...).
     Failed { code: String, state: String },
+    /// The finishing COMMIT went unanswered and its transaction had not ended
+    /// when the wait for it was over: the result may be stored or may not.
+    /// Nothing is done that follows a success. If it commits the job has
+    /// succeeded and the next admission pass finds it so; if not, the job's
+    /// lease ends it.
+    Uncertain,
 }
 
 /// What a program runs once a job's finishing transaction has committed as
 /// succeeded (the result row and the queue's success are then readable by
-/// every session), and only then: never for a failed, fenced or refused
-/// attempt. It is given the worker's own connection, outside any transaction,
+/// every session), and only then: never for a failed, fenced, refused or
+/// uncertain attempt. It is given the worker's own connection, outside any transaction,
 /// with the session's statement and lock timeouts, and the job that finished
 /// (its environment, conversation, kind and chain key). One statement on it
 /// is its own autocommit transaction, as a `NOTIFY` sent after the commit
@@ -330,6 +336,8 @@ pub struct Worker {
     /// Where the comparison's lines go: standard error, as every line does.
     observations: Box<dyn FnMut(&str) + Send>,
     after_commit: Option<AfterCommit>,
+    /// How long an unanswered COMMIT is waited for (`store::SETTLE_WAIT`).
+    settle_wait: Duration,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -393,6 +401,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         computing: Duration::ZERO,
         observations: Box::new(readiness::emit),
         after_commit: None,
+        settle_wait: store::SETTLE_WAIT,
         cfg: cfg.clone(),
     })
 }
@@ -426,6 +435,11 @@ impl Worker {
     /// Sets what runs after each job's committed success (`AfterCommit`).
     pub fn after_commit(&mut self, hook: AfterCommit) {
         self.after_commit = Some(hook);
+    }
+
+    /// Another wait than `store::SETTLE_WAIT`, for the tests.
+    pub fn settle_within(&mut self, wait: Duration) {
+        self.settle_wait = wait;
     }
 
     /// The worker's own connection to the math tables. A connection the
@@ -757,14 +771,23 @@ impl Worker {
         Outcome::Succeeded
     }
 
-    /// A finish whose COMMIT went unanswered: the result row is there if
-    /// and only if it committed.
+    /// A finish whose COMMIT went unanswered: decided once its transaction is
+    /// over (`store::settle`), and said to be uncertain if it has not ended
+    /// within the wait.
     fn resolve_uncertain(&mut self, lease: &Lease) -> Result<Outcome> {
-        let env = lease.env.clone();
-        let found = store::result(self.db()?, &env, lease.job_id)?;
-        Ok(match found {
-            Some(_) => self.succeeded(lease),
-            None => {
+        let wait = self.settle_wait;
+        Ok(match store::settle(self.db()?, lease, wait)? {
+            Settled::Committed => self.succeeded(lease),
+            Settled::Open => {
+                self.transition(
+                    lease,
+                    "running",
+                    "uncertain",
+                    Some("finish_still_open".into()),
+                );
+                Outcome::Uncertain
+            }
+            Settled::NotCommitted => {
                 self.transition(
                     lease,
                     "running",
