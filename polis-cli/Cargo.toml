@@ -3,7 +3,7 @@ members = ["crates/polis-client", "crates/polis", "../queue-rs/polis-contracts"]
 resolver = "2"
 
 [workspace.package]
-version = "2.49.0"
+version = "2.51.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 rust-version = "1.88"
@@ -15,3 +15,9 @@ serde_json = "1"
 [profile.release]
 strip = true
 lto = "thin"
+
+# Tests generate RSA_4096 key pairs; unoptimized big-integer code makes that slow.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3

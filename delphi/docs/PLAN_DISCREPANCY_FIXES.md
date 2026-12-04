@@ -851,7 +851,8 @@ Suite at @snt: 325 passed, 12 skipped, 60 xfailed.
    are misleadingly named — they actually exercise
    `_compute_participant_info_optimized()`. Only the two analysis notebooks
    (`biodiversity_analysis.ipynb`, `vw_analysis.ipynb`) still imported it; those
-   imports are now stale but non-blocking (notebooks aren't run in CI).
+   imports are now stale but non-blocking (notebooks aren't run in CI). The
+   notebooks have since moved to [compdemocracy/analysis](https://github.com/compdemocracy/analysis/tree/master/polis-delphi-notebooks-moved-2026-12-02).
 
    Suite at @pqn after deletion: 302 passed, 9 skipped, 42 xfailed; no regressions.
 

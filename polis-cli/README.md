@@ -95,7 +95,8 @@ The flag works before or after subcommands and never changes your saved preferen
 When an operation targets an origin other than pol.is, a **Site: NAME (URL)**
 header on stderr identifies it, including a developer override of the prod URL.
 JSON mode has no header. Offline help, the questions guide, schema and shell
-completion do not select a site and stay independent of configuration.
+completion do not select a site and work without any configuration. They read it only
+to know which commands to list ([below](#commands-for-site-administrators)).
 
 You sign in separately at each site. Sign-ins and participant credentials are
 bound to the **site name and origin**, and account sign-ins also bind the issuer,
@@ -927,6 +928,14 @@ and proposed permission improvements. Draft is a listing state, strict
 moderation controls visibility, and existing identities can bypass fresh-XID
 checks; the wizard does not present nonexistent permissions as working gates.
 
+## Commands for site administrators
+
+A few commands work only for a site's administrators. They appear after
+`polis auth login`, or `polis auth status` if you are already signed in, when the
+site says the account is one; for anyone else they are not part of the CLI. The
+answer is kept with the sign-in, so no other command asks. The site still checks
+every call. See [JSON output](docs/json-output.md#site-administrators-commands).
+
 ## Existing-site administrative operations
 
 The client now includes dedicated account, metadata, participant, moderation,
@@ -1020,6 +1029,24 @@ ordered question entries (`id`, `question`, `commands`, `look_for`) and rendered
 help. It works offline without a profile or credentials and runs none of the
 listed commands. It distinguishes existing reads from comparisons an analyst
 must make and from the consensus timeline the CLI does not yet provide.
+
+## Model keys for narratives (not live yet)
+
+Polis will write narrative reports with the conversation owner's own model API key, under the owner's own provider limit; Polis never pays for, pools, lends or tops up model use. `polis delphi key add | list | revoke` is the owner's side of that. No site serves its routes yet, and pol.is ships no sealing key, so `add` stops before reading anything (exit 8) and `list` and `revoke` exit 8.
+
+    polis delphi key add --provider anthropic --monthly-ceiling 20
+    polis delphi key add --provider openrouter --monthly-ceiling 20 --json < key.txt
+    polis delphi key list
+    polis delphi key revoke <credential-id>
+
+- The key is never an argument. Paste it at the hidden prompt, or pipe it on standard input, alone on one line. A command line that carries it is refused without repeating it.
+- The CLI checks the key directly with the provider (Anthropic `GET /v1/models`; OpenRouter `GET /api/v1/key`). An OpenRouter key with no credit limit is refused. For Anthropic, whose spend limits live on a workspace that a standard key cannot read, the CLI walks you through a workspace for Polis with a monthly spend limit and a key scoped to it, and asks you to confirm (`--workspace-limit-confirmed` when there is no terminal).
+- The key is sealed on your machine with RSA-OAEP SHA-256 (the AWS KMS algorithm `RSAES_OAEP_SHA_256`) to the site's RSA_4096 public key, bound inside the ciphertext to your account and a new credential id, and the plaintext is zeroed. Only the sealed envelope, the key's last four characters as a label, the sealing key's reference and your monthly ceiling are sent. The envelope and route bodies are `queue-rs/polis-contracts/src/narrative_keys.rs`.
+- The public key comes from configuration, never from the site: each release pins pol.is's, and a saved profile cannot replace it. Another site names its own in `profiles.json`:
+
+      "sealing": {"local": {"key_ref": "<KMS key id or ARN, or a local key name>", "public_key": "<base64 SubjectPublicKeyInfo DER>"}}
+
+- Revoking at the provider is the only revocation nobody at Polis can undo; database backups keep the sealed copy until they age out.
 
 ## Raw data
 

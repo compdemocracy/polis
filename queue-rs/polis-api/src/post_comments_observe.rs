@@ -21,6 +21,13 @@
 //! elsewhere). It reaches this module as a `Modelled` row, which nothing can
 //! insert (`Decision::observed`).
 //!
+//! A copy carrying the seed flag is admitted whether or not the live
+//! handler's seed switch is on, so that seeds are compared with what Node
+//! stored: a moderator's seed against a row approved on arrival and marked a
+//! seed, a flag from anyone else against an ordinary comment (Node ignores
+//! it). The line says which (`seed`). Nothing more is read for it: the
+//! admission statement already says whether the author moderates.
+//!
 //! Node may have stored this very comment before the copy's admission reads.
 //! The unique key on (zid, txt) allows one row per text, so the row admission
 //! finds is classified: this participant's row, created inside the window
@@ -45,7 +52,7 @@
     clippy::expect_used
 )]
 use super::*;
-use crate::post_comments_decision::{Observed, Outcome, UNMODERATED, VELOCITY};
+use crate::post_comments_decision::{MOD_OK, Observed, Outcome, UNMODERATED, VELOCITY};
 use crate::post_comments_text::Compared;
 use crate::post_votes::observe::ReadbackTiming;
 use crate::shadow::comments::Lane;
@@ -193,6 +200,9 @@ impl Observer {
             verifier: &self.verifier,
             reads: &self.reads,
             admins: &self.admins,
+            // Seed copies are observed, never handed back at their shape:
+            // admission says whose seed it is, as Node's handler does.
+            seeds: true,
         }
     }
 
@@ -321,7 +331,8 @@ fn look(c: &mut Client, subject: &Subject, anchor: i64) -> Result<Option<Stored>
         comment: NodeComment::Own,
         text: Some(text),
         author: Some(uid == Some(subject.uid)),
-        row: Some(row_class(
+        row: Some(row_class_for(
+            subject.seed,
             row.try_get(5)?,
             row.try_get(6)?,
             row.try_get(7)?,
@@ -461,11 +472,12 @@ impl AuthorVote {
     }
 }
 
-/// The stored row's columns against the row the live insert stores for every
-/// request it admits. The first column that differs, by name; or `moderated`
+/// The stored row's columns against the row the live insert stores for an
+/// ordinary comment. The first column that differs, by name; or `moderated`
 /// when only the moderation columns differ and the row was changed after its
 /// insert (`changed_later`): a moderator approved or rejected the comment
 /// between Node's insert and this read, which says nothing about the insert.
+#[cfg(test)]
 pub(crate) fn row_class(
     moderation: Option<i32>,
     active: Option<bool>,
@@ -474,16 +486,40 @@ pub(crate) fn row_class(
     anon: Option<bool>,
     changed_later: bool,
 ) -> &'static str {
-    let moderated = moderation != Some(UNMODERATED) || active != Some(Row::ACTIVE);
+    row_class_for(
+        false,
+        moderation,
+        active,
+        is_seed,
+        velocity,
+        anon,
+        changed_later,
+    )
+}
+
+/// `row_class` against the row the live insert stores for this copy: with
+/// `seed`, a moderator's seed, approved on arrival (`mod` 1) and marked a
+/// seed; otherwise an ordinary comment (`mod` 0, not a seed).
+pub(crate) fn row_class_for(
+    seed: bool,
+    moderation: Option<i32>,
+    active: Option<bool>,
+    is_seed: Option<bool>,
+    velocity: Option<f32>,
+    anon: Option<bool>,
+    changed_later: bool,
+) -> &'static str {
+    let expected = if seed { MOD_OK } else { UNMODERATED };
+    let moderated = moderation != Some(expected) || active != Some(Row::ACTIVE);
     let rest_as_inserted =
-        is_seed == Some(Row::IS_SEED) && velocity == Some(VELOCITY) && anon == Some(Row::ANON);
+        is_seed == Some(seed) && velocity == Some(VELOCITY) && anon == Some(Row::ANON);
     if moderated && changed_later && rest_as_inserted {
         "moderated"
-    } else if moderation != Some(UNMODERATED) {
+    } else if moderation != Some(expected) {
         "mod"
     } else if active != Some(Row::ACTIVE) {
         "active"
-    } else if is_seed != Some(Row::IS_SEED) {
+    } else if is_seed != Some(seed) {
         "is_seed"
     } else if velocity != Some(VELOCITY) {
         "velocity"
@@ -503,6 +539,21 @@ pub(crate) struct Subject {
     pub(crate) uid: i32,
     pub(crate) text: CommentText,
     pub(crate) vote: Option<VoteChoice>,
+    /// A moderator's seed: the row live would store is approved and marked
+    /// a seed.
+    pub(crate) seed: bool,
+}
+
+/// The line's `seed` word for an admitted copy that carried the seed flag:
+/// `seed` when its author moderates the conversation and Node stores it as
+/// a seed, `ignored` when Node ignores the flag and stores an ordinary
+/// comment. A copy without the flag has no word.
+pub(crate) fn seed_word(flag: bool, moderators_seed: bool) -> Option<&'static str> {
+    match (flag, moderators_seed) {
+        (_, true) => Some("seed"),
+        (true, false) => Some("ignored"),
+        (false, false) => None,
+    }
 }
 
 impl Subject {
@@ -514,6 +565,7 @@ impl Subject {
             uid: self.uid,
             text: self.text.clone(),
             vote: self.vote,
+            seed: self.seed,
         }
     }
 }
@@ -555,6 +607,7 @@ pub(super) async fn handle(observer: &Observer, req: &Request, res: Res) -> Outg
         admitted,
         text,
         vote,
+        seed,
         admission,
     } = match check(observer.admission(), req).await {
         Ok(checked) => checked,
@@ -576,12 +629,14 @@ pub(super) async fn handle(observer: &Observer, req: &Request, res: Res) -> Outg
         record.strict = Some(admitted.strict);
         record.admission = Some(admission);
         record.text_row = Some(text_row);
+        record.seed = seed_word(seed, admitted.seed);
         record.subject = Some(Subject {
             zid: admitted.zid,
             pid: admitted.pid,
             uid: admitted.uid,
             text: text.clone(),
             vote,
+            seed: admitted.seed,
         });
     });
     if text_row == TextRow::Unknown {

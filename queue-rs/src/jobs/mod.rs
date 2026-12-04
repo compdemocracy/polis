@@ -5,6 +5,8 @@
 //! its own process group, records the child's output in `polis_queue_logs`,
 //! and ends every attempt through the `/2` exit-proof forms. It is off unless
 //! `POLIS_JOBS_ENABLED=1`; nothing in compose, hooks or deploys starts it.
+//! As a worker of class `math_compute` (000051) it runs the math mode
+//! instead (`math`), which starts no child and keeps no journal.
 pub mod child;
 pub mod claim;
 pub mod config;
@@ -15,6 +17,7 @@ pub mod journal;
 pub mod lease;
 pub mod logs;
 pub mod manifest;
+pub mod math;
 pub mod names_of;
 pub mod outcome;
 pub mod readiness;

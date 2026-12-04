@@ -7,7 +7,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 # Leave unset to run required final-image checks; CI assigns one group per runner.
 # Commentgraph is optional: not built or deployed; legacy recipe.
-for selection in ${TLS_IMAGE_SELECTION:-server python nginx postgres java api migrate oidc coordinator file-server clients probe}; do
+for selection in ${TLS_IMAGE_SELECTION:-server python nginx postgres api migrate oidc coordinator file-server clients probe}; do
   case "$selection" in
     server)
       docker build --pull --target prod -t "$tag-server" -f server/Dockerfile .
@@ -25,10 +25,6 @@ for selection in ${TLS_IMAGE_SELECTION:-server python nginx postgres java api mi
     postgres)
       docker build --pull --build-context queue-rs=queue-rs -t "$tag-postgres" -f server/Dockerfile-db server
       python3 ci/tls/check_image.py "$tag-postgres"
-      ;;
-    java)
-      docker build --pull --target runtime -t "$tag-java" math
-      python3 ci/tls/check_image.py "$tag-java" --java --manual-distrust
       ;;
     api)
       docker build --pull -t "$tag-api" -f queue-rs/polis-api/Dockerfile .

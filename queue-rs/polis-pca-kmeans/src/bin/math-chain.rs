@@ -34,21 +34,27 @@
 //! is the Python engine's (`emit_axis`): the centre, the base clusters' `x`
 //! and `y` and the group centres are multiplied by the axis factor (the
 //! wire's agree value times the math's semantic agree, both from the
-//! contracts file); the components are written as computed. `state` holds
-//! every float as its 64 bits, so a warm start gets its start vectors back
-//! exactly.
+//! contracts file, through the library's `axis` module); the components
+//! are written as computed. `state` holds the library's two stored forms
+//! (`polis_pca_kmeans::state`, schema `polis-math-state/1`): `pca` and
+//! `kmeans`, every float as its 64 bits, so a warm start gets its start
+//! vectors back exactly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
+#[cfg(test)]
+use polis_pca_kmeans::axis::axis_factor;
+use polis_pca_kmeans::axis::{emit_axis, emit_point};
 use polis_pca_kmeans::kmeans::{
-    BaseCluster, Cluster, ClusterId, GroupCluster, KmeansInput, KmeansState, Point, kmeans_update,
-    vote_counts_before_moderation,
+    KmeansInput, KmeansOutput, Point, kmeans_update, vote_counts_before_moderation,
 };
-use polis_pca_kmeans::smoother::SmootherState;
+use polis_pca_kmeans::state::{
+    PcaOutput, cold_kmeans, read_kmeans, read_pca, write_kmeans, write_pca,
+};
 use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, SOURCE_AGREE_WIRE, StorageConvention};
-use polis_pca_kmeans::{Order, Pid, Tid, Vote, VoteChoice, fold, pca, project};
-use serde_json::{Map, Value, json};
+use polis_pca_kmeans::{Pid, Tid, Vote, fold, pca, project};
+use serde_json::{Value, json};
 
 const FORMAT: &str = "polis-math-chain/1";
 
@@ -102,8 +108,8 @@ fn run(text: &str) -> Fallible<Value> {
         Some(state) => Carried::read(state)?,
     };
 
-    let matrix = fold(&carried.order, &votes, &moderated_out);
-    let this_pca = pca(&matrix, &carried.comps);
+    let matrix = fold(&carried.pca.order, &votes, &moderated_out);
+    let this_pca = pca(&matrix, &carried.pca.pca.comps);
     let proj: Vec<(Pid, Point)> = matrix
         .rows()
         .iter()
@@ -118,17 +124,16 @@ fn run(text: &str) -> Fallible<Value> {
             vote_counts: &counts,
             n_comments: matrix.n_cols(),
         },
-        &carried.kmeans,
+        &carried.kmeans.state,
     );
 
-    let axis = axis_factor();
     let blob = json!({
         "n": matrix.n_rows(),
         "n-cmts": matrix.n_cols(),
         "tids": matrix.cols().iter().map(|t| t.0).collect::<Vec<_>>(),
         "in-conv": out.state.in_conv.iter().map(|p| p.0).collect::<Vec<_>>(),
         "pca": {
-            "center": this_pca.center.iter().map(|c| c * axis).collect::<Vec<_>>(),
+            "center": this_pca.center.iter().map(|c| emit_axis(*c)).collect::<Vec<_>>(),
             "comps": this_pca.comps,
         },
         "base-clusters": {
@@ -136,35 +141,31 @@ fn run(text: &str) -> Fallible<Value> {
             "members": out.state.base_clusters.iter()
                 .map(|c| c.members.iter().map(|p| p.0).collect::<Vec<_>>())
                 .collect::<Vec<_>>(),
-            "x": out.state.base_clusters.iter().map(|c| c.center[0] * axis).collect::<Vec<_>>(),
-            "y": out.state.base_clusters.iter().map(|c| c.center[1] * axis).collect::<Vec<_>>(),
+            "x": out.state.base_clusters.iter().map(|c| emit_axis(c.center[0])).collect::<Vec<_>>(),
+            "y": out.state.base_clusters.iter().map(|c| emit_axis(c.center[1])).collect::<Vec<_>>(),
             "count": out.state.base_clusters.iter().map(|c| c.members.len()).collect::<Vec<_>>(),
         },
         "group-clusters": out.group_clusters.iter().map(|g| json!({
             "id": g.id,
             "members": g.members,
-            "center": [g.center[0] * axis, g.center[1] * axis],
+            "center": emit_point(g.center),
         })).collect::<Vec<_>>(),
     });
+    let chosen_k = out.chosen_k;
     let next = Carried {
-        order: matrix.into_order(),
-        comps: this_pca.comps,
-        kmeans: out.state,
+        pca: PcaOutput {
+            pca: this_pca,
+            order: matrix.into_order(),
+        },
+        kmeans: out,
     };
     Ok(json!({
         "format": FORMAT,
         "produced": PRODUCED,
         "blob": blob,
-        "state": next.write(),
-        "chosen_k": out.chosen_k,
+        "state": next.write()?,
+        "chosen_k": chosen_k,
     }))
-}
-
-/// The served axis: the wire's agree value times the math's semantic agree,
-/// as the Python engine's `_axis_factor` makes it, both read from the
-/// contracts file.
-fn axis_factor() -> f64 {
-    f64::from(VoteChoice::Agree.wire()) * VoteChoice::Agree.semantic_value()
 }
 
 /// The declared number agree takes in the input's votes: one of the two the
@@ -224,177 +225,49 @@ fn int32(v: &Value, what: &str) -> Fallible<i32> {
         .ok_or_else(|| format!("{what} {v} is not a 32-bit integer"))
 }
 
-fn int64(v: &Value, what: &str) -> Fallible<i64> {
-    v.as_i64()
-        .ok_or_else(|| format!("{what} {v} is not an integer"))
+/// Everything one update hands the next, in the library's stored form
+/// (`polis_pca_kmeans::state`): the PCA step's output (the fold's order, the
+/// centre and the components, the next start vectors) and the k-means
+/// step's output (its state, silhouettes and chosen k). The state the
+/// binary writes holds the two stored forms as JSON values; every float in
+/// them is its 64 bits, so a warm start gets its start vectors back exactly.
+struct Carried {
+    pca: PcaOutput,
+    kmeans: KmeansOutput,
 }
 
-fn bits(x: f64) -> Value {
-    Value::from(x.to_bits())
-}
-
-fn unbits(v: &Value, what: &str) -> Fallible<f64> {
-    v.as_u64()
-        .map(f64::from_bits)
-        .ok_or_else(|| format!("{what} is not a float's bits"))
-}
-
-fn opt_k(v: Option<usize>) -> Value {
-    v.map_or(Value::Null, Value::from)
-}
-
-fn read_opt_k(v: Option<&Value>, what: &str) -> Fallible<Option<usize>> {
-    match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .and_then(|k| usize::try_from(k).ok())
-            .map(Some)
-            .ok_or_else(|| format!("{what} is not a k")),
+impl Default for Carried {
+    fn default() -> Self {
+        Self {
+            pca: PcaOutput::cold(),
+            kmeans: cold_kmeans(),
+        }
     }
 }
 
-/// Everything one update hands the next: the fold's order, the PCA's
-/// components (the next start vectors) and the k-means state.
-#[derive(Default)]
-struct Carried {
-    order: Order,
-    comps: Vec<Vec<f64>>,
-    kmeans: KmeansState,
+fn stored(bytes: Fallible<Vec<u8>>) -> Fallible<Value> {
+    serde_json::from_slice(&bytes?).map_err(|e| format!("state: {e}"))
 }
 
-fn write_clusters<N>(cs: &[Cluster<N>], member: impl Fn(&N) -> Value) -> Value {
-    Value::Array(
-        cs.iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "members": c.members.iter().map(&member).collect::<Vec<_>>(),
-                    "center": [bits(c.center[0]), bits(c.center[1])],
-                })
-            })
-            .collect(),
-    )
-}
-
-fn read_clusters<N>(
-    v: Option<&Value>,
-    what: &str,
-    member: impl Fn(&Value) -> Fallible<N>,
-) -> Fallible<Vec<Cluster<N>>> {
-    v.and_then(Value::as_array)
-        .ok_or_else(|| format!("{what} must be an array"))?
-        .iter()
-        .map(|c| {
-            let center = c
-                .get("center")
-                .and_then(Value::as_array)
-                .filter(|p| p.len() == 2)
-                .ok_or_else(|| format!("{what}: a centre is not two floats"))?;
-            Ok(Cluster {
-                id: int64(c.get("id").unwrap_or(&Value::Null), "cluster id")?,
-                members: c
-                    .get("members")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| format!("{what}: members must be an array"))?
-                    .iter()
-                    .map(&member)
-                    .collect::<Fallible<_>>()?,
-                center: [unbits(&center[0], what)?, unbits(&center[1], what)?],
-            })
-        })
-        .collect()
+fn unstored(state: &Value, key: &str) -> Fallible<Vec<u8>> {
+    let value = state
+        .get(key)
+        .ok_or_else(|| format!("state.{key} is missing"))?;
+    serde_json::to_vec(value).map_err(|e| format!("state.{key}: {e}"))
 }
 
 impl Carried {
-    fn write(&self) -> Value {
-        let groups: Map<String, Value> = self
-            .kmeans
-            .group_clusterings
-            .iter()
-            .map(|(k, cs)| (k.to_string(), write_clusters(cs, |m| Value::from(*m))))
-            .collect();
-        json!({
-            "order": {
-                "rows": self.order.rows.iter().map(|p| p.0).collect::<Vec<_>>(),
-                "cols": self.order.cols.iter().map(|t| t.0).collect::<Vec<_>>(),
-            },
-            "comps": self.comps.iter()
-                .map(|c| c.iter().copied().map(bits).collect::<Vec<_>>())
-                .collect::<Vec<_>>(),
-            "in_conv": self.kmeans.in_conv.iter().map(|p| p.0).collect::<Vec<_>>(),
-            "base_clusters": write_clusters(&self.kmeans.base_clusters, |p| Value::from(p.0)),
-            "group_clusterings": groups,
-            "smoother": {
-                "last_k": opt_k(self.kmeans.smoother.last_k),
-                "last_k_count": self.kmeans.smoother.last_k_count,
-                "smoothed_k": opt_k(self.kmeans.smoother.smoothed_k),
-            },
-        })
+    fn write(&self) -> Fallible<Value> {
+        Ok(json!({
+            "pca": stored(write_pca(&self.pca).map_err(|e| e.to_string()))?,
+            "kmeans": stored(write_kmeans(&self.kmeans).map_err(|e| e.to_string()))?,
+        }))
     }
 
     fn read(state: &Value) -> Fallible<Self> {
-        let order = state.get("order").ok_or("state.order is missing")?;
-        let ids = |key: &str| -> Fallible<Vec<i32>> {
-            order
-                .get(key)
-                .and_then(Value::as_array)
-                .ok_or_else(|| format!("state.order.{key} must be an array"))?
-                .iter()
-                .map(|v| int32(v, key))
-                .collect()
-        };
-        let comps = array(state, "comps")?
-            .iter()
-            .map(|c| {
-                c.as_array()
-                    .ok_or("state.comps: a component is not an array")?
-                    .iter()
-                    .map(|x| unbits(x, "state.comps"))
-                    .collect::<Fallible<Vec<f64>>>()
-            })
-            .collect::<Fallible<_>>()?;
-        let in_conv = array(state, "in_conv")?
-            .iter()
-            .map(|v| int32(v, "in_conv").map(Pid))
-            .collect::<Fallible<BTreeSet<Pid>>>()?;
-        let base_clusters: Vec<BaseCluster> =
-            read_clusters(state.get("base_clusters"), "base_clusters", |v| {
-                int32(v, "member").map(Pid)
-            })?;
-        let mut group_clusterings: BTreeMap<usize, Vec<GroupCluster>> = BTreeMap::new();
-        for (k, cs) in state
-            .get("group_clusterings")
-            .and_then(Value::as_object)
-            .ok_or("state.group_clusterings must be an object")?
-        {
-            let k: usize = k.parse().map_err(|_| format!("group k {k:?}"))?;
-            let groups = read_clusters(Some(cs), "group_clusterings", |v| {
-                int64(v, "member").map(|m| m as ClusterId)
-            })?;
-            group_clusterings.insert(k, groups);
-        }
-        let smoother = state.get("smoother").ok_or("state.smoother is missing")?;
         Ok(Self {
-            order: Order {
-                rows: ids("rows")?.into_iter().map(Pid).collect(),
-                cols: ids("cols")?.into_iter().map(Tid).collect(),
-            },
-            comps,
-            kmeans: KmeansState {
-                in_conv,
-                base_clusters,
-                group_clusterings,
-                smoother: SmootherState {
-                    last_k: read_opt_k(smoother.get("last_k"), "last_k")?,
-                    last_k_count: smoother
-                        .get("last_k_count")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or("state.smoother.last_k_count")?,
-                    smoothed_k: read_opt_k(smoother.get("smoothed_k"), "smoothed_k")?,
-                },
-            },
+            pca: read_pca(&unstored(state, "pca")?).map_err(|e| e.to_string())?,
+            kmeans: read_kmeans(&unstored(state, "kmeans")?).map_err(|e| e.to_string())?,
         })
     }
 }
@@ -463,7 +336,7 @@ mod tests {
     fn the_carried_state_round_trips_to_the_bit() {
         let first = run(&input(Some("+1"), votes(), Value::Null)).unwrap();
         let state = Carried::read(&first["state"]).unwrap();
-        assert_eq!(state.write(), first["state"]);
+        assert_eq!(state.write().unwrap(), first["state"]);
         let second = run(&input(Some("+1"), votes(), first["state"].clone())).unwrap();
         assert_eq!(second["format"], FORMAT);
     }

@@ -42,36 +42,8 @@
 
 use crate::frames::CurrentGroupFrame;
 use crate::types::{CommentId, Counts, Refusal, SourceId};
+pub use polis_routing_draw::params::CountPolicy;
 use std::collections::BTreeMap;
-
-/// Which math update's counts feed a rule's base count term. A fixed
-/// property of a rule version, never a parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CountPolicy {
-    /// The counts summed over the opinion groups of the update before the
-    /// one read; extremity and groups come from the update read.
-    Lag1,
-    /// The counts summed over the opinion groups of the update read itself;
-    /// everything comes from that one update.
-    Lag0,
-}
-
-impl CountPolicy {
-    pub const ALL: [CountPolicy; 2] = [CountPolicy::Lag1, CountPolicy::Lag0];
-
-    /// `base-counts:lag-1` or `base-counts:lag-0`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Lag1 => "base-counts:lag-1",
-            Self::Lag0 => "base-counts:lag-0",
-        }
-    }
-
-    /// The policy of exactly that name; every other spelling is `None`.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.name() == name)
-    }
-}
 
 /// The counts of the update being read, per comment, summed over its
 /// opinion groups. Like the lagged counts, they leave out participants in no

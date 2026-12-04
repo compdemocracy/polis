@@ -23,8 +23,8 @@
 use crate::corrected::CorrectedWeights;
 use crate::frames::{CommentMarks, MarkTotals, VoterWeightFrame};
 use crate::historical::Scored;
-use crate::registry::number;
-use crate::types::{CommentId, Factor, FactorName, ParamError, Refusal, SourceId, Weight};
+use crate::types::{CommentId, Factor, FactorName, Refusal, SourceId, Weight};
+pub use polis_routing_draw::params::{LiftParams, NormalizedLiftParams, TermParams};
 
 /// The issue's `arbitraryScalingConstant`.
 pub const ISSUE217_SCALING: u64 = 100;
@@ -107,123 +107,6 @@ fn one_plus_ratio(num: u128, den: u128) -> f64 {
     significand as f64 / (1u64 << fraction_bits) as f64
 }
 
-/// The parameters of `importance-lift/1`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LiftParams {
-    prior_strength: f64,
-    cap: f64,
-}
-
-impl Default for LiftParams {
-    fn default() -> Self {
-        Self {
-            prior_strength: 20.0,
-            cap: 3.0,
-        }
-    }
-}
-
-impl LiftParams {
-    /// `prior_strength` (k) in [0, 1e6]; `cap` in [1, 1000].
-    pub fn new(prior_strength: f64, cap: f64) -> Result<Self, ParamError> {
-        crate::corrected::within("prior_strength", prior_strength, 0.0, 1e6, "[0, 1e6]")?;
-        crate::corrected::within("cap", cap, 1.0, 1000.0, "[1, 1000]")?;
-        Ok(Self {
-            prior_strength: prior_strength + 0.0,
-            cap,
-        })
-    }
-    pub fn prior_strength(&self) -> f64 {
-        self.prior_strength
-    }
-    pub fn cap(&self) -> f64 {
-        self.cap
-    }
-}
-
-/// The parameters of `importance-normalized-lift/1`: an optional cap.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct NormalizedLiftParams {
-    cap: Option<f64>,
-}
-
-impl NormalizedLiftParams {
-    /// `cap`, when given, in [1, 1e6]. None (the default) is unbounded.
-    pub fn new(cap: Option<f64>) -> Result<Self, ParamError> {
-        if let Some(c) = cap {
-            crate::corrected::within("cap", c, 1.0, 1e6, "[1, 1e6], or none")?;
-        }
-        Ok(Self { cap })
-    }
-    pub fn cap(&self) -> Option<f64> {
-        self.cap
-    }
-}
-
-/// An importance term with its complete parameters.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TermParams {
-    ImportanceLift1(LiftParams),
-    ImportanceNormalizedLift1(NormalizedLiftParams),
-}
-
-impl TermParams {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::ImportanceLift1(_) => "importance-lift/1",
-            Self::ImportanceNormalizedLift1(_) => "importance-normalized-lift/1",
-        }
-    }
-    /// `{"term":<name>,"params":{...}}`, every parameter written out.
-    pub fn to_plain(&self) -> String {
-        match self {
-            Self::ImportanceLift1(p) => format!(
-                "{{\"term\":\"importance-lift/1\",\"params\":{{\"prior_strength\":{},\"cap\":{}}}}}",
-                number(p.prior_strength),
-                number(p.cap)
-            ),
-            Self::ImportanceNormalizedLift1(p) => format!(
-                "{{\"term\":\"importance-normalized-lift/1\",\"params\":{{\"cap\":{}}}}}",
-                p.cap.map_or_else(|| "null".to_string(), number)
-            ),
-        }
-    }
-    pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self, Refusal> {
-        let bad = |why: &str| Refusal::Plain(format!("a term: {why}"));
-        let top = value.as_object().ok_or_else(|| bad("not an object"))?;
-        crate::registry::exact_keys(top, &["term", "params"], "a term")?;
-        let params = top
-            .get("params")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| bad("params is not an object"))?;
-        let float = |k: &str| {
-            params
-                .get(k)
-                .and_then(serde_json::Value::as_f64)
-                .ok_or_else(|| bad("a parameter is not a number"))
-        };
-        match top.get("term").and_then(serde_json::Value::as_str) {
-            Some("importance-lift/1") => {
-                crate::registry::exact_keys(params, &["prior_strength", "cap"], "params")?;
-                LiftParams::new(float("prior_strength")?, float("cap")?)
-                    .map(Self::ImportanceLift1)
-                    .map_err(Refusal::Param)
-            }
-            Some("importance-normalized-lift/1") => {
-                crate::registry::exact_keys(params, &["cap"], "params")?;
-                let cap = match params.get("cap") {
-                    Some(serde_json::Value::Null) => None,
-                    _ => Some(float("cap")?),
-                };
-                NormalizedLiftParams::new(cap)
-                    .map(Self::ImportanceNormalizedLift1)
-                    .map_err(Refusal::Param)
-            }
-            _ => Err(bad("unknown term")),
-        }
-    }
-}
-
 /// The inputs a term reads: the marks for `importance-lift/1`, the 2019
 /// voter-weight aggregates for `importance-normalized-lift/1`.
 #[derive(Clone, Copy, Debug)]
@@ -296,9 +179,9 @@ fn multiplier(
             if m.eligible() == 0 {
                 return Ok(1.0);
             }
-            let k = p.prior_strength;
+            let k = p.prior_strength();
             let r = (m.marked() as f64 + k * rho) / (m.eligible() as f64 + k);
-            Ok((r / rho).clamp(1.0, p.cap))
+            Ok((r / rho).clamp(1.0, p.cap()))
         }
         (TermParams::ImportanceNormalizedLift1(p), TermInputs::VoterWeights(frame)) => {
             let totals = frame.totals();
@@ -311,7 +194,7 @@ fn multiplier(
             let i = this.weight_sum() / this.voters() as f64;
             let mean = totals.weight_sum() / totals.voters() as f64;
             let m = (i / mean).max(1.0);
-            Ok(p.cap.map_or(m, |c| m.min(c)))
+            Ok(p.cap().map_or(m, |c| m.min(c)))
         }
         _ => Err(Refusal::TermInputsMismatch),
     }

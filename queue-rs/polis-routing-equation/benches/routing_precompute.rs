@@ -63,8 +63,8 @@ use polis_routing_equation::{
     Candidates, Cdf, CommentId, ConsensusForm, Counts, CurrentGroupFrame, DrawRefusal, Drawn,
     Extremity, ExtremityFrame, FloorMarginals, FloorParams, FloorPlan, GicParams, GroupId,
     HistoricalCountFrame, HistoricalParams, MetaComments, MetaPolicy, SourceId, StoredWeights,
-    SymmetricGicParams, SymmetricParams, Unit, floor_marginals, historical_1, stable_cdf,
-    stored_weights_1, symmetric_gic_1, symmetric_gic_floor_1, uniform_1,
+    StoredWeightsFrom, SymmetricGicParams, SymmetricParams, Unit, floor_marginals, historical_1,
+    stable_cdf, stored_weights_1, symmetric_gic_1, symmetric_gic_floor_1, uniform_1,
 };
 use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};

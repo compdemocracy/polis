@@ -1,5 +1,4 @@
 import { createContext, useContext } from 'react'
-import { jwtDecode } from 'jwt-decode'
 import { useSelector } from 'react-redux'
 import PropTypes from 'prop-types'
 
@@ -20,18 +19,6 @@ export const useUser = () => {
     throw new Error('useUser must be used within a UserProvider')
   }
   return userContext
-}
-
-export const hasDelphiEnabled = (authUser) => {
-  const decoded = decodedJwt(authUser)
-  return decoded && decoded[`${process.env.AUTH_NAMESPACE}delphi_enabled`]
-}
-
-export const decodedJwt = (authUser) => {
-  if (authUser && authUser?.access_token) {
-    return jwtDecode(authUser.access_token)
-  }
-  return null
 }
 
 const getAdminUids = () => {

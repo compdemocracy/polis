@@ -255,9 +255,8 @@ the comment shadow; what follows is what differs or is worth saying again.
   waits is the next request on the same client connection, for at most the
   copy's timeouts.
 - **Refused.** `commentsShadow` together with a route that writes comments.
-  No such selector exists yet; the name reserved for it, `postComments`, is
-  refused beside `commentsShadow` by the web deploy and its validation
-  already, and the renderer refuses it as an unknown name.
+  That selector is `postComments` (below); the renderer, the web deploy and
+  its validation each refuse it beside `commentsShadow`.
 - **The service.** The web deploy starts `polis-api-shadow` when either
   shadow is selected. The comment observer's switch is not in the env
   document and not in `docker-compose.yml`, where it is empty: the deploy
@@ -425,3 +424,13 @@ runs real reads through nginx to the real Node server with the real read
 shadow service; and `file-server/nginx/test-render-unchanged.py BASE`, which
 renders every selection an earlier revision knows with both renderers and
 requires the same bytes.
+
+## The Polis 2 permission route (`delphiEntitlements`)
+
+`/api/v3/delphi/entitlements` lists (GET), gives (POST) and removes (DELETE) the Polis 2 permission rows, for site administrators; polis-api serves it and Node has no handler for the path. It is off by default: not in `RUST_API_ROUTES`, and its handler is built only when `POLIS_API_DELPHI_ENTITLEMENT_WRITES=1` (the deploy check refuses one without the other).
+
+- **Off** (not selected): nothing is rendered for it, and every method reaches Node, which answers its 404.
+- **Selected:** every method goes to polis-api (`rust-api/delphiEntitlements.location.conf.template`; connect 100 ms, send and read 1 s, the request body buffered). The route's own answers (400, 401, 403, 404, 405, 500 and its 503 when more than four requests are in flight) reach the caller.
+- **Selected but not taking the request:** polis-api's 502 (its handler not built), an unreachable polis-api, or a timeout falls to Node, so the caller gets Node's 404, the same answer as when the route is off.
+
+Votes, comments, the next comment and `/api/v3/delphi/me` are not touched by it. Proved by case 63 of `queue-rs/polis-api/conformance/nginx-routing.sh`.
