@@ -1,14 +1,15 @@
-//! `polis delphi access list | grant <UID> | revoke <UID>`: list, give and remove
-//! the Polis 2 permission (one row per account) through the selected site's
-//! typed route. Accounts are named by number only. Every number and sentence
+//! `polis delphi access list | grant <EMAIL|UID> | revoke <EMAIL|UID>`: list, give
+//! and remove the Polis 2 permission (one row per account) through the selected
+//! site's typed route. The site finds the account an email belongs to. These
+//! commands exist only for a site administrator (site_admin.rs). Every number and sentence
 //! printed comes from the site's answer; a missing field is an incomplete
 //! answer, never filled in. No token is ever printed.
 use crate::{client, profiles};
 use clap::ArgMatches;
 use polis_contracts::{
     delphi_entitlements::{
-        code, ChangeResponse, GrantRequest, ListResponse, RevokeRequest, Row, Source, MAX_ROWS,
-        PATH,
+        code, valid_email, Account, ChangeResponse, GrantRequest, ListResponse, RevokeRequest, Row,
+        Source, MAX_ROWS, PATH,
     },
     Error, Result,
 };
@@ -53,6 +54,35 @@ pub(crate) fn parse_uid(raw: &str) -> Result<i32> {
         .ok()
         .filter(|n| *n >= 1)
         .ok_or_else(refused)
+}
+
+/// An email when there is an @ in it, otherwise an account number.
+fn parse_account(raw: &str) -> Result<Account> {
+    if !raw.contains('@') {
+        return parse_uid(raw)
+            .map(Account::Uid)
+            .map_err(|_| Error::input("Use the account's email, or its account number (uid): a decimal from 1 to 2147483647."));
+    }
+    if !valid_email(raw) {
+        return Err(Error::input("That is not an email address."));
+    }
+    Ok(Account::Email(raw.to_owned()))
+}
+
+/// Whether an answer is about the account that was asked for. For an email the
+/// site chose the account, so the row must carry that email.
+fn answers(account: &Account, change: &ChangeResponse) -> bool {
+    match account {
+        Account::Uid(uid) => change.uid == *uid,
+        Account::Email(email) => {
+            change.uid >= 1
+                && change.row.as_ref().is_none_or(|row| {
+                    row.email
+                        .as_ref()
+                        .is_some_and(|held| held.to_lowercase() == email.to_lowercase())
+                })
+        }
+    }
 }
 
 fn source(m: &ArgMatches) -> Option<Source> {
@@ -133,14 +163,20 @@ pub fn execute(
         }
         "delphi access grant" | "delphi access revoke" => {
             let grant = path == "delphi access grant";
-            let uid = parse_uid(m.get_one::<String>("uid").map(String::as_str).unwrap_or(""))?;
+            let account = parse_account(
+                m.get_one::<String>("account")
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            )?;
+            let (uid, email) = account.clone().into_parts();
             let encoded = if grant {
                 serde_json::to_value(GrantRequest {
                     uid,
+                    email,
                     source: source(m),
                 })
             } else {
-                serde_json::to_value(RevokeRequest { uid })
+                serde_json::to_value(RevokeRequest { uid, email })
             };
             let body = encoded.map_err(|_| Error::input("Cannot encode the request."))?;
             let c = client(config, site, timeout, true)?;
@@ -157,13 +193,13 @@ pub fn execute(
             let row_ok = change
                 .row
                 .as_ref()
-                .is_none_or(|r| r.uid == uid && valid_row(r));
+                .is_none_or(|r| r.uid == change.uid && valid_row(r));
             let shape_ok = if grant {
                 change.row.is_some()
             } else {
                 change.changed == change.row.is_some()
             };
-            if change.uid != uid || !row_ok || !shape_ok {
+            if !answers(&account, &change) || !row_ok || !shape_ok {
                 return Err(incomplete());
             }
             serde_json::to_value(&change).map_err(|_| incomplete())
@@ -246,7 +282,11 @@ pub fn text(action: &str, value: &Value) -> String {
     let Ok(change) = serde_json::from_value::<ChangeResponse>(value.clone()) else {
         return String::new();
     };
-    let uid = change.uid;
+    // The email beside the number, so a give by either one shows whose it is.
+    let uid = match change.row.as_ref().and_then(|r| r.email.as_deref()) {
+        Some(email) => format!("{} ({email})", change.uid),
+        None => change.uid.to_string(),
+    };
     let line = match (action, change.changed) {
         ("grant", true) => format!("Account {uid} now has the Polis 2 permission."),
         ("grant", false) => format!(
@@ -284,6 +324,26 @@ mod tests {
         ] {
             let e = parse_uid(bad).unwrap_err();
             assert_eq!(e.exit, 2, "{bad}");
+        }
+    }
+    #[test]
+    fn an_at_sign_makes_it_an_email() {
+        assert_eq!(
+            parse_account("person@example.test").unwrap(),
+            Account::Email("person@example.test".into())
+        );
+        assert_eq!(parse_account("1234").unwrap(), Account::Uid(1234));
+        for bad in [
+            "person",
+            "@",
+            "a@",
+            "@b",
+            "a@b@c",
+            "a b@example.test",
+            "0",
+            "",
+        ] {
+            assert_eq!(parse_account(bad).unwrap_err().exit, 2, "{bad}");
         }
     }
     #[test]

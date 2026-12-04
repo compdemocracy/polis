@@ -1,6 +1,20 @@
 //! Anonymous and existing-participant next-statement reads; unsupported identity, topical and translation work
 //! hands back to Node before admission. A separate pool and a short total
 //! deadline keep this hop from queuing behind slower API routes.
+//!
+//! Two request forms are read. The participation client sends
+//! `conversation_id`, `lang` and sometimes `initial_tid`. The legacy
+//! participation client sends `not_voted_by_pid` (its participant number, or
+//! minus one before it has one) and `limit=1` beside them (`js/stores/polis.js`,
+//! `getNextComment`, and the preload in `js/routers/main-polis-router.js`).
+//! Node reads no `limit` on this route, so any value is ignored here too. Node
+//! resolves `not_voted_by_pid` with `resolve_pidThing` and then prefers the
+//! token's participant (`handle_GET_nextComment`: `req.p.pid ??
+//! req.p.not_voted_by_pid`); with no token it trusts the number as sent. This
+//! read does not trust it: minus one (`ANONYMOUS_PARTICIPANT_ID`) names no
+//! participant and is read as its absence, and a participant number is served
+//! only beside a verified token, and only when it is that token's own
+//! participant. Anything else goes back to Node.
 #[cfg(test)]
 use crate::js;
 use crate::{
@@ -19,7 +33,23 @@ pub(crate) use crate::next_priorities::Priorities;
 
 pub const PATH: &str = "/api/v3/nextComment";
 const REJECTED_COMMENT_MOD: i32 = -1;
-const ANONYMOUS_PARTICIPANT_ID: i32 = -1;
+pub(crate) const ANONYMOUS_PARTICIPANT_ID: i32 = -1;
+/// The longest `lang` taken here: Node's `getStringLimitLength(1, 10)`.
+const LANG_MAX_LENGTH: usize = 10;
+
+/// Whether Node's translation provider is off, read once:
+/// `SHOULD_USE_TRANSLATION_API=false`, the setting the vote writer and the
+/// shadow already require before they start. With the provider off, Node's
+/// answer to a request naming a language carries the chosen comment's stored
+/// translations and nothing else (`ensureTranslations`, whose provider call
+/// returns nothing). Any other value, unset included, is treated as on, and a
+/// request naming a language is handed back.
+fn translation_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("SHOULD_USE_TRANSLATION_API").ok().as_deref() == Some("false")
+    })
+}
 pub(crate) const DEADLINE: Duration = Duration::from_millis(75);
 pub(crate) fn pool_limits() -> db::Limits {
     db::Limits {
@@ -34,23 +64,64 @@ struct Query {
     cid: String,
     without: Vec<i32>,
     initial: Option<i32>,
+    /// The participant's language, when the request names one and the
+    /// translation provider is off (`translation_off`).
+    lang: Option<String>,
+    /// The legacy client's `not_voted_by_pid`: `ANONYMOUS_PARTICIPANT_ID`, or
+    /// a participant number that must be the verified token's own participant
+    /// (`read_until`).
+    not_voted_by: Option<i32>,
+}
+/// `not_voted_by_pid` as this read takes it: exactly minus one (the client's
+/// `ANONYMOUS_PARTICIPANT_ID`), or a participant number written as plain
+/// decimal digits with no sign, no leading zero, no space and no fraction,
+/// within an i32. Node's `_integerOrUndefined` takes more (`parseInt`: "5abc"
+/// is 5, " 5" is 5, "1.5" is 1, and a value it cannot read is no participant
+/// at all); every such spelling is Node's to answer.
+fn legacy_pid(s: &str) -> Option<i32> {
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, s),
+    };
+    if digits.is_empty()
+        || digits.len() > 10
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let n = digits.parse::<i32>().ok()?;
+    if !negative {
+        return Some(n);
+    }
+    (n.checked_neg() == Some(ANONYMOUS_PARTICIPANT_ID)).then_some(ANONYMOUS_PARTICIPANT_ID)
+}
+/// Whether the query's `not_voted_by_pid` names a participant other than the
+/// one this read resolved: a number (not minus one) with no participant
+/// resolved, or a number that is not the resolved participant's. Node would
+/// answer with the token's participant; such a request is Node's to answer.
+fn names_another_participant(not_voted_by: Option<i32>, pid: Option<i32>) -> bool {
+    not_voted_by.is_some_and(|n| n >= 0 && Some(n) != pid)
 }
 impl Query {
     #[cfg(test)]
     fn parse(req: &Request) -> Option<Self> {
-        Self::parse_reasoned(req).ok()
+        Self::parse_reasoned(req, true).ok()
     }
 
     /// `parse`, with the reason a request is handed back: one word of a
     /// closed set, never a key or a value of the request. The checks and
     /// their results are the same; a copy's observation records the reason.
-    fn parse_reasoned(req: &Request) -> Result<Self, &'static str> {
+    /// `translation_off` is whether Node's translation provider is off
+    /// (`translation_off()`); a request naming a language is served only then.
+    fn parse_reasoned(req: &Request, translation_off: bool) -> Result<Self, &'static str> {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
             return Err("shape_method");
         }
-        if req.headers.get("cookie").is_some() {
-            return Err("cookie");
-        }
+        // Node's API reads no cookie: it authenticates with the Authorization
+        // header alone. A Cookie header (the analytics cookies a browser sends
+        // with every request, among them) changes nothing here, as it changes
+        // nothing on Node.
         if ["content-length", "transfer-encoding"]
             .iter()
             .any(|h| req.headers.get(h).is_some())
@@ -60,9 +131,17 @@ impl Query {
         let p = params::parse_query(req.query().unwrap_or_default());
         // An allowlist also catches identity aliases added to Node later.
         let o = &p;
-        if o.iter()
-            .any(|(k, _)| !matches!(k.as_str(), "conversation_id" | "without" | "initial_tid"))
-        {
+        if o.iter().any(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "conversation_id"
+                    | "without"
+                    | "initial_tid"
+                    | "lang"
+                    | "not_voted_by_pid"
+                    | "limit"
+            )
+        }) {
             return Err(unlisted_keys(o.iter().map(|(k, _)| k.as_str())));
         }
         let Some(Js::Str(cid)) = o.get("conversation_id") else {
@@ -90,34 +169,71 @@ impl Query {
                 Some(n as i32)
             }
         };
+        // The legacy client's participant number. A repeated key, an array or
+        // any spelling `legacy_pid` does not take goes back to Node. A number
+        // with no token behind it is one Node would trust as sent: Node's.
+        let not_voted_by = match o.get("not_voted_by_pid") {
+            None => None,
+            Some(Js::Str(s)) => Some(legacy_pid(s).ok_or("pid_parameter")?),
+            Some(_) => return Err("pid_parameter"),
+        };
+        if not_voted_by.is_some_and(|n| n >= 0) && req.headers.get("authorization").is_none() {
+            return Err("pid_parameter");
+        }
+        // Node's parser for this key is `want("lang", getStringLimitLength(1,
+        // 10))`. Only a plain ASCII string of 1 to 10 characters is taken here,
+        // where every way of counting its length agrees; anything else (empty,
+        // too long, repeated, an array) is Node's to answer. Node's parser also
+        // strips leading and trailing spaces after its length check, so a
+        // language of spaces only reaches it as none and answers `[]`: a
+        // language that starts or ends with a space is Node's to answer too.
+        let lang = match o.get("lang") {
+            None => None,
+            Some(Js::Str(s))
+                if !s.is_empty()
+                    && s.len() <= LANG_MAX_LENGTH
+                    && s.is_ascii()
+                    && !s.starts_with(' ')
+                    && !s.ends_with(' ') =>
+            {
+                Some(s.clone())
+            }
+            Some(_) => return Err("param_lang"),
+        };
+        // With the provider on, Node may ask it to translate the chosen
+        // comment and store the result: that stays on Node.
+        if lang.is_some() && !translation_off {
+            return Err("lang");
+        }
         Ok(Self {
             cid: cid.trim_matches(' ').into(),
             without,
             initial,
+            lang,
+            not_voted_by,
         })
     }
 }
 /// The reason for a query that carries a key outside the allowlist, as the
 /// class of the keys it carries and never a key: a key no client of this
-/// repository sends, an external id, the language (the participation clients
-/// send it), a participant number, or the last two together.
+/// repository sends, an external id, or a participant number.
 fn unlisted_keys<'a>(keys: impl Iterator<Item = &'a str>) -> &'static str {
-    let (mut lang, mut pid, mut xid, mut other) = (false, false, false, false);
+    let (mut xid, mut other) = (false, false);
     for key in keys {
         match key {
-            "conversation_id" | "without" | "initial_tid" => {}
-            "lang" => lang = true,
-            "pid" | "not_voted_by_pid" => pid = true,
+            "conversation_id" | "without" | "initial_tid" | "lang" | "not_voted_by_pid"
+            | "limit" => {}
+            "pid" => {}
             "xid" => xid = true,
             _ => other = true,
         }
     }
-    match (other, xid, lang, pid) {
-        (true, ..) => "query_key",
-        (_, true, ..) => "xid",
-        (_, _, true, true) => "lang_and_pid",
-        (_, _, true, false) => "lang",
-        _ => "pid_parameter",
+    if other {
+        "query_key"
+    } else if xid {
+        "xid"
+    } else {
+        "pid_parameter"
     }
 }
 pub(crate) fn eligible(app: &App, req: &Request) -> bool {
@@ -132,7 +248,7 @@ pub(crate) fn ineligible(app: &App, req: &Request) -> Option<&'static str> {
     if app.next_comment_db.is_none() {
         return Some("unconfigured");
     }
-    match Query::parse_reasoned(req) {
+    match Query::parse_reasoned(req, translation_off()) {
         Err(reason) => Some(reason),
         Ok(q) if !(q.initial.is_some() || app.next_comment_plain) => Some("plain_off"),
         Ok(_) => None,
@@ -203,6 +319,39 @@ fn read(
         },
     )
 }
+/// Node's `getCommentTranslations`: every stored translation of one comment,
+/// in the order the database returns them, each with its columns in their
+/// stored order. Integers stay numbers and BIGINT values become strings, as
+/// node-postgres gives them; a column of any other type is not modelled, and
+/// the request goes back to Node. A failed read goes back to Node too, which
+/// answers it the same way.
+fn stored_translations(c: &mut Client, zid: i32, tid: i32) -> Result<Vec<Js>> {
+    c.query(
+        "select * from comment_translations where zid = ($1) and tid = ($2);",
+        &[&zid, &tid],
+    )?
+    .iter()
+    .map(|row| {
+        let mut out = Obj::new();
+        for (index, column) in row.columns().iter().enumerate() {
+            let value = match *column.type_() {
+                postgres::types::Type::INT4 => row
+                    .try_get::<_, Option<i32>>(index)?
+                    .map(|n| Js::Num(f64::from(n))),
+                postgres::types::Type::INT8 => row
+                    .try_get::<_, Option<i64>>(index)?
+                    .map(|n| Js::Str(n.to_string())),
+                postgres::types::Type::VARCHAR | postgres::types::Type::TEXT => {
+                    row.try_get::<_, Option<String>>(index)?.map(Js::Str)
+                }
+                _ => bail!("unsupported translation column"),
+            };
+            out.set(column.name(), value.unwrap_or(Js::Null));
+        }
+        Ok(Js::Obj(out))
+    })
+    .collect()
+}
 /// What a read gives: the answer, or the reason it is handed back with the
 /// conversation number when the read got that far.
 pub(crate) enum Read {
@@ -249,6 +398,11 @@ fn read_until(
     } else {
         None
     };
+    // The legacy client's participant number must be the token's own
+    // participant (`parse_reasoned` already refused one with no token).
+    if names_another_participant(q.not_voted_by, pid) {
+        return Ok(Read::Handback("pid_parameter", Some(zid)));
+    }
     // A voted initial statement follows Node's normal-selection branch. Keep
     // that branch on Node until its initialStatus and fallback are certified.
     if let (Some(pid), Some(tid)) = (pid, q.initial)
@@ -346,7 +500,14 @@ fn read_until(
     let (remaining, total) = counts.ok_or_else(|| anyhow::anyhow!("missing counts"))?;
     selected.set("remaining", Js::Num(f64::from(remaining)));
     selected.set("total", Js::Num(f64::from(total)));
-    selected.set("translations", Js::Arr(vec![]));
+    // Node's `ensureTranslations` with the provider off: no language, an
+    // empty list; a language, whatever it is, the chosen comment's stored
+    // translations in every language and source, as its SELECT * gives them.
+    let translations = match &q.lang {
+        Some(_) => stored_translations(c, zid, tids[index])?,
+        None => vec![],
+    };
+    selected.set("translations", Js::Arr(translations));
     if let Some(pid) = pid {
         selected.set("currentPid", Js::Num(f64::from(pid)));
     }
@@ -373,7 +534,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let Some(pool) = &app.next_comment_db else {
         return reads::handback("unconfigured");
     };
-    let q = match Query::parse_reasoned(req) {
+    let q = match Query::parse_reasoned(req, translation_off()) {
         Ok(q) => q,
         Err(reason) => return reads::handback(reason),
     };
@@ -439,13 +600,19 @@ mod tests {
     }
     #[test]
     fn boundary_refuses_identity_translation_body_and_unknown_fields() {
-        let negative_pid = format!("conversation_id=a&not_voted_by_pid={REJECTED_PARAMETER_ID}");
         let negative_tid = format!("conversation_id=a&initial_tid={REJECTED_PARAMETER_ID}");
         for q in [
             "",
-            "conversation_id=a&lang=en",
+            "conversation_id=a&lang=",
+            "conversation_id=a&lang=abcdefghijk",
+            "conversation_id=a&lang=+",
+            "conversation_id=a&lang=%20%20",
+            "conversation_id=a&lang=%20en",
+            "conversation_id=a&lang[]=en",
+            "conversation_id=a&lang=%C3%A9",
+            "conversation_id=a&lang=en&pid=1",
             "conversation_id=a&pid=1",
-            negative_pid.as_str(),
+            "conversation_id=a&not_voted_by_pid=0",
             "conversation_id=a&xid=x",
             negative_tid.as_str(),
             "conversation_id=a&initial_tid=bad",
@@ -453,7 +620,7 @@ mod tests {
         ] {
             assert!(Query::parse(&request(q)).is_none(), "{q}");
         }
-        for h in ["cookie", "content-length", "transfer-encoding"] {
+        for h in ["content-length", "transfer-encoding"] {
             let mut r = request("conversation_id=a");
             r.headers = Headers::from_raw([(h, "value")]);
             assert!(Query::parse(&r).is_none());
@@ -464,6 +631,189 @@ mod tests {
         .unwrap();
         assert_eq!(q.without, vec![1, 0, 2]);
         assert_eq!(q.initial, Some(0));
+        assert_eq!(q.lang, None);
+        // Every participation client sends its language. With the provider
+        // off it is served; with it on, or unset, it is handed back.
+        let q = Query::parse(&request("conversation_id=a&lang=pt-BR&initial_tid=1")).unwrap();
+        assert_eq!(q.lang.as_deref(), Some("pt-BR"));
+        assert_eq!(
+            Query::parse_reasoned(&request("conversation_id=a&lang=en"), false).err(),
+            Some("lang")
+        );
+        assert!(Query::parse_reasoned(&request("conversation_id=a"), false).is_ok());
+        assert_eq!(
+            Query::parse_reasoned(&request("conversation_id=a&lang=abcdefghijk"), true).err(),
+            Some("param_lang")
+        );
+        assert_eq!(
+            Query::parse_reasoned(&request("conversation_id=a&lang=en&xid=x"), true).err(),
+            Some("xid")
+        );
+        assert_eq!(
+            Query::parse_reasoned(&request("conversation_id=a&lang=en&pid=1"), true).err(),
+            Some("pid_parameter")
+        );
+    }
+    /// Node reads no cookie, so the analytics cookies a browser sends with
+    /// every request change nothing: the same query, or the same reason to
+    /// hand back, as the request without them, whatever the translation
+    /// setting.
+    #[test]
+    fn an_analytics_cookie_is_read_as_no_cookie() {
+        const ANALYTICS: &str =
+            "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+        // The legacy client's form: before it has a participant number, and
+        // with its own number beside its token.
+        let legacy_anonymous =
+            format!("conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1");
+        let legacy_member = "conversation_id=a&not_voted_by_pid=7&limit=1";
+        for query in [
+            "conversation_id=a",
+            "conversation_id=a&without=1,2",
+            "conversation_id=a&initial_tid=0",
+            "conversation_id=a&lang=en",
+            legacy_anonymous.as_str(),
+            legacy_member,
+        ] {
+            for token in [None, Some("Bearer fixture")] {
+                for translation_off in [true, false] {
+                    let read = |cookie: bool| {
+                        let mut r = request(query);
+                        let mut headers = vec![];
+                        if let Some(token) = token {
+                            headers.push(("authorization", token));
+                        }
+                        if cookie {
+                            headers.push(("cookie", ANALYTICS));
+                        }
+                        r.headers = Headers::from_raw(headers);
+                        Query::parse_reasoned(&r, translation_off)
+                    };
+                    assert_eq!(
+                        format!("{:?}", read(true)),
+                        format!("{:?}", read(false)),
+                        "{query} {token:?}"
+                    );
+                }
+            }
+        }
+        assert!(Query::parse_reasoned(&request("conversation_id=a"), true).is_ok());
+        // The request the legacy client sends most: its own number beside its
+        // token, with the analytics cookies. It is read, as without them.
+        let mut r = request(legacy_member);
+        r.headers = Headers::from_raw([("authorization", "Bearer fixture"), ("cookie", ANALYTICS)]);
+        assert_eq!(
+            Query::parse_reasoned(&r, true).map(|q| q.not_voted_by),
+            Ok(Some(7))
+        );
+        let mut r = request(&legacy_anonymous);
+        r.headers = Headers::from_raw([("cookie", ANALYTICS)]);
+        assert_eq!(
+            Query::parse_reasoned(&r, true).map(|q| q.not_voted_by),
+            Ok(Some(ANONYMOUS_PARTICIPANT_ID))
+        );
+    }
+    #[test]
+    fn the_legacy_clients_form_is_read_and_a_participant_number_needs_a_token() {
+        // The legacy client's preload and its every later request: no token
+        // yet, or one; `limit` beside them, which Node never reads.
+        let anonymous =
+            format!("conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1");
+        let q = Query::parse(&request(&anonymous)).unwrap();
+        assert_eq!(q.not_voted_by, Some(ANONYMOUS_PARTICIPANT_ID));
+        assert!(q.without.is_empty());
+        assert_eq!(q.initial, None);
+        for limit in [
+            "limit=1",
+            "limit=",
+            "limit=bad",
+            "limit%5B%5D=1",
+            "limit=1&limit=2",
+        ] {
+            let q = Query::parse(&request(&format!("conversation_id=a&{limit}")));
+            assert_eq!(q.map(|q| q.not_voted_by), Some(None), "{limit}");
+        }
+        // jQuery sends an array as `without[]`, repeated.
+        let q = Query::parse(&request(&format!(
+            "{anonymous}&lang=en&without%5B%5D=4&without%5B%5D=5"
+        )))
+        .unwrap();
+        assert_eq!(q.without, vec![4, 5]);
+        assert_eq!(q.lang.as_deref(), Some("en"));
+        // A participant number with no token behind it is one Node trusts as
+        // sent: Node's to answer.
+        for pid in ["0", "7"] {
+            assert_eq!(
+                Query::parse_reasoned(
+                    &request(&format!("conversation_id=a&not_voted_by_pid={pid}&limit=1")),
+                    true
+                )
+                .err(),
+                Some("pid_parameter"),
+                "{pid}"
+            );
+        }
+        let with_token = |q: &str| {
+            let mut r = request(q);
+            r.headers = Headers::from_raw([("authorization", "Bearer fixture")]);
+            Query::parse_reasoned(&r, true)
+        };
+        // With a token the number is read; whether it is the token's own
+        // participant is decided once the token is resolved.
+        for (pid, n) in [("0", 0), ("7", 7), ("2147483647", i32::MAX)] {
+            let q = with_token(&format!("conversation_id=a&not_voted_by_pid={pid}&limit=1"));
+            assert_eq!(q.map(|q| q.not_voted_by), Ok(Some(n)), "{pid}");
+        }
+        let q = with_token(&anonymous);
+        assert_eq!(
+            q.map(|q| q.not_voted_by),
+            Ok(Some(ANONYMOUS_PARTICIPANT_ID))
+        );
+        // Spellings Node's parseInt reads one way or another, and repeats:
+        // Node's to answer, token or not.
+        for value in [
+            "not_voted_by_pid=",
+            "not_voted_by_pid=-2",
+            "not_voted_by_pid=-0",
+            "not_voted_by_pid=%2B1",
+            "not_voted_by_pid=01",
+            "not_voted_by_pid=1.5",
+            "not_voted_by_pid=5abc",
+            "not_voted_by_pid=%205",
+            "not_voted_by_pid=0x5",
+            "not_voted_by_pid=2147483648",
+            "not_voted_by_pid=1&not_voted_by_pid=1",
+            "not_voted_by_pid%5B%5D=1",
+        ] {
+            assert_eq!(
+                with_token(&format!("conversation_id=a&{value}")).err(),
+                Some("pid_parameter"),
+                "{value}"
+            );
+        }
+        // Every other identity key is still Node's.
+        assert_eq!(
+            with_token(&format!("{anonymous}&pid=1")).err(),
+            Some("pid_parameter")
+        );
+        assert_eq!(with_token(&format!("{anonymous}&xid=x")).err(), Some("xid"));
+    }
+    #[test]
+    fn a_participant_number_must_be_the_tokens_own() {
+        assert!(!names_another_participant(None, None));
+        assert!(!names_another_participant(None, Some(3)));
+        assert!(!names_another_participant(
+            Some(ANONYMOUS_PARTICIPANT_ID),
+            None
+        ));
+        assert!(!names_another_participant(
+            Some(ANONYMOUS_PARTICIPANT_ID),
+            Some(3)
+        ));
+        assert!(!names_another_participant(Some(3), Some(3)));
+        assert!(!names_another_participant(Some(0), Some(0)));
+        assert!(names_another_participant(Some(3), Some(4)));
+        assert!(names_another_participant(Some(0), None));
     }
     #[test]
     fn weighted_selection_preserves_zero_fallback_and_random_value() {
@@ -505,6 +855,21 @@ mod tests {
         assert_eq!(o.get("remaining"), Some(&Js::Num(3.0)));
         assert!(o.get("uid").is_none());
         assert!(o.get("currentPid").is_none());
+        // The legacy client's form with no token is the same anonymous read.
+        let legacy = read(
+            &mut c,
+            Query::parse(&request(&format!(
+                "conversation_id=a&not_voted_by_pid={ANONYMOUS_PARTICIPANT_ID}&limit=1"
+            )))
+            .unwrap(),
+            "test",
+            0.25,
+            &Priorities::new(10),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(legacy, v);
         let v = read(
             &mut c,
             q("conversation_id=a&initial_tid=0&without=0"),
@@ -585,6 +950,67 @@ mod tests {
             .is_err(),
             "empty normal reads must preserve dependency failures"
         );
+        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .unwrap();
+    }
+    #[cfg(feature = "db-tests")]
+    #[test]
+    fn a_language_answers_the_stored_translations_node_answers_with_its_provider_off() {
+        let url = std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap();
+        let mut c = Client::connect(&url, postgres::NoTls).unwrap();
+        let schema = format!("next_lang_test_{}", std::process::id());
+        c.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema};
+        CREATE TABLE zinvites(zid integer,zinvite text); CREATE TABLE conversations(zid integer,strict_moderation boolean);
+        CREATE TABLE comments(zid integer,tid integer,txt text,created bigint,quote_src_url text,is_seed boolean,is_meta boolean,lang text,pid integer,original_id uuid,active boolean,velocity real,mod integer);
+        CREATE TABLE votes_latest_unique(zid integer,pid integer,tid integer,vote integer);
+        CREATE TABLE math_main(zid integer,math_env text,math_tick bigint,data jsonb);
+        CREATE TABLE comment_translations(zid integer NOT NULL,tid integer NOT NULL,src integer NOT NULL,txt varchar(9999) NOT NULL,lang varchar(10) NOT NULL,created bigint,modified bigint);
+        CREATE FUNCTION get_visible_comments(integer) RETURNS TABLE(tid integer) LANGUAGE SQL AS 'select tid from comments where zid=$1 AND active=true AND mod>=0';
+        INSERT INTO zinvites VALUES(1,'a'); INSERT INTO conversations VALUES(1,false);
+        INSERT INTO comments VALUES (1,0,'only',10,null,false,false,'en',0,null,true,1,0);
+        INSERT INTO comment_translations VALUES (1,0,-1,'seul','fr',100,101),(1,0,7,'nur','de',200,null),(1,1,-1,'autre','fr',1,1);")).unwrap();
+        let mut next = |s: &str| {
+            read(
+                &mut c,
+                Query::parse(&request(s)).unwrap(),
+                "test",
+                0.0,
+                &Priorities::new(10),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        // Every stored row of the chosen comment, whatever the language asked
+        // for (Node's sameLanguage and hasMatch only decide whether to ask the
+        // provider, which is off).
+        let stored = js::parse(
+            r#"[{"zid":1,"tid":0,"src":-1,"txt":"seul","lang":"fr","created":"100","modified":"101"},{"zid":1,"tid":0,"src":7,"txt":"nur","lang":"de","created":"200","modified":null}]"#,
+        )
+        .unwrap();
+        for query in [
+            "conversation_id=a&lang=fr",
+            "conversation_id=a&lang=en",
+            "conversation_id=a&lang=zh-TW&initial_tid=0",
+        ] {
+            let v = next(query);
+            assert_eq!(
+                v.as_obj().unwrap().get("translations"),
+                Some(&stored),
+                "{query}"
+            );
+        }
+        for query in ["conversation_id=a", "conversation_id=a&initial_tid=0"] {
+            let v = next(query);
+            assert_eq!(
+                v.as_obj().unwrap().get("translations"),
+                Some(&Js::Arr(vec![])),
+                "{query}"
+            );
+        }
+        // An exhausted answer carries no translations, as on Node.
+        let v = next("conversation_id=a&lang=fr&without=0");
+        assert_eq!(v, Js::Obj(Obj::new()));
         c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .unwrap();
     }
@@ -735,6 +1161,19 @@ mod tests {
             Connector::Plain(Box::new(pg.clone())),
             crate::votes_famous::auth_pool_limits(),
         ));
+        // The narrative key routes' own pool (a writer: they add and revoke
+        // keys) and their identity pool, sized as in production.
+        app.delphi_narrative_keys = Some(crate::delphi_narrative_keys::NarrativeKeys::new(
+            db::Pool::writer(
+                Connector::Plain(Box::new(pg.clone())),
+                crate::delphi_narrative_keys::pool_limits(),
+            ),
+            db::Pool::new(
+                Connector::Plain(Box::new(pg.clone())),
+                crate::delphi_narrative_keys::auth_pool_limits(),
+            ),
+            vec!["generated-sealing-key".into()],
+        ));
         let app = Arc::new(app);
         async fn park(
             pool: Arc<db::Pool>,
@@ -798,7 +1237,59 @@ mod tests {
             isolated(&control_sample),
             "invalid isolation control: {control_sample:?}"
         );
-        // Each of the 20 pools this test saturates stays full through all loaded
+        // Node's conditional answer (Express 3 `res.send` over etag@1.7.0 and
+        // fresh@0.3.0): the answer's weak ETag sent back in If-None-Match is a
+        // 304 with that ETag and no Content-Type or Content-Length; any other
+        // tag is the 200 again. "{}" is this conversation's answer.
+        async fn answered(app: &Arc<App>, headers: &[(&str, &str)]) -> Outgoing {
+            for _ in 0..4 {
+                let mut req = request("conversation_id=empty");
+                req.headers = Headers::from_raw(headers.iter().copied());
+                let out = route::handle(app.clone(), req).await;
+                if out.status != 502 {
+                    return out;
+                }
+            }
+            panic!("next statement never answered inside its deadline");
+        }
+        fn header<'a>(out: &'a Outgoing, name: &str) -> Option<&'a str> {
+            out.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+        let first = answered(&control, &[]).await;
+        assert_eq!(first.status, 200);
+        assert_eq!(
+            header(&first, "ETag"),
+            Some(r#"W/"2-mZFLkyvTelC5g8XnyQrpOw""#)
+        );
+        for tag in [
+            r#"W/"2-mZFLkyvTelC5g8XnyQrpOw""#,
+            r#"W/"0-stale", W/"2-mZFLkyvTelC5g8XnyQrpOw""#,
+            "*",
+        ] {
+            let again = answered(&control, &[("if-none-match", tag)]).await;
+            assert_eq!(again.status, 304, "{tag}");
+            assert_eq!(header(&again, "ETag"), header(&first, "ETag"));
+            assert_eq!(header(&again, "Content-Type"), None);
+            assert_eq!(header(&again, "Content-Length"), None);
+        }
+        for headers in [
+            &[("if-none-match", r#"W/"0-stale""#)][..],
+            // fresh@0.3.0 compares a tag with the ETag and with "W/" before
+            // it, never with the weak prefix taken off: the strong form of
+            // the same tag is answered in full, on Node as here.
+            &[("if-none-match", r#""2-mZFLkyvTelC5g8XnyQrpOw""#)][..],
+            &[
+                ("if-none-match", r#"W/"2-mZFLkyvTelC5g8XnyQrpOw""#),
+                ("cache-control", "no-cache"),
+            ][..],
+            &[("if-modified-since", "Tue, 14 Nov 2023 22:13:20 GMT")][..],
+        ] {
+            assert_eq!(answered(&control, headers).await.status, 200, "{headers:?}");
+        }
+        // Each of the 22 pools this test saturates stays full through all loaded
         // reads. Counters and available permits witness occupancy directly;
         // a task handle alone could still be pending after releasing its slot.
         let slower = [
@@ -842,6 +1333,14 @@ mod tests {
             (
                 "featured participants identity",
                 app.votes_famous_auth_db.as_ref().unwrap(),
+            ),
+            (
+                "narrative keys",
+                &app.delphi_narrative_keys.as_ref().unwrap().pool,
+            ),
+            (
+                "narrative keys identity",
+                &app.delphi_narrative_keys.as_ref().unwrap().auth,
             ),
         ]
         .map(|(name, pool)| (name, pool, size(pool)));
@@ -964,7 +1463,7 @@ mod tests {
         assert!(refused.is_err(), "dedicated pool must refuse writes");
         // Unsupported identity/translation traffic is refused even with no DB.
         for query in [
-            "conversation_id=empty&lang=en",
+            "conversation_id=empty&lang=abcdefghijk",
             "conversation_id=empty&xid=x",
         ] {
             assert_eq!(route::handle(app.clone(), request(query)).await.status, 502);

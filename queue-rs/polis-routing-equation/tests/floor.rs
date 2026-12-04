@@ -684,3 +684,61 @@ fn the_receipt_reader_refuses_inconsistent_floor_and_uniform_receipts() {
         assert!(Drawn::from_plain(&t).is_err(), "accepted {t}");
     }
 }
+
+/// The draw crate's floor draw over parts given from outside a plan (as a
+/// stored plan's reader will give them) draws exactly what the plan draws:
+/// the same receipts, by value and by their text, for 10,000 units, the same
+/// marginals, and the same refusals.
+#[test]
+fn floor_draw_over_stored_parts_equals_floor_plan_draw() {
+    use polis_routing_equation::{FloorParts, FloorRule};
+    use std::collections::{BTreeMap, BTreeSet};
+    for policy in [MetaPolicy::Exclude, MetaPolicy::Ordinary] {
+        let p = params(policy, 0.1);
+        let plan = plan(&p);
+        let w = plan.weights();
+        let scored: BTreeMap<CommentId, f64> =
+            w.scored().map(|(id, s)| (id, s.weight().get())).collect();
+        let unscored: BTreeSet<CommentId> = w.unscored().collect();
+        let excluded: BTreeSet<CommentId> = w.excluded().collect();
+        let meta: BTreeSet<CommentId> = [META, META_UNSCORED, META_NOWHERE].into_iter().collect();
+        let parts = FloorParts::new(
+            FloorRule::Floor1(p),
+            (policy == MetaPolicy::Exclude).then_some(&meta),
+            &excluded,
+            &scored,
+            |w: &f64| *w,
+            &unscored,
+        );
+        let provenance = WeightProvenance::Corrected(w.provenance());
+        let ids: Vec<CommentId> = scored
+            .keys()
+            .chain(unscored.iter())
+            .copied()
+            .filter(|id| !plan.excludes(*id))
+            .collect();
+        assert!(ids.len() >= 2, "too few candidates to compare: {ids:?}");
+        let c = Candidates::new(ids).unwrap();
+        let (ws, is) = (src("weights"), src("input"));
+        let (mp, mq) = (
+            plan.probabilities(&c).unwrap(),
+            parts.probabilities(&c).unwrap(),
+        );
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(mp.draw_weights()), bits(mq.draw_weights()));
+        for k in 0..10_000u32 {
+            let u = unit(f64::from(k) / 10_000.0);
+            let a = plan.draw(&c, u, &ws, &is).unwrap();
+            let b = parts.draw(&c, u, &ws, || provenance.clone(), &is).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(a.to_plain(), b.to_plain());
+        }
+        for refused in [META, META_UNSCORED, CommentId::new(999_999)] {
+            let c = Candidates::new(vec![A, refused]).unwrap();
+            assert_eq!(
+                plan.draw(&c, unit(0.5), &ws, &is),
+                parts.draw(&c, unit(0.5), &ws, || provenance.clone(), &is)
+            );
+        }
+    }
+}

@@ -1595,11 +1595,14 @@ fn a_second_first_voter_waits_on_the_participant_number_lock_at_most_its_bound()
         .unwrap();
     let rt = runtime();
     let app = app(&stage, &rt, true);
+    // The test's own work, done before the clock starts: signing loads the
+    // private key and checks its primes, which can take longer than the vote.
+    let member = member_token(&stage, 2, 0);
     let member_vote = |tid: u64| {
         let body =
             json!({"conversation_id": "2plain", "tid": tid, "vote": crate::votes::WIRE_AGREE});
         let started = std::time::Instant::now();
-        let (status, reply) = vote(&rt, &app, body, Some(&member_token(&stage, 2, 0)));
+        let (status, reply) = vote(&rt, &app, body, Some(&member));
         (status, reply, started.elapsed())
     };
     // The member's pools are opened before the measurement.
@@ -2945,12 +2948,12 @@ fn runtime_stopped_during_the_look(t: &Table) -> Seen {
 /// request's answer, if a request is left (its status, the pre-dispatch
 /// marker, a token that verifies for the person whose vote was stored); and
 /// exactly what the vote's outcome was counted as, across the first
-/// contact's four counters (`counted`, recorded per vote; the process-wide
+/// contact's five counters (`counted`, recorded per vote; the process-wide
 /// counters, which the module's other tests also raise, rise by at least as
 /// much). And, for every row in one place: a marked hand-back never comes
-/// with the person and the vote committed, except in the one accepted case,
-/// a COMMIT whose acknowledgement was lost and whose second look cannot
-/// tell, counted unresolved exactly once.
+/// with the person and the vote committed. A COMMIT whose acknowledgement
+/// was lost and whose second look cannot tell returns an unmarked error,
+/// counted unresolved exactly once.
 #[test]
 fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
     let stage = stage("first_contact_table");

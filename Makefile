@@ -43,6 +43,8 @@ define get_env_vars
 	$(eval COMPOSE_FILE_ARGS ?= -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.self-hosted.yml)
 	$(eval COMPOSE_FILE_ARGS += $(if $(filter true,$(POSTGRES_DOCKER)),--profile postgres,))
 	$(eval COMPOSE_FILE_ARGS += $(if $(filter true,$(LOCAL_SERVICES_DOCKER)),--profile local-services,))
+	$(eval COMPOSE_FILE_ARGS += $(if $(filter 1,$(lastword $(call parse_env_value,POLIS_JOBS_MATH_WORKER=))),--profile math-worker,))
+	$(eval COMPOSE_FILE_ARGS += $(if $(filter 1,$(lastword $(call parse_env_value,POLIS_JOBS_ROUTING_WORKER=))),--profile scores-worker,))
 endef
 
 # Support for detached mode
@@ -66,6 +68,8 @@ define setup_env
 	$(eval COMPOSE_FILE_ARGS = $(2))
 	$(eval COMPOSE_FILE_ARGS += $(if $(filter true,$(POSTGRES_DOCKER)),--profile postgres,))
 	$(eval COMPOSE_FILE_ARGS += $(if $(filter true,$(LOCAL_SERVICES_DOCKER)),--profile local-services,))
+	$(eval COMPOSE_FILE_ARGS += $(if $(filter 1,$(lastword $(call parse_env_value,POLIS_JOBS_MATH_WORKER=))),--profile math-worker,))
+	$(eval COMPOSE_FILE_ARGS += $(if $(filter 1,$(lastword $(call parse_env_value,POLIS_JOBS_ROUTING_WORKER=))),--profile scores-worker,))
 endef
 
 # Function to open psql shell
@@ -387,6 +391,10 @@ check-polis-routing-equation: ## Run the routing equation crate's checks
 .PHONY: check-polis-pca-kmeans
 check-polis-pca-kmeans: ## Run the vote matrix, PCA and k-means crate's checks
 	@bash ci/local/polis-pca-kmeans.sh
+
+.PHONY: check-polis-routing-draw
+check-polis-routing-draw: ## Run the routing draw crate's checks (the draw over given weights)
+	@bash ci/local/polis-routing-draw.sh
 
 .PHONY: check-polis-routing-plan
 check-polis-routing-plan: ## Run the routing plan crate's checks (the frames adapter)

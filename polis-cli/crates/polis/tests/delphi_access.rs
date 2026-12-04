@@ -1,5 +1,6 @@
-//! `polis delphi access list | grant <UID> | revoke <UID>` against a local
-//! fixture site: the request each command sends, its human and --json output,
+//! `polis delphi access list | grant <EMAIL|UID> | revoke <EMAIL|UID>` against a
+//! local fixture site, as a site administrator (tests/site_admin.rs has everyone
+//! else): the request each command sends, its human and --json output,
 //! and the exit for each answer the permission route can give. The token comes
 //! from POLIS_TOKEN_LOCAL; no saved sign-in or Keychain is read. Account
 //! numbers, emails and the host are made up.
@@ -9,6 +10,10 @@ use std::{
     net::TcpListener,
     process::{Command, Stdio},
 };
+
+#[allow(dead_code)]
+#[path = "common/site_admin.rs"]
+mod site_admin;
 
 const TOKEN: &str = "fixture-token-5b1c";
 const PATH: &str = "/api/v3/delphi/entitlements";
@@ -64,12 +69,13 @@ fn json_run(dir: &std::path::Path, args: &[&str]) -> (i32, Value) {
 }
 
 fn profile(dir: &std::path::Path, listener: &TcpListener) {
+    let origin = format!("http://{}", listener.local_addr().unwrap());
     std::fs::write(
         dir.join("profiles.json"),
-        json!({"default":"local","sites":{"local":format!("http://{}",listener.local_addr().unwrap())}})
-            .to_string(),
+        json!({"default":"local","sites":{"local":origin}}).to_string(),
     )
     .unwrap();
+    site_admin::mark(dir, "local", &origin, TOKEN);
 }
 
 fn server(dir: &std::path::Path, replies: Vec<Reply>) -> std::thread::JoinHandle<Vec<String>> {
@@ -239,6 +245,92 @@ fn grant_sends_the_account_number_and_reports_the_change() {
     for request in &requests {
         assert_line(request, "POST");
         assert_eq!(body_of(request), json!({"uid":1234}), "source omitted");
+    }
+}
+
+#[test]
+fn an_email_is_sent_as_it_is_typed_and_the_site_finds_the_account() {
+    let t = tempfile::tempdir().unwrap();
+    let email = "Person@example.test";
+    let held = row(1234, Some(7), "site_admin", Some("person@example.test"));
+    let change = json!({"uid":1234,"changed":true,"row":held});
+    let none = json!({"uid":1234,"changed":false,"row":null});
+    let s = server(
+        t.path(),
+        vec![ok(change.clone()), ok(change.clone()), ok(change), ok(none)],
+    );
+    let out = run(t.path(), &["delphi", "access", "grant", email]);
+    assert_eq!(out.exit, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "Account 1234 (person@example.test) now has the Polis 2 permission.\n"
+    );
+    let (exit, v) = json_run(t.path(), &["delphi", "access", "grant", email]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["data"]["uid"], 1234);
+    let out = run(t.path(), &["delphi", "access", "revoke", email]);
+    assert_eq!(out.exit, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "Account 1234 (person@example.test) no longer has the Polis 2 permission.\n"
+    );
+    let out = run(t.path(), &["delphi", "access", "revoke", email]);
+    assert_eq!(out.exit, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "Account 1234 did not have the Polis 2 permission; nothing changed.\n"
+    );
+    let requests = s.join().unwrap();
+    for (request, method) in requests.iter().zip(["POST", "POST", "DELETE", "DELETE"]) {
+        assert_line(request, method);
+        assert_eq!(body_of(request), json!({"email":email}), "no uid, no query");
+    }
+}
+
+#[test]
+fn an_email_the_site_refuses_is_said_plainly() {
+    for (status, code, message) in [
+        (
+            404,
+            "polis_err_delphi_entitlements_no_account_email",
+            "No account has that email on this site.",
+        ),
+        (
+            409,
+            "polis_err_delphi_entitlements_email_ambiguous",
+            "More than one account has that email on this site.",
+        ),
+    ] {
+        for command in ["grant", "revoke"] {
+            let t = tempfile::tempdir().unwrap();
+            let s = server(t.path(), vec![refusal(status, code)]);
+            let out = run(
+                t.path(),
+                &["delphi", "access", command, "person@example.test"],
+            );
+            assert_eq!(out.exit, 4, "{command}: {}", out.stderr);
+            assert!(out.stderr.contains(message), "{}", out.stderr);
+            assert!(out.stderr.contains(code), "{}", out.stderr);
+            assert!(!out.stderr.contains("person@"), "{}", out.stderr);
+            assert_eq!(s.join().unwrap().len(), 1, "no retry");
+        }
+    }
+}
+
+#[test]
+fn an_answer_about_another_email_is_not_believed() {
+    for email in [Some("other@example.test"), None] {
+        let t = tempfile::tempdir().unwrap();
+        let change =
+            json!({"uid":1234,"changed":true,"row":row(1234, Some(7), "site_admin", email)});
+        let s = server(t.path(), vec![ok(change)]);
+        let (exit, v) = json_run(
+            t.path(),
+            &["delphi", "access", "grant", "person@example.test"],
+        );
+        assert_eq!(exit, 1, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_response");
+        s.join().unwrap();
     }
 }
 
@@ -559,7 +651,7 @@ fn an_incomplete_answer_is_refused_not_filled_in() {
 }
 
 #[test]
-fn a_bad_account_number_sends_nothing() {
+fn a_bad_account_number_or_email_sends_nothing() {
     let t = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -572,7 +664,9 @@ fn a_bad_account_number_sends_nothing() {
             "abc",
             "1.5",
             "2147483648",
-            "someone@example.test",
+            "someone@",
+            "@example.test",
+            "some one@example.test",
         ] {
             let out = run(t.path(), &["delphi", "access", command, uid]);
             assert_eq!(out.exit, 2, "{command} {uid}: {}", out.stderr);
@@ -612,6 +706,7 @@ fn a_token_in_a_refusal_is_never_printed() {
 #[test]
 fn help_names_the_three_commands() {
     let t = tempfile::tempdir().unwrap();
+    profile(t.path(), &TcpListener::bind("127.0.0.1:0").unwrap());
     let out = run(t.path(), &["delphi", "access", "--help"]);
     assert_eq!(out.exit, 0);
     for word in ["list", "grant", "revoke"] {
@@ -621,4 +716,5 @@ fn help_names_the_three_commands() {
     assert_eq!(out.exit, 0, "{}", out.stderr);
     assert!(out.stdout.contains("--source"), "{}", out.stdout);
     assert!(out.stdout.contains("account number"), "{}", out.stdout);
+    assert!(out.stdout.contains("email"), "{}", out.stdout);
 }

@@ -75,10 +75,10 @@ impl Query {
     /// closed set, never a key or a value of the request. The checks and
     /// their results are the same; a copy's observation records the reason.
     fn parse_reasoned(req: &Request, body: &Js) -> Result<Self, &'static str> {
-        // Even a malformed credential belongs to Node's optional auth chain.
-        if req.headers.get("cookie").is_some() {
-            return Err("cookie");
-        }
+        // Node's API reads no cookie: it authenticates with the Authorization
+        // header alone. A Cookie header (the analytics cookies a browser sends
+        // with every request, among them) changes nothing here, as it changes
+        // nothing on Node.
         if req.headers.get("transfer-encoding").is_some() {
             return Err("shape_body");
         }
@@ -630,11 +630,34 @@ mod tests {
                 "{query}"
             );
         }
-        for name in ["cookie", "content-length", "transfer-encoding"] {
+        for name in ["content-length", "transfer-encoding"] {
             let mut req = request("conversation_id=abc");
             req.headers = Headers::from_raw([(name, "value")]);
             assert!(Query::parse(&req, &Js::Null).is_none(), "{name}");
         }
+    }
+    /// Node reads no cookie, so the analytics cookies a browser sends with
+    /// every request change nothing: the same query, or the same reason to
+    /// hand back, as the request without them.
+    #[test]
+    fn an_analytics_cookie_is_read_as_no_cookie() {
+        for query in [
+            "conversation_id=abc",
+            "conversation_id=abc&limit=2&tids=1,2",
+            "conversation_id=abc&moderation=true&include_voting_patterns=true",
+            "conversation_id=abc&report_id=x",
+            "conversation_id=abc&offset=-1",
+        ] {
+            let bare = Query::parse_reasoned(&request(query), &Js::Null);
+            let mut req = request(query);
+            req.headers = Headers::from_raw([(
+                "cookie",
+                "_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0",
+            )]);
+            let with = Query::parse_reasoned(&req, &Js::Null);
+            assert_eq!(format!("{with:?}"), format!("{bare:?}"), "{query}");
+        }
+        assert!(Query::parse_reasoned(&request("conversation_id=abc"), &Js::Null).is_ok());
     }
     #[cfg(feature = "db-tests")]
     #[test]

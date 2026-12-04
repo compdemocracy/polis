@@ -1,36 +1,67 @@
 #!/usr/bin/env bash
-# The routing comparison's key reaches the vote shadow alone: with an env file
-# that sets it, `docker compose config` shows it on polis-api-shadow and empty
-# on polis-api and polis-api-shadow-reads.
+# The routing comparison's settings, and those of the stored comment scores it
+# draws from, reach the vote shadow alone: with an env file that sets them,
+# `docker compose config` shows them on polis-api-shadow and empty on polis-api
+# and polis-api-shadow-reads. With none set, the list and the scores' database
+# are empty on polis-api-shadow too, which is off.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp "$root/example.env" "$work/.env"
-echo "POLIS_API_ROUTING_COMPARE_CONVERSATIONS=2example00,3example00" >> "$work/.env"
 # The services read the project's `.env` as their env file: the fixture is
 # that file, in a project directory of its own, so no checkout is touched.
 cp "$root/docker-compose.yml" "$work/docker-compose.yml"
 # The three Rust services are in the rust-api profile; without it `config`
 # leaves them out.
-config="$(cd "$work" && docker compose -f docker-compose.yml --profile rust-api config --format json 2>/dev/null)"
+compose() {
+  (cd "$work" && docker compose -f docker-compose.yml --profile rust-api config --format json 2>/dev/null)
+}
+config=""
 value() {
   printf '%s' "$config" | python3 -c '
 import json, sys
 env = json.load(sys.stdin)["services"][sys.argv[1]].get("environment", {})
-print(env.get("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "<unset>"))' "$1"
+print(env.get(sys.argv[2], "<unset>"))' "$1" "$2"
 }
 fail=0
 check() {
   local got
-  got="$(value "$1")"
-  if [ "$got" != "$2" ]; then
-    echo "FAIL $1: POLIS_API_ROUTING_COMPARE_CONVERSATIONS is '$got', expected '$2'"
+  got="$(value "$1" "$2")"
+  if [ "$got" != "$3" ]; then
+    echo "FAIL $1: $2 is '$got', expected '$3'"
     fail=1
   fi
 }
-check polis-api-shadow "2example00,3example00"
-check polis-api ""
-check polis-api-shadow-reads ""
-[ "$fail" = 0 ] && echo "PASS routing compare key only on the vote shadow"
+config="$(compose)"
+check polis-api-shadow POLIS_API_ROUTING_COMPARE_CONVERSATIONS ""
+check polis-api-shadow POLIS_API_ROUTING_WEIGHTS_DATABASE_URL ""
+check polis-api-shadow POLIS_API_ROUTING_WEIGHTS_ENV math-1
+check polis-api-shadow POLIS_API_ROUTING_PLAN_CACHE_BYTES 67108864
+
+rule='{"rule":"stored-weights/1","params":{},"terms":[]}'
+{
+  echo "POLIS_API_ROUTING_COMPARE_CONVERSATIONS=2example00,3example00"
+  echo "POLIS_API_ROUTING_COMPARE_RULE=$rule"
+  echo "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=postgres://reader:example@db.example/polis"
+  echo "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=/run/secrets/example"
+  # The scores worker's own key; the shadow's is made from it, never set.
+  echo "POLIS_MATH_QUEUE_ENV=math-example"
+  echo "POLIS_API_ROUTING_WEIGHTS_ENV=not-this-one"
+  echo "POLIS_API_ROUTING_PLAN_CACHE_BYTES=1234567"
+} >> "$work/.env"
+config="$(compose)"
+while IFS='|' read -r name expected; do
+  check polis-api-shadow "$name" "$expected"
+  check polis-api "$name" ""
+  check polis-api-shadow-reads "$name" ""
+done << EXPECTED
+POLIS_API_ROUTING_COMPARE_CONVERSATIONS|2example00,3example00
+POLIS_API_ROUTING_COMPARE_RULE|$rule
+POLIS_API_ROUTING_WEIGHTS_DATABASE_URL|postgres://reader:example@db.example/polis
+POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE|/run/secrets/example
+POLIS_API_ROUTING_WEIGHTS_ENV|math-example
+POLIS_API_ROUTING_PLAN_CACHE_BYTES|1234567
+EXPECTED
+[ "$fail" = 0 ] && echo "PASS routing comparison settings only on the vote shadow"
 exit "$fail"

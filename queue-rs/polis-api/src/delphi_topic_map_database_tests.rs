@@ -3151,3 +3151,222 @@ fn a_named_derived_job_answers_as_its_source() {
         );
     });
 }
+
+/// A run published in `scope` of conversation `zid`, created on day `day`
+/// of 2026-11: its map stored (`Some(Some(map))`), a stored no-map reason
+/// (`Some(None)`, too few comments) or nothing stored (`None`).
+fn newest_fixture(
+    c: &mut postgres::Client,
+    zid: i32,
+    selection: &str,
+    day: u8,
+    scope: &str,
+    map: Option<Option<&Stored>>,
+) -> String {
+    let artifact = uuid(0xa400);
+    let at = format!("2026-11-{day:02}T00:00:00.000000Z");
+    let rows = match map {
+        Some(Some(_)) => Some((3, artifact.as_str())),
+        Some(None) => Some((1, artifact.as_str())),
+        None => None,
+    };
+    let job = listed_run(c, "test", zid, selection, &at, rows, None);
+    match map {
+        Some(Some(m)) => wire_at(c, "test", &artifact, &map_family(zid, m), &job),
+        Some(None) => wire_at(
+            c,
+            "test",
+            &artifact,
+            &no_map_family(zid, "too_few_comments"),
+            &job,
+        ),
+        None => {}
+    }
+    publish(c, "test", zid, scope, &job, &artifact);
+    job
+}
+
+const NAMER: &str = "bedrock.claude-sonnet-5-5.p1.default";
+
+/// The newest run of a comment rule whose map is stored is that rule's
+/// current map, named or not. A run whose topics a model named publishes in
+/// the rule's named scope (`<scope>:names:<namer>`); when it is newer than
+/// the keyword run, the plain address, the rule's address and the list's
+/// `current` all answer it. Each rule weighs only its own named runs.
+#[test]
+fn the_newest_run_with_a_stored_map_is_the_current_map_named_or_not() {
+    let db = Db::new("newest");
+    let (keyword_map, named_map) = (stored(document(300, "k")), stored(document(200, "n")));
+    let (pv, ac) = ("participant_visible/1", "all_comments/1");
+    let mut c = db.connect();
+    c.batch_execute(&format!("INSERT INTO reports VALUES('r1',{ZID})"))
+        .unwrap();
+    let keyword = newest_fixture(&mut c, ZID, pv, 1, "delphi", Some(Some(&keyword_map)));
+    let named = newest_fixture(
+        &mut c,
+        ZID,
+        pv,
+        4,
+        &format!("delphi:names:{NAMER}"),
+        Some(Some(&named_map)),
+    );
+    // Every comment: the keyword run is newer than its named run.
+    let all = newest_fixture(
+        &mut c,
+        ZID,
+        ac,
+        3,
+        "delphi:all_comments",
+        Some(Some(&keyword_map)),
+    );
+    let all_named = newest_fixture(
+        &mut c,
+        ZID,
+        ac,
+        2,
+        &format!("delphi:all_comments:names:{NAMER}"),
+        Some(Some(&named_map)),
+    );
+    runtime().block_on(async {
+        let app = Arc::new(app_on(&db));
+        let url = "/api/v3/delphi/topicMap?report_id=r1";
+        for target in [
+            url.to_owned(),
+            format!("{url}&selection=participant_visible"),
+        ] {
+            let out = crate::dispatch(app.clone(), None, with(&target, &[])).await;
+            assert_eq!(out.status, 200, "{target}");
+            assert_eq!(text(&out), named_map.document, "{target}");
+            assert_eq!(header(&out, contract::HEADER_JOB), Some(named.as_str()));
+            assert_eq!(
+                header(&out, contract::HEADER_SCOPE),
+                Some(format!("delphi:names:{NAMER}").as_str())
+            );
+            assert_eq!(header(&out, contract::HEADER_SELECTION), Some(pv));
+        }
+        let out = crate::dispatch(
+            app.clone(),
+            None,
+            with(&format!("{url}&selection=all_comments"), &[]),
+        )
+        .await;
+        assert_eq!(out.status, 200);
+        assert_eq!(text(&out), keyword_map.document);
+        assert_eq!(header(&out, contract::HEADER_JOB), Some(all.as_str()));
+        assert_eq!(
+            header(&out, contract::HEADER_SCOPE),
+            Some("delphi:all_comments")
+        );
+        // The list marks the same runs current.
+        let current = |list: &contract::JobList| -> Vec<String> {
+            list.jobs
+                .iter()
+                .filter(|j| j.current)
+                .map(|j| j.job_id.clone())
+                .collect()
+        };
+        let out = crate::dispatch(app.clone(), None, with(&format!("{url}&list=jobs"), &[])).await;
+        let list = listed(&out);
+        assert_eq!(list.jobs.len(), 4);
+        assert_eq!(current(&list), vec![named.clone()]);
+        let out = crate::dispatch(
+            app.clone(),
+            None,
+            with(&format!("{url}&list=jobs&selection=all_comments"), &[]),
+        )
+        .await;
+        let list = listed(&out);
+        assert_eq!(current(&list), vec![all.clone()]);
+        assert!(
+            list.jobs
+                .iter()
+                .any(|j| j.job_id == all_named && !j.current)
+        );
+        assert!(!list.jobs.iter().any(|j| j.job_id == keyword));
+    });
+}
+
+/// A run with no stored map is never the current map while an older run's
+/// map is stored: a newer named run that stored a reason, or nothing, leaves
+/// the keyword run's map current; a newer keyword run that stored nothing
+/// leaves the named run's map current; and with no run's map stored the
+/// answer is the rule's own scope's, as before.
+#[test]
+fn a_run_with_no_stored_map_never_becomes_the_current_map() {
+    let db = Db::new("nomapnever");
+    let (keyword_map, named_map) = (stored(document(300, "k")), stored(document(200, "n")));
+    let pv = "participant_visible/1";
+    let mut c = db.connect();
+    c.batch_execute(&format!(
+        "INSERT INTO reports VALUES('r1',{ZID}),('r2',78),('r3',79)"
+    ))
+    .unwrap();
+    let keyword = newest_fixture(&mut c, ZID, pv, 1, "delphi", Some(Some(&keyword_map)));
+    newest_fixture(
+        &mut c,
+        ZID,
+        pv,
+        2,
+        "delphi:names:claude-haiku-5-5.p1.default",
+        Some(None),
+    );
+    newest_fixture(&mut c, ZID, pv, 3, &format!("delphi:names:{NAMER}"), None);
+    // Conversation 78: the keyword run is newest and stored nothing.
+    let named = newest_fixture(
+        &mut c,
+        78,
+        pv,
+        4,
+        &format!("delphi:names:{NAMER}"),
+        Some(Some(&named_map)),
+    );
+    newest_fixture(&mut c, 78, pv, 5, "delphi", None);
+    // Conversation 79: nothing stored anywhere.
+    let bare = newest_fixture(&mut c, 79, pv, 5, "delphi", None);
+    newest_fixture(
+        &mut c,
+        79,
+        pv,
+        6,
+        &format!("delphi:names:{NAMER}"),
+        Some(None),
+    );
+    runtime().block_on(async {
+        let app = Arc::new(app_on(&db));
+        let base = "/api/v3/delphi/topicMap?report_id=";
+        let current = |list: &contract::JobList| -> Vec<String> {
+            list.jobs
+                .iter()
+                .filter(|j| j.current)
+                .map(|j| j.job_id.clone())
+                .collect()
+        };
+        for (report, map, job, scope) in [
+            ("r1", &keyword_map, &keyword, "delphi".to_owned()),
+            ("r2", &named_map, &named, format!("delphi:names:{NAMER}")),
+        ] {
+            let out =
+                crate::dispatch(app.clone(), None, with(&format!("{base}{report}"), &[])).await;
+            assert_eq!(out.status, 200, "{report}");
+            assert_eq!(text(&out), map.document, "{report}");
+            assert_eq!(header(&out, contract::HEADER_JOB), Some(job.as_str()));
+            assert_eq!(header(&out, contract::HEADER_SCOPE), Some(scope.as_str()));
+            let out = crate::dispatch(
+                app.clone(),
+                None,
+                with(&format!("{base}{report}&list=jobs"), &[]),
+            )
+            .await;
+            assert_eq!(current(&listed(&out)), vec![job.clone()], "{report}");
+        }
+        let out = crate::dispatch(app.clone(), None, with(&format!("{base}r3"), &[])).await;
+        assert_eq!(out.status, 200);
+        let body = no_map_body(&out);
+        assert_eq!(body.reason, NoMapReason::NotStored);
+        assert_eq!(body.job_id.as_deref(), Some(bare.as_str()));
+        assert_eq!(body.scope.as_deref(), Some("delphi"));
+        let out =
+            crate::dispatch(app.clone(), None, with(&format!("{base}r3&list=jobs"), &[])).await;
+        assert!(current(&listed(&out)).is_empty());
+    });
+}

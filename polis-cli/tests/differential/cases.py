@@ -69,6 +69,11 @@ def cases():
     for path in ['collective export','delphi statement export']:
         add(path,[C,'--report',R,'--topic','generated#0#1','--output',path.replace(' ','-')],exit=6,scope='missing-store')
     add('delphi narrative export',[C,'--report',R,'--output','narrative'],exit=8,scope='unserved')
+    # Narrative key custody is not live: this fixture site has no sealing key,
+    # so add stops before reading a key, and no server serves the key routes.
+    add('delphi key add',['--provider','anthropic','--monthly-ceiling','20','--workspace-limit-confirmed'],exit=8,scope='unserved')
+    add('delphi key list',exit=8,scope='unserved')
+    add('delphi key revoke',['0b6c5c8e-2f43-4c1d-9a51-3e7f2d9c1a04'],exit=8,scope='unserved')
     add('vote',[C,'--statement','0','--agree'],actor='participant')
     add('comment',[C,'Generated participant comment'],actor='participant')
     # The fixture stores no topics, so this proves the participant's own empty read.

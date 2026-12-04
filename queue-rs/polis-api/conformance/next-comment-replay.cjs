@@ -6,6 +6,8 @@ const net = require("node:net");
 const zlib = require("node:zlib");
 
 const REJECTED_PARAMETER_ID = -1;
+// The legacy participation client's participant number before it has one.
+const UNKNOWN_PARTICIPANT_ID = -1;
 const NODE = { host: "server", port: 5000 };
 const RUST = { host: "polis-api", port: 5100 };
 const ARCHIVE = "/app/characterization/artifacts/baseline.json.gz";
@@ -102,7 +104,21 @@ async function reset(seed,id) {
   const r=await fetch(`http://server:5001/begin?seed=${seed}&case=${encodeURIComponent(id)}`);
   if (!r.ok) throw Error("entropy reset failed");
 }
+function etagOf(buf) {
+  const head=buf.subarray(0,Math.max(0,buf.indexOf("\r\n\r\n"))).toString("latin1");
+  const line=head.split("\r\n").find(l=>l.toLowerCase().startsWith("etag:"));
+  return line===undefined?undefined:line.slice(5).trim();
+}
 async function compare(c) {
+  // A conditional case first asks Node for the same answer and sends its ETag
+  // back in If-None-Match: Node's 304 and Rust's must be the same bytes.
+  if(c.conditional){
+    await reset(c.seed,c.id);
+    const first=await exchange(NODE,requestBytes(c.method||"GET",c.target,c.headers,Buffer.alloc(0)),c.method==="HEAD");
+    const tag=etagOf(first);
+    if(!tag) throw Error(`${c.id}: Node sent no ETag`);
+    c={...c,headers:[...c.headers,["If-None-Match",tag]]};
+  }
   const bytes=requestBytes(c.method||"GET",c.target,c.headers,c.body||Buffer.alloc(0));
   for(let attempt=0;attempt<5;attempt++) {
     await reset(c.seed,c.id);
@@ -131,13 +147,42 @@ async function main(){
   for(const f of fixtures){
     for(const [name,suffix] of [["plain",""],["without","&without=0,1,2"],["initial","&initial_tid=0"],["unavailable","&initial_tid=2147483647"],["initial-without","&initial_tid=0&without=0"]]) add(`${f.key}/${name}`,f.capability,suffix);
     add(`${f.key}/head`,f.capability,"",{method:"HEAD"});
+    // Every participation client names its language; with the provider off
+    // Node answers it from the stored translations.
+    for (const [name,suffix] of [["lang","&lang=en"],["lang-other","&lang=fr"],["initial-lang","&initial_tid=0&lang=pt-BR"]]) add(`${f.key}/${name}`,f.capability,suffix);
+    // Node's 304 to a client holding the answer (most of its nextComment
+    // answers in production), and a stale tag answered in full.
+    for (const [name,suffix] of [["plain-304",""],["lang-304","&lang=en"],["unavailable-304","&initial_tid=2147483647"],["without-304","&without=0,1,2"]]) add(`${f.key}/${name}`,f.capability,suffix,{conditional:true});
+    add(`${f.key}/head-304`,f.capability,"",{method:"HEAD",conditional:true});
+    add(`${f.key}/stale-tag`,f.capability,"");cases[cases.length - 1].headers.push(["If-None-Match",'W/"0-stale"']);
+    // The legacy participation client's form (js/stores/polis.js getNextComment
+    // and the router's preload), with no token: its participant number is the
+    // unknown one, limit=1 is never read by Node, and jQuery sends an array as
+    // without[]. Its requests carry Cache-Control: max-age=0.
+    const legacy=`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1`;
+    for (const [name,suffix] of [["legacy",legacy],["legacy-lang",`${legacy}&lang=en`],["legacy-without",`${legacy}&without%5B%5D=0&without%5B%5D=1`],["legacy-initial",`${legacy}&initial_tid=0`]]) {
+      add(`${f.key}/${name}`,f.capability,suffix);cases[cases.length - 1].headers.push(["Cache-Control","max-age=0"]);
+    }
+    add(`${f.key}/legacy-304`,f.capability,`${legacy}&lang=en`,{conditional:true});cases[cases.length - 1].headers.push(["Cache-Control","max-age=0"]);
   }
   // Real engine outputs, including generation zero and non-uniform priorities.
   for(const f of math) add(`math/${f.zid}/${f.shape}`,f.capability);
   const cid=fixtures.find(f=>f.shape==="content-edges").capability;
-  for(const suffix of ["&lang=en","&pid=1","&not_voted_by_pid=0","&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
-  for(const [name,value] of [["Authorization",`Bearer ${tokens['comments-owner-1']}`],["Cookie","polis=invalid"],["Content-Length","0"]]) {
+  for(const suffix of ["&lang=","&lang=abcdefghijk","&lang=+","&pid=1","&not_voted_by_pid=0","&not_voted_by_pid=7&limit=1","&not_voted_by_pid=01","&not_voted_by_pid=1.5","&not_voted_by_pid=5abc","&not_voted_by_pid=-2",`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}`,`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1&pid=1`,`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1&xid=demo`,"&xid=demo",`&initial_tid=${REJECTED_PARAMETER_ID}`,"&initial_tid=bad","&unknown=1"]) add(`boundary/${suffix}`,cid,suffix,{served:false});
+  for(const [name,value] of [["Authorization",`Bearer ${tokens['comments-owner-1']}`],["Content-Length","0"]]) {
     add(`boundary/${name}`,cid,"",{served:false});cases[cases.length - 1].headers.push([name,value]);
+  }
+  // Node reads no cookie: a request carrying the analytics cookies a browser
+  // sends is served, with the bytes Node answers.
+  const analytics="_ga=GA1.1.1234567890.1700000000; _ga_FIXTURE01=GS1.1.1700000000.1.1.1700000000.0.0.0";
+  for(const [name,suffix] of [["plain",""],["initial","&initial_tid=0"]]) {
+    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cookie",analytics]);
+  }
+  // The legacy client's own request as its browser sends it: its form, its
+  // Cache-Control and the analytics cookies.
+  const legacyForm=`&not_voted_by_pid=${UNKNOWN_PARTICIPANT_ID}&limit=1`;
+  for(const [name,suffix] of [["legacy",legacyForm],["legacy-lang",`${legacyForm}&lang=en`],["legacy-initial",`${legacyForm}&initial_tid=0`]]) {
+    add(`cookie/analytics-${name}`,cid,suffix);cases[cases.length - 1].headers.push(["Cache-Control","max-age=0"],["Cookie",analytics]);
   }
   for(const method of ["POST","OPTIONS"])add(`boundary/${method}`,cid,"",{served:false,method});
   add("boundary/missing","missing-capability","",{served:false});

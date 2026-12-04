@@ -1,19 +1,23 @@
-//! The Polis 2 permission rows (`delphi_entitlements`): list, give, remove.
+//! The Polis 2 permission rows (`delphi_entitlements`): list, give, remove; and
+//! `GET ?caller=me`, whether the caller is a site administrator.
 //!
 //! Off by default: built only when `POLIS_API_DELPHI_ENTITLEMENT_WRITES=1`,
 //! served only when nginx also selects the route `delphiEntitlements`. Site
 //! administrators only (numeric `ADMIN_UIDS`, strict as Node's `indexOf`),
 //! identified by a verified OIDC access token that maps to an existing
-//! account. Participant tokens and cookies confer nothing. There is no Node
+//! account. The one exception is `?caller=me`, which answers any such account
+//! true or false about itself and reads nothing beyond the identity.
+//! Participant tokens and cookies confer nothing. There is no Node
 //! handler behind this path, so every request is answered here.
 //!
 //! The participation path is never touched: the route has three pools of its
 //! own with one connection each (identity, list, write), shares none with
 //! votes, comments or the next comment, and borrows each pool for exactly one
-//! statement. Every write is one autocommit statement; no transaction is held
+//! statement. A give or removal by email first reads the account's uid on the
+//! read-only list pool, by the unique index on `users.email`. Every write is one autocommit statement; no transaction is held
 //! across anything, and no lock is taken by hand. Nothing is read or written
-//! outside `delphi_entitlements` and `users` (by primary key), apart from the
-//! account lookup the shared identity resolver makes.
+//! outside `delphi_entitlements` and `users` (by primary key or email), apart
+//! from the account lookup the shared identity resolver makes.
 use crate::{
     config, db,
     http::{Outgoing, Request},
@@ -29,7 +33,10 @@ use std::{sync::Arc, time::Duration};
 #[path = "../../polis-contracts/src/delphi_entitlements.rs"]
 mod contract;
 pub(crate) use contract::PATH;
-use contract::{ChangeResponse, GrantRequest, ListResponse, RevokeRequest, Row, Source, code};
+use contract::{
+    Account, CallerResponse, ChangeResponse, GrantRequest, ListResponse, RevokeRequest, Row,
+    Source, code,
+};
 
 /// The switch that builds the handler; anything but `1` builds nothing.
 pub(crate) const SWITCH: &str = "POLIS_API_DELPHI_ENTITLEMENT_WRITES";
@@ -143,11 +150,18 @@ pub(crate) fn write_limits() -> db::Limits {
 }
 
 /// What a well-formed request asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
+    /// Whether the caller is a site administrator.
+    Caller,
     List,
-    Grant { uid: i32, source: Source },
-    Revoke { uid: i32 },
+    Grant {
+        account: Account,
+        source: Source,
+    },
+    Revoke {
+        account: Account,
+    },
 }
 
 /// Why a request was refused before identity or the database.
@@ -164,8 +178,10 @@ pub(crate) fn parse(req: &Request) -> Result<Input, Refused> {
     if !matches!(method, "GET" | "POST" | "DELETE") {
         return Err(Refused::Method);
     }
+    let (key, value) = contract::CALLER_QUERY;
+    let caller = method == "GET" && req.query() == Some(format!("{key}={value}").as_str());
     if req.path() != PATH
-        || req.target.contains('?')
+        || (req.target.contains('?') && !caller)
         || req.headers.get("content-encoding").is_some()
         || req.headers.get("transfer-encoding").is_some()
     {
@@ -179,7 +195,7 @@ pub(crate) fn parse(req: &Request) -> Result<Input, Refused> {
         if !req.body.is_empty() || declared {
             return Err(Refused::BadRequest);
         }
-        return Ok(Input::List);
+        return Ok(if caller { Input::Caller } else { Input::List });
     }
     let json = req
         .headers
@@ -194,23 +210,18 @@ pub(crate) fn parse(req: &Request) -> Result<Input, Refused> {
     if !json || req.body.is_empty() || req.body.len() > contract::MAX_BODY_BYTES {
         return Err(Refused::BadRequest);
     }
-    let valid = |uid: i32| uid >= 1;
     if method == "POST" {
         let body: GrantRequest =
             serde_json::from_slice(&req.body).map_err(|_| Refused::BadRequest)?;
-        if !valid(body.uid) {
-            return Err(Refused::BadRequest);
-        }
         return Ok(Input::Grant {
-            uid: body.uid,
+            account: Account::from_parts(body.uid, body.email).ok_or(Refused::BadRequest)?,
             source: body.source.unwrap_or(Source::SiteAdmin),
         });
     }
     let body: RevokeRequest = serde_json::from_slice(&req.body).map_err(|_| Refused::BadRequest)?;
-    if !valid(body.uid) {
-        return Err(Refused::BadRequest);
-    }
-    Ok(Input::Revoke { uid: body.uid })
+    Ok(Input::Revoke {
+        account: Account::from_parts(body.uid, body.email).ok_or(Refused::BadRequest)?,
+    })
 }
 
 /// The route's entry from the dispatcher. Unbuilt (switch off), it answers
@@ -225,6 +236,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
 /// How a request ended, before it is written as a response.
 enum Answer {
     Fail(u16, &'static str),
+    Caller(CallerResponse),
     List(ListResponse),
     Change(ChangeResponse),
 }
@@ -235,6 +247,7 @@ pub(crate) async fn serve(e: &Entitlements, app: &App, req: &Request, res: Res) 
         Answer::Fail(status, code) => {
             return route::fail_json(req, res, status, Js::Str(code.into()));
         }
+        Answer::Caller(caller) => serde_json::to_string(&caller),
         Answer::List(list) => serde_json::to_string(&list),
         Answer::Change(change) => serde_json::to_string(&change),
     };
@@ -277,10 +290,11 @@ async fn decide(e: &Entitlements, app: &App, req: &Request) -> Answer {
             Ok(Some(crate::hybrid_read::Identity::User(uid))) => uid.0,
             Ok(_) => return Answer::Fail(401, code::AUTH_REQUIRED),
         };
-        if !app.legacy_admin_uids.contains(&by) {
-            return Answer::Fail(403, code::NOT_SITE_ADMIN);
-        }
+        let site_admin = app.legacy_admin_uids.contains(&by);
         match input {
+            // The one question any account may ask, and only about itself.
+            Input::Caller => Answer::Caller(CallerResponse { site_admin }),
+            _ if !site_admin => Answer::Fail(403, code::NOT_SITE_ADMIN),
             Input::List => {
                 let max = e.max_rows;
                 match e.list.with(move |c| list(c, max)).await {
@@ -288,7 +302,11 @@ async fn decide(e: &Entitlements, app: &App, req: &Request) -> Answer {
                     Err(_) => Answer::Fail(500, code::READ),
                 }
             }
-            Input::Grant { uid, source } => {
+            Input::Grant { account, source } => {
+                let uid = match resolve(e, account).await {
+                    Ok(uid) => uid,
+                    Err(refused) => return refused,
+                };
                 writing.store(true, std::sync::atomic::Ordering::Relaxed);
                 match e.write.with(move |c| grant(c, uid, by, source)).await {
                     Ok(Granted::Row(change)) => Answer::Change(change),
@@ -296,7 +314,11 @@ async fn decide(e: &Entitlements, app: &App, req: &Request) -> Answer {
                     Err(_) => Answer::Fail(500, code::WRITE),
                 }
             }
-            Input::Revoke { uid } => {
+            Input::Revoke { account } => {
+                let uid = match resolve(e, account).await {
+                    Ok(uid) => uid,
+                    Err(refused) => return refused,
+                };
                 writing.store(true, std::sync::atomic::Ordering::Relaxed);
                 match e.write.with(move |c| revoke(c, uid, by)).await {
                     Ok(change) => Answer::Change(change),
@@ -314,6 +336,38 @@ async fn decide(e: &Entitlements, app: &App, req: &Request) -> Answer {
         }
         Err(_) => Answer::Fail(500, code::READ),
     }
+}
+
+/// The uid a give or removal is for. A uid is taken as it is; an email is read
+/// on the list pool and must be exactly one account's. Called only after the
+/// caller is known to be a site administrator.
+async fn resolve(e: &Entitlements, account: Account) -> Result<i32, Answer> {
+    let email = match account {
+        Account::Uid(uid) => return Ok(uid),
+        Account::Email(email) => email,
+    };
+    match e.list.with(move |c| accounts_with_email(c, &email)).await {
+        Ok(uids) => match uids.as_slice() {
+            [uid] => Ok(*uid),
+            [] => Err(Answer::Fail(404, code::NO_ACCOUNT_EMAIL)),
+            _ => Err(Answer::Fail(409, code::EMAIL_AMBIGUOUS)),
+        },
+        Err(_) => Err(Answer::Fail(500, code::READ)),
+    }
+}
+
+/// The accounts with this email as written or in lower case, each by the
+/// unique index on `users.email`: never a scan of the table. Two accounts can
+/// match (one stored as written, one in lower case); the caller refuses that.
+pub(crate) fn accounts_with_email(c: &mut postgres::Client, email: &str) -> Result<Vec<i32>> {
+    let lower = email.to_lowercase();
+    c.query(
+        "SELECT uid FROM users WHERE email = $1 OR email = $2 ORDER BY uid",
+        &[&email, &lower],
+    )?
+    .iter()
+    .map(|r| Ok(r.try_get("uid")?))
+    .collect()
 }
 
 const COLUMNS: &str = "uid, granted_at, granted_by, source";
@@ -498,13 +552,92 @@ mod tests {
         assert_eq!(
             parse(&request("POST", PATH, &[JSON], r#"{"uid":900001}"#)),
             Ok(Input::Grant {
-                uid: 900001,
+                account: Account::Uid(900001),
                 source: Source::SiteAdmin
             })
         );
         assert_eq!(
             parse(&request("DELETE", PATH, &[JSON], r#"{"uid":900001}"#)),
-            Ok(Input::Revoke { uid: 900001 })
+            Ok(Input::Revoke {
+                account: Account::Uid(900001)
+            })
+        );
+    }
+
+    #[test]
+    fn an_email_names_an_account_instead_of_a_uid() {
+        let email = || Account::Email("Fixture.One+x@example.invalid".into());
+        let body = r#"{"email":"Fixture.One+x@example.invalid"}"#;
+        assert_eq!(
+            parse(&request("POST", PATH, &[JSON], body)),
+            Ok(Input::Grant {
+                account: email(),
+                source: Source::SiteAdmin
+            })
+        );
+        assert_eq!(
+            parse(&request("DELETE", PATH, &[JSON], body)),
+            Ok(Input::Revoke { account: email() })
+        );
+        let long = format!("{}@example.invalid", "x".repeat(contract::MAX_EMAIL_CHARS));
+        for body in [
+            r#"{"email":""}"#.to_owned(),
+            r#"{"email":"fixture"}"#.to_owned(),
+            r#"{"email":"@example.invalid"}"#.to_owned(),
+            r#"{"email":"fixture@"}"#.to_owned(),
+            r#"{"email":"a@b@example.invalid"}"#.to_owned(),
+            r#"{"email":" fixture@example.invalid"}"#.to_owned(),
+            r#"{"email":"fix\tture@example.invalid"}"#.to_owned(),
+            r#"{"email":["fixture@example.invalid"]}"#.to_owned(),
+            // Exactly one name, and never a null one.
+            r#"{"email":null}"#.to_owned(),
+            r#"{"uid":null,"email":"fixture@example.invalid"}"#.to_owned(),
+            r#"{"uid":1,"email":null}"#.to_owned(),
+            r#"{"uid":1,"email":"fixture@example.invalid"}"#.to_owned(),
+            r#"{"email":"a@example.invalid","email":"b@example.invalid"}"#.to_owned(),
+            format!(r#"{{"email":"{long}"}}"#),
+        ] {
+            for method in ["POST", "DELETE"] {
+                assert_eq!(
+                    parse(&request(method, PATH, &[JSON], &body)),
+                    Err(Refused::BadRequest),
+                    "{method} {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_caller_question_is_one_exact_query_on_get() {
+        let ask = |method: &str, query: &str, body: &str| {
+            parse(&request(method, &format!("{PATH}?{query}"), &[JSON], body))
+        };
+        assert_eq!(ask("GET", "caller=me", ""), Ok(Input::Caller));
+        for query in [
+            "caller",
+            "caller=",
+            "caller=1",
+            "caller=ME",
+            "caller=me&",
+            "caller=me&uid=1",
+            "uid=1&caller=me",
+            "caller=me&caller=me",
+            "caller=%6de",
+        ] {
+            assert_eq!(ask("GET", query, ""), Err(Refused::BadRequest), "{query}");
+        }
+        for method in ["POST", "DELETE"] {
+            assert_eq!(
+                ask(method, "caller=me", r#"{"uid":1}"#),
+                Err(Refused::BadRequest),
+                "{method}"
+            );
+        }
+        assert_eq!(ask("GET", "caller=me", "{}"), Err(Refused::BadRequest));
+        assert_eq!(ask("HEAD", "caller=me", ""), Err(Refused::Method));
+        assert_eq!(
+            serde_json::to_string(&CallerResponse { site_admin: true }).unwrap(),
+            r#"{"site_admin":true}"#
         );
     }
 
@@ -611,7 +744,7 @@ mod tests {
         assert_eq!(
             parse(&request("POST", PATH, &[charset], r#"{"uid":2147483647}"#)),
             Ok(Input::Grant {
-                uid: i32::MAX,
+                account: Account::Uid(i32::MAX),
                 source: Source::SiteAdmin
             })
         );
@@ -623,7 +756,7 @@ mod tests {
                 r#"{"uid":1,"source":"auth0_role"}"#
             )),
             Ok(Input::Grant {
-                uid: 1,
+                account: Account::Uid(1),
                 source: Source::Auth0Role
             })
         );
@@ -635,7 +768,7 @@ mod tests {
                 r#"{"source":"site_admin","uid":1}"#
             )),
             Ok(Input::Grant {
-                uid: 1,
+                account: Account::Uid(1),
                 source: Source::SiteAdmin
             })
         );

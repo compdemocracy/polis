@@ -125,6 +125,19 @@ pub(crate) fn commit_look_limits() -> db::Limits {
     }
 }
 
+/// The vote append pool: four connections, one second a statement. A
+/// dispatched vote waits for a connection up to the pool's dispatched
+/// acquisition cutoff (`db::ConnectionBounds`). The stop's drain bound is
+/// sized from these (`shutdown::DRAIN_BOUND`).
+pub(crate) fn writer_limits() -> db::Limits {
+    db::Limits {
+        size: 4,
+        acquire_timeout: Duration::from_millis(100),
+        statement_timeout: Duration::from_millis(1000),
+        max_lifetime: Duration::from_secs(300),
+    }
+}
+
 /// Each attempt's transaction, the person's statements and the vote's
 /// together: 100 ms for a lock (the participant-number lock among them), one
 /// second a statement and between statements, two seconds in all.
@@ -431,12 +444,7 @@ pub(crate) fn configure(
     Ok(Configured::Live(Writer {
         pool: db::Pool::writer(
             config::connector_for_dsn(&dsn, "polis-api-post-votes/1")?,
-            db::Limits {
-                size: 4,
-                acquire_timeout: Duration::from_millis(100),
-                statement_timeout: Duration::from_millis(1000),
-                max_lifetime: Duration::from_secs(300),
-            },
+            writer_limits(),
         ),
         background: NotificationPool::new(db::Pool::writer(
             config::connector_for_dsn(&dsn, "polis-api-vote-notifications/1")?,
@@ -1029,6 +1037,9 @@ pub(super) struct Selection {
     pub(super) compare: bool,
     /// The weights the draw used, when `compare` asked for them.
     pub(super) weights: Option<observe::compare::DrawWeights>,
+    /// The conversation, for the stored scores the comparison may draw from;
+    /// 0, which is no conversation, until the shadow sets it.
+    pub(super) zid: i32,
 }
 
 impl Selection {

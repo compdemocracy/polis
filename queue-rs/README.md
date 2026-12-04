@@ -167,6 +167,191 @@ DynamoDB outputs: its staged bundle is in Postgres under the staged label and
 is named by the manifest's `inputs`. No deployment runs a large worker yet;
 the math poller's job entry is a later change.
 
+**The math worker (class `math_compute`, migration 000051; off).** A third
+class, never a default: it is chosen only by `POLIS_JOBS_WORKER_CLASS=math_compute`
+with `POLIS_JOBS_MATH_KINDS` (a list of `math_pca`, `math_kmeans`,
+`math_repness`, `routing_weights`; any other name is refused), and it starts
+only with its one switch, `POLIS_JOBS_MATH_WORKER=1` (without it the daemon
+exits 0). It runs in its own mode (`src/jobs/math`): it claims through the
+seven-argument `pq_claim` with its kinds, renews the lease with the same
+heartbeat, runs each kind's step in process on its own thread (no child, no
+file, no journal: the restart journal is never opened, and it runs with no
+writable directory) under the kind's maximum
+(`POLIS_JOBS_MATH_STEP_MAX_SECONDS`, `kind=seconds` pairs, default 900 s;
+past it the attempt ends as failed and the process exits 4 so the step's
+thread ends with it). It is light on the database it shares with the votes
+(`src/jobs/math/pace.rs`): after each piece of its work there it waits
+`POLIS_JOBS_DATABASE_PACE` times as long as that took (default 3: at most a
+quarter of one CPU on average), with nothing due it asks every 30 s, and while
+the database fails (a statement that runs out of its time included) the pass
+ends there and it waits longer each time, up to 5 minutes. One pass begins
+nothing more after 30 s of database time, and a conversation that fails is set
+aside for a while so that the others go on. It finishes in ONE transaction on its own connection: the
+`math_job_results` row, the manifest line the queue's finish reads (an empty
+`outputs` list), then `pq_finalize`, committed only when it answers
+`succeeded`, so an attempt that lost its lease writes nothing; a finish the
+queue refuses ends the attempt at once. A failed attempt ends with
+`pq_end_attempt`; a dead job stops its chain with the reason, and every
+reap tick cancels the queued jobs of any chain that has ended, so a cancel
+that failed is driven again from Postgres. Admission (`math::store::admit`)
+is one transaction: `pd_enqueue` (scope and product key `math:<job>`), the
+chain record for a root, the admission row and the admission manifest,
+stored by content; the unique keys of 000051 make two admitters of one
+update one job. The caller names the job its manifest was built after
+(none for a new chain); when the chain has moved on, the answer is `Stale`
+and nothing is written. Every statement on the worker's math connection
+carries the session's statement, lock and idle timeouts, and a connection
+the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
+and `polis_math_worker`; it refuses any other. `routing_weights` has no
+step in this binary, so a worker given that kind refuses to start (exit 2):
+that job runs on the same loop (`math::run_program`) in a program of its own,
+`polis-routing-jobs` (`polis-math-routing/README.md`). Compose runs this
+binary as the profile-gated `math-worker` service
+([docs/configuration.md](../docs/configuration.md), Math Worker). Tests:
+`tests/math_worker.rs` (with `--features jobs-integration`, as below).
+
+**The PCA, k-means and representativeness steps** (`src/jobs/math/steps.rs`,
+with `polis-pca-kmeans`). Each pass of the math mode runs the due query and
+admission (`admission::pass`), then claims and runs one job. A step reads
+only what its admission manifest binds (the update's stored capture, the
+chain's previous result or the seed from Python's stored document, the
+upstream job's result, each checked against its output digest) and the
+votes up to T through the one votes reader, on the worker's connection in
+bounded read-only transactions; then it computes on its own thread with no
+connection: the PCA from the previous PCA's order and components; k-means
+from the same update's PCA (the votes folded in its order) and its previous
+state; representativeness from the same update's k-means, folded in the
+PCA's order, with the update's moderated-out set (null as empty). k-means
+and representativeness refuse (the job dead, the chain stopped) when their
+votes identity differs from the upstream job's. Each output is the library's
+stored form (`polis-math-state/1`, kept as `bytea`), and its input row is a
+run record (`polis-math.step-run/1`) naming what it read, the votes identity
+and the code digest (`steps::code_digest`: the SHA-256 of the source that
+decides a stored byte). A rerun of a job gives equal bytes. Tests:
+`tests/math_steps.rs` (also needs `POLIS_MATH_CHAIN_BIN`, the crate's
+`math-chain` binary, which each step's bytes must equal).
+
+**Each update compared with Python's, one log line** (`src/jobs/math/observe.rs`,
+`src/math/compare.rs`). Right after a representativeness job's finishing
+transaction has committed as succeeded (it is the last job of its update), the
+worker compares the update's three stored results with the Python engine's own
+document, as the update's stored capture holds it, and logs one bare-JSON line
+on stderr, `"event":"math_shadow_observation"`. It runs whenever the math worker
+runs; there is no switch of its own. It reads only the job tables, in one
+bounded read-only transaction that ends before anything is compared, writes
+nothing and keeps nothing; whatever goes wrong in it becomes a line and never
+reaches the job, its chain or the loop. `verdict` is one of:
+
+- `agrees`: the chosen k, the groups and base clusters (as sets of
+  participants), the in-conversation set, the row and column orders, and the
+  representativeness and consensus comments with their order, direction and
+  counts are equal; the PCA's components and the cluster centres are within
+  `1e-6 + 0.01 * |python|`, and the PCA's centre and the representativeness and
+  consensus statistics, which are functions of integers, within
+  `1e-6 + 0.0001 * |python|` (the bounds of `stepcompare.py` and
+  `stagecompare.py` in `delphi/polismath/replay`);
+- `agrees_at_seed`: the same at a chain's first update, where most of it was
+  given: the chain had just started from Python's document of that same update.
+  It is not evidence that the engines agree;
+- `differs_in_window`: something differs and `window_reasons` explains each
+  difference: the chain was seeded, or seeded again, at most four updates ago;
+  its row order was not Python's; it passed over Python updates; and so on. A
+  reason explains only what it can cause, for as long as it can cause it. The
+  table of reasons and the fields each explains is in `src/math/compare.rs`;
+- `differs`: a difference no reason explains; `unexplained` names the fields;
+- `not_compared`: `reason` says why.
+
+**What `agrees` does not say.** The line covers 15 fields, not Python's whole
+document. The comment priorities, the group votes, the group-aware consensus,
+the vote counts and the comment projection and extremity are not compared, so no
+number of these lines says that Rust can write the whole document. And a k-means
+assignment that hangs on the last bit of a distance can go either way in the two
+engines: that is a `differs` with no reason. The rest of what the comparison
+cannot tell is in the notes of `src/math/compare.rs`.
+
+Beside the verdict: `judged`, 1 for an update that counts as evidence (`agrees`
+or `differs`, at least one update after the seed, `window_reasons` `none`) and 0
+for every other; the PCA chain's root job (`chain`), the root job of the
+conversation's oldest PCA chain (`first_chain`, which stays the same when a
+chain is seeded again) and this job (`job_id`); the update's `math_tick`, the
+steps' code digest (`code`), the updates since the seed and the ones passed over
+(an import raises Python's tick too and is counted among them), k for each
+engine, `<field>_equal` for every field (null when there was nothing to compare)
+and `<field>_max_diff` for the floats, counts of participants placed
+differently, and how long reading and comparing took. Never a participant, a
+comment, a vote, a coordinate, a text or the conversation. An update whose chains
+were replaced before its representativeness ran has no line; that is expected
+just before a re-seed.
+
+In CloudWatch Logs Insights, the lines by verdict and reason:
+
+```
+filter event = "math_shadow_observation"
+| stats count(*) as updates, count_distinct(chain) as chains by verdict, window_reasons
+| sort verdict asc, updates desc
+```
+
+Every `differs` line:
+
+```
+filter event = "math_shadow_observation" and verdict = "differs"
+| fields @timestamp, first_chain, chain, job_id, math_tick, code, unexplained, differing, window_reasons, updates_since_seed, skipped_updates, skipped_since_seed, k_rust, k_python, participants_in_another_group, participants_in_another_base_cluster, participants_in_one_in_conv_only, pca_center_max_diff, pca_comps_max_diff, base_centers_max_diff, group_centers_max_diff, repness_stats_max_diff, consensus_stats_max_diff
+| sort @timestamp asc
+| limit 10000
+```
+
+The updates not compared, by reason:
+
+```
+filter event = "math_shadow_observation" and verdict = "not_compared"
+| stats count(*) as updates by reason
+```
+
+How far each chain got after its seed. A conversation updated in bursts appears
+here as many short chains:
+
+```
+filter event = "math_shadow_observation" and verdict != "not_compared"
+| stats max(updates_since_seed) as reached, count(*) as updates by chain
+| sort reached asc
+```
+
+Which conversations have never had a judged update: the rows with
+`judged_updates` 0, which come first. One row is one conversation. A conversation
+with no line at all has no row, so the rows are counted against the list in
+`POLIS_JOBS_MATH_CONVERSATIONS`; a row with no `first_chain` is the lines whose
+read failed before it:
+
+```
+filter event = "math_shadow_observation"
+| stats sum(judged) as judged_updates, count(*) as updates, count_distinct(chain) as chains, max(updates_since_seed) as reached by first_chain
+| sort judged_updates asc, updates desc
+```
+
+Tests: `tests/math_observation.rs` (with `--features jobs-integration`).
+
+**When the PCA, k-means and representativeness chains are due**
+(`src/jobs/math/due.rs`, `src/jobs/math/admission.rs`; called by the math
+mode's loop on every pass). Only the conversations listed in `POLIS_JOBS_MATH_CONVERSATIONS` (empty
+or unset: none, never all), under the served label `POLIS_JOBS_MATH_ENV`.
+One read-only snapshot over stored rows decides what is due: PCA when
+`math_main.math_tick` is above the chain's newest admitted or refused tick
+and its newest job has succeeded (so a surge leaves one job in flight and
+the job records how many updates it skipped); a dead or cancelled newest job
+stops the chain and the next tick starts a new one from that update's seed;
+a lower tick supersedes the chain. k-means and representativeness follow the
+newest result under the active upstream chain's root, and their chain keys
+name that root, so a new upstream chain supersedes them. Admission is one
+transaction: the PCA job's capture is taken inside it, the k-means and
+representativeness jobs are bound to the upstream job's update, output
+digest and stored capture, and the manifest (`admission::Manifest`) names
+all of it. A capture that is no longer stored stops the downstream chain
+with the reason `capture not stored`, on its record. A chain's newest job
+is found by index lookups, never by reading the chain; one conversation whose
+rows cannot be read in time is skipped for that pass and reported, never the
+others; active chains admitted under another label are left alone. Tests:
+`tests/math_chains.rs`.
+
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its
 conversation forever. The daemon now releases it: after a terminal reply

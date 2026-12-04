@@ -267,6 +267,16 @@ jobs:
           fetch-depth: 0
       - name: Run polis-routing-equation checks
         run: make check-polis-routing-equation
+  polis-routing-draw:
+    name: routing draw crate build, clippy, tests and rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run polis-routing-draw checks
+        run: make check-polis-routing-draw
   polis-routing-plan:
     name: routing plan crate build, clippy, tests and rules
     runs-on: ubuntu-24.04

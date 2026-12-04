@@ -59,6 +59,10 @@ pub(crate) struct Writer {
     /// `POLIS_API_POST_COMMENTS_SEEDS`: a moderator's seed comment is
     /// written here, not handed back.
     seeds: bool,
+    /// `POLIS_API_POST_COMMENTS_MODERATION_EMAIL`: a strict conversation's
+    /// comment is written here, and its moderators emailed after it is stored
+    /// (`email`). None, it is handed back.
+    email: Option<Arc<email::Mailer>>,
     /// The time the transaction's statements may take in all: the insert
     /// pool's statement bound.
     budget: Duration,
@@ -111,9 +115,16 @@ impl Writer {
             verifier,
             admins,
             seeds,
+            email: None,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
         })
+    }
+
+    /// The live handler with the moderators' email (`email::SWITCH`).
+    fn with_email(mut self, mailer: Arc<email::Mailer>) -> Self {
+        self.email = Some(mailer);
+        self
     }
 
     /// Every pool the live handler builds: the insert's, admission's and the
@@ -128,6 +139,9 @@ impl Writer {
             verifier: _,
             admins: _,
             seeds: _,
+            // Built only with the email switch, which these inventories never
+            // set; its own pool is counted by its own tests.
+            email: _,
             budget: _,
             reasons: _,
         } = self;
@@ -264,6 +278,10 @@ pub(crate) fn configure(
                 .as_deref(),
         )?,
     )?;
+    let moderation_email = email::mode(
+        switch == Switch::Observe,
+        email::parse_switch(std::env::var(email::SWITCH).ok().as_deref())?,
+    )?;
     // Node detects a comment's language when its translation setting is on.
     // That provider stays Node's: an absent setting does not mean off.
     anyhow::ensure!(
@@ -294,12 +312,18 @@ pub(crate) fn configure(
     if switch == Switch::Observe {
         return observe::build(&dsn, verifier, admins);
     }
-    Ok(Configured::Live(Box::new(Writer::new(
+    let mut writer = Writer::new(
         |name| config::connector_for_dsn(&dsn, name),
         verifier,
         admins,
         seeds,
-    )?)))
+    )?;
+    if moderation_email {
+        writer = writer.with_email(email::Mailer::from_env(|name| {
+            config::connector_for_dsn(&dsn, name)
+        })?);
+    }
+    Ok(Configured::Live(Box::new(writer)))
 }
 
 /// What a request asks for, once its shape is admitted.
@@ -998,6 +1022,7 @@ enum Written {
 async fn dispatch(
     pool: Arc<db::Pool>,
     background: Arc<Background>,
+    email: Option<Arc<email::Mailer>>,
     writable: Writable,
     budget: Duration,
     _active: ActiveDispatch,
@@ -1016,15 +1041,21 @@ async fn dispatch(
         .await;
     match result {
         Ok(Stored::Tid(tid)) => {
-            // Best effort, as in Node: neither is a condition of the reply.
-            background.schedule(move |c| {
-                c.execute(
-                    "insert into notification_tasks (zid) values ($1)
-                     on conflict (zid) do update set modified = now_as_millis()",
-                    &[&zid],
-                )?;
-                Ok(())
-            });
+            // Best effort, as in Node: none is a condition of the reply. In
+            // a strict conversation Node emails the moderators in place of
+            // the notification task; the email is scheduled here, once, and
+            // never waited for (`email::Mailer::schedule`).
+            let follow = email::after_store(email.is_some());
+            if follow.notification_task {
+                background.schedule(move |c| {
+                    c.execute(
+                        "insert into notification_tasks (zid) values ($1)
+                         on conflict (zid) do update set modified = now_as_millis()",
+                        &[&zid],
+                    )?;
+                    Ok(())
+                });
+            }
             background.schedule(move |c| {
                 c.execute(
                     "update participants set last_interaction = now_as_millis(), nsli = 0
@@ -1033,6 +1064,9 @@ async fn dispatch(
                 )?;
                 Ok(())
             });
+            if let Some(mailer) = email.filter(|_| follow.moderator_email) {
+                mailer.schedule(zid);
+            }
             Written::Stored { tid, pid }
         }
         Ok(Stored::Failed(status, code)) => Written::Failed(status, code),
@@ -1062,7 +1096,15 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         Ok(prepared) => prepared,
         Err(refused) => return hand_back(refused.reason),
     };
-    let writable = match prepared.decision.live() {
+    // With the email switch a strict conversation's comment is written too,
+    // and only a strict conversation's comment takes the mailer.
+    let strict = prepared.decision.strict;
+    let live = if writer.email.is_some() {
+        prepared.decision.live_emailing()
+    } else {
+        prepared.decision.live()
+    };
+    let writable = match live {
         Live::Answer(status, code) => {
             return route::fail_json(req, res, status, Js::Str(code.into()));
         }
@@ -1081,6 +1123,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let task = tokio::spawn(dispatch(
         writer.pool.clone(),
         writer.background.clone(),
+        writer.email.clone().filter(|_| strict),
         writable,
         writer.budget,
         active,
@@ -1256,6 +1299,10 @@ pub(crate) fn health(app: &App) -> Js {
         }
     }
     body.set("handBackReasons", Js::Obj(reasons));
+    // Only with the email switch on: off, the body is unchanged.
+    if let Some(mailer) = app.post_comments.as_ref().and_then(|w| w.email.as_ref()) {
+        body.set("moderationEmail", mailer.health());
+    }
     Js::Obj(body)
 }
 
@@ -1318,6 +1365,9 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
     let present = |key: &str| body.get(key).is_some_and(|value| !value.is_null());
     (present("vote"), present("is_seed"))
 }
+
+#[path = "post_comments_email.rs"]
+pub(crate) mod email;
 
 #[path = "post_comments_observe.rs"]
 pub(crate) mod observe;
