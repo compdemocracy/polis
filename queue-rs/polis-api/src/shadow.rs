@@ -941,6 +941,10 @@ pub(crate) async fn run() -> Result<()> {
         // prints where it happened, never what it said.
         install_panic_hook();
     }
+    let math_env = app.math_env.clone();
+    if let Some(observer) = app.post_votes_observe.as_mut() {
+        observer.start_stored_scores(&math_env);
+    }
     if app.read_lanes.built().next().is_some() {
         // A process that holds query strings prints no panic message.
         install_panic_hook();
@@ -959,6 +963,13 @@ pub(crate) async fn run() -> Result<()> {
     };
     let app = Arc::new(app);
     let result = serve_until(listener, app.clone(), lane, stopping).await;
+    if let Some(stored) = app
+        .post_votes_observe
+        .as_ref()
+        .and_then(|observer| observer.compare.as_deref()?.stored.as_ref())
+    {
+        stored.stop();
+    }
     if result.is_ok() {
         stop::drain(
             &stop::OBSERVATIONS,

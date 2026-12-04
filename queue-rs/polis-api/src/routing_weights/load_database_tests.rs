@@ -30,13 +30,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const ENV: &str = "test";
+pub(crate) const ENV: &str = "test";
 const MATH_ENV: &str = "prod";
 const ZID: i32 = 4242;
 
 static MIGRATED: Mutex<()> = Mutex::new(());
 
-struct Db {
+pub(crate) struct Db {
     _exclusive: std::sync::MutexGuard<'static, ()>,
     admin: postgres::Config,
     name: String,
@@ -47,15 +47,15 @@ struct Db {
 
 /// What a result states: its chain, its root job and job, and its order key.
 #[derive(Clone, Copy)]
-struct At<'a> {
-    chain: &'a Chain,
-    root: u8,
-    job: u8,
-    order_key: i64,
+pub(crate) struct At<'a> {
+    pub(crate) chain: &'a Chain,
+    pub(crate) root: u8,
+    pub(crate) job: u8,
+    pub(crate) order_key: i64,
 }
 
 impl Db {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let exclusive = MIGRATED.lock().unwrap_or_else(|e| e.into_inner());
         let admin: postgres::Config = std::env::var("POLIS_API_TEST_DATABASE_URL")
             .unwrap()
@@ -131,7 +131,7 @@ impl Db {
     }
 
     /// The superuser, on the test database.
-    fn su(&self) -> Client {
+    pub(crate) fn su(&self) -> Client {
         self.su_config().connect(NoTls).unwrap()
     }
 
@@ -148,13 +148,18 @@ impl Db {
         )
     }
 
+    /// The reader login's URL, as a deployment's setting has it.
+    pub(crate) fn reader_url(&self) -> String {
+        self.url(&self.reader)
+    }
+
     /// The loader's connector: the reader login, over loopback.
-    fn connector(&self) -> Connector {
+    pub(crate) fn connector(&self) -> Connector {
         self.connector_as(&self.reader)
     }
 
     /// A loader connector for `user`, over loopback.
-    fn connector_as(&self, user: &str) -> Connector {
+    pub(crate) fn connector_as(&self, user: &str) -> Connector {
         Connector::from_parts(
             &self.url(user),
             &TransportKind::Loopback,
@@ -169,7 +174,7 @@ impl Db {
         self.chain_of(&chain(), root, state);
     }
 
-    fn chain_of(&self, chain: &Chain, root: u8, state: &str) {
+    pub(crate) fn chain_of(&self, chain: &Chain, root: u8, state: &str) {
         let key = chain.key().chain_key.to_hex();
         let mut su = self.su();
         su.batch_execute("SET session_replication_role = replica")
@@ -244,7 +249,7 @@ fn insert_result(su: &mut Client, root: u8, job: u8, order_key: i64) {
 }
 
 /// Writes one result with this output and these facts.
-fn insert_output(su: &mut Client, at: At<'_>, output: &[u8], facts: &serde_json::Value) {
+pub(crate) fn insert_output(su: &mut Client, at: At<'_>, output: &[u8], facts: &serde_json::Value) {
     let At {
         chain,
         root,
