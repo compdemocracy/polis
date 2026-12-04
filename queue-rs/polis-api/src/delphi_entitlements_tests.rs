@@ -198,6 +198,29 @@ fn refused(answer: &(u16, Value), status: u16, code: &str) {
 }
 
 #[test]
+fn a_signed_permission_claim_cannot_manage_permission_rows() {
+    let db = Db::new("claim_is_not_admin");
+    let e = db.entitlements();
+    let mut signer = None;
+    let app = app(&mut signer);
+    let token = signer.unwrap().sign(json!({
+        "sub":"fixture|member", "iss":"issuer", "aud":"audience",
+        "exp":(crate::clock::now_ms()/1000.0) as u64 + 300,
+        "email":"fixture@example.invalid", "namespace/delphi_enabled":true
+    }));
+    for (method, body) in [
+        ("GET", None),
+        ("POST", Some(json!({"uid": GRANTEE}))),
+        ("DELETE", Some(json!({"uid": GRANTEE}))),
+    ] {
+        let (status, body) = call(&e, &app, &request(method, Some(&token), body));
+        assert_eq!(status, 403, "{method}: {body}");
+        assert_eq!(body["error"], code::NOT_SITE_ADMIN);
+    }
+    assert!(db.rows().is_empty());
+}
+
+#[test]
 fn give_twice_list_remove_twice() {
     let db = Db::new("cycle");
     let e = db.entitlements();
