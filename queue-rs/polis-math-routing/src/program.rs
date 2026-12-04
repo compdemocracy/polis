@@ -25,11 +25,13 @@ use crate::read_pool::ReadPool;
 use crate::settings::{RoutingSettings, rule_hex};
 use crate::step::RoutingStep;
 use crate::{CODE_DIGEST, KIND};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use polis_queue_adapter::jobs::config::{self, Config};
+use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::JobContext;
-use polis_queue_adapter::jobs::math::{self, AfterCommit, Program, Steps, Worker, line};
+use polis_queue_adapter::jobs::math::{self, AfterCommit, Program, Said, Steps, Worker, line};
 use polis_queue_adapter::jobs::transport::Connector;
+use polis_queue_adapter::math::named;
 use polis_routing_draw::chain::{ChainKey, NOTIFY_CHANNEL, Notice};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,9 +129,9 @@ pub fn notify(counts: Arc<Notices>) -> AfterCommit {
             Err(e) => {
                 let n = more(&counts.failed);
                 line(&format!(
-                    "job {} notice not sent ({n} since start): {:#}",
+                    "job {} notice not sent ({n} since start): {}",
                     job.job_id,
-                    anyhow::Error::from(e)
+                    named(&e)
                 ));
             }
         }
@@ -141,6 +143,7 @@ pub struct Routing {
     settings: RoutingSettings,
     pool: ReadPool,
     notices: Arc<Notices>,
+    said: Said,
 }
 
 impl Routing {
@@ -149,6 +152,7 @@ impl Routing {
             settings,
             pool,
             notices: Arc::default(),
+            said: Said::default(),
         }
     }
 
@@ -189,10 +193,18 @@ impl Program for Routing {
         Ok(())
     }
 
-    fn admit(&mut self, worker: &mut Worker) -> Result<()> {
-        let report = admission::pass(worker.db()?, &mut self.pool, &self.settings)?;
+    fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()> {
+        let report = admission::pass_paced(worker.db()?, &mut self.pool, &self.settings, pace);
+        // What failed, also when the pass itself did.
+        for (about, e) in self.said.new_ones(pace.failing()) {
+            line(&format!("admission of {about} failed this pass: {e}"));
+        }
+        let report = report?;
         for text in lines(&report) {
             line(&text);
+        }
+        if let Some(why) = report.database {
+            bail!("the database: {why}");
         }
         Ok(())
     }
@@ -203,7 +215,7 @@ impl Program for Routing {
 }
 
 /// What one admission pass did, a line each; nothing for a pass that did
-/// nothing.
+/// nothing. What failed is said by `Program::admit`.
 fn lines(report: &PassReport) -> Vec<String> {
     let mut out = Vec::new();
     for acted in &report.acted {
@@ -243,12 +255,6 @@ fn lines(report: &PassReport) -> Vec<String> {
             )),
             Outcome::Ended | Outcome::Skipped(_) => {}
         }
-    }
-    for (zid, _, e) in &report.failed {
-        out.push(format!(
-            "admission of {} for conversation {zid} failed this pass: {e}",
-            KIND.name()
-        ));
     }
     out
 }

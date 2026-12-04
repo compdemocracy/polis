@@ -41,8 +41,11 @@ pub(crate) const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lo
 /// The same bounds for the whole session of the math worker's own
 /// connection (the startup `options`), so a statement outside a transaction
 /// is bounded too: ending a chain, recording a failure, the sweeps' reads.
+/// No parallel query: one statement never takes more than one of the
+/// database's CPUs (`pace`).
 pub const SESSION_OPTIONS: &str = "-c statement_timeout=30s -c lock_timeout=5s \
-     -c idle_in_transaction_session_timeout=30s -c TimeZone=UTC";
+     -c idle_in_transaction_session_timeout=30s -c TimeZone=UTC \
+     -c max_parallel_workers_per_gather=0";
 
 /// Checks that a connection carries `SESSION_OPTIONS` (a connection pooler
 /// may drop startup options): the worker refuses a session without them.

@@ -857,6 +857,9 @@ services:
       - POLIS_JOBS_MATH_ENV=${MATH_PYTHON_ENV:-python}
       # Optional, kind=seconds pairs; empty is the worker's own 900 s a step.
       - POLIS_JOBS_MATH_STEP_MAX_SECONDS=${POLIS_JOBS_MATH_STEP_MAX_SECONDS:-}
+      # How many times as long as its database work took it waits after it, so
+      # that the votes have the database; empty is the worker's own 3.
+      - POLIS_JOBS_DATABASE_PACE=${POLIS_JOBS_DATABASE_PACE:-}
       # The env its jobs and results are kept under. Never a shadow- env (the
       # Delphi shadow's storage budget counts the jobs of every one) and never
       # another service's, so no other daemon or scheduler reads its rows.
@@ -929,6 +932,8 @@ services:
       - POLIS_JOBS_ROUTING_RULES=${POLIS_JOBS_ROUTING_RULES:-}
       # How many of math-python's updates must pass before the next job.
       - POLIS_JOBS_ROUTING_EVERY_UPDATES=${POLIS_JOBS_ROUTING_EVERY_UPDATES:-1}
+      # As for the math worker: the wait after its database work.
+      - POLIS_JOBS_DATABASE_PACE=${POLIS_JOBS_DATABASE_PACE:-}
       # The label whose updates it follows: the one math-python writes.
       - POLIS_JOBS_ROUTING_MATH_ENV=${MATH_PYTHON_ENV:-python}
       # The math worker's two.

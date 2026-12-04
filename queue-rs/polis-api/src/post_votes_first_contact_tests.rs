@@ -1588,11 +1588,14 @@ fn a_second_first_voter_waits_on_the_participant_number_lock_at_most_its_bound()
         .unwrap();
     let rt = runtime();
     let app = app(&stage, &rt, true);
+    // The test's own work, done before the clock starts: signing loads the
+    // private key and checks its primes, which can take longer than the vote.
+    let member = member_token(&stage, 2, 0);
     let member_vote = |tid: u64| {
         let body =
             json!({"conversation_id": "2plain", "tid": tid, "vote": crate::votes::WIRE_AGREE});
         let started = std::time::Instant::now();
-        let (status, reply) = vote(&rt, &app, body, Some(&member_token(&stage, 2, 0)));
+        let (status, reply) = vote(&rt, &app, body, Some(&member));
         (status, reply, started.elapsed())
     };
     // The member's pools are opened before the measurement.
