@@ -517,6 +517,18 @@ if [ "$SHADOW_SELECTED" = 1 ]; then
   fi
 fi
 
+# The routing comparison and its stored comment scores are the vote shadow's
+# alone: no other polis-api service may be given one of their settings, the
+# scores' database login among them. jq prints the names of the settings that
+# are somewhere else, never a value. Never print config.
+if [ -n "${RUST_API_ROUTES_NAMED:-}" ]; then
+  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | $name + "." + .] | join(" ")')
+  if [ -n "$ROUTING_SETTINGS_ELSEWHERE" ]; then
+    echo "The routing comparison's composed settings are not polis-api-shadow's alone ($ROUTING_SETTINGS_ELSEWHERE); refusing service replacement" >&2
+    exit 1
+  fi
+fi
+
 # The read shadow service is about to start: each lane's switch that the
 # composed configuration gives it must be the one the route list calls for,
 # observe exactly when its selector is named and empty otherwise; and what

@@ -30,6 +30,11 @@
 //! (`observe`): reads only, whenever the worker runs, and nothing that goes
 //! wrong in it reaches the job, its chain or the loop.
 //!
+//! The loop is light on the database it shares with the votes (`pace`): after
+//! everything it does there it waits a multiple of the time that took
+//! (`POLIS_JOBS_DATABASE_PACE`), and with nothing to do it asks again after its
+//! poll interval.
+//!
 //! The loop (`run_program`) is shared by the programs that run math jobs: a
 //! `Program` says which steps it runs, how it admits, and what it does on the
 //! worker's connection once a job has committed. `polis-jobs` runs `Built`
@@ -40,6 +45,7 @@
 pub mod admission;
 pub mod due;
 pub mod observe;
+pub mod pace;
 pub mod steps;
 pub mod store;
 
@@ -53,7 +59,9 @@ use super::{
     transport::Connector,
 };
 use crate::Completion;
-use anyhow::{Result, anyhow};
+use crate::math::{described, of_the_database};
+use anyhow::{Result, anyhow, bail};
+use pace::{Pace, Trouble};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -317,6 +325,8 @@ pub struct Worker {
     reaper: Reaper,
     /// Steps left running past their maximum by this process.
     abandoned_steps: usize,
+    /// Time this process has spent computing steps, with no database work.
+    computing: Duration,
     /// Where the comparison's lines go: standard error, as every line does.
     observations: Box<dyn FnMut(&str) + Send>,
     after_commit: Option<AfterCommit>,
@@ -380,6 +390,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
         abandoned_steps: 0,
+        computing: Duration::ZERO,
         observations: Box::new(readiness::emit),
         after_commit: None,
         cfg: cfg.clone(),
@@ -398,6 +409,12 @@ impl Worker {
     /// Steps this process left running past their maximum.
     pub fn abandoned_steps(&self) -> usize {
         self.abandoned_steps
+    }
+
+    /// Time spent computing steps so far, when the database does nothing for
+    /// this worker: what a pass took beyond it is counted as database time.
+    pub fn computing(&self) -> Duration {
+        self.computing
     }
 
     /// Sends the comparison's lines (`observe`) to `to` in place of standard
@@ -539,7 +556,11 @@ impl Worker {
                 return self.fail_in_chain(lease, root, &StepFailure::permanent(code));
             }
             Err(e) => {
-                line(&format!("job {} context unreadable: {e}", lease.job_id));
+                line(&format!(
+                    "job {} context unreadable: {}",
+                    lease.job_id,
+                    described(&e)
+                ));
                 return self.fail(lease, None, &StepFailure::retry("math_context_unreadable"));
             }
         };
@@ -564,7 +585,12 @@ impl Worker {
         let ran = match self.steps.get(ctx.kind) {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
-                Ok(read) => run_step(step, &ctx, read, max),
+                Ok(read) => {
+                    let started = Instant::now();
+                    let ran = run_step(step, &ctx, read, max);
+                    self.computing += started.elapsed();
+                    ran
+                }
                 Err(failure) => StepRun::Done(Err(failure)),
             },
             None => StepRun::Done(Err(StepFailure::permanent("math_kind_without_step"))),
@@ -622,7 +648,11 @@ impl Worker {
                         );
                     }
                     Err(e) => {
-                        line(&format!("job {} finish failed: {e}", lease.job_id));
+                        line(&format!(
+                            "job {} finish failed: {}",
+                            lease.job_id,
+                            described(&e)
+                        ));
                         return self.fail(
                             lease,
                             Some(&ctx),
@@ -657,8 +687,9 @@ impl Worker {
             Ok(true) => {}
             Ok(false) => line(&format!("job {} after its commit: panicked", ctx.job_id)),
             Err(e) => line(&format!(
-                "job {} after its commit: no connection: {e}",
-                ctx.job_id
+                "job {} after its commit: no connection: {}",
+                ctx.job_id,
+                described(&e)
             )),
         }
         self.after_commit = Some(hook);
@@ -680,7 +711,11 @@ impl Worker {
         ctx: &JobContext,
     ) -> std::result::Result<Read, StepFailure> {
         let db = self.db().map_err(|e| {
-            line(&format!("job {} reads: no connection: {e}", ctx.job_id));
+            line(&format!(
+                "job {} reads: no connection: {}",
+                ctx.job_id,
+                described(&e)
+            ));
             StepFailure::retry("math_reads_failed")
         })?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
@@ -690,7 +725,17 @@ impl Worker {
     /// One admission pass (`admission::pass`: the due query, then each due
     /// chain ended, admitted or refused) on the worker's connection.
     pub fn admit(&mut self, settings: &due::MathSettings) -> Result<admission::PassReport> {
-        admission::pass(self.db()?, settings)
+        self.admit_paced(settings, &mut Pace::none())
+    }
+
+    /// `admit`, waiting between its pieces as `pace` says
+    /// (`admission::pass_paced`).
+    pub fn admit_paced(
+        &mut self,
+        settings: &due::MathSettings,
+        pace: &mut Pace,
+    ) -> Result<admission::PassReport> {
+        admission::pass_paced(self.db()?, settings, pace)
     }
 
     fn succeeded(&mut self, lease: &Lease) -> Outcome {
@@ -776,14 +821,18 @@ impl Worker {
                 .db()
                 .and_then(|db| store::record_failure(db, &env, root, &code));
             if let Err(e) = recorded {
-                line(&format!("chain {root} failure not recorded: {e}"));
+                line(&format!(
+                    "chain {root} failure not recorded: {}",
+                    described(&e)
+                ));
             }
         }
         if state == "dead"
             && let Err(e) = self.sweep_dead_chains()
         {
             line(&format!(
-                "dead-chain sweep failed; the next reap tick sweeps again: {e}"
+                "dead-chain sweep failed; the next reap tick sweeps again: {}",
+                described(&e)
             ));
         }
         Ok(Outcome::Failed { code, state })
@@ -819,11 +868,20 @@ impl Worker {
         let env = self.env().to_owned();
         let ended = store::end_chain(self.db()?, &env, root, end, reason)?;
         // A cancel that fails here is not retried here: the ended-chain sweep
-        // of every reap tick finds the job again.
+        // of every reap tick finds the job again. Nor are the others tried
+        // when it is the database that failed.
         let jobs = store::unstarted_jobs(self.db()?, &env, root)?;
+        let mut failed = None;
         for job in jobs {
             if let Err(e) = self.cancel(&env, job) {
-                line(&format!("job {job} of chain {root} not cancelled yet: {e}"));
+                let why = described(&e);
+                line(&format!(
+                    "job {job} of chain {root} not cancelled yet: {why}"
+                ));
+                if of_the_database(&e).is_some() {
+                    failed = Some(e);
+                    break;
+                }
             }
         }
         if ended {
@@ -835,14 +893,15 @@ impl Worker {
                 }
             ));
         }
-        Ok(ended)
+        failed.map_or(Ok(ended), Err)
     }
 
     /// Every job of an ended chain (stopped or superseded) still queued or
     /// waiting to retry is cancelled, read from Postgres each time: so a
     /// chain's end is completed even when a cancel failed or the process
     /// that ended it stopped before its cancels. One cancel that fails is
-    /// logged and the sweep goes on. Returns how many it cancelled.
+    /// logged and the sweep goes on, unless it is the database that failed:
+    /// then the sweep ends with that error. Returns how many it cancelled.
     pub fn sweep_ended_chains(&mut self) -> Result<usize> {
         let env = self.env().to_owned();
         let jobs = store::ended_chains_with_unstarted_jobs(self.db()?, &env)?;
@@ -851,9 +910,15 @@ impl Worker {
             match self.cancel(&env, job) {
                 Ok(true) => cancelled += 1,
                 Ok(false) => {}
-                Err(e) => line(&format!(
-                    "job {job} of ended chain {root} not cancelled yet: {e}"
-                )),
+                Err(e) => {
+                    let why = described(&e);
+                    line(&format!(
+                        "job {job} of ended chain {root} not cancelled yet: {why}"
+                    ));
+                    if of_the_database(&e).is_some() {
+                        return Err(e);
+                    }
+                }
             }
         }
         Ok(cancelled)
@@ -900,7 +965,9 @@ impl Worker {
 
     /// One reaper pass over class `math_compute`, then the dead-chain sweep
     /// and the ended-chain sweep. Each runs even when one before it failed
-    /// (its failure is logged); the reaper's count or error is returned.
+    /// (its failure is logged), unless it is the database that failed: then
+    /// the tick ends there with that error. Else the reaper's count or error is
+    /// returned.
     pub fn reap(&mut self) -> Result<usize> {
         let owner = self.owner.to_string();
         let reaped = self.reaper.tick(
@@ -909,11 +976,23 @@ impl Worker {
             &owner,
             &self.counters,
         );
-        if let Err(e) = self.sweep_dead_chains() {
-            line(&format!("dead-chain sweep failed: {e}"));
+        // The database's own failure ends the tick: the next one sweeps.
+        if let Err(e) = &reaped
+            && of_the_database(e).is_some()
+        {
+            return reaped;
         }
-        if let Err(e) = self.sweep_ended_chains() {
-            line(&format!("ended-chain sweep failed: {e}"));
+        for (what, swept) in [
+            ("dead-chain", Self::sweep_dead_chains as fn(&mut Self) -> _),
+            ("ended-chain", Self::sweep_ended_chains),
+        ] {
+            let swept: Result<usize> = swept(self);
+            if let Err(e) = swept {
+                if of_the_database(&e).is_some() {
+                    return Err(e.context(format!("{what} sweep")));
+                }
+                line(&format!("{what} sweep failed: {}", described(&e)));
+            }
         }
         reaped
     }
@@ -935,19 +1014,56 @@ pub trait Program {
     /// an error ends the process as a refused configuration.
     fn configure(&mut self, cfg: &Config) -> Result<()>;
     /// One admission pass, run before every claim: so a chain whose job has
-    /// just finished is looked at again before the loop sleeps.
-    fn admit(&mut self, worker: &mut Worker) -> Result<()>;
+    /// just finished is looked at again before the loop sleeps. It waits
+    /// after each piece of its database work through `pace`, those that failed
+    /// included. An error is the database's: the loop logs it once and waits
+    /// longer each time.
+    fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()>;
     /// What runs after each job's committed success, if anything.
     fn after_commit(&mut self) -> Option<AfterCommit> {
         None
     }
 }
 
+/// What an admission pass could not do, by what it was about, so that a
+/// failure that lasts is one line in the log and not one per pass. It is for
+/// the log only: every pass tries what is due.
+#[derive(Debug, Default)]
+pub struct Said(BTreeMap<String, String>);
+
+impl Said {
+    /// The failures of this pass that were not the same in the last one, as
+    /// (about, why). One that is gone is forgotten.
+    pub fn new_ones(&mut self, failed: Vec<(String, String)>) -> Vec<(String, String)> {
+        let now: BTreeMap<String, String> = failed.into_iter().collect();
+        let new = now
+            .iter()
+            .filter(|(about, why)| self.0.get(*about) != Some(why))
+            .map(|(about, why)| (about.clone(), why.clone()))
+            .collect();
+        self.0 = now;
+        new
+    }
+}
+
 /// `polis-jobs`' program: the steps given, admitted by `admission::pass` for
 /// the listed conversations.
-struct Built {
+pub struct Built {
     steps: fn() -> Steps,
     settings: Option<due::MathSettings>,
+    said: Said,
+}
+
+impl Built {
+    /// The program with its settings given, for a caller that does not read
+    /// them from the environment (`Program::configure`).
+    pub fn with(steps: fn() -> Steps, settings: Option<due::MathSettings>) -> Self {
+        Self {
+            steps,
+            settings,
+            said: Said::default(),
+        }
+    }
 }
 
 impl Program for Built {
@@ -968,12 +1084,17 @@ impl Program for Built {
         Ok(())
     }
 
-    fn admit(&mut self, worker: &mut Worker) -> Result<()> {
+    fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()> {
         let settings = self
             .settings
             .as_ref()
             .ok_or_else(|| anyhow!("math_settings_missing"))?;
-        let report = worker.admit(settings)?;
+        let report = worker.admit_paced(settings, pace);
+        // What failed, also when the pass itself did.
+        for (about, e) in self.said.new_ones(pace.failing()) {
+            line(&format!("admission of {about} failed this pass: {e}"));
+        }
+        let report = report?;
         for a in report.admitted() {
             line(&format!(
                 "admitted {} job {} for conversation {} tick {}",
@@ -983,11 +1104,17 @@ impl Program for Built {
                 a.math_tick
             ));
         }
-        for (kind, zid, e) in &report.failed {
+        for (kind, r) in report.refused() {
             line(&format!(
-                "admission of {} for conversation {zid} failed this pass: {e}",
-                kind.name()
+                "refused {} for conversation {} tick {}: {}",
+                kind.name(),
+                r.zid,
+                r.math_tick,
+                r.reason
             ));
+        }
+        if let Some(why) = report.database {
+            bail!("the database: {why}");
         }
         Ok(())
     }
@@ -996,19 +1123,28 @@ impl Program for Built {
 /// Runs the math mode of `polis-jobs` until SIGTERM or SIGINT; returns the
 /// exit code.
 pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
-    run_program(
-        cfg,
-        &mut Built {
-            steps,
-            settings: None,
-        },
-    )
+    run_program(cfg, &mut Built::with(steps, None))
 }
 
-/// Runs one program's loop until SIGTERM or SIGINT; returns the exit code.
-/// Each turn: the reaper and the sweeps when due, one admission pass, one
-/// claimed job. After a job the next turn starts at once; with nothing to run
-/// the loop sleeps the poll interval.
+/// What the loop asks before each turn and each quarter second of a wait:
+/// whether the process is to stop.
+pub type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Waits `wait`, or until `stop`. Whether to go on.
+fn sleep_unless(stop: &Stop, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    while !stop() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
+    false
+}
+
+/// Runs one program's loop (`drive`) until SIGTERM or SIGINT; returns the
+/// exit code.
 pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
     shutdown::install();
     line(&format!(
@@ -1023,8 +1159,10 @@ pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
         cfg.transport.name(),
         cfg.redacted_dsn()
     ));
+    let stop: Stop = Arc::new(shutdown::requested);
+    let mut trouble = Trouble::new(cfg.poll);
     let mut worker = loop {
-        if shutdown::requested() {
+        if stop() {
             return 0;
         }
         match start(&cfg, program.steps()) {
@@ -1038,8 +1176,12 @@ pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
                 return EXIT_CONTRACT;
             }
             Err(StartError::Unreachable(e)) => {
-                line(&format!("database unreachable at start: {e}"));
-                std::thread::sleep(cfg.poll);
+                let (wait, lines) =
+                    trouble.more(vec![format!("database unreachable at start: {e}")]);
+                for text in lines {
+                    line(&text);
+                }
+                sleep_unless(&stop, wait);
             }
         }
     };
@@ -1051,31 +1193,75 @@ pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
     if let Some(hook) = program.after_commit() {
         worker.after_commit(hook);
     }
+    drive(&cfg, &mut worker, program, &stop)
+}
+
+/// How long to wait after the database failed once more; logs what is new.
+fn longer(trouble: &mut Trouble, errors: Vec<String>) -> Duration {
+    let (wait, lines) = trouble.more(errors);
+    for text in lines {
+        line(&text);
+    }
+    wait
+}
+
+/// The loop over a started worker and a configured program, until `stop`;
+/// returns the exit code. Each turn: the reaper and the sweeps when due, one
+/// admission pass, one claimed job. After each piece of database work it waits
+/// as the pace says (`pace`), and then, with nothing to run, the rest of the
+/// poll interval. After each failure of the database, the admission's before a
+/// job is claimed, it waits longer each time.
+pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop: &Stop) -> i32 {
+    let sleeper = stop.clone();
+    let mut pace = Pace::new(
+        cfg.math_pace,
+        Box::new(move |wait| sleep_unless(&sleeper, wait)),
+    );
+    let mut trouble = Trouble::new(cfg.poll);
     let mut next_reap = Instant::now();
-    while !shutdown::requested() {
+    while !stop() {
+        let mut errors = vec![];
         if Instant::now() >= next_reap {
             next_reap = Instant::now() + cfg.reap_interval;
+            let started = Instant::now();
             if let Err(e) = worker.reap() {
-                line(&format!("reap failed: {e}"));
+                errors.push(format!("reap failed: {}", described(&e)));
+            }
+            if !pace.after(started.elapsed()) {
+                break;
             }
         }
-        if let Err(e) = program.admit(&mut worker) {
-            line(&format!("admission pass failed: {e:#}"));
+        if let Err(e) = program.admit(worker, &mut pace) {
+            errors.push(format!("admission pass failed: {}", described(&e)));
         }
+        if stop() {
+            break;
+        }
+        let failed = !errors.is_empty();
+        if failed && !pace.wait(longer(&mut trouble, std::mem::take(&mut errors))) {
+            break;
+        }
+        let (started, computed) = (Instant::now(), worker.computing());
         let passed = worker.pass();
         if worker.abandoned_steps() > 0 {
             line("a step was left running past its maximum; exiting so its thread ends");
             return EXIT_STEP_ABANDONED;
         }
+        let spent = started
+            .elapsed()
+            .saturating_sub(worker.computing() - computed);
+        let mut wait = pace.wait_for(spent);
         match passed {
-            Ok(Pass::Ran { .. }) => continue,
-            Ok(Pass::Idle) => {}
-            Err(e) => line(&format!("pass failed: {e}")),
+            Ok(Pass::Ran { .. }) => {}
+            Ok(Pass::Idle) => wait = wait.max(cfg.poll),
+            Err(e) => errors.push(format!("pass failed: {}", described(&e))),
         }
-        let until = Instant::now() + cfg.poll;
-        while Instant::now() < until && !shutdown::requested() {
-            std::thread::sleep(Duration::from_millis(250));
+        if !errors.is_empty() {
+            wait = wait.max(longer(&mut trouble, errors));
+        } else if !failed && let Some(text) = trouble.over() {
+            line(&text);
         }
+        pace.wait(wait);
     }
     line("stopped");
     0
@@ -1122,6 +1308,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failure_that_lasts_is_said_once() {
+        let failed = |why: &str| vec![("math_pca for conversation 3".to_owned(), why.to_owned())];
+        let mut said = Said::default();
+        assert_eq!(said.new_ones(failed("a")).len(), 1);
+        assert_eq!(said.new_ones(failed("a")).len(), 0);
+        assert_eq!(said.new_ones(failed("b")).len(), 1);
+        assert_eq!(said.new_ones(vec![]).len(), 0);
+        assert_eq!(said.new_ones(failed("b")).len(), 1);
+    }
+
     /// The math mode's source: no child process, no journal, no file.
     #[test]
     fn the_math_worker_module_starts_no_process_and_opens_no_file_or_journal() {
@@ -1132,6 +1329,7 @@ mod tests {
             ("admission.rs", include_str!("admission.rs")),
             ("steps.rs", include_str!("steps.rs")),
             ("observe.rs", include_str!("observe.rs")),
+            ("pace.rs", include_str!("pace.rs")),
             ("compare.rs", include_str!("../../math/compare.rs")),
         ] {
             // The test itself names what it forbids; read only the code above it.
