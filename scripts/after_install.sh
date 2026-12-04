@@ -397,6 +397,15 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && grep -qx 'POLIS_JOBS_MATH_WORKER=1' .
   MATH_WORKER_SELECTED=1
 fi
 
+# The comment scores worker (docs/configuration.md, Comment Scores Worker;
+# docker-compose.yml: scores-worker, profile-gated): the same, on the exact line
+# POLIS_JOBS_ROUTING_WORKER=1. It and the math worker share a database login
+# and a queue env, and either runs without the other.
+SCORES_WORKER_SELECTED=0
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && grep -qx 'POLIS_JOBS_ROUTING_WORKER=1' .env 2>/dev/null; then
+  SCORES_WORKER_SELECTED=1
+fi
+
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
 if [ -n "$ROLE_IMAGES" ]; then
@@ -420,6 +429,9 @@ if [ -n "$ROLE_IMAGES" ]; then
     fi
     if [ "$MATH_WORKER_SELECTED" = 1 ]; then
       printf '  math-worker:\n    image: %s\n' "$(image_ref delphi)"
+    fi
+    if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+      printf '  scores-worker:\n    image: %s\n' "$(image_ref delphi)"
     fi
     # The shadow service runs the polis-api image pulled above. Its comment
     # observer's switch is written here and nowhere else, from the route
@@ -501,6 +513,18 @@ if [ "$SHADOW_SELECTED" = 1 ]; then
   SHADOW_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services["polis-api-shadow"].environment as $e | [(if ($e.POLIS_API_ROLE // "") == "shadow" then empty else "POLIS_API_ROLE" end), (if ($e.POLIS_API_SHADOW_LISTEN // "") == "0.0.0.0:5101" then empty else "POLIS_API_SHADOW_LISTEN" end), (if ($e.POLIS_API_POST_VOTES // "") == "observe" then empty else "POLIS_API_POST_VOTES" end), (if ($e.JWT_PRIVATE_KEY // "") == "" then empty else "JWT_PRIVATE_KEY" end), (if ($e.JWT_PRIVATE_KEY_PATH // "") == "" then empty else "JWT_PRIVATE_KEY_PATH" end), (if ($e.POLIS_API_VOTES_READS // "") == "" then empty else "POLIS_API_VOTES_READS" end), (if ($e.POLIS_API_COMMENT_READS // "") == "" then empty else "POLIS_API_COMMENT_READS" end), (if ($e.POLIS_API_NEXT_COMMENT_READS // "") == "" then empty else "POLIS_API_NEXT_COMMENT_READS" end)] | join(" ")')
   if [ -n "$SHADOW_SETTINGS_WRONG" ]; then
     echo "polis-api-shadow's composed settings are not the shadow service's ($SHADOW_SETTINGS_WRONG); refusing service replacement" >&2
+    exit 1
+  fi
+fi
+
+# The routing comparison and its stored comment scores are the vote shadow's
+# alone: no other polis-api service may be given one of their settings, the
+# scores' database login among them. jq prints the names of the settings that
+# are somewhere else, never a value. Never print config.
+if [ -n "${RUST_API_ROUTES_NAMED:-}" ]; then
+  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | $name + "." + .] | join(" ")')
+  if [ -n "$ROUTING_SETTINGS_ELSEWHERE" ]; then
+    echo "The routing comparison's composed settings are not polis-api-shadow's alone ($ROUTING_SETTINGS_ELSEWHERE); refusing service replacement" >&2
     exit 1
   fi
 fi
@@ -591,15 +615,31 @@ fi
 # readers serve; a queue env no other service names and not a shadow- one,
 # whose jobs the shadow's storage budget counts; a database login no other
 # service uses, over verified TLS; never DATABASE_URL, and nothing on the box.
+# (The comment scores worker alone shares that login and that env with it.)
 # jq prints the names of the settings that are not so, never a value. Refused,
 # it is not started; the deploy goes on, as it does when its start fails. Never
 # print config.
 if [ "$MATH_WORKER_SELECTED" = 1 ]; then
-  MATH_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker config --format json | jq -r '.services as $s | ($s["math-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "math-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-jobs"]), wrong("POLIS_JOBS_ENABLED"; $e.POLIS_JOBS_ENABLED == "1"), wrong("POLIS_JOBS_MATH_WORKER"; $e.POLIS_JOBS_MATH_WORKER == "1"), wrong("POLIS_JOBS_WORKER_CLASS"; $e.POLIS_JOBS_WORKER_CLASS == "math_compute"), wrong("POLIS_JOBS_MATH_KINDS"; $e.POLIS_JOBS_MATH_KINDS == "math_pca,math_kmeans,math_repness"), wrong("POLIS_JOBS_MATH_CONVERSATIONS"; ($e.POLIS_JOBS_MATH_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_MATH_ENV"; ($e.POLIS_JOBS_MATH_ENV | blank | not) and $e.POLIS_JOBS_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+  MATH_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker config --format json | jq -r '.services as $s | ($s["math-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "math-worker" and .key != "scores-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "math-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-jobs"]), wrong("POLIS_JOBS_ENABLED"; $e.POLIS_JOBS_ENABLED == "1"), wrong("POLIS_JOBS_MATH_WORKER"; $e.POLIS_JOBS_MATH_WORKER == "1"), wrong("POLIS_JOBS_WORKER_CLASS"; $e.POLIS_JOBS_WORKER_CLASS == "math_compute"), wrong("POLIS_JOBS_MATH_KINDS"; $e.POLIS_JOBS_MATH_KINDS == "math_pca,math_kmeans,math_repness"), wrong("POLIS_JOBS_MATH_CONVERSATIONS"; ($e.POLIS_JOBS_MATH_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_MATH_ENV"; ($e.POLIS_JOBS_MATH_ENV | blank | not) and $e.POLIS_JOBS_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
     || MATH_WORKER_WRONG="unreadable"
   if [ -n "$MATH_WORKER_WRONG" ]; then
     echo "The math worker's composed settings cannot work ($MATH_WORKER_WRONG); not starting it" >&2
     MATH_WORKER_SELECTED=0
+  fi
+fi
+
+# The comment scores worker likewise: its command and switch; its own list of
+# conversation ids, rules (each line a JSON object that names its rule; whether
+# it is a rule the worker has, the worker says) and count of updates; and the
+# label, queue env, login, transport and empty box the math worker must have,
+# where the math worker is the one other service that may have that login and
+# env. A refusal of either leaves the other as it is.
+if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+  SCORES_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker --profile scores-worker config --format json | jq -r '.services as $s | ($s["scores-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "scores-worker" and .key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "scores-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-routing-jobs"]), wrong("POLIS_JOBS_ROUTING_WORKER"; $e.POLIS_JOBS_ROUTING_WORKER == "1"), wrong("POLIS_JOBS_ROUTING_CONVERSATIONS"; ($e.POLIS_JOBS_ROUTING_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_ROUTING_RULES"; ($e.POLIS_JOBS_ROUTING_RULES // "") | split("\n") | map(select(blank | not) | split("\t")[0] | (try (fromjson | .rule) catch null) | type == "string") | length > 0 and all), wrong("POLIS_JOBS_ROUTING_EVERY_UPDATES"; $e.POLIS_JOBS_ROUTING_EVERY_UPDATES // "" | test("^[0-9]{1,9}$") and tonumber >= 1), wrong("POLIS_JOBS_ROUTING_MATH_ENV"; ($e.POLIS_JOBS_ROUTING_MATH_ENV | blank | not) and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+    || SCORES_WORKER_WRONG="unreadable"
+  if [ -n "$SCORES_WORKER_WRONG" ]; then
+    echo "The comment scores worker's composed settings cannot work ($SCORES_WORKER_WRONG); not starting it" >&2
+    SCORES_WORKER_SELECTED=0
   fi
 fi
 
@@ -924,33 +964,42 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_SHADOW_SELECTED" = 1 ]; th
     || echo "The Delphi shadow did not start; the deploy continues without it" >&2
 fi
 
-# The math worker, likewise optional and Delphi-only. The Delphi role has
-# already removed any container of it a previous deploy started, so an old
-# worker never runs beside this one. `up -d` returns before the worker has
+# The math worker and the comment scores worker, likewise optional and
+# Delphi-only, and each without the other. The Delphi role has already removed
+# any container of either a previous deploy started, so an old worker never runs
+# beside its new one (two builds of the comment scores worker side by side would
+# do each other's work again). `up -d` returns before the worker has
 # checked its settings and its login. A refusal there ends its process, which
 # Docker starts again, at most about once a minute; a database it cannot reach
 # or log in to leaves it running and trying again. So a few seconds later this
 # looks at the container, and for the worker's own line that it started
-# (written once it has logged in), and says in the deploy log whether it is up.
-# It never fails the deploy.
-if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$MATH_WORKER_SELECTED" = 1 ]; then
-  echo "POLIS_JOBS_MATH_WORKER=1: starting the math worker (math-worker)"
-  if "${COMPOSE[@]}" up -d math-worker --no-build --force-recreate; then
+# (written once it has logged in; both programs run one loop, which writes it),
+# and says in the deploy log whether it is up. It never fails the deploy.
+start_jobs_worker() { # its name in the deploy log, its service, its switch
+  local name=$1 service=$2 switch=$3 id state lines
+  echo "$switch=1: starting the $name ($service)"
+  if "${COMPOSE[@]}" up -d "$service" --no-build --force-recreate; then
     sleep 10
-    MATH_WORKER_ID=$("${COMPOSE[@]}" ps -a -q math-worker) || MATH_WORKER_ID=""
-    MATH_WORKER_STATE=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${MATH_WORKER_ID:-math-worker}" 2>/dev/null) || MATH_WORKER_STATE="its container cannot be read"
-    if [ "$MATH_WORKER_STATE" = "running, 0 restarts, last exit code 0" ]; then
-      MATH_WORKER_LINES=$(sudo docker logs "$MATH_WORKER_ID" 2>&1) || MATH_WORKER_LINES=""
-      case "$MATH_WORKER_LINES" in
-        *"polis_jobs math started "*) echo "The math worker is up 10 seconds after its start, logged in to its database" ;;
-        *) echo "The math worker is running 10 seconds after its start but has not logged in to its database; it keeps trying, and its own log line says why; the deploy continues" >&2 ;;
+    id=$("${COMPOSE[@]}" ps -a -q "$service") || id=""
+    state=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${id:-$service}" 2>/dev/null) || state="its container cannot be read"
+    if [ "$state" = "running, 0 restarts, last exit code 0" ]; then
+      lines=$(sudo docker logs "$id" 2>&1) || lines=""
+      case "$lines" in
+        *"polis_jobs math started "*) echo "The $name is up 10 seconds after its start, logged in to its database" ;;
+        *) echo "The $name is running 10 seconds after its start but has not logged in to its database; it keeps trying, and its own log line says why; the deploy continues" >&2 ;;
       esac
     else
-      echo "The math worker is not up 10 seconds after its start ($MATH_WORKER_STATE); its own log line says why (exit 2: a setting or the login is refused; 3: the database lacks its tables); Docker keeps restarting it, at most about once a minute; the deploy continues" >&2
+      echo "The $name is not up 10 seconds after its start ($state); its own log line says why (exit 2: a setting or the login is refused; 3: the database lacks its tables); Docker keeps restarting it, at most about once a minute; the deploy continues" >&2
     fi
   else
-    echo "The math worker did not start; the deploy continues without it" >&2
+    echo "The $name did not start; the deploy continues without it" >&2
   fi
+}
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$MATH_WORKER_SELECTED" = 1 ]; then
+  start_jobs_worker "math worker" math-worker POLIS_JOBS_MATH_WORKER
+fi
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+  start_jobs_worker "comment scores worker" scores-worker POLIS_JOBS_ROUTING_WORKER
 fi
 
 # Free the disk the previous deployment's images held, now replaced. Only the

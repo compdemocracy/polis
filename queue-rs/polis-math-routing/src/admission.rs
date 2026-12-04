@@ -13,6 +13,8 @@
 //! storage convention), enqueues the job with the manifest's digest as its
 //! input, and records the chain link; its source id is
 //! `tick:<math_tick>;capture:<sha256>`. The run reads exactly what was bound.
+//! A root due only because the chain's newest job was lost (`crate::due`) also
+//! names this build there, `;again:<build>`, so this build admits it once.
 //!
 //! A chain record is locked `FOR SHARE` by the admission and an admission
 //! never lands in a chain that is not active; two admitters of one update
@@ -22,21 +24,26 @@
 //!
 //! Every chain record change here is one guarded `UPDATE` that names the
 //! state the due query read, so a stale view changes nothing.
-use crate::CODE_DIGEST;
 use crate::capture::{CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture};
 use crate::decode;
 use crate::due::{self, ChainView, Decision, Due, End, Start};
 use crate::read_pool::{ReadPool, Session};
 use crate::settings::{RoutingSettings, rule_hex};
+use crate::{CODE_DIGEST, KIND};
 use anyhow::{Result, anyhow};
 use polis_pca_kmeans::votes::StorageConvention;
+use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::{
     self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
+use polis_queue_adapter::math::{
+    TIMED_OUT, described, of_the_database, of_the_document, sql_state,
+};
 use polis_routing_plan::RuleConfig;
 use postgres::Client;
 use serde_json::{Value, json};
+use std::time::Instant;
 use uuid::Uuid;
 
 /// The schema of the admission manifest of a routing weights job.
@@ -63,6 +70,8 @@ pub struct Admitted {
     pub manifest_digest: String,
     /// The Python updates between the previous job's tick and this one's.
     pub skipped_updates: i64,
+    /// True when this build does a lost job's update again.
+    pub after_a_lost_job: bool,
     /// False when another admitter had admitted the same update first.
     pub new: bool,
 }
@@ -77,6 +86,13 @@ pub struct Refused {
     pub reason: String,
     /// The chain the refusal is recorded on.
     pub root_job_id: Uuid,
+}
+
+impl Refused {
+    /// Whether the statement that read it ran out of its time.
+    pub fn timed_out(&self) -> bool {
+        self.source_id.ends_with(&format!(";unread:{TIMED_OUT}"))
+    }
 }
 
 /// What acting on one due chain did.
@@ -108,6 +124,10 @@ pub struct PassReport {
     /// Chains whose action failed, with the error; the next pass reads them
     /// again.
     pub failed: Vec<(i32, ChainKey, String)>,
+    /// The database's own failure (a statement that ran out of its time, a
+    /// lost connection, a shutdown, too many connections), by its SQLSTATE:
+    /// the pass ended there. The loop waits longer before it asks again.
+    pub database: Option<String>,
 }
 
 impl PassReport {
@@ -134,20 +154,88 @@ impl PassReport {
 
 /// One pass: the due query on the read pool, then each due chain acted on,
 /// oldest waiting update first. A chain whose action fails is reported and
-/// the pass goes on.
+/// the pass goes on; a failure of the database itself ends it
+/// (`PassReport::database`).
 pub fn pass(
     db: &mut Client,
     pool: &mut ReadPool,
     settings: &RoutingSettings,
 ) -> Result<PassReport> {
-    let due = due::due(pool.session(Session::Due)?, settings)?;
+    pass_paced(db, pool, settings, &mut Pace::none())
+}
+
+/// One chain, as the log names it and `Pace` sets it aside: one conversation
+/// has a chain per rule.
+pub fn about(zid: i32, key: &ChainKey) -> String {
+    format!(
+        "{} for conversation {zid} (chain key {})",
+        KIND.name(),
+        key.as_str()
+    )
+}
+
+/// `pass`, waiting after each piece of database work (the due query, each
+/// chain acted on, whether it succeeded or not) as `pace` says, with no
+/// transaction open. It ends early when the wait says to stop, and once it has
+/// used its database time (`Pace::pass_is_over`); what is left is due again at
+/// the next due query. What fails is set aside for a while, so that the next
+/// passes get past it.
+pub fn pass_paced(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    pace: &mut Pace,
+) -> Result<PassReport> {
+    pace.begin_pass();
+    let started = Instant::now();
+    // One statement for the whole list; a list that cannot be read is asked
+    // for again by the next pass, after the loop's longer wait.
+    let due = pool
+        .session(Session::Due)
+        .and_then(|read| due::due(read, settings));
+    let go_on = pace.after(started.elapsed());
+    let due = due?;
     let mut report = PassReport::default();
+    if !go_on {
+        return Ok(report);
+    }
     for d in due {
-        match act(db, pool, settings, &d) {
-            Ok(acted) => report.acted.push(acted),
-            Err(e) => report
-                .failed
-                .push((d.view.zid, d.view.chain_key.clone(), format!("{e:#}"))),
+        if pace.pass_is_over() {
+            break;
+        }
+        let about = about(d.view.zid, &d.view.chain_key);
+        if pace.is_aside(&about) {
+            continue;
+        }
+        let started = Instant::now();
+        let acted = act(db, pool, settings, &d);
+        let go_on = pace.after(started.elapsed());
+        match acted {
+            Ok(acted) => {
+                pace.is_well(&about);
+                let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
+                report.acted.push(acted);
+                if slow {
+                    // Refused as any other, and not tried again; but the next
+                    // document would most likely run out of its time too.
+                    report.database = Some(format!("SQLSTATE {TIMED_OUT}"));
+                    break;
+                }
+            }
+            Err(e) => {
+                let why = described(&e);
+                pace.set_aside(about, why.clone());
+                if let Some(theirs) = of_the_database(&e) {
+                    report.database = Some(theirs);
+                    break;
+                }
+                report
+                    .failed
+                    .push((d.view.zid, d.view.chain_key.clone(), why));
+            }
+        }
+        if !go_on {
+            break;
         }
     }
     Ok(report)
@@ -234,7 +322,32 @@ pub fn act(
             )?;
             return Ok(acted(ended, refused));
         }
-        Err(e @ CaptureError::Database(_)) => return Err(anyhow!("{e}")),
+        Err(CaptureError::Database(e)) if of_the_document(&e) => {
+            // The database could not read this document (the statement ran
+            // out of its time, or the bytes are not what it reads): a refused
+            // update like any other, so it is not read again at the next
+            // pass. The failed statement gave no tick, so the refusal names
+            // the due query's; a newer update Python wrote in between is
+            // above it and is tried on its own.
+            let Some(tick) = view.math_tick else {
+                return Err(anyhow!("routing_refusal_without_tick"));
+            };
+            let code = sql_state(&e).unwrap_or("none");
+            let refused = refuse(
+                db,
+                settings,
+                due,
+                start,
+                tick,
+                &format!("tick:{tick};unread:{code}"),
+                &format!("capture_unreadable: SQLSTATE {code}"),
+                &rule,
+            )?;
+            return Ok(acted(ended, refused));
+        }
+        Err(CaptureError::Database(e)) => {
+            return Err(anyhow::Error::new(e).context("routing_capture_database"));
+        }
     };
     let tick = capture.math_tick();
     if !still_due(due, tick, settings) {
@@ -257,7 +370,7 @@ pub fn act(
         )?;
         return Ok(acted(ended, refused));
     }
-    let outcome = admit(db, settings, view, start, &capture, &stored, &rule)?;
+    let outcome = admit(db, settings, due, start, &capture, &stored, &rule)?;
     Ok(acted(ended, outcome))
 }
 
@@ -361,12 +474,13 @@ fn manifest(
 fn admit(
     db: &mut Client,
     settings: &RoutingSettings,
-    view: &ChainView,
+    due: &Due,
     start: &Start,
     capture: &RoutingCapture,
     stored: &[u8],
     rule: &RuleConfig,
 ) -> Result<Outcome> {
+    let view = &due.view;
     let tick = capture.math_tick();
     let (previous, expected_previous, skipped) = match start {
         Start::Root => (Value::Null, None, 0),
@@ -388,7 +502,15 @@ fn admit(
         Value::Null,
         skipped,
     );
-    let source_id = format!("tick:{tick};capture:{capture_digest}");
+    let again = match start {
+        Start::Root => due::again(due, tick, settings.every_updates, CODE_DIGEST),
+        Start::After(_) => None,
+    };
+    let after_a_lost_job = again.is_some();
+    let source_id = format!(
+        "tick:{tick};capture:{capture_digest}{}",
+        again.unwrap_or_default()
+    );
     let inputs: [&[u8]; 1] = [stored];
     let req = AdmitRequest {
         zid: view.zid,
@@ -416,6 +538,7 @@ fn admit(
             capture_digest,
             manifest_digest: polis_queue_adapter::math::sha256_hex(&body),
             skipped_updates: skipped,
+            after_a_lost_job,
             new: a.new,
         }),
         Admit::Stale(_) => Outcome::Skipped("the chain moved since the due query".into()),

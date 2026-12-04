@@ -179,7 +179,14 @@ file, no journal: the restart journal is never opened, and it runs with no
 writable directory) under the kind's maximum
 (`POLIS_JOBS_MATH_STEP_MAX_SECONDS`, `kind=seconds` pairs, default 900 s;
 past it the attempt ends as failed and the process exits 4 so the step's
-thread ends with it), and finishes in ONE transaction on its own connection: the
+thread ends with it). It is light on the database it shares with the votes
+(`src/jobs/math/pace.rs`): after each piece of its work there it waits
+`POLIS_JOBS_DATABASE_PACE` times as long as that took (default 3: at most a
+quarter of one CPU on average), with nothing due it asks every 30 s, and while
+the database fails (a statement that runs out of its time included) the pass
+ends there and it waits longer each time, up to 5 minutes. One pass begins
+nothing more after 30 s of database time, and a conversation that fails is set
+aside for a while so that the others go on. It finishes in ONE transaction on its own connection: the
 `math_job_results` row, the manifest line the queue's finish reads (an empty
 `outputs` list), then `pq_finalize`, committed only when it answers
 `succeeded`, so an attempt that lost its lease writes nothing; a finish the
@@ -195,9 +202,11 @@ update one job. The caller names the job its manifest was built after
 and nothing is written. Every statement on the worker's math connection
 carries the session's statement, lock and idle timeouts, and a connection
 the server ended is replaced, never a reason to stop. Its login is one role granted both `polis_queue_executor`
-and `polis_math_worker`; it refuses any other. No step is built into the
-binary for `routing_weights` yet, so a worker given that kind refuses to
-start (exit 2). Compose runs it as the profile-gated `math-worker` service
+and `polis_math_worker`; it refuses any other. `routing_weights` has no
+step in this binary, so a worker given that kind refuses to start (exit 2):
+that job runs on the same loop (`math::run_program`) in a program of its own,
+`polis-routing-jobs` (`polis-math-routing/README.md`). Compose runs this
+binary as the profile-gated `math-worker` service
 ([docs/configuration.md](../docs/configuration.md), Math Worker). Tests:
 `tests/math_worker.rs` (with `--features jobs-integration`, as below).
 

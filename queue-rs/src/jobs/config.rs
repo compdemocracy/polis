@@ -20,6 +20,11 @@ pub const GRAPH_STAGES: [&str; 4] = [
 pub const LARGE_STAGES: [&str; 1] = ["math_rebuild"];
 /// The one stage of class `math_compute` (000051): the math worker's jobs.
 pub const MATH_STAGES: [&str; 1] = ["math_compute"];
+/// The math worker waits this many times as long as its database work took:
+/// with 3, it is on the database at most a quarter of the time.
+pub const MATH_PACE_DEFAULT: u64 = 3;
+/// How often a math worker with nothing to do asks what is due.
+pub const MATH_POLL_DEFAULT_SECONDS: u64 = 30;
 /// The longest one math step may run, for a kind that
 /// `POLIS_JOBS_MATH_STEP_MAX_SECONDS` does not name.
 pub const MATH_STEP_MAX_DEFAULT: Duration = Duration::from_secs(900);
@@ -120,6 +125,10 @@ pub struct Config {
     /// (`POLIS_JOBS_MATH_STEP_MAX_SECONDS`, `kind=seconds` pairs, only for
     /// class `math_compute`); a kind not named has `MATH_STEP_MAX_DEFAULT`.
     pub math_step_max: BTreeMap<MathKind, Duration>,
+    /// How many times as long as its own database work took the math worker
+    /// waits after it (`POLIS_JOBS_DATABASE_PACE`, `jobs::math::pace`). Read by
+    /// class `math_compute` only.
+    pub math_pace: u32,
     /// One switch, default off: when on, comment embeddings are written to and
     /// read from the per-row `delphi_comment_embeddings` table instead of the
     /// `Delphi_CommentEmbeddings` result family. Shared with the Delphi Python
@@ -346,7 +355,21 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         7 * 86400,
     )?;
     let max_attempts = number(&get, "POLIS_JOBS_MAX_ATTEMPTS", 3, 1, 100)?;
-    let poll = number(&get, "POLIS_JOBS_POLL_SECONDS", 5, 1, 3600)?;
+    let (idle, pace) = match worker_class {
+        // Compose passes an empty pace when it is not set: the default.
+        WorkerClass::MathCompute => (
+            MATH_POLL_DEFAULT_SECONDS,
+            number(
+                &|k: &str| get(k).filter(|v| !v.trim().is_empty()),
+                "POLIS_JOBS_DATABASE_PACE",
+                MATH_PACE_DEFAULT,
+                1,
+                1000,
+            )?,
+        ),
+        _ => (5, MATH_PACE_DEFAULT),
+    };
+    let poll = number(&get, "POLIS_JOBS_POLL_SECONDS", idle, 1, 3600)?;
     let log_max_lines = number(&get, "POLIS_JOBS_LOG_MAX_LINES", 20000, 1, 100_000_000)?;
     let log_max_bytes = number(&get, "POLIS_JOBS_LOG_MAX_BYTES", 8_388_608, 1024, 1 << 34)?;
     let log_batch = number(&get, "POLIS_JOBS_LOG_BATCH", 50, 1, 10_000)?;
@@ -400,6 +423,7 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         stages,
         math_kinds,
         math_step_max,
+        math_pace: pace as u32,
         embeddings_table,
         input_bundle_dsn,
         embeddings_reuse,
@@ -775,6 +799,38 @@ mod tests {
             p.push(("POLIS_JOBS_STAGES", stages));
             assert!(with(&p).is_err(), "{stages}");
         }
+    }
+
+    #[test]
+    fn an_idle_worker_asks_seldom() {
+        let math = |more: &[(&str, &str)]| {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+            pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+            pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca"));
+            let mut pairs: Vec<(&str, &str)> = pairs;
+            pairs.extend_from_slice(more);
+            with(&pairs)
+        };
+        let read = |more: &[(&str, &str)]| match math(more) {
+            Ok(Load::Ready(c)) => (c.poll.as_secs(), c.math_pace),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read(&[]), (30, 3));
+        // Compose's empty value is the default; nothing turns the wait off.
+        assert_eq!(read(&[("POLIS_JOBS_DATABASE_PACE", "")]), (30, 3));
+        assert_eq!(
+            read(&[
+                ("POLIS_JOBS_POLL_SECONDS", "7"),
+                ("POLIS_JOBS_DATABASE_PACE", "9")
+            ]),
+            (7, 9)
+        );
+        for bad in ["0", "-1", "x", "1001"] {
+            assert!(math(&[("POLIS_JOBS_DATABASE_PACE", bad)]).is_err(), "{bad}");
+        }
+        // Every other class keeps its own interval.
+        assert_eq!(ready(&BASE).poll, Duration::from_secs(5));
     }
 
     #[test]

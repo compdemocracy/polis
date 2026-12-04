@@ -98,6 +98,10 @@ impl Weights {
         }
         Ok(Self(weights))
     }
+    #[cfg(test)]
+    pub(super) fn for_test(text: Option<&str>) -> Self {
+        Self::parse(text).unwrap()
+    }
     /// The stored value for `tid`, looked up as `select` looks it up. Read
     /// only by the vote shadow's routing comparison.
     pub(super) fn stored(&self, tid: i32) -> Option<polis_routing_draw::StoredWeight> {

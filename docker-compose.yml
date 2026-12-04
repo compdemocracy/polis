@@ -823,7 +823,8 @@ services:
   #   Database: a login of its own (POLIS_MATH_QUEUE_DATABASE_URL), a member
   #   of polis_queue_executor and polis_math_worker and nothing more: the
   #   worker refuses to start (exit 2) on a login that holds more, so the other
-  #   daemons' QUEUE_DATABASE_URL is never used here, nor DATABASE_URL.
+  #   daemons' QUEUE_DATABASE_URL is never used here, nor DATABASE_URL. The
+  #   comment scores worker (scores-worker) alone shares it.
   #   Box: it keeps nothing on the box. No volume, a read-only root and a
   #   small tmpfs /tmp; what is due, running or kept is a query on Postgres.
   #   Resources: one job at a time on one thread, so one CPU; the lowest CPU
@@ -856,6 +857,9 @@ services:
       - POLIS_JOBS_MATH_ENV=${MATH_PYTHON_ENV:-python}
       # Optional, kind=seconds pairs; empty is the worker's own 900 s a step.
       - POLIS_JOBS_MATH_STEP_MAX_SECONDS=${POLIS_JOBS_MATH_STEP_MAX_SECONDS:-}
+      # How many times as long as its database work took it waits after it, so
+      # that the votes have the database; empty is the worker's own 3.
+      - POLIS_JOBS_DATABASE_PACE=${POLIS_JOBS_DATABASE_PACE:-}
       # The env its jobs and results are kept under. Never a shadow- env (the
       # Delphi shadow's storage budget counts the jobs of every one) and never
       # another service's, so no other daemon or scheduler reads its rows.
@@ -887,6 +891,72 @@ services:
     restart: unless-stopped
     profiles:
       - math-worker
+
+  # The comment scores worker (docs/configuration.md, Comment Scores Worker):
+  # `polis-routing-jobs`, the math worker's loop with one job of its own,
+  # `routing_weights`. For each conversation in POLIS_JOBS_ROUTING_CONVERSATIONS,
+  # and no other, an update math-python writes is followed by one job that
+  # stores every comment's score under each rule in POLIS_JOBS_ROUTING_RULES, and
+  # each stored result by one NOTIFY. Nothing serves those scores: the next
+  # comment is chosen as before. It is a process of its own, so a score never
+  # waits behind a PCA job and a hung math step cannot stop it. OFF:
+  # profile-gated; the deploy hook starts it on the Delphi box only on the exact
+  # line POLIS_JOBS_ROUTING_WORKER=1, and the process exits 0 at once unless that
+  # switch is 1. It needs neither the math worker nor its results.
+  #   Database: the math worker's login and queue env: one login, two programs.
+  #   At most five connections here and three there.
+  #   One container, never scaled: two builds of it side by side do each other's
+  #   work again for as long as both run, so the old one is stopped first.
+  #   Box, CPU weight, OOM score, shutdown, restart, logs: as the math worker's.
+  #   Resources: one job at a time on one thread, so one CPU. Memory: measured
+  #   on a document of 10,000 comments in 5 groups, the process peaks at 179 MB
+  #   (0.25 s a job), so the ceiling is 512 MiB.
+  scores-worker:
+    image: 050917022930.dkr.ecr.us-east-1.amazonaws.com/polis/delphi:latest
+    build:
+      context: ./delphi
+      additional_contexts:
+        queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+      target: final
+    labels:
+      polis_tag: ${TAG:-dev}
+    command: ["polis-routing-jobs"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    environment:
+      - POLIS_JOBS_ROUTING_WORKER=${POLIS_JOBS_ROUTING_WORKER:-0}
+      # Numeric conversation ids (zid), comma-separated. Empty: refused (exit 2).
+      - POLIS_JOBS_ROUTING_CONVERSATIONS=${POLIS_JOBS_ROUTING_CONVERSATIONS:-}
+      # Each rule on a line, in its exact text. Empty: refused (exit 2).
+      - POLIS_JOBS_ROUTING_RULES=${POLIS_JOBS_ROUTING_RULES:-}
+      # How many of math-python's updates must pass before the next job.
+      - POLIS_JOBS_ROUTING_EVERY_UPDATES=${POLIS_JOBS_ROUTING_EVERY_UPDATES:-1}
+      # As for the math worker: the wait after its database work.
+      - POLIS_JOBS_DATABASE_PACE=${POLIS_JOBS_DATABASE_PACE:-}
+      # The label whose updates it follows: the one math-python writes.
+      - POLIS_JOBS_ROUTING_MATH_ENV=${MATH_PYTHON_ENV:-python}
+      # The math worker's two.
+      - QUEUE_ENV=${POLIS_MATH_QUEUE_ENV:-math-1}
+      - QUEUE_DATABASE_URL=${POLIS_MATH_QUEUE_DATABASE_URL:-}
+      - POLIS_JOBS_TRANSPORT=${POLIS_JOBS_TRANSPORT:-tls}
+      - POLIS_JOBS_CA_FILE=${POLIS_JOBS_CA_FILE:-}
+      - POLIS_JOBS_HOST_ALLOWLIST=${POLIS_JOBS_HOST_ALLOWLIST:-}
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    networks:
+      - "polis-net"
+    stop_grace_period: 60s
+    cpu_shares: 2
+    oom_score_adj: 1000
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: 1
+    restart: unless-stopped
+    profiles:
+      - scores-worker
 
   postgres:
     restart: always
@@ -956,8 +1026,14 @@ services:
     env_file:
       - ${SERVER_ENV_FILE:-.env}
     environment:
-      # The routing comparison runs only in polis-api-shadow: empty here.
+      # The routing comparison, and the stored comment scores it draws from,
+      # run only in polis-api-shadow: empty here.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
+      - POLIS_API_ROUTING_COMPARE_RULE=
+      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=
+      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=
+      - POLIS_API_ROUTING_WEIGHTS_ENV=
+      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=
       # Empty: READ_ONLY_DATABASE_URL, else DATABASE_URL, from the env file,
       # which is how Node picks the database for this route.
       - POLIS_API_DATABASE_URL=${POLIS_API_DATABASE_URL:-}
@@ -1066,6 +1142,19 @@ services:
       # The routing comparison: conversation codes, empty (off) unless the
       # env file lists them. Read only by this process.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=${POLIS_API_ROUTING_COMPARE_CONVERSATIONS:-}
+      # The same comparison, drawn once more from the scores the comment scores
+      # worker stored (queue-rs/polis-api/README.md, "Drawn again from stored
+      # scores"). Off unless the database URL is set: a login of its own, a
+      # member of polis_routing_reader and nothing else, with its password in
+      # the URL, as the primary's is above. The rule is stored-weights/1 unless
+      # named. The scores are read under the queue env the worker stores them
+      # under, from the one key both read. At most 64 MiB is held, beside the
+      # priorities cache's 128 MiB and within the memory limit below.
+      - POLIS_API_ROUTING_COMPARE_RULE=${POLIS_API_ROUTING_COMPARE_RULE:-}
+      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}
+      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=${POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE:-}
+      - POLIS_API_ROUTING_WEIGHTS_ENV=${POLIS_MATH_QUEUE_ENV:-math-1}
+      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=${POLIS_API_ROUTING_PLAN_CACHE_BYTES:-67108864}
       # The process mints nothing: it verifies with the public key alone.
       - JWT_PRIVATE_KEY=
       - JWT_PRIVATE_KEY_PATH=
@@ -1112,6 +1201,11 @@ services:
       - POLIS_API_POST_VOTES=
       - POLIS_API_POST_VOTES_IDENTITY=
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
+      - POLIS_API_ROUTING_COMPARE_RULE=
+      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=
+      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=
+      - POLIS_API_ROUTING_WEIGHTS_ENV=
+      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=
       - POLIS_API_POST_COMMENTS=
       # The three lanes' switches: empty (off); see above.
       - POLIS_API_VOTES_READS=

@@ -13,7 +13,24 @@
 //! off the runtime threads, under `COMPARE_BOUND`, and is shed first. What
 //! leaves the draw is an outcome, a bool and a coarse likelihood band: never
 //! a comment id, the candidates, the unit, a weight or the library's receipt.
+//!
+//! **The second draw.** When the loader of stored scores has been started for
+//! this process (`routing_weights::start`), the same task then draws once more
+//! on the same candidates and the same unit, from the scores a comment scores
+//! job stored for the conversation and the loader holds in memory. That is the
+//! whole path the scores take: the math engine's update read, the job, the
+//! stored bytes, the notice, the load, the draw. For `stored-weights/1` the
+//! stored scores are the math engine's own, so where both sides are for the
+//! same update the two choices must be the same: `differs_at_equal_update`
+//! is a defect on that path, whatever the conversation, with the one exception
+//! at `Against`. One `COMPARE_BOUND`
+//! covers both draws, and the second can take nothing from the first: a
+//! result the first has reached stands whatever becomes of the second. A miss
+//! is a word on the line, never a wait, a read or another draw in its place.
 use super::*;
+use crate::routing_weights::start::StoredScores;
+use polis_routing_draw::cache::StatedUpdate;
+use polis_routing_draw::chain::ChainState;
 use polis_routing_draw::{
     Candidates, CommentId, DrawRefusal, Drawn, ParamSet, SourceId, StoredWeight, StoredWeights,
     Unit, stored_weights_1,
@@ -73,12 +90,24 @@ pub(crate) struct Compare {
     source: SourceId,
     permit: Arc<tokio::sync::Semaphore>,
     counts: Counts,
+    /// The second draw, when the loader's settings are there.
+    pub(crate) stored: Option<Stored>,
     /// Tests: how many comparisons began.
     #[cfg(test)]
     pub(crate) entered: AtomicU64,
     /// Tests: how long the blocking draw sleeps before it draws.
     #[cfg(test)]
     pub(crate) hold: Mutex<Option<Duration>>,
+    /// Tests: what the blocking task does between its two draws.
+    #[cfg(test)]
+    pub(crate) between: Mutex<Option<Between>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum Between {
+    Sleep(Duration),
+    Panic,
 }
 
 #[cfg(test)]
@@ -161,11 +190,19 @@ impl Compare {
             source,
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
             counts: Counts::default(),
+            stored: None,
             #[cfg(test)]
             entered: AtomicU64::new(0),
             #[cfg(test)]
             hold: Mutex::new(None),
+            #[cfg(test)]
+            between: Mutex::new(None),
         })))
+    }
+
+    /// The listed codes, sorted.
+    pub(crate) fn codes(&self) -> &[String] {
+        &self.codes
     }
 
     /// Whether the copy's conversation code is on the list: exact match, no
@@ -204,34 +241,68 @@ impl Compare {
         };
         let candidates = selection.candidates.clone();
         let source = self.source.clone();
+        let scores = self.stored.as_ref().map(|stored| stored.scores.clone());
+        let (zid, tick) = (selection.zid, selection.weights_tick);
         #[cfg(test)]
         let hold = *self.hold.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let between = *self.between.lock().unwrap_or_else(|e| e.into_inner());
+        // The first draw's result leaves by a channel of its own, so that the
+        // second one's time or failure cannot take it back.
+        let (send, mut first) = tokio::sync::oneshot::channel();
         let task = tokio::task::spawn_blocking(move || {
-            // Held until the draw ends, even past the bound: the comparisons
+            // Held until both draws end, even past the bound: the comparisons
             // after a slow one shed.
             let _permit = permit;
             #[cfg(test)]
             if let Some(hold) = hold {
                 std::thread::sleep(hold);
             }
-            draw(
+            let _ = send.send(draw(
                 weights.as_ref().map(|w| w.0.as_ref()),
                 &candidates,
                 unit,
                 today,
                 &source,
-            )
+            ));
+            let scores = scores?;
+            #[cfg(test)]
+            match between {
+                Some(Between::Sleep(time)) => std::thread::sleep(time),
+                Some(Between::Panic) => panic!("between the draws"),
+                None => {}
+            }
+            Some(stored_draw(&scores, zid, tick, &candidates, unit, today))
         });
-        let outcome = match tokio::time::timeout(COMPARE_BOUND, task).await {
-            Err(_) => Outcome::TimedOut,
-            Ok(Err(_)) => Outcome::Refused("task_failed"),
-            Ok(Ok(Drew::Compared { agrees, p_band })) => Outcome::Compared { agrees, p_band },
-            Ok(Ok(Drew::Refused(name))) => Outcome::Refused(name),
+        // One bound for both draws.
+        let task = tokio::time::timeout(COMPARE_BOUND, task).await;
+        let outcome = match (first.try_recv(), &task) {
+            (Ok(Drew::Compared { agrees, p_band }), _) => Outcome::Compared { agrees, p_band },
+            (Ok(Drew::Refused(name)), _) => Outcome::Refused(name),
+            (Err(_), Err(_)) => Outcome::TimedOut,
+            (Err(_), Ok(_)) => Outcome::Refused("task_failed"),
         };
-        self.ended(outcome, band)
+        let drew = match task {
+            Err(_) => StoredDrew::Missed("timed_out"),
+            Ok(Err(_)) => StoredDrew::Missed("task_failed"),
+            Ok(Ok(Some(drew))) => drew,
+            Ok(Ok(None)) => StoredDrew::Missed("not_started"),
+        };
+        self.ended_with(outcome, band, drew)
     }
 
+    /// A comparison that ended before any draw: the second draw's word is
+    /// the first's.
     fn ended(&self, outcome: Outcome, candidates_band: Option<&'static str>) -> Routing {
+        self.ended_with(outcome, candidates_band, StoredDrew::Missed(outcome.name()))
+    }
+
+    fn ended_with(
+        &self,
+        outcome: Outcome,
+        candidates_band: Option<&'static str>,
+        drew: StoredDrew,
+    ) -> Routing {
         let c = &self.counts;
         match outcome {
             Outcome::Compared { agrees, .. } => {
@@ -249,6 +320,7 @@ impl Compare {
             outcome,
             candidates_band,
             config: self.config.clone(),
+            stored: self.stored.as_ref().map(|stored| stored.ended(drew)),
         }
     }
 
@@ -274,6 +346,9 @@ impl Compare {
         ] {
             body.set(key, Js::Num(value.load(Ordering::Relaxed) as f64));
         }
+        if let Some(stored) = &self.stored {
+            body.set("storedScores", stored.health());
+        }
         Js::Obj(body)
     }
 }
@@ -294,12 +369,29 @@ pub(crate) enum Outcome {
     TimedOut,
 }
 
+impl Outcome {
+    /// The word `routing_compare` says.
+    fn name(self) -> &'static str {
+        match self {
+            Outcome::Compared { .. } => "compared",
+            Outcome::Refused(_) => "refused",
+            Outcome::NoSelection => "no_selection",
+            Outcome::TooManyCandidates => "too_many_candidates",
+            Outcome::Shed => "shed",
+            Outcome::TimedOut => "timed_out",
+        }
+    }
+}
+
 /// One comparison's keys on the copy's line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Routing {
     pub(crate) outcome: Outcome,
     pub(crate) candidates_band: Option<&'static str>,
     pub(crate) config: String,
+    /// The second draw's keys; None when the process has none, and the line
+    /// is the line without it.
+    pub(crate) stored: Option<StoredRouting>,
 }
 
 /// The routing keys, in their order, after every other key of the line.
@@ -317,26 +409,217 @@ pub(crate) const ROUTING_KEYS: [&str; 8] = [
 impl Routing {
     pub(crate) fn print_keys(&self, line: &mut js::Obj) {
         let text = |v: Option<&str>| v.map_or(Js::Null, |v| Js::Str(v.into()));
-        let (compare, agrees, refusal, p_band) = match self.outcome {
-            Outcome::Compared { agrees, p_band } => ("compared", Some(agrees), None, Some(p_band)),
-            Outcome::Refused(name) => ("refused", None, Some(name), None),
-            Outcome::NoSelection => ("no_selection", None, None, None),
-            Outcome::TooManyCandidates => ("too_many_candidates", None, None, None),
-            Outcome::Shed => ("shed", None, None, None),
-            Outcome::TimedOut => ("timed_out", None, None, None),
+        let (agrees, refusal, p_band) = match self.outcome {
+            Outcome::Compared { agrees, p_band } => (Some(agrees), None, Some(p_band)),
+            Outcome::Refused(name) => (None, Some(name), None),
+            _ => (None, None, None),
         };
         // Both sides drew from one `Arc` of one generation; there is no
         // generation to name where the library did not run.
         let generation = matches!(self.outcome, Outcome::Compared { .. } | Outcome::Refused(_))
             .then_some("same");
         line.set(ROUTING_KEYS[0], Js::Str(RULE.into()));
-        line.set(ROUTING_KEYS[1], Js::Str(compare.into()));
+        line.set(ROUTING_KEYS[1], Js::Str(self.outcome.name().into()));
         line.set(ROUTING_KEYS[2], text(generation));
         line.set(ROUTING_KEYS[3], agrees.map_or(Js::Null, Js::Bool));
         line.set(ROUTING_KEYS[4], text(refusal));
         line.set(ROUTING_KEYS[5], text(p_band));
         line.set(ROUTING_KEYS[6], text(self.candidates_band));
         line.set(ROUTING_KEYS[7], Js::Str(self.config.clone()));
+        if let Some(stored) = &self.stored {
+            stored.print_keys(line);
+        }
+    }
+}
+
+/// The second draw: what it draws from, and what its draws came to.
+pub(crate) struct Stored {
+    scores: Arc<StoredScores>,
+    rule: String,
+    agreed_at_equal_update: AtomicU64,
+    differed_at_equal_update: AtomicU64,
+    agreed_otherwise: AtomicU64,
+    differed_otherwise: AtomicU64,
+    missed: AtomicU64,
+}
+
+impl Stored {
+    pub(crate) fn new(scores: Arc<StoredScores>) -> Self {
+        Self {
+            rule: scores.rule_sha256(),
+            scores,
+            agreed_at_equal_update: AtomicU64::new(0),
+            differed_at_equal_update: AtomicU64::new(0),
+            agreed_otherwise: AtomicU64::new(0),
+            differed_otherwise: AtomicU64::new(0),
+            missed: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.scores.stop();
+    }
+
+    fn ended(&self, drew: StoredDrew) -> StoredRouting {
+        match drew {
+            StoredDrew::Compared {
+                agrees, against, ..
+            } => match (against, agrees) {
+                (Against::Equal, true) => &self.agreed_at_equal_update,
+                (Against::Equal, false) => &self.differed_at_equal_update,
+                (_, true) => &self.agreed_otherwise,
+                (_, false) => &self.differed_otherwise,
+            },
+            StoredDrew::Missed(_) => &self.missed,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        StoredRouting {
+            rule: self.rule.clone(),
+            drew,
+        }
+    }
+
+    /// `routingCompare`'s `storedScores`: the rule's digest, the loader's
+    /// counts and the draws'.
+    fn health(&self) -> Js {
+        let mut body = js::Obj::new();
+        body.set("rule", Js::Str(self.rule.clone()));
+        for (key, value) in self.scores.counts() {
+            body.set(key, Js::Num(value as f64));
+        }
+        for (key, value) in [
+            ("agreedAtEqualUpdate", &self.agreed_at_equal_update),
+            ("differedAtEqualUpdate", &self.differed_at_equal_update),
+            ("agreedOtherwise", &self.agreed_otherwise),
+            ("differedOtherwise", &self.differed_otherwise),
+            ("missed", &self.missed),
+        ] {
+            body.set(key, Js::Num(value.load(Ordering::Relaxed) as f64));
+        }
+        Js::Obj(body)
+    }
+}
+
+/// The math update the stored scores are for, against the one today's
+/// weights came from.
+///
+/// The two are compared by number, and a conversation's numbers can start
+/// again from lower ones (its stored update counter went down; a restart of
+/// the math engine does not do that). `Superseded` says so, but as of the
+/// loader's last read of the conversation, and the loader reads on connecting
+/// and on the notice of a new result, not when a chain is superseded. Until
+/// then the held scores are of the old numbers: another update that has their
+/// number is called equal to them, and a later one behind by a count across
+/// the two. A false "equal" lasts until the math engine's next update, the
+/// conversation's next result loaded, or a reconnection after the chain was
+/// superseded, whichever is first. No time bounds it: with no more votes and
+/// the scores job off or refused it does not end. Nothing held with either
+/// side tells the two numberings apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Against {
+    Equal,
+    /// How many updates behind, in a band.
+    Behind(&'static str),
+    /// The scores are for a later update than the weights today's draw read.
+    Ahead,
+    /// Not comparable: today's draw read no stored math, or the scores are of
+    /// a chain the loader read as superseded (its update numbers have started
+    /// again from lower ones), so the same number is another update.
+    Unknown,
+}
+
+impl Against {
+    fn of(today: Option<i64>, stored: &StatedUpdate) -> Self {
+        let Some(today) = today.filter(|_| stored.chain_state != ChainState::Superseded) else {
+            return Against::Unknown;
+        };
+        match today.saturating_sub(stored.order_key) {
+            0 => Against::Equal,
+            1 => Against::Behind("1"),
+            2..=9 => Against::Behind("2_9"),
+            10..=99 => Against::Behind("10_99"),
+            100.. => Against::Behind("ge_100"),
+            _ => Against::Ahead,
+        }
+    }
+}
+
+/// What became of the second draw. No comment id in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredDrew {
+    Compared {
+        agrees: bool,
+        against: Against,
+        p_band: &'static str,
+    },
+    /// Why there was none: a miss or a refusal of `routing_weights` by name,
+    /// `not_started`, `task_failed`, or the word `routing_compare` says when
+    /// nothing was drawn at all.
+    Missed(&'static str),
+}
+
+/// The second draw's keys on the copy's line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredRouting {
+    pub(crate) rule: String,
+    pub(crate) drew: StoredDrew,
+}
+
+/// Its keys, in their order, after the routing keys.
+pub(crate) const STORED_KEYS: [&str; 4] = [
+    "routing_stored_rule",
+    "routing_stored",
+    "routing_stored_behind",
+    "routing_stored_p_band",
+];
+
+impl StoredRouting {
+    fn print_keys(&self, line: &mut js::Obj) {
+        let text = |v: Option<&str>| v.map_or(Js::Null, |v| Js::Str(v.into()));
+        let (word, behind, p_band) = match self.drew {
+            StoredDrew::Missed(name) => (name, None, None),
+            StoredDrew::Compared {
+                agrees,
+                against,
+                p_band,
+            } => {
+                let (differs, behind) = match against {
+                    Against::Equal => ("differs_at_equal_update", Some("0")),
+                    Against::Behind(band) => ("differs_when_behind", Some(band)),
+                    Against::Ahead => ("differs_when_ahead", Some("ahead")),
+                    Against::Unknown => ("differs_update_unknown", None),
+                };
+                (
+                    if agrees { "agrees" } else { differs },
+                    behind,
+                    Some(p_band),
+                )
+            }
+        };
+        line.set(STORED_KEYS[0], Js::Str(self.rule.clone()));
+        line.set(STORED_KEYS[1], Js::Str(word.into()));
+        line.set(STORED_KEYS[2], text(behind));
+        line.set(STORED_KEYS[3], text(p_band));
+    }
+}
+
+/// The second draw and its comparison with today's choice `today`, whose
+/// weights came from the math update `tick`.
+fn stored_draw(
+    scores: &StoredScores,
+    zid: i32,
+    tick: Option<i64>,
+    candidates: &[i32],
+    unit: f64,
+    today: i32,
+) -> StoredDrew {
+    match scores.draw(zid, candidates, unit) {
+        Ok(held) => StoredDrew::Compared {
+            agrees: held.tid() == today,
+            against: Against::of(tick, held.update()),
+            p_band: p_band(held.drawn().probability()),
+        },
+        Err(name) => StoredDrew::Missed(name),
     }
 }
 
@@ -446,3 +729,7 @@ pub(crate) fn candidates_band(n: usize) -> &'static str {
 #[cfg(test)]
 #[path = "post_votes_compare_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "post_votes_stored_scores_tests.rs"]
+mod stored_scores_tests;
