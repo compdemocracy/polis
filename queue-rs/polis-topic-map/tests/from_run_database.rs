@@ -3307,3 +3307,240 @@ mod backfill {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+mod report_numbers_job {
+    use super::*;
+    use job::votes::{StorageConvention, VoteChoice};
+    use polis_topic_map::{report_numbers as job, worker};
+    use std::collections::BTreeSet;
+
+    const FAMILY_UP: &str =
+        include_str!("../../../server/postgres/drafts/topic-report-numbers/family.up.sql");
+    const FAMILY_DOWN: &str =
+        include_str!("../../../server/postgres/drafts/topic-report-numbers/family.down.sql");
+    const READER_UP: &str =
+        include_str!("../../../server/postgres/drafts/topic-report-numbers/reader.up.sql");
+    const READER_DOWN: &str =
+        include_str!("../../../server/postgres/drafts/topic-report-numbers/reader.down.sql");
+
+    const ATOM_UP: &str =
+        include_str!("../../../server/postgres/drafts/topic-report-numbers/atom.up.sql");
+    const ATOM_DOWN: &str =
+        include_str!("../../../server/postgres/drafts/topic-report-numbers/atom.down.sql");
+
+    #[test]
+    fn report_numbers_capture_store_retry_and_draft_reversal() {
+        let db = Db::new();
+        let mut admin = db.admin();
+        // Drafts are not part of the release migration chain.
+        assert!(
+            !admin
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM delphi_result_catalog WHERE family=$1)",
+                    &[&job::FAMILY]
+                )
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        admin.batch_execute(ATOM_UP).unwrap();
+        admin.batch_execute(ATOM_DOWN).unwrap();
+        admin.batch_execute(ATOM_UP).unwrap();
+        // The guard leaves other kinds' input lifecycle untouched, including
+        // when deletion is performed by the existing restricted math role.
+        admin.batch_execute("SET ROLE polis_math_worker; INSERT INTO math_job_inputs(env,zid,digest,body) VALUES('report-test',1424,encode(sha256(convert_to('other-input','UTF8')),'hex'),convert_to('other-input','UTF8')); DELETE FROM math_job_inputs WHERE env='report-test'; RESET ROLE").unwrap();
+        admin.batch_execute(FAMILY_UP).unwrap();
+        admin.batch_execute(FAMILY_DOWN).unwrap();
+        admin.batch_execute(FAMILY_UP).unwrap();
+        admin.batch_execute(READER_UP).unwrap();
+        admin.batch_execute(READER_DOWN).unwrap();
+        admin.batch_execute(READER_UP).unwrap();
+        struct ReaderCleanup<'a>(&'a Db);
+        impl Drop for ReaderCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.admin().batch_execute(READER_DOWN);
+            }
+        }
+        let _reader_cleanup = ReaderCleanup(&db);
+        admin
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        assert!(
+            admin
+                .batch_execute("UPDATE conversations SET topic='changed' WHERE false")
+                .is_err()
+        );
+        assert!(
+            admin
+                .batch_execute("SELECT email FROM users LIMIT 1")
+                .is_err()
+        );
+        admin.batch_execute("RESET ROLE").unwrap();
+
+        let fixture = support::run("biodiversity", 1424, None);
+        let (source, _) = db.writer_run("delphi", json!({}), &fixture, true);
+        let (run, topics) = job::source(&mut db.executor(), ENV, &source.job_id, 1424).unwrap();
+        let ids: BTreeSet<i32> = topics
+            .iter()
+            .flat_map(|t| t.comments.iter().copied())
+            .collect();
+        let ids: Vec<i32> = ids.into_iter().take(3).collect();
+        admin
+            .batch_execute("UPDATE conversations SET strict_moderation=true WHERE zid=1424")
+            .unwrap();
+        admin.batch_execute("INSERT INTO users(uid,hname) VALUES(2,'generated voter two'),(3,'generated voter three'); INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1),(1424,1,2),(1424,2,3)").unwrap();
+        for tid in &ids {
+            admin.execute("INSERT INTO comments(zid,tid,pid,uid,txt,mod,active,velocity) VALUES(1424,$1,0,1,$2,1,true,1)",&[tid,&format!("generated report comment {tid}")]).unwrap();
+        }
+        admin
+            .execute(
+                "UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1",
+                &[&ids[2]],
+            )
+            .unwrap();
+        let main = json!({"base-clusters":{"id":[42,9]},"group-clusters":[{"id":0,"members":[42]},{"id":1,"members":[9]}],"repness":{"0":[],"1":[]}});
+        let mapping = json!({"bidToPid":[[0],[1]]});
+        admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'report-test',7,$1,203)",&[&main]).unwrap();
+        admin.execute("INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'report-test',7,$1)",&[&mapping]).unwrap();
+        let vote = |admin: &mut Client,
+                    pid: i32,
+                    tid: i32,
+                    choice: VoteChoice,
+                    at: i64,
+                    important: bool| {
+            let stored = i16::try_from(StorageConvention::CURRENT.encode(choice)).unwrap();
+            admin.execute("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES(1424,$1,$2,$3,$4,$5)",&[&pid,&tid,&stored,&at,&important]).unwrap();
+        };
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 100, false);
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 200, true);
+        vote(&mut admin, 1, ids[0], VoteChoice::Pass, 201, false);
+        vote(&mut admin, 2, ids[0], VoteChoice::Agree, 202, false); // ungrouped
+        vote(&mut admin, 0, ids[2], VoteChoice::Agree, 203, true); // held back
+        let mut read_db = db.admin();
+        read_db
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let captured = job::capture_after_snapshot(&mut read_db,1424,"report-test",run.clone(),topics.clone(), || {
+            vote(&mut admin,0,ids[0],VoteChoice::Disagree,250,false);
+            admin.execute("UPDATE comments SET txt='committed after snapshot' WHERE zid=1424 AND tid=$1",&[&ids[0]]).unwrap();
+        }).unwrap();
+        drop(read_db);
+        assert!(
+            captured
+                .comments
+                .iter()
+                .all(|c| c.text.starts_with("generated report comment "))
+        );
+        assert_eq!(captured.conversation.participants, 3);
+        assert_eq!(captured.conversation.first_vote_ms, Some(100));
+        assert_eq!(captured.conversation.last_vote_ms, Some(203));
+        assert_eq!(captured.conversation.comments.waiting, 1);
+        assert_eq!(captured.comments.len(), 2);
+        let comment = captured.comments.iter().find(|c| c.id == ids[0]).unwrap();
+        assert_eq!(
+            (
+                comment.votes.agree,
+                comment.votes.disagree,
+                comment.votes.pass,
+                comment.important
+            ),
+            (2, 0, 1, 1)
+        );
+        assert_eq!(comment.groups[0].agree, 1);
+        assert_eq!(comment.groups[1].pass, 1);
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        assert_eq!(
+            job::admit(&mut db.executor(), false, &spec, &"b".repeat(40)).unwrap()["outcome"],
+            "switched_off"
+        );
+        let admitted = job::admit(&mut db.executor(), true, &spec, &"b".repeat(40)).unwrap();
+        assert_eq!(admitted["outcome"], "enqueued");
+        assert!(admin.batch_execute(ATOM_DOWN).is_err());
+        admin.batch_execute("ROLLBACK; RESET ROLE").unwrap();
+        assert!(
+            admin
+                .execute(
+                    "DELETE FROM math_job_inputs WHERE env=$1 AND zid=1424",
+                    &[&ENV]
+                )
+                .is_err()
+        );
+
+        let job_id = admitted["job_id"].as_str().unwrap();
+        assert_eq!(
+            job::admit(&mut db.executor(), true, &spec, &"b".repeat(40)).unwrap()["job_id"],
+            job_id
+        );
+        // Later live changes do not change the atom or the retry's output.
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 300, false);
+        admin
+            .execute(
+                "UPDATE comments SET txt='new words' WHERE zid=1424 AND tid=$1",
+                &[&ids[0]],
+            )
+            .unwrap();
+        let (_, stored_atom) = job::read_job(&mut db.executor(), ENV, job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_atom, captured);
+        let url = url_for(&db.name, &db.login);
+        let get = move |k: &str| match k {
+            "QUEUE_DATABASE_URL" => Some(url.clone()),
+            "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+            _ => None,
+        };
+        let connector = std::sync::Arc::new(worker::connector(&get).unwrap());
+        let read_connector = connector.clone();
+        let mut worker = worker::Worker::new(worker::Config {
+            env: ENV.into(),
+            connector,
+            reader: Box::new(move |deadline| {
+                read_connector
+                    .connect_bounded(deadline, std::time::Duration::from_secs(2))
+                    .map_err(|e| e.to_string())
+            }),
+            lease_seconds: 60,
+            bounds: worker::Bounds::default(),
+        })
+        .unwrap();
+        assert!(matches!(
+            worker.pass_until(Some(worker::CrashAt::AfterPut)).unwrap(),
+            worker::Pass::Crashed { .. }
+        ));
+        admin.execute("UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid",&[&ENV,&job_id]).unwrap();
+        worker.reap().unwrap();
+        admin.execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid",&[&ENV,&job_id]).unwrap();
+        assert!(
+            matches!(worker.pass().unwrap(),worker::Pass::Stored{outcome,..} if outcome=="numbers")
+        );
+        let rows = admin.query("SELECT f.codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2 ORDER BY b.batch_id",&[&job_id,&job::FAMILY]).unwrap();
+        let expected = job::select(&captured, 1424, job_id).unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row.get::<_, String>(0), expected);
+        }
+        assert!(admin.batch_execute(FAMILY_DOWN).is_err());
+        admin.batch_execute("ROLLBACK; RESET ROLE").unwrap();
+        assert!(
+            admin
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM delphi_result_catalog WHERE family=$1)",
+                    &[&job::FAMILY]
+                )
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        // Incoherent math and tied, different latest answers refuse only the report.
+        admin
+            .execute("UPDATE math_bidtopid SET math_tick=8 WHERE zid=1424", &[])
+            .unwrap();
+        assert!(
+            job::capture(&mut admin, 1424, "report-test", run.clone(), topics.clone()).is_err()
+        );
+        admin
+            .execute("UPDATE math_bidtopid SET math_tick=7 WHERE zid=1424", &[])
+            .unwrap();
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 300, false);
+        assert!(job::capture(&mut admin, 1424, "report-test", run, topics).is_err());
+        admin.batch_execute(READER_DOWN).unwrap();
+    }
+}

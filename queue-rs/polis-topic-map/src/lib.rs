@@ -13,6 +13,7 @@ pub mod from_run;
 pub mod layout;
 pub mod page;
 pub mod palette;
+pub mod report_numbers;
 pub mod stored;
 pub mod worker;
 

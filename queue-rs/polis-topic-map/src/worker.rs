@@ -555,18 +555,58 @@ impl Worker {
     ) -> Result<Pass, Fail> {
         let deadline = Instant::now() + self.cfg.bounds.deadline;
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
-        let (source, read) =
-            read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
-        drop(reader);
-        let made = make(&read, job)?;
+        let numbers = crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?;
+        let (source_job, conversation, family, wire, outcome, parts) =
+            if let Some((zid, inputs)) = numbers {
+                drop(reader);
+                let wire = crate::report_numbers::select(&inputs, zid, job)
+                    .map_err(|_| Fail::Permanent("report_numbers_invalid"))?;
+                (
+                    inputs.run.job_id,
+                    zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else {
+                let (source, read) =
+                    read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
+                drop(reader);
+                let made = make(&read, job)?;
+                let (outcome, parts) = match &made.outcome {
+                    Outcome::Map { .. } => (
+                        "map".to_owned(),
+                        vec![
+                            stored::part::DOCUMENT,
+                            stored::part::GZIP,
+                            stored::part::EXECUTION,
+                            stored::part::SHA256,
+                        ],
+                    ),
+                    Outcome::NoMap { reason, .. } => (
+                        reason.as_str().to_owned(),
+                        vec![stored::part::EXECUTION, stored::part::NO_MAP],
+                    ),
+                };
+                (
+                    source.job_id,
+                    read.run.conversation_id.to_string(),
+                    stored::FAMILY,
+                    made.wire,
+                    outcome,
+                    parts,
+                )
+            };
         let crashed = || Ok(Pass::Crashed { job_id: job.into() });
         let mut put = id.to_vec();
-        put.extend([json!(stored::FAMILY), json!(made.wire)]);
+        put.extend([json!(family), json!(wire)]);
         let receipt = self
             .rpc
             .committed("pd_result_put_family", &put)
             .map_err(transient)?;
-        if receipt["sha256"] != hex(&Sha256::digest(made.wire.as_bytes())) {
+        if receipt["sha256"] != hex(&Sha256::digest(wire.as_bytes())) {
             return Err(Fail::Transient("put receipt".into()));
         }
         if crash == Some(CrashAt::AfterPut) {
@@ -576,35 +616,19 @@ impl Worker {
             .rpc
             .committed("pd_result_seal", id)
             .map_err(transient)?;
-        if results["batch_id"] != attempt || results["families"] != json!([stored::FAMILY]) {
+        if results["batch_id"] != attempt || results["families"] != json!([family]) {
             return Err(Fail::Transient("seal receipt".into()));
         }
         if crash == Some(CrashAt::AfterSeal) {
             return crashed();
         }
-        let conversation = read.run.conversation_id.to_string();
-        let (outcome, parts): (String, Vec<&str>) = match &made.outcome {
-            Outcome::Map { .. } => (
-                "map".into(),
-                vec![
-                    stored::part::DOCUMENT,
-                    stored::part::GZIP,
-                    stored::part::EXECUTION,
-                    stored::part::SHA256,
-                ],
-            ),
-            Outcome::NoMap { reason, .. } => (
-                reason.as_str().to_owned(),
-                vec![stored::part::EXECUTION, stored::part::NO_MAP],
-            ),
-        };
         let manifest = serde_json::to_string(&json!({
             "schema": "polis-jobs.output-manifest/2",
             "job_id": job, "attempt_id": attempt, "stage": STAGE,
             "phase": "run", "outcome": "succeeded",
             "inputs": {"math_env": null, "math_tick": null, "math_caching_tick": null,
                        "comment_set_sha256": null, "vote_hwm": null},
-            "outputs": [{"store": "postgres", "family": stored::FAMILY, "table": stored::FAMILY,
+            "outputs": [{"store": "postgres", "family": family, "table": family,
                          "rows": parts.len(),
                          "keys": parts.iter().map(|p| json!({"conversation_id": conversation, "part": p})).collect::<Vec<_>>()}],
             "models": {"embed": null, "topic": null, "narrative": null},
@@ -640,7 +664,7 @@ impl Worker {
         if word != "succeeded" && word != "already_succeeded" {
             return Err(Fail::Transient(format!("finalize: {word}")));
         }
-        log(job, attempt, "stored", &outcome, &source.job_id);
+        log(job, attempt, "stored", &outcome, &source_job);
         Ok(Pass::Stored {
             job_id: job.into(),
             outcome,
