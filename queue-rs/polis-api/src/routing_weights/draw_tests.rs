@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 /// Stored plans and the draws the plans as built made from them, for every
 /// rule the stored form carries. The rule side writes the file (the draw
 /// crate's README says how); nothing in this crate can build a plan.
+// Every draw is made again through the loader, by its database tests.
+#[cfg_attr(not(feature = "db-tests"), allow(dead_code))]
 pub(super) struct StoredDraws {
     pub(super) units: Vec<f64>,
     pub(super) plans: Vec<StoredCase>,
 }
 
+#[cfg_attr(not(feature = "db-tests"), allow(dead_code))]
 pub(super) struct StoredCase {
     pub(super) name: String,
     pub(super) stored: Vec<u8>,
@@ -72,6 +75,7 @@ impl StoredCase {
     /// Every committed draw of this plan, made again through `draw`: the same
     /// comment or the same refusal by name, and the same receipts. Returns
     /// how many drew a comment.
+    #[cfg_attr(not(feature = "db-tests"), allow(dead_code))]
     pub(super) fn check(
         &self,
         units: &[f64],
