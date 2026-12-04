@@ -935,6 +935,7 @@ async fn the_line_carries_only_allowed_keys_and_words_from_closed_sets() {
             participant::Verifier::new(&keys.public, "fixture", "fixture").unwrap(),
             vec![],
             false,
+            false,
         )
         .unwrap(),
     );
