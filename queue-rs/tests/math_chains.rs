@@ -1382,85 +1382,230 @@ fn refusal(db: &mut Db, root: Uuid) -> (Option<i64>, Option<String>, Option<Stri
     (row.get(0), row.get(1), row.get(2))
 }
 
+/// Advance only the retry clock on the disposable database. The source
+/// update stays unchanged; production waits for the database clock instead.
+fn age_retry(db: &mut Db, root: Uuid, seconds: i32) {
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET updated_at=clock_timestamp()-make_interval(secs=>$2::int) \
+         WHERE root_job_id=$1",
+            &[&root, &seconds],
+        )
+        .unwrap();
+}
+
+fn deferred(r: &PassReport) -> &admission::Refused {
+    assert!(
+        r.refused().is_empty(),
+        "a timeout is not a permanent refusal: {r:?}"
+    );
+    let records: Vec<_> = r
+        .acted
+        .iter()
+        .filter_map(|a| match &a.outcome {
+            Outcome::Deferred(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{r:?}");
+    assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"));
+    records[0]
+}
+
 #[test]
-fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until_the_next() {
+fn a_capture_timeout_recovers_at_the_same_update_with_and_without_a_chain() {
+    for existing in [false, true] {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        let previous = if existing {
+            db.tick(1, 1);
+            let first = the_one(&pass(&db, &s), MathKind::Pca);
+            finish(&db, &[]);
+            Some(first.job_id)
+        } else {
+            None
+        };
+        db.slow_tick(1, 2, 30.0);
+        let r = pass(&db, &s);
+        let root = deferred(&r).root_job_id;
+        assert_eq!(
+            refusal(&mut db, root).2.as_deref(),
+            Some("capture_retry: SQLSTATE 57014; attempt:1")
+        );
+        // A healthy database, a fresh connection and a changed list cannot
+        // bypass the recorded wait. No Python update is needed to recover.
+        db.tick(1, 2);
+        pass(&db, &settings(&[]));
+        age_retry(&mut db, root, 59);
+        assert!(admitted(&pass(&db, &s), MathKind::Pca).is_empty());
+        age_retry(&mut db, root, 61);
+        let a = the_one(&pass(&db, &s), MathKind::Pca);
+        assert_eq!((a.math_tick, a.previous_job_id), (2, previous));
+        finish(&db, &[]);
+        assert!(
+            store::result(&mut db.login(), ENV, a.job_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(admitted(&pass(&db, &s), MathKind::Pca).is_empty());
+        db.assert_no_orphan();
+    }
+}
+
+#[test]
+fn repeated_capture_timeouts_back_off_durably_and_stop_growing_at_fifteen_minutes() {
     let mut db = Db::new();
     db.slow_documents();
-    let s = settings(&[1, 2]);
-    // Conversation 2 has a chain; conversation 1 has none.
-    db.tick(2, 1);
-    let two = the_one(&pass(&db, &s), MathKind::Pca);
-    finish(&db, &[]);
-    db.slow_tick(1, 5, 30.0);
-    db.slow_tick(2, 2, 30.0);
-    // One a pass: the pass ends at a document that ran out of its time, and
-    // the loop waits longer before the next, so a database that is slow for a
-    // minute does not have the whole list refused in that minute.
-    let passes = [pass(&db, &s), pass(&db, &s)];
-    for r in &passes {
-        assert_eq!(r.refused().len(), 1, "{r:?}");
-        assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"), "{r:?}");
-    }
-    let refused: Vec<(i32, i64, &str, Uuid)> = passes
-        .iter()
-        .flat_map(PassReport::refused)
-        .map(|(_, x)| (x.zid, x.math_tick, x.reason.as_str(), x.root_job_id))
-        .collect();
-    let why = "capture_unreadable: SQLSTATE 57014";
-    let of = |zid| *refused.iter().find(|x| x.0 == zid).unwrap();
-    let one = of(1).3;
-    assert_eq!(of(1), (1, 5, why, one));
-    assert_eq!(of(2), (2, 2, why, two.root_job_id));
-    for (root, tick) in [(one, 5), (two.root_job_id, 2)] {
-        assert_eq!(
-            refusal(&mut db, root),
-            (
-                Some(tick),
-                Some(format!("tick:{tick};unread:57014")),
-                Some(why.into())
-            )
-        );
-    }
-    assert_eq!(db.chain(one).state, ChainState::Stopped);
-    assert_eq!(db.chain(two.root_job_id).state, ChainState::Active);
-    // The query docs/configuration.md gives finds both.
-    assert_eq!(db.waiting_on_a_refusal(), [(1, 5), (2, 2)]);
-    // Taking a conversation off the list and listing it again changes nothing.
-    pass(&db, &settings(&[2]));
-    assert!(pass(&db, &s).acted.iter().all(|a| a.zid == 2));
-    // Neither document is read again, by this process or another.
-    let started = Instant::now();
-    for _ in 0..5 {
+    db.slow_tick(1, 1, 30.0);
+    let s = settings(&[1]);
+    let r = pass(&db, &s);
+    let root = deferred(&r).root_job_id;
+    for (attempt, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
+        age_retry(&mut db, root, wait - 1);
+        let before = Instant::now();
+        for _ in 0..3 {
+            // Each pass opens a new connection and has no in-memory backoff.
+            assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        }
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, root, wait + 1);
         let r = pass(&db, &s);
-        assert!(
-            r.acted.iter().all(|a| a.kind != MathKind::Pca),
-            "not tried again: {r:?}"
+        let retry = deferred(&r);
+        assert_eq!(retry.root_job_id, root);
+        assert_eq!(
+            retry.reason,
+            format!("capture_retry: SQLSTATE 57014; attempt:{}", attempt + 1)
         );
     }
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(
         db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
-        2
+        1
     );
-    // The next update is tried: 1 is refused again on the same record, 2 goes
-    // on from its newest job, past the update refused.
-    db.slow_tick(1, 6, 30.0);
-    db.tick(2, 3);
-    let r = pass(&db, &s);
-    assert_eq!(r.refused().len(), 1, "{r:?}");
-    assert_eq!(
-        (r.refused()[0].1.math_tick, r.refused()[0].1.root_job_id),
-        (6, one)
-    );
-    let a = the_one(&r, MathKind::Pca);
-    assert_eq!(
-        (a.zid, a.math_tick, a.previous_job_id, a.skipped_updates),
-        (2, 3, Some(two.job_id), 1)
-    );
-    // And once it can be read, 1 has its chain.
-    db.tick(1, 7);
+    // A new tick during the outage does not reset the outstanding delay.
+    db.tick(1, 2);
+    assert!(admitted(&pass(&db, &s), MathKind::Pca).is_empty());
+    age_retry(&mut db, root, 901);
     let a = the_one(&pass(&db, &s), MathKind::Pca);
-    assert_eq!((a.zid, a.math_tick, a.previous_job_id), (1, 7, None));
+    finish(&db, &[]);
+    assert!(
+        store::result(&mut db.login(), ENV, a.job_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_old_timeout_refusal_recovers_without_a_new_source_update() {
+    let mut db = Db::new();
+    db.slow_documents();
+    db.slow_tick(1, 1, 30.0);
+    let s = settings(&[1]);
+    let root = deferred(&pass(&db, &s)).root_job_id;
+    db.su.execute("UPDATE math_job_chains SET refused_reason='capture_unreadable: SQLSTATE 57014' WHERE root_job_id=$1", &[&root]).unwrap();
+    assert_eq!(db.waiting_on_a_refusal(), [(1, 1)]);
+    db.tick(1, 1);
+    age_retry(&mut db, root, 61);
+    let a = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    assert!(
+        store::result(&mut db.login(), ENV, a.job_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_resume() {
+    let mut db = Db::new();
+    db.tick(2, 1);
+    let other = the_one(&pass(&db, &settings(&[2])), MathKind::Pca);
+    let seen: Seen = Arc::default();
+    let steps = || {
+        due::KINDS.into_iter().fold(Steps::new(), |steps, kind| {
+            steps.with(Box::new(Fixed {
+                kind,
+                fail: None,
+                seen: seen.clone(),
+            }))
+        })
+    };
+    // More parks than the attempt budget, including a restarted worker and
+    // an empty list: the queue must never turn this job dead or cancel it.
+    for _ in 0..4 {
+        let mut w = db.worker(steps());
+        w.admit(&settings(&[])).unwrap();
+        assert_eq!(w.pass().unwrap(), Pass::Idle);
+        let state: (String, i32) = {
+            let row = db.su.query_one("SELECT state,attempt_count-parked_attempt_count FROM polis_queue_jobs WHERE job_id=$1", &[&other.job_id]).unwrap();
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(state, ("parked".into(), 0));
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(db.chain(other.root_job_id).state, ChainState::Active);
+        // Production waits for eligible_at; only this test moves its clock.
+        db.su
+            .execute(
+                "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() WHERE job_id=$1",
+                &[&other.job_id],
+            )
+            .unwrap();
+        db.su
+            .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &other.job_id])
+            .unwrap();
+    }
+    db.tick(1, 1);
+    let listed = the_one(&pass(&db, &settings(&[1])), MathKind::Pca);
+    let mut w = db.worker(steps());
+    w.admit(&settings(&[1])).unwrap();
+    for _ in 0..3 {
+        w.pass().unwrap();
+    }
+    assert!(seen.lock().unwrap().iter().all(|c| c.zid == 1));
+    // Let the original jobs become eligible, then widen without advancing
+    // either source update.
+    for job in [listed.job_id, other.job_id] {
+        db.su
+            .execute(
+                "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() WHERE job_id=$1",
+                &[&job],
+            )
+            .unwrap();
+        db.su
+            .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &job])
+            .unwrap();
+    }
+    w.admit(&settings(&[1])).unwrap();
+    for _ in 0..3 {
+        w.pass().unwrap();
+    }
+    assert!(
+        store::result(&mut db.login(), ENV, listed.job_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store::result(&mut db.login(), ENV, other.job_id)
+            .unwrap()
+            .is_none()
+    );
+    db.su
+        .execute(
+            "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() WHERE job_id=$1",
+            &[&other.job_id],
+        )
+        .unwrap();
+    db.su
+        .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &other.job_id])
+        .unwrap();
+    w.admit(&settings(&[1, 2])).unwrap();
+    while let Pass::Ran { .. } = w.pass().unwrap() {}
+    assert!(
+        store::result(&mut db.login(), ENV, other.job_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(db.chain(other.root_job_id).state, ChainState::Active);
     db.assert_no_orphan();
 }
 

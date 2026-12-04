@@ -36,7 +36,8 @@
 //! - an active chain: due when the source tick is above the newest tick it
 //!   admitted or refused; the job continues from the newest one;
 //! - a chain that ended: a new root is due when the source tick differs from
-//!   the newest tick it admitted or refused.
+//!   the newest tick it admitted or refused; a transient capture timeout is
+//!   retried at the same tick after its database-recorded backoff.
 //!
 //! Every lookup is by an index except one: the newest ended chain of a key
 //! with no active chain (000051 indexes only active chains), read in one
@@ -219,7 +220,8 @@ WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[], $5::uuid[], $7::text[
   AS w(zid, chain_key, upstream_root, upstream_key)) \
 SELECT w.zid, w.chain_key, w.upstream_root, \
        m.math_tick::int8 AS math_tick, m.modified::int8 AS modified, \
-       c.root_job_id, c.state, c.refused_order_key, {TAIL_COLUMNS}, \
+       c.root_job_id, c.state, c.refused_order_key, c.refused_reason, \
+       (extract(epoch FROM (clock_timestamp() - c.updated_at)) * 1000)::int8 AS refusal_age_ms, {TAIL_COLUMNS}, \
        u.job_id AS up_job_id, u.order_key AS up_order_key, u.output_sha256 AS up_output_sha256, \
        ua.source_id AS up_source_id, \
        (SELECT count(*) FROM public.math_job_results r \
@@ -263,11 +265,12 @@ pub fn ended_sql() -> String {
         "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)), \
 c AS (SELECT DISTINCT ON (c.zid, c.chain_key) \
-        c.zid, c.chain_key, c.root_job_id, c.state, c.refused_order_key \
+        c.zid, c.chain_key, c.root_job_id, c.state, c.refused_order_key, c.refused_reason, c.updated_at \
       FROM public.math_job_chains c JOIN want w ON w.zid = c.zid AND w.chain_key = c.chain_key \
       WHERE c.env = $1::text AND c.kind = $4::text \
       ORDER BY c.zid, c.chain_key, c.created_at DESC, c.root_job_id DESC) \
-SELECT c.zid, c.chain_key, c.root_job_id, c.state, c.refused_order_key, {TAIL_COLUMNS} \
+SELECT c.zid, c.chain_key, c.root_job_id, c.state, c.refused_order_key, c.refused_reason, \
+       (extract(epoch FROM (clock_timestamp() - c.updated_at)) * 1000)::int8 AS refusal_age_ms, {TAIL_COLUMNS} \
 FROM c {TAIL_JOINS}"
     )
 }
@@ -333,7 +336,31 @@ pub struct ChainRead {
     pub root_job_id: Uuid,
     pub state: ChainState,
     pub refused_order_key: Option<i64>,
+    pub refused_reason: Option<String>,
+    pub retry_ready: bool,
     pub tail: Option<Tail>,
+}
+
+/// A timeout is deferred, not a judgment of the document. The existing
+/// chain record holds the count and database timestamp, including before a
+/// first real job exists. Older timeout refusals use the same recovery path.
+pub fn retry_attempt(reason: Option<&str>) -> Option<u32> {
+    match reason? {
+        "capture_unreadable: SQLSTATE 57014" | "row_order_unreadable: SQLSTATE 57014" => Some(1),
+        r => r
+            .strip_prefix("capture_retry: SQLSTATE 57014; attempt:")?
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0),
+    }
+}
+
+/// One minute first, doubling to a maximum of fifteen minutes. A new
+/// source update cannot bypass an outstanding delay on the same chain.
+pub fn retry_seconds(attempt: u32) -> i32 {
+    60_i32
+        .saturating_mul(1_i32 << attempt.saturating_sub(1).min(4))
+        .min(900)
 }
 
 /// The newest result under the active upstream chain's root.
@@ -515,10 +542,16 @@ fn chain_read(row: &Row) -> Result<Option<ChainRead>> {
             })
         }
     };
+    let refused_reason: Option<String> = row.try_get("refused_reason")?;
+    let age_ms: i64 = row.try_get("refusal_age_ms")?;
+    let retry_ready = retry_attempt(refused_reason.as_deref())
+        .is_some_and(|n| age_ms >= i64::from(retry_seconds(n)) * 1000);
     Ok(Some(ChainRead {
         root_job_id,
         state: chain_state(&row.try_get::<_, String>("state")?)?,
         refused_order_key: row.try_get("refused_order_key")?,
+        refused_reason,
+        retry_ready,
         tail,
     }))
 }
@@ -859,9 +892,24 @@ fn decide_own(view: &View) -> std::result::Result<Act, NotDue> {
     let Some(chain) = &view.chain else {
         return Ok((vec![], Some(Start::Root)));
     };
-    let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
+    let retry = retry_attempt(chain.refused_reason.as_deref()).is_some();
+    // Once a result covers the deferred update, the marker is historical.
+    let pending_retry = retry
+        && chain.refused_order_key.is_some_and(|t| {
+            chain
+                .tail
+                .as_ref()
+                .is_none_or(|tail| tail.output_sha256.is_none() || tail.tick < t)
+        });
+    if pending_retry && !chain.retry_ready {
+        return Err(NotDue::Waiting);
+    }
+    let base = newest(
+        chain.tail.as_ref().map(|t| t.tick),
+        (!retry).then_some(chain.refused_order_key).flatten(),
+    );
     if chain.state != ChainState::Active {
-        return if base.is_none_or(|b| tick != b) {
+        return if pending_retry || base.is_none_or(|b| tick != b) {
             Ok((vec![], Some(Start::Root)))
         } else {
             Err(NotDue::Waiting)
@@ -925,7 +973,8 @@ pub fn refusal_home(due: &Due, tick: i64) -> Option<(Uuid, ChainState)> {
         (None, ended) => ended,
     };
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key)?;
-    (tick > base).then_some((chain.root_job_id, state))
+    (tick > base || (retry_attempt(chain.refused_reason.as_deref()).is_some() && chain.retry_ready))
+        .then_some((chain.root_job_id, state))
 }
 
 #[cfg(test)]
@@ -956,6 +1005,8 @@ mod tests {
             root_job_id: Uuid::from_u128(1),
             state,
             refused_order_key: refused,
+            refused_reason: None,
+            retry_ready: false,
             tail: tail.map(|(tick, s)| Tail {
                 job_id: Uuid::from_u128(2),
                 tick,
