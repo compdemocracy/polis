@@ -32,6 +32,26 @@ class DeployHealthCheck(unittest.TestCase):
                 result = subprocess.run([node, '-e', fake + script, '', 'a'*40, '2.0.0'], capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if mutation is None else 1, result.stderr)
 
+    def test_participation_health_requires_the_lane_and_its_own_switches(self):
+        source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
+        script = source.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]
+        for wrong in (None, 'lane', 'routes', 'slow-switch', 'url'):
+            with self.subTest(wrong=wrong):
+                health = dict(status='ok', mathEnv='python', version='2.0.0', commit='a'*40,
+                    serviceLane='participation',
+                    pools=dict(common=dict(readOnly=True, reachable=True, limit=8,
+                        acquireTimeoutMs=2000, statementTimeoutMs=3000, maxLifetimeMs=300000)),
+                    routing=dict(configuredRoutes='comments,nextComment',
+                        enabledSwitches=['POLIS_API_COMMENT_READS', 'POLIS_API_NEXT_COMMENT_READS']))
+                if wrong == 'lane': health['serviceLane'] = 'general'
+                if wrong == 'routes': health['routing']['configuredRoutes'] += ',pca2'
+                if wrong == 'slow-switch': health['routing']['enabledSwitches'].append('POLIS_API_DELPHI_TOPIC_MAP_READS')
+                fake = 'global.fetch=async url=>{if(url!=="http://polis-api-participation:5103/health")throw Error("wrong upstream");return {status:200,json:async()=>(' + json.dumps(health) + ')}};'
+                upstream = 'polis-api:5100' if wrong == 'url' else 'polis-api-participation:5103'
+                result = subprocess.run(['node', '-e', fake + script, 'comments,nextComment',
+                    'a'*40, '2.0.0', upstream, 'participation'], capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0 if wrong is None else 1, result.stderr)
+
     def test_version_route_switch_and_identity(self):
         source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
         script = source.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]

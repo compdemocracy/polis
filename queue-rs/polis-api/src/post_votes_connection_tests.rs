@@ -636,7 +636,16 @@ fn connection_bounds_topic_map_saturation_keeps_participation_latency() {
     if let Ok(target) = std::env::var("POLIS_API_SATURATION_TARGET") {
         return saturation_over_tcp::clients(&target);
     }
-    let database = Database::new("topic_map_saturation");
+    let participation_only = std::env::var("POLIS_API_SATURATION_PARTICIPATION_ONLY")
+        .ok()
+        .as_deref()
+        == Some("1");
+    // Containers both run the test as PID 1; their fixtures must not collide.
+    let database = Database::new(if participation_only {
+        "topic_map_participation"
+    } else {
+        "topic_map_saturation"
+    });
     let (mut app, _) = setup(&database);
     store_topic_map(&database, 30_000);
     // The fewest rounds a phase takes, and the misses of a read's own
@@ -1303,11 +1312,15 @@ mod saturation_over_tcp {
         let arrivals: Arc<[std::sync::Mutex<Vec<[usize; 6]>>; 3]> = Arc::new(Default::default());
         let pools: Vec<Arc<db::Pool>> = reads.iter().map(|(_, pool)| pool.clone()).collect();
         let seen = arrivals.clone();
+        let participation_only = std::env::var("POLIS_API_SATURATION_PARTICIPATION_ONLY")
+            .ok()
+            .as_deref()
+            == Some("1");
         let handler = Arc::new(move |req: Request| {
             if let Some(i) = READS.iter().position(|path| req.target == *path) {
                 seen[i].lock().unwrap().push(pools[i].evidence.snapshot());
             }
-            crate::dispatch(served.clone(), None, req)
+            crate::dispatch_for_lane(participation_only, served.clone(), None, req)
         });
         let server = tokio::spawn(crate::http::serve_until(
             listener,
@@ -2284,6 +2297,10 @@ mod saturation_over_tcp {
     pub(super) fn clients(target: &str) {
         let (host, port) = target.rsplit_once(':').expect("host:port");
         let control_address = format!("{host}:{}", port.parse::<u16>().unwrap() + 1);
+        // Optional second server: only the flood goes there. Samplers and
+        // their pool evidence remain on target, with every original rule.
+        let flood_target = std::env::var("POLIS_API_SATURATION_FLOOD_TARGET")
+            .unwrap_or_else(|_| target.to_owned());
         let flood_path = std::env::var("POLIS_API_SATURATION_FLOOD").unwrap_or_else(|_| MAP.into());
         // `POLIS_API_SATURATION_RATE=<requests per second>`: the sixteen
         // clients together ask no faster than this (unset: as fast as the
@@ -2304,6 +2321,10 @@ mod saturation_over_tcp {
             .unwrap();
         rt.block_on(async {
             let mut control = Control::connect(&control_address).await;
+            let mut flood_control = if flood_target != target {
+                let (host, port) = flood_target.rsplit_once(':').expect("flood host:port");
+                Some(Control::connect(&format!("{host}:{}", port.parse::<u16>().unwrap() + 1)).await)
+            } else { None };
             let mut conn = Conn::new(target);
             let warm = sample(&mut conn, &mut control, ROUNDS, Duration::ZERO).await;
             let c0 = control.mark("control-start").await;
@@ -2317,7 +2338,7 @@ mod saturation_over_tcp {
             let flooders: Vec<_> = (0..16)
                 .map(|n| {
                     let (stop, answered) = (stop.clone(), answered.clone());
-                    let (target, path) = (target.to_string(), flood_path.clone());
+                    let (target, path) = (flood_target.clone(), flood_path.clone());
                     let coding = if n % 4 == 3 { "identity" } else { "gzip" };
                     flood_rt.spawn(async move {
                         let mut conn = Conn::new(&target);
@@ -2349,7 +2370,10 @@ mod saturation_over_tcp {
             // The route is saturated before the first loaded sample.
             if flood_path == MAP {
                 loop {
-                    let m = control.mark("waiting").await;
+                    let m = match flood_control.as_mut() {
+                        Some(c) => c.mark("waiting").await,
+                        None => control.mark("waiting").await,
+                    };
                     if m.max_in_flight == crate::delphi_topic_map::MAX_IN_FLIGHT && m.busy > 0 {
                         break;
                     }
@@ -2359,12 +2383,22 @@ mod saturation_over_tcp {
             } else {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+            let f0 = match flood_control.as_mut() {
+                Some(c) => Some(c.mark("flood-start").await), None => None,
+            };
             let l0 = control.mark("loaded-start").await;
             let answered_before = answered.load(Ordering::Relaxed);
             let loaded_phase = sample(&mut conn, &mut control, control_rounds, WINDOW).await;
             let (loaded, loaded_window) = (&loaded_phase.samples, loaded_phase.window);
             let answered_loaded = answered.load(Ordering::Relaxed) - answered_before;
             let l1 = control.mark("loaded-end").await;
+            if let Some(c) = flood_control.as_mut() {
+                let f1 = c.mark("flood-end").await;
+                say(format!("flood server cpu.stat loaded: {}", f1.cpu_delta(f0.as_ref().unwrap())));
+                assert_eq!(f1.max_in_flight, crate::delphi_topic_map::MAX_IN_FLIGHT);
+                assert!(f1.busy > 0);
+                assert!(l1.busy == 0 && l1.max_in_flight == 0, "no map request reached participation");
+            }
             stop.store(true, Ordering::SeqCst);
             let flood_time = flood_started.elapsed();
             let (mut maps, mut flood_errors) = (BTreeMap::<u16, usize>::new(), 0);
@@ -2376,10 +2410,11 @@ mod saturation_over_tcp {
                 }
             }
             let _ = control.send("stop").await;
+            if let Some(c) = flood_control.as_mut() { let _ = c.send("stop").await; }
             let loaded_rounds = loaded[0].len();
             let mut lines = vec![
                 format!(
-                    "topic map saturation over tcp: flood {flood_path} target {target}; clients cpu.max={}; control rounds={control_rounds} in {control_window:?}; loaded rounds={loaded_rounds} in {loaded_window:?}; maps={maps:?} flood_errors={flood_errors} warm-up failed={:?} reconnects={:?} busy={} max_in_flight={}",
+                    "topic map saturation over tcp: flood {flood_path} target {flood_target}; participation {target}; clients cpu.max={}; control rounds={control_rounds} in {control_window:?}; loaded rounds={loaded_rounds} in {loaded_window:?}; maps={maps:?} flood_errors={flood_errors} warm-up failed={:?} reconnects={:?} busy={} max_in_flight={}",
                     cgroup("cpu.max"),
                     warm.failed,
                     warm.reconnects,

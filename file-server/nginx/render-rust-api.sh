@@ -55,6 +55,13 @@ rust_api_shadows=""
 rust_api_read_shadows=""
 rust_api_unknown=""
 export RUST_API_UPSTREAM=${RUST_API_UPSTREAM:-polis-api:5100}
+# Empty keeps every existing map byte-for-byte. Only this dedicated service
+# is accepted: an alias to the general process would silently lose isolation.
+case "${RUST_API_PARTICIPATION_UPSTREAM:-}" in
+  ''|polis-api-participation:5103) ;;
+  *) echo "ERROR RUST_API_PARTICIPATION_UPSTREAM: unsupported service. Selection rejected." >&2; exit 1 ;;
+esac
+export RUST_API_PARTICIPATION_TARGET=${RUST_API_PARTICIPATION_UPSTREAM:-$RUST_API_UPSTREAM}
 for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
   case "$route" in
     pca2)
@@ -77,13 +84,13 @@ for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
       ;;
     comments)
       case " $rust_api_locations " in *" comments "*) continue ;; esac
-      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/comments ${RUST_API_UPSTREAM};
+      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/comments ${RUST_API_PARTICIPATION_TARGET};
 "
       rust_api_locations="${rust_api_locations} comments"
       ;;
     nextComment)
       case " $rust_api_locations " in *" nextComment "*) continue ;; esac
-      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/nextComment ${RUST_API_UPSTREAM};
+      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/nextComment ${RUST_API_PARTICIPATION_TARGET};
 "
       rust_api_locations="${rust_api_locations} nextComment"
       ;;
@@ -155,14 +162,14 @@ for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
       ;;
     votesRead)
       case " $rust_api_locations " in *" votesRead "*) continue ;; esac
-      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/votes ${RUST_API_UPSTREAM};
-    /api/v3/votes/me ${RUST_API_UPSTREAM};
+      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/votes ${RUST_API_PARTICIPATION_TARGET};
+    /api/v3/votes/me ${RUST_API_PARTICIPATION_TARGET};
 "
       rust_api_locations="${rust_api_locations} votesRead"
       ;;
     postVotes)
       case " $rust_api_locations " in *" postVotes "*) continue ;; esac
-      RUST_API_VOTE_MAP_ENTRIES="    /api/v3/votes ${RUST_API_UPSTREAM};
+      RUST_API_VOTE_MAP_ENTRIES="    /api/v3/votes ${RUST_API_PARTICIPATION_TARGET};
 "
       rust_api_locations="${rust_api_locations} postVotes"
       ;;
@@ -513,7 +520,7 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in
     *" postComments "*)
-      envsubst '${RUST_API_UPSTREAM}' \
+      RUST_API_UPSTREAM=$RUST_API_PARTICIPATION_TARGET envsubst '${RUST_API_UPSTREAM}' \
         </etc/nginx/rust-api-templates/postComments-target.conf.template >>${1}/upstreams.conf ;;
   esac
   # A read route's own location, with its shadow's diversion first (a POST

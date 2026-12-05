@@ -20,9 +20,13 @@ fi
 POLIS_API_HEALTH_REQUIRED=0
 POLIS_API_HEALTH_CHECK=0
 RUST_API_ROUTES=""
+PARTICIPATION_UPSTREAM=""
+PARTICIPATION_ROUTES=""
 if [ "$role" = server ]; then
   POLIS_API_START=$(compose --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   RUST_API_ROUTES=$(compose --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
+  PARTICIPATION_UPSTREAM=$(compose --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_PARTICIPATION_UPSTREAM // ""')
+  case "$PARTICIPATION_UPSTREAM" in ''|polis-api-participation:5103) ;; *) echo "Invalid RUST_API_PARTICIPATION_UPSTREAM" >&2; exit 1 ;; esac
   case "$POLIS_API_START" in 0|1) ;; *) echo "Invalid POLIS_API_START" >&2; exit 1 ;; esac
   if [ "$POLIS_API_START" = 1 ] || [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\r\n')" ]; then
     POLIS_API_HEALTH_CHECK=1
@@ -86,6 +90,18 @@ if [ "$NEXT_COMMENT_SHADOW_SELECTED" = 1 ] && [ "$NEXT_COMMENT_SELECTED" = 1 ]; 
   echo "nextCommentShadow and nextComment cannot be selected together" >&2
   exit 1
 fi
+# Partition exactly the same five selectors as startup and nginx. Shadows
+# stay on their own services and remain in the general process's inventory.
+if [ -n "$PARTICIPATION_UPSTREAM" ]; then
+  GENERAL_ROUTES=""
+  for route in $(printf '%s' "$RUST_API_ROUTES" | tr ',' ' '); do
+    case "$route" in
+      comments|nextComment|votesRead|postVotes|postComments) PARTICIPATION_ROUTES="${PARTICIPATION_ROUTES:+$PARTICIPATION_ROUTES,}$route" ;;
+      *) GENERAL_ROUTES="${GENERAL_ROUTES:+$GENERAL_ROUTES,}$route" ;;
+    esac
+  done
+  RUST_API_ROUTES=$GENERAL_ROUTES
+fi
 containers_ready() {
   local service ids id state
   for service in "$@"; do
@@ -98,13 +114,14 @@ containers_ready() {
   done
 }
 polis_api_ready() {
-    if ! containers_ready polis-api; then
+    local service=${1:-polis-api} upstream=${2:-polis-api:5100} lane=${3:-all}
+    if ! containers_ready "$service"; then
       echo "polis-api health failed (container absent, stopped or restarting)" >&2
       return 1
     fi
     if ! compose exec -T server node -e '
       const expected = process.argv[1];
-      fetch("http://polis-api:5100/health", {signal: AbortSignal.timeout(4000)})
+      fetch("http://" + (process.argv[4] || "polis-api:5100") + "/health", {signal: AbortSignal.timeout(4000)})
         .then(async r => {
           const h = await r.json(), p = h.pools?.common;
           const routes = value => value.split(/[,\s]+/).filter(Boolean).sort().join(",");
@@ -214,7 +231,8 @@ polis_api_ready() {
             comments?.enabled === true && ["served", "handedBack"]
               .every(key => Number.isSafeInteger(comments[key]) && comments[key] >= 0) :
             comments?.enabled !== true;
-          if (r.status !== 200 || h.status !== "ok" || h.mathEnv !== "python" ||
+          if ((process.argv[5] && (h.serviceLane || "all") !== process.argv[5]) ||
+              r.status !== 200 || h.status !== "ok" || h.mathEnv !== "python" ||
               routes(h.routing?.configuredRoutes ?? "!") !== routes(expected) ||
               routes(enabledSwitches.join(",")) !==
                 expectedSwitches || !writerReady || !commentsReady ||
@@ -236,7 +254,7 @@ polis_api_ready() {
             if (replies[0] !== replies[1]) throw Error("Version identity mismatch");
           }
         }).then(() => process.exit(0)).catch(() => process.exit(1));
-    ' "$RUST_API_ROUTES" "$(sed -n 's/^revision=//p' /opt/polis/deployed-images.txt)" "$(cat VERSION)"; then
+    ' "$RUST_API_ROUTES" "$(sed -n 's/^revision=//p' /opt/polis/deployed-images.txt)" "$(cat VERSION)" "$upstream" "$lane"; then
       echo "polis-api health failed (HTTP, database or expected configuration check)" >&2
       return 1
     fi
@@ -348,9 +366,14 @@ server_ready() {
     })).then(() => process.exit(0)).catch(() => process.exit(1));
   ' || return 1
   if [ "$POLIS_API_HEALTH_CHECK" = 1 ]; then
-    if ! polis_api_ready; then
+    local lane=all
+    [ -z "$PARTICIPATION_UPSTREAM" ] || lane=general
+    if ! polis_api_ready polis-api polis-api:5100 "$lane"; then
       [ "$POLIS_API_HEALTH_REQUIRED" = 0 ] || return 1
     fi
+  fi
+  if [ -n "$PARTICIPATION_ROUTES" ]; then
+    ( RUST_API_ROUTES=$PARTICIPATION_ROUTES; polis_api_ready polis-api-participation "$PARTICIPATION_UPSTREAM" participation ) || return 1
   fi
   if [ "$SHADOW_SELECTED" = 1 ]; then
     shadow_ready || return 1

@@ -112,6 +112,7 @@ case "$SERVICE_FROM_FILE" in
   *) echo "Error: Unknown service type: [$SERVICE_FROM_FILE]"; exit 1 ;;
 esac
 
+PARTICIPATION_SELECTED=0
 POLIS_API_IMAGE_AVAILABLE=1
 JWKS_SWITCHES_ON=""
 SHADOW_SELECTED=0
@@ -124,6 +125,19 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # Resolve the new revision's environment before pulling images. The previous
   # image override is not needed here. Never print config: it contains credentials.
   RUST_API_ROUTES_SELECTED=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
+  PARTICIPATION_UPSTREAM=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_PARTICIPATION_UPSTREAM // ""')
+  case "$PARTICIPATION_UPSTREAM" in
+    '') ;;
+    polis-api-participation:5103)
+      for route in $(printf '%s' "$RUST_API_ROUTES_SELECTED" | tr ',' ' '); do
+        case "$route" in comments|nextComment|votesRead|postVotes|postComments) PARTICIPATION_SELECTED=1 ;; esac
+      done ;;
+    *) echo "Invalid RUST_API_PARTICIPATION_UPSTREAM" >&2; exit 1 ;;
+  esac
+  if [ "$PARTICIPATION_SELECTED" = 1 ]; then
+    PARTICIPATION_TRANSPORT=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api-participation config --format json | jq -r '.services["polis-api-participation"].environment.POLIS_API_DB_TRANSPORT // "tls"')
+    [ "$PARTICIPATION_TRANSPORT" = tls ] || { echo "The web deployment requires verified TLS for polis-api-participation" >&2; exit 1; }
+  fi
   RUST_API_ROUTES_NAMED=$(printf '%s' "$RUST_API_ROUTES_SELECTED" | tr -d ', \t\r\n')
   # votesShadow: nginx copies each vote Node answers to polis-api-shadow.
   # commentsShadow: the same for each comment, to the same service, which
@@ -186,7 +200,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       exit 1
     fi
     # The signing keys that verify a signed-in account's OIDC access token, for
-    # the main polis-api only, and only when a switch whose routes require them
+    # the serving processes, and only when a switch whose routes require them
     # is on (polis-api stops at startup without them). They are the identity
     # tenant's public keys, fetched from the env document's JWKS_URI, the
     # endpoint Node verifies the same tokens against, written beside .env and
@@ -412,7 +426,7 @@ if [ -n "$ROLE_IMAGES" ]; then
   { echo "services:"
     for image in $ROLE_IMAGES; do
       printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"
-      # The signing keys written above, for the main polis-api alone.
+      # The signing keys written above, for the general serving process.
       if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
         printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
       fi
@@ -438,6 +452,14 @@ if [ -n "$ROLE_IMAGES" ]; then
     # list: observe when commentsShadow is named; otherwise this file says
     # nothing and docker-compose.yml's empty switch (off) stands.
     if [ "$SERVICE_FROM_FILE" == "server" ]; then
+      if [ "$PARTICIPATION_SELECTED" = 1 ]; then
+        printf '  polis-api-participation:\n    image: %s\n' "$(image_ref polis-api)"
+        # Account verification for comments uses the same public keys. The
+        # process partition still disables every administrative writer.
+        if [ -n "$JWKS_SWITCHES_ON" ]; then
+          printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
+        fi
+      fi
       printf '  polis-api-shadow:\n    image: %s\n' "$(image_ref polis-api)"
       if [ "$COMMENTS_SHADOW_SELECTED" = 1 ]; then
         printf '    environment:\n      - POLIS_API_POST_COMMENTS=observe\n'
@@ -472,7 +494,7 @@ DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml 
 "${COMPOSE[@]}" config --quiet
 
 # The signing keys: no file is left from an earlier deploy when no switch needs
-# one, and when one does, what starts must be the main polis-api with the file
+# one, and when one does, the general process must have the file
 # mounted read-only where the path names it (its own settings intact) while
 # the read shadow service names no path. jq prints the names of the settings
 # that are not so, never a value. Never print config.
@@ -683,7 +705,13 @@ worker_daemon() {
 
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   echo "Starting the pulled 'server', 'nginx-proxy', and 'client-participation-alpha' images"
-  "${COMPOSE[@]}" --profile rust-api down
+  "${COMPOSE[@]}" --profile rust-api --profile rust-api-participation down
+  if [ "$PARTICIPATION_SELECTED" = 1 ]; then
+    if ! "${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate polis-api-participation; then
+      echo "polis-api-participation start failed" >&2
+      exit 1
+    fi
+  fi
   "${COMPOSE[@]}" up -d server nginx-proxy client-participation-alpha --no-build --force-recreate
   if [ "$POLIS_API_IMAGE_AVAILABLE" = 1 ] && { [ "$POLIS_API_START" = 1 ] || [ -n "$RUST_API_ROUTES_NAMED" ]; }; then
     # Only a selected route makes Rust startup a requirement of this deploy.

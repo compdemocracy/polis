@@ -688,3 +688,10 @@ mod tests {
 #[cfg(test)]
 #[path = "startup_routes_tests.rs"]
 pub(crate) mod dispatch_tests;
+
+#[cfg(test)]
+pub(crate) fn switch_names() -> impl Iterator<Item = &'static str> {
+    ROUTES
+        .iter()
+        .flat_map(|route| route.switches.iter().copied())
+}

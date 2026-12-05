@@ -111,6 +111,7 @@ mod reports_read;
 mod robots;
 mod route;
 mod routing_weights;
+mod service_lane;
 mod shadow;
 mod shutdown;
 mod startup_routes;
@@ -170,6 +171,12 @@ fn health_response(
     environment: impl Iterator<Item = (String, String)>,
 ) -> Outgoing {
     let mut body = js::Obj::new();
+    let environment: Vec<_> = environment.collect();
+    if let Some((_, lane)) = environment.iter().find(|(name, value)| {
+        name == "POLIS_API_SERVICE_LANE" && matches!(value.as_str(), "general" | "participation")
+    }) {
+        body.set("serviceLane", js::Js::Str(lane.clone()));
+    }
     body.set("version", js::Js::Str(env!("POLIS_VERSION").into()));
     body.set("commit", js::Js::Str(env!("GIT_HASH").into()));
     let mut pools = js::Obj::new();
@@ -180,6 +187,7 @@ fn health_response(
     // These are explicit process switches, not the effective nginx map. The
     // deploy's health check compares configured routes with nginx's environment.
     let mut switches: Vec<_> = environment
+        .into_iter()
         .filter_map(|(key, value)| {
             (key.starts_with("POLIS_API_")
                 && value == "1"
@@ -710,6 +718,18 @@ fn health_response(
         body: Body::Fixed(bytes),
         close: false,
     }
+}
+
+async fn dispatch_for_lane(
+    participation_only: bool,
+    app: Arc<route::App>,
+    owner: Option<Arc<owner::App>>,
+    req: Request,
+) -> Outgoing {
+    if participation_only && !service_lane::allows_path(req.path()) {
+        return route::bad_gateway();
+    }
+    dispatch(app, owner, req).await
 }
 
 async fn dispatch(app: Arc<route::App>, owner: Option<Arc<owner::App>>, req: Request) -> Outgoing {
@@ -2054,6 +2074,7 @@ async fn startup() -> Result<Startup> {
 }
 
 fn main() -> Result<()> {
+    service_lane::prepare()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -2096,7 +2117,11 @@ async fn run() -> Result<()> {
                 + post_comments::notifications_in_flight(&app),
         }
     };
-    let handler = Arc::new(move |req: Request| dispatch(app.clone(), owner.clone(), req));
+    let participation_only =
+        std::env::var("POLIS_API_SERVICE_LANE").ok().as_deref() == Some("participation");
+    let handler = Arc::new(move |req: Request| {
+        dispatch_for_lane(participation_only, app.clone(), owner.clone(), req)
+    });
     let stop = async move {
         let signal = signals.recv().await;
         shutdown::stopping();

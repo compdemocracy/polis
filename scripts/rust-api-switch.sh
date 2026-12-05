@@ -13,6 +13,16 @@ else
 fi
 proxy=$("${compose[@]}" ps -q nginx-proxy)
 [[ -n "$proxy" ]] || { echo 'nginx-proxy is not running' >&2; exit 1; }
+# The running proxy owns the lane selection, just as it owns the upstream.
+participation_upstream=$(docker exec "$proxy" sh -c 'printf "%s" "${RUST_API_PARTICIPATION_UPSTREAM:-}"')
+case "$participation_upstream" in ''|polis-api-participation:5103) ;; *) echo 'Invalid participation upstream' >&2; exit 1 ;; esac
+participation_selected=0
+if [[ -n "$participation_upstream" ]]; then
+  for route in ${routes//,/ }; do
+    case "$route" in comments|nextComment|votesRead|postVotes|postComments) participation_selected=1 ;; esac
+  done
+fi
+export RUST_API_PARTICIPATION_UPSTREAM="$participation_upstream"
 # Lock the entire lifecycle, not only each individual render/reload. A crashed
 # caller leaves a visible lock and requires an operator to inspect before retry.
 docker exec "$proxy" mkdir /var/lib/polis-routing/switch.lock
@@ -28,8 +38,23 @@ apply "$routes" --check
 apply '' --reload
 if [[ -z "${routes//[,$' \t\r\n']/}" ]]; then
   "${compose[@]}" stop polis-api
+  if [[ -n "$participation_upstream" ]]; then "${compose[@]}" stop polis-api-participation; fi
 else
   RUST_API_ROUTES="$routes" "${compose[@]}" up -d --no-deps --no-build polis-api
+  if [[ "$participation_selected" = 1 ]]; then
+    RUST_API_ROUTES="$routes" "${compose[@]}" up -d --no-deps --no-build polis-api-participation
+    participation_ready=0
+    for ((attempt=0; attempt<30; attempt++)); do
+      if docker exec "$proxy" sh -c 'wget -q -T 2 -O /dev/null "http://polis-api-participation:5103/health"'; then
+        participation_ready=1
+        break
+      fi
+      sleep 1
+    done
+    [[ "$participation_ready" = 1 ]] || { echo 'Participation health failed; selection remains on Node' >&2; exit 1; }
+  elif [[ -n "$participation_upstream" ]]; then
+    "${compose[@]}" stop polis-api-participation
+  fi
   # Probe from nginx's own network namespace. The diagnostic host is the same
   # host:port its validated map uses, and the response must be HTTP success.
   ready=0

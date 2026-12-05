@@ -7,7 +7,7 @@ work=$(mktemp -d)
 compose=(docker compose -p "$project" -f "$work/compose.json")
 cleanup() {
   "${compose[@]}" logs --no-color nginx-proxy >&2 || true
-  "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  "${compose[@]}" --profile rust-api-participation down -v --remove-orphans >/dev/null 2>&1 || true
   if [[ -z ${NGINX_TEST_IMAGE:-} ]]; then docker image rm "$project:local" >/dev/null 2>&1 || true; fi
   rm -rf "$work"
 }
@@ -16,9 +16,11 @@ export RELOAD_TEST_ROOT="$root" RELOAD_TEST_WORK="$work" RELOAD_TEST_PROJECT="$p
 python3 - <<'PY'
 import json,os,pathlib
 root=os.environ['RELOAD_TEST_ROOT']; work=pathlib.Path(os.environ['RELOAD_TEST_WORK'])
+port=os.environ.get('RELOAD_TEST_PORT', '')
+if port: assert port.isdigit() and 0 < int(port) < 49152, 'use a free test port below 49152'
 def stub(port,body):
  return {'image':'nginx:1.21.5-alpine','entrypoint':['sh','-c',f'printf \'server {{ listen {port}; location / {{ return 200 "{body}"; }} }}\' > /etc/nginx/conf.d/default.conf; exec nginx -g "daemon off;"']}
-config={'services':{'server':stub(5000,'node'),'client-participation-alpha':stub(4321,'alpha'),'polis-api':stub(5100,'rust'),'nginx-proxy':{'image':os.environ.get('NGINX_TEST_IMAGE') or os.environ['RELOAD_TEST_PROJECT']+':local','build':{'context':root+'/file-server','dockerfile':'nginx.Dockerfile'},'depends_on':['server','client-participation-alpha'],'ports':['127.0.0.1::80'],'volumes':['routing:/var/lib/polis-routing']}},'volumes':{'routing':{}}}
+config={'services':{'server':stub(5000,'node'),'client-participation-alpha':stub(4321,'alpha'),'polis-api':stub(5100,'rust'),'nginx-proxy':{'image':os.environ.get('NGINX_TEST_IMAGE') or os.environ['RELOAD_TEST_PROJECT']+':local','build':{'context':root+'/file-server','dockerfile':'nginx.Dockerfile'},'depends_on':['server','client-participation-alpha'],'ports':[f'127.0.0.1:{port}:80'],'volumes':['routing:/var/lib/polis-routing']}},'volumes':{'routing':{}}}
 
 # Delay after headers to prove draining protects a response that cannot fall back.
 rust_code = """from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +36,8 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(('0.0.0.0',5100),Handler).serve_forever()
 """
 config['services']['polis-api']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',rust_code],'environment':{'FAIL_HEALTH':'${FAIL_HEALTH:-0}'}}
+config['services']['polis-api-participation'] = stub(5103, 'participation')
+config['services']['polis-api-participation']['profiles'] = ['rust-api-participation']
 (work/'compose.json').write_text(json.dumps(config))
 PY
 if ! docker image inspect python:3.12-alpine >/dev/null 2>&1; then
@@ -180,5 +184,26 @@ assert run(dc+['ps','--status','running','-q','polis-api']).stdout.strip()
 flip('')
 print('ok 10 failed Rust health leaves map on Node and recreates no dependency',flush=True)
 
-print('PASS: 10 reload groups',flush=True)
+# Split selection uses the dedicated service for participation only. The
+# ordinary profile and empty selection must not start the additional process.
+assert not run(dc+['ps','--status','running','-q','polis-api-participation']).stdout.strip()
+overlay.write_text(json.dumps({'services':{'nginx-proxy':{'environment':{
+ 'RUST_API_ROUTES':'', 'RUST_API_PARTICIPATION_UPSTREAM':'polis-api-participation:5103'}}}}))
+run(dc+['-f',str(overlay),'up','-d','--no-deps','--force-recreate','nginx-proxy'])
+refresh();ready('node')
+flip('pca2,comments,nextComment,votesRead,postVotes,postComments')
+assert req()==(200,'rust')
+for path, method in [('/api/v3/comments','GET'),('/api/v3/comments','POST'),
+                     ('/api/v3/nextComment','GET'),('/api/v3/votes','GET'),
+                     ('/api/v3/votes','POST'),('/api/v3/votes/me','GET')]:
+ assert req(path,method)==(200,'participation'),(path,method,req(path,method))
+print('ok 11 split selection routes participation to its own service',flush=True)
+flip('pca2')
+assert req()==(200,'rust') and req('/api/v3/nextComment')==(200,'node')
+assert not run(dc+['ps','--status','running','-q','polis-api-participation']).stdout.strip()
+flip('')
+assert req()==(200,'node')
+assert not run(dc+['ps','--status','running','-q','polis-api']).stdout.strip()
+print('ok 12 participation rollback drains and stops only the unused service',flush=True)
+print('PASS: 12 reload groups',flush=True)
 PY

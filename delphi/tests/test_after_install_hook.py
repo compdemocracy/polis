@@ -79,7 +79,7 @@ FAKES = {
     # this project (on the Delphi box, after `down`: the profile-gated ones).
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
-    "docker-compose": RECORD + 'case "$*" in *" ps -a --services") [ "${FAKE_COMPOSE_PS_FAILURE:-0}" != 1 ] || exit 1; printf "%s\\n" ${FAKE_COMPOSE_PS-}; exit 0;; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow-reads"*) [ "${FAKE_READS_START_FAILURE:-0}" != 1 ]; exit $?;; esac\n' + 'case "$*" in *"--profile rust-api down"*) rm -f "$HOME/rust-running";; *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" = 1 ] || touch "$HOME/rust-running";; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow"*) [ "${FAKE_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"up -d delphi-shadow delphi-shadow-scheduler "*) [ "${FAKE_DELPHI_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"shadow-graph-off.yml --profile delphi-shadow config"*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __compose_fail__ ] || exit 1;; esac\n'                      + 'case "$*" in *"up -d delphi-derived-worker "*) [ "${FAKE_DERIVED_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n'
+    "docker-compose": RECORD + 'case "$*" in *" ps -a --services") [ "${FAKE_COMPOSE_PS_FAILURE:-0}" != 1 ] || exit 1; printf "%s\\n" ${FAKE_COMPOSE_PS-}; exit 0;; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow-reads"*) [ "${FAKE_READS_START_FAILURE:-0}" != 1 ]; exit $?;; esac\n' + 'case "$*" in *"--profile rust-api --profile rust-api-participation down"*) rm -f "$HOME/rust-running";; *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" = 1 ] || touch "$HOME/rust-running";; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow"*) [ "${FAKE_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"up -d delphi-shadow delphi-shadow-scheduler "*) [ "${FAKE_DELPHI_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"shadow-graph-off.yml --profile delphi-shadow config"*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __compose_fail__ ] || exit 1;; esac\n'                      + 'case "$*" in *"up -d delphi-derived-worker "*) [ "${FAKE_DERIVED_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n'
                       # `rm` refuses its whole list when a name is not in the Compose file, or fails.
                       + 'case "$*" in *" rm -s -f "*) [ "${FAKE_COMPOSE_RM_FAILURE:-0}" != 1 ] || { echo "no such service" >&2; exit 1; };; esac\n'
                       + 'case "$*" in *"up -d math-worker "*) [ "${FAKE_MATH_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; *" ps -a -q math-worker") echo f00d00000004;; esac\n'
@@ -108,7 +108,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *RUST_API_PARTICIPATION_UPSTREAM*) printf "%s\\n" "${FAKE_PARTICIPATION_UPSTREAM-}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -247,7 +247,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
             jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None,
-            routing_settings_elsewhere=None, **kw):
+            routing_settings_elsewhere=None, participation_upstream="", **kw):
     root, env = _box(tmp_path, service_type, **kw)
     env.update(fakes or {})
     if routing_settings_elsewhere is not None:
@@ -296,6 +296,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
         env["FAKE_SHADOW_SETTINGS_WRONG"] = shadow_settings_wrong
     env["FAKE_MIGRATION_FAILURE"] = migration_failure
     env["FAKE_PULL_FAILURE_REF"] = pull_failure_ref
+    env["FAKE_PARTICIPATION_UPSTREAM"] = participation_upstream
     env["FAKE_RUST_API_ROUTES"] = rust_api_routes
     env["FAKE_POLIS_API_START"] = polis_api_start
     env["FAKE_POLIS_API_TRANSPORT"] = transport
@@ -357,7 +358,7 @@ def test_the_other_service_types_behave_as_before(tmp_path, service_type):
     assert [c for c in compose if c.startswith("up")] == UNCHANGED[service_type]
     assert not [c for c in compose if c.startswith("build")]
     if UNCHANGED[service_type]:
-        down = "--profile rust-api down" if service_type == "server" else "down"
+        down = "--profile rust-api --profile rust-api-participation down" if service_type == "server" else "down"
         assert compose.index(down) < compose.index(UNCHANGED[service_type][0])
     assert _calls(log, "systemctl") == []
     assert not [c for c in _calls(log, "docker") if c.startswith(("rm ", "system prune"))]
@@ -457,7 +458,7 @@ def test_migration_succeeds_before_any_service_replacement(tmp_path, service_typ
     # Compose calls carry the image override files; compare their subcommands.
     unprefixed = [call.replace(f"docker-compose {COMPOSE_FILES}", "docker-compose ", 1) for call in log]
     replacements = [i for i, call in enumerate(unprefixed) if call.startswith((
-        "docker-compose down", "docker-compose --profile rust-api down", "docker rm ", "docker system prune",
+        "docker-compose down", "docker-compose --profile rust-api --profile rust-api-participation down", "docker rm ", "docker system prune",
         "docker-compose up", "systemctl restart"))]
     assert replacements or service_type == "math"
     assert not replacements or log.index(apply) < min(replacements)
@@ -492,7 +493,7 @@ def test_rust_digest_pull_failure_only_fails_when_a_route_is_selected(tmp_path, 
     calls = _compose(log)
     assert not any(c.startswith("up") and c.endswith("polis-api") for c in calls)
     assert [c for c in calls if c.startswith("up")] == ([] if selected else UNCHANGED["server"])
-    assert ("--profile rust-api down" in calls) == (not selected)
+    assert ("--profile rust-api --profile rust-api-participation down" in calls) == (not selected)
     assert proc.stderr.count("Could not pull polis-api;") == (0 if selected else 1)
     migrations = [c for c in _calls(log, "docker") if c.startswith("run ")]
     assert bool(migrations) == (not selected)
@@ -576,7 +577,7 @@ def test_a_web_image_built_with_other_public_settings_is_refused(tmp_path):
     assert proc.returncode != 0
     assert "other public settings" in proc.stdout
     assert not [c for c in _calls(log, "docker") if c.startswith("run")]
-    assert _compose(log) == [RUST_CONFIG, RUST_CONFIG, "config --format json"]
+    assert _compose(log) == [RUST_CONFIG, RUST_CONFIG, RUST_CONFIG, "config --format json"]
 
 
 def test_the_previous_deployments_replaced_images_are_removed(tmp_path):
@@ -605,7 +606,7 @@ def test_failed_rust_start_only_fails_deploy_when_a_route_is_selected(tmp_path, 
         assert (tmp_path / "root/opt/polis/deployed-images.txt").read_text() == _manifest()
     calls = _compose(log)
     assert calls[-2:] == UNCHANGED["server"] + ["up -d --no-deps --no-build --force-recreate polis-api"]
-    assert calls.count("--profile rust-api down") == 1
+    assert calls.count("--profile rust-api --profile rust-api-participation down") == 1
 
 
 def test_warm_service_starts_with_no_selected_routes(tmp_path):
@@ -631,7 +632,7 @@ def test_disabling_the_warm_start_removes_the_previous_profile_container(tmp_pat
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not running.exists()
     calls = _compose(log)
-    assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
+    assert calls.index("--profile rust-api --profile rust-api-participation down") < calls.index(UNCHANGED["server"][0])
     assert not any(c.startswith("up") and c.endswith("polis-api") for c in calls)
 
 
@@ -652,7 +653,7 @@ def test_the_vote_shadow_starts_after_polis_api_when_selected(tmp_path, routes):
     calls = _compose(log)
     assert [c for c in calls if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP, SHADOW_UP]
     # The shared teardown removes the previous shadow container too.
-    assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
+    assert calls.index("--profile rust-api --profile rust-api-participation down") < calls.index(UNCHANGED["server"][0])
     # It runs the polis-api digest; nothing else is pulled for it.
     pulls = [c for c in _calls(log, "docker") if c.startswith("pull ")]
     assert pulls == [f"pull {IMAGES[name]}" for name in ["migrate", *ROLE_IMAGES["server"]]]
@@ -673,7 +674,7 @@ def test_the_vote_shadow_is_not_started_unselected(tmp_path, routes):
     assert SHADOW_TRANSPORT not in _calls(log, "jq")
     # The shadow is in the rust-api profile, so a container from an earlier
     # selection is removed by the teardown before anything starts.
-    assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
+    assert calls.index("--profile rust-api --profile rust-api-participation down") < calls.index(UNCHANGED["server"][0])
 
 
 @pytest.mark.parametrize("routes", ["postVotes,votesShadow", "votesShadow postVotes",
@@ -751,7 +752,7 @@ def test_the_shadow_service_starts_with_the_comment_observer_when_selected(tmp_p
     assert proc.returncode == 0, proc.stdout + proc.stderr
     calls = _compose(log)
     assert [c for c in calls if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP, SHADOW_UP]
-    assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
+    assert calls.index("--profile rust-api --profile rust-api-participation down") < calls.index(UNCHANGED["server"][0])
     # One service, started once, on the polis-api digest; nothing else is pulled.
     assert calls.count(SHADOW_UP) == 1
     pulls = [c for c in _calls(log, "docker") if c.startswith("pull ")]
@@ -764,7 +765,7 @@ def test_the_shadow_service_starts_with_the_comment_observer_when_selected(tmp_p
     # The composed switch is read back before anything is replaced.
     assert SHADOW_COMMENTS_SWITCH in _calls(log, "jq")
     assert log.index(f"jq {SHADOW_COMMENTS_SWITCH}") < log.index(
-        f"docker-compose {COMPOSE_FILES}--profile rust-api down")
+        f"docker-compose {COMPOSE_FILES}--profile rust-api --profile rust-api-participation down")
     assert SHADOW_CONFIG in _calls(log, "docker-compose")
     assert SHADOW_TRANSPORT in _calls(log, "jq")
 
@@ -798,7 +799,7 @@ def test_no_shadow_selected_starts_no_shadow_service_and_writes_no_switch(tmp_pa
     override = _override(tmp_path)
     assert override.endswith(SHADOW_IMAGE_LINES)
     assert "environment" not in override and "POLIS_API_POST_COMMENTS" not in override
-    assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
+    assert calls.index("--profile rust-api --profile rust-api-participation down") < calls.index(UNCHANGED["server"][0])
 
 
 @pytest.mark.parametrize("routes", ["postComments,commentsShadow", "commentsShadow postComments",
@@ -946,7 +947,7 @@ def test_the_shadow_services_own_settings_are_read_back_before_anything_is_repla
     # on the other services), after the switch's check and before the teardown.
     assert _calls(log, "docker-compose").count(SHADOW_CONFIG) == 3
     read = log.index(f"jq {_settings_call()}")
-    assert read < log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api down")
+    assert read < log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api --profile rust-api-participation down")
     assert log.index(f"jq {SHADOW_COMMENTS_SWITCH}") < read
     assert SHADOW_UP in _compose(log)
 
@@ -1077,12 +1078,13 @@ ROUTING_SETTINGS = {
 def test_compose_gives_the_routing_settings_to_the_vote_shadow_alone():
     compose = _find(Path("docker-compose.yml")).read_text()
     for service, values in [("polis-api", dict.fromkeys(ROUTING_SETTINGS, "")),
+                            ("polis-api-participation", dict.fromkeys(ROUTING_SETTINGS, "")),
                             ("polis-api-shadow", ROUTING_SETTINGS),
                             ("polis-api-shadow-reads", dict.fromkeys(ROUTING_SETTINGS, ""))]:
         block = compose.split(f"\n  {service}:\n", 1)[1].split("\n\n", 1)[0]
         lines = [line.strip() for line in block.splitlines() if "- POLIS_API_ROUTING_" in line]
         assert lines == [f"- {name}={value}" for name, value in values.items()], service
-    assert sum("- POLIS_API_ROUTING_" in line for line in compose.splitlines()) == 3 * len(ROUTING_SETTINGS)
+    assert sum("- POLIS_API_ROUTING_" in line for line in compose.splitlines()) == 4 * len(ROUTING_SETTINGS)
 
 
 @pytest.mark.parametrize("routes", ["pca2", "pca2,votesShadow"])
@@ -1182,7 +1184,7 @@ def test_the_read_shadow_starts_last_when_selected(tmp_path, routes):
         [SHADOW_UP] if write else []) + [READS_UP]
     assert calls.count(READS_UP) == 1
     # The shared teardown removes the previous read shadow container too.
-    assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
+    assert calls.index("--profile rust-api --profile rust-api-participation down") < calls.index(UNCHANGED["server"][0])
     # It runs the polis-api digest; nothing else is pulled for it.
     pulls = [c for c in _calls(log, "docker") if c.startswith("pull ")]
     assert pulls == [f"pull {IMAGES[name]}" for name in ["migrate", *ROLE_IMAGES["server"]]]
@@ -1198,7 +1200,7 @@ def test_the_read_shadow_starts_last_when_selected(tmp_path, routes):
     # Its transport is checked before anything is pulled, and its two
     # read-backs run before the teardown.
     assert log.index(f"jq {READS_TRANSPORT}") < log.index(f"docker pull {IMAGES['migrate']}")
-    down = log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api down")
+    down = log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api --profile rust-api-participation down")
     for name in ("READS_SHADOW_SWITCHES_WRONG", "READS_SHADOW_SETTINGS_WRONG"):
         call = [c for c in _reads_calls(log) if _program(name) in c]
         assert len(call) == 1, name
@@ -2386,7 +2388,7 @@ def test_a_switch_that_needs_the_signing_keys_mounts_them_into_the_main_api_alon
     (fetch,) = [i for i, line in enumerate(log) if line.startswith("curl ") and "jwks" in line]
     assert fetch < first_pull
     (read_back,) = [i for i, line in enumerate(log) if line.startswith("jq ") and "read-jwks.json" in line]
-    assert read_back < log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api down")
+    assert read_back < log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api --profile rust-api-participation down")
     assert POLIS_API_UP in _compose(log)
     assert "for " + switches in proc.stdout
 
@@ -2583,3 +2585,45 @@ def test_the_real_jq_names_exactly_the_empty_settings_the_signing_keys_need(envi
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == named + "\n"
     assert "not-printed" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("routes,selected", [("", False), ("pca2", False),
+    ("comments", True), ("nextComment", True), ("votesRead", True),
+    ("postVotes", True), ("postComments", True), ("pca2,comments,nextComment", True)])
+def test_participation_service_starts_only_for_its_selected_routes(tmp_path, routes, selected):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes,
+                        participation_upstream="polis-api-participation:5103")
+    assert proc.returncode == 0, proc.stderr
+    up = "up -d --no-deps --no-build --force-recreate polis-api-participation"
+    assert (up in _compose(log)) == selected
+    if selected:
+        assert f"  polis-api-participation:\n    image: {IMAGES['polis-api']}\n" in _override(tmp_path)
+        assert _compose(log).index(up) < _compose(log).index(UNCHANGED["server"][0])
+    else:
+        assert "polis-api-participation" not in _override(tmp_path)
+
+
+def test_participation_selector_refuses_general_service_before_replacement(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="comments",
+                        participation_upstream="polis-api:5100")
+    assert proc.returncode != 0
+    assert "Invalid RUST_API_PARTICIPATION_UPSTREAM" in proc.stderr
+    assert not [c for c in _compose(log) if c.endswith("down") or c.startswith("up")]
+
+
+def test_participation_is_off_by_default(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="comments,nextComment")
+    assert proc.returncode == 0, proc.stderr
+    assert not any(c.endswith("polis-api-participation") for c in _compose(log))
+    assert "polis-api-participation" not in _override(tmp_path)
+
+
+
+def test_participation_service_receives_the_same_account_verification_keys(tmp_path):
+    proc, _ = _deploy(tmp_path, "server", rust_api_routes="comments,delphiEntitlements",
+                      participation_upstream="polis-api-participation:5103",
+                      jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES")
+    assert proc.returncode == 0, proc.stderr
+    block = _override(tmp_path).split("  polis-api-participation:\n", 1)[1].split("  polis-api-shadow:", 1)[0]
+    assert "./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro" in block
+    assert "POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json" in block

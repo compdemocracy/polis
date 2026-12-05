@@ -2650,3 +2650,61 @@ and `tests/no_rule_evaluation_crate.rs` refuse a build that reaches
 `polis-routing-equation` or `polis-routing-plan`, and the script refuses a
 polis-api source that calls the draw crate's hidden constructors (its README,
 "The hidden items").
+
+
+### Draft: separate participation service
+
+`RUST_API_PARTICIPATION_UPSTREAM` is empty by default. The supported opt-in
+value, `polis-api-participation:5103`, sends the selected `comments`,
+`nextComment`, `votesRead`, `postVotes` and `postComments` routes to a separate
+service. Existing route switches still decide which handlers are enabled.
+Other routes keep the general upstream. There are no new ingress limits.
+
+The extra service uses the same image, with its own 0.5 CPU quota, 512 MiB
+memory ceiling, runtime and connection pools. It has its own
+`rust-api-participation` Compose profile; enabling only `rust-api` does not
+start it. The install hook starts it explicitly only when both the upstream
+and a participating route are selected. Before creating its runtime, Rust
+removes nonparticipation handler switches inherited from the shared environment;
+the general service removes participation handler switches. Token verification
+and writer settings remain intact. The dedicated listener dispatches only the
+participation paths and its internal health endpoint. Health reports the lane
+only when split, preserving the default health document.
+
+The deploy hook pins the same image digest, checks TLS and starts the dedicated
+service before nginx. Validation requires the two processes to report their
+own route lists, switches and the expected release identity. Both Rust profiles
+are included in teardown. Public account verification keys, when mounted, reach
+both serving processes; read and write shadows retain their existing isolation.
+
+For a live route change, `scripts/rust-api-switch.sh` uses the running proxy's
+upstream setting, probes required processes, and drains old nginx workers before
+stopping a service. To hand participation back to Node, remove its five selector
+names (or pass an empty selection to hand everything back). To restore the
+single-process arrangement, redeploy with the participation upstream empty;
+do not stop a serving process before removing its nginx routes.
+
+This is process/quota isolation, not a reservation of physical CPUs or a separate
+database server. Host CPU, nginx, network and PostgreSQL still require capacity
+and contention review. Node fallback and moderation queries within the comments
+route are not isolated further by this change. Activation requires that review
+and the release quota test; the default remains off.
+
+The quota test uses the existing saturation test's sample floor, per-read pool
+checks, miss allowance and p95 limit without weakening them. Build and run alone
+on a quiet Linux Docker host, with a unique project and target directory:
+
+```sh
+export COMPOSE_PROJECT_NAME=participation-isolation-test
+export CARGO_TARGET_DIR="$HOME/build/participation-isolation-test"
+bash queue-rs/polis-api/test-participation-isolation.sh build
+bash queue-rs/polis-api/test-participation-isolation.sh run
+```
+
+It puts both servers in separate 0.5 CPU / 512 MiB containers, with clients
+outside both quotas, and sends the unpaced topic-map flood only to general.
+The participation server uses the production dispatch restriction. No host ports
+are published. Each invocation removes only its own Compose resources and keeps
+the build and service logs in the target directory. The caller removes that
+directory when finished. This fixture test proves the CFS boundary; nginx routing,
+startup configuration, deploy validation and byte parity are separate checks.
