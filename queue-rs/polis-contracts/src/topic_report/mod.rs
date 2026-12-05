@@ -198,6 +198,17 @@ pub struct MathResult {
     pub tick: u64,
 }
 
+/// Source-table totals from the same snapshot as the captured inputs. These
+/// include historical votes and comments held back from participants.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Freshness {
+    pub vote_count: u64,
+    pub comment_count: u64,
+    /// Greatest stored vote creation time, Unix milliseconds; null if none.
+    pub newest_vote_created_ms: Option<u64>,
+}
+
 /// What the numbers job reads, all at one moment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -210,6 +221,10 @@ pub struct Inputs {
     pub read_at_ms: u64,
     /// The math result the groups are from. Null when it is not known.
     pub math: Option<MathResult>,
+    /// Absent in older atoms and when reconstructing inputs from a report.
+    /// Keep it out of the numbers document: it describes capture freshness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<Freshness>,
     pub conversation: Conversation,
     /// The opinion groups, ascending by id.
     pub groups: Vec<GroupInput>,
@@ -867,6 +882,7 @@ impl Report {
             run: self.run.clone(),
             read_at_ms: self.read_at_ms,
             math: self.math.clone(),
+            freshness: None,
             conversation: self.conversation.clone(),
             groups: self
                 .groups
