@@ -84,6 +84,8 @@ pub enum Fail {
     /// The source cannot be made into this job's map, now or later: the job
     /// ends dead with this one word, and is never retried.
     Permanent(&'static str),
+    /// An immutable blocs input was refused, with a bounded category/reason.
+    BlocsRefusal(String),
     /// The database or the transport failed: a retry within the queue's
     /// attempt budget (`max_attempts` 3, then dead).
     Transient(String),
@@ -93,6 +95,7 @@ impl Fail {
     pub fn code(&self) -> &str {
         match self {
             Self::Permanent(w) => w,
+            Self::BlocsRefusal(code) => code,
             Self::Transient(_) => "derived_transient",
         }
     }
@@ -388,6 +391,10 @@ pub struct Worker {
     pub cfg: Config,
     pub owner: String,
     rpc: Rpc,
+    /// Park at the calculation boundary to observe database session ownership.
+    #[cfg(feature = "db-tests")]
+    #[doc(hidden)]
+    pub before_calculation: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn args(v: &[Value]) -> Vec<Value> {
@@ -401,6 +408,8 @@ impl Worker {
             owner: uuid::Uuid::new_v4().to_string(),
             cfg,
             rpc,
+            #[cfg(feature = "db-tests")]
+            before_calculation: None,
         })
     }
 
@@ -491,6 +500,10 @@ impl Worker {
         reply: Value,
         crash: Option<CrashAt>,
     ) -> Result<Pass, String> {
+        // Both ordinary and uncertain claims reach here. Neither the claim
+        // nor an earlier publication/reaper session may survive computation.
+        // Result publication (or failure) reconnects through the same RPC.
+        self.rpc.release();
         let attempt = attempt.to_owned();
         if reply["outcome"] != "owned" {
             return Ok(Pass::Idle);
@@ -526,7 +539,7 @@ impl Worker {
                 // No exit proof is claimed (`false`): this stage needs none.
                 let mut a = id.clone();
                 a.extend([
-                    json!(matches!(fail, Fail::Permanent(_))),
+                    json!(matches!(fail, Fail::Permanent(_) | Fail::BlocsRefusal(_))),
                     json!(fail.code()),
                     json!(false),
                 ]);
@@ -555,18 +568,88 @@ impl Worker {
     ) -> Result<Pass, Fail> {
         let deadline = Instant::now() + self.cfg.bounds.deadline;
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
-        let (source, read) =
-            read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
-        drop(reader);
-        let made = make(&read, job)?;
+        let blocs = crate::blocs_storage::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?;
+        let numbers = if blocs.is_none() {
+            crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
+                .map_err(Fail::Transient)?
+        } else {
+            None
+        };
+        let (source_job, conversation, family, wire, outcome, parts) =
+            if let Some((zid, inputs)) = blocs {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::blocs_storage::select(&inputs, zid, job)
+                    .map_err(|e| Fail::BlocsRefusal(crate::blocs_storage::refusal_code(&e)))?;
+                (
+                    inputs.report.run.job_id,
+                    zid.to_string(),
+                    crate::blocs_storage::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else if let Some((zid, inputs)) = numbers {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::report_numbers::select(&inputs, zid, job)
+                    .map_err(|_| Fail::Permanent("report_numbers_invalid"))?;
+                (
+                    inputs.run.job_id,
+                    zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else {
+                let (source, read) =
+                    read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let made = make(&read, job)?;
+                let (outcome, parts) = match &made.outcome {
+                    Outcome::Map { .. } => (
+                        "map".to_owned(),
+                        vec![
+                            stored::part::DOCUMENT,
+                            stored::part::GZIP,
+                            stored::part::EXECUTION,
+                            stored::part::SHA256,
+                        ],
+                    ),
+                    Outcome::NoMap { reason, .. } => (
+                        reason.as_str().to_owned(),
+                        vec![stored::part::EXECUTION, stored::part::NO_MAP],
+                    ),
+                };
+                (
+                    source.job_id,
+                    read.run.conversation_id.to_string(),
+                    stored::FAMILY,
+                    made.wire,
+                    outcome,
+                    parts,
+                )
+            };
         let crashed = || Ok(Pass::Crashed { job_id: job.into() });
         let mut put = id.to_vec();
-        put.extend([json!(stored::FAMILY), json!(made.wire)]);
+        put.extend([json!(family), json!(wire)]);
         let receipt = self
             .rpc
             .committed("pd_result_put_family", &put)
             .map_err(transient)?;
-        if receipt["sha256"] != hex(&Sha256::digest(made.wire.as_bytes())) {
+        if receipt["sha256"] != hex(&Sha256::digest(wire.as_bytes())) {
             return Err(Fail::Transient("put receipt".into()));
         }
         if crash == Some(CrashAt::AfterPut) {
@@ -576,35 +659,19 @@ impl Worker {
             .rpc
             .committed("pd_result_seal", id)
             .map_err(transient)?;
-        if results["batch_id"] != attempt || results["families"] != json!([stored::FAMILY]) {
+        if results["batch_id"] != attempt || results["families"] != json!([family]) {
             return Err(Fail::Transient("seal receipt".into()));
         }
         if crash == Some(CrashAt::AfterSeal) {
             return crashed();
         }
-        let conversation = read.run.conversation_id.to_string();
-        let (outcome, parts): (String, Vec<&str>) = match &made.outcome {
-            Outcome::Map { .. } => (
-                "map".into(),
-                vec![
-                    stored::part::DOCUMENT,
-                    stored::part::GZIP,
-                    stored::part::EXECUTION,
-                    stored::part::SHA256,
-                ],
-            ),
-            Outcome::NoMap { reason, .. } => (
-                reason.as_str().to_owned(),
-                vec![stored::part::EXECUTION, stored::part::NO_MAP],
-            ),
-        };
         let manifest = serde_json::to_string(&json!({
             "schema": "polis-jobs.output-manifest/2",
             "job_id": job, "attempt_id": attempt, "stage": STAGE,
             "phase": "run", "outcome": "succeeded",
             "inputs": {"math_env": null, "math_tick": null, "math_caching_tick": null,
                        "comment_set_sha256": null, "vote_hwm": null},
-            "outputs": [{"store": "postgres", "family": stored::FAMILY, "table": stored::FAMILY,
+            "outputs": [{"store": "postgres", "family": family, "table": family,
                          "rows": parts.len(),
                          "keys": parts.iter().map(|p| json!({"conversation_id": conversation, "part": p})).collect::<Vec<_>>()}],
             "models": {"embed": null, "topic": null, "narrative": null},
@@ -640,7 +707,7 @@ impl Worker {
         if word != "succeeded" && word != "already_succeeded" {
             return Err(Fail::Transient(format!("finalize: {word}")));
         }
-        log(job, attempt, "stored", &outcome, &source.job_id);
+        log(job, attempt, "stored", &outcome, &source_job);
         Ok(Pass::Stored {
             job_id: job.into(),
             outcome,

@@ -1,0 +1,641 @@
+{
+  "schema": "polis-blocs/1",
+  "code_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "rule": {
+    "version": "blocs-rules/1",
+    "minimum_observed": 50,
+    "minimum_variance": 0.4,
+    "minimum_neighbours": 4,
+    "maximum_set": 10,
+    "near_copy_cosine": 0.93,
+    "minimum_core": 3,
+    "minimum_signed_correlation": 0.15,
+    "minimum_pair_people": 20,
+    "minimum_display_people": 100,
+    "minimum_excess": 0.08,
+    "half_splits": 8,
+    "null_worlds": 30,
+    "folds": 5,
+    "cv_repeats": 3,
+    "component_grid": [
+      3,
+      4,
+      6,
+      8,
+      12,
+      16,
+      24,
+      40
+    ],
+    "pca_iterations": 64,
+    "pca_seed": 42,
+    "orientation_sweeps": 32,
+    "split_seed": 21,
+    "cv_seed": 100,
+    "null_seed": 900,
+    "descriptive_null_seed": 10900,
+    "drawing_seed": 3,
+    "tie_order": "ascending",
+    "pair_denominator": "two agree/disagree votes",
+    "display_denominator": "three agree/disagree votes"
+  },
+  "source": {
+    "run": "00000000-0000-4000-8000-000000000001",
+    "selection": "participant_visible/1",
+    "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "embedding_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "input_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "capture_ms": 1000,
+    "math_tick": 7
+  },
+  "counts": {
+    "conversation_people": 320,
+    "captured_people": 300,
+    "analysis_people": 300,
+    "grouped_people": 300,
+    "ungrouped_people": 0,
+    "latest_pairs": 1120,
+    "submitted_statements": 4,
+    "visible_statements": 4,
+    "analysis_statements": 4,
+    "geometric_seeds": 1,
+    "completely_validated_seeds": 1,
+    "drawn_people": 4
+  },
+  "evidence": "passing_sets",
+  "reason": "validated sets",
+  "method": "Synthetic display fixture",
+  "cosine_cutoff": 0.8,
+  "groups": [
+    {
+      "id": 0,
+      "label": "A"
+    },
+    {
+      "id": 1,
+      "label": "B"
+    }
+  ],
+  "statements": [
+    {
+      "id": 0,
+      "text": "More shade on public streets.",
+      "position": [
+        0,
+        0
+      ],
+      "topics": [],
+      "counts": {
+        "agree": 150,
+        "disagree": 120,
+        "pass": 10,
+        "missing": 20
+      },
+      "groups": [
+        [
+          0,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ],
+        [
+          1,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ]
+      ]
+    },
+    {
+      "id": 1,
+      "text": "Remove the weekend bus service.",
+      "position": [
+        1,
+        1
+      ],
+      "topics": [],
+      "counts": {
+        "agree": 150,
+        "disagree": 120,
+        "pass": 10,
+        "missing": 20
+      },
+      "groups": [
+        [
+          0,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ],
+        [
+          1,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "text": "Keep public paths accessible.",
+      "position": [
+        2,
+        0
+      ],
+      "topics": [],
+      "counts": {
+        "agree": 150,
+        "disagree": 120,
+        "pass": 10,
+        "missing": 20
+      },
+      "groups": [
+        [
+          0,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ],
+        [
+          1,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ]
+      ]
+    },
+    {
+      "id": 3,
+      "text": "A neighbouring statement.",
+      "position": [
+        3,
+        1
+      ],
+      "topics": [],
+      "counts": {
+        "agree": 150,
+        "disagree": 120,
+        "pass": 10,
+        "missing": 20
+      },
+      "groups": [
+        [
+          0,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ],
+        [
+          1,
+          {
+            "agree": 75,
+            "disagree": 60,
+            "pass": 5,
+            "missing": 10
+          }
+        ]
+      ]
+    }
+  ],
+  "topic_sets": [],
+  "sets": [
+    {
+      "selector": {
+        "schema": "polis-statement-set/1",
+        "ids": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "sha256": "f295007c67d937eaa417bf42bcae74f2b45db646e283d188892949f03de1ca4b",
+        "source_run": "00000000-0000-4000-8000-000000000001",
+        "source_selection": "participant_visible/1",
+        "selector": "neighbourhood",
+        "version": 1,
+        "parameters": {},
+        "seed": 0,
+        "topic": null
+      },
+      "core": [
+        0,
+        1,
+        2
+      ],
+      "excluded_neighbours": [
+        3
+      ],
+      "orientations": [
+        "agree",
+        "disagree",
+        "agree"
+      ],
+      "heading_statement": 0,
+      "heading": "More shade on public streets.",
+      "held_out_pair_agreement": 0.8,
+      "null_pair_agreement": 0.5,
+      "held_out_excess": 0.3,
+      "minimum_signed_correlation": 0.3,
+      "validation": [
+        {
+          "repeat": 0,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 1,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 2,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 3,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 4,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 5,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 6,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        },
+        {
+          "repeat": 7,
+          "seed": 0,
+          "training_people": 150,
+          "held_out_people": 150,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "core": [
+            0,
+            1,
+            2
+          ],
+          "orientations": [
+            "agree",
+            "disagree",
+            "agree"
+          ],
+          "signal_components": 3,
+          "signal_gain": 0.2,
+          "signal_standard_error": 0.02,
+          "pair_people": 100,
+          "pair_agreement": 0.8,
+          "null_pair_agreement": 0.5,
+          "null_pair_people_minimum": 100
+        }
+      ],
+      "counts": {
+        "consistent_for": 150,
+        "consistent_against": 90,
+        "mixed": 30,
+        "too_few": 30
+      },
+      "expected": {
+        "consistent_for": 80.0,
+        "consistent_against": 60.0,
+        "mixed": 130.0,
+        "too_few": 30.0,
+        "every_time_share": 0.5185185185185185
+      },
+      "groups": [
+        {
+          "group": 0,
+          "people": 150,
+          "counts": {
+            "consistent_for": 75,
+            "consistent_against": 45,
+            "mixed": 15,
+            "too_few": 15
+          },
+          "expected": {
+            "consistent_for": 40.0,
+            "consistent_against": 30.0,
+            "mixed": 65.0,
+            "too_few": 15.0,
+            "every_time_share": 0.5185185185185185
+          }
+        },
+        {
+          "group": 1,
+          "people": 150,
+          "counts": {
+            "consistent_for": 75,
+            "consistent_against": 45,
+            "mixed": 15,
+            "too_few": 15
+          },
+          "expected": {
+            "consistent_for": 40.0,
+            "consistent_against": 30.0,
+            "mixed": 65.0,
+            "too_few": 15.0,
+            "every_time_share": 0.5185185185185185
+          }
+        }
+      ],
+      "across_groups": {
+        "larger_side": "consistent_for",
+        "shares": [
+          [
+            0,
+            0.5555555555555556
+          ],
+          [
+            1,
+            0.5555555555555556
+          ]
+        ],
+        "smallest_to_largest": 1.0,
+        "supported": true
+      }
+    }
+  ],
+  "introductory_statements": [
+    0,
+    1
+  ],
+  "geometry": "snapshot projection",
+  "drawing_statements": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "drawing": [
+    {
+      "index": 0,
+      "group": 0,
+      "position": [
+        0,
+        0
+      ],
+      "votes": [
+        "agree",
+        "disagree",
+        "agree",
+        null
+      ],
+      "classes": [
+        "consistent_for"
+      ]
+    },
+    {
+      "index": 1,
+      "group": 0,
+      "position": [
+        1,
+        1
+      ],
+      "votes": [
+        "disagree",
+        "agree",
+        "disagree",
+        "pass"
+      ],
+      "classes": [
+        "consistent_against"
+      ]
+    },
+    {
+      "index": 2,
+      "group": 1,
+      "position": [
+        2,
+        0
+      ],
+      "votes": [
+        "pass",
+        null,
+        "agree",
+        "agree"
+      ],
+      "classes": [
+        "too_few"
+      ]
+    },
+    {
+      "index": 3,
+      "group": 1,
+      "position": [
+        3,
+        1
+      ],
+      "votes": [
+        "agree",
+        "agree",
+        "disagree",
+        "disagree"
+      ],
+      "classes": [
+        "mixed"
+      ]
+    }
+  ]
+}
