@@ -39,6 +39,7 @@ const USAGE: &str = "polis-topic-map: the data and the standalone page of the fi
       of derived topic maps: what polis-delphi-shadow runs as when
       DELPHI_SHADOW_DERIVED_BACKFILL=1. The same settings and exit codes.
 
+  polis-topic-map blocs-numbers-admit --env ENV --job ID --conversation ZID --math-env ENV
   polis-topic-map report-numbers-admit --env ENV --job ID --conversation ZID --math-env ENV
       Capture a numbers-only report atom and admit its derived job. Off unless
       POLIS_JOBS_TOPIC_REPORT_NUMBERS=1. Requires the separate read-only setting
@@ -174,6 +175,19 @@ fn run() -> Result<(), String> {
             let out = one(&args, "out")?;
             fs::write(out, &made.wire).map_err(|e| format!("{out}: {e}"))?;
             eprintln!("{out}: {}", summary(&made.outcome, made.wire.len()));
+            Ok(())
+        }
+        "blocs-numbers-admit" => {
+            let reply = polis_topic_map::blocs_storage::command(
+                |k| std::env::var(k).ok(),
+                one(&args, "env")?,
+                one(&args, "job")?,
+                one(&args, "conversation")?
+                    .parse()
+                    .map_err(|_| "conversation must be an integer")?,
+                one(&args, "math-env")?,
+            )?;
+            println!("{reply}");
             Ok(())
         }
         "report-numbers-admit" => {

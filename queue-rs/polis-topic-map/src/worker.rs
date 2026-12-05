@@ -565,10 +565,37 @@ impl Worker {
     ) -> Result<Pass, Fail> {
         let deadline = Instant::now() + self.cfg.bounds.deadline;
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
-        let numbers = crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
+        let blocs = crate::blocs_storage::read_job(&mut reader, &self.cfg.env, job)
             .map_err(Fail::Transient)?;
+        let numbers = if blocs.is_none() {
+            crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
+                .map_err(Fail::Transient)?
+        } else {
+            None
+        };
         let (source_job, conversation, family, wire, outcome, parts) =
-            if let Some((zid, inputs)) = numbers {
+            if let Some((zid, inputs)) = blocs {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::blocs_storage::select(&inputs, zid, job).map_err(|e| {
+                    Fail::Permanent(if e == "blocs_compute_unavailable" {
+                        "blocs_compute_unavailable"
+                    } else {
+                        "blocs_numbers_invalid"
+                    })
+                })?;
+                (
+                    inputs.report.run.job_id,
+                    zid.to_string(),
+                    crate::blocs_storage::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else if let Some((zid, inputs)) = numbers {
                 drop(reader);
                 #[cfg(feature = "db-tests")]
                 if let Some(before) = self.before_calculation.take() {

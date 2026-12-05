@@ -111,6 +111,17 @@ impl Db {
         run: &support::Run,
         map: bool,
     ) -> (RunIdentity, Option<String>) {
+        self.writer_run_with_embeddings(scope, config, run, map, &[])
+    }
+
+    fn writer_run_with_embeddings(
+        &self,
+        scope: &str,
+        config: Value,
+        run: &support::Run,
+        map: bool,
+        embeddings: &[(i32, String)],
+    ) -> (RunIdentity, Option<String>) {
         let (job, run_id, owner, attempt) = (
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -177,6 +188,24 @@ impl Db {
                 hex(&Sha256::digest(wire.as_bytes())),
                 "{family}"
             );
+        }
+        for (tid, text) in embeddings {
+            ex.query_one("SELECT pd_embedding_put($1,$2,$3,$4,$5,$6,ARRAY[$7::integer],ARRAY[sha256(convert_to($8,'UTF8'))],array_fill(0.5::real,ARRAY[1,384]))",
+                &[&ENV,&job,&owner,&attempt,&epoch,&support::models()["embed"].as_str().unwrap(),tid,text]).unwrap();
+        }
+        if !embeddings.is_empty() {
+            ex.query_one(
+                "SELECT pd_embedding_close($1,$2,$3,$4,$5,$6)",
+                &[
+                    &ENV,
+                    &job,
+                    &owner,
+                    &attempt,
+                    &epoch,
+                    &support::models()["embed"].as_str().unwrap(),
+                ],
+            )
+            .unwrap();
         }
         let seal: Value = ex
             .query_one(
@@ -252,10 +281,13 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
+            // DROP DATABASE must be its own statement, outside an implicit
+            // transaction created by a multi-statement simple query.
             let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE); DROP ROLE IF EXISTS {}",
-                self.name, self.login
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.name
             ));
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.login));
         }
     }
 }
@@ -3888,5 +3920,390 @@ mod report_numbers_job {
             .unwrap();
         vote(&mut admin, 0, ids[0], VoteChoice::Agree, 300, false);
         assert!(job::capture(&mut admin, 1424, "report-test", run, topics).is_err());
+    }
+}
+
+mod blocs_numbers_job {
+    use super::*;
+    use polis_topic_map::{blocs_storage as job, report_numbers as report};
+    use report::votes::{StorageConvention, VoteChoice};
+
+    #[test]
+    fn blocs_capture_embeddings_private_atom_retry_and_reversal() {
+        let db = Db::new();
+        let mut admin = db.admin();
+        let mut guard = db.executor();
+        assert!(report::try_capture_lock(&mut guard).unwrap());
+        assert!(!report::try_capture_lock(&mut db.executor()).unwrap());
+        guard
+            .batch_execute("SELECT pg_advisory_unlock_all()")
+            .unwrap();
+        drop(guard);
+        assert!(report::try_capture_lock(&mut db.executor()).unwrap());
+        let fixture = support::run("biodiversity", 1424, Some(3));
+        let ids: Vec<i32> = fixture
+            .assignments
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["comment_id"]["N"].as_str().unwrap().parse().unwrap()
+            })
+            .collect();
+        let embedded: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, format!("Generated statement {id}")))
+            .collect();
+        let (run, _) = db.writer_run_with_embeddings(
+            "delphi",
+            json!({"selection":"participant-visible-v1"}),
+            &fixture,
+            true,
+            &embedded,
+        );
+        let (source, embeddings) = job::source(&mut db.executor(), ENV, &run.job_id, 1424).unwrap();
+        assert_eq!(embeddings.len(), 3);
+        assert_eq!(source.selection, Some("participant-visible-v1".into()));
+        assert!(job::source(&mut db.executor(), "another", &run.job_id, 1424).is_err());
+        assert!(job::source(&mut db.executor(), ENV, &run.job_id, 1425).is_err());
+        admin.batch_execute("INSERT INTO users(uid,hname) VALUES(2,'generated second voter'); INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1),(1424,1,2); UPDATE conversations SET strict_moderation=true WHERE zid=1424").unwrap();
+        for (id, text) in &embedded {
+            admin.execute("INSERT INTO comments(zid,tid,pid,uid,txt,mod,active,velocity) VALUES(1424,$1,0,1,$2,1,true,1)",&[id,text]).unwrap();
+        }
+        admin
+            .execute(
+                "UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1",
+                &[&ids[2]],
+            )
+            .unwrap();
+        let main = json!({"base-clusters":{"id":[5]},"group-clusters":[{"id":3,"members":[5]}],"repness":{"3":[]}});
+        admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'test',7,$1,100)",&[&main]).unwrap();
+        admin
+            .execute(
+                "INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'test',7,$1)",
+                &[&json!({"bidToPid":[[0]]})],
+            )
+            .unwrap();
+        let vote = |db: &mut Client, pid: i32, tid: i32, choice: VoteChoice, at: i64| {
+            let value = i16::try_from(StorageConvention::CURRENT.encode(choice)).unwrap();
+            db.execute("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES(1424,$1,$2,$3,$4,false)",&[&pid,&tid,&value,&at]).unwrap();
+        };
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 10);
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 20);
+        vote(&mut admin, 1, ids[0], VoteChoice::Pass, 20);
+        vote(&mut admin, 0, ids[2], VoteChoice::Agree, 20);
+        let mut reader = db.admin();
+        reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let (topic_run, topics) =
+            report::topics_from_map(&source.map, &run.job_id, source.selection.clone()).unwrap();
+        let sparse = report::capture_sparse_after_snapshot(
+            &mut reader,
+            1424,
+            "test",
+            topic_run,
+            topics,
+            || {
+                vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 25);
+                admin
+                    .execute(
+                        "UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1",
+                        &[&ids[1]],
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+        let captured = job::assemble(sparse, source.clone(), embeddings.clone()).unwrap();
+        admin
+            .execute(
+                "UPDATE comments SET mod=1 WHERE zid=1424 AND tid=$1",
+                &[&ids[1]],
+            )
+            .unwrap();
+        drop(reader);
+        assert_eq!(captured.embeddings.len(), 2);
+        assert_eq!(captured.votes.len(), 2);
+        assert_eq!(captured.votes[0].choice, VoteChoice::Agree);
+        assert_eq!(captured.votes[1].choice, VoteChoice::Pass);
+        assert_eq!(captured.membership.get(&0), Some(&0));
+        assert!(!captured.membership.contains_key(&1));
+        assert_eq!(captured.report.freshness.as_ref().unwrap().vote_count, 4);
+        let numerical = job::computation_capture(&captured).unwrap();
+        assert_eq!(numerical.people.len(), 2);
+        assert_eq!(numerical.people[0].group, Some(3));
+        assert_eq!(numerical.people[1].group, None);
+        assert_eq!(numerical.statements.len(), 2);
+        assert_eq!(
+            numerical.votes[0].storage_value,
+            StorageConvention::CURRENT.encode(VoteChoice::Agree)
+        );
+        assert_eq!(
+            numerical.votes[1].storage_value,
+            StorageConvention::CURRENT.encode(VoteChoice::Pass)
+        );
+        assert_eq!(numerical.source.math_tick, 7);
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        assert_eq!(numerical.source.input_sha256, spec["atom"]["sha256"]);
+        let reply = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        let id = reply["job_id"].as_str().unwrap();
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..2)
+                .map(|_| {
+                    let spec = &spec;
+                    let mut client = db.executor();
+                    scope.spawn(move || {
+                        job::admit(&mut client, true, spec, &job::code_digest()).unwrap()
+                    })
+                })
+                .collect();
+            for call in calls {
+                assert_eq!(call.join().unwrap()["job_id"], id);
+            }
+        });
+        let mut later = captured.clone();
+        later.report.read_at_ms += 1;
+        let next = job::specification(ENV, 1424, &later).unwrap();
+        assert_ne!(next["key"], spec["key"]);
+        assert_eq!(
+            job::admit(&mut db.executor(), true, &next, &job::code_digest()).unwrap()["outcome"],
+            "refused"
+        );
+        let mut sql_spec = spec.clone();
+        let wire = sql_spec["atom"]
+            .as_object_mut()
+            .unwrap()
+            .remove("wire")
+            .unwrap();
+        for bad_spec in [
+            {
+                let mut v = sql_spec.clone();
+                v["atom"]["sha256"] = json!("0".repeat(64));
+                v
+            },
+            {
+                let mut v = sql_spec.clone();
+                v["version"] = json!(2);
+                v
+            },
+            {
+                let mut v = sql_spec.clone();
+                v["env"] = json!("other");
+                v
+            },
+            {
+                let mut v = sql_spec.clone();
+                v["source"]["job_id"] = json!(Uuid::new_v4().to_string());
+                v
+            },
+        ] {
+            assert!(
+                db.executor()
+                    .query_one(
+                        "SELECT pd_blocs_admit($1,$2,$3::text::uuid,1424,$4::text::jsonb,$5,$6)",
+                        &[
+                            &ENV,
+                            &spec["key"].as_str().unwrap(),
+                            &run.job_id,
+                            &bad_spec.to_string(),
+                            &wire.as_str().unwrap(),
+                            &job::code_digest()
+                        ]
+                    )
+                    .is_err()
+            );
+        }
+
+        let repeat = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(repeat["job_id"], id);
+        assert_eq!(repeat["outcome"], "existing");
+        let metadata: Value = db
+            .executor()
+            .query_one("SELECT pd_blocs_metadata($1,$2::text::uuid)", &[&ENV, &id])
+            .unwrap()
+            .get(0);
+        assert_eq!(metadata["sha256"], spec["atom"]["sha256"]);
+        assert_eq!(metadata["freshness"]["vote_count"], 4);
+        assert!(!metadata.to_string().contains("person"));
+        assert!(!metadata.to_string().contains("embedding"));
+        let mut denied = db.admin();
+        denied
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        assert!(
+            denied
+                .query_one("SELECT pd_blocs_atom($1,$2::text::uuid)", &[&ENV, &id])
+                .is_err()
+        );
+        drop(denied);
+        assert!(
+            admin
+                .batch_execute(include_str!(
+                    "../../../server/postgres/migrations/down/000058_remove_blocs_inputs.sql"
+                ))
+                .is_err()
+        );
+        admin.batch_execute("ROLLBACK; RESET ROLE").unwrap();
+        assert!(
+            admin
+                .execute("DELETE FROM math_job_inputs WHERE env=$1", &[&ENV])
+                .is_err()
+        );
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 30);
+        admin
+            .execute(
+                "UPDATE comments SET txt='Later words' WHERE zid=1424 AND tid=$1",
+                &[&ids[0]],
+            )
+            .unwrap();
+        let (_, replayed) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
+        assert_eq!(
+            replayed, captured,
+            "a new connection reconstructs everything from PostgreSQL"
+        );
+        assert_eq!(
+            job::select(&replayed, 1424, id).unwrap_err(),
+            "blocs_compute_unavailable"
+        );
+        assert_eq!(
+            job::capture(
+                &mut db.admin(),
+                1424,
+                "test",
+                source.clone(),
+                embeddings.clone()
+            )
+            .unwrap_err(),
+            "blocs_embedding_text_mismatch"
+        );
+        admin
+            .execute(
+                "UPDATE comments SET txt=$2 WHERE zid=1424 AND tid=$1",
+                &[&ids[0], &embedded[0].1],
+            )
+            .unwrap();
+        admin
+            .batch_execute("UPDATE math_bidtopid SET math_tick=8 WHERE zid=1424")
+            .unwrap();
+        assert!(
+            job::capture(
+                &mut db.admin(),
+                1424,
+                "test",
+                source.clone(),
+                embeddings.clone()
+            )
+            .is_err()
+        );
+        admin
+            .batch_execute("UPDATE math_bidtopid SET math_tick=7 WHERE zid=1424")
+            .unwrap();
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 30);
+        assert!(job::capture(&mut db.admin(), 1424, "test", source, embeddings).is_err());
+        // Both admission paths share the active-generation quota.
+        let report_spec = report::specification(ENV, 1424, &captured.report).unwrap();
+        assert_eq!(
+            report::admit(
+                &mut db.executor(),
+                true,
+                &report_spec,
+                &report::code_digest()
+            )
+            .unwrap()["outcome"],
+            "refused"
+        );
+        // A synthetic compute document exercises this family's real fenced
+        // writer and seal. It is test data, never the unavailable calculator's
+        // output. Retrying a lost finalization reply publishes only once.
+        let owner = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let job_uuid = Uuid::parse_str(id).unwrap();
+        let mut writer = db.executor();
+        let claim: Value = writer
+            .query_one(
+                "SELECT pq_claim($1,1::smallint,$2,$3,60,'derived')",
+                &[&ENV, &owner, &attempt],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(claim["job_id"], id, "{claim}");
+        let epoch: i64 = claim["lease_epoch"].as_str().unwrap().parse().unwrap();
+        let wire = job::encode_document(
+            &json!({"schema":"polis-blocs/1","sets":[],"test":true}),
+            1424,
+            id,
+        )
+        .unwrap();
+        assert!(
+            writer
+                .query_one(
+                    "SELECT pd_result_put_family($1,$2,$3,$4,$5,$6,$7)",
+                    &[
+                        &ENV,
+                        &job_uuid,
+                        &Uuid::new_v4(),
+                        &attempt,
+                        &epoch,
+                        &job::FAMILY,
+                        &wire
+                    ]
+                )
+                .is_err()
+        );
+        let put: Value = writer
+            .query_one(
+                "SELECT pd_result_put_family($1,$2,$3,$4,$5,$6,$7)",
+                &[
+                    &ENV,
+                    &job_uuid,
+                    &owner,
+                    &attempt,
+                    &epoch,
+                    &job::FAMILY,
+                    &wire,
+                ],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(put["sha256"], hex(&Sha256::digest(wire.as_bytes())));
+        let sealed: Value = writer
+            .query_one(
+                "SELECT pd_result_seal($1,$2,$3,$4,$5)",
+                &[&ENV, &job_uuid, &owner, &attempt, &epoch],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(sealed["families"], json!([job::FAMILY]));
+        drop(writer);
+        let (_, restarted) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
+        assert_eq!(
+            restarted, captured,
+            "replay survives a disconnect after seal"
+        );
+        let manifest=json!({"schema":"polis-jobs.output-manifest/2","job_id":id,"attempt_id":attempt.to_string(),
+            "stage":"delphi_derived","phase":"run","outcome":"succeeded","inputs":{},"outputs":[],
+            "models":{"embed":null,"topic":null,"narrative":null},"cost":{},"results":sealed}).to_string();
+        admin.execute("INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line) VALUES($1,$2,0,'manifest',$3)",&[&ENV,&attempt,&manifest]).unwrap();
+        for expected in ["succeeded", "already_succeeded"] {
+            let done: Value = db
+                .executor()
+                .query_one(
+                    "SELECT pq_finalize($1,$2,$3,$4,$5,'file:///generated/blocs-manifest.json',$6)",
+                    &[
+                        &ENV,
+                        &job_uuid,
+                        &owner,
+                        &attempt,
+                        &epoch,
+                        &hex(&Sha256::digest(manifest.as_bytes())),
+                    ],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(done["outcome"], expected);
+        }
+        assert_eq!(admin.query_one("SELECT codec_wire FROM delphi_result_families WHERE env=$1 AND batch_id=$2 AND family=$3",&[&ENV,&attempt,&job::FAMILY]).unwrap().get::<_,String>(0),wire);
     }
 }

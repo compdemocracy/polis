@@ -365,3 +365,7 @@ pub fn build(
         provenance: None,
     })
 }
+
+#[path = "blocs_compute.rs"]
+pub mod blocs_numbers;
+pub mod blocs_storage;

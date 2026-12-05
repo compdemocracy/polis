@@ -125,3 +125,8 @@ The deployment login needs role administration when creating the new role.
 An unrelated existing `polis_topic_report_reader` is refused for review.
 Manual downs run in reverse order and preserve stored reports and input bytes;
 a rollback to the previous application may leave all three additive changes.
+
+The selected release also includes additive migration 000058 for the blocs
+result family and scoped immutable input storage. It creates no table or login
+and enables no job. See the production lock and guarded reversal description
+in [migrations.md](migrations.md#blocs-snapshot-storage).

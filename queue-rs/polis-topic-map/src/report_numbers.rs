@@ -161,8 +161,8 @@ pub fn admit(
                      THEN 'This conversation already captured a report within the last hour.'
                  END
                  FROM public.delphi_result_jobs
-                 WHERE job_config#>>'{derived,operation}'=$2",
-                &[&zid.to_string(), &OPERATION],
+                 WHERE job_config#>>'{derived,operation}' IN ('topic_report_numbers','blocs_numbers')",
+                &[&zid.to_string()],
             ).map_err(bad)?.try_get(0).map_err(bad)?;
             if let Some(reason) = reason {
                 return Ok(json!({"outcome":"refused", "reason":reason}));
@@ -380,7 +380,7 @@ pub fn capture(
     run: Run,
     topics: Vec<TopicInput>,
 ) -> Result<Inputs, String> {
-    capture_inner(client, zid, math_env, run, topics, || {})
+    capture_inner(client, zid, math_env, run, topics, false, || {}).map(|c| c.inputs)
 }
 
 /// Test interleaving after the snapshot is fixed and before votes are read.
@@ -393,17 +393,51 @@ pub fn capture_after_snapshot(
     topics: Vec<TopicInput>,
     after_snapshot: impl FnOnce(),
 ) -> Result<Inputs, String> {
-    capture_inner(client, zid, math_env, run, topics, after_snapshot)
+    capture_inner(client, zid, math_env, run, topics, false, after_snapshot).map(|c| c.inputs)
 }
 
-fn capture_inner(
+/// Extra private snapshot material used by analyses that need joint votes.
+/// The report path neither retains nor serializes these rows.
+pub struct SparseCapture {
+    pub inputs: Inputs,
+    pub voters: BTreeSet<i32>,
+    pub votes: BTreeMap<(i32, i32), VoteChoice>,
+    pub membership: BTreeMap<i32, usize>,
+    pub math_geometry: Value,
+}
+
+pub fn capture_sparse(
+    client: &mut Client,
+    zid: i32,
+    math_env: &str,
+    run: Run,
+    topics: Vec<TopicInput>,
+) -> Result<SparseCapture, String> {
+    capture_inner(client, zid, math_env, run, topics, true, || {})
+}
+
+#[cfg(feature = "db-tests")]
+pub fn capture_sparse_after_snapshot(
     client: &mut Client,
     zid: i32,
     math_env: &str,
     run: Run,
     topics: Vec<TopicInput>,
     after_snapshot: impl FnOnce(),
-) -> Result<Inputs, String> {
+) -> Result<SparseCapture, String> {
+    capture_inner(client, zid, math_env, run, topics, true, after_snapshot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_inner(
+    client: &mut Client,
+    zid: i32,
+    math_env: &str,
+    run: Run,
+    topics: Vec<TopicInput>,
+    sparse: bool,
+    after_snapshot: impl FnOnce(),
+) -> Result<SparseCapture, String> {
     client.set_deadline(Some(Instant::now() + LIMIT));
     client.set_io_timeout(Some(Duration::from_secs(2)));
     let mut tx = client
@@ -562,7 +596,21 @@ fn capture_inner(
         topics,
     };
     tx.commit().map_err(bad)?;
-    Ok(inputs)
+    let visible: BTreeSet<_> = inputs.comments.iter().map(|c| c.id).collect();
+    let votes = if sparse {
+        seen.into_iter()
+            .filter(|((_, tid), _)| visible.contains(tid))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    Ok(SparseCapture {
+        inputs,
+        voters: if sparse { voters } else { BTreeSet::new() },
+        votes,
+        membership: if sparse { membership } else { BTreeMap::new() },
+        math_geometry: if sparse { main } else { Value::Null },
+    })
 }
 
 /// Read a source's stored map through the queue reader, with its digest and
@@ -573,6 +621,16 @@ pub fn source(
     job: &str,
     zid: i32,
 ) -> Result<(Run, Vec<TopicInput>), String> {
+    let (plan, map) = source_map(client, env, job, zid)?;
+    topics_from_map(&map, job, plan.run.selection)
+}
+
+pub fn source_map(
+    client: &mut Client,
+    env: &str,
+    job: &str,
+    zid: i32,
+) -> Result<(from_run::Plan, Value), String> {
     client.set_deadline(Some(Instant::now() + LIMIT));
     client.set_io_timeout(Some(Duration::from_secs(2)));
     client
@@ -587,7 +645,7 @@ pub fn source(
     if plan.run.conversation_id != i64::from(zid) {
         return Err("report_source_conversation".into());
     }
-    let f = plan.stored.ok_or("report_source_map_missing")?;
+    let f = plan.stored.as_ref().ok_or("report_source_map_missing")?;
     let value: Option<Value> = client
         .query_one(
             "WITH source AS MATERIALIZED (SELECT pd_result_artifact_wire($1,$2::text::uuid,$3) AS w) SELECT CASE WHEN octet_length(w::text)<=8388608 THEN w END FROM source",
@@ -620,12 +678,9 @@ pub fn source(
     if row["conversation_id"]["S"] != conversation.as_str() || row["job_id"]["S"] != job {
         return Err("report_map_binding".into());
     }
-    topics_from_map(
-        &serde_json::from_str::<Value>(row["body"]["S"].as_str().ok_or("report_map_body")?)
-            .map_err(bad)?,
-        job,
-        plan.run.selection,
-    )
+    let map = serde_json::from_str::<Value>(row["body"]["S"].as_str().ok_or("report_map_body")?)
+        .map_err(bad)?;
+    Ok((plan, map))
 }
 
 pub fn topics_from_map(
@@ -682,6 +737,20 @@ pub fn topics_from_map(
     ))
 }
 
+/// Serialize launch captures across both report operations. The session owns
+/// only this analysis lock; it uses no participation connection or row lock.
+/// Drop the client immediately after capture, before any pure computation.
+pub fn try_capture_lock(client: &mut Client) -> Result<bool, String> {
+    client
+        .query_one(
+            "SELECT pg_try_advisory_lock(hashtextextended('[\"pd:report:capture\"]',0))",
+            &[],
+        )
+        .map_err(bad)?
+        .try_get(0)
+        .map_err(bad)
+}
+
 /// Command is inert before reading settings or opening either connection unless
 /// its switch is exactly 1. The read login is never the queue login fallback.
 pub fn command(
@@ -706,11 +775,15 @@ pub fn command(
         "POLIS_JOBS_PASSWORD_FILE" => get("POLIS_TOPIC_REPORT_READ_PASSWORD_FILE"),
         _ => get(k),
     })?;
-    let (run, topics) = {
+    let (run, topics, capture_guard) = {
         let mut db = queue
             .connect_bounded(Instant::now() + LIMIT, Duration::from_secs(2))
             .map_err(bad)?;
-        source(&mut db, env, job, zid)?
+        if !try_capture_lock(&mut db)? {
+            return Ok(json!({"outcome":"refused","reason":"A report capture is already active."}));
+        }
+        let (run, topics) = source(&mut db, env, job, zid)?;
+        (run, topics, db)
     };
     let inputs = {
         let mut db = reader
@@ -718,6 +791,7 @@ pub fn command(
             .map_err(bad)?;
         capture(&mut db, zid, math_env, run, topics)?
     };
+    drop(capture_guard);
     let spec = specification(env, zid, &inputs)?;
     let code = code_digest();
     let mut db = queue
