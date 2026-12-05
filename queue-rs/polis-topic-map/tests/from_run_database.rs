@@ -256,6 +256,7 @@ impl Drop for Db {
                 "DROP DATABASE IF EXISTS {} WITH (FORCE); DROP ROLE IF EXISTS {}",
                 self.name, self.login
             ));
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}_visible", self.login));
         }
     }
 }
@@ -929,7 +930,7 @@ mod derived_worker {
 
     /// A worker as a fresh process on any box would start it: it has no
     /// directory, journal or box identity, only the queue login.
-    fn worker(db: &Db) -> Worker {
+    pub(super) fn worker(db: &Db) -> Worker {
         let (url, login) = (url_for(&db.name, &db.login), db.login.clone());
         let get = move |k: &str| match k {
             "QUEUE_DATABASE_URL" => Some(url.clone()),
@@ -1130,7 +1131,7 @@ mod derived_worker {
     }
 
     /// Expire a job's lease now, by moving the lease's end into the past.
-    fn expire(db: &Db, job: &str) {
+    pub(super) fn expire(db: &Db, job: &str) {
         db.admin()
             .execute(
                 "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second'
@@ -3344,6 +3345,506 @@ mod report_numbers_job {
 
     fn admit(db: &Db, spec: &Value) -> Value {
         job::admit(&mut db.executor(), true, spec, &"b".repeat(40)).unwrap()
+    }
+
+    impl Db {
+        fn seed_text_visibility(&self, report: &job::contract::Report) {
+            let mut admin = self.admin();
+            admin
+                .batch_execute(&format!(
+                    "CREATE ROLE {}_visible LOGIN; GRANT polis_topic_report_reader TO {}_visible;
+                 INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)",
+                    self.login, self.login,
+                ))
+                .unwrap();
+            // Fixture ids belong to the saved report; the normal insert
+            // trigger allocates new consecutive ids instead.
+            let mut tx = admin.transaction().unwrap();
+            tx.batch_execute("SET LOCAL session_replication_role=replica")
+                .unwrap();
+            for comment in &report.comments {
+                tx.execute(
+                    "INSERT INTO comments(zid,tid,uid,pid,txt,mod) VALUES(1424,$1,1,0,$2,1)",
+                    &[&comment.id, &comment.text],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        fn visibility(&self) -> Client {
+            Client::connect(
+                &url_for(&self.name, &format!("{}_visible", self.login)),
+                NoTls,
+            )
+            .unwrap()
+        }
+        fn text_connector(
+            &self,
+        ) -> std::sync::Arc<polis_queue_adapter::jobs::transport::Connector> {
+            std::sync::Arc::new(
+                polis_topic_map::report_text::visibility_connector(&|k| match k {
+                    "POLIS_TOPIC_REPORT_READ_DATABASE_URL" => {
+                        Some(url_for(&self.name, &format!("{}_visible", self.login)))
+                    }
+                    "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+                    _ => None,
+                })
+                .unwrap(),
+            )
+        }
+    }
+
+    fn text_settings(cap: u64) -> polis_topic_map::report_text::Settings {
+        use polis_topic_map::report_text as text;
+        text::Settings::load(|k| match k {
+            text::SWITCH => Some("1".into()),
+            text::KEY => Some("fake-test-key".into()),
+            text::CAP => Some(cap.to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    struct TextProvider {
+        reply: String,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        observer: Client,
+        login: String,
+    }
+    impl polis_topic_map::report_text::Provider for TextProvider {
+        fn call(
+            &mut self,
+            _: &str,
+            _: &polis_topic_map::report_text::Settings,
+        ) -> polis_topic_names::client::Call {
+            use polis_topic_names::client::{Call, Ended, Sent};
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A model can wait indefinitely without retaining either the input
+            // reader or the claim/publication connection. Heartbeats release
+            // their short-lived connection after each renewal.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let sessions: i64 = self
+                    .observer
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename=$1 OR usename=$1 || '_visible'",
+                        &[&self.login],
+                    )
+                    .unwrap()
+                    .get(0);
+                if sessions == 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "worker holds a connection during model call"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Call { ended:Ended::Answered(serde_json::to_vec(&json!({"stop_reason":"end_turn","content":[{"type":"text","text":self.reply}],"usage":{"input_tokens":100,"output_tokens":100}})).unwrap()), sent:Sent::Once, attempts:1, http_status:Some(200) }
+        }
+    }
+
+    #[test]
+    fn report_text_budget_publication_and_crash_do_not_repeat_a_paid_call() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let numbers = admit(&db, &spec)["job_id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            super::derived_worker::worker(&db).pass().unwrap(),
+            worker::Pass::Stored { .. }
+        ));
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        let topic = report.topics.iter().find(|t| t.chosen.statement).unwrap();
+        let task = text::Task::Statement(topic.id.clone());
+        let narrative = text::Task::Narrative(topic.id.clone());
+        let reserved = text::reservation(&text::request(&report, &task).unwrap())
+            + text::reservation(&text::request(&report, &narrative).unwrap());
+        let settings = text_settings(reserved);
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["reason"],
+            "report_text_narrative_required"
+        );
+        let admitted = text::admit(
+            &mut db.executor(),
+            &mut db.visibility(),
+            &settings,
+            ENV,
+            &numbers,
+            1424,
+            &narrative,
+        )
+        .unwrap();
+        assert_eq!(admitted["outcome"], "enqueued");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = || {
+            TextProvider {reply:json!({"sentences":[{"clauses":[{"text":"We support this proposal.","citations":[topic.offered(&report.rule)[0]]}]}]}).to_string(),calls:calls.clone(),observer:db.admin(),login:db.login.clone()}
+        };
+        let sentence = json!({"clauses":[{"text":"Participants discuss the proposal.","citations":[topic.comments[0]]}]});
+        let mut provider = fake();
+        provider.reply =
+            json!({"lead":sentence,"paragraphs":[{"title":"Proposal","sentences":[sentence]}]})
+                .to_string();
+        let mut worker = super::derived_worker::worker(&db);
+        worker.text_settings = Some(text_settings(reserved));
+        worker.text_visibility = Some(db.text_connector());
+        worker.text_provider = Box::new(provider);
+        assert!(matches!(
+            worker.pass().unwrap(),
+            worker::Pass::Stored { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let reply = text::admit(
+            &mut db.executor(),
+            &mut db.visibility(),
+            &settings,
+            ENV,
+            &numbers,
+            1424,
+            &task,
+        )
+        .unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        assert_eq!(
+            reply["derived"]["source"]["job_id"], admitted["job_id"],
+            "statement follows its narrative in the graph"
+        );
+        assert_eq!(reply["derived"]["numbers_job_id"], numbers);
+        let job = reply["job_id"].as_str().unwrap();
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["job_id"],
+            job
+        );
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &text::Task::Groups
+            )
+            .unwrap()["reason"],
+            "report_text_cap"
+        );
+        worker.text_provider = Box::new(fake());
+        assert!(matches!(
+            worker.pass_until(Some(worker::CrashAt::AfterPut)).unwrap(),
+            worker::Pass::Crashed { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(worker);
+        super::derived_worker::expire(&db, job);
+        let mut restarted = super::derived_worker::worker(&db);
+        restarted.reap().unwrap();
+        db.admin().execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE job_id=$1::text::uuid", &[&job]).unwrap();
+        restarted.text_settings = Some(text_settings(reserved));
+        restarted.text_visibility = Some(db.text_connector());
+        restarted.text_provider = Box::new(fake());
+        assert!(matches!(
+            restarted.pass().unwrap(),
+            worker::Pass::Failed { .. }
+        ));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a crash cannot spend again"
+        );
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &text::Task::Groups
+            )
+            .unwrap()["reason"],
+            "report_text_cap",
+            "failed reservations remain spent"
+        );
+        let text_job = admitted["job_id"].as_str().unwrap();
+        let record: Value = db.call(
+            "SELECT pd_run_record($1,$2::text::uuid)",
+            &[&ENV, &text_job],
+        );
+        assert_eq!(record["state"], "succeeded");
+        assert_eq!(
+            record["config_effective"]["derived"]["numbers_sha256"],
+            report.numbers_sha256().unwrap()
+        );
+    }
+
+    const HIDE_EVIDENCE: &[&str] = &[
+        "UPDATE comments SET mod=-1 WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET active=false WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET velocity=0 WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET velocity=-1 WHERE zid=1424 AND tid=$1",
+        "DELETE FROM comments WHERE zid=1424 AND tid=$1",
+        "WITH changed AS (UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1) UPDATE conversations SET strict_moderation=true WHERE zid=1424",
+    ];
+
+    #[test]
+    fn report_text_refuses_hidden_evidence_before_admission_without_reserving_or_calling() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for &sql in HIDE_EVIDENCE {
+            let db = Db::new();
+            let numbers = admit(&db, &admission_spec(&db))["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            super::derived_worker::worker(&db).pass().unwrap();
+            let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+            db.seed_text_visibility(&report);
+            db.admin()
+                .execute(sql, &[&report.groups_offered()[0]])
+                .unwrap();
+            let topic = report.topics.iter().find(|t| t.chosen.statement).unwrap();
+            for task in [
+                text::Task::Groups,
+                text::Task::Narrative(topic.id.clone()),
+                text::Task::Statement(topic.id.clone()),
+            ] {
+                assert_eq!(
+                    text::admit(
+                        &mut db.executor(),
+                        &mut db.visibility(),
+                        &text_settings(50_000_000),
+                        ENV,
+                        &numbers,
+                        1424,
+                        &task
+                    )
+                    .unwrap_err(),
+                    "report_text_evidence_hidden",
+                    "{sql}"
+                );
+            }
+            let reserved: i64 = db.executor().query_one("SELECT count(*) FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1", &[&text::OPERATION]).unwrap().get(0);
+            assert_eq!(reserved, 0);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = super::derived_worker::worker(&db);
+            worker.text_settings = Some(text_settings(50_000_000));
+            worker.text_visibility = Some(db.text_connector());
+            worker.text_provider = Box::new(TextProvider {
+                reply: "{}".into(),
+                calls: calls.clone(),
+                observer: db.admin(),
+                login: db.login.clone(),
+            });
+            assert_eq!(worker.pass().unwrap(), worker::Pass::Idle);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn report_text_rechecks_visibility_after_admission_at_the_provider_boundary() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for &sql in HIDE_EVIDENCE {
+            let db = Db::new();
+            let numbers = admit(&db, &admission_spec(&db))["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            super::derived_worker::worker(&db).pass().unwrap();
+            let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+            db.seed_text_visibility(&report);
+            let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
+            let task = text::Task::Narrative(topic.id.clone());
+            let reply = text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &text_settings(50_000_000),
+                ENV,
+                &numbers,
+                1424,
+                &task,
+            )
+            .unwrap();
+            assert_eq!(reply["outcome"], "enqueued");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = super::derived_worker::worker(&db);
+            worker.text_settings = Some(text_settings(50_000_000));
+            worker.text_visibility = Some(db.text_connector());
+            worker.text_provider = Box::new(TextProvider {
+                reply: "{}".into(),
+                calls: calls.clone(),
+                observer: db.admin(),
+                login: db.login.clone(),
+            });
+            // Change visibility after the worker has rehydrated the snapshot,
+            // so an admission-only or source-read-only guard cannot pass.
+            let tid = topic.comments[0];
+            let mut admin = db.admin();
+            worker.before_calculation = Some(Box::new(move || {
+                admin.execute(sql, &[&tid]).unwrap();
+            }));
+            assert!(
+                matches!(worker.pass().unwrap(), worker::Pass::Failed { code, .. } if code == "report_text_visibility_refused"),
+                "{sql}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn report_text_visibility_read_failure_never_calls_the_provider() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let db = Db::new();
+        let numbers = admit(&db, &admission_spec(&db))["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        super::derived_worker::worker(&db).pass().unwrap();
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        // The normal queue login cannot replace the dedicated reader.
+        assert!(text::check_visibility(&mut db.executor(), 1424, &report).is_err());
+        let task = text::Task::Groups;
+        let settings = text_settings(50_000_000);
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["outcome"],
+            "enqueued"
+        );
+        let mut admin = db.admin();
+        let mut lock = admin.transaction().unwrap();
+        lock.batch_execute("LOCK TABLE comments IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap_err(),
+            "report_text_visibility_unavailable"
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut worker = super::derived_worker::worker(&db);
+        worker.text_settings = Some(settings);
+        worker.text_visibility = Some(db.text_connector());
+        worker.text_provider = Box::new(TextProvider {
+            reply: "{}".into(),
+            calls: calls.clone(),
+            observer: db.admin(),
+            login: db.login.clone(),
+        });
+        assert!(
+            matches!(worker.pass().unwrap(), worker::Pass::Failed { code, .. } if code == "report_text_visibility_refused")
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        lock.rollback().unwrap();
+    }
+
+    #[test]
+    fn simultaneous_report_text_admissions_cannot_exceed_the_cap() {
+        use polis_topic_map::report_text as text;
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let numbers = admit(&db, &spec)["job_id"].as_str().unwrap().to_owned();
+        super::derived_worker::worker(&db).pass().unwrap();
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
+        let tasks = [text::Task::Groups, text::Task::Narrative(topic.id.clone())];
+        let cap = tasks
+            .iter()
+            .map(|task| text::reservation(&text::request(&report, task).unwrap()))
+            .max()
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|task| {
+                let mut client = db.executor();
+                let mut visibility = db.visibility();
+                let numbers = numbers.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    text::admit(
+                        &mut client,
+                        &mut visibility,
+                        &text_settings(cap),
+                        ENV,
+                        &numbers,
+                        1424,
+                        &task,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        let answers: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|a| a["outcome"] == "enqueued")
+                .count(),
+            1,
+            "{answers:?}"
+        );
+        assert_eq!(
+            answers.iter().filter(|a| a["outcome"] == "refused").count(),
+            1,
+            "{answers:?}"
+        );
+        let sum:i64=db.executor().query_one("SELECT sum((job_config#>>'{derived,reserved_micro_usd}')::bigint)::bigint FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1",&[&text::OPERATION]).unwrap().get(0);
+        assert!(sum as u64 <= cap);
     }
 
     #[test]

@@ -110,7 +110,7 @@ fn what_the_jobs_stored_comes_together_as_the_document() {
 }
 
 #[test]
-fn a_comment_not_shown_now_takes_its_sentences_with_it() {
+fn a_comment_not_shown_now_takes_all_generated_prose_with_it() {
     let report = report();
     let all: Vec<i32> = report.comments.iter().map(|c| c.id).collect();
     let form = |shown: Vec<i32>| {
@@ -125,7 +125,14 @@ fn a_comment_not_shown_now_takes_its_sentences_with_it() {
     assert_eq!(response_report(&whole.plain), report);
     let without = form(all.iter().copied().filter(|id| *id != 2).collect());
     let reader: Report = serde_json::from_str(READER).unwrap();
-    assert_eq!(response_report(&without.plain), reader);
+    assert_eq!(response_report(&without.plain), reader.without_texts());
+    for hidden in &all {
+        let response =
+            response_report(&form(all.iter().copied().filter(|id| id != hidden).collect()).plain);
+        assert_eq!(response, response.without_texts());
+        assert_eq!(response.held_back, 1);
+        assert_eq!(response.comments.len(), report.comments.len() - 1);
+    }
     assert_ne!(whole.tag, without.tag);
     // Nothing shown is nothing read, never everything.
     let none: Report = response_report(&form(vec![]).plain);
@@ -249,7 +256,9 @@ async fn dated_versions_have_separate_cached_forms_and_live_moderation() {
     let moderated = state.form(dated, place.clone()).await.unwrap();
     assert_eq!(
         response_report(&moderated.body.as_ref().unwrap().plain),
-        serde_json::from_str::<Report>(READER).unwrap()
+        serde_json::from_str::<Report>(READER)
+            .unwrap()
+            .without_texts()
     );
     let mut missing = read_of(stored, &all);
     missing.version = Some("0".repeat(64));
@@ -1067,7 +1076,7 @@ mod database {
             };
             assert_eq!(run(gone.clone()).await.unwrap(), 1);
             let out = ask(&app, TARGET, &[("if-none-match", &tag)]).await;
-            assert_eq!(served(&out), reader, "{gone}");
+            assert_eq!(served(&out), reader.without_texts(), "{gone}");
             assert_eq!(run(back).await.unwrap(), 1);
             let out = ask(&app, TARGET, &[("if-none-match", &tag)]).await;
             assert_eq!(out.status, 304, "{gone}");
@@ -1090,7 +1099,10 @@ mod database {
         })
         .await
         .unwrap();
-        assert_eq!(served(&ask(&app, TARGET, &[]).await), reader);
+        assert_eq!(
+            served(&ask(&app, TARGET, &[]).await),
+            reader.without_texts()
+        );
         // Two forms were made for all of that.
         assert_eq!(app.delphi_topic_report.0.made.load(Ordering::Relaxed), 2);
 
@@ -1132,7 +1144,10 @@ mod database {
         })
         .await
         .unwrap();
-        assert_eq!(served(&ask(&app, TARGET, &[]).await), reader);
+        assert_eq!(
+            served(&ask(&app, TARGET, &[]).await),
+            reader.without_texts()
+        );
         tokio::task::spawn_blocking(move || drop((app, db)))
             .await
             .unwrap();

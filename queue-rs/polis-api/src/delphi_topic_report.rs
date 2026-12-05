@@ -11,9 +11,10 @@
 //! 2. The newest complete numbers are chosen by capture time ([`choose`]),
 //!    with only their matching texts. A version query selects a saved digest.
 //!    The answer is never put together from two documents.
-//! 3. The comments participants are not shown now go out of it, with every
-//!    sentence that cites them ([`document::Report::for_reader`]). Nothing is
-//!    worked out again.
+//! 3. The comments participants are not shown now go out of it. If any captured
+//!    comment is hidden, all generated prose is suppressed: citations cannot
+//!    establish that uncited words are independent of removed evidence. Nothing
+//!    is worked out again.
 //!
 //! **Where it is stored** is [`store`]: published numbers in the result store,
 //! paired with their producing job's immutable input atom.
@@ -705,8 +706,16 @@ fn body(
     freshness: contract::Freshness,
 ) -> Result<Body, Refused> {
     let version = report.numbers_sha256().map_err(|_| Refused::Unreadable)?;
+    // Citation validation cannot prove that uncited prose or paragraph titles
+    // are independent of removed evidence. Suppress all generated prose from
+    // this capture if any of its comments is now hidden; keep its numbers.
+    let readable = if report.comments.iter().any(|c| held_back.contains(&c.id)) {
+        report.without_texts()
+    } else {
+        report.clone()
+    };
     let response = contract::ReportResponse {
-        report: report.for_reader(held_back),
+        report: readable.for_reader(held_back),
         version,
         versions,
         freshness,

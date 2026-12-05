@@ -201,3 +201,64 @@ polis-topic-map`, both clippy modes in `ci/local/polis-topic-map.sh`, and
 from_run_database` with an isolated PostgreSQL 17 cluster. The database test
 checks same-snapshot counts, permissions, migration reversal checks, admission reuse,
 and a worker restart after put.
+
+## Optional report text
+
+`report-text-admit --env ENV --job NUMBERS_JOB --conversation ZID --kind groups`
+requests a group description from a completed numbers snapshot. Use
+`--kind narrative --topic TOPIC` for a chosen topic, then
+`--kind statement --topic TOPIC` after that narrative succeeds. The graph links
+numbers to narratives and narratives to statements. Each text still names the
+exact numbers digest; none reads live votes or starts a new capture. Report
+reads, dated versions and stale badges never admit jobs or call a model.
+
+Admission and execution require `POLIS_JOBS_TOPIC_REPORT_TEXT=1`, a dedicated
+`POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY`, and a positive
+`POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD` (millionths of a dollar; `50000000` is
+$50 and the largest accepted value). All are unset by default. Set a matching
+hard limit on the key's provider workspace as well. The key is separate from
+naming's key and never falls back to the Bedrock credential chain. The request
+uses Opus 5.5 at high effort through the typed naming client's bounded,
+at-most-once HTTP transport. Its rate card reserves $4 per million input tokens
+and $20 per million output tokens; confirm that rate card before enabling.
+
+Run a single `derived-worker` with `POLIS_JOBS_DERIVED_WORKER=1`,
+`POLIS_JOBS_ENV` and its existing dedicated queue connection settings. Stop
+older map-only derived workers first: they share the derived queue. No web or
+participation database login is used. The worker releases the source and
+claim connections before the model call; heartbeats use short separate
+connections. No key or switch is added to Compose by this change.
+
+Admission and execution also require the numbers capture's separate
+`POLIS_TOPIC_REPORT_READ_DATABASE_URL` (and, for TLS,
+`POLIS_TOPIC_REPORT_READ_PASSWORD_FILE`), using the existing
+`polis_topic_report_reader` role. Before admission and immediately before a
+provider call, a bounded read checks every captured comment's current
+visibility. Missing, inactive, muted, moderated-out, or unaccepted comments
+under strict moderation refuse the job, as does an unavailable check. The read
+connection is released before provider work. The saved numbers and prompt stay
+unchanged; refusal never buys a replacement. A later report read suppresses
+all generated prose for a capture containing any now-hidden comment, including
+prose that did not cite that comment. Saved numbers remain available through
+the existing comment filter. No comment lock is held across a model call, so
+visibility is checked at the read boundary, not frozen during generation.
+
+The cap is a lifetime ceiling across all report-text jobs and environments in
+that database. Admission serializes on a report-only lock and reserves each
+call's conservative maximum in its immutable job specification: one byte per
+input token and 32,000 output tokens, including thinking. Narrative requests
+allow 32,000 output tokens, other requests 16,000. Failed, cancelled and
+uncertain jobs retain their reservations. Only the first queue attempt may
+call the provider. A crash after a paid call can leave text unavailable, but a
+retry cannot charge again. Retain those job records; deleting them would erase
+budget history. Direct SQL admission is outside this cooperative application
+boundary.
+
+Requests use only selected evidence, treat comments as untrusted data, require
+citations, preserve consensus on disagreement, and use all groups' labels.
+Narratives cite comments with at least 25 votes. Rust checks citations, group
+sides, provenance and wording constraints before publication. It cannot prove
+that arbitrary prose faithfully paraphrases a comment; review real generated
+words before enabling broad use. Thinking blocks and keys are never stored.
+Stored text is shown only with matching numbers and remains subject to the
+reader's current moderation filtering. No migration or schema change is needed.
