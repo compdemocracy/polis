@@ -17,6 +17,7 @@
 #  10. The fallback's limit: a polis-api reply cut short after its headers
 #      reaches the client truncated; Node does not take over mid-response.
 # Usage, from the repository root: queue-rs/polis-api/conformance/nginx-routing.sh
+# NGINX_WRITERS_ONLY=1 runs the existing vote/comment writer cases only.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 python3 "$root/ci/host_ports.py" env X54_NGINX_PORT X54_FILES_PORT
@@ -124,6 +125,7 @@ assert logs() == before, 'unregistered page reached Node: ' + path
 PYTHON
 }
 
+if [[ ${NGINX_WRITERS_ONLY:-0} != 1 ]]; then
 start ""
 expect /api/v3/math/pca2 node "flag off"
 [[ -z $(docker exec "$p-proxy" cat /etc/nginx/rust-api/upstreams.conf /etc/nginx/rust-api/locations.conf) ]] \
@@ -1396,6 +1398,7 @@ sleep 6
 expect /api/v3/votes node "vote reads handoff"
 expect /api/v3/votes/me node "personal reads handoff"
 echo "ok vote read routes: off/on/deduplicated, methods/body, fallback"
+fi
 
 # The vote write has its own default-off selector, postVotes. Only a POST with
 # a small body of known length reaches polis-api; GET and HEAD keep the
@@ -1652,6 +1655,9 @@ start postComments
 expect_vote "comment: polis-api absent" 200 server "POST $comment_body" POST "$comment_json" "$comment_body"
 vote_path=/api/v3/votes
 echo "ok comment write: off by default, deduplicated, body and method checks, replies pass through, marked hand-backs (not started, refused) replay the whole body, other failures and a vote's mark are not replayed; shares its path with the comment read; no reply 504, refused and absent hand back"
+if [[ ${NGINX_WRITERS_ONLY:-0} == 1 ]]; then
+  exit 0
+fi
 docker rm -f "$p-node" >/dev/null
 stub "$p-node" server 5000 200 node
 stub "$p-rust" polis-api 5100 200 rust

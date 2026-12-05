@@ -1,0 +1,12 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports: ["127.0.0.1:${WRITER_FAULT_PG_PORT:?}:5432"]
+  nginx:
+    # Keep the proxy version aligned with file-server/nginx.Dockerfile.
+    image: ${WRITER_FAULT_NGINX_IMAGE:-nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3}
+    ports: ["127.0.0.1:${WRITER_FAULT_NGINX_PORT:?}:80"]
+    volumes:
+      - ${WRITER_FAULT_ARTIFACTS:?}/nginx.conf:/etc/nginx/nginx.conf:ro
