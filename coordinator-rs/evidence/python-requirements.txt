@@ -15,7 +15,7 @@ natsort==8.4.0
 numpy==1.26.4
 packaging==26.3
 pandas==2.3.3
-pillow==12.3.0
+pillow==13.0.0
 pluggy==1.6.0
 psycopg2-binary==2.9.12
 pygments==2.21.0
