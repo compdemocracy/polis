@@ -2224,7 +2224,7 @@ mod health_tests {
                 ),
                 if reachable { 200 } else { 503 },
             );
-            assert_eq!(body.as_object().unwrap().len(), 139);
+            assert_eq!(body.as_object().unwrap().len(), 140);
             // The report topic map: its two counters, its places and its
             // readers' forms (made, at most at once, reused, kept and their
             // bytes), at zero. The deploy's validation reads none of these;
@@ -2244,6 +2244,11 @@ mod health_tests {
                 body["delphiTopicReport"],
                 json!({"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,
                     "madeOfOlder":0,"leftOut":0,"formsKept":0})
+            );
+            assert_eq!(
+                body["delphiBlocs"],
+                json!({"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,
+                    "formsKept":0})
             );
             // The featured-participants route: its two counters, and every
             // hand-back reason by name, at zero.
