@@ -133,7 +133,7 @@ with its own stored topic-map document.
 The atom is the exact `polis-topic-report.inputs/1` snapshot, kept as exact bytes in
 `math_job_inputs`, with its SHA-256 in `config_effective.derived.atom`. The
 queue inline frame carries only the digest, so it stays within its 2 KiB URI
-limit. A draft admission function stores the input and admits the job in one
+limit. The admission function stores the input and admits the job in one
 transaction. A guard keeps report input bytes immutable, including after their jobs are
 removed; future input retention must explicitly account for these snapshots. The job's key binds that atom,
 its source run, environment, conversation and operation version. Repeating
@@ -152,14 +152,15 @@ has `body` S containing the digest of those exact document bytes. Both rows have
 There are no narratives, statements or group prose. The document's
 `numbers_sha256()` remains the digest that future text jobs must name.
 
-Storage and read permissions are **drafts only**, in
-`server/postgres/drafts/topic-report-numbers/`, outside the numbered migration
-queue. Nothing here applies them on release. The family adds one catalog row;
-the atom draft adds two restricted access functions and an input immutability
-guard to existing tables; the role adds a NOLOGIN reader of the required conversation, comment, vote,
-`math_main` and `math_bidtopid` columns. No login, membership or credentials are
-created. Their separate down files are tested, including refusal to remove a
-family that immutable results still use.
+Storage and read permissions ship in release migrations 000055–000057.
+The family adds one catalog row; the input migration adds two restricted access
+functions and an immutability trigger on existing tables; the role grants read
+access to the required conversation, comment, vote, `math_main` and
+`math_bidtopid` columns. The role is NOLOGIN; no login, membership or credentials
+are provisioned. The job remains off. Their separate manual down files refuse
+to remove inputs or a family still needed by stored jobs or results. The reader
+down refuses unexpected dependencies, including grants in another database.
+See [migration locking and reversal](../../docs/migrations.md#topic-report-storage).
 
 Admission requires `POLIS_TOPIC_REPORT_READ_DATABASE_URL` and optionally
 `POLIS_TOPIC_REPORT_READ_PASSWORD_FILE`; neither falls back to the queue login.
@@ -198,5 +199,5 @@ Checks are part of the existing package checks: `cargo test --locked -p
 polis-topic-map`, both clippy modes in `ci/local/polis-topic-map.sh`, and
 `cargo test --locked -p polis-topic-map --features db-tests --test
 from_run_database` with an isolated PostgreSQL 17 cluster. The database test
-checks same-snapshot counts, permissions, all draft reversals, admission reuse,
+checks same-snapshot counts, permissions, migration reversal checks, admission reuse,
 and a worker restart after put.

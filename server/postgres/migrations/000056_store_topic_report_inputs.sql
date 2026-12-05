@@ -1,11 +1,15 @@
--- DRAFT ONLY. OUT OF THE RELEASE MIGRATION QUEUE. Requires owner approval.
+-- 000056_store_topic_report_inputs.sql
+-- Applied under the migration runner advisory lock; manual down only.
 -- The queue's inline frame has a 2 KiB URI limit. Keep report atoms in the
 -- existing content-addressed input store, with only their digest in the job.
 -- No new table. These functions expose only a report job's own input, not
 -- other math inputs. Put and admission commit together or neither does.
 -- CREATE TRIGGER briefly locks math_job_inputs (not a participation table).
--- No participation table is altered; source admission has its existing
--- conversation foreign-key check. All locks give up after 200 ms.
+-- SHARE ROW EXCLUSIVE on math_job_inputs lasts until COMMIT; its writers
+-- wait, its readers continue. Function validation can read delphi_jobs and
+-- math_job_inputs (ACCESS SHARE). No participation table is locked by this
+-- migration. lock_timeout bounds each lock wait at 200 ms, not lock holding
+-- time; the runner bounds the transaction and statements at five minutes.
 BEGIN;
 SET LOCAL lock_timeout='200ms';
 SET LOCAL ROLE polis_queue_owner;

@@ -3314,19 +3314,12 @@ mod report_numbers_job {
     use polis_topic_map::{report_numbers as job, worker};
     use std::collections::BTreeSet;
 
-    const FAMILY_UP: &str =
-        include_str!("../../../server/postgres/drafts/topic-report-numbers/family.up.sql");
-    const FAMILY_DOWN: &str =
-        include_str!("../../../server/postgres/drafts/topic-report-numbers/family.down.sql");
-    const READER_UP: &str =
-        include_str!("../../../server/postgres/drafts/topic-report-numbers/reader.up.sql");
-    const READER_DOWN: &str =
-        include_str!("../../../server/postgres/drafts/topic-report-numbers/reader.down.sql");
-
-    const ATOM_UP: &str =
-        include_str!("../../../server/postgres/drafts/topic-report-numbers/atom.up.sql");
-    const ATOM_DOWN: &str =
-        include_str!("../../../server/postgres/drafts/topic-report-numbers/atom.down.sql");
+    const FAMILY_DOWN: &str = include_str!(
+        "../../../server/postgres/migrations/down/000055_remove_topic_report_family.sql"
+    );
+    const ATOM_DOWN: &str = include_str!(
+        "../../../server/postgres/migrations/down/000056_remove_topic_report_inputs.sql"
+    );
 
     // Re-enter this test in a child process with only connection settings.
     // Neither the captured inputs nor a Worker can survive between attempts.
@@ -3435,7 +3428,7 @@ mod report_numbers_job {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "report_numbers_job::report_numbers_capture_store_retry_and_draft_reversal",
+                "report_numbers_job::report_numbers_capture_store_retry_and_migration_reversal",
                 "--nocapture",
             ])
             .env("POLIS_REPORT_TEST_PROCESS", phase)
@@ -3452,42 +3445,32 @@ mod report_numbers_job {
     }
 
     #[test]
-    fn report_numbers_capture_store_retry_and_draft_reversal() {
+    fn report_numbers_capture_store_retry_and_migration_reversal() {
         if let Ok(phase) = std::env::var("POLIS_REPORT_TEST_PROCESS") {
             worker_process(&phase);
             return;
         }
         let db = Db::new();
         let mut admin = db.admin();
-        // Drafts are not part of the release migration chain.
+        // These objects and their receipts must come from the release runner.
+        assert_eq!(
+            admin.query_one(
+                "SELECT count(*) FROM migrations WHERE name >= '000055' AND name < '000058' AND status='APPLIED' AND compat='additive'",
+                &[],
+            ).unwrap().get::<_, i64>(0),
+            3
+        );
         assert!(
-            !admin
+            admin
                 .query_one(
                     "SELECT EXISTS(SELECT FROM delphi_result_catalog WHERE family=$1)",
-                    &[&job::FAMILY]
+                    &[&job::FAMILY],
                 )
                 .unwrap()
                 .get::<_, bool>(0)
         );
-        admin.batch_execute(ATOM_UP).unwrap();
-        admin.batch_execute(ATOM_DOWN).unwrap();
-        admin.batch_execute(ATOM_UP).unwrap();
-        // The guard leaves other kinds' input lifecycle untouched, including
-        // when deletion is performed by the existing restricted math role.
+        // Other input kinds keep their existing lifecycle.
         admin.batch_execute("SET ROLE polis_math_worker; INSERT INTO math_job_inputs(env,zid,digest,body) VALUES('report-test',1424,encode(sha256(convert_to('other-input','UTF8')),'hex'),convert_to('other-input','UTF8')); DELETE FROM math_job_inputs WHERE env='report-test'; RESET ROLE").unwrap();
-        admin.batch_execute(FAMILY_UP).unwrap();
-        admin.batch_execute(FAMILY_DOWN).unwrap();
-        admin.batch_execute(FAMILY_UP).unwrap();
-        admin.batch_execute(READER_UP).unwrap();
-        admin.batch_execute(READER_DOWN).unwrap();
-        admin.batch_execute(READER_UP).unwrap();
-        struct ReaderCleanup<'a>(&'a Db);
-        impl Drop for ReaderCleanup<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.admin().batch_execute(READER_DOWN);
-            }
-        }
-        let _reader_cleanup = ReaderCleanup(&db);
         admin
             .batch_execute("SET ROLE polis_topic_report_reader")
             .unwrap();
@@ -3641,6 +3624,5 @@ mod report_numbers_job {
             .unwrap();
         vote(&mut admin, 0, ids[0], VoteChoice::Agree, 300, false);
         assert!(job::capture(&mut admin, 1424, "report-test", run, topics).is_err());
-        admin.batch_execute(READER_DOWN).unwrap();
     }
 }
