@@ -38,10 +38,12 @@ fn exact_atom_retry_new_capture_and_all_identity_boundaries() {
 }
 
 #[test]
-fn unavailable_compute_never_publishes_a_zero() {
+fn invalid_source_never_publishes_a_zero() {
+    let mut captured = inputs();
+    captured.source.map_sha256 = "invalid".into();
     assert_eq!(
-        job::select(&inputs(), 7, "job").unwrap_err(),
-        "blocs_compute_unavailable"
+        job::select(&captured, 7, "job").unwrap_err(),
+        "source binding"
     );
 }
 

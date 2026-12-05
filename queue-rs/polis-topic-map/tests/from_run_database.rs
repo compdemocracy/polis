@@ -3669,7 +3669,7 @@ mod report_numbers_job {
         );
     }
 
-    fn run_worker_process(db: &Db, phase: &str) {
+    pub(super) fn run_worker_process(db: &Db, phase: &str) {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -3929,6 +3929,196 @@ mod blocs_numbers_job {
     use report::votes::{StorageConvention, VoteChoice};
 
     #[test]
+    fn public_fixture_capture_compute_store_and_worker_retry() {
+        use polis_topic_map::blocs_numbers;
+        use report::votes::SOURCE_AGREE_EXPORT;
+        use std::collections::BTreeSet;
+
+        let db = Db::new();
+        let mut admin = db.admin();
+        assert_eq!(
+            admin.query_one(
+                "SELECT count(*) FROM migrations WHERE name >= '000055' AND name < '000059' AND status='APPLIED' AND compat='additive'",
+                &[],
+            ).unwrap().get::<_, i64>(0),
+            4
+        );
+        let recorded: Value = serde_json::from_str(include_str!(
+            "../../polis-contracts/tests/fixtures/topic-report/biodiversity.inputs.json"
+        ))
+        .unwrap();
+        let comments = recorded["inputs"]["comments"].as_array().unwrap();
+        let mut embedded: Vec<_> = comments
+            .iter()
+            .map(|c| {
+                (
+                    i32::try_from(c["id"].as_i64().unwrap()).unwrap(),
+                    c["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        embedded.sort_by_key(|(id, _)| *id);
+        let visible: BTreeSet<_> = embedded.iter().map(|(id, _)| *id).collect();
+        // Public exports contain no original embeddings. The writer helper
+        // stores constant test vectors with a real closed receipt. This tests
+        // counts and explicit empty evidence, not semantic blocs discovery.
+        let fixture = support::run("biodiversity", 1424, None);
+        let (run, _) = db.writer_run_with_embeddings(
+            "delphi",
+            json!({"selection":"participant-visible-v1"}),
+            &fixture,
+            true,
+            &embedded,
+        );
+        let directory = std::fs::read_dir(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../delphi/real_data"),
+        )
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-biodiversity")
+        })
+        .unwrap();
+        let files: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let file = |suffix: &str| {
+            files
+                .iter()
+                .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(suffix))
+                .unwrap()
+        };
+        let math: Value =
+            serde_json::from_str(&std::fs::read_to_string(file("_math_blob.json")).unwrap())
+                .unwrap();
+        // Decode the explicitly named export convention, then encode every
+        // valid database write through the storage convention module.
+        let source_convention = StorageConvention {
+            agree: SOURCE_AGREE_EXPORT.parse().unwrap(),
+        };
+        let mut tx = admin.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)",
+            &[],
+        )
+        .unwrap();
+        for (id, text) in &embedded {
+            // The release's insert trigger assigns contiguous ids. Restore
+            // the public fixture's sparse ids before loading its vote rows.
+            let assigned: i32 = tx.query_one("INSERT INTO comments(zid,pid,uid,txt,mod,active,velocity) VALUES(1424,0,1,$1,1,true,1) RETURNING tid", &[text]).unwrap().get(0);
+            tx.execute(
+                "UPDATE comments SET tid=$2 WHERE zid=1424 AND tid=$1",
+                &[&assigned, id],
+            )
+            .unwrap();
+        }
+        let insert = tx.prepare("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES(1424,$1,$2,$3,$4,false)").unwrap();
+        for line in std::fs::read_to_string(file("-votes.csv"))
+            .unwrap()
+            .lines()
+            .skip(1)
+        {
+            let fields: Vec<_> = line.split(',').collect();
+            let tid: i32 = fields[2].parse().unwrap();
+            if !visible.contains(&tid) {
+                continue;
+            }
+            let pid: i32 = fields[3].parse().unwrap();
+            let at: i64 = fields[0].parse().unwrap();
+            let choice = source_convention
+                .decode(Some(fields[4].parse().unwrap()))
+                .unwrap();
+            let value = i16::try_from(StorageConvention::CURRENT.encode(choice)).unwrap();
+            tx.execute(&insert, &[&pid, &tid, &value, &at]).unwrap();
+        }
+        tx.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'test',7,$1,$2)",
+            &[&math, &math["lastVoteTimestamp"].as_i64().unwrap()]).unwrap();
+        tx.execute(
+            "INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'test',7,$1)",
+            &[&json!({"bidToPid":math["base-clusters"]["members"]})],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let (source, embeddings) = job::source(&mut db.executor(), ENV, &run.job_id, 1424).unwrap();
+        let mut reader = db.admin();
+        reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let captured = job::capture(&mut reader, 1424, "test", source, embeddings).unwrap();
+        drop(reader);
+        let first = &comments[0];
+        let check = captured
+            .report
+            .comments
+            .iter()
+            .find(|c| i64::from(c.id) == first["id"].as_i64().unwrap())
+            .unwrap();
+        assert_eq!(
+            check.votes.agree, 45,
+            "public export agree-count self-check"
+        );
+        let numerical = job::computation_capture(&captured).unwrap();
+        let expected = serde_json::to_value(blocs_numbers::compute(&numerical).unwrap()).unwrap();
+        assert_eq!(expected["schema"], blocs_numbers::SCHEMA);
+        assert_eq!(expected["code_sha256"], blocs_numbers::code_digest());
+        assert_eq!(
+            expected["source"]["artifact_sha256"],
+            captured.source.map_sha256
+        );
+        assert!(expected["sets"].as_array().unwrap().is_empty());
+        assert!(expected["counts"]["ungrouped_people"].as_u64().unwrap() > 0);
+        let statement = expected["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == first["id"])
+            .unwrap();
+        for choice in ["agree", "disagree", "pass"] {
+            assert_eq!(statement["counts"][choice], first["votes"][choice]);
+        }
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        let admitted = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(admitted["outcome"], "enqueued", "{admitted}");
+        let id = admitted["job_id"].as_str().unwrap();
+        // Later live text changes cannot affect either worker attempt. The
+        // process helper also verifies all worker sessions close before the
+        // calculation, including across heartbeat renewals while it is parked.
+        admin
+            .execute(
+                "UPDATE comments SET txt='Later public fixture words '||tid::text WHERE zid=1424",
+                &[],
+            )
+            .unwrap();
+        report_numbers_job::run_worker_process(&db, "put");
+        admin.execute("UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid", &[&ENV,&id]).unwrap();
+        report_numbers_job::run_worker_process(&db, "finish");
+        let (_, replayed) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
+        assert_eq!(replayed, captured);
+        let expected_wire = job::select(&replayed, 1424, id).unwrap();
+        let rows = admin.query("SELECT f.codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2", &[&id,&job::FAMILY]).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let wire: String = row.get(0);
+            assert_eq!(wire, expected_wire);
+            let parts: Vec<Value> = wire
+                .lines()
+                .skip(1)
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let body = parts.iter().find(|r| r["part"]["S"] == "document").unwrap()["body"]["S"]
+                .as_str()
+                .unwrap();
+            let sha = &parts.iter().find(|r| r["part"]["S"] == "sha256").unwrap()["body"]["S"];
+            assert_eq!(sha, &json!(hex(&Sha256::digest(body.as_bytes()))));
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn blocs_capture_embeddings_private_atom_retry_and_reversal() {
         let db = Db::new();
         let mut admin = db.admin();
@@ -4164,8 +4354,8 @@ mod blocs_numbers_job {
             "a new connection reconstructs everything from PostgreSQL"
         );
         assert_eq!(
-            job::select(&replayed, 1424, id).unwrap_err(),
-            "blocs_compute_unavailable"
+            job::select(&replayed, 1424, id).unwrap(),
+            job::select(&captured, 1424, id).unwrap()
         );
         assert_eq!(
             job::capture(
@@ -4214,9 +4404,8 @@ mod blocs_numbers_job {
             .unwrap()["outcome"],
             "refused"
         );
-        // A synthetic compute document exercises this family's real fenced
-        // writer and seal. It is test data, never the unavailable calculator's
-        // output. Retrying a lost finalization reply publishes only once.
+        // The computed document exercises this family's real fenced writer
+        // and seal. Retrying a lost finalization reply publishes only once.
         let owner = Uuid::new_v4();
         let attempt = Uuid::new_v4();
         let job_uuid = Uuid::parse_str(id).unwrap();
@@ -4230,12 +4419,7 @@ mod blocs_numbers_job {
             .get(0);
         assert_eq!(claim["job_id"], id, "{claim}");
         let epoch: i64 = claim["lease_epoch"].as_str().unwrap().parse().unwrap();
-        let wire = job::encode_document(
-            &json!({"schema":"polis-blocs/1","sets":[],"test":true}),
-            1424,
-            id,
-        )
-        .unwrap();
+        let wire = job::select(&captured, 1424, id).unwrap();
         assert!(
             writer
                 .query_one(

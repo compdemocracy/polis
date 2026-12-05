@@ -8,6 +8,7 @@
 
 pub mod backfill;
 pub mod blocs_numbers;
+pub mod blocs_storage;
 pub mod ciecam02;
 pub mod derived;
 pub mod from_run;
@@ -366,7 +367,3 @@ pub fn build(
         provenance: None,
     })
 }
-
-#[path = "blocs_compute.rs"]
-pub mod blocs_numbers;
-pub mod blocs_storage;

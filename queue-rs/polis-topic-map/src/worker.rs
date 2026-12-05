@@ -580,13 +580,8 @@ impl Worker {
                 if let Some(before) = self.before_calculation.take() {
                     before();
                 }
-                let wire = crate::blocs_storage::select(&inputs, zid, job).map_err(|e| {
-                    Fail::Permanent(if e == "blocs_compute_unavailable" {
-                        "blocs_compute_unavailable"
-                    } else {
-                        "blocs_numbers_invalid"
-                    })
-                })?;
+                let wire = crate::blocs_storage::select(&inputs, zid, job)
+                    .map_err(|_| Fail::Permanent("blocs_numbers_invalid"))?;
                 (
                     inputs.report.run.job_id,
                     zid.to_string(),

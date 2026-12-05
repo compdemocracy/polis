@@ -125,7 +125,10 @@ pub fn code_digest() -> String {
         include_bytes!("report_numbers.rs").as_slice(),
         include_bytes!("../../src/jobs/reuse.rs").as_slice(),
         include_bytes!("../../polis-contracts/src/topic_report/mod.rs").as_slice(),
-        include_bytes!("blocs_compute.rs").as_slice(),
+        include_bytes!("blocs_numbers/mod.rs").as_slice(),
+        include_bytes!("blocs_numbers/contract.rs").as_slice(),
+        include_bytes!("blocs_numbers/analysis.rs").as_slice(),
+        include_bytes!("blocs_numbers/numerics.rs").as_slice(),
         include_bytes!("../../polis-contracts/src/votes.rs").as_slice(),
         include_bytes!("../Cargo.toml").as_slice(),
     ] {
@@ -611,6 +614,8 @@ pub fn computation_capture(inputs: &Inputs) -> Result<crate::blocs_numbers::Capt
                 .selection
                 .clone()
                 .ok_or("blocs_selection_missing")?,
+            // This is the verified topic-map codec digest, not the sealed
+            // artifact payload hash. The atom also binds its UUID and batch.
             artifact_sha256: inputs.source.map_sha256.clone(),
             embedding_sha256: compute::embedding_digest(&statements),
             capture_ms: inputs.report.read_at_ms,
@@ -644,8 +649,8 @@ pub fn computation_capture(inputs: &Inputs) -> Result<crate::blocs_numbers::Capt
     })
 }
 
-/// Compute is deliberately unavailable until the numerical implementation is
-/// integrated. An unavailable computation must never become a measured zero.
+/// Compute from the immutable capture only. Refusals propagate without
+/// publishing a placeholder or turning missing evidence into measured zero.
 pub fn select(inputs: &Inputs, zid: i32, job: &str) -> Result<String, String> {
     let capture = computation_capture(inputs)?;
     let document = crate::blocs_numbers::compute(&capture).map_err(bad)?;
