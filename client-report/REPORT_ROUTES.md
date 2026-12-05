@@ -47,6 +47,15 @@ This document provides a comprehensive overview of all available report routes i
 - Topic clustering and relationships
 - Visual exploration of conversation themes
 
+### `/topicColorMap/{report_id}`
+**Page:** `client-topic-map-embed/src/color-page.js` (not a React component: nginx serves the built static page)  
+**Description:** The report's stored topic map as nested areas of colour filling the window, every topic and subtopic named where there is room.  
+**Features:**
+- One hue for each outermost topic, its subtopics in shades of it
+- Every comment as a point; a comment in no topic, or held back from this reader, is grey
+- A topic with no room for its name says it when pointed at or tapped
+- `?job_id=` names one run; `?selection=` another comment rule
+
 ### 6. `/exportReport/{report_id}`
 **Component:** ExportReport  
 **Description:** Data export interface for downloading conversation data.  
