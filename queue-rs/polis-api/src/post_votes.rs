@@ -38,8 +38,8 @@ pub const PATH: &str = contract::PATH;
 pub(crate) use contract::{InvalidField, boolean, integer, string};
 pub(crate) const MAX_BODY_BYTES: usize = 65536;
 const REJECTED_COMMENT_MOD: i32 = -1;
-const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
-const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
+pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
 // Accepted work may outlive the HTTP response. Report writer contention while
 // preserving queue position until the pool's dispatched-acquisition cutoff.
 const DISPATCH_ACQUIRE_ALARM: Duration = Duration::from_secs(1);
@@ -71,10 +71,15 @@ pub(crate) struct Writer {
 /// What a first contact writes with: a pool of its own on the primary, and the
 /// participant signing key. Nothing else uses this pool. A first vote takes
 /// no connection of the vote append pool: its person, its vote and its star
-/// are written here.
+/// are written here. A COMMIT whose acknowledgement was lost is asked about
+/// on `looks`, a second pool of its own.
 #[derive(Clone)]
 pub(crate) struct FirstContact {
     pub(crate) pool: Arc<db::Pool>,
+    /// The second look's reads (`commit_look_limits`), and nothing else's:
+    /// a look that keeps asking never holds, or waits in the queue of, a
+    /// connection that admits a vote or a comment.
+    pub(crate) looks: Arc<db::Pool>,
     pub(crate) keys: Arc<polis_auth::keys::Keys>,
     pub(crate) issuer: String,
     pub(crate) audience: String,
@@ -103,6 +108,23 @@ pub(crate) fn identity_read_limits() -> db::Limits {
     }
 }
 
+/// The second look's pool: two read connections on the primary, 50 ms to get
+/// one, 100 ms a read. Only the look at a COMMIT whose acknowledgement was
+/// lost reads here, so however long a look keeps asking, no admission waits
+/// behind it (the identity reads' pool admits first votes; the comment
+/// writer's read pool admits every comment). Two, so that two lost
+/// acknowledgements at once each have one; a third look that finds both
+/// taken counts it a failed read and asks again. No connection is opened
+/// until a look asks.
+pub(crate) fn commit_look_limits() -> db::Limits {
+    db::Limits {
+        size: 2,
+        acquire_timeout: Duration::from_millis(50),
+        statement_timeout: Duration::from_millis(100),
+        max_lifetime: Duration::from_secs(300),
+    }
+}
+
 /// The vote append pool: four connections, one second a statement. A
 /// dispatched vote waits for a connection up to the pool's dispatched
 /// acquisition cutoff (`db::ConnectionBounds`). The stop's drain bound is
@@ -119,7 +141,7 @@ pub(crate) fn writer_limits() -> db::Limits {
 /// Each attempt's transaction, the person's statements and the vote's
 /// together: 100 ms for a lock (the participant-number lock among them), one
 /// second a statement and between statements, two seconds in all.
-const FIRST_CONTACT_BOUNDS: join::Bounds = join::Bounds {
+pub(crate) const FIRST_CONTACT_BOUNDS: join::Bounds = join::Bounds {
     statement: Duration::from_millis(1000),
     lock: Duration::from_millis(100),
     idle: Duration::from_millis(1000),
@@ -256,7 +278,7 @@ fn first_contact_switch() -> Result<bool> {
 /// the writer itself refuses, so startup proves the two agree: a token signed
 /// with `keys` must verify with `verifier`. The error names the settings and
 /// never a key.
-fn signer_matches_verifier(
+pub(crate) fn signer_matches_verifier(
     keys: &polis_auth::keys::Keys,
     verifier: &participant::Verifier,
     issuer: &str,
@@ -411,6 +433,10 @@ pub(crate) fn configure(
                     "polis-api-vote-first-contact/1",
                 )?),
                 first_contact_limits(),
+            ),
+            looks: db::Pool::new(
+                config::connector_for_dsn(&dsn, "polis-api-vote-commit-looks/1")?,
+                commit_look_limits(),
             ),
             keys: Arc::new(keys),
             issuer: issuer.clone(),
@@ -676,7 +702,7 @@ fn token_names(c: &mut Client, code: &str, zid: i32) -> Result<bool> {
 /// A request admission does not admit: handed back for its reason, or
 /// answered with Node's refusal (status and code) before anything is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Turned {
+pub(crate) enum Turned {
     Back(&'static str),
     Answer(u16, &'static str),
     /// A first contact: nobody exists and nothing is written yet. Whether
@@ -888,7 +914,7 @@ fn xid_member(
 /// A first contact's admission: the decision for `identity` (a new anonymous
 /// user, or a signed-in account), and, when it creates, whether the
 /// conversation is open. Nothing is written.
-fn first_contact_turn(
+pub(crate) fn first_contact_turn(
     c: &mut Client,
     zid: i32,
     identity: &join::Identity<'_>,
@@ -935,7 +961,7 @@ fn first_contact_turn(
 /// for the user (Treevite, an account Node would not admit) stays handed back
 /// as before. A closed conversation is refused first, with nothing written and
 /// no token, as a first vote into a closed conversation is.
-fn rejoin_turn(
+pub(crate) fn rejoin_turn(
     c: &mut Client,
     zid: i32,
     member: &participant::Verified,
@@ -1824,14 +1850,17 @@ impl Dispatch {
 
 /// How long a first vote's request waits for its answer: the first-contact
 /// pool's acquire (100 ms), the transaction's own bound (2 s,
-/// `FIRST_CONTACT_BOUNDS`) and a second more. A commit is answered well
-/// inside it. Past it the request hands the vote back only if it abandons it
+/// `FIRST_CONTACT_BOUNDS`) and 100 ms more. A commit is answered inside it.
+/// It is no longer because a claimed COMMIT may then take the connection's
+/// protocol bound (5 s, `db::Limits::connection_bounds`) and a second look,
+/// and the whole answer must still come before nginx's read timeout for the
+/// vote writer (`writer_reply_bounds_tests`). Past it the request hands the vote back only if it abandons it
 /// before the worker claims its COMMIT (`FirstVoteOutcome::abandon`): a
 /// transaction timeout cannot stop work that has not begun (a pool wait, a
 /// lock wait, a task not yet scheduled). Once the worker has claimed it, the
 /// request waits for the worker's outcome, which the transaction's bounds and
 /// the first contact's connections (`first_contact_connector`) bound.
-const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(3100);
+pub(crate) const FIRST_CONTACT_WAIT: Duration = Duration::from_millis(2200);
 
 /// How long a first contact's connection may stay silent before it fails:
 /// data sent and not acknowledged (`tcp_user_timeout`), or a peer that stops
@@ -1845,7 +1874,7 @@ const FIRST_CONTACT_KEEPALIVE_PROBES: u32 = 2;
 /// The first contact's connector: `connector` with `FIRST_CONTACT_SILENCE`
 /// on every connection it opens. Only the first contact's pool is built with
 /// it; every other pool keeps its connector as it is.
-fn first_contact_connector(connector: Connector) -> Connector {
+pub(crate) fn first_contact_connector(connector: Connector) -> Connector {
     let bound = |mut config: Box<postgres::Config>| {
         config
             .tcp_user_timeout(FIRST_CONTACT_SILENCE)
@@ -1894,6 +1923,7 @@ impl Settled {
     #[cfg(all(test, feature = "db-tests"))]
     fn counter(&self) -> Option<&'static str> {
         match self {
+            Self::RolledBack(FIRST_CONTACT_COMMIT_ABORTED) => Some("aborted"),
             Self::RolledBack(_) => Some("handed_back"),
             Self::Committed {
                 confirmed: Some(_), ..
@@ -1913,6 +1943,7 @@ impl Settled {
 
     fn count(&self, zid: i32) {
         match self {
+            Self::RolledBack(FIRST_CONTACT_COMMIT_ABORTED) => first_contact_commit_aborted(zid),
             Self::RolledBack(reason) => first_contact_handed_back(reason, zid, None),
             Self::Committed {
                 confirmed: Some(transaction),
@@ -2020,8 +2051,8 @@ impl FirstVoteOutcome {
         may
     }
 
-    /// Whether the worker claimed its COMMIT.
-    #[cfg(all(test, feature = "db-tests"))]
+    /// Whether the worker claimed its COMMIT: from then on the write has
+    /// begun, and the vote is never handed to Node.
     fn committing(&self) -> bool {
         self.lock().claim == CLAIM_COMMITTING
     }
@@ -2205,12 +2236,17 @@ enum InTransaction {
 /// a task the request does not own, so a request cancelled at any point
 /// cannot stop work that may still commit; both exist or neither does. The
 /// request answers from the worker's outcome (`FirstVoteOutcome`): until
-/// `FIRST_CONTACT_WAIT`, the task's full reply for a commit, the degraded
-/// 200 from the person when that reply does not come, and the marked
-/// hand-back for nothing written or a COMMIT whose outcome cannot be told.
-/// Past the wait with no outcome, it hands the vote back only if it abandons
-/// it before the worker claims its COMMIT; otherwise it waits for the
-/// worker's outcome and answers from it.
+/// `FIRST_CONTACT_WAIT`, the task's full reply for a commit, and the degraded
+/// 200 from the person when that reply does not come. Once the worker has
+/// claimed its COMMIT the write has begun: a COMMIT the second look cannot
+/// tell about inside the reply window (`look_until`) is Node's error for a
+/// failed write (500 `polis_err_vote`, `FAILED_WRITE`), never handed back;
+/// one the database reports aborted stored nothing, and is handed back
+/// marked, for Node to store once while Node exists; both are counted on
+/// /health. A vote with nothing written, or one the request abandons before
+/// the worker claims its COMMIT, is handed back marked too. Past the wait with no outcome, it hands the
+/// vote back only if it abandons it before the claim; otherwise it waits for
+/// the worker's outcome and answers from it.
 #[allow(clippy::too_many_arguments)]
 async fn serve_first_contact(
     req: &Request,
@@ -2236,7 +2272,7 @@ async fn serve_first_contact(
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
     let _task = tokio::spawn(first_contact_vote(
         first.clone(),
-        writer.identity_reads.clone(),
+        Some(first.looks.clone()),
         writer.admins.clone(),
         new,
         ExtendedInfo::of(req),
@@ -2302,8 +2338,10 @@ async fn serve_first_contact(
 
 /// The request's answer from a first vote's outcome, which it takes, and
 /// counts unless it is already counted: a commit is the degraded 200 with the
-/// person's token (signed here when the task has not); anything else is the
-/// marked hand-back.
+/// person's token (signed here when the task has not); a claimed COMMIT the
+/// database reports aborted is the marked hand-back; anything else is
+/// `not_written`: the marked hand-back when the worker never claimed its
+/// COMMIT, Node's answer to a failed vote write when it did.
 async fn answer_first_vote(
     req: &Request,
     res: Res,
@@ -2313,13 +2351,18 @@ async fn answer_first_vote(
     outcome: &FirstVoteOutcome,
 ) -> Outgoing {
     let Some((settled, counts)) = outcome.take() else {
-        return route::bad_gateway();
+        return not_written(req, res, outcome.committing());
     };
     if counts {
         outcome.count(&settled);
     }
-    let Settled::Committed { person, .. } = settled else {
-        return route::bad_gateway();
+    let person = match settled {
+        Settled::Committed { person, .. } => person,
+        // Claimed, and the database reports the COMMIT aborted: nothing was
+        // stored, so the vote is handed back, marked, and Node stores it once
+        // while Node exists. Counted as aborted above.
+        Settled::RolledBack(FIRST_CONTACT_COMMIT_ABORTED) => return route::bad_gateway(),
+        _ => return not_written(req, res, outcome.committing()),
     };
     let auth = match person.auth {
         Some(auth) => Some(auth),
@@ -2328,6 +2371,39 @@ async fn answer_first_vote(
     let mut body = degraded(person.pid.0 as i32, person.vote, star);
     body.auth = auth;
     accepted(req, res, body)
+}
+
+/// The answer to a first vote that was not stored, or whose COMMIT's outcome
+/// cannot be told, other than a claimed COMMIT the database reports aborted
+/// (`answer_first_vote` hands that back, counted as
+/// `firstContactCommitAborted`). Before the worker claimed its COMMIT nothing
+/// has begun: the vote is handed back, marked, and nginx gives it to Node.
+/// Once the worker claimed it and the outcome cannot be told, the write is
+/// never handed to Node (a hand-back then could store the person and the vote
+/// twice): the answer is Node's to a vote it failed to write,
+/// `handle_POST_votes`'s 500 `polis_err_vote`, unmarked, and the outcome is
+/// counted on `/health` (`firstContactCommitUnresolved`,
+/// `firstContactCommitUnknown`).
+fn not_written(req: &Request, res: Res, claimed: bool) -> Outgoing {
+    if claimed {
+        route::fail_json(req, res, 500, Js::Str(FAILED_WRITE.into()))
+    } else {
+        route::bad_gateway()
+    }
+}
+
+/// Node's code for a vote whose write failed (`server/src/routes/votes.ts`,
+/// `handle_POST_votes`: anything but the named refusals is 500
+/// `polis_err_vote`).
+pub(crate) const FAILED_WRITE: &str = "polis_err_vote";
+
+/// When a claimed first vote's answer is decided: the request's wait, then
+/// the claimed COMMIT's protocol bound, then `SECOND_LOOK_BOUND`. After a
+/// lost acknowledgement the second look keeps asking the database until
+/// then. `writer_reply_bounds_tests` sums the same terms against nginx's
+/// read timeout for the vote writer, with its margin.
+pub(crate) fn look_until(wait_until: tokio::time::Instant) -> tokio::time::Instant {
+    wait_until + first_contact_limits().connection_bounds().io + SECOND_LOOK_BOUND
 }
 
 /// A first contact from its one transaction to its reply, in a task the
@@ -2360,6 +2436,7 @@ async fn first_contact_vote(
     create(
         &lane,
         status_reads,
+        look_until(wait_until),
         &admins,
         &admitted,
         new.account.as_ref().map(|(uid, _)| *uid).or(new.user),
@@ -2455,6 +2532,7 @@ fn degraded(pid: i32, vote: AcceptedVote, star: bool) -> DurableSuccess {
 async fn create(
     lane: &FirstContact,
     status_reads: Option<Arc<db::Pool>>,
+    look_until: tokio::time::Instant,
     admins: &[i32],
     admitted: &Admitted,
     account: Option<Uid>,
@@ -2499,7 +2577,7 @@ async fn create(
             let mut staged = None;
             #[cfg(all(test, feature = "db-tests"))]
             let mut lost = None;
-            let outcome = join::admit_then(
+            let outcome = join::admit_then_claimed(
                 c,
                 &join::Request {
                     zid: Zid(zid),
@@ -2541,14 +2619,20 @@ async fn create(
                         vote: vote.clone(),
                         auth: None,
                     });
-                    // The last thing before COMMIT: the worker claims it, or
-                    // rolls back because the request abandoned the vote.
+                    Ok(vote)
+                },
+                |_| {
+                    // The last thing before COMMIT, after the transaction id
+                    // is read: the worker claims it, or rolls back because the
+                    // request abandoned the vote. Once claimed, COMMIT is the
+                    // only statement left, so the request's wait from here is
+                    // one round trip and the second look.
                     if !settler.claim() {
                         return Err(InTransaction::Abandoned);
                     }
                     #[cfg(all(test, feature = "db-tests"))]
                     tests::hold(&observation, tests::Hold::AfterClaim);
-                    Ok(vote)
+                    Ok(())
                 },
             );
             #[cfg(all(test, feature = "db-tests"))]
@@ -2610,6 +2694,7 @@ async fn create(
                     runtime.spawn(look_again(
                         settler,
                         status_reads,
+                        look_until,
                         transaction,
                         staged,
                         receipt,
@@ -2632,19 +2717,26 @@ async fn create(
 }
 
 /// The second look at a COMMIT whose acknowledgement was lost, in a task of
-/// its own: it writes what the database says the transaction did. Dropped by
-/// a stopping runtime first, its settler writes it unresolved.
+/// its own: it asks the database until `until`, and writes what the
+/// database says the transaction did. Dropped by a stopping runtime first,
+/// its settler writes it unresolved.
+#[allow(clippy::too_many_arguments)]
 async fn look_again(
     settler: Settler,
     status_reads: Option<Arc<db::Pool>>,
+    until: tokio::time::Instant,
     transaction: i64,
     staged: Committed,
     receipt: Arc<Mutex<Option<AcceptedVote>>>,
     #[cfg(all(test, feature = "db-tests"))] observation: Option<tests::DispatchObservation>,
 ) {
+    // A test's look ends sooner (`tests::look_until`).
+    #[cfg(all(test, feature = "db-tests"))]
+    let until = tests::look_until(&observation).unwrap_or(until);
     let look = second_look(
         status_reads.as_ref(),
         transaction,
+        until,
         #[cfg(all(test, feature = "db-tests"))]
         observation.clone(),
     )
@@ -2674,48 +2766,50 @@ const FIRST_CONTACT_COMMIT_UNKNOWN: &str = "first_contact_commit_unknown";
 /// request abandoned the vote, and the worker rolls back whenever it gets
 /// there. Nothing was written, or ever will be.
 const FIRST_CONTACT_ABANDONED: &str = "first_contact_abandoned";
-/// A lost acknowledgement whose transaction the second look found aborted:
-/// nothing was written.
+/// A claimed COMMIT whose transaction the second look found aborted: nothing
+/// was written, and the vote is handed back, marked, for Node to store once
+/// while Node exists. Counted as `firstContactCommitAborted`.
 const FIRST_CONTACT_COMMIT_ABORTED: &str = "first_contact_commit_aborted";
 
-/// The whole second look, every read and every wait between them.
-const SECOND_LOOK_BOUND: Duration = Duration::from_millis(250);
-/// At most this many reads, while the transaction is still in progress.
-const SECOND_LOOK_READS: usize = 3;
-/// The wait between two reads that found it in progress.
-const SECOND_LOOK_PAUSE: Duration = Duration::from_millis(20);
+/// The least time the second look has: the bounds test counts it after the
+/// claimed COMMIT's protocol bound. The look itself asks until `look_until`,
+/// which is longer whenever the COMMIT failed before its bound.
+pub(crate) const SECOND_LOOK_BOUND: Duration = Duration::from_millis(250);
+/// The wait between two reads that could not tell.
+const SECOND_LOOK_PAUSE: Duration = Duration::from_millis(50);
 
 /// What the second look found of a transaction whose COMMIT acknowledgement
 /// was lost.
-enum SecondLook {
+pub(crate) enum SecondLook {
     Committed,
     Aborted,
-    /// It cannot tell: still in progress after its reads, an id too old to
-    /// answer for, a failed read (the pool full among them), or the bound
-    /// passed. One word of a closed set.
+    /// It cannot tell: still in progress, or every read failed (the pool
+    /// full among them), when its time ran out; an id too old to answer
+    /// for; or a status it does not know. One word of a closed set.
     Unresolved(&'static str),
 }
 
 /// Asks the database whether a first contact's transaction committed, after
 /// its COMMIT's acknowledgement was lost: `SELECT txid_status($1)`, on a
-/// connection of the identity read pool (never the first contact's pool,
-/// whose connection failed, and never a members' pool), read again while it
-/// is in progress, up to `SECOND_LOOK_READS`, all inside
-/// `SECOND_LOOK_BOUND`. Absence of the person's row would not prove
+/// connection of the first contact's look pool (`FirstContact::looks`,
+/// `commit_look_limits`): never the first contact's write pool, whose
+/// connection failed, and never an admission pool, so its asking never makes
+/// a vote or a comment wait for a connection. While the answer is
+/// "in progress", or a read fails, it asks again after `SECOND_LOOK_PAUSE`,
+/// until `until`: the write has begun, so the writer keeps asking rather
+/// than hand it to Node. Absence of the person's row would not prove
 /// anything: the old session may still be finishing its COMMIT.
 async fn second_look(
     pool: Option<&Arc<db::Pool>>,
     transaction: i64,
+    until: tokio::time::Instant,
     #[cfg(all(test, feature = "db-tests"))] observation: Option<tests::DispatchObservation>,
 ) -> SecondLook {
     let Some(pool) = pool else {
         return SecondLook::Unresolved("unconfigured");
     };
     let look = async {
-        for read in 0..SECOND_LOOK_READS {
-            if read > 0 {
-                tokio::time::sleep(SECOND_LOOK_PAUSE).await;
-            }
+        loop {
             #[cfg(all(test, feature = "db-tests"))]
             let observation = observation.clone();
             let status = pool
@@ -2728,20 +2822,42 @@ async fn second_look(
                         .try_get::<_, Option<String>>(0)?)
                 })
                 .await;
-            match status.as_ref().map(Option::as_deref) {
+            let undecided = match status.as_ref().map(Option::as_deref) {
                 Ok(Some("committed")) => return SecondLook::Committed,
                 Ok(Some("aborted")) => return SecondLook::Aborted,
-                Ok(Some("in progress")) => {}
+                Ok(Some("in progress")) => "in_progress",
                 Ok(Some(_)) => return SecondLook::Unresolved("unrecognized"),
                 Ok(None) => return SecondLook::Unresolved("unknown_transaction"),
-                Err(_) => return SecondLook::Unresolved("read_failed"),
+                Err(_) => "read_failed",
+            };
+            if tokio::time::Instant::now() + SECOND_LOOK_PAUSE >= until {
+                return SecondLook::Unresolved(undecided);
             }
+            tokio::time::sleep(SECOND_LOOK_PAUSE).await;
         }
-        SecondLook::Unresolved("in_progress")
     };
-    tokio::time::timeout(SECOND_LOOK_BOUND, look)
+    tokio::time::timeout_at(until, look)
         .await
         .unwrap_or(SecondLook::Unresolved("bound"))
+}
+
+/// The second look for another writer's first contact (the comment
+/// writer's): the same reads, pauses and pool rule as a first vote's, asking
+/// until `until` (`look_until` of the request's wait), with no test
+/// observation.
+pub(crate) async fn look_at_commit(
+    pool: Option<&Arc<db::Pool>>,
+    transaction: i64,
+    until: tokio::time::Instant,
+) -> SecondLook {
+    second_look(
+        pool,
+        transaction,
+        until,
+        #[cfg(all(test, feature = "db-tests"))]
+        None,
+    )
+    .await
 }
 
 /// A lost acknowledgement the second look found committed: answered with the
@@ -2754,10 +2870,11 @@ fn first_contact_commit_confirmed(zid: i32, transaction: i64) {
     );
 }
 
-/// A lost acknowledgement the second look could not resolve: handed back,
-/// where a person whose COMMIT did land is created again by Node and counted
-/// twice. Every one is a line and a count (`/health`), with the
-/// conversation, the transaction's id and what the look found.
+/// A lost acknowledgement the second look could not resolve in the reply
+/// window: answered with Node's error for a failed vote write, never handed
+/// back (the person and the vote may exist). Every one is a line and a count
+/// (`/health`), with the conversation, the transaction's id and what the
+/// look found.
 fn first_contact_commit_unresolved(zid: i32, transaction: i64, status: &'static str) {
     let count = FIRST_CONTACT_UNRESOLVED.fetch_add(1, Ordering::Relaxed) + 1;
     eprintln!(
@@ -2765,10 +2882,22 @@ fn first_contact_commit_unresolved(zid: i32, transaction: i64, status: &'static 
     );
 }
 
+/// A claimed COMMIT the database reports aborted (refused at its end, or its
+/// session ended): nothing was written, neither the person nor the vote, so
+/// the request is handed back to Node (the 502 marked
+/// `X-Polis-Vote-Dispatch: not-started`), which stores it once. A line and a
+/// count (`/health`); the route counts the answer as `handedBack`.
+fn first_contact_commit_aborted(zid: i32) {
+    let count = FIRST_CONTACT_ABORTED.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "{{\"event\":\"post_votes_first_contact_commit_aborted\",\"zid\":{zid},\"count\":{count}}}"
+    );
+}
+
 /// Whether an admission's person is this first contact's: a new anonymous
 /// user and its participant, or, for an account, a new participant of that
 /// user.
-fn created_by_this_request(admitted: &join::Admitted, account: Option<Uid>) -> bool {
+pub(crate) fn created_by_this_request(admitted: &join::Admitted, account: Option<Uid>) -> bool {
     admitted.new_participant
         && match account {
             None => admitted.new_user,
@@ -2783,14 +2912,14 @@ fn created_by_this_request(admitted: &join::Admitted, account: Option<Uid>) -> b
 /// non-empty. Neither is truncated to its column. Node's encrypted address,
 /// written only by a deployment named `PolisWebServer`, is not written here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ExtendedInfo {
+pub(crate) struct ExtendedInfo {
     referrer: Option<String>,
     origin: Option<String>,
 }
 
 impl ExtendedInfo {
     /// None when the request carries neither: Node then writes nothing.
-    fn of(req: &Request) -> Option<Self> {
+    pub(crate) fn of(req: &Request) -> Option<Self> {
         let header = |name| req.headers.get(name).filter(|value| !value.is_empty());
         let referrer = header("referer")
             .or_else(|| header("referrer"))
@@ -2829,25 +2958,47 @@ fn schedule_extended_info(
     let modified = crate::clock::now_ms() as i64;
     lane.schedule_reporting(
         move |c| {
-            if !external_id_may_be_sent(c) {
-                let count = EXTENDED_INFO_NOT_SENT.fetch_add(1, Ordering::Relaxed) + 1;
-                if count.is_power_of_two() {
-                    eprintln!(
-                        "{{\"event\":\"post_votes_first_contact_extended_info_not_sent\",\"reason\":\"{EXTERNAL_ID_LOGGING}\",\"count\":{count}}}"
-                    );
-                }
-                anyhow::bail!("{EXTERNAL_ID_LOGGING}");
-            }
-            c.execute(
-                "update participants_extended
-                 set referrer=coalesce($3,referrer), origin=coalesce($4,origin), modified=$5
-                 where zid=$1 and uid=$2",
-                &[&zid, &uid, &info.referrer, &info.origin, &modified],
-            )?;
-            Ok(())
+            write_extended_info(
+                c,
+                zid,
+                uid,
+                &info,
+                modified,
+                "post_votes_first_contact_extended_info_not_sent",
+            )
         },
         NotificationPool::record_extended_info_drop,
     )
+}
+
+/// The referrer and origin a first contact records on its participant's
+/// extended row, on the connection that sends them: the vote writer's and the
+/// comment writer's alike. `event` names the line a refusal to send is
+/// counted under.
+pub(crate) fn write_extended_info(
+    c: &mut Client,
+    zid: i32,
+    uid: i32,
+    info: &ExtendedInfo,
+    modified: i64,
+    event: &str,
+) -> Result<()> {
+    if !external_id_may_be_sent(c) {
+        let count = EXTENDED_INFO_NOT_SENT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            eprintln!(
+                "{{\"event\":\"{event}\",\"reason\":\"{EXTERNAL_ID_LOGGING}\",\"count\":{count}}}"
+            );
+        }
+        anyhow::bail!("{EXTERNAL_ID_LOGGING}");
+    }
+    c.execute(
+        "update participants_extended
+                 set referrer=coalesce($3,referrer), origin=coalesce($4,origin), modified=$5
+                 where zid=$1 and uid=$2",
+        &[&zid, &uid, &info.referrer, &info.origin, &modified],
+    )?;
+    Ok(())
 }
 
 /// A first contact handed back. A commit whose outcome is unknown with no
@@ -2875,7 +3026,7 @@ fn first_contact_handed_back(reason: &'static str, zid: i32, transaction: Option
 /// commit, off the async runtime, as Node issues it: anonymous for a new
 /// user, a standard user's (its subject from the token it presented) for an
 /// account.
-async fn issue(
+pub(crate) async fn issue(
     lane: &FirstContact,
     uid: Uid,
     pid: polis_auth::Pid,
@@ -3378,6 +3529,7 @@ static FIRST_CONTACT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 static FIRST_CONTACT_HANDED_BACK: AtomicU64 = AtomicU64::new(0);
 static FIRST_CONTACT_CONFIRMED: AtomicU64 = AtomicU64::new(0);
 static FIRST_CONTACT_UNRESOLVED: AtomicU64 = AtomicU64::new(0);
+static FIRST_CONTACT_ABORTED: AtomicU64 = AtomicU64::new(0);
 /// Extended-row writes not sent for the server's logging settings; each is
 /// also counted in `firstContactExtendedInfoDropped`.
 static EXTENDED_INFO_NOT_SENT: AtomicU64 = AtomicU64::new(0);
@@ -3443,6 +3595,7 @@ pub(crate) fn health(app: &App) -> Js {
             ("firstContactCommitUnknown", &FIRST_CONTACT_UNKNOWN),
             ("firstContactCommitConfirmed", &FIRST_CONTACT_CONFIRMED),
             ("firstContactCommitUnresolved", &FIRST_CONTACT_UNRESOLVED),
+            ("firstContactCommitAborted", &FIRST_CONTACT_ABORTED),
             (
                 "firstContactExtendedInfoDropped",
                 &writer.background.extended_info_dropped,
@@ -3526,7 +3679,10 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
 }
 
 /// A future gateway can distinguish explicit pre-dispatch hand-back from its
-/// own transport 502. Never emit this marker after dispatch begins.
+/// own transport 502. Never emit this marker for a vote that may be stored: a
+/// first vote whose worker claimed its COMMIT is answered by Rust
+/// (`not_written`) unless the database reports that COMMIT aborted, when
+/// nothing was stored and the vote is handed back (`answer_first_vote`).
 pub(crate) fn mark_handback(out: &mut Outgoing) {
     out.headers
         .push(("X-Polis-Vote-Dispatch".into(), "not-started".into()));
