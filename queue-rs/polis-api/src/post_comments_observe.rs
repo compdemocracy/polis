@@ -200,6 +200,7 @@ impl Observer {
             verifier: &self.verifier,
             reads: &self.reads,
             admins: &self.admins,
+            deadline: super::ADMISSION_DEADLINE,
             // Seed copies are observed, never handed back at their shape:
             // admission says whose seed it is, as Node's handler does.
             seeds: true,

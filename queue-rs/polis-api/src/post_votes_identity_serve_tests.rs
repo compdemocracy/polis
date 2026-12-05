@@ -87,6 +87,7 @@ fn app_built(
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(connector(), read_limits()),
         background: NotificationPool::new(db::Pool::writer(

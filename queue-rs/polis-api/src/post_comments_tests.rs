@@ -801,6 +801,7 @@ pub(crate) mod database {
     ) -> Writer {
         let connector = || Connector::Plain(Box::new(config.clone()));
         Writer {
+            wait: false,
             budget: insert_limits.statement_timeout,
             pool: db::Pool::writer(connector(), insert_limits),
             reads: db::Pool::new(connector(), read_limits()),
@@ -2102,6 +2103,161 @@ pub(crate) mod database {
             .status,
             200
         );
+        drop(fixture);
+        drop(rt);
+    }
+
+    /// With the wait switch, a comment whose admission pool and insert pool
+    /// are both full waits for its connections, past the bounds that hand it
+    /// back without the switch, and is stored and answered: nothing is
+    /// handed back.
+    #[test]
+    fn with_the_wait_switch_full_pools_wait_and_the_comment_is_stored() {
+        // Configuration runs in its own process so the real environment
+        // switches cannot race another test. The parent owns the database
+        // and generated keys, including cleanup if the child fails.
+        const CHILD: &str = "POLIS_COMMENT_WAIT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let db = Database::new("wait_full");
+            let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+            let dir = std::env::temp_dir().join(format!("comment-wait-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let public = dir.join("public.pem");
+            let private = dir.join("private.pem");
+            std::fs::write(&public, rsa.public_key_to_pem().unwrap()).unwrap();
+            std::fs::write(&private, rsa.private_key_to_pem().unwrap()).unwrap();
+            let mut dsn =
+                url::Url::parse(&std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap()).unwrap();
+            dsn.set_path(db.config.get_dbname().unwrap());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "post_comments::tests::database::with_the_wait_switch_full_pools_wait_and_the_comment_is_stored",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, &private)
+                .env("POLIS_API_POST_COMMENTS", "1")
+                .env(WAIT_SWITCH, "1")
+                .env("POLIS_API_POST_COMMENTS_DATABASE_URL", dsn.as_str())
+                .env("POLIS_API_DB_TRANSPORT", "loopback")
+                .env("SHOULD_USE_TRANSLATION_API", "false")
+                .env("POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE", &public)
+                .env("POLIS_JWT_ISSUER", "fixture")
+                .env("POLIS_JWT_AUDIENCE", "fixture")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let config: postgres::Config = std::env::var("POLIS_API_POST_COMMENTS_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut c = config.connect(NoTls).unwrap();
+        let rt = runtime();
+        let Configured::Live(waiting) = configure(crate::shadow::Role::Main, None).unwrap() else {
+            panic!("the wait switch must build the live writer");
+        };
+        let mut app = App::new(
+            &app_config(),
+            db::Pool::new(Connector::Plain(Box::new(config)), read_limits()),
+        );
+        app.post_comments = Some(*waiting);
+        let fixture = Fixture {
+            app: Arc::new(app),
+            key: EncodingKey::from_rsa_pem(
+                &std::fs::read(std::env::var_os(CHILD).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        };
+        let writer = fixture.app.post_comments.as_ref().unwrap();
+        let pools: Vec<Arc<db::Pool>> = (0..writer_limits().size)
+            .map(|_| writer.pool.clone())
+            .chain((0..read_limits().size).map(|_| writer.reads.clone()))
+            .collect();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let mut insert_releases = Vec::new();
+        let mut admission_releases = Vec::new();
+        let mut held = Vec::new();
+        for (i, pool) in pools.iter().enumerate() {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            if i < writer_limits().size {
+                insert_releases.push(release_tx);
+            } else {
+                admission_releases.push(release_tx);
+            }
+            let entered_tx = entered_tx.clone();
+            let pool = pool.clone();
+            held.push(rt.spawn(async move {
+                pool.with(move |_| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for _ in &pools {
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let before = count(&mut c, "select count(*) from comments");
+        let started = Instant::now();
+        let request = rt.spawn(route::handle(
+            fixture.app.clone(),
+            signed(
+                &fixture.key,
+                &member(),
+                &comment(json!({"txt": "Generated waited for a slot"})),
+            ),
+        ));
+        let wait_pending = |pool: &Arc<db::Pool>| {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while pool.evidence.pending.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the request must wait on the occupied pool");
+            });
+        };
+        wait_pending(&writer.reads);
+        std::thread::sleep(Duration::from_millis(600));
+        let waited_for_admission = !request.is_finished();
+        drop(admission_releases);
+        // An insert acquisition proves admission finished. Keep every insert
+        // connection held for another 600 ms from here, beyond its ordinary
+        // 100 ms bound, independently of the admission wait above.
+        wait_pending(&writer.pool);
+        std::thread::sleep(Duration::from_millis(600));
+        let waited_for_insert = !request.is_finished();
+        drop(insert_releases);
+        let out = rt.block_on(request).unwrap();
+        for task in held {
+            rt.block_on(task).unwrap().unwrap();
+        }
+        assert!(waited_for_admission, "admission must keep waiting");
+        assert!(
+            waited_for_insert,
+            "the insert must keep waiting after admission"
+        );
+        assert_eq!(out.status, 200);
+        assert!(started.elapsed() >= Duration::from_millis(1200));
+        for reason in [
+            "writer_unavailable",
+            "admission_unavailable",
+            "admission_timeout",
+        ] {
+            assert_eq!(writer.counted(reason), 0, "{reason}");
+        }
+        assert_eq!(count(&mut c, "select count(*) from comments"), before + 1);
         drop(fixture);
         drop(rt);
     }

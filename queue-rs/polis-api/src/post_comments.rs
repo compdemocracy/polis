@@ -21,6 +21,7 @@
 use crate::post_comments_contract as contract;
 use crate::post_comments_decision::{Admitted, Decision, Existing, Live, Row, Writable, decide};
 use crate::post_comments_text::CommentText;
+use crate::post_votes::wait;
 use crate::{
     config, db,
     http::{Outgoing, Request},
@@ -42,12 +43,12 @@ use std::{
 
 pub const PATH: &str = contract::PATH;
 pub(crate) const MAX_BODY_BYTES: usize = 65536;
-const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
 /// How long the reply waits for the dispatched write. Longer than the wait
 /// for a writer connection plus the insert's statement bound, so that an
 /// insert PostgreSQL refuses at either of the pool's bounds is reported, and
 /// handed back to Node, before the deadline answers "unknown".
-const DISPATCH_DEADLINE: Duration = Duration::from_millis(1500);
+pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_millis(1500);
 const BACKGROUND_MAX_PENDING: usize = 64;
 
 pub(crate) struct Writer {
@@ -67,6 +68,11 @@ pub(crate) struct Writer {
     /// pool's statement bound.
     budget: Duration,
     reasons: Mutex<BTreeMap<&'static str, u64>>,
+    /// `POLIS_API_POST_COMMENTS_WAIT=1` (`WAIT_SWITCH`): admission and the
+    /// insert wait for their connections, and the reply for the comment,
+    /// within `wait`'s bounds, instead of handing the request back at 100 ms
+    /// and 250 ms. Off, every bound is what it was before the switch existed.
+    wait: bool,
 }
 
 /// The insert and the author's vote: four connections, 100 ms to get one,
@@ -103,11 +109,20 @@ impl Writer {
         connector: impl Fn(&str) -> Result<polis_queue_adapter::jobs::transport::Connector>,
         verifier: participant::Verifier,
         admins: Vec<i32>,
+        waiting: bool,
         seeds: bool,
     ) -> Result<Self> {
+        let (insert, admission) = if waiting {
+            (
+                wait::comment_insert(writer_limits()),
+                wait::admission_reads(read_limits()),
+            )
+        } else {
+            (writer_limits(), read_limits())
+        };
         Ok(Self {
-            pool: db::Pool::writer(connector("polis-api-post-comments/1")?, writer_limits()),
-            reads: db::Pool::new(connector("polis-api-comment-reads/1")?, read_limits()),
+            pool: db::Pool::writer(connector("polis-api-post-comments/1")?, insert),
+            reads: db::Pool::new(connector("polis-api-comment-reads/1")?, admission),
             background: Background::new(db::Pool::writer(
                 connector("polis-api-comment-notifications/1")?,
                 background_limits(),
@@ -118,6 +133,7 @@ impl Writer {
             email: None,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
+            wait: waiting,
         })
     }
 
@@ -144,6 +160,7 @@ impl Writer {
             email: _,
             budget: _,
             reasons: _,
+            wait: _,
         } = self;
         let Background {
             pool: background_pool,
@@ -166,7 +183,21 @@ impl Writer {
             verifier: &self.verifier,
             reads: &self.reads,
             admins: &self.admins,
+            deadline: if self.wait {
+                wait::ADMISSION
+            } else {
+                ADMISSION_DEADLINE
+            },
             seeds: self.seeds,
+        }
+    }
+
+    /// How long a dispatched comment's reply waits for it.
+    fn reply_deadline(&self) -> Duration {
+        if self.wait {
+            wait::COMMENT_REPLY
+        } else {
+            DISPATCH_DEADLINE
         }
     }
 
@@ -261,12 +292,36 @@ pub(crate) enum Configured {
 /// condition below, and both verify participant tokens with the key in
 /// POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE when that is set, and otherwise
 /// with the participant keys the process loaded at startup.
+/// The live writer's wait switch (`wait`). Unset, empty or `0` is off:
+/// admission, the insert and the reply keep the bounds they had before the
+/// switch existed. `1` waits, on the writer's own pools, within `wait`'s
+/// bounds. Read only by the main role, and accepted only beside
+/// `POLIS_API_POST_COMMENTS=1`; another value is a startup error.
+pub(crate) const WAIT_SWITCH: &str = "POLIS_API_POST_COMMENTS_WAIT";
+
 pub(crate) fn configure(
     role: crate::shadow::Role,
     keys: Option<&polis_auth::keys::Keys>,
 ) -> Result<Configured> {
     let value = std::env::var("POLIS_API_POST_COMMENTS").ok();
     let switch = mode(role, parse_switch(value.as_deref())?)?;
+    // The wait switch: never read by the shadow role.
+    let waiting = role == crate::shadow::Role::Main && wait::switch(WAIT_SWITCH)?;
+    anyhow::ensure!(
+        !waiting || switch == Switch::Live,
+        "{WAIT_SWITCH}=1 requires POLIS_API_POST_COMMENTS=1"
+    );
+    // A stop drains dispatched work only; the wait lengthens the insert.
+    anyhow::ensure!(
+        !waiting
+            || wait::fits_drain(
+                &wait::comment_insert(writer_limits()),
+                crate::shutdown::DRAIN_BOUND
+            ),
+        "{WAIT_SWITCH}=1 needs a stop drain of at least {:?}, the comment insert at its longest; this build drains for {:?}",
+        wait::dispatched_worst(&wait::comment_insert(writer_limits())),
+        crate::shutdown::DRAIN_BOUND
+    );
     if switch == Switch::Off {
         return Ok(Configured::Off);
     }
@@ -316,6 +371,7 @@ pub(crate) fn configure(
         |name| config::connector_for_dsn(&dsn, name),
         verifier,
         admins,
+        waiting,
         seeds,
     )?;
     if moderation_email {
@@ -480,6 +536,9 @@ struct Admission<'a> {
     verifier: &'a participant::Verifier,
     reads: &'a Arc<db::Pool>,
     admins: &'a [i32],
+    /// How long admission may take: `ADMISSION_DEADLINE`, or with the wait
+    /// switch `wait::ADMISSION`.
+    deadline: Duration,
     /// Requests carrying the seed flag reach admission.
     seeds: bool,
 }
@@ -689,7 +748,7 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
     let started = tokio::time::Instant::now();
     let lookup = text.clone();
     let admission = tokio::time::timeout(
-        ADMISSION_DEADLINE,
+        writer.deadline,
         writer
             .reads
             .with(move |c| admit(c, &cid, &identity, &lookup, seed).map_err(scrub)),
@@ -1128,7 +1187,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         writer.budget,
         active,
     ));
-    match tokio::time::timeout(DISPATCH_DEADLINE, task).await {
+    match tokio::time::timeout(writer.reply_deadline(), task).await {
         Ok(Ok(Written::Stored { tid, pid })) => {
             match serde_json::to_string(&contract::Success {
                 tid,
@@ -1270,6 +1329,10 @@ pub(crate) fn health(app: &App) -> Js {
             .into(),
         ),
     );
+    // Only with the wait switch on: off, the body is unchanged.
+    if app.post_comments.as_ref().is_some_and(|w| w.wait) {
+        body.set("wait", Js::Bool(true));
+    }
     for (key, value) in [
         ("served", &SERVED),
         ("handedBack", &HANDED_BACK),
