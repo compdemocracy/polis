@@ -146,6 +146,11 @@ pub(in crate::post_votes) mod database {
         Box::new(FIXTURE_LOCK.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// A timing test using the fully migrated fixture also excludes vote fixtures.
+    pub(in crate::post_votes) fn exclusive_fixture_lock() -> Box<dyn std::any::Any> {
+        Box::new(FIXTURE_LOCK.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// A separately owned database uses the published table definitions and
     /// rule, rather than mocking the append or latest-state SQL.
     pub(super) struct Database {

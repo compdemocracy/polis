@@ -549,9 +549,22 @@ fn participation(
     first: usize,
     round: &str,
 ) -> Vec<Answer> {
-    let mut requests: Vec<Request> = (0..MEMBER_VOTES)
+    let requests: Vec<Request> = (0..MEMBER_VOTES)
         .map(|i| ballot((i % 3) as i32, Some(&members[i % 2])))
         .collect();
+    participation_with_votes(rt, app, members, requests, first, round)
+}
+
+/// The same workload and concurrency, with caller-supplied member ballots.
+fn participation_with_votes(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    members: &[String; 2],
+    mut requests: Vec<Request>,
+    first: usize,
+    round: &str,
+) -> Vec<Answer> {
+    assert_eq!(requests.len(), MEMBER_VOTES);
     requests.extend(
         (0..COMMENT_WRITES).map(|i| comment(&format!("{round}: comment {i}"), &members[i % 2])),
     );
@@ -1079,3 +1092,6 @@ fn participation_under_first_contact_load(stage: &Stage) {
     assert_eq!(answer.status, 200, "{answer:?}");
     assert_eq!(served_participant(stage, &answer.body).1, 2);
 }
+
+#[path = "report_blocs_load_tests.rs"]
+mod report_blocs_load;
