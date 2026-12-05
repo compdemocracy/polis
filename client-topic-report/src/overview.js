@@ -1,6 +1,7 @@
 /* /report_polis2_beta/<report id>: how the groups differ, the collective
    statements, the topics by importance and consensus, every topic, and how to
    read it. A topic with no narrative report and no statement has its numbers. */
+import { freshnessNotice } from "./freshness.js";
 import { hasScatter, strip } from "./charts.js";
 import { DRAWINGS, commentRows, dotMark, evidence, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
@@ -228,7 +229,7 @@ function statements(report, links) {
 
 export function overviewPage(report, links) {
   return (
-    `<main class="stats vals">${header(report)}${groupsSection(report)}` +
+    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${groupsSection(report)}` +
     `<div data-view="first">${statements(report, links)}${plot(report)}${table(report)}</div><div data-view="topic" hidden></div>` +
     `<div class="col">${reading(report)}${apart(report)}<section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>`
   );

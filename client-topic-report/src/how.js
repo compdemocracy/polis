@@ -1,6 +1,7 @@
 /* /report_polis2_beta/<report id>/how: what ran, in order, from what the report
    itself records. Nothing is said here that the document or its contract does
    not hold, but for the last step, which is true of any report. */
+import { freshnessNotice } from "./freshness.js";
 import { code, seconds, thresholdWords, took } from "./statement.js";
 import { at, day, esc, list, modelName, num, plural } from "./words.js";
 
@@ -70,6 +71,6 @@ export function howPage(report, links) {
   const items = steps.map(([title, body], i) => `<li id="step-${i + 1}"><h2>${title}</h2>${body}</li>`).join("");
   return (
     `<main class="stats vals how"><nav class="crumb"><a href="${links.report}">${report.statements.length ? "All collective statements" : "The report"}</a></nav>` +
-    `<header class="top"><h1>How was this generated?</h1><p class="desc">${esc(report.title)}</p><p class="desc">What ran, in order, from the records kept of it.</p></header><ol class="steps2">${items}</ol></main>`
+    `<header class="top"><h1>How was this generated?</h1><p class="desc">${esc(report.title)}</p><p class="desc">What ran, in order, from the records kept of it.</p></header>${freshnessNotice(report)}<ol class="steps2">${items}</ol></main>`
   );
 }

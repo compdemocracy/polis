@@ -6,6 +6,7 @@
  *
  * Votes are named counts everywhere: [agree, disagree, pass, voted].
  */
+import { readFreshness } from "./freshness.js";
 import { days, modelName, smart } from "./words.js";
 
 /* A comment needs this many voters before its importance can place it. */
@@ -156,6 +157,7 @@ export function readDocument(doc) {
     heldBack: doc.held_back,
     topicsMade: doc.topics.length,
     readAt: doc.read_at_ms,
+    freshness: readFreshness(doc.freshness, doc.read_at_ms),
     run: doc.run,
     math: doc.math,
     rule: doc.rule,

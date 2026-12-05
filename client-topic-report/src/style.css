@@ -2172,3 +2172,11 @@ p + .tw {
 h1:focus {
   outline: none;
 }
+
+/* Keep capture status legible before the report's content on every page. */
+.freshness {
+  margin: 24px 0;
+  padding: 16px;
+  border: 1px solid currentColor;
+  line-height: 1.5;
+}
