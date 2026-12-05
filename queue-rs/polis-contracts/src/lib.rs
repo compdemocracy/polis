@@ -23,6 +23,7 @@ pub mod delphi_result_read;
 pub mod delphi_run;
 pub mod delphi_run_read;
 pub mod delphi_topic_map;
+pub mod delphi_topic_report;
 pub mod delphi_visualizations;
 pub mod domain_whitelist;
 pub mod einvites_read;
@@ -58,6 +59,9 @@ pub mod reports_read;
 pub mod robots;
 pub mod schema;
 pub mod topic_prioritize;
+/// The topic report: one stored document per conversation and run, and its
+/// numbers.
+pub mod topic_report;
 pub mod topic_selections;
 pub mod topic_stats;
 pub mod treevite_csv;

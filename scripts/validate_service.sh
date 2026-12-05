@@ -139,6 +139,7 @@ polis_api_ready() {
             ["delphiResult", "POLIS_API_DELPHI_RESULT_READS"],
             ["delphiRun", "POLIS_API_DELPHI_RUN_READS"],
             ["delphiTopicMap", "POLIS_API_DELPHI_TOPIC_MAP_READS"],
+            ["delphiTopicReport", "POLIS_API_DELPHI_TOPIC_REPORT_READS"],
             ["delphiVisualizations", "POLIS_API_DELPHI_VISUALIZATIONS_READS"],
             ["domainWhitelist", "POLIS_API_DOMAIN_WHITELIST_READS"],
             ["einvitesRead", "POLIS_API_EINVITES_READ_READS"],

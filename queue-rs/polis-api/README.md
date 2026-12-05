@@ -1576,6 +1576,109 @@ made, `maxRewriting` at most at once, `formsReused`, `formsKept` and
 reads none of them; it reads named fields only (`status`, `mathEnv`,
 `routing`, `pools.common`, `postVotes`, `version`, `commit`).
 
+### Topic report (off by default)
+
+`GET` and `HEAD /api/v3/delphi/topicReport?report_id=…` answer the topic
+report of the report's conversation: one `polis-topic-report/1` document, its
+numbers and its texts (`polis-contracts/src/topic_report`, and the README
+there). With nothing stored the answer is 200 with `reason: not_stored` and no
+`schema`. The answers are `polis-contracts/src/delphi_topic_report.rs`. A
+Rust-only route: Node has no handler for this path, so a hand-back is its 404.
+
+The jobs store the numbers and each text by itself, and the route puts them
+together. Each stored document is checked whole and gets the texts that name it
+and hold; one that does not hold is left out and logged
+(`delphi_topic_report_left_out`, with the conversation, the job and the
+document, and never words). The default is the newest complete numbers by capture
+time, with only texts bound to that numbers digest. Missing text never keeps an
+older capture in front, and a delayed older completion never replaces newer
+numbers. Equal capture times retain stored order.
+
+The response adds `version` (the immutable numbers digest), `versions` (a bounded
+list of `{numbers_sha256, read_at_ms}` dated captures, newest first), and
+`freshness` alongside the document fields. `?version=<numbers digest>` reads that
+capture with its matching text and current visibility filtering; an unavailable
+version is 404 `polis_err_topic_report_version_not_found`, never the latest
+capture. The storage reader includes a requested older capture even outside the recent
+list, within the existing document/byte bounds. `madeOfOlder` counts forms explicitly
+made from a historical capture.
+
+Freshness says `fresh` when both raw-count deltas are zero, or `stale` when
+either is positive, with `captured_at_ms`, `new_votes`, and `new_comments`.
+One statement counts all vote rows and all submitted comments for the conversation
+once each on the report pool, capped by its statement timeout and remaining
+request deadline. Revotes, passes, importance rows and held-back comments count;
+creation timestamps and latest-answer totals are not submission boundaries.
+Counts are compared with `inputs.freshness` in the numbers job's captured atom.
+The storage reader binds each atom to its producing job and numbers output and
+includes it in the bounded read. Reports without a baseline say `unknown` with
+`reason: capture_boundary_unavailable`. Failed counts produce `unknown` with
+`reason: observation_unavailable`; counts below the captured baseline, or an
+observation dated before capture, produce `unknown` with
+`reason: observation_incomparable`. These optional observation failures preserve
+the stored report and its current visibility filtering, without invented zeroes.
+Every freshness form includes `checked_at_ms`: the database statement time for
+successful observations, or the API clock when an observation fails or missing
+capture metadata is assessed. Identical observations may reuse that actual time
+within its clock minute; recovery changes cache matching and the ETag.
+The count transaction has one absolute transport deadline covering setup,
+counting, commit and rollback, with 500 ms reserved from the overall request
+budget for the saved response. Required report/visibility failures and exhausted
+whole-request deadlines still refuse the request. Deltas assume stored history
+has not been removed and replaced; raw totals cannot detect that replacement.
+Freshness is outside the numbers digest, inside the response ETag, and part of
+cache matching. No schema or participation-path change is made.
+
+Comments participants are not shown now (inactive, muted, moderated out, or not
+accepted under strict moderation: what `/api/v3/comments` leaves out) are taken
+out of it with every sentence that cites them. The numbers stay as they were
+worked out. Everyone gets this form, moderators too; the route reads no
+identity. The ETag is the SHA-256 of the form sent.
+
+**Where it is stored** is `src/delphi_topic_report_store.rs`. It reads completed
+`topic_report_numbers` publications from the result views, `Delphi_TopicReport`
+through `pd_result_artifact_wire`, and each producing job's immutable input
+through `pd_topic_report_atom`. Environment, conversation, publication scope,
+producer, source run, document digest, atom digest and capture time must agree.
+No queue operation or numbers job runs in a request. Text result families are
+not yet published, so production reads currently contain numbers only.
+
+The SQL checks family and atom sizes before decoding them, selects at most four
+captures (newest by capture time, with a requested digest included), and bounds
+their combined document/atom bytes before transferring bodies to the API.
+Each request re-reads storage, including cached responses; the cache is disposable.
+A missing result stays `not_stored`, oversized data is 422, and a broken binding
+or digest is unreadable. Migrations through 000057 are required; no migration
+or grant is applied by the route.
+
+Both switches default off: `POLIS_API_DELPHI_TOPIC_REPORT_READS=1` in polis-api
+and `RUST_API_ROUTES=delphiTopicReport` in nginx. It reads the env that
+`POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` names (the named runs' env; startup
+refuses without it) on its own read-only pool,
+`POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` (a login that reads `reports`,
+`comments`, `conversations` and vote counts, plus SELECT on
+`delphi_result_jobs`/`delphi_result_publications` and EXECUTE on
+`pd_result_artifact_wire(text,uuid,text)`/`pd_topic_report_atom(text,uuid)`):
+two connections, 50 ms to get one, 1 s a statement. The capture-only
+`polis_topic_report_reader` role does not itself grant the route's report/result
+reads; a dedicated route login needs those read grants too. Queue execution
+privileges are unnecessary. One absolute transport deadline covers the entire
+request's database operation.
+
+The participation path shares no connection and no place with it; it shares the
+CPU and the database server. A request takes one of four places before anything
+is read; with none free, no connection, or past its 3 s
+deadline it is 503 `polis_err_topic_report_busy` with `Retry-After: 1`. nginx
+lets 20 a second through, and 40 more at once, and answers the same itself over
+that. The connection goes back before anything is put together. One form is made
+at a time, off the runtime's threads, and the process then makes none for nine
+times as long as it took (at most 2 s); up to 64 forms and 16 MiB are kept, and a
+refusal as a form is. At most three requests make one or wait to, so one place is
+left for those whose form is kept.
+`slower_reads_cannot_occupy_next_statement_slots` holds this route's pool full
+beside the next comment. `delphiTopicReportServed`, `delphiTopicReportFallback`
+and `delphiTopicReport` are on `/health`.
+
 ### Statement importance (off by default)
 
 `GET /api/v3/statements/importance?conversation_id=…` returns

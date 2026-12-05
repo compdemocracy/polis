@@ -1,0 +1,52 @@
+# GET and HEAD /api/v3/delphi/topicReport without a body go to polis-api
+# (RUST_API_ROUTES contains delphiTopicReport); any other request on this path
+# goes straight to Node (418 here is only an internal hand-over, never sent).
+#
+# A Rust-only route: Node has no handler for this path, so every hand-over to
+# Node (a request polis-api does not model, its 502, or no answer in time)
+# reaches Node's 404. polis-api's 503 (the route shedding its own load; it
+# carries Retry-After) and its 500s are passed through to the client. It
+# answers or sheds within 3 seconds, so the read timeout is 5.
+#
+# At most 20 requests a second reach polis-api from this box, and 40 more at
+# once (the zone, polis_topic_report, is in upstreams.conf). A request over the
+# bound is answered by nginx itself with what polis-api sheds with, so a flood
+# of report requests takes neither the CPU nor the database time the
+# participation routes need. 429 is only the internal hand-over to that
+# location, never sent.
+location = /api/v3/delphi/topicReport {
+    error_page 418 = @polis_node_api;
+    if ($polis_api_plain = 0) {
+        return 418;
+    }
+    limit_req zone=polis_topic_report burst=40 nodelay;
+    limit_req_status 429;
+    limit_req_log_level info;
+    error_page 429 = @polis_topic_report_over_bound;
+    proxy_pass http://$polis_api_target;
+    proxy_intercept_errors on;
+    error_page 502 504 = @polis_node_api;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+    proxy_connect_timeout 100ms;
+    proxy_send_timeout 100ms;
+    proxy_read_timeout 5s;
+    # A report is up to 1.5 MiB. nginx takes all of it from polis-api at once,
+    # in memory and never a temporary file, so a slow reader holds nginx's
+    # buffers, not polis-api's memory or its socket.
+    proxy_buffering on;
+    proxy_buffer_size 16k;
+    proxy_buffers 32 64k;
+    proxy_busy_buffers_size 128k;
+    proxy_max_temp_file_size 0;
+    proxy_request_buffering off;
+}
+
+# nginx's own answer to a report request over the bound: what polis-api answers
+# when the route sheds its own load, status, headers and body.
+location @polis_topic_report_over_bound {
+    default_type application/json;
+    add_header Retry-After 1 always;
+    add_header Cache-Control no-store always;
+    return 503 '{"status":"error","message":"polis_err_topic_report_busy"}';
+}

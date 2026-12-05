@@ -269,6 +269,132 @@ and encodes back to its own bytes.
 unchanged `delphi_job_result` types; the `delphi-run/1` companion supplies
 per-family producer provenance. The two route switches remain off by default.
 
+## `polis-topic-report/1`
+
+The topic report of one conversation: one stored document per conversation
+and Delphi run, of one moment. It holds the run's topics in the report's
+order, the comments participants are shown, the votes on them by opinion
+group, the numbers the votes give, and, where they are written, how the groups
+differ and each topic's narrative report and collective statement. No route serves it and no job
+stores it yet. The types are in `src/topic_report/mod.rs`, the numbers in
+`src/topic_report/numbers.rs`.
+
+**Votes are named counts** (`{"agree": 30, "disagree": 5, "pass": 13}`), never
+signed numbers. Whoever reads stored votes decodes them with the storage
+convention before they come here. A document holds no participant.
+
+**One moment, and the math.** Everyone's votes, each group's votes, the
+importance and the comments' moderation are read at one moment
+(`read_at_ms`). Who is in which group, and which comments represent it, are the
+math's: `math` names that result (its environment and its tick, or null when
+they are not known).
+
+**The comments it does not hold.** `conversation.comments` says how many
+comments were `submitted`, how many of them were `moderated_out`, and how many
+are `waiting`: no moderator has looked at them, and participants are shown none
+until one does (0 where a comment is shown without that). With the comments in
+the document these are never more than were submitted, and can be fewer: a
+comment can be inactive or muted, or newer than the run.
+
+**What the inputs cannot hide.** They are refused when the groups have more
+votes than everyone, when there are more comments than were submitted, and, as
+a check on the sign, when the votes say the opposite of the math about most
+representative comments: the math read the votes by itself. One whose votes say
+neither does not count. That needs two groups and a representative comment that
+counts. Nothing in the counts shows everyone's votes read later than the
+groups': the job that reads them has to test that it is one read.
+
+**The numbers.**
+
+| Number | What it is |
+|---|---|
+| `consensus` of a comment | Group-informed consensus: the mean over the groups of `(agree + 1) / (agree + disagree + 2)`, the number the report's topic pages show, bit for bit. 1 is all groups agree, 0 all groups disagree. |
+| `consensus_either_way` | The larger of that and the same number for disagreeing. |
+| `inclusion` | `agree` when `consensus` is 0.8 or more, `disagree` when the same number for disagreeing is (`consensus` 0.2 or less), both only with votes from at least 5% of every group; else `not_enough`, or `too_few_votes` when some group has too few. |
+| `same_side` | Every group leans the same way: in every group more agree than disagree, or in every group more disagree than agree. False with fewer than two groups: one group is not all of them. Only where this is true may a page or a text say "all groups agree" of a comment, or "all groups disagree". With three groups or more a comment can have enough consensus while one group is even or leans the other way. |
+| `distance` | How far apart the groups are on a comment: the highest group's share of agree less the lowest's. |
+| `sides` | What each group did with a comment at a 90% interval: `agrees`, `disagrees` or `nobody_agreed` (it disagrees, and nobody in it agreed). A group that is on no side is `too_few_votes` (three agrees and disagrees or fewer: it would be on no side were they all the same), `split` (40% to 60% of its agrees and disagrees are agrees) or `neither` (a lean its votes cannot say clearly). It is the stricter fact, and the text on how the groups differ goes by it: a group can lean with all the others and be on no side. |
+| `representative` of a group | The comments the math chose for it, and whether by agreeing or disagreeing. |
+| `apart` | The 40 comments the groups are furthest apart on, of those that are `not_enough` and that the groups are not together on. They are together when all clearly agree, when all clearly disagree, and when all lean the same way (`same_side`) with none of them clearly on a side: a comment few people voted on and nobody opposed, say. The list is by distance and no distance is too small for it, so in a united conversation it can end with comments the groups hardly differ on, such as one where a group is clearly on a side and the others lean the same way. One with fewer than two groups has none. |
+| `importance` | The share of votes that said important, plain. Null for everything when nobody in the conversation said it (fewer votes than the rule's `importance_least`, which is 1); `order` is then `consensus`. |
+| a topic's `consensus`, `consensus_either_way` | The means over its comments. |
+| a topic's `included` | Its comments with enough consensus, most important first, then by `consensus_either_way`, then by votes. A collective statement is written from the first ten. |
+| a topic's `chosen` | Which texts the rule gives it: a narrative report for the top third of the topics, at least 3 and at most 10; a collective statement for those of them with 3 comments or more to include. A text it does not give is refused. |
+
+Topics are ordered by importance, then by `consensus_either_way`, then by
+votes. A topic that holds exactly the comments of a finer one is that topic's
+other name (`also`), not a second topic. The thresholds are in the document
+(`rule`), so an older document still says what its numbers mean.
+
+Where this differs from the report's topic pages
+(`client-report/src/util/consensusThreshold.js`): a comment all groups
+disagree with can be included, and a voter is counted once in the share of a
+group that voted (the pages add agrees and disagrees to a count that already
+holds them).
+
+With three groups or more, a comment that is exactly on 0.8 by hand can come
+out one bit under it and not be included, depending on the order of the groups:
+the number is kept as the pages have it.
+
+**How the groups differ** is one text for the conversation: a few sentences for
+each group, from each group's representative comments and those of `apart`.
+Every clause names its comment and what it claims every group did with it, and
+the document refuses a claim the votes do not bear out. A claim may say less
+than the votes: `disagrees` where nobody agreed, `neither` where the group is
+split. Never more: only a group whose side is `split` may be written as "split".
+It may be absent, and needs two groups.
+
+**The other texts.** A narrative or a statement is sentences of clauses, and every
+clause cites at least one comment, each once: of its topic for a narrative, of
+the comments the rule offers for a statement. Each text carries how it was
+generated (`made`: the job, the model, the effort, the instructions' version
+and digest, the digest of the whole request, the tokens, the times) and the
+digest of the document it was written from (`numbers_sha256`, which texts do not
+change).
+
+**Putting the texts in.** `Report::with_texts` refuses them all when one does not
+hold, for a job that must know that its text does. `Report::with_texts_that_hold`
+leaves that one out, and says which and why, for whoever serves the document.
+When the numbers are worked out again, the texts still name the document they
+were written from: serve the newest complete numbers with only their matching
+texts. Missing text does not delay newer numbers; keep older captures as dated
+versions.
+
+**What a reader gets.** Comments can be held back after the document was stored
+(moderated out, say). `Report::for_reader` gives the same document without them:
+each one's words and votes, its id in every list, and every sentence that cites
+it. A narrative's paragraph goes whole when one of its sentences does: its title
+cites nothing and can be about that comment, and the sentences after it can lean
+on it. A statement and what is said of each group keep their other sentences. A
+text with nothing left is null, and a narrative can have no `lead`. The numbers,
+the topics and their order stay as they were stored, so a topic's totals still
+count such a comment, and `held_back` says how many comments were taken out (0
+in a stored document). It is the last step, after the texts are in: such a form
+is not for `check`.
+
+**Checking one.** `Report::check` works every number out again from the stored
+document's own counts and rule and refuses a document that says otherwise.
+
+**Compiling it in another crate** takes `serde`, `sha2` and `serde_json` with
+`float_roundtrip`. Without that a digest comes out different; a test inside
+`mod.rs` fails in a crate that does not have it.
+
+**Fixtures**, under `tests/fixtures/topic-report/`:
+
+- `biodiversity.report.json`: a public conversation, two groups, numbers only,
+  and nobody could say important. `record.cjs` makes its inputs from the public
+  data in this repository, and records the consensus the report's own
+  JavaScript gives each comment, which the test compares to the last bit.
+- `three-groups.report.json`: a small made-up conversation with three groups,
+  importance, how the groups differ, one narrative and one statement. How its
+  texts were generated is placeholders.
+- `three-groups.reader.json`: the same as a reader gets it with comment 2 held
+  back. Its narrative has no lead, and one of its two paragraphs.
+
+To write a document from a case file:
+`cargo run -p polis-contracts --example topic_report < case.json` (from
+`polis-cli/`). Comment ids after `--` give the reader's form without them.
+
 ## Reading the clustering and the run a result belongs to (`delphi_provenance`)
 
 No wire format is defined here. This module reads, as types, the identity a

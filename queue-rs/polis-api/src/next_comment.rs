@@ -1161,6 +1161,10 @@ mod tests {
             Connector::Plain(Box::new(pg.clone())),
             crate::votes_famous::auth_pool_limits(),
         ));
+        app.delphi_topic_report_db = Some(db::Pool::new(
+            Connector::Plain(Box::new(pg.clone())),
+            crate::delphi_topic_report::pool_limits(),
+        ));
         // The narrative key routes' own pool (a writer: they add and revoke
         // keys) and their identity pool, sized as in production.
         app.delphi_narrative_keys = Some(crate::delphi_narrative_keys::NarrativeKeys::new(
@@ -1289,7 +1293,7 @@ mod tests {
         ] {
             assert_eq!(answered(&control, headers).await.status, 200, "{headers:?}");
         }
-        // Each of the 22 pools this test saturates stays full through all loaded
+        // Each of the 23 pools this test saturates stays full through all loaded
         // reads. Counters and available permits witness occupancy directly;
         // a task handle alone could still be pending after releasing its slot.
         let slower = [
@@ -1334,6 +1338,7 @@ mod tests {
                 "featured participants identity",
                 app.votes_famous_auth_db.as_ref().unwrap(),
             ),
+            ("topic report", app.delphi_topic_report_db.as_ref().unwrap()),
             (
                 "narrative keys",
                 &app.delphi_narrative_keys.as_ref().unwrap().pool,

@@ -775,7 +775,7 @@ fn json<T: serde::Serialize>(
 
 /// The entity tags of `If-None-Match` as the stored digests they name (`*`
 /// stays `*`), at most eight.
-fn client_tags(req: &Request) -> Vec<String> {
+pub(crate) fn client_tags(req: &Request) -> Vec<String> {
     let Some(raw) = req.headers.get("if-none-match") else {
         return Vec::new();
     };
@@ -821,7 +821,7 @@ fn failure(e: &anyhow::Error) -> Refused {
 /// (class 22) is told apart here, while its error is still typed. Such a
 /// failure is a 500 that names nothing; every other is `Err`, the route
 /// shedding (503).
-fn classified<T>(r: anyhow::Result<T>) -> anyhow::Result<Result<T, Refused>> {
+pub(crate) fn classified<T>(r: anyhow::Result<T>) -> anyhow::Result<Result<T, Refused>> {
     match r {
         Ok(v) => Ok(Ok(v)),
         Err(e) => match failure(&e) {

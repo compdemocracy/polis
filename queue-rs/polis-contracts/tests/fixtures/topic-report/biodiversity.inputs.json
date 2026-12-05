@@ -1,0 +1,3771 @@
+{
+ "inputs": {
+  "run": {
+   "job_id": "b21561a3-d565-4e14-98fe-46b9169040f8",
+   "created_at": "2026-11-11T02:48:21.639910",
+   "selection": null,
+   "topic_model": "qwen2.5:1.5b"
+  },
+  "read_at_ms": 1569214726000,
+  "math": null,
+  "conversation": {
+   "title": "Protecting and Restoring NZ’s Biodiversity",
+   "participants": 536,
+   "comments": {
+    "submitted": 316,
+    "moderated_out": 162,
+    "waiting": 0
+   },
+   "first_vote_ms": 1564963367000,
+   "last_vote_ms": 1569214726000
+  },
+  "groups": [
+   {
+    "id": 0,
+    "members": 72,
+    "representative": [
+     {
+      "comment": 79,
+      "by": "agree"
+     },
+     {
+      "comment": 61,
+      "by": "agree"
+     },
+     {
+      "comment": 40,
+      "by": "agree"
+     },
+     {
+      "comment": 64,
+      "by": "agree"
+     },
+     {
+      "comment": 242,
+      "by": "disagree"
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "members": 371,
+    "representative": [
+     {
+      "comment": 17,
+      "by": "agree"
+     },
+     {
+      "comment": 22,
+      "by": "agree"
+     },
+     {
+      "comment": 242,
+      "by": "agree"
+     },
+     {
+      "comment": 26,
+      "by": "agree"
+     },
+     {
+      "comment": 79,
+      "by": "disagree"
+     }
+    ]
+   }
+  ],
+  "comments": [
+   {
+    "id": 0,
+    "text": "I am under 30 years of age",
+    "votes": {
+     "agree": 45,
+     "disagree": 138,
+     "pass": 29
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 6,
+      "disagree": 25,
+      "pass": 4
+     },
+     {
+      "agree": 39,
+      "disagree": 109,
+      "pass": 24
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "text": "I am 30 years old or older but under 55 years of age",
+    "votes": {
+     "agree": 94,
+     "disagree": 95,
+     "pass": 29
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 13,
+      "disagree": 17,
+      "pass": 5
+     },
+     {
+      "agree": 78,
+      "disagree": 76,
+      "pass": 24
+     }
+    ]
+   },
+   {
+    "id": 2,
+    "text": "I am 55 years old or older",
+    "votes": {
+     "agree": 50,
+     "disagree": 142,
+     "pass": 27
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 21,
+      "pass": 5
+     },
+     {
+      "agree": 38,
+      "disagree": 116,
+      "pass": 22
+     }
+    ]
+   },
+   {
+    "id": 5,
+    "text": "I live in a NZ town (population less than 50,000)",
+    "votes": {
+     "agree": 48,
+     "disagree": 125,
+     "pass": 26
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 18,
+      "disagree": 12,
+      "pass": 4
+     },
+     {
+      "agree": 30,
+      "disagree": 110,
+      "pass": 21
+     }
+    ]
+   },
+   {
+    "id": 8,
+    "text": "I live in a medium-sized NZ city",
+    "votes": {
+     "agree": 43,
+     "disagree": 127,
+     "pass": 30
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 4,
+      "disagree": 25,
+      "pass": 5
+     },
+     {
+      "agree": 36,
+      "disagree": 99,
+      "pass": 25
+     }
+    ]
+   },
+   {
+    "id": 9,
+    "text": "I live in a large NZ city",
+    "votes": {
+     "agree": 97,
+     "disagree": 85,
+     "pass": 20
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 7,
+      "disagree": 24,
+      "pass": 3
+     },
+     {
+      "agree": 88,
+      "disagree": 58,
+      "pass": 16
+     }
+    ]
+   },
+   {
+    "id": 10,
+    "text": "I live in a rural area in NZ",
+    "votes": {
+     "agree": 60,
+     "disagree": 113,
+     "pass": 26
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 22,
+      "disagree": 7,
+      "pass": 5
+     },
+     {
+      "agree": 38,
+      "disagree": 104,
+      "pass": 20
+     }
+    ]
+   },
+   {
+    "id": 17,
+    "text": "Aotearoa New Zealand’s biodiversity is in crisis",
+    "votes": {
+     "agree": 278,
+     "disagree": 34,
+     "pass": 32
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 24,
+      "disagree": 31,
+      "pass": 12
+     },
+     {
+      "agree": 252,
+      "disagree": 3,
+      "pass": 20
+     }
+    ]
+   },
+   {
+    "id": 19,
+    "text": "Ecosystems are interconnected and biodiversity should be managed in a coordinated way across boundaries",
+    "votes": {
+     "agree": 303,
+     "disagree": 11,
+     "pass": 20
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 42,
+      "disagree": 10,
+      "pass": 14
+     },
+     {
+      "agree": 261,
+      "disagree": 1,
+      "pass": 6
+     }
+    ]
+   },
+   {
+    "id": 20,
+    "text": "The Biodiversity Strategy should take an intergenerational view",
+    "votes": {
+     "agree": 286,
+     "disagree": 11,
+     "pass": 23
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 46,
+      "disagree": 5,
+      "pass": 14
+     },
+     {
+      "agree": 240,
+      "disagree": 6,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 21,
+    "text": "The Biodiversity Strategy should encourage innovation and action, even when information is incomplete",
+    "votes": {
+     "agree": 235,
+     "disagree": 35,
+     "pass": 56
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 23,
+      "disagree": 24,
+      "pass": 16
+     },
+     {
+      "agree": 211,
+      "disagree": 11,
+      "pass": 40
+     }
+    ]
+   },
+   {
+    "id": 22,
+    "text": "The Biodiversity Strategy needs to prioritise conserving our indigenous species",
+    "votes": {
+     "agree": 276,
+     "disagree": 39,
+     "pass": 36
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 24,
+      "disagree": 33,
+      "pass": 12
+     },
+     {
+      "agree": 249,
+      "disagree": 6,
+      "pass": 24
+     }
+    ]
+   },
+   {
+    "id": 23,
+    "text": "Our physical and mental health and prosperity depends on our natural environment",
+    "votes": {
+     "agree": 312,
+     "disagree": 6,
+     "pass": 15
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 52,
+      "disagree": 3,
+      "pass": 6
+     },
+     {
+      "agree": 254,
+      "disagree": 3,
+      "pass": 8
+     }
+    ]
+   },
+   {
+    "id": 24,
+    "text": "Biodiversity management decisions need to be informed by the best available information",
+    "votes": {
+     "agree": 292,
+     "disagree": 6,
+     "pass": 20
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 47,
+      "disagree": 5,
+      "pass": 12
+     },
+     {
+      "agree": 245,
+      "disagree": 1,
+      "pass": 8
+     }
+    ]
+   },
+   {
+    "id": 25,
+    "text": "Nature has the right to exist for its own sake, regardless of any benefits we may get from it",
+    "votes": {
+     "agree": 274,
+     "disagree": 14,
+     "pass": 29
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 41,
+      "disagree": 6,
+      "pass": 15
+     },
+     {
+      "agree": 231,
+      "disagree": 8,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 26,
+    "text": "More money and resources must be spent to protect and restore biodiversity and ecosystem services",
+    "votes": {
+     "agree": 289,
+     "disagree": 26,
+     "pass": 31
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 29,
+      "disagree": 22,
+      "pass": 14
+     },
+     {
+      "agree": 259,
+      "disagree": 4,
+      "pass": 17
+     }
+    ]
+   },
+   {
+    "id": 27,
+    "text": "Local, district and regional plans and/or strategies, as well as national tools (e.g. National Policy Statements and legislation) should guide action on the ground",
+    "votes": {
+     "agree": 245,
+     "disagree": 28,
+     "pass": 49
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 27,
+      "disagree": 17,
+      "pass": 18
+     },
+     {
+      "agree": 217,
+      "disagree": 11,
+      "pass": 30
+     }
+    ]
+   },
+   {
+    "id": 28,
+    "text": "We must invest in science and technology to achieve the vision and long-term outcomes of the  Biodiversity Strategy",
+    "votes": {
+     "agree": 280,
+     "disagree": 24,
+     "pass": 34
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 30,
+      "disagree": 20,
+      "pass": 13
+     },
+     {
+      "agree": 249,
+      "disagree": 4,
+      "pass": 20
+     }
+    ]
+   },
+   {
+    "id": 29,
+    "text": "The biodiversity system needs more collaborative decision-making that involves all affected parties",
+    "votes": {
+     "agree": 231,
+     "disagree": 32,
+     "pass": 65
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 50,
+      "disagree": 4,
+      "pass": 11
+     },
+     {
+      "agree": 181,
+      "disagree": 28,
+      "pass": 52
+     }
+    ]
+   },
+   {
+    "id": 30,
+    "text": "Non-indigenous ecosystems and species can be valuable for biodiversity and ecosystem services",
+    "votes": {
+     "agree": 196,
+     "disagree": 70,
+     "pass": 82
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 55,
+      "disagree": 3,
+      "pass": 8
+     },
+     {
+      "agree": 140,
+      "disagree": 67,
+      "pass": 74
+     }
+    ]
+   },
+   {
+    "id": 31,
+    "text": "Roles and responsibilities in the biodiversity system need to be better defined and communicated",
+    "votes": {
+     "agree": 205,
+     "disagree": 10,
+     "pass": 88
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 36,
+      "disagree": 7,
+      "pass": 20
+     },
+     {
+      "agree": 168,
+      "disagree": 3,
+      "pass": 68
+     }
+    ]
+   },
+   {
+    "id": 32,
+    "text": "We should prioritise research and development into alternatives to 1080 poison",
+    "votes": {
+     "agree": 190,
+     "disagree": 88,
+     "pass": 72
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 45,
+      "disagree": 6,
+      "pass": 11
+     },
+     {
+      "agree": 144,
+      "disagree": 81,
+      "pass": 61
+     }
+    ]
+   },
+   {
+    "id": 33,
+    "text": "Biodiversity management should recognise the value of mātauranga Māori and practical knowledge, right from planning through to monitoring success",
+    "votes": {
+     "agree": 251,
+     "disagree": 47,
+     "pass": 70
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 27,
+      "disagree": 24,
+      "pass": 18
+     },
+     {
+      "agree": 222,
+      "disagree": 22,
+      "pass": 51
+     }
+    ]
+   },
+   {
+    "id": 34,
+    "text": "Priority should be given to developing humane ways of eradicating pests such as possums and rats at scale",
+    "votes": {
+     "agree": 194,
+     "disagree": 89,
+     "pass": 59
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 34,
+      "disagree": 18,
+      "pass": 13
+     },
+     {
+      "agree": 158,
+      "disagree": 71,
+      "pass": 45
+     }
+    ]
+   },
+   {
+    "id": 35,
+    "text": "The Biodiversity Strategy should recognise the Treaty of Waitangi and the principles of partnership, protection and participation",
+    "votes": {
+     "agree": 281,
+     "disagree": 46,
+     "pass": 46
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 33,
+      "disagree": 23,
+      "pass": 13
+     },
+     {
+      "agree": 243,
+      "disagree": 23,
+      "pass": 31
+     }
+    ]
+   },
+   {
+    "id": 36,
+    "text": "A partnership between tangata whenua and the Crown should reflect aspirations for the co-management of nature",
+    "votes": {
+     "agree": 258,
+     "disagree": 33,
+     "pass": 57
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 28,
+      "disagree": 19,
+      "pass": 19
+     },
+     {
+      "agree": 225,
+      "disagree": 13,
+      "pass": 38
+     }
+    ]
+   },
+   {
+    "id": 37,
+    "text": "Māori must hold key roles in biodiversity governance structures",
+    "votes": {
+     "agree": 223,
+     "disagree": 89,
+     "pass": 83
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 19,
+      "disagree": 35,
+      "pass": 16
+     },
+     {
+      "agree": 201,
+      "disagree": 53,
+      "pass": 65
+     }
+    ]
+   },
+   {
+    "id": 38,
+    "text": "There is a need to consider and remove or alter any legislative blocks that prevent whānau or hapū from exercising kaitiakitanga/stewardship",
+    "votes": {
+     "agree": 157,
+     "disagree": 76,
+     "pass": 122
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 18,
+      "disagree": 32,
+      "pass": 16
+     },
+     {
+      "agree": 137,
+      "disagree": 44,
+      "pass": 104
+     }
+    ]
+   },
+   {
+    "id": 39,
+    "text": "There must be a programme in place to help Māori graduates move into roles at the Department of Conservation and other organisations",
+    "votes": {
+     "agree": 198,
+     "disagree": 97,
+     "pass": 87
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 14,
+      "disagree": 39,
+      "pass": 18
+     },
+     {
+      "agree": 177,
+      "disagree": 57,
+      "pass": 68
+     }
+    ]
+   },
+   {
+    "id": 40,
+    "text": "While indigenous biodiversity should be given priority in protected areas, the rights and incomes of property owners must not be compromised on private land",
+    "votes": {
+     "agree": 73,
+     "disagree": 217,
+     "pass": 49
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 44,
+      "disagree": 13,
+      "pass": 12
+     },
+     {
+      "agree": 28,
+      "disagree": 203,
+      "pass": 37
+     }
+    ]
+   },
+   {
+    "id": 41,
+    "text": "NZ’s economic success relies on both non-indigeneous and indigeneous species",
+    "votes": {
+     "agree": 216,
+     "disagree": 54,
+     "pass": 56
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 51,
+      "disagree": 3,
+      "pass": 9
+     },
+     {
+      "agree": 165,
+      "disagree": 51,
+      "pass": 47
+     }
+    ]
+   },
+   {
+    "id": 42,
+    "text": "Biodiversity is not just a rural issue, there are many biodiversity problems in towns and cities",
+    "votes": {
+     "agree": 291,
+     "disagree": 10,
+     "pass": 15
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 51,
+      "disagree": 6,
+      "pass": 6
+     },
+     {
+      "agree": 239,
+      "disagree": 4,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 43,
+    "text": "Monitoring and evaluation of biodiversity management is crucial to ensure activities are effective and efficient",
+    "votes": {
+     "agree": 281,
+     "disagree": 13,
+     "pass": 22
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 44,
+      "disagree": 10,
+      "pass": 9
+     },
+     {
+      "agree": 236,
+      "disagree": 3,
+      "pass": 13
+     }
+    ]
+   },
+   {
+    "id": 44,
+    "text": "Allowing the private sector to compete in providing biodiversity services would make them more effective and efficient, and drive innovation",
+    "votes": {
+     "agree": 115,
+     "disagree": 89,
+     "pass": 88
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 31,
+      "disagree": 17,
+      "pass": 13
+     },
+     {
+      "agree": 84,
+      "disagree": 72,
+      "pass": 75
+     }
+    ]
+   },
+   {
+    "id": 45,
+    "text": "There are large amounts of land are in public ownership in NZ that could be used to enhance biodiversity (e.g. roadside reserves, schools)",
+    "votes": {
+     "agree": 304,
+     "disagree": 7,
+     "pass": 16
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 57,
+      "disagree": 3,
+      "pass": 6
+     },
+     {
+      "agree": 247,
+      "disagree": 4,
+      "pass": 10
+     }
+    ]
+   },
+   {
+    "id": 46,
+    "text": "Non-indigenous species and habitats can provide benefits for indigenous species",
+    "votes": {
+     "agree": 195,
+     "disagree": 64,
+     "pass": 91
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 55,
+      "disagree": 1,
+      "pass": 11
+     },
+     {
+      "agree": 138,
+      "disagree": 63,
+      "pass": 78
+     }
+    ]
+   },
+   {
+    "id": 47,
+    "text": "Healthy functioning nature is a collective good and private landowners should be compensated if they are protecting or restoring biodiversity or ecosystem services",
+    "votes": {
+     "agree": 167,
+     "disagree": 61,
+     "pass": 70
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 38,
+      "disagree": 12,
+      "pass": 10
+     },
+     {
+      "agree": 128,
+      "disagree": 49,
+      "pass": 60
+     }
+    ]
+   },
+   {
+    "id": 48,
+    "text": "It is the capitalist system, with its drive for ever increasing profits and extraction of natural resources, that is the cause of our environmental crisis",
+    "votes": {
+     "agree": 224,
+     "disagree": 57,
+     "pass": 57
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 34,
+      "disagree": 16,
+      "pass": 13
+     },
+     {
+      "agree": 187,
+      "disagree": 39,
+      "pass": 43
+     }
+    ]
+   },
+   {
+    "id": 50,
+    "text": "We need to move rapidly towards farming practices that promote sustainable food production e.g. the use of locally produced food, using techniques such as permaculture, biodynamics, urban agriculture",
+    "votes": {
+     "agree": 280,
+     "disagree": 16,
+     "pass": 37
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 50,
+      "disagree": 8,
+      "pass": 7
+     },
+     {
+      "agree": 226,
+      "disagree": 8,
+      "pass": 30
+     }
+    ]
+   },
+   {
+    "id": 51,
+    "text": "We should reduce the pressure on our biodiversity by following the advice of the World Economic Forum and other major institutions to invest in creating a circular economy that minimises waste and makes the most of resources",
+    "votes": {
+     "agree": 280,
+     "disagree": 14,
+     "pass": 41
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 46,
+      "disagree": 7,
+      "pass": 14
+     },
+     {
+      "agree": 234,
+      "disagree": 7,
+      "pass": 27
+     }
+    ]
+   },
+   {
+    "id": 53,
+    "text": "To protect and restore biodiversity and ecosystem services we must move away from a fixation on economic growth and towards sustainable production and consumption",
+    "votes": {
+     "agree": 291,
+     "disagree": 14,
+     "pass": 21
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 47,
+      "disagree": 7,
+      "pass": 9
+     },
+     {
+      "agree": 243,
+      "disagree": 6,
+      "pass": 12
+     }
+    ]
+   },
+   {
+    "id": 54,
+    "text": "By 2070, nature in Aotearoa NZ should be healthy, abundant, and thriving",
+    "votes": {
+     "agree": 271,
+     "disagree": 13,
+     "pass": 37
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 39,
+      "disagree": 8,
+      "pass": 14
+     },
+     {
+      "agree": 231,
+      "disagree": 5,
+      "pass": 23
+     }
+    ]
+   },
+   {
+    "id": 55,
+    "text": "Research into CRISPR genome editing must be looked at as a potential pest control tool.",
+    "votes": {
+     "agree": 142,
+     "disagree": 60,
+     "pass": 85
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 18,
+      "disagree": 26,
+      "pass": 13
+     },
+     {
+      "agree": 123,
+      "disagree": 34,
+      "pass": 72
+     }
+    ]
+   },
+   {
+    "id": 56,
+    "text": "Introduced species are not inherently good or bad. Their place in our biodiversity depends on the impact of the specific species.",
+    "votes": {
+     "agree": 233,
+     "disagree": 40,
+     "pass": 34
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 56,
+      "disagree": 1,
+      "pass": 5
+     },
+     {
+      "agree": 177,
+      "disagree": 39,
+      "pass": 29
+     }
+    ]
+   },
+   {
+    "id": 59,
+    "text": "Te ao Maori regarding biodiversity / the environment and science should work together. Each perspective strengthens the other.",
+    "votes": {
+     "agree": 258,
+     "disagree": 32,
+     "pass": 39
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 34,
+      "disagree": 15,
+      "pass": 16
+     },
+     {
+      "agree": 223,
+      "disagree": 17,
+      "pass": 22
+     }
+    ]
+   },
+   {
+    "id": 60,
+    "text": "Indigenous biodiversity enhancement will buffer us from the impacts of climate change.",
+    "votes": {
+     "agree": 165,
+     "disagree": 57,
+     "pass": 80
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 12,
+      "disagree": 32,
+      "pass": 16
+     },
+     {
+      "agree": 152,
+      "disagree": 25,
+      "pass": 64
+     }
+    ]
+   },
+   {
+    "id": 61,
+    "text": "The ecosystem that existed prior to 200 years ago is gone forever. All ecosystems, indigenous or not must be encouraged.",
+    "votes": {
+     "agree": 110,
+     "disagree": 149,
+     "pass": 70
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 51,
+      "disagree": 2,
+      "pass": 10
+     },
+     {
+      "agree": 57,
+      "disagree": 146,
+      "pass": 60
+     }
+    ]
+   },
+   {
+    "id": 62,
+    "text": "Restoration can't occur if destructive actions are ongoing. Stop poison spraying, land clearing, intensive farming.",
+    "votes": {
+     "agree": 162,
+     "disagree": 63,
+     "pass": 74
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 37,
+      "disagree": 13,
+      "pass": 10
+     },
+     {
+      "agree": 125,
+      "disagree": 50,
+      "pass": 64
+     }
+    ]
+   },
+   {
+    "id": 64,
+    "text": "I don't believe any level of Govt have moral ground for deciding this, as they have all allowed this to happen in the first place",
+    "votes": {
+     "agree": 60,
+     "disagree": 186,
+     "pass": 61
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 37,
+      "disagree": 14,
+      "pass": 11
+     },
+     {
+      "agree": 23,
+      "disagree": 171,
+      "pass": 49
+     }
+    ]
+   },
+   {
+    "id": 69,
+    "text": "We must continue to develop innovative ways of educating young people about our biodiversity",
+    "votes": {
+     "agree": 263,
+     "disagree": 13,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 37,
+      "disagree": 11,
+      "pass": 10
+     },
+     {
+      "agree": 224,
+      "disagree": 2,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 70,
+    "text": "The Strategy does not address the underlying economic incentives driving the continued loss of biodiversity e.g. through urban development",
+    "votes": {
+     "agree": 163,
+     "disagree": 6,
+     "pass": 93
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 36,
+      "disagree": 2,
+      "pass": 15
+     },
+     {
+      "agree": 126,
+      "disagree": 4,
+      "pass": 78
+     }
+    ]
+   },
+   {
+    "id": 73,
+    "text": "New Vision: Current and future generations connect with Aotearoa’s’ healthy, abundant and thriving nature, restore it and are restored by it",
+    "votes": {
+     "agree": 212,
+     "disagree": 15,
+     "pass": 55
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 27,
+      "disagree": 8,
+      "pass": 21
+     },
+     {
+      "agree": 182,
+      "disagree": 7,
+      "pass": 34
+     }
+    ]
+   },
+   {
+    "id": 74,
+    "text": "Climate change adaptation should use nature-based solutions to build ecological resilience, and help maintain and restore nature",
+    "votes": {
+     "agree": 230,
+     "disagree": 16,
+     "pass": 40
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 37,
+      "disagree": 10,
+      "pass": 13
+     },
+     {
+      "agree": 192,
+      "disagree": 6,
+      "pass": 27
+     }
+    ]
+   },
+   {
+    "id": 76,
+    "text": "Government should ensure that all riparian protected areas that is manages are fenced from stock damage to vegetation and water quality",
+    "votes": {
+     "agree": 204,
+     "disagree": 23,
+     "pass": 48
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 34,
+      "disagree": 13,
+      "pass": 11
+     },
+     {
+      "agree": 169,
+      "disagree": 10,
+      "pass": 36
+     }
+    ]
+   },
+   {
+    "id": 78,
+    "text": "The protection and enhancement of our biodiversity does not have to cost huge amounts of money.",
+    "votes": {
+     "agree": 137,
+     "disagree": 58,
+     "pass": 90
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 42,
+      "disagree": 4,
+      "pass": 12
+     },
+     {
+      "agree": 95,
+      "disagree": 54,
+      "pass": 78
+     }
+    ]
+   },
+   {
+    "id": 79,
+    "text": "Please stop poisoning our lovely forests from the sky with deadly poison. Mammals and rural hunters are part of our diversity.",
+    "votes": {
+     "agree": 78,
+     "disagree": 220,
+     "pass": 32
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 47,
+      "disagree": 7,
+      "pass": 10
+     },
+     {
+      "agree": 31,
+      "disagree": 210,
+      "pass": 22
+     }
+    ]
+   },
+   {
+    "id": 80,
+    "text": "the biodiversity strategy must be measureable",
+    "votes": {
+     "agree": 194,
+     "disagree": 28,
+     "pass": 55
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 36,
+      "disagree": 9,
+      "pass": 13
+     },
+     {
+      "agree": 155,
+      "disagree": 19,
+      "pass": 42
+     }
+    ]
+   },
+   {
+    "id": 81,
+    "text": "We should innovate to become more inclusive of nature and biodiversity in our city/town designs.",
+    "votes": {
+     "agree": 286,
+     "disagree": 3,
+     "pass": 6
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 55,
+      "disagree": 2,
+      "pass": 4
+     },
+     {
+      "agree": 229,
+      "disagree": 1,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 87,
+    "text": "Biodiversity values on private land can be a liability from a development perspective",
+    "votes": {
+     "agree": 59,
+     "disagree": 114,
+     "pass": 65
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 19,
+      "pass": 20
+     },
+     {
+      "agree": 43,
+      "disagree": 95,
+      "pass": 45
+     }
+    ]
+   },
+   {
+    "id": 88,
+    "text": "The impacts of deer, pigs and trout need to be clearly stated and their cultural links dealt with.",
+    "votes": {
+     "agree": 199,
+     "disagree": 27,
+     "pass": 60
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 21,
+      "pass": 22
+     },
+     {
+      "agree": 182,
+      "disagree": 6,
+      "pass": 38
+     }
+    ]
+   },
+   {
+    "id": 89,
+    "text": "Roadsides and other public land are currently pest plant corridors. Where possible this aspect must be eliminated.",
+    "votes": {
+     "agree": 179,
+     "disagree": 32,
+     "pass": 65
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 25,
+      "disagree": 16,
+      "pass": 15
+     },
+     {
+      "agree": 151,
+      "disagree": 16,
+      "pass": 50
+     }
+    ]
+   },
+   {
+    "id": 91,
+    "text": "Decisions on funding for pest control are made by the same people and successful innovations developed by outsiders are dismissed",
+    "votes": {
+     "agree": 66,
+     "disagree": 94,
+     "pass": 101
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 34,
+      "disagree": 4,
+      "pass": 18
+     },
+     {
+      "agree": 32,
+      "disagree": 90,
+      "pass": 83
+     }
+    ]
+   },
+   {
+    "id": 92,
+    "text": "I don't like using poisons  for pest control but necessary evil until something better is developed.",
+    "votes": {
+     "agree": 224,
+     "disagree": 54,
+     "pass": 37
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 18,
+      "disagree": 34,
+      "pass": 10
+     },
+     {
+      "agree": 204,
+      "disagree": 20,
+      "pass": 27
+     }
+    ]
+   },
+   {
+    "id": 95,
+    "text": "More focus needs to be shifted from charismatic fauna to lesser known, threatened species.",
+    "votes": {
+     "agree": 180,
+     "disagree": 26,
+     "pass": 62
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 26,
+      "disagree": 15,
+      "pass": 19
+     },
+     {
+      "agree": 153,
+      "disagree": 11,
+      "pass": 43
+     }
+    ]
+   },
+   {
+    "id": 96,
+    "text": "Biodiversity includes all life forms. In nature there are no such things as Pests. There is no such thing as being cruel to be kind.",
+    "votes": {
+     "agree": 39,
+     "disagree": 150,
+     "pass": 35
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 21,
+      "disagree": 14,
+      "pass": 6
+     },
+     {
+      "agree": 18,
+      "disagree": 136,
+      "pass": 29
+     }
+    ]
+   },
+   {
+    "id": 99,
+    "text": "The Maori perspective should not be bought, bent and manipulated in order to incorporate it into what is essentially a pakeha view.",
+    "votes": {
+     "agree": 111,
+     "disagree": 23,
+     "pass": 79
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 11,
+      "pass": 11
+     },
+     {
+      "agree": 96,
+      "disagree": 12,
+      "pass": 68
+     }
+    ]
+   },
+   {
+    "id": 102,
+    "text": "The cost of monitoring the state and change of biodiversity values may exceed the cost of management",
+    "votes": {
+     "agree": 53,
+     "disagree": 48,
+     "pass": 95
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 12,
+      "disagree": 7,
+      "pass": 18
+     },
+     {
+      "agree": 40,
+      "disagree": 41,
+      "pass": 77
+     }
+    ]
+   },
+   {
+    "id": 109,
+    "text": "Farming monocultures are harmful, funding should be given to research and promote diverse  systems of farming.",
+    "votes": {
+     "agree": 188,
+     "disagree": 10,
+     "pass": 34
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 25,
+      "disagree": 5,
+      "pass": 9
+     },
+     {
+      "agree": 163,
+      "disagree": 5,
+      "pass": 25
+     }
+    ]
+   },
+   {
+    "id": 111,
+    "text": "DOC cost per dead possum is about $25, so a $10 bounty gets lots of youngsters into the bush (connections all round) solves several issues.",
+    "votes": {
+     "agree": 76,
+     "disagree": 89,
+     "pass": 57
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 28,
+      "disagree": 9,
+      "pass": 4
+     },
+     {
+      "agree": 48,
+      "disagree": 79,
+      "pass": 52
+     }
+    ]
+   },
+   {
+    "id": 116,
+    "text": "Deer/pig/trout are excellent food source, we can never get rid of them so control and use as such",
+    "votes": {
+     "agree": 70,
+     "disagree": 105,
+     "pass": 46
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 26,
+      "disagree": 6,
+      "pass": 6
+     },
+     {
+      "agree": 44,
+      "disagree": 99,
+      "pass": 40
+     }
+    ]
+   },
+   {
+    "id": 120,
+    "text": "The only way of rectifying the environmental issues is less humans. Either we control our numbers or nature will, unlikely to be \"humane\"",
+    "votes": {
+     "agree": 70,
+     "disagree": 85,
+     "pass": 51
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 17,
+      "disagree": 20,
+      "pass": 4
+     },
+     {
+      "agree": 53,
+      "disagree": 64,
+      "pass": 47
+     }
+    ]
+   },
+   {
+    "id": 123,
+    "text": "Ownership of water rights should not allow degradation of the resource. Stronger management, quality and quantity standards are needed.",
+    "votes": {
+     "agree": 208,
+     "disagree": 7,
+     "pass": 14
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 32,
+      "disagree": 4,
+      "pass": 5
+     },
+     {
+      "agree": 175,
+      "disagree": 3,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 124,
+    "text": "Water management to prevent degradation is key to success in land and biodiversity management",
+    "votes": {
+     "agree": 201,
+     "disagree": 6,
+     "pass": 27
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 27,
+      "disagree": 4,
+      "pass": 10
+     },
+     {
+      "agree": 172,
+      "disagree": 2,
+      "pass": 17
+     }
+    ]
+   },
+   {
+    "id": 128,
+    "text": "Nature can manage itself. Humans are the cause of all perceived problems. Management is unnecessary. Leave wild places wild.",
+    "votes": {
+     "agree": 22,
+     "disagree": 135,
+     "pass": 21
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 13,
+      "disagree": 13,
+      "pass": 6
+     },
+     {
+      "agree": 9,
+      "disagree": 122,
+      "pass": 15
+     }
+    ]
+   },
+   {
+    "id": 129,
+    "text": "There needs to be a stronger emphasis on retaining our endemic invertebrate diversity. Without them our fragile ecosystem wouldn't exist.",
+    "votes": {
+     "agree": 167,
+     "disagree": 8,
+     "pass": 25
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 17,
+      "disagree": 8,
+      "pass": 11
+     },
+     {
+      "agree": 150,
+      "disagree": 0,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 133,
+    "text": "Instead of focusing on protecting flagship species, we should focus on protecting entire ecosystems, which may include those species.",
+    "votes": {
+     "agree": 171,
+     "disagree": 4,
+     "pass": 22
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 25,
+      "disagree": 2,
+      "pass": 6
+     },
+     {
+      "agree": 146,
+      "disagree": 2,
+      "pass": 15
+     }
+    ]
+   },
+   {
+    "id": 135,
+    "text": "Open-data commons, curating/visualising enviro, social & financial data frm ALL users of whenua will help us make decisions democratically",
+    "votes": {
+     "agree": 95,
+     "disagree": 13,
+     "pass": 51
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 4,
+      "pass": 8
+     },
+     {
+      "agree": 80,
+      "disagree": 9,
+      "pass": 41
+     }
+    ]
+   },
+   {
+    "id": 136,
+    "text": "Distributed decisions re:land use must account/forecast impact across human, social, natural, production, intellectual & financial metrics",
+    "votes": {
+     "agree": 61,
+     "disagree": 10,
+     "pass": 71
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 6,
+      "disagree": 4,
+      "pass": 14
+     },
+     {
+      "agree": 55,
+      "disagree": 6,
+      "pass": 57
+     }
+    ]
+   },
+   {
+    "id": 141,
+    "text": "More no-take marine reserves should be created, especially in the habitat of endangered animals, like Maui dolphins and endangered seabirds",
+    "votes": {
+     "agree": 179,
+     "disagree": 2,
+     "pass": 12
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 33,
+      "disagree": 2,
+      "pass": 3
+     },
+     {
+      "agree": 145,
+      "disagree": 0,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 142,
+    "text": "Education standards should require educational field trips to natural spaces for all school children.",
+    "votes": {
+     "agree": 164,
+     "disagree": 5,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 26,
+      "disagree": 3,
+      "pass": 3
+     },
+     {
+      "agree": 138,
+      "disagree": 2,
+      "pass": 16
+     }
+    ]
+   },
+   {
+    "id": 145,
+    "text": "The biggest threat to biodiversity in our oceans and beaches is plastic pollution. We need to stop importing it, making it and buying it.",
+    "votes": {
+     "agree": 122,
+     "disagree": 22,
+     "pass": 36
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 22,
+      "disagree": 3,
+      "pass": 6
+     },
+     {
+      "agree": 100,
+      "disagree": 19,
+      "pass": 30
+     }
+    ]
+   },
+   {
+    "id": 147,
+    "text": "Allow seaweed aquaculture, which will improve biodiversity, sequester more carbon than trees and reduce ocean acidification",
+    "votes": {
+     "agree": 86,
+     "disagree": 6,
+     "pass": 73
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 14,
+      "disagree": 2,
+      "pass": 13
+     },
+     {
+      "agree": 72,
+      "disagree": 4,
+      "pass": 60
+     }
+    ]
+   },
+   {
+    "id": 148,
+    "text": "Eliminate populations of non-native species that are valued for recreational or economic reasons but that negatively impact native species e.g. tahr, trout",
+    "votes": {
+     "agree": 97,
+     "disagree": 52,
+     "pass": 46
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 4,
+      "disagree": 25,
+      "pass": 6
+     },
+     {
+      "agree": 93,
+      "disagree": 27,
+      "pass": 40
+     }
+    ]
+   },
+   {
+    "id": 149,
+    "text": "There needs to be continual shift towards the mindset that outdoor cats have a significant negative impact on native biodiversity",
+    "votes": {
+     "agree": 125,
+     "disagree": 18,
+     "pass": 26
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 14,
+      "disagree": 10,
+      "pass": 4
+     },
+     {
+      "agree": 110,
+      "disagree": 8,
+      "pass": 22
+     }
+    ]
+   },
+   {
+    "id": 150,
+    "text": "Any biodiversity strategy governance should include young people to speak for the future generations",
+    "votes": {
+     "agree": 147,
+     "disagree": 11,
+     "pass": 11
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 18,
+      "disagree": 7,
+      "pass": 5
+     },
+     {
+      "agree": 128,
+      "disagree": 4,
+      "pass": 6
+     }
+    ]
+   },
+   {
+    "id": 151,
+    "text": "We need a way to ensure enduring financial commitment of central and local government to action for the whole duration of the strategy.",
+    "votes": {
+     "agree": 146,
+     "disagree": 10,
+     "pass": 9
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 10,
+      "pass": 3
+     },
+     {
+      "agree": 130,
+      "disagree": 0,
+      "pass": 6
+     }
+    ]
+   },
+   {
+    "id": 161,
+    "text": "Pest plants are a significant threat to indigenous biodiversity.  More resources and focus is needed to address this issue.",
+    "votes": {
+     "agree": 136,
+     "disagree": 14,
+     "pass": 17
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 12,
+      "disagree": 11,
+      "pass": 6
+     },
+     {
+      "agree": 124,
+      "disagree": 3,
+      "pass": 11
+     }
+    ]
+   },
+   {
+    "id": 162,
+    "text": "We need more advertising campaigns about NZ's unique flora and fauna so we feel the need to protect our species and so that we know what to do",
+    "votes": {
+     "agree": 123,
+     "disagree": 18,
+     "pass": 23
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 11,
+      "disagree": 11,
+      "pass": 7
+     },
+     {
+      "agree": 112,
+      "disagree": 7,
+      "pass": 16
+     }
+    ]
+   },
+   {
+    "id": 163,
+    "text": "Trapping for rats, etc should be fully subsidised on private property close to national and regional parks, and island sanctuaries so that native populations can expand beyond the protected areas",
+    "votes": {
+     "agree": 104,
+     "disagree": 17,
+     "pass": 34
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 17,
+      "disagree": 7,
+      "pass": 4
+     },
+     {
+      "agree": 87,
+      "disagree": 10,
+      "pass": 30
+     }
+    ]
+   },
+   {
+    "id": 164,
+    "text": "Get locals to help identify and set up as many 'mainland sanctuaries' as possible.",
+    "votes": {
+     "agree": 133,
+     "disagree": 9,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 21,
+      "disagree": 6,
+      "pass": 2
+     },
+     {
+      "agree": 112,
+      "disagree": 3,
+      "pass": 17
+     }
+    ]
+   },
+   {
+    "id": 165,
+    "text": "The government should direct the agriculture industry to both improve biodiversity and to develop sustainably",
+    "votes": {
+     "agree": 133,
+     "disagree": 10,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 17,
+      "disagree": 6,
+      "pass": 5
+     },
+     {
+      "agree": 116,
+      "disagree": 4,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 169,
+    "text": "A stand-alone non-binding strategy will not be sufficient to ensure biodiversity protection",
+    "votes": {
+     "agree": 83,
+     "disagree": 6,
+     "pass": 21
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 12,
+      "disagree": 4,
+      "pass": 7
+     },
+     {
+      "agree": 71,
+      "disagree": 2,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 177,
+    "text": "Preventing the illegal ownership of possums and ferrets as pets needs to be enforced more seriously.",
+    "votes": {
+     "agree": 68,
+     "disagree": 21,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 11,
+      "disagree": 11,
+      "pass": 1
+     },
+     {
+      "agree": 56,
+      "disagree": 10,
+      "pass": 18
+     }
+    ]
+   },
+   {
+    "id": 178,
+    "text": "There aren't enough endemic bird species being bred in captivity.",
+    "votes": {
+     "agree": 26,
+     "disagree": 28,
+     "pass": 40
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 8,
+      "disagree": 9,
+      "pass": 3
+     },
+     {
+      "agree": 18,
+      "disagree": 19,
+      "pass": 37
+     }
+    ]
+   },
+   {
+    "id": 179,
+    "text": "Prohibiting dogs from entering forests with kiwis and beaches with nesting dotterels needs to be taken more seriously.",
+    "votes": {
+     "agree": 92,
+     "disagree": 18,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 8,
+      "disagree": 14,
+      "pass": 3
+     },
+     {
+      "agree": 84,
+      "disagree": 4,
+      "pass": 5
+     }
+    ]
+   },
+   {
+    "id": 185,
+    "text": "There are many exciting new ways to properly engage with nature this plan isn't one of them.",
+    "votes": {
+     "agree": 15,
+     "disagree": 44,
+     "pass": 29
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 6,
+      "disagree": 6,
+      "pass": 9
+     },
+     {
+      "agree": 8,
+      "disagree": 38,
+      "pass": 20
+     }
+    ]
+   },
+   {
+    "id": 186,
+    "text": "Maori are being included in this plan because there's 1 million hectares of Maori land that needs to be poisoned.",
+    "votes": {
+     "agree": 14,
+     "disagree": 44,
+     "pass": 29
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 7,
+      "disagree": 7,
+      "pass": 6
+     },
+     {
+      "agree": 6,
+      "disagree": 37,
+      "pass": 23
+     }
+    ]
+   },
+   {
+    "id": 187,
+    "text": "For all predators to be killed off new laws will be needed to enforce this plan across all lands.",
+    "votes": {
+     "agree": 41,
+     "disagree": 19,
+     "pass": 29
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 8,
+      "disagree": 11,
+      "pass": 4
+     },
+     {
+      "agree": 32,
+      "disagree": 8,
+      "pass": 25
+     }
+    ]
+   },
+   {
+    "id": 189,
+    "text": "Many private land owners will protect native biodiversity on their land if they know how to, and are assisted/encouraged",
+    "votes": {
+     "agree": 85,
+     "disagree": 7,
+     "pass": 11
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 2,
+      "pass": 7
+     },
+     {
+      "agree": 70,
+      "disagree": 5,
+      "pass": 4
+     }
+    ]
+   },
+   {
+    "id": 190,
+    "text": "The resource management act review must address cumulative adverse effects - many minor losses add up to significant losses otherwise",
+    "votes": {
+     "agree": 79,
+     "disagree": 5,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 11,
+      "disagree": 3,
+      "pass": 8
+     },
+     {
+      "agree": 66,
+      "disagree": 2,
+      "pass": 11
+     }
+    ]
+   },
+   {
+    "id": 193,
+    "text": "as sea level rises, we should retreat and allow native plants and animals to migrate into the space we vacate - plants and birds need it",
+    "votes": {
+     "agree": 52,
+     "disagree": 20,
+     "pass": 25
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 6,
+      "disagree": 10,
+      "pass": 4
+     },
+     {
+      "agree": 46,
+      "disagree": 10,
+      "pass": 21
+     }
+    ]
+   },
+   {
+    "id": 194,
+    "text": "We need more protection corridors that run from the sea to the mountains, managed to allow native species to thrive",
+    "votes": {
+     "agree": 89,
+     "disagree": 8,
+     "pass": 6
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 11,
+      "disagree": 8,
+      "pass": 4
+     },
+     {
+      "agree": 77,
+      "disagree": 0,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 195,
+    "text": "In rural NZ, private property does not give the right to destroy specie's habitat and homes, just because you \"own\" the land",
+    "votes": {
+     "agree": 83,
+     "disagree": 16,
+     "pass": 9
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 10,
+      "disagree": 14,
+      "pass": 2
+     },
+     {
+      "agree": 73,
+      "disagree": 2,
+      "pass": 7
+     }
+    ]
+   },
+   {
+    "id": 199,
+    "text": "Control of most introduced bird species is inadequate.",
+    "votes": {
+     "agree": 42,
+     "disagree": 17,
+     "pass": 40
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 5,
+      "disagree": 11,
+      "pass": 6
+     },
+     {
+      "agree": 37,
+      "disagree": 6,
+      "pass": 34
+     }
+    ]
+   },
+   {
+    "id": 200,
+    "text": "Hunting of wild pigeons/kereru should never be legal again, for any race.",
+    "votes": {
+     "agree": 44,
+     "disagree": 24,
+     "pass": 24
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 10,
+      "disagree": 5,
+      "pass": 4
+     },
+     {
+      "agree": 34,
+      "disagree": 19,
+      "pass": 20
+     }
+    ]
+   },
+   {
+    "id": 202,
+    "text": "Biodiversity habitat and climate change response should go hand in hand",
+    "votes": {
+     "agree": 95,
+     "disagree": 10,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 14,
+      "disagree": 9,
+      "pass": 3
+     },
+     {
+      "agree": 81,
+      "disagree": 1,
+      "pass": 5
+     }
+    ]
+   },
+   {
+    "id": 203,
+    "text": "Threatened indigenous plants should be protected by stronger legal mechanisms",
+    "votes": {
+     "agree": 80,
+     "disagree": 13,
+     "pass": 15
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 10,
+      "pass": 5
+     },
+     {
+      "agree": 71,
+      "disagree": 3,
+      "pass": 10
+     }
+    ]
+   },
+   {
+    "id": 204,
+    "text": "Establish a partnership between the agriculture industry and government to develop and promote farming practices that protect and restore our biodiversity",
+    "votes": {
+     "agree": 105,
+     "disagree": 7,
+     "pass": 3
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 21,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 84,
+      "disagree": 5,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 205,
+    "text": "Man was created with domain over nature - we should use it. If it dies, it will be replaced - that's the nature of living things on earth",
+    "votes": {
+     "agree": 3,
+     "disagree": 82,
+     "pass": 7
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 12,
+      "pass": 4
+     },
+     {
+      "agree": 0,
+      "disagree": 70,
+      "pass": 3
+     }
+    ]
+   },
+   {
+    "id": 208,
+    "text": "The sale and use of pesticides and herbicides should be restricted with the aim of creating a totally organic environment",
+    "votes": {
+     "agree": 34,
+     "disagree": 12,
+     "pass": 22
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 5,
+      "pass": 3
+     },
+     {
+      "agree": 25,
+      "disagree": 7,
+      "pass": 19
+     }
+    ]
+   },
+   {
+    "id": 210,
+    "text": "Current commercial monoculture forestry is damaging our environment. Mixed forestry with higher value species should be promoted",
+    "votes": {
+     "agree": 58,
+     "disagree": 6,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 11,
+      "disagree": 5,
+      "pass": 1
+     },
+     {
+      "agree": 47,
+      "disagree": 1,
+      "pass": 7
+     }
+    ]
+   },
+   {
+    "id": 211,
+    "text": "Give nature legal personhood similar to the Whanganui River. Nature should represented by trustees appointed by iwi and the govt, and have standing in planning law and the courts.",
+    "votes": {
+     "agree": 57,
+     "disagree": 21,
+     "pass": 16
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 5,
+      "disagree": 13,
+      "pass": 5
+     },
+     {
+      "agree": 52,
+      "disagree": 8,
+      "pass": 11
+     }
+    ]
+   },
+   {
+    "id": 214,
+    "text": "Stick to trapping rather than poison in areas people can reach by foot/quad. Reduce non-target deaths by contamination of their food chain.",
+    "votes": {
+     "agree": 33,
+     "disagree": 23,
+     "pass": 17
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 12,
+      "disagree": 1,
+      "pass": 2
+     },
+     {
+      "agree": 20,
+      "disagree": 22,
+      "pass": 15
+     }
+    ]
+   },
+   {
+    "id": 226,
+    "text": "When profit is made from degrading our forest, oceans, waterways, land and air it should be taxed to fund restoration and repair",
+    "votes": {
+     "agree": 72,
+     "disagree": 2,
+     "pass": 3
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 15,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 56,
+      "disagree": 0,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 227,
+    "text": "Conservation jobs should attract higher pay rates to attract and keep talented, knowledgeable and committed people",
+    "votes": {
+     "agree": 51,
+     "disagree": 6,
+     "pass": 18
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 6,
+      "pass": 4
+     },
+     {
+      "agree": 41,
+      "disagree": 0,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 238,
+    "text": "My generation has been growing watching things get worse and worse, but we are powerless to stop it, as we essentially have no voice.",
+    "votes": {
+     "agree": 25,
+     "disagree": 29,
+     "pass": 14
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 4,
+      "pass": 3
+     },
+     {
+      "agree": 16,
+      "disagree": 25,
+      "pass": 11
+     }
+    ]
+   },
+   {
+    "id": 241,
+    "text": "Although consultation with stakeholders is a good idea, the democratic process as it stands is too clunky to achieve conservation success",
+    "votes": {
+     "agree": 31,
+     "disagree": 17,
+     "pass": 19
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 4,
+      "pass": 2
+     },
+     {
+      "agree": 22,
+      "disagree": 13,
+      "pass": 17
+     }
+    ]
+   },
+   {
+    "id": 242,
+    "text": "Native forest soil and ground plants must be protected from browsing mammals to maintain healthy forests, water quality and reduce erosion.",
+    "votes": {
+     "agree": 52,
+     "disagree": 14,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 1,
+      "disagree": 13,
+      "pass": 3
+     },
+     {
+      "agree": 50,
+      "disagree": 1,
+      "pass": 5
+     }
+    ]
+   },
+   {
+    "id": 243,
+    "text": "I no longer accept that it is economy versus ecology. A healthy biodiverse environment is essential for farming sustainability.",
+    "votes": {
+     "agree": 74,
+     "disagree": 1,
+     "pass": 3
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 14,
+      "disagree": 0,
+      "pass": 1
+     },
+     {
+      "agree": 60,
+      "disagree": 1,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 247,
+    "text": "We are part of nature, not separate from it. Nature has no right separate from us, but when it falls, we fall too.",
+    "votes": {
+     "agree": 52,
+     "disagree": 3,
+     "pass": 10
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 1,
+      "pass": 1
+     },
+     {
+      "agree": 43,
+      "disagree": 2,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 248,
+    "text": "Biodiversity and environmental stewardships are fundamental obligations of landowners.",
+    "votes": {
+     "agree": 65,
+     "disagree": 3,
+     "pass": 2
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 11,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 54,
+      "disagree": 1,
+      "pass": 1
+     }
+    ]
+   },
+   {
+    "id": 249,
+    "text": "This isn't a Māori-and-Pākehā issue. It's an issue for all New Zealanders needing the diverse understanding that all cultures bring.",
+    "votes": {
+     "agree": 60,
+     "disagree": 3,
+     "pass": 5
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 0,
+      "pass": 0
+     },
+     {
+      "agree": 51,
+      "disagree": 3,
+      "pass": 4
+     }
+    ]
+   },
+   {
+    "id": 251,
+    "text": "Urban landscaping, such as city council plantings, need to prioritise biodiversity.",
+    "votes": {
+     "agree": 63,
+     "disagree": 3,
+     "pass": 1
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 8,
+      "disagree": 3,
+      "pass": 0
+     },
+     {
+      "agree": 55,
+      "disagree": 0,
+      "pass": 1
+     }
+    ]
+   },
+   {
+    "id": 252,
+    "text": "Home gardeners have a role to play through the plants and gardening methods that they choose.",
+    "votes": {
+     "agree": 57,
+     "disagree": 3,
+     "pass": 2
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 2,
+      "pass": 0
+     },
+     {
+      "agree": 48,
+      "disagree": 1,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 254,
+    "text": "Urban waterways need to be made into nature corridors and nature-compatible recreation spaces, not buried in pipes.",
+    "votes": {
+     "agree": 55,
+     "disagree": 4,
+     "pass": 6
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 7,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 48,
+      "disagree": 2,
+      "pass": 5
+     }
+    ]
+   },
+   {
+    "id": 255,
+    "text": "Land development must nourish the groundwater as a foundation for soil health, not drain it all to the sea.",
+    "votes": {
+     "agree": 56,
+     "disagree": 0,
+     "pass": 9
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 0,
+      "pass": 1
+     },
+     {
+      "agree": 47,
+      "disagree": 0,
+      "pass": 8
+     }
+    ]
+   },
+   {
+    "id": 260,
+    "text": "Economics and business aren't the problems. Selfishness is.",
+    "votes": {
+     "agree": 25,
+     "disagree": 15,
+     "pass": 15
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 5,
+      "disagree": 2,
+      "pass": 2
+     },
+     {
+      "agree": 20,
+      "disagree": 13,
+      "pass": 13
+     }
+    ]
+   },
+   {
+    "id": 266,
+    "text": "Farmers have a lot of knowledge about land, plants and animals that needs to be valued and brought into the public conversation.",
+    "votes": {
+     "agree": 42,
+     "disagree": 7,
+     "pass": 12
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 10,
+      "disagree": 2,
+      "pass": 0
+     },
+     {
+      "agree": 32,
+      "disagree": 5,
+      "pass": 12
+     }
+    ]
+   },
+   {
+    "id": 267,
+    "text": "Urban dwellers are too far from nature to know what needs to be done. Rural voices need to be raised alongside the urban majority.",
+    "votes": {
+     "agree": 24,
+     "disagree": 27,
+     "pass": 11
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 8,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 16,
+      "disagree": 25,
+      "pass": 10
+     }
+    ]
+   },
+   {
+    "id": 268,
+    "text": "Scholars in all disciplines need to contribute to this work, not only scientists and engineers.",
+    "votes": {
+     "agree": 63,
+     "disagree": 2,
+     "pass": 5
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 1,
+      "pass": 1
+     },
+     {
+      "agree": 54,
+      "disagree": 1,
+      "pass": 4
+     }
+    ]
+   },
+   {
+    "id": 271,
+    "text": "Golf courses could be put to much better use, increasing biodiversity in towns and making it visible.",
+    "votes": {
+     "agree": 36,
+     "disagree": 5,
+     "pass": 18
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 5,
+      "disagree": 4,
+      "pass": 0
+     },
+     {
+      "agree": 31,
+      "disagree": 1,
+      "pass": 18
+     }
+    ]
+   },
+   {
+    "id": 273,
+    "text": "Tourism must be managed to protect biodiversity.",
+    "votes": {
+     "agree": 65,
+     "disagree": 4,
+     "pass": 1
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 9,
+      "disagree": 3,
+      "pass": 0
+     },
+     {
+      "agree": 56,
+      "disagree": 1,
+      "pass": 1
+     }
+    ]
+   },
+   {
+    "id": 274,
+    "text": "Voting in Hivemind is interesting and engaging, but it takes experts to figure out what really matters.",
+    "votes": {
+     "agree": 27,
+     "disagree": 14,
+     "pass": 17
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 5,
+      "disagree": 3,
+      "pass": 2
+     },
+     {
+      "agree": 22,
+      "disagree": 11,
+      "pass": 15
+     }
+    ]
+   },
+   {
+    "id": 276,
+    "text": "Zoos should play a stronger role in educating us about biodiversity.",
+    "votes": {
+     "agree": 33,
+     "disagree": 8,
+     "pass": 17
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 4,
+      "disagree": 3,
+      "pass": 3
+     },
+     {
+      "agree": 29,
+      "disagree": 5,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 278,
+    "text": "Biodiversity is too important for politicians to decide about. They need to enact what experts advise regardless of political desire.",
+    "votes": {
+     "agree": 51,
+     "disagree": 6,
+     "pass": 9
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 10,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 41,
+      "disagree": 4,
+      "pass": 8
+     }
+    ]
+   },
+   {
+    "id": 280,
+    "text": "Introduced species game animals (deer, tahr, chamois, etc) must be managed in partnership and consultation with the hunting community.",
+    "votes": {
+     "agree": 19,
+     "disagree": 11,
+     "pass": 9
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 2,
+      "disagree": 2,
+      "pass": 0
+     },
+     {
+      "agree": 17,
+      "disagree": 9,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 281,
+    "text": "Conservation minded hunters are valuable in their contribution to management of introduced species, and their efforts should encouraged more",
+    "votes": {
+     "agree": 30,
+     "disagree": 5,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 4,
+      "disagree": 1,
+      "pass": 1
+     },
+     {
+      "agree": 26,
+      "disagree": 4,
+      "pass": 7
+     }
+    ]
+   },
+   {
+    "id": 282,
+    "text": "Game animals (deer, tahr, chamois, trout etc) must be recognised as a renewable source of conservation revenue, to be carefully managed.",
+    "votes": {
+     "agree": 15,
+     "disagree": 11,
+     "pass": 15
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 1,
+      "pass": 2
+     },
+     {
+      "agree": 12,
+      "disagree": 10,
+      "pass": 13
+     }
+    ]
+   },
+   {
+    "id": 289,
+    "text": "Alternatives to mowed lawns need to be more acceptable. Let a bit more wilderness into gardens",
+    "votes": {
+     "agree": 56,
+     "disagree": 4,
+     "pass": 5
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 6,
+      "disagree": 3,
+      "pass": 2
+     },
+     {
+      "agree": 48,
+      "disagree": 1,
+      "pass": 3
+     }
+    ]
+   },
+   {
+    "id": 290,
+    "text": "We need to care for the foundations of the natural world (e.g. microbes, worms, beetles) and the insects, algae, lichens and other life at the bottom of the food chain, in addition to the big animals.",
+    "votes": {
+     "agree": 73,
+     "disagree": 0,
+     "pass": 0
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 14,
+      "disagree": 0,
+      "pass": 0
+     },
+     {
+      "agree": 59,
+      "disagree": 0,
+      "pass": 0
+     }
+    ]
+   },
+   {
+    "id": 291,
+    "text": "Our buildings should support biodiversity more e.g. more green walls and roofs, reuse of grey water, etc",
+    "votes": {
+     "agree": 61,
+     "disagree": 4,
+     "pass": 3
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 8,
+      "disagree": 3,
+      "pass": 2
+     },
+     {
+      "agree": 53,
+      "disagree": 1,
+      "pass": 1
+     }
+    ]
+   },
+   {
+    "id": 292,
+    "text": "Hunters spend more time in around indigenous and non-indigenous species than many other people, their advice should be sought and valued.",
+    "votes": {
+     "agree": 25,
+     "disagree": 8,
+     "pass": 10
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 22,
+      "disagree": 6,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 294,
+    "text": "We need more trees on hillsides and coastlines to avoid erosion.",
+    "votes": {
+     "agree": 48,
+     "disagree": 0,
+     "pass": 3
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 4,
+      "disagree": 0,
+      "pass": 1
+     },
+     {
+      "agree": 44,
+      "disagree": 0,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 295,
+    "text": "Iwi & small-scale land owners could use low productivity/erodible land for long-rotation totara and rimu plantations.= Habitat,fruit,timber.",
+    "votes": {
+     "agree": 33,
+     "disagree": 1,
+     "pass": 11
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 0,
+      "pass": 2
+     },
+     {
+      "agree": 30,
+      "disagree": 1,
+      "pass": 9
+     }
+    ]
+   },
+   {
+    "id": 296,
+    "text": "Biodiversity needs to be defined in a way that suits Aotearoa, all of us, not a metro view, or pakeha view or rural.  We cant reverse time.",
+    "votes": {
+     "agree": 25,
+     "disagree": 4,
+     "pass": 14
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 4,
+      "disagree": 1,
+      "pass": 0
+     },
+     {
+      "agree": 21,
+      "disagree": 3,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 297,
+    "text": "There should be a scheme for the trapping or shooting of wild / feral rabbits and the sale of their meat.  Far better than poisoning...",
+    "votes": {
+     "agree": 13,
+     "disagree": 8,
+     "pass": 15
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 2,
+      "disagree": 0,
+      "pass": 1
+     },
+     {
+      "agree": 11,
+      "disagree": 8,
+      "pass": 14
+     }
+    ]
+   },
+   {
+    "id": 299,
+    "text": "Muttonbirding should no longer be allowed. We need to move on from the past and look towards the future of all species.",
+    "votes": {
+     "agree": 10,
+     "disagree": 9,
+     "pass": 18
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 1,
+      "disagree": 0,
+      "pass": 2
+     },
+     {
+      "agree": 8,
+      "disagree": 9,
+      "pass": 16
+     }
+    ]
+   },
+   {
+    "id": 301,
+    "text": "More public knowledge about the science behind 1080 and the work DoC do is needed for conservation efforts to move forwards.",
+    "votes": {
+     "agree": 36,
+     "disagree": 3,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 0,
+      "pass": 1
+     },
+     {
+      "agree": 33,
+      "disagree": 3,
+      "pass": 7
+     }
+    ]
+   },
+   {
+    "id": 304,
+    "text": "Everyone can make a difference, even if it's something small like a backyard native bird feeder or a small donation to a conservation group.",
+    "votes": {
+     "agree": 46,
+     "disagree": 1,
+     "pass": 2
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 5,
+      "disagree": 1,
+      "pass": 0
+     },
+     {
+      "agree": 41,
+      "disagree": 0,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 305,
+    "text": "We need a plan to deal with cats in New Zealand.",
+    "votes": {
+     "agree": 39,
+     "disagree": 5,
+     "pass": 6
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 2,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 37,
+      "disagree": 3,
+      "pass": 5
+     }
+    ]
+   },
+   {
+    "id": 308,
+    "text": "We don't deserve to call ourselves Kiwis if we won't make reasonable efforts to save the Kiwi, and our other precious native species.",
+    "votes": {
+     "agree": 34,
+     "disagree": 4,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 2,
+      "disagree": 3,
+      "pass": 0
+     },
+     {
+      "agree": 32,
+      "disagree": 1,
+      "pass": 8
+     }
+    ]
+   },
+   {
+    "id": 311,
+    "text": "Tourists should be charged slightly more for seeing e.g. a kiwi, than a NZ citizen, and that extra money should go towards conservation.",
+    "votes": {
+     "agree": 29,
+     "disagree": 6,
+     "pass": 8
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 0,
+      "disagree": 2,
+      "pass": 1
+     },
+     {
+      "agree": 29,
+      "disagree": 4,
+      "pass": 7
+     }
+    ]
+   },
+   {
+    "id": 312,
+    "text": "Community conservation groups be better supported through more funding, better access to information and minimising paperwork",
+    "votes": {
+     "agree": 40,
+     "disagree": 2,
+     "pass": 3
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 2,
+      "pass": 0
+     },
+     {
+      "agree": 37,
+      "disagree": 0,
+      "pass": 3
+     }
+    ]
+   },
+   {
+    "id": 315,
+    "text": "We should recognise and value our indigenous ecosystems for their contribution to global biodiversity. We've lost so much already",
+    "votes": {
+     "agree": 43,
+     "disagree": 1,
+     "pass": 2
+    },
+    "important": 0,
+    "groups": [
+     {
+      "agree": 3,
+      "disagree": 1,
+      "pass": 1
+     },
+     {
+      "agree": 40,
+      "disagree": 0,
+      "pass": 1
+     }
+    ]
+   }
+  ],
+  "topics": [
+   {
+    "level": 0,
+    "cluster": 0,
+    "name": "0_0: Biodiversity and Māori Governance",
+    "comments": [
+     17,
+     33,
+     37,
+     38,
+     39,
+     41,
+     45,
+     54,
+     59,
+     73,
+     99,
+     162,
+     186,
+     195,
+     211,
+     249,
+     308,
+     311
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 1,
+    "name": "0_1: Older Adult in Rural NZ",
+    "comments": [
+     0,
+     1,
+     2,
+     5,
+     8,
+     10
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 2,
+    "name": "0_2: Sustainable Farming Practices",
+    "comments": [
+     44,
+     50,
+     109,
+     165,
+     204,
+     208,
+     210,
+     243,
+     252,
+     266
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 3,
+    "name": "0_3: Predator Control and Regulation",
+    "comments": [
+     64,
+     111,
+     163,
+     177,
+     178,
+     179,
+     187,
+     199,
+     200,
+     297,
+     299,
+     304
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 4,
+    "name": "0_4: Environmental Protection and Management",
+    "comments": [
+     40,
+     47,
+     62,
+     76,
+     87,
+     189,
+     190,
+     226,
+     248
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 5,
+    "name": "0_5: Policy and Stakeholder Engagement",
+    "comments": [
+     27,
+     91,
+     135,
+     136,
+     151,
+     164,
+     241,
+     312
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 6,
+    "name": "0_6: Biodiversity Management and Policy",
+    "comments": [
+     19,
+     21,
+     24,
+     28,
+     29,
+     31,
+     35,
+     43,
+     80,
+     150,
+     169,
+     268,
+     273
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 7,
+    "name": "0_7: Engagement with Nature",
+    "comments": [
+     42,
+     69,
+     81,
+     185,
+     238,
+     251,
+     267,
+     271,
+     289
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 8,
+    "name": "0_8: Invasive Species Management",
+    "comments": [
+     22,
+     30,
+     46,
+     56,
+     60,
+     61,
+     74,
+     129,
+     133,
+     141,
+     149,
+     193,
+     194,
+     202,
+     242,
+     290
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 9,
+    "name": "0_9: Conservation and Management of Game Animals",
+    "comments": [
+     88,
+     116,
+     280,
+     281,
+     282,
+     292
+    ]
+   },
+   {
+    "level": 1,
+    "cluster": 0,
+    "name": "1_0: Biodiversity and Conservation Governance",
+    "comments": [
+     17,
+     33,
+     37,
+     38,
+     39,
+     41,
+     45,
+     54,
+     59,
+     73,
+     99,
+     162,
+     186,
+     195,
+     211,
+     249,
+     308,
+     311
+    ]
+   },
+   {
+    "level": 1,
+    "cluster": 1,
+    "name": "1_1: Biodiversity management and conservation",
+    "comments": [
+     19,
+     21,
+     24,
+     25,
+     28,
+     29,
+     31,
+     35,
+     42,
+     43,
+     51,
+     69,
+     70,
+     78,
+     80,
+     81,
+     128,
+     142,
+     150,
+     169,
+     185,
+     238,
+     251,
+     267,
+     268,
+     271,
+     273,
+     274,
+     276,
+     289
+    ]
+   },
+   {
+    "level": 1,
+    "cluster": 2,
+    "name": "1_2: Conservation Biology",
+    "comments": [
+     22,
+     30,
+     46,
+     56,
+     60,
+     61,
+     74,
+     79,
+     88,
+     95,
+     96,
+     116,
+     129,
+     133,
+     141,
+     145,
+     148,
+     149,
+     161,
+     193,
+     194,
+     202,
+     203,
+     227,
+     242,
+     280,
+     281,
+     282,
+     290,
+     292,
+     294,
+     315
+    ]
+   },
+   {
+    "level": 1,
+    "cluster": 3,
+    "name": "1_3: Conservation and Restorative Practices",
+    "comments": [
+     27,
+     40,
+     47,
+     62,
+     76,
+     87,
+     91,
+     135,
+     136,
+     151,
+     164,
+     189,
+     190,
+     226,
+     241,
+     248,
+     312
+    ]
+   }
+  ]
+ }
+}
