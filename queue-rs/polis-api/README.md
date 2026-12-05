@@ -1599,8 +1599,8 @@ list of `{numbers_sha256, read_at_ms}` dated captures, newest first), and
 `freshness` alongside the document fields. `?version=<numbers digest>` reads that
 capture with its matching text and current visibility filtering; an unavailable
 version is 404 `polis_err_topic_report_version_not_found`, never the latest
-capture. The storage adapter must explicitly include a requested older capture
-within the existing document/byte bounds. `madeOfOlder` counts forms explicitly
+capture. The storage reader includes a requested older capture even outside the recent
+list, within the existing document/byte bounds. `madeOfOlder` counts forms explicitly
 made from a historical capture.
 
 Freshness says `fresh` when both raw-count deltas are zero, or `stale` when
@@ -1610,8 +1610,8 @@ once each on the report pool, capped by its statement timeout and remaining
 request deadline. Revotes, passes, importance rows and held-back comments count;
 creation timestamps and latest-answer totals are not submission boundaries.
 Counts are compared with `inputs.freshness` in the numbers job's captured atom.
-The storage adapter must bind each atom to its numbers output and include it in
-the bounded read. Reports without a baseline say `unknown` with
+The storage reader binds each atom to its producing job and numbers output and
+includes it in the bounded read. Reports without a baseline say `unknown` with
 `reason: capture_boundary_unavailable`; a count failure or a count below baseline
 refuses the request instead of claiming freshness. Deltas assume stored history
 has not been removed and replaced; raw totals cannot detect that replacement.
@@ -1624,18 +1624,35 @@ out of it with every sentence that cites them. The numbers stay as they were
 worked out. Everyone gets this form, moderators too; the route reads no
 identity. The ETag is the SHA-256 of the form sent.
 
-**Where it is stored** is one function, `stored` in
-`src/delphi_topic_report.rs`. It finds nothing yet: the adapter is not wired
-to the numbers job’s stored family. So the route, switched on today, answers
-`not_stored` for every conversation.
+**Where it is stored** is `src/delphi_topic_report_store.rs`. It reads completed
+`topic_report_numbers` publications from the result views, `Delphi_TopicReport`
+through `pd_result_artifact_wire`, and each producing job's immutable input
+through `pd_topic_report_atom`. Environment, conversation, publication scope,
+producer, source run, document digest, atom digest and capture time must agree.
+No queue operation or numbers job runs in a request. Text result families are
+not yet published, so production reads currently contain numbers only.
+
+The SQL checks family and atom sizes before decoding them, selects at most four
+captures (newest by capture time, with a requested digest included), and bounds
+their combined document/atom bytes before transferring bodies to the API.
+Each request re-reads storage, including cached responses; the cache is disposable.
+A missing result stays `not_stored`, oversized data is 422, and a broken binding
+or digest is unreadable. Migrations through 000057 are required; no migration
+or grant is applied by the route.
 
 Both switches default off: `POLIS_API_DELPHI_TOPIC_REPORT_READS=1` in polis-api
 and `RUST_API_ROUTES=delphiTopicReport` in nginx. It reads the env that
 `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` names (the named runs' env; startup
 refuses without it) on its own read-only pool,
 `POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` (a login that reads `reports`,
-`comments` and `conversations`, and the result store as the topic map's does):
-two connections, 50 ms to get one, 1 s a statement.
+`comments`, `conversations` and vote counts, plus SELECT on
+`delphi_result_jobs`/`delphi_result_publications` and EXECUTE on
+`pd_result_artifact_wire(text,uuid,text)`/`pd_topic_report_atom(text,uuid)`):
+two connections, 50 ms to get one, 1 s a statement. The capture-only
+`polis_topic_report_reader` role does not itself grant the route's report/result
+reads; a dedicated route login needs those read grants too. Queue execution
+privileges are unnecessary. One absolute transport deadline covers the entire
+request's database operation.
 
 The participation path shares no connection and no place with it; it shares the
 CPU and the database server. A request takes one of four places before anything

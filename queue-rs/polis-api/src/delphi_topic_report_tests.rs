@@ -396,11 +396,13 @@ fn exact_counts_use_the_selected_capture_and_keep_unknown_for_legacy_reports() {
     let current = Activity {
         votes: 12,
         comments: 5,
+        checked_at_ms: report().read_at_ms + 120_000,
     };
     assert_eq!(
         freshness(&new, &stored, Some(&current)),
         Ok(contract::Freshness::Fresh {
             captured_at_ms: new.read_at_ms,
+            checked_at_ms: current.checked_at_ms,
             new_votes: 0,
             new_comments: 0
         })
@@ -409,6 +411,7 @@ fn exact_counts_use_the_selected_capture_and_keep_unknown_for_legacy_reports() {
         freshness(&old, &stored, Some(&current)),
         Ok(contract::Freshness::Stale {
             captured_at_ms: old.read_at_ms,
+            checked_at_ms: current.checked_at_ms,
             new_votes: 4,
             new_comments: 2
         })
@@ -417,10 +420,12 @@ fn exact_counts_use_the_selected_capture_and_keep_unknown_for_legacy_reports() {
         Activity {
             votes: 7,
             comments: 5,
+            checked_at_ms: report().read_at_ms + 120_000,
         },
         Activity {
             votes: 12,
             comments: 2,
+            checked_at_ms: report().read_at_ms + 120_000,
         },
     ] {
         assert_eq!(freshness(&old, &stored, Some(&current)), Err(Refused::Busy));
@@ -465,12 +470,14 @@ async fn activity_changes_invalidate_the_form_and_etag_without_changing_numbers(
     read.activity = Some(Activity {
         votes: 10,
         comments: 3,
+        checked_at_ms: report.read_at_ms + 120_000,
     });
     let first = state.form(read, place.clone()).await.unwrap();
     let mut read = read_of(stored.clone(), &[]);
     read.activity = Some(Activity {
         votes: 11,
         comments: 3,
+        checked_at_ms: report.read_at_ms + 120_000,
     });
     let next = state.form(read, place.clone()).await.unwrap();
     assert_ne!(
@@ -487,6 +494,7 @@ async fn activity_changes_invalidate_the_form_and_etag_without_changing_numbers(
     read.activity = Some(Activity {
         votes: 11,
         comments: 3,
+        checked_at_ms: report.read_at_ms + 120_000,
     });
     let again = state.form(read, place).await.unwrap();
     assert!(Arc::ptr_eq(&next, &again));
@@ -734,6 +742,7 @@ mod database {
         let mut app = App::new(&cfg, db.pool(pool_limits()));
         app.delphi_topic_report_db = Some(db.pool(pool_limits()));
         app.delphi_topic_report_env = "shadow-test".into();
+        stores(&app, Stored::default());
         Arc::new(app)
     }
 
@@ -820,7 +829,13 @@ mod database {
         });
         wait_ready.await.unwrap();
         let unchanged = ask(&app, TARGET, &[("if-none-match", &tag)]).await;
-        assert_eq!(unchanged.status, 304);
+        if unchanged.status != 304 {
+            assert_eq!(unchanged.status, 200);
+            let value: serde_json::Value = serde_json::from_slice(&bytes(&unchanged)).unwrap();
+            assert_eq!(value["freshness"]["status"], "fresh");
+            assert_eq!(value["freshness"]["new_votes"], 0);
+            assert_eq!(value["freshness"]["new_comments"], 0);
+        }
         commit.send(()).unwrap();
         writer.await.unwrap();
         let next = ask(&app, TARGET, &[("if-none-match", &tag)]).await;
@@ -829,8 +844,9 @@ mod database {
         assert_eq!(
             value["freshness"],
             serde_json::json!({"status":"stale",
-            "captured_at_ms":report().read_at_ms, "new_votes":4, "new_comments":1})
+            "captured_at_ms":report().read_at_ms, "checked_at_ms":value["freshness"]["checked_at_ms"], "new_votes":4, "new_comments":1})
         );
+        assert!(value["freshness"]["checked_at_ms"].as_u64().unwrap() >= report().read_at_ms);
         assert_ne!(header(&next, "ETag"), Some(tag.as_str()));
         let config = db.config.clone();
         tokio::task::spawn_blocking(move || {
@@ -940,7 +956,7 @@ mod database {
             .await
             .unwrap();
         let app = app(&db);
-        // Nothing is stored: the function that reads it finds nothing yet.
+        // The assembly fixture starts without any stored document.
         let out = ask(&app, TARGET, &[]).await;
         assert_eq!(out.status, 200);
         assert_eq!(

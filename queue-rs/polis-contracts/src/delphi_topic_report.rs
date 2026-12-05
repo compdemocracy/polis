@@ -40,11 +40,13 @@ pub struct Version {
 pub enum Freshness {
     Fresh {
         captured_at_ms: u64,
+        checked_at_ms: u64,
         new_votes: u64,
         new_comments: u64,
     },
     Stale {
         captured_at_ms: u64,
+        checked_at_ms: u64,
         new_votes: u64,
         new_comments: u64,
     },

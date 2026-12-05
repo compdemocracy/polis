@@ -15,9 +15,8 @@
 //!    sentence that cites them ([`document::Report::for_reader`]). Nothing is
 //!    worked out again.
 //!
-//! **Where it is stored** is one function, [`stored`], which today finds
-//! nothing: the adapter is not yet wired to the numbers job’s stored family.
-//! The bounded read below describes what that integration must provide.
+//! **Where it is stored** is [`store`]: published numbers in the result store,
+//! paired with their producing job's immutable input atom.
 //!
 //! **Who**: anyone who holds the report id, and everyone gets the same form,
 //! moderators too. The route reads no identity.
@@ -63,6 +62,9 @@ pub(crate) mod document;
 pub use contract::PATH;
 use contract::{NoReport, Refused};
 use document::{GroupsText, Invalid, Made, Narrative, Report, Statement, TextName, Texts};
+
+#[path = "delphi_topic_report_store.rs"]
+mod store;
 
 /// The env whose results are read: the one the topic map reads its named runs
 /// from, because a report is made from such a run.
@@ -177,43 +179,20 @@ impl Stored {
     }
 }
 
-/// **The storage read**: everything stored for the conversation, at most
-/// [`MAX_DOCUMENTS`] documents and [`MAX_STORED_BYTES`], counted in the
-/// statement before any of it crosses the connection.
-///
-/// It finds nothing today, and sends no statement. The adapter is not yet
-/// wired to the numbers job’s stored family. Its integration must read,
-/// in `env` for `zid`:
-///
-/// - the numbers job's published documents, newest first, and any older one a
-///   stored text names;
-/// - each numbers job's immutable input atom (`spec.atom.wire`), keyed by
-///   that output's numbers digest in `captures`, within the same byte bound;
-/// - the texts published for them: how the groups differ, each topic's
-///   narrative and each topic's statement, newest first.
-///
-/// A requested version must also be read, even when outside the recent list,
-/// within the same document and byte limits. Never substitute the latest one.
-///
-/// Every row must name the job that published it, as the topic map's do. A text
-/// that names none of the documents read is left out and counted, so it reads
-/// only the texts of those.
-///
-/// Every request calls it, also one whose form is kept. So when it reads the
-/// store, it should read the stored digests first, and the documents only when
-/// no form is kept for them.
+/// The bounded numbers-family read. Text result families are not published
+/// yet; their lists remain empty. Test fixtures exercise text assembly alone.
 fn stored(
-    _c: &mut postgres::Client,
-    _env: &str,
-    _zid: i32,
+    c: &mut postgres::Client,
+    env: &str,
+    zid: i32,
     _state: &State,
-    _version: Option<&str>,
-) -> anyhow::Result<Stored> {
+    version: Option<&str>,
+) -> anyhow::Result<store::Read> {
     #[cfg(test)]
     if let Some(stored) = lock(&_state.0.fixture).clone() {
-        return Ok(stored());
+        return Ok(store::Read::Stored(stored()));
     }
-    Ok(Stored::default())
+    store::read(c, env, zid, version)
 }
 
 /// The ids of the conversation's comments participants are shown now, in
@@ -234,6 +213,17 @@ fn shown(c: &mut postgres::Client, zid: i32) -> anyhow::Result<Vec<i32>> {
 struct Activity {
     votes: u64,
     comments: u64,
+    checked_at_ms: u64,
+}
+
+impl Activity {
+    // Keep an actual observation time, never a rounded invented timestamp.
+    // Identical counts reuse that observation only within its clock minute.
+    fn matches(&self, other: &Self) -> bool {
+        self.votes == other.votes
+            && self.comments == other.comments
+            && self.checked_at_ms / 60_000 == other.checked_at_ms / 60_000
+    }
 }
 
 /// One statement takes one MVCC snapshot and counts each table once. The
@@ -245,26 +235,36 @@ fn activity(c: &mut postgres::Client, zid: i32, deadline: Instant) -> anyhow::Re
         !remaining.is_zero(),
         crate::db::Unavailable("report deadline".into())
     );
-    let mut tx = c.transaction()?;
-    let timeout = remaining
-        .min(pool_limits().statement_timeout)
-        .as_millis()
-        .max(1);
-    tx.query_one(
-        "SELECT set_config('statement_timeout', $1, true)",
-        &[&format!("{timeout}ms")],
-    )?;
-    let row = tx.query_one(
-        "SELECT (SELECT count(*) FROM public.votes WHERE zid=$1), \
-                (SELECT count(*) FROM public.comments WHERE zid=$1)",
-        &[&zid],
-    )?;
-    let counts = Activity {
-        votes: u64::try_from(row.try_get::<_, i64>(0)?)?,
-        comments: u64::try_from(row.try_get::<_, i64>(1)?)?,
-    };
-    tx.commit()?;
-    Ok(counts)
+    // One transport deadline covers BEGIN, timeout setup, the count, and
+    // COMMIT (or rollback on error). Expiry closes the socket before the pool
+    // can reuse it. Clear the deadline after the complete transaction phase.
+    c.set_deadline(Some(deadline));
+    let result = (|| {
+        let mut tx = c.transaction()?;
+        let timeout = remaining
+            .min(pool_limits().statement_timeout)
+            .as_millis()
+            .max(1);
+        tx.query_one(
+            "SELECT set_config('statement_timeout', $1, true)",
+            &[&format!("{timeout}ms")],
+        )?;
+        let row = tx.query_one(
+            "SELECT (SELECT count(*) FROM public.votes WHERE zid=$1), \
+                (SELECT count(*) FROM public.comments WHERE zid=$1), \
+                floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint",
+            &[&zid],
+        )?;
+        let counts = Activity {
+            votes: u64::try_from(row.try_get::<_, i64>(0)?)?,
+            comments: u64::try_from(row.try_get::<_, i64>(1)?)?,
+            checked_at_ms: u64::try_from(row.try_get::<_, i64>(2)?)?,
+        };
+        tx.commit()?;
+        Ok(counts)
+    })();
+    c.set_deadline(None);
+    result
 }
 
 // Decode only capture metadata; the immutable numbers schema stays unchanged.
@@ -315,6 +315,9 @@ fn freshness(
     // and transactions committed after capture still count by raw row delta.
     let _ = baseline.newest_vote_created_ms;
     let current = current.ok_or(Refused::Busy)?;
+    if current.checked_at_ms < report.read_at_ms {
+        return Err(Refused::Busy);
+    }
     let new_votes = current
         .votes
         .checked_sub(baseline.vote_count)
@@ -326,12 +329,14 @@ fn freshness(
     Ok(if new_votes == 0 && new_comments == 0 {
         contract::Freshness::Fresh {
             captured_at_ms: report.read_at_ms,
+            checked_at_ms: current.checked_at_ms,
             new_votes,
             new_comments,
         }
     } else {
         contract::Freshness::Stale {
             captured_at_ms: report.read_at_ms,
+            checked_at_ms: current.checked_at_ms,
             new_votes,
             new_comments,
         }
@@ -351,7 +356,8 @@ enum Found {
     UnknownReport,
     NotStored,
     TooLarge,
-    Read(Read),
+    Unreadable,
+    Read(Box<Read>),
 }
 
 fn read(
@@ -375,7 +381,11 @@ fn read(
     let Some(zid) = zid else {
         return Ok(Found::UnknownReport);
     };
-    let stored = stored(c, env, zid, state, version.as_deref())?;
+    let stored = match stored(c, env, zid, state, version.as_deref())? {
+        store::Read::Stored(stored) => stored,
+        store::Read::TooLarge => return Ok(Found::TooLarge),
+        store::Read::Unreadable => return Ok(Found::Unreadable),
+    };
     if stored.documents.is_empty() {
         return Ok(Found::NotStored);
     }
@@ -397,13 +407,13 @@ fn read(
     } else {
         None
     };
-    Ok(Found::Read(Read {
+    Ok(Found::Read(Box::new(Read {
         zid,
         stored,
         shown,
         version,
         activity,
-    }))
+    })))
 }
 
 /// One document with its texts, before any comment is taken out.
@@ -816,7 +826,11 @@ impl State {
         let mut forms = lock(&self.0.forms);
         let at = forms.iter().position(|f| {
             f.stored == *stored
-                && f.activity.as_ref() == activity
+                && match (f.activity.as_ref(), activity) {
+                    (Some(previous), Some(current)) => previous.matches(current),
+                    (None, None) => true,
+                    _ => false,
+                }
                 && f.version.as_deref() == version
                 && f.held_back == not_shown(&f.comments, shown)
         })?;
@@ -995,6 +1009,7 @@ enum Answer {
 }
 
 pub async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
+    let deadline = Instant::now() + DEADLINE;
     let (Some(report_id), Some(pool)) = (parse(app, req), &app.delphi_topic_report_db) else {
         return route::bad_gateway();
     };
@@ -1003,8 +1018,8 @@ pub async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         return refuse(state, req, res, Refused::Busy);
     };
     let env = app.delphi_topic_report_env.clone();
-    let answer = answer(state, pool, env, report_id, place.clone());
-    match tokio::time::timeout(DEADLINE, answer)
+    let answer = answer(state, pool, env, report_id, place.clone(), deadline);
+    match tokio::time::timeout_at(deadline.into(), answer)
         .await
         .unwrap_or(Err(Refused::Busy))
     {
@@ -1047,22 +1062,25 @@ async fn answer(
     env: String,
     query: Query,
     place: Place,
+    deadline: Instant,
 ) -> Result<Answer, Refused> {
-    let deadline = Instant::now() + DEADLINE;
     let report_id = query.report_id.ok_or(Refused::MissingReport)?;
     let requested_version = query.version.is_some();
     let (asked, reading, held) = (report_id.clone(), state.clone(), place.clone());
     let found = pool
         .with(move |c| {
             let _place = held;
-            crate::delphi_topic_map::classified(read(
+            c.set_deadline(Some(deadline));
+            let result = crate::delphi_topic_map::classified(read(
                 c,
                 &env,
                 &asked,
                 &reading,
                 query.version,
                 deadline,
-            ))
+            ));
+            c.set_deadline(None);
+            result
         })
         .await
         // No connection, or the database slower than its limits.
@@ -1074,7 +1092,8 @@ async fn answer(
         Found::NotStored if requested_version => Err(Refused::UnknownVersion),
         Found::NotStored => Ok(Answer::NoReport(NoReport::new(report_id))),
         Found::TooLarge => Err(Refused::TooLarge),
-        Found::Read(read) => state.form(read, place).await.map(Answer::Form),
+        Found::Unreadable => Err(Refused::Unreadable),
+        Found::Read(read) => state.form(*read, place).await.map(Answer::Form),
     }
 }
 
