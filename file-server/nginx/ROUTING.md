@@ -103,6 +103,44 @@ request, query string and Referer included), and nginx's error log, whose
 lines print the whole request line and Referer of a request that failed at
 an upstream.
 
+## The shared bound in front of polis-api
+
+polis-api runs in one container with half a CPU (`docker-compose.yml`,
+`cpus: 0.5`). A flood of any route it serves spends that quota, and every
+other request then waits for the next quota period (100 ms), the
+participation reads included. So every Rust route but the participation
+routes (votes, comments and the next comment: `votesRead`, `comments`,
+`nextComment`, `postVotes`, `postComments`) counts against one rate zone
+for the box, `polis_api_others` (`rust-api/others-rate.conf.template`): 100
+requests a second for all of them together, and 100 more at once (`burst=100
+nodelay` in each of their locations). The key is a constant, so the zone
+has one state whoever asks. The bound counts requests, not CPU: a route
+whose request can cost much more than the others (an export of a large
+conversation) is bounded only by the same count.
+
+A request over the bound reaches neither polis-api nor Node: nginx answers it
+503 with `Retry-After: 1`, `Cache-Control: no-store` and
+`{"status":"error","message":"polis_err_busy"}` (`@polis_api_busy`,
+`rust-api/others-busy.conf.template`); the topic map answers its own busy body
+(`polis_err_topic_map_busy`), as before. It is not handed to Node on purpose:
+while Node serves votes and comments, an overflow sent to Node would move a
+flood onto the participation path. A non-GET request a location hands to Node
+before proxying (the 418 hand-over) is not counted: the limit runs after it.
+Refusals are logged at `info`, below the error log's level, whose lines name
+the peer address.
+
+The participation routes' locations carry no limit, and the zone and the
+busy location are rendered only when at least one bounded route is selected,
+so a selection of participation routes or shadows alone renders exactly as
+before. Production traffic is far below the bound (the whole site is a few
+requests a second; a report polls pca2 every 20 seconds). The conformance
+harnesses check it: `queue-rs/polis-api/conformance/nginx-routing.sh` (its
+last block: where the zone is rendered, that every location but the
+participation and named ones carries the bound, that a burst over it at
+`pca2` is answered 503 by nginx and never reaches Node, and that the same
+burst at the next comment stays on polis-api) and `nginx-shadow.sh`
+(`topic-map-rate`: the map and pca2 share the bucket).
+
 ## The vote shadow (`votesShadow`)
 
 `votesShadow` in `RUST_API_ROUTES` selects no Rust route. `POST

@@ -1,0 +1,12 @@
+
+# nginx's own answer to a request over the shared bound (others-rate.conf in
+# upstreams.conf): 503, try again in a second, as polis-api answers when a
+# route sheds its own load. The refusal is kept out of the error log
+# (limit_req_log_level info in each location), whose lines name the peer
+# address.
+location @polis_api_busy {
+    default_type application/json;
+    add_header Retry-After 1 always;
+    add_header Cache-Control no-store always;
+    return 503 '{"status":"error","message":"polis_err_busy"}';
+}

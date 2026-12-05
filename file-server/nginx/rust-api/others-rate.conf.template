@@ -1,0 +1,14 @@
+
+# Every Rust route but the participation routes (votes, comments and the next
+# comment): how many of their requests this box sends to polis-api, all such
+# routes together: 100 a second, and 100 more at once (burst 100, nodelay, in
+# each of their locations). The key is a constant, so the zone holds one
+# state for the box, whoever asks and whichever route: behind the load
+# balancer every client arrives from a few addresses. A request over the bound
+# is answered 503 by nginx (@polis_api_busy, or the topic map's own busy
+# answer) and reaches neither polis-api nor Node, so a flood of these routes
+# cannot spend the CPU polis-api's participation routes need, and is not
+# moved onto Node, which serves them when they are not selected. The
+# participation routes' locations carry no limit. Rendered only when
+# RUST_API_ROUTES names at least one route this bounds.
+limit_req_zone polis_api_others zone=polis_api_others:1m rate=100r/s;
