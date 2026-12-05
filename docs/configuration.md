@@ -236,16 +236,98 @@ the caps above.
 
 ### Polis 2 permission
 
-Starting Polis 2 work (a Delphi pipeline run, a narrative batch, a collective statement, the legacy narrative) needs an account that may use Polis 2, and then the conversation's owner or a site administrator ([generationOwner.ts](../server/src/routes/delphi/generationOwner.ts)). Whether the account may use Polis 2 is answered in one place, [entitlement.ts](../server/src/routes/delphi/entitlement.ts), and `GET /api/v3/delphi/me` gives the signed-in caller the same answer as `{"delphi_entitled": true}` or `{"delphi_entitled": false}`.
+Starting Polis 2 work (a Delphi pipeline run, a narrative batch, a collective statement, the legacy narrative, or a vote CSV import) needs an account that may use Polis 2, and then the conversation's owner or a site administrator ([generationOwner.ts](../server/src/routes/delphi/generationOwner.ts)). Whether the account may use Polis 2 is answered in one place, [entitlement.ts](../server/src/routes/delphi/entitlement.ts), and `GET /api/v3/delphi/me` gives the signed-in caller the same answer as `{"delphi_entitled": true}` or `{"delphi_entitled": false}`.
 
 - **`POLIS_DELPHI_ENTITLEMENT`** Where that answer comes from. Read at startup by [config](../server/src/config.ts) as `delphiEntitlement`; any value other than the three below stops the server.
   - `claim` (the default, also when unset or blank): the access token's `${AUTH_NAMESPACE}delphi_enabled` claim, set by the identity provider. The database is never read for this.
   - `claim_or_db`: the claim, or else a row for the account in the `delphi_entitlements` table (migration `000048`).
   - `db`: a row in `delphi_entitlements` only; the claim is not consulted.
 
-  With `claim_or_db` or `db` each of those requests makes one read of `delphi_entitlements` by primary key on the server's ordinary read-write pool; votes, comments and the next comment never make it. The vote CSV import (`POST /api/v3/votes-bulk`) still reads the claim directly under every value.
+  With `db`, each of those requests makes one read of `delphi_entitlements` by primary key on the server's ordinary read-write pool; `claim_or_db` does so only without a truthy claim. Participant votes, comments and the next comment never make this read. The vote CSV import (`POST /api/v3/votes-bulk`) follows this setting too, before its unchanged conversation-owner and CSV checks. A failed permission read answers the import's existing 500 error and starts nothing. With the setting absent, its claim truthiness, status codes and response bodies are unchanged.
 
   Rows are given with `polis delphi access grant <email or uid>`, removed with `polis delphi access revoke <email or uid>` and listed with `polis delphi access list`, by a site administrator (the CLI has these commands only after `polis auth login` or `polis auth status` as one), through the Rust route below (`POLIS_API_DELPHI_ENTITLEMENT_WRITES`).
+
+The Rust narrative-key creation route already requires a permission row or a site administrator, independently of this Node setting. Listing and revoking one's own keys require only sign-in, so losing permission cannot prevent removing a key. Rust permission management requires `ADMIN_UIDS`; neither a row nor a legacy claim makes someone a site administrator. These rules are unchanged.
+
+#### Read-only verification after selecting rows
+
+Before selecting `db`, give rows to every existing holder and site administrator. After deployment, use two **existing, mapped, non-administrator** verification accounts with deliberately different evidence:
+
+| Account | Access-token claim | Permission row | `/api/v3/delphi/me` with `db` |
+|---|---|---|---|
+| Row only | absent or false | present | `true` |
+| Claim only | true | absent | `false` |
+
+Both assertions are required. The first rejects claim-only behavior; the second rejects both claim-only and claim-or-row behavior. Accounts with both, or with neither, cannot prove the switch. Do not revoke a current holder to create this check. If suitable verification accounts and valid tokens are unavailable, the switch remains unverified; preparing them is a separate authorized action.
+
+Record the deployed version and effective source on **every serving replica**, not just the desired deployment settings. In the deployment's Compose directory, these commands only read running containers (the source must print `db` for each Node server):
+
+```sh
+docker compose ps -q server | while IFS= read -r container; do
+  docker inspect --format '{{.Id}} {{.Image}}' "$container"
+  docker exec "$container" node -e 'console.log("POLIS_DELPHI_ENTITLEMENT=" + ((process.env.POLIS_DELPHI_ENTITLEMENT || "").trim() || "claim"))'
+done
+docker compose ps -q polis-api | while IFS= read -r container; do
+  docker inspect --format '{{.Id}} {{.Image}}' "$container"
+done
+```
+
+Run the following with `BASE_URL` set to the site's HTTPS origin and `AUTH_NAMESPACE` to its claim namespace. `ROW_TOKEN_FILE`, `CLAIM_TOKEN_FILE` and `ADMIN_TOKEN_FILE` name private files outside the checkout containing existing access tokens for the two verification accounts and a site administrator. Keep tokens and account identifiers out of shared output. This performs GET requests only, does not grant or revoke anything, and never starts an import or narrative. Repeat through each serving replica using the deployment's normal authenticated routing; a load-balanced response alone does not establish that every replica has switched.
+
+```sh
+python3 - <<'PYTHON'
+import base64
+import json
+import os
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+base = os.environ["BASE_URL"].rstrip("/")
+assert base.startswith("https://"), "Use the site's HTTPS origin"
+namespace = os.environ["AUTH_NAMESPACE"]
+tokens = {name: Path(os.environ[name + "_TOKEN_FILE"]).read_text().strip()
+          for name in ("ROW", "CLAIM", "ADMIN")}
+
+def get(path, token=None):
+    headers = {"Cache-Control": "no-cache"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    with urlopen(Request(base + path, headers=headers), timeout=15) as response:
+        assert response.status == 200
+        return json.load(response)
+
+# Inspect only the claim shape locally; the API verifies the token's
+# signature, issuer and audience. Never print the payload or token.
+def claim(token):
+    part = token.split(".")[1]
+    payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    return payload.get(namespace + "delphi_enabled", False)
+
+assert claim(tokens["ROW"]) is False, "Row-only token must lack the claim or carry false"
+assert claim(tokens["CLAIM"]) is True, "Claim-only token must carry true"
+assert get("/api/v3/delphi/entitlements?caller=me", tokens["ADMIN"]) == {"site_admin": True}
+uids = {}
+for name in ("ROW", "CLAIM"):
+    assert get("/api/v3/delphi/entitlements?caller=me", tokens[name]) == {"site_admin": False}
+    uids[name] = get("/api/v3/users", tokens[name])["uid"]
+assert uids["ROW"] != uids["CLAIM"]
+
+def verify_rows():
+    listed = get("/api/v3/delphi/entitlements", tokens["ADMIN"])
+    assert listed["truncated"] is False, "A truncated list cannot prove absence"
+    held = {row["uid"] for row in listed["rows"]}
+    assert uids["ROW"] in held and uids["CLAIM"] not in held, "Verification rows do not match"
+
+print("version:", json.dumps(get("/api/v3/version"), sort_keys=True))
+verify_rows()
+assert get("/api/v3/delphi/me", tokens["ROW"]) == {"delphi_entitled": True}
+assert get("/api/v3/delphi/me", tokens["CLAIM"]) == {"delphi_entitled": False}
+verify_rows()
+print("PASS: row without claim = true; claim without row = false")
+PYTHON
+```
+
+The route tests cover the same conflicting evidence on every Node permission reader, including vote import, and signed claims on the Rust permission/key routes. The read-only production check above proves the deployed Node permission answer; it does not claim to exercise a production import or key write.
 
 ### Operations pages
 

@@ -9,7 +9,8 @@ import { positiveId } from "./generationOwner";
  * (POST /api/v3/delphi/jobs), a narrative batch
  * (POST /api/v3/delphi/batchReports), a collective statement
  * (POST /api/v3/collectiveStatement) or the legacy narrative
- * (GET /api/v3/reportNarrative). Each of those routes asks here first, and
+ * (GET /api/v3/reportNarrative), or import a vote CSV
+ * (POST /api/v3/votes-bulk). Each of those routes asks here first, and
  * then applies the conversation-owner rule in generationOwner.ts, unchanged.
  * GET /api/v3/delphi/me answers the same question to the signed-in caller.
  *
@@ -30,9 +31,6 @@ import { positiveId } from "./generationOwner";
  * comment or the next comment needs, and nothing slow happens while it holds
  * its connection. A failed read throws, so the route's own error reply
  * answers and nothing starts.
- *
- * The vote CSV import (POST /api/v3/votes-bulk) also requires the claim, and
- * still reads it directly (routes/votes.ts): it is not moved here.
  */
 export type DelphiEntitlementSource = "claim" | "claim_or_db" | "db";
 

@@ -19,10 +19,7 @@ import {
 } from "@jest/globals";
 import type { Agent } from "supertest";
 import request from "supertest";
-import {
-  getJwtAuthenticatedAgent,
-  setupAuthAndConvo,
-} from "../setup/api-test-helpers";
+import { getOidcToken, setupAuthAndConvo } from "../setup/api-test-helpers";
 import { getPooledTestUser } from "../setup/test-user-helpers";
 import {
   cleanupDelphiJobs,
@@ -37,6 +34,17 @@ const DEFAULT_SOURCE = Config.delphiEntitlement;
 const setSource = (source: string) => {
   (Config as { delphiEntitlement: string }).delphiEntitlement = source;
 };
+
+// Bind the tokens to this test's app and Config instance. In an in-band
+// run the shared auth helper can reuse globalSetup's app, whose separate
+// Config would keep reading the default source despite setSource above.
+async function signedIn(user: {
+  email: string;
+  password: string;
+}): Promise<Agent> {
+  const token = await getOidcToken(user);
+  return request.agent(await getApp()).set("Authorization", `Bearer ${token}`);
+}
 
 async function uidOf(agent: Agent): Promise<number> {
   const reply = await agent.get("/api/v3/users");
@@ -75,15 +83,15 @@ describe("Polis 2 entitlement: GET /api/v3/delphi/me and the setting", () => {
   let rowUid: number;
   let rowZid: number;
   let rowReportId: string;
+  let rowConversationId: string;
 
   beforeAll(async () => {
     await ensureJobQueueTableExists();
     await ensureJobGuardTableExists();
-    ({ agent: claimAgent } = await getJwtAuthenticatedAgent({
+    claimAgent = await signedIn({
       email: "admin@polis.test",
       password: "Te$tP@ssw0rd*",
-      hname: "Admin",
-    }));
+    });
     // A pooled user no other test file signs in as.
     const pooled = getPooledTestUser(31);
     const setup = await setupAuthAndConvo({
@@ -94,11 +102,11 @@ describe("Polis 2 entitlement: GET /api/v3/delphi/me and the setting", () => {
         password: pooled.password,
       },
     });
-    ({ agent: rowAgent } = await getJwtAuthenticatedAgent({
+    rowAgent = await signedIn({
       email: pooled.email,
-      hname: pooled.name,
       password: pooled.password,
-    }));
+    });
+    rowConversationId = setup.conversationId;
     rowUid = await uidOf(rowAgent);
     rowZid = await zidOf(setup.conversationId);
     rowReportId = await reportFor(rowAgent, setup.conversationId);
@@ -166,6 +174,35 @@ describe("Polis 2 entitlement: GET /api/v3/delphi/me and the setting", () => {
     expect((await rowAgent.get("/api/v3/delphi/me")).body).toEqual({
       delphi_entitled: true,
     });
+  });
+
+  test("db: vote import rejects the claim alone and follows a grant and revoke without a new sign-in", async () => {
+    setSource("db");
+    // No CSV is sent: permission and ownership run before the missing-CSV
+    // reply, so the authorized probe cannot upload or start an import.
+    const probe = (agent: Agent) =>
+      agent
+        .post("/api/v3/votes-bulk")
+        .send({ conversation_id: rowConversationId });
+    const denied = await probe(claimAgent);
+    expect(denied.status).toBe(403);
+    expect(denied.body.error).toBe("polis_err_votes_bulk_delphi_disabled");
+    const admitted = await probe(rowAgent);
+    expect(admitted.status).toBe(400);
+    expect(admitted.body.error).toBe("polis_err_param_missing_csv_votes");
+    await pool.query("DELETE FROM delphi_entitlements WHERE uid = $1", [
+      rowUid,
+    ]);
+    try {
+      const revoked = await probe(rowAgent);
+      expect(revoked.status).toBe(403);
+      expect(revoked.body.error).toBe("polis_err_votes_bulk_delphi_disabled");
+    } finally {
+      await pool.query(
+        "INSERT INTO delphi_entitlements (uid, source) VALUES ($1, 'site_admin')",
+        [rowUid]
+      );
+    }
   });
 
   test("db: an owner with a row starts a pipeline run on its own conversation; without the row it gets today's refusal", async () => {
