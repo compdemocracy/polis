@@ -1906,9 +1906,30 @@ fn stored_results(su: &mut Client) -> BTreeMap<String, i64> {
     .collect()
 }
 
+// Cumulative WAL belongs to this disposable database container; no other
+// workload is allowed in it. Relation bytes include indexes and free space.
+fn queue_metadata(su: &mut Client) -> (i64, i64, i64) {
+    let row = su.query_one(
+        "SELECT (SELECT count(*) FROM polis_queue_attempts),
+         (SELECT sum(pg_total_relation_size(t::regclass))::bigint FROM unnest(ARRAY['polis_queue_jobs','polis_queue_attempts']) t),
+         (SELECT wal_bytes::bigint FROM pg_stat_wal)", &[]
+    ).unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
 #[test]
 #[ignore = "production's shape: needs POLIS_MATH_LOAD_EXPORT (the pinned public export), PostgreSQL on disk in a container of two CPUs and a quiet box; run by hand with --ignored (see the header)"]
 fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
+    small_database(false);
+}
+
+#[test]
+#[ignore = "needs the pinned export, disk-backed two-CPU PostgreSQL and a quiet box; includes recurring parking at the default delay"]
+fn participation_is_answered_with_an_unlisted_math_backlog() {
+    small_database(true);
+}
+
+fn small_database(backlog: bool) {
     let export_dir = std::env::var("POLIS_MATH_LOAD_EXPORT").expect("POLIS_MATH_LOAD_EXPORT");
     let window = Duration::from_secs(
         std::env::var("POLIS_MATH_LOAD_SECONDS")
@@ -1988,12 +2009,36 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         &bytes[..LARGE_COMMENTS.len()],
         bytes.iter().min().unwrap()
     ));
+    let listed = if backlog { 3 } else { LISTED };
     let settings = MathSettings {
         env: ENV.into(),
         math_env: LABEL.into(),
-        conversations: (ZID..=LISTED).collect(),
+        conversations: (ZID..=listed).collect(),
         max_capture_bytes: DEFAULT_PROJECTION_LIMIT,
     };
+
+    if backlog {
+        // Old PCA jobs were admitted under a wider list, before this start.
+        // Retain 46 real captures, chains and queued jobs outside the new list.
+        let old = MathSettings {
+            conversations: (4..=49).collect(),
+            ..settings.clone()
+        };
+        let seeded = admission::pass(&mut db.login(), &old).unwrap();
+        assert!(
+            seeded.failed.is_empty() && seeded.refused().is_empty(),
+            "{seeded:?}"
+        );
+        let queued: i64 = db.su.query_one(
+            "SELECT count(*) FROM math_job_admissions a JOIN polis_queue_jobs q USING(env,job_id)
+             WHERE a.env=$1 AND a.zid BETWEEN 4 AND 49 AND q.state='queued'", &[&ENV]
+        ).unwrap().get(0);
+        assert_eq!(queued, 46);
+        assert!(stored_results(&mut db.su).is_empty());
+        report(
+            "narrowed list: listed=3; old_unlisted_queued_jobs=46; default polling and fifteen-minute parking",
+        );
+    }
 
     // What each read costs here, alone.
     first_fetch(&db, loaded.t);
@@ -2011,7 +2056,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         assert!(read.is_ok(), "{read:?}");
     }
 
-    // Participation alone, then while the worker starts on the whole list.
+    // Participation alone with the backlog present, then with the worker running.
     let shape = Shape {
         name: "small database",
         known_tick: 1,
@@ -2022,6 +2067,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
     let control = control_window(&db, &loaded, shape, 0x5eed, window);
     let control_cpu = (cpu_seconds(&mut db.su) - before) / control.elapsed.as_secs_f64();
 
+    let metadata_before = queue_metadata(&mut db.su);
     let cfg = db.config(None);
     let ending = Arc::new(AtomicBool::new(false));
     let worker = {
@@ -2044,9 +2090,32 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
     let started = Instant::now();
     let first = cpu_seconds(&mut db.su);
     let (mut last, mut at, mut steepest, mut admitted_s) = (first, Instant::now(), 0.0f64, None);
-    let all = 3 * i64::from(LISTED);
+    let all = 3 * i64::from(listed);
+    let minimum = if backlog {
+        Duration::from_secs(1_800)
+    } else {
+        Duration::ZERO
+    };
+    let deadline = if backlog {
+        Duration::from_secs(3_600)
+    } else {
+        Duration::from_secs(1_800)
+    };
     let mut stored = BTreeMap::new();
-    while stored.values().sum::<i64>() < all && started.elapsed() < Duration::from_secs(1_800) {
+    while (stored.values().sum::<i64>() < all || started.elapsed() < minimum)
+        && started.elapsed() < deadline
+    {
+        if backlog {
+            let unlisted: i64 = db
+                .su
+                .query_one(
+                    "SELECT count(*) FROM math_job_results WHERE env=$1 AND zid > $2",
+                    &[&ENV, &listed],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(unlisted, 0, "an old unlisted job computed");
+        }
         thread::sleep(Duration::from_secs(10));
         let now = cpu_seconds(&mut db.su);
         let share = (now - last) / at.elapsed().as_secs_f64() - control_cpu;
@@ -2061,13 +2130,42 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
             )
             .unwrap()
             .get(0);
-        if pca >= i64::from(LISTED) && admitted_s.is_none() {
+        if pca >= i64::from(listed + if backlog { 46 } else { 0 }) && admitted_s.is_none() {
             admitted_s = Some(started.elapsed().as_secs());
         }
         report(format!(
             "{} at {} s: worker_share={share:.3}; pca_chains={pca}; results={stored:?}",
             shape.name,
             started.elapsed().as_secs()
+        ));
+    }
+    let metadata_after = queue_metadata(&mut db.su);
+    report(format!(
+        "queue metadata: before={metadata_before:?}; after={metadata_after:?}; tuple=(attempt_rows, queue_relation_bytes, database_wal_bytes)"
+    ));
+    if backlog {
+        let row = db.su.query_one(
+            "SELECT count(*), min(q.parked_attempt_count), max(q.parked_attempt_count), sum(q.parked_attempt_count),
+                    count(*) FILTER (WHERE q.attempt_count <> q.parked_attempt_count OR c.state <> 'active')
+             FROM math_job_admissions a JOIN polis_queue_jobs q USING(env,job_id)
+             JOIN math_job_chains c ON c.env=a.env AND c.root_job_id=a.root_job_id
+             WHERE a.env=$1 AND a.zid BETWEEN 4 AND 49", &[&ENV]
+        ).unwrap();
+        assert_eq!(row.get::<_, i64>(0), 46);
+        assert!(row.get::<_, Option<i32>>(1).unwrap() >= 1);
+        assert!(
+            row.get::<_, Option<i32>>(2).unwrap() >= 2,
+            "must measure recurring parking"
+        );
+        assert_eq!(
+            row.get::<_, i64>(4),
+            0,
+            "unlisted chains and attempt budgets must survive"
+        );
+        report(format!(
+            "old backlog retained: jobs=46; parking_attempts={}; max_per_job={}",
+            row.get::<_, Option<i64>>(3).unwrap(),
+            row.get::<_, Option<i32>>(2).unwrap()
         ));
     }
     let elapsed = started.elapsed();
@@ -2086,7 +2184,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         elapsed.as_secs_f64()
     ));
 
-    // Nothing due: the worker running, participation gone.
+    // Listed work is done; unlisted jobs continue parking while participation is gone.
     thread::sleep(Duration::from_secs(35));
     let idle = Instant::now();
     let idle_before = cpu_seconds(&mut db.su);
@@ -2094,6 +2192,18 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
     let with_worker = (cpu_seconds(&mut db.su) - idle_before) / idle.elapsed().as_secs_f64();
     ending.store(true, Ordering::Relaxed);
     assert_eq!(worker.join().unwrap(), 0);
+    stored = stored_results(&mut db.su);
+    if backlog {
+        let unlisted: i64 = db
+            .su
+            .query_one(
+                "SELECT count(*) FROM math_job_results WHERE env=$1 AND zid > $2",
+                &[&ENV, &listed],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(unlisted, 0, "unlisted computation during the idle window");
+    }
     let idle = Instant::now();
     let idle_before = cpu_seconds(&mut db.su);
     thread::sleep(Duration::from_secs(30));
@@ -2107,7 +2217,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         assert!(due::due(&mut c, &settings).unwrap().due.is_empty());
     }
     report(format!(
-        "{} idle: worker={:.4} of one CPU (at most {MAX_IDLE_SHARE}); one due query over {LISTED} with stored chains: ms={:.2}; database_cpu_ms={:.2}",
+        "{} idle: worker={:.4} of one CPU (at most {MAX_IDLE_SHARE}); one due query over {listed} with stored chains: ms={:.2}; database_cpu_ms={:.2}",
         shape.name,
         with_worker - without,
         started.elapsed().as_secs_f64() * 10.0,
