@@ -3321,6 +3321,219 @@ mod report_numbers_job {
         "../../../server/postgres/migrations/down/000056_remove_topic_report_inputs.sql"
     );
 
+    fn admission_spec(db: &Db) -> Value {
+        let fixture = support::run("biodiversity", 1424, None);
+        let (source, _) = db.writer_run("delphi", json!({}), &fixture, true);
+        let mut inputs: job::contract::Inputs = serde_json::from_value(
+            serde_json::from_str::<Value>(include_str!(
+                "../../polis-contracts/tests/fixtures/topic-report/biodiversity.inputs.json"
+            ))
+            .unwrap()["inputs"]
+                .clone(),
+        )
+        .unwrap();
+        inputs.run.job_id = source.job_id;
+        job::specification(ENV, 1424, &inputs).unwrap()
+    }
+
+    fn next_spec(spec: &Value, env: &str, zid: i32) -> Value {
+        let mut inputs = job::atom(spec, ENV, 1424).unwrap();
+        inputs.read_at_ms += 1;
+        job::specification(env, zid, &inputs).unwrap()
+    }
+
+    fn admit(db: &Db, spec: &Value) -> Value {
+        job::admit(&mut db.executor(), true, spec, &"b".repeat(40)).unwrap()
+    }
+
+    #[test]
+    fn report_snapshot_limit_counts_failed_jobs_and_reuses_exact_keys() {
+        let db = Db::new();
+        let mut spec = admission_spec(&db);
+        let mut saved = Vec::new();
+        for _ in 0..10 {
+            let reply = admit(&db, &spec);
+            assert_eq!(reply["outcome"], "enqueued", "{reply}");
+            saved.push((spec.clone(), reply["job_id"].clone()));
+            // Simulate retained historical failures; they still occupy slots.
+            db.admin().execute("UPDATE delphi_jobs SET status='dead', created_at=clock_timestamp()-interval '2 hours' WHERE job_id=$1::text::uuid", &[&reply["job_id"].as_str().unwrap()]).unwrap();
+            spec = next_spec(&spec, ENV, 1424);
+        }
+        let refused = admit(&db, &spec);
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(
+            refused["reason"],
+            "This conversation already has ten report snapshots."
+        );
+        // Environment changes do not reset conversation quotas.
+        assert_eq!(
+            admit(&db, &next_spec(&spec, "another-env", 1424))["reason"],
+            refused["reason"]
+        );
+        for (spec, id) in saved {
+            let retry = admit(&db, &spec);
+            assert_eq!(retry["outcome"], "existing");
+            assert_eq!(retry["job_id"], id);
+        }
+        assert_eq!(
+            db.admin()
+                .query_one("SELECT count(*) FROM math_job_inputs WHERE env=$1", &[&ENV])
+                .unwrap()
+                .get::<_, i64>(0),
+            10
+        );
+        assert_eq!(db.executor().query_one("SELECT count(*) FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1", &[&job::OPERATION]).unwrap().get::<_, i64>(0), 10);
+    }
+
+    #[test]
+    fn report_capture_rolling_hour_survives_failure_and_allows_boundary() {
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let first = admit(&db, &spec);
+        let id = first["job_id"].as_str().unwrap();
+        db.admin().execute("UPDATE delphi_jobs SET status='dead',created_at=clock_timestamp()-interval '3599 seconds' WHERE job_id=$1::text::uuid", &[&id]).unwrap();
+        assert_eq!(admit(&db, &spec)["job_id"], id);
+        let later = next_spec(&spec, ENV, 1424);
+        let refused = admit(&db, &later);
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(
+            refused["reason"],
+            "This conversation already captured a report within the last hour."
+        );
+        db.admin().execute("UPDATE delphi_jobs SET created_at=clock_timestamp()-interval '1 hour' WHERE job_id=$1::text::uuid", &[&id]).unwrap();
+        assert_eq!(admit(&db, &later)["outcome"], "enqueued");
+    }
+
+    #[test]
+    fn report_active_generation_limits_cover_conversation_and_launch_set() {
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let first = admit(&db, &spec);
+        let id = first["job_id"].as_str().unwrap();
+        for status in ["queued", "running", "retry_wait", "parked"] {
+            db.admin().execute("UPDATE delphi_jobs SET status=$1,created_at=clock_timestamp()-interval '2 hours' WHERE job_id=$2::text::uuid", &[&status,&id]).unwrap();
+            assert_eq!(admit(&db, &spec)["job_id"], id);
+            let same = admit(&db, &next_spec(&spec, ENV, 1424));
+            assert_eq!(same["outcome"], "refused");
+            assert_eq!(
+                same["reason"],
+                "A report generation is already active for this conversation."
+            );
+            for env in [ENV, "another-env"] {
+                let other = admit(&db, &next_spec(&spec, env, 1425));
+                assert_eq!(other["outcome"], "refused");
+                assert_eq!(
+                    other["reason"],
+                    "A report generation is already active in the launch set."
+                );
+            }
+        }
+        for status in ["succeeded", "dead", "cancelled"] {
+            db.admin()
+                .execute(
+                    "UPDATE delphi_jobs SET status=$1 WHERE job_id=$2::text::uuid",
+                    &[&status, &id],
+                )
+                .unwrap();
+            // The source belongs to the first conversation: reaching this
+            // refusal proves terminal reports no longer occupy the slot.
+            assert_eq!(
+                admit(&db, &next_spec(&spec, ENV, 1425))["reason"],
+                "source_conversation"
+            );
+        }
+        assert_eq!(
+            admit(&db, &next_spec(&spec, ENV, 1424))["outcome"],
+            "enqueued"
+        );
+    }
+
+    #[test]
+    fn report_admission_locks_refuse_new_work_but_allow_exact_retries() {
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let first = admit(&db, &spec);
+        for sql in [
+            "SELECT pg_advisory_xact_lock(hashtextextended('[\"pd:topic-report:launch\"]',0))",
+            "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array('pd:topic-report:conversation',1424)::text,0))",
+        ] {
+            let mut holder = db.executor();
+            let mut tx = holder.transaction().unwrap();
+            tx.query_one(sql, &[]).unwrap();
+            let refused = admit(&db, &next_spec(&spec, ENV, 1424));
+            assert_eq!(refused["outcome"], "refused");
+            assert_eq!(
+                refused["reason"],
+                "Report admission is busy; retry the same request."
+            );
+            assert_eq!(admit(&db, &spec)["job_id"], first["job_id"]);
+            tx.rollback().unwrap();
+        }
+        // Both refusal paths release their transaction locks.
+        db.admin().execute("UPDATE delphi_jobs SET status='dead',created_at=clock_timestamp()-interval '2 hours' WHERE job_id=$1::text::uuid", &[&first["job_id"].as_str().unwrap()]).unwrap();
+        assert_eq!(
+            admit(&db, &next_spec(&spec, ENV, 1424))["outcome"],
+            "enqueued"
+        );
+    }
+
+    #[test]
+    fn report_concurrent_admissions_store_one_snapshot() {
+        for identical in [false, true] {
+            let db = Db::new();
+            let spec = admission_spec(&db);
+            let other = if identical {
+                spec.clone()
+            } else {
+                next_spec(&spec, ENV, 1424)
+            };
+            let barrier = std::sync::Barrier::new(2);
+            let replies = std::thread::scope(|scope| {
+                let calls: Vec<_> = [&spec, &other]
+                    .into_iter()
+                    .map(|spec| {
+                        let barrier = &barrier;
+                        let mut client = db.executor();
+                        scope.spawn(move || {
+                            barrier.wait();
+                            job::admit(&mut client, true, spec, &"b".repeat(40)).unwrap()
+                        })
+                    })
+                    .collect();
+                calls
+                    .into_iter()
+                    .map(|c| c.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                replies
+                    .iter()
+                    .filter(|r| r["outcome"] == "enqueued")
+                    .count(),
+                1,
+                "{replies:?}"
+            );
+            assert!(replies.iter().all(|r| {
+                ["enqueued", "existing", "refused"].contains(&r["outcome"].as_str().unwrap())
+            }));
+            let winner = replies
+                .iter()
+                .position(|r| r["outcome"] == "enqueued")
+                .unwrap();
+            assert_eq!(
+                admit(&db, [&spec, &other][winner])["job_id"],
+                replies[winner]["job_id"]
+            );
+            assert_eq!(
+                db.admin()
+                    .query_one("SELECT count(*) FROM math_job_inputs WHERE env=$1", &[&ENV])
+                    .unwrap()
+                    .get::<_, i64>(0),
+                1
+            );
+        }
+    }
+
     // Re-enter this test in a child process with only connection settings.
     // Neither the captured inputs nor a Worker can survive between attempts.
     fn worker_process(phase: &str) {
@@ -3511,6 +3724,27 @@ mod report_numbers_job {
         let mapping = json!({"bidToPid":[[0],[1]]});
         admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'report-test',7,$1,203)",&[&main]).unwrap();
         admin.execute("INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'report-test',7,$1)",&[&mapping]).unwrap();
+        let mut empty_reader = db.admin();
+        empty_reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let empty = job::capture(
+            &mut empty_reader,
+            1424,
+            "report-test",
+            run.clone(),
+            topics.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            empty.freshness,
+            Some(job::contract::Freshness {
+                vote_count: 0,
+                comment_count: 3,
+                newest_vote_created_ms: None,
+            })
+        );
+        drop(empty_reader);
         let vote = |admin: &mut Client,
                     pid: i32,
                     tid: i32,
@@ -3532,6 +3766,7 @@ mod report_numbers_job {
         let captured = job::capture_after_snapshot(&mut read_db,1424,"report-test",run.clone(),topics.clone(), || {
             vote(&mut admin,0,ids[0],VoteChoice::Disagree,250,false);
             admin.execute("UPDATE comments SET txt='committed after snapshot' WHERE zid=1424 AND tid=$1",&[&ids[0]]).unwrap();
+            admin.batch_execute("INSERT INTO comments(zid,tid,pid,uid,txt,mod,active,velocity) VALUES(1424,2000000000,0,1,'new comment after snapshot',0,true,1)").unwrap();
         }).unwrap();
         drop(read_db);
         assert!(
@@ -3544,6 +3779,35 @@ mod report_numbers_job {
         assert_eq!(captured.conversation.first_vote_ms, Some(100));
         assert_eq!(captured.conversation.last_vote_ms, Some(203));
         assert_eq!(captured.conversation.comments.waiting, 1);
+        assert_eq!(
+            captured.freshness,
+            Some(job::contract::Freshness {
+                vote_count: 5,
+                comment_count: 3,
+                newest_vote_created_ms: Some(203),
+            })
+        );
+        let mut fresh_reader = db.admin();
+        fresh_reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let fresh = job::capture(
+            &mut fresh_reader,
+            1424,
+            "report-test",
+            run.clone(),
+            topics.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            fresh.freshness,
+            Some(job::contract::Freshness {
+                vote_count: 6,
+                comment_count: 4,
+                newest_vote_created_ms: Some(250),
+            })
+        );
+        drop(fresh_reader);
         assert_eq!(captured.comments.len(), 2);
         let comment = captured.comments.iter().find(|c| c.id == ids[0]).unwrap();
         assert_eq!(

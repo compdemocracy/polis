@@ -93,6 +93,39 @@ fn atom_and_document_size_are_bounded() {
 }
 
 #[test]
+fn freshness_is_bound_to_the_atom_without_changing_the_numbers_document() {
+    let original = inputs();
+    let old_spec = job::specification("test", 7, &original).unwrap();
+    assert!(original.freshness.is_none());
+    assert!(
+        !old_spec["atom"]["wire"]
+            .as_str()
+            .unwrap()
+            .contains("freshness")
+    );
+    let mut captured = original.clone();
+    captured.freshness = Some(job::contract::Freshness {
+        vote_count: 100,
+        comment_count: 10,
+        newest_vote_created_ms: Some(123),
+    });
+    let spec = job::specification("test", 7, &captured).unwrap();
+    assert_ne!(spec["key"], old_spec["key"]);
+    assert_eq!(job::atom(&spec, "test", 7).unwrap(), captured);
+    let wire: Value = serde_json::from_str(spec["atom"]["wire"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        wire["inputs"]["freshness"],
+        json!({
+            "vote_count":100,"comment_count":10,"newest_vote_created_ms":123,
+        })
+    );
+    assert_eq!(
+        job::select(&captured, 7, "job").unwrap(),
+        job::select(&original, 7, "job").unwrap()
+    );
+}
+
+#[test]
 fn default_off_requires_no_database_or_credentials() {
     for value in [None, Some("0"), Some("true"), Some("")] {
         assert_eq!(

@@ -83,7 +83,9 @@ fn specification_unchecked(env: &str, zid: i32, inputs: &Inputs) -> Result<Value
 }
 
 /// The graph's only writer: the existing derived admission function links the
-/// source run and atom in one transaction. No publication or worker is enabled.
+/// source run and atom in one transaction. Launch limits are cooperative: all
+/// callers of this entry point serialize on report-only transaction locks.
+/// Direct SQL admission is not covered. No publication or worker is enabled.
 pub fn admit(
     client: &mut Client,
     enabled: bool,
@@ -110,7 +112,64 @@ pub fn admit(
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or("report_atom_missing")?;
     let wire = stored_spec.to_string();
-    client
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .map_err(bad)?;
+    tx.batch_execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='200ms'; SET LOCAL idle_in_transaction_session_timeout='30s'").map_err(bad)?;
+    // Exact retries precede every quota, including a busy admission lock.
+    // The SQL function still checks the complete identity before reusing it.
+    let exists = |tx: &mut postgres::Transaction<'_>| -> Result<bool, String> {
+        tx.query_one(
+            "SELECT EXISTS(SELECT FROM public.delphi_result_jobs WHERE job_config#>>'{derived,key}'=$1)",
+            &[&key],
+        ).map_err(bad)?.try_get(0).map_err(bad)
+    };
+    if !exists(&mut tx)? {
+        // One launch set per database, across environments. A conversation
+        // cannot evade its limits by changing the requested environment.
+        for lock in [
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('[\"pd:topic-report:launch\"]',0))",
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(jsonb_build_array('pd:topic-report:conversation',$1::integer)::text,0))",
+        ] {
+            let args: &[&(dyn postgres::types::ToSql + Sync)] =
+                if lock.contains("$1") { &[&zid] } else { &[] };
+            if !tx
+                .query_one(lock, args)
+                .map_err(bad)?
+                .try_get::<_, bool>(0)
+                .map_err(bad)?
+            {
+                return Ok(
+                    json!({"outcome":"refused", "reason":"Report admission is busy; retry the same request."}),
+                );
+            }
+        }
+        // READ COMMITTED takes a fresh snapshot after lock acquisition. An
+        // identical request may have committed since the first lookup.
+        if !exists(&mut tx)? {
+            let reason: Option<String> = tx.query_one(
+                "SELECT CASE
+                   WHEN count(*) FILTER (WHERE conversation_id=$1) >= 10
+                     THEN 'This conversation already has ten report snapshots.'
+                   WHEN count(*) FILTER (WHERE conversation_id=$1 AND status NOT IN ('COMPLETED','FAILED','CANCELLED')) > 0
+                     THEN 'A report generation is already active for this conversation.'
+                   WHEN count(*) FILTER (WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')) > 0
+                     THEN 'A report generation is already active in the launch set.'
+                   WHEN count(*) FILTER (WHERE conversation_id=$1 AND created_at::timestamptz > statement_timestamp()-interval '1 hour') > 0
+                     THEN 'This conversation already captured a report within the last hour.'
+                 END
+                 FROM public.delphi_result_jobs
+                 WHERE job_config#>>'{derived,operation}'=$2",
+                &[&zid.to_string(), &OPERATION],
+            ).map_err(bad)?.try_get(0).map_err(bad)?;
+            if let Some(reason) = reason {
+                return Ok(json!({"outcome":"refused", "reason":reason}));
+            }
+        }
+    }
+    let reply = tx
         .query_one(
             "SELECT public.pd_topic_report_admit($1,$2,$3::text::uuid,$4,$5::text::jsonb,$6,$7)",
             &[
@@ -125,7 +184,9 @@ pub fn admit(
         )
         .map_err(bad)?
         .try_get(0)
-        .map_err(bad)
+        .map_err(bad)?;
+    tx.commit().map_err(bad)?;
+    Ok(reply)
 }
 
 pub fn atom(spec: &Value, env: &str, zid: i32) -> Result<Inputs, String> {
@@ -454,7 +515,7 @@ fn capture_inner(
     }
     let times = tx
         .query_one(
-            "SELECT min(created),max(created) FROM public.votes WHERE zid=$1",
+            "SELECT min(created),max(created),count(zid) FROM public.votes WHERE zid=$1",
             &[&zid],
         )
         .map_err(bad)?;
@@ -483,6 +544,11 @@ fn capture_inner(
         math: Some(MathResult {
             env: math_env.into(),
             tick: u64::try_from(tick).map_err(bad)?,
+        }),
+        freshness: Some(contract::Freshness {
+            vote_count: u64::try_from(times.try_get::<_, i64>(2).map_err(bad)?).map_err(bad)?,
+            comment_count: u64::from(counts.submitted),
+            newest_vote_created_ms: time(1)?,
         }),
         conversation: Conversation {
             title: cv.try_get(0).map_err(bad)?,
