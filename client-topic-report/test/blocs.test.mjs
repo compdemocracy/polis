@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { address, answer, readBlocs, TEXT } from "../src/blocs-load.js";
-import { page, selectedSet, people } from "../src/blocs.js";
+import { page, selectedSet, people, map, statementMap, setRows } from "../src/blocs.js";
+import { denseFixture } from "./blocs-dense.fixture.mjs";
 const fixture = () => JSON.parse(readFileSync(new URL("./blocs.fixture.json", import.meta.url)));
 test("direct address and dated capture, one credential-free local request", async () => {
   const version = 'a'.repeat(64), calls = [];
@@ -48,4 +49,67 @@ test("zero, one and many groups render, and the sheet keeps readable phone text"
   for (const [,size] of css.matchAll(/font-size:\s*([0-9.]+)px/g)) assert.ok(+size>=13);
   assert.match(css,/@media \(max-width: 700px\)/);assert.match(css,/:focus-visible/);assert.doesNotMatch(css,/beige/i);
   assert.match(selectedSet(fixture(),0),/aria-label="Aligned votes/);
+});
+
+test("people maps retain captured membership and distinguish the unselected, selected and statement views", () => {
+  const d = fixture();
+  const neutral = map(d), selected = map(d, 0), votes = statementMap(d, d.statements[0]);
+  for (const html of [neutral, selected, votes]) {
+    assert.equal((html.match(/class="group-outline"/g) || []).length, 2);
+    assert.match(html, /class="group-label"[^>]*>A<\/text>/);
+    assert.match(html, /class="group-label"[^>]*>B<\/text>/);
+  }
+  assert.match(neutral, /all in grey/);
+  assert.doesNotMatch(neutral, /class="consistent_for"/);
+  assert.match(selected, /selected bloc: green consistently for/);
+  assert.match(votes, /People voting on/);
+  assert.equal((votes.match(/class="agree"/g) || []).length, 2);
+  assert.equal((votes.match(/class="disagree"/g) || []).length, 1);
+  assert.equal((votes.match(/class="pass"/g) || []).length, 1);
+  assert.match(statementMap(d, d.statements[1]), /<path class="missing"/);
+  // All views preserve the same projection and group boundaries.
+  const outlines = (html) => [...html.matchAll(/<polygon[^>]*>/g)].map(([tag]) => tag);
+  const positions = (html) => [...html.matchAll(/cx="[^"]+" cy="[^"]+"/g)].map(([xy]) => xy);
+  assert.deepEqual(outlines(neutral), outlines(selected));
+  assert.deepEqual(outlines(neutral), outlines(votes));
+  assert.deepEqual(positions(neutral), positions(votes));
+  d.drawing[0].group = 1;
+  assert.notDeepEqual(outlines(map(d)), outlines(neutral));
+});
+
+test("map context handles empty, singleton, collinear and ungrouped samples and escapes group labels", () => {
+  const d = fixture();
+  d.groups[0].label = '<img onerror=alert(1)>';
+  d.drawing[0].position = [0, 0]; d.drawing[1].position = [0, 0];
+  d.drawing[2].group = null; d.drawing[3].position = null;
+  const html = map(d);
+  assert.equal((html.match(/class="group-outline"/g) || []).length, 1);
+  assert.equal((html.match(/<circle/g) || []).length, 3);
+  assert.match(html, /&lt;img onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(html, /<img|NaN|Infinity/);
+  d.drawing = [d.drawing[0]];
+  assert.match(map(d), /class="group-outline"/);
+  d.drawing = [];
+  assert.match(map(d), /No drawable map/);
+  d.drawing_statements = [];
+  assert.match(statementMap(d, d.statements[0]), /not drawn/);
+});
+
+test("dense sample keeps every named vote in the same ordered column across statements", () => {
+  const d = denseFixture(fixture()), ordered = people(d, 0);
+  assert.equal(d.drawing.length, 1600);
+  const html = setRows(d, d.sets[0], 0);
+  assert.match(html, /tabindex="0" role="region"/);
+  assert.match(html, /Scroll sideways/);
+  const strips = [...html.matchAll(/<div class="strip"[^>]*>(.*?)<\/div>/g)];
+  assert.equal(strips.length, 6);
+  for (const [row, id] of d.sets[0].core.entries()) {
+    const column = d.drawing_statements.indexOf(id);
+    for (const [g, group] of d.groups.entries()) {
+      const expected = ordered.filter((p) => p.group === group.id).map((p) => p.votes[column] ?? 'missing');
+      const actual = [...strips[row * 2 + g][1].matchAll(/class="([^"]+)"/g)].map(([, name]) => name);
+      assert.deepEqual(actual, expected);
+    }
+  }
+  for (const s of d.statements) assert.equal(Object.values(s.counts).reduce((a,b) => a+b, 0), d.counts.analysis_people);
 });
