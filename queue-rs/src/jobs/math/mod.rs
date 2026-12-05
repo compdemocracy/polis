@@ -50,6 +50,7 @@ pub mod admission;
 pub mod due;
 pub mod observe;
 pub mod pace;
+pub mod phase;
 pub mod steps;
 pub mod store;
 
@@ -590,6 +591,7 @@ impl Worker {
 
     /// Runs one claimed attempt to its end.
     pub fn run_claimed(&mut self, lease: &Lease) -> Result<Outcome> {
+        let _phase = phase::enter(phase::Phase::Capture);
         self.transition(lease, "queued", "running", None);
         let context = store::job_context(self.db()?, lease);
         let ctx = match context {
@@ -646,6 +648,7 @@ impl Worker {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
                 Ok(read) => {
+                    let _phase = phase::enter(phase::Phase::Step);
                     let started = Instant::now();
                     let ran = run_step(step, &ctx, read, max);
                     self.computing += started.elapsed();
@@ -655,6 +658,7 @@ impl Worker {
             },
             None => StepRun::Done(Err(StepFailure::permanent("math_kind_without_step"))),
         };
+        let write_phase = phase::enter(phase::Phase::Write);
         let ran = match ran {
             StepRun::Done(ran) => ran,
             StepRun::TimedOut => {
@@ -726,6 +730,8 @@ impl Worker {
                 return self.fail(lease, Some(&ctx), &failure);
             }
         };
+        drop(write_phase);
+        let _phase = phase::enter(phase::Phase::Idle);
         if outcome == Outcome::Succeeded {
             if due::KINDS.contains(&ctx.kind) {
                 line(&format!(
@@ -866,6 +872,7 @@ impl Worker {
         root: Option<Uuid>,
         failure: &StepFailure,
     ) -> Result<Outcome> {
+        let _phase = phase::enter(phase::Phase::Write);
         let code = failure.checked_code();
         let mut args = lease.identity();
         args.extend([

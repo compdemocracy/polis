@@ -400,6 +400,7 @@ pub fn pass(db: &mut Client, settings: &MathSettings) -> Result<PassReport> {
 /// the next due query. What fails is set aside for a while, so that the next
 /// passes get past it.
 pub fn pass_paced(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> Result<PassReport> {
+    let _phase = super::phase::enter(super::phase::Phase::Capture);
     pace.begin_pass();
     let read = due::due_paced(db, settings, pace)?;
     let mut report = PassReport {

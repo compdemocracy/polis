@@ -124,6 +124,7 @@ use polis_queue_adapter::{
         math::{
             self, Built, MathKind, Outcome, Pass, Program, Steps, Stop, admission,
             due::{self, MathSettings},
+            phase::{self, Monitor, Phase},
         },
     },
     math::{
@@ -144,7 +145,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -1203,6 +1204,173 @@ enum Kind {
     Next,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EventKind {
+    Overrun,
+    DeadlineMiss,
+}
+
+#[derive(Clone, Debug)]
+struct Event {
+    event: EventKind,
+    /// Since this participation window started, before connections opened.
+    at: Duration,
+    connection: usize,
+    kind: Kind,
+    phase: Phase,
+    /// The following request for an overrun; the missed request otherwise.
+    latency: Duration,
+    lag: Duration,
+}
+
+type EventCounts = BTreeMap<(EventKind, Phase), usize>;
+type EventBuckets = BTreeMap<u64, EventCounts>;
+
+fn event_counts(events: &[Event]) -> (EventCounts, EventBuckets) {
+    let (mut phases, mut buckets) = (BTreeMap::new(), BTreeMap::new());
+    for event in events {
+        let key = (event.event, event.phase);
+        *phases.entry(key).or_default() += 1;
+        let bucket: &mut EventCounts = buckets.entry(event.at.as_secs() / 60).or_default();
+        *bucket.entry(key).or_default() += 1;
+    }
+    (phases, buckets)
+}
+
+fn report_events(window: &str, events: &mut [Event]) {
+    events.sort_by_key(|event| (event.at, event.connection));
+    for e in events.iter() {
+        report(format!(
+            "{window} event={:?}; at_s={:.6}; connection={}; kind={:?}; latency_ms={:.3}; worker_phase={}; schedule_lag_ms={:.3}",
+            e.event,
+            e.at.as_secs_f64(),
+            e.connection,
+            e.kind,
+            ms(e.latency),
+            e.phase.name(),
+            ms(e.lag)
+        ));
+    }
+    let counts = |phases: &EventCounts| {
+        [Phase::Idle, Phase::Capture, Phase::Step, Phase::Write]
+            .map(|phase| {
+                format!(
+                    "{}={}/{}",
+                    phase.name(),
+                    phases
+                        .get(&(EventKind::Overrun, phase))
+                        .copied()
+                        .unwrap_or(0),
+                    phases
+                        .get(&(EventKind::DeadlineMiss, phase))
+                        .copied()
+                        .unwrap_or(0)
+                )
+            })
+            .join(" ")
+    };
+    let (phases, buckets) = event_counts(events);
+    report(format!(
+        "{window} events (overruns/deadline_misses): {}; empty 60 s buckets omitted",
+        counts(&phases)
+    ));
+    for (bucket, phases) in buckets {
+        report(format!(
+            "{window} events [{}..{}) s: {}",
+            bucket * 60,
+            (bucket + 1) * 60,
+            counts(&phases)
+        ));
+    }
+}
+
+#[test]
+fn diagnostic_events_keep_their_phase_and_bucket_boundaries() {
+    let monitor = Monitor::default();
+    let _observing = monitor.install();
+    let mut events = vec![];
+    for (at, event, worker_phase, kind) in [
+        (59_999, EventKind::Overrun, Phase::Capture, Kind::Vote),
+        (60_000, EventKind::DeadlineMiss, Phase::Step, Kind::Next),
+        (60_001, EventKind::Overrun, Phase::Write, Kind::Next),
+        (120_000, EventKind::DeadlineMiss, Phase::Idle, Kind::Next),
+    ] {
+        let _phase = phase::enter(worker_phase);
+        events.push(Event {
+            event,
+            at: Duration::from_millis(at),
+            connection: 2,
+            kind,
+            phase: monitor.sample(),
+            latency: Duration::from_millis(80),
+            lag: if event == EventKind::Overrun {
+                Duration::from_millis(55)
+            } else {
+                Duration::ZERO
+            },
+        });
+    }
+    assert_eq!(monitor.sample(), Phase::Idle);
+    let (phases, buckets) = event_counts(&events);
+    assert_eq!(phases.values().sum::<usize>(), 4);
+    assert_eq!(buckets.len(), 3);
+    assert_eq!(
+        buckets[&0],
+        BTreeMap::from([((EventKind::Overrun, Phase::Capture), 1)])
+    );
+    assert_eq!(
+        buckets[&1],
+        BTreeMap::from([
+            ((EventKind::DeadlineMiss, Phase::Step), 1),
+            ((EventKind::Overrun, Phase::Write), 1),
+        ])
+    );
+    assert_eq!(
+        buckets[&2],
+        BTreeMap::from([((EventKind::DeadlineMiss, Phase::Idle), 1)])
+    );
+    assert_eq!(event_counts(&[]), (BTreeMap::new(), BTreeMap::new()));
+    events.reverse();
+    report_events("diagnostic test", &mut events);
+    assert!(events.windows(2).all(|pair| pair[0].at <= pair[1].at));
+}
+
+#[test]
+fn diagnostic_phase_returns_to_idle_during_pacing_and_after_errors() {
+    let monitor = Monitor::default();
+    let _observing = monitor.install();
+    let sampled = monitor.clone();
+    let mut pace = math::pace::Pace::new(
+        1,
+        Box::new(move |_| {
+            assert_eq!(sampled.sample(), Phase::Idle);
+            true
+        }),
+    );
+    let mut failed = || -> Result<(), ()> {
+        let _capture = phase::enter(Phase::Capture);
+        assert_eq!(monitor.sample(), Phase::Capture);
+        assert!(pace.after(Duration::from_millis(1)));
+        assert_eq!(monitor.sample(), Phase::Capture);
+        let _write = phase::enter(Phase::Write);
+        assert_eq!(monitor.sample(), Phase::Write);
+        Err(())
+    };
+    assert_eq!(failed(), Err(()));
+    assert_eq!(monitor.sample(), Phase::Idle);
+    let _step = phase::enter(Phase::Step);
+    thread::spawn(|| {
+        let _capture = phase::enter(Phase::Capture);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        monitor.sample(),
+        Phase::Step,
+        "other threads cannot change this worker's phase"
+    );
+}
+
 #[derive(Clone, Debug)]
 struct Sample {
     kind: Kind,
@@ -1293,20 +1461,38 @@ fn next(
     Ok(())
 }
 
-type Thread = thread::JoinHandle<(Vec<Sample>, Vec<Committed>, usize)>;
+type Thread = thread::JoinHandle<(Vec<Sample>, Vec<Committed>, usize, Vec<Event>)>;
 
 struct Participation {
     stop: Arc<AtomicBool>,
     threads: Vec<Thread>,
+    name: String,
 }
 
-fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Participation {
+fn start_participation(
+    db: &Db,
+    loaded: &Loaded,
+    shape: Shape,
+    seed: u64,
+    window: &str,
+    phase: Monitor,
+) -> Participation {
+    let origin = Instant::now();
+    let name = format!("{} {window}", shape.name);
+    report(format!(
+        "{name} event clock: unix_s={:.6}; at_s=0; overrun time/phase sampled before the following request; deadline time/phase sampled at completion; capture includes admission and input reads; idle includes queue bookkeeping and waits",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     let pids = Arc::new(loaded.pids.clone());
     let tids = Arc::new(loaded.tids.clone());
     let connections = shape.voters + shape.readers;
     let mut threads = vec![];
     for i in 0..connections {
+        let phase = phase.clone();
         let (stop, pids, tids, url) =
             (stop.clone(), pids.clone(), tids.clone(), db.url("postgres"));
         let kind = if i < shape.voters {
@@ -1326,14 +1512,19 @@ fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Par
             let tids_sql = NEXT_TIDS.replace("{REJECTED_COMMENT_MOD}", &rejected_comment_mod());
             let mut rng = Rng(seed ^ ((i as u64 + 1) << 32));
             let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
+            // Sparse, thread-local diagnostics: no shared lock or output while
+            // requests are measured. Capacity covers ordinary rare events.
+            let mut events = Vec::with_capacity(64);
             let mut due = Instant::now() + PERIOD.mul_f64((i as f64) / (connections as f64));
             while !stop.load(Ordering::Relaxed) {
+                let mut overrun = None;
                 if shape.paced {
                     let now = Instant::now();
                     if due > now {
                         thread::sleep(due - now);
                     } else if now - due > PERIOD {
                         overruns += 1;
+                        overrun = Some((now - origin, now - due, phase.sample()));
                     }
                     due += PERIOD;
                 }
@@ -1357,28 +1548,58 @@ fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Par
                         Err(e) => Some(format!("error: {e}")),
                     },
                 };
+                let elapsed = started.elapsed();
+                if miss.as_deref() == Some("deadline") {
+                    events.push(Event {
+                        event: EventKind::DeadlineMiss,
+                        at: started + elapsed - origin,
+                        connection: i,
+                        kind,
+                        phase: phase.sample(),
+                        latency: elapsed,
+                        lag: Duration::ZERO,
+                    });
+                }
+                if let Some((at, lag, phase)) = overrun {
+                    events.push(Event {
+                        event: EventKind::Overrun,
+                        at,
+                        connection: i,
+                        kind,
+                        phase,
+                        latency: elapsed,
+                        lag,
+                    });
+                }
                 samples.push(Sample {
                     kind,
-                    elapsed: started.elapsed(),
+                    elapsed,
                     miss,
                 });
             }
-            (samples, committed, overruns)
+            (samples, committed, overruns, events)
         }));
     }
-    Participation { stop, threads }
+    Participation {
+        stop,
+        threads,
+        name,
+    }
 }
 
 impl Participation {
     fn finish(self) -> (Vec<Sample>, Vec<Committed>, usize) {
         self.stop.store(true, Ordering::Relaxed);
         let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
+        let mut events = vec![];
         for t in self.threads {
-            let (s, c, o) = t.join().unwrap();
+            let (s, c, o, e) = t.join().unwrap();
             samples.extend(s);
             committed.extend(c);
             overruns += o;
+            events.extend(e);
         }
+        report_events(&self.name, &mut events);
         (samples, committed, overruns)
     }
 }
@@ -1393,7 +1614,7 @@ struct Window {
 
 /// A warm-up, not measured: new connections, cold plans and caches.
 fn warm_up(db: &Db, loaded: &Loaded, shape: Shape) {
-    let load = start_participation(db, loaded, shape, 0x3a3a);
+    let load = start_participation(db, loaded, shape, 0x3a3a, "warm-up", Monitor::default());
     thread::sleep(Duration::from_secs(5));
     let (warm, _, _) = load.finish();
     report(format!(
@@ -1410,7 +1631,7 @@ fn control_window(db: &Db, loaded: &Loaded, shape: Shape, seed: u64, window: Dur
         shape.name,
         load_average()
     ));
-    let load = start_participation(db, loaded, shape, seed);
+    let load = start_participation(db, loaded, shape, seed, "control", Monitor::default());
     let started = Instant::now();
     thread::sleep(window);
     let elapsed = started.elapsed();
@@ -1472,7 +1693,9 @@ fn loaded_window(
             ticks
         })
     };
-    let load = start_participation(db, loaded, shape, seed);
+    let phase = Monitor::default();
+    let _observing = phase.install();
+    let load = start_participation(db, loaded, shape, seed, "loaded", phase);
     let started = Instant::now();
     let mut steps = vec![];
     let mut idle_passes = 0;
@@ -2070,9 +2293,12 @@ fn small_database(backlog: bool) {
     let metadata_before = queue_metadata(&mut db.su);
     let cfg = db.config(None);
     let ending = Arc::new(AtomicBool::new(false));
+    let phase = Monitor::default();
     let worker = {
+        let phase = phase.clone();
         let (cfg, settings, ending) = (cfg.clone(), settings.clone(), ending.clone());
         thread::spawn(move || {
+            let _observing = phase.install();
             let mut program = Built::with(Steps::built, Some(settings));
             let mut w = math::start(&cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
             let stop: Stop = Arc::new(move || ending.load(Ordering::Relaxed));
@@ -2086,7 +2312,7 @@ fn small_database(backlog: bool) {
         cfg.math_pace,
         cfg.poll.as_secs()
     ));
-    let load = start_participation(&db, &loaded, shape, 0xb05e);
+    let load = start_participation(&db, &loaded, shape, 0xb05e, "loaded", phase);
     let started = Instant::now();
     let first = cpu_seconds(&mut db.su);
     let (mut last, mut at, mut steepest, mut admitted_s) = (first, Instant::now(), 0.0f64, None);
