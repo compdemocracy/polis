@@ -1,0 +1,175 @@
+// The topic report page, /report_polis2_beta/<report id> and the addresses under
+// it, in a real browser with every non-local host blocked. The topic report
+// route is answered with the report document's own fixtures, written by its
+// contract (queue-rs/polis-contracts/tests/fixtures/topic-report): a made-up
+// conversation with three groups and every kind of text, and a public one
+// (biodiversity) with numbers only. Without that answer the route is switched
+// off in this stack, and the page says so quietly.
+
+const FIXTURES = '../queue-rs/polis-contracts/tests/fixtures/topic-report'
+const ROUTE = '**/api/v3/delphi/topicReport*'
+const REPORT_ID = 'r2topicreportfixture'
+const PAGE = `/report_polis2_beta/${REPORT_ID}`
+
+const LOCAL_HOST = String.raw`(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?`
+const NON_LOCAL_URL = new RegExp(String.raw`^(?!https?://${LOCAL_HOST}/)[a-z][a-z0-9+.-]*://`, 'i')
+// Closing beacons of pages that specs before this one loaded (see topic-map-page.cy.js).
+const OTHER_PAGES_BEACON = 'https://queue.simpleanalyticscdn.com/append'
+
+describe('Topic report page', () => {
+  let blocked
+  let asked
+  let reported
+  let mapAsked
+
+  beforeEach(() => {
+    blocked = []
+    asked = []
+    reported = []
+    mapAsked = []
+    cy.intercept({ url: NON_LOCAL_URL }, (req) => {
+      blocked.push(req.url)
+      req.destroy()
+    })
+    cy.intercept('POST', '**/api/v3/clientErrors*', (req) => {
+      reported.push(req.body)
+      req.reply({ statusCode: 204, body: '' })
+    })
+  })
+
+  function answerWith(response) {
+    cy.intercept('GET', ROUTE, (req) => {
+      asked.push({ url: req.url, authorization: req.headers.authorization })
+      req.reply(response)
+    })
+  }
+  const withFixture = (name) => cy.readFile(`${FIXTURES}/${name}.json`).then((doc) => answerWith({ statusCode: 200, body: doc }))
+
+  function expectQuiet() {
+    cy.wait(500) // a late request or a reported error
+    cy.then(() => {
+      expect(blocked.filter((url) => url !== OTHER_PAGES_BEACON), 'requests to other hosts').to.deep.equal([])
+      expect(reported, 'errors the page reported').to.deep.equal([])
+      expect(asked, 'the report, asked for once').to.have.length(1)
+      const url = new URL(asked[0].url)
+      expect(url.pathname).to.equal('/api/v3/delphi/topicReport')
+      expect([...url.searchParams.entries()]).to.deep.equal([['report_id', REPORT_ID]])
+      expect(asked[0].authorization, 'no credential').to.equal(undefined)
+    })
+    cy.window().should((win) => {
+      expect(win.document.documentElement.scrollWidth, 'nothing wider than the window').to.be.at.most(win.innerWidth)
+    })
+  }
+  const drawn = () => cy.get('#report[data-state="report"]', { timeout: 20000 })
+
+  it('shows how the groups differ, the statements and every topic; a sentence opens its comment, a topic its numbers', () => {
+    withFixture('three-groups.report')
+    // Where the comments sit on the run's own map, for the small map beside a narrative report.
+    cy.intercept('GET', '**/api/v3/delphi/topicMap*', (req) => {
+      mapAsked.push(new URL(req.url).search)
+      req.reply({ statusCode: 200, body: { schema: 'polis-topic-map/1', points: { id: [0, 1, 2, 3, 4, 5, 6, 7, 8], x: [0, 1, 2, 3, 4, 5, 6, 7, 8], y: [3, 1, 4, 1, 5, 9, 2, 6, 5] } } })
+    })
+    cy.visit(PAGE)
+    drawn()
+    cy.get('body').should('have.css', 'background-color', 'rgb(255, 255, 255)')
+    cy.get('main h2').first().should('have.text', 'How the groups differ')
+    cy.get('#differ .gc').should('have.length', 3)
+    cy.get('#statements .unit').should('have.length', 1)
+    cy.get('.trs .sr').should('have.length', 4)
+    cy.get('[data-scatter] circle').should('have.length', 4)
+
+    cy.get('#s-1_1 .ev-b').first().click()
+    cy.get('#s-1_1 .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree')
+    cy.get('body').type('{esc}')
+    cy.get('.ev[data-open]').should('not.exist')
+    cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
+    cy.get('.ev[data-open="1"]').should('contain.text', 'It is in the collective statement.')
+
+    cy.get('#t-1_1 .sr-h').click()
+    cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
+    cy.get('#t-1_1 .loc circle.in').should('have.length', 5)
+    cy.then(() => expect(mapAsked).to.deep.equal([`?report_id=${REPORT_ID}&job_id=00000000-0000-4000-8000-000000000001`]))
+    cy.get('#t-0_1 .sr-h').click()
+    cy.get('#t-0_1 .sr-b').should('be.visible').and('not.contain.text', 'Narrative report').find('.cr').should('have.length', 3)
+
+    cy.contains('[data-sort]', 'Most comments').click()
+    cy.get('.trs .sr').first().should('have.id', 't-1_1')
+    cy.contains('[data-order]', 'Topic by topic').click()
+    cy.get('.tp').should('have.length', 4).first().should('be.visible')
+    cy.location('search').should('equal', '?order=topic')
+    expectQuiet()
+  })
+
+  it('has a page for each statement and one on how it was generated', () => {
+    withFixture('three-groups.report')
+    cy.visit(PAGE)
+    drawn()
+    cy.get('#s-1_1 h3 a').click()
+    cy.location('pathname').should('equal', `${PAGE}/statement/1_1`)
+    drawn()
+    cy.get('h1').should('have.text', 'The river and its banks')
+    cy.get('.trace .tr').should('have.length', 3)
+    cy.contains('a', 'How was this generated?').click()
+    cy.location('pathname').should('equal', `${PAGE}/how`)
+    drawn()
+    cy.get('.steps2 > li').should('have.length', 9)
+    cy.contains('a', 'All collective statements').click()
+    cy.location('pathname').should('equal', PAGE)
+  })
+
+  it('with numbers only, at the width of a phone: the topics and their numbers, and no text', () => {
+    cy.viewport(390, 844)
+    withFixture('biodiversity.report')
+    cy.visit(PAGE)
+    drawn()
+    cy.get('.trs .sr').should('have.length', 13)
+    cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
+    cy.get('.sr-h').first().click()
+    cy.get('.sr-b .swarm circle').should('have.length.greaterThan', 10)
+    expectQuiet()
+  })
+
+  it('at the width of a phone, a comment opened in a statement and a long word do not widen the page; Back undoes going to a topic', () => {
+    cy.viewport(390, 844)
+    cy.readFile(`${FIXTURES}/three-groups.report.json`).then((doc) => {
+      doc.comments.find((c) => c.id === 4).text = `https://localhost/${'a'.repeat(160)}`
+      answerWith({ statusCode: 200, body: doc })
+    })
+    cy.visit(PAGE)
+    drawn()
+    cy.get('#s-1_1 .ev-b').each((button) => {
+      cy.wrap(button).click()
+      cy.get('#s-1_1 .ev').should('have.length', 1)
+      cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
+    })
+    cy.contains('[data-order]', 'Topic by topic').click()
+    cy.get('.scatter').should('not.be.visible')
+    cy.contains('[data-order]', 'Statements first').click()
+    cy.get('[data-scatter] circle[data-go="0_0"]').click({ force: true })
+    cy.location('hash').should('equal', '#t-0_0')
+    cy.get('#t-0_0 .sr-b').should('be.visible')
+    cy.focused().should('have.class', 'sr-h')
+    cy.go('back')
+    cy.location('hash').should('equal', '')
+    // The same from topic by topic: a link to a section shows it, and Back is the order again.
+    cy.contains('[data-order]', 'Topic by topic').click()
+    cy.window().then((win) => win.history.pushState(null, '', '#statements'))
+    cy.go('back')
+    cy.get('.tps').should('be.visible')
+    cy.get('[data-order="topic"]').should('have.attr', 'aria-pressed', 'true')
+    expectQuiet()
+  })
+
+  it('with the route switched off (Node answers 404), says quietly that there is no report yet', () => {
+    cy.visit(PAGE)
+    cy.contains('[role=status]', 'No topic report is stored for this conversation yet.', { timeout: 20000 })
+    cy.get('h1').should('not.exist')
+  })
+
+  it('says why when there is none to show', () => {
+    answerWith({ statusCode: 503, headers: { 'Retry-After': '1' }, body: { status: 'error', message: 'polis_err_topic_report_busy' } })
+    cy.visit(PAGE)
+    cy.contains('[role=status]', 'Too many requests for the topic report just now.', { timeout: 20000 })
+    cy.then(() => expect(asked, 'asked three times in all, then no more').to.have.length(3))
+  })
+})

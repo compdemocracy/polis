@@ -340,6 +340,10 @@ check-client-topic-map: ## Run the topic map package's tests
 check-client-topic-map-embed: ## Run the topic map page's tests and build
 	@bash ci/local/client-topic-map-embed.sh
 
+.PHONY: check-client-topic-report
+check-client-topic-report: ## Run the topic report page's tests and build
+	@bash ci/local/client-topic-report.sh
+
 .PHONY: check-lint
 check-lint: ## Run the lint verification commands
 	@bash ci/local/lint.sh
