@@ -199,6 +199,9 @@ fn refused(answer: &(u16, Value), status: u16, code: &str) {
 
 #[test]
 fn a_signed_permission_claim_cannot_manage_permission_rows() {
+    // Match the authority test's split spelling: this fixture supplies the
+    // legacy claim, but no Rust authorization code may read it.
+    const POLIS_2_CLAIM: &str = concat!("namespace/delphi", "_enabled");
     let db = Db::new("claim_is_not_admin");
     let e = db.entitlements();
     let mut signer = None;
@@ -206,7 +209,7 @@ fn a_signed_permission_claim_cannot_manage_permission_rows() {
     let token = signer.unwrap().sign(json!({
         "sub":"fixture|member", "iss":"issuer", "aud":"audience",
         "exp":(crate::clock::now_ms()/1000.0) as u64 + 300,
-        "email":"fixture@example.invalid", "namespace/delphi_enabled":true
+        "email":"fixture@example.invalid", (POLIS_2_CLAIM):true
     }));
     for (method, body) in [
         ("GET", None),

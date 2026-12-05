@@ -395,11 +395,14 @@ fn an_account_holds_at_most_five_keys_that_are_not_revoked() {
 /// A verified legacy claim must never revive a removed permission.
 #[test]
 fn a_permission_row_decides_even_when_the_signed_claim_disagrees() {
+    // Match the authority test's split spelling: this fixture supplies the
+    // legacy claim, but no Rust authorization code may read it.
+    const POLIS_2_CLAIM: &str = concat!("namespace/delphi", "_enabled");
     let f = Fixture::new();
     let token = f.signer.sign(json!({
         "sub":"fixture|plain", "iss":"issuer", "aud":"audience",
         "exp":Signer::now()+300, "email":"fixture@example.invalid",
-        "namespace/delphi_enabled":true
+        (POLIS_2_CLAIM):true
     }));
     let add = |credential_id: &str| {
         f.call_raw("POST", Some(&token), Some(add_body(credential_id, SEALING)))
