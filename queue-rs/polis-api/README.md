@@ -1589,11 +1589,29 @@ The jobs store the numbers and each text by itself, and the route puts them
 together. Each stored document is checked whole and gets the texts that name it
 and hold; one that does not hold is left out and logged
 (`delphi_topic_report_left_out`, with the conversation, the job and the
-document, and never words). The answer is always one document: the one with the
-largest share of its texts written, and of equals the newest. So readers keep the
-older report, whole, until as much of the newer one is written, and for good when
-one of its texts never is: `madeOfOlder` on `/health` counts the forms made of
-another document than the newest whole one.
+document, and never words). The default is the newest complete numbers by capture
+time, with only texts bound to that numbers digest. Missing text never keeps an
+older capture in front, and a delayed older completion never replaces newer
+numbers. Equal capture times retain stored order.
+
+The response adds `version` (the immutable numbers digest), `versions` (a bounded
+list of `{numbers_sha256, read_at_ms}` dated captures, newest first), and
+`freshness` alongside the document fields. `?version=<numbers digest>` reads that
+capture with its matching text and current visibility filtering; an unavailable
+version is 404 `polis_err_topic_report_version_not_found`, never the latest
+capture. The storage adapter must explicitly include a requested older capture
+within the existing document/byte bounds. `madeOfOlder` counts forms explicitly
+made from a historical capture.
+
+Freshness currently says `status: unknown`, `reason: capture_boundary_unavailable`,
+and `captured_at_ms`. The immutable inputs do not record a committed vote-history
+baseline. Capture timestamps and latest-answer totals cannot recover exact
+submission deltas: revotes, equal timestamps and transactions crossing capture
+would be miscounted. No activity count query runs until a comparable durable
+baseline is available. This is a launch integration dependency, not evidence of
+zero new votes or comments. Freshness metadata is outside the numbers digest and
+inside the response ETag; it does not modify the stored document or its text
+binding. No schema or participation-path change is made.
 
 Comments participants are not shown now (inactive, muted, moderated out, or not
 accepted under strict moderation: what `/api/v3/comments` leaves out) are taken

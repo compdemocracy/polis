@@ -14,6 +14,42 @@ use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/api/v3/delphi/topicReport";
 
+/// Route metadata is separate from the immutable numbers document and its digest.
+#[derive(Debug, Serialize)]
+pub struct ReportResponse<R> {
+    #[serde(flatten)]
+    pub report: R,
+    /// Digest to use in `?version=` for this capture.
+    pub version: String,
+    /// Available dated captures, newest first; not a promise of all history.
+    pub versions: Vec<Version>,
+    pub freshness: Freshness,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    pub numbers_sha256: String,
+    pub read_at_ms: u64,
+}
+
+/// Missing capture provenance is unknown, never evidence of no new activity.
+/// Exact deltas require a durable, comparable committed-history baseline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Freshness {
+    Unknown {
+        captured_at_ms: u64,
+        reason: UnknownReason,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownReason {
+    CaptureBoundaryUnavailable,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Success {
@@ -70,6 +106,8 @@ pub enum Refused {
     MissingReport,
     /// 404: no report with this id, or one without a conversation.
     UnknownReport(String),
+    /// 404: the requested saved numbers digest is not available.
+    UnknownVersion,
     /// 422: the report is larger than this route sends. Never truncated.
     TooLarge,
     /// 500: what is stored is not a report, or the route's login may not read
@@ -90,7 +128,7 @@ impl Refused {
     pub fn status(&self) -> u16 {
         match self {
             Self::MissingReport => 400,
-            Self::UnknownReport(_) => 404,
+            Self::UnknownReport(_) | Self::UnknownVersion => 404,
             Self::TooLarge => 422,
             Self::Unreadable => 500,
             Self::Busy => 503,
@@ -104,6 +142,7 @@ impl Refused {
                 "Could not find conversation for report_id",
                 Some(id.clone()),
             ),
+            Self::UnknownVersion => ("polis_err_topic_report_version_not_found", None),
             Self::TooLarge => (TOO_LARGE, None),
             Self::Unreadable => (UNREADABLE, None),
             Self::Busy => (BUSY, None),

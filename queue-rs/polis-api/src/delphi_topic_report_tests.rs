@@ -18,6 +18,16 @@ fn json<T: serde::Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
+// Route metadata never becomes part of the stored document or numbers digest.
+fn response_report(bytes: &[u8]) -> Report {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let object = value.as_object_mut().unwrap();
+    for key in ["version", "versions", "freshness"] {
+        assert!(object.remove(key).is_some(), "missing {key}");
+    }
+    serde_json::from_value(value).unwrap()
+}
+
 /// The document and its texts as their jobs store them.
 fn take_apart(report: &Report) -> Stored {
     Stored {
@@ -105,43 +115,44 @@ fn a_comment_not_shown_now_takes_its_sentences_with_it() {
     };
     // Comments newer than the report change nothing of it.
     let whole = form(all.iter().copied().chain([1000, 1001]).collect());
-    assert_eq!(
-        serde_json::from_slice::<Report>(&whole.plain).unwrap(),
-        report
-    );
+    assert_eq!(response_report(&whole.plain), report);
     let without = form(all.iter().copied().filter(|id| *id != 2).collect());
     let reader: Report = serde_json::from_str(READER).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Report>(&without.plain).unwrap(),
-        reader
-    );
+    assert_eq!(response_report(&without.plain), reader);
     assert_ne!(whole.tag, without.tag);
     // Nothing shown is nothing read, never everything.
-    let none: Report = serde_json::from_slice(&form(vec![]).plain).unwrap();
+    let none: Report = response_report(&form(vec![]).plain);
     assert_eq!(none.comments, []);
     assert_eq!(none.held_back as usize, all.len());
     assert!(none.how_groups_differ.is_none());
 }
 
 #[test]
-fn a_newer_document_is_served_when_as_much_of_it_is_written() {
+fn newest_numbers_are_served_with_only_their_matching_texts() {
     let old = report();
     let new = later(&old);
     assert_ne!(old.numbers_sha256(), new.numbers_sha256());
     let before = take_apart(&old);
-    // Its numbers alone: the older one stays, whole.
+    // New numbers are immediately readable, without the old prose.
     let numbers = take_apart(&new);
     assert_eq!(
         served(&with_older(&numbers, &before)),
-        (Some(old.clone()), vec![])
+        (Some(new.clone()), vec![])
     );
-    // One text is missing: the older one stays, and takes none of the newer's.
+    // Missing newer text remains missing; it never borrows the older text.
     let mut nearly = rewritten(&old, &new);
     nearly.narratives.pop().unwrap();
+    let partial = served(&with_older(&nearly, &before)).0.unwrap();
+    assert_eq!(partial.without_texts(), new);
     assert_eq!(
-        served(&with_older(&nearly, &before)),
-        (Some(old.clone()), vec![])
+        partial
+            .topics
+            .iter()
+            .filter(|t| t.narrative.is_some())
+            .count(),
+        nearly.narratives.len()
     );
+    assert_eq!(partial.check(), Ok(()));
     // All of them: the newer one, and nothing of the older.
     let all = rewritten(&old, &new);
     let (report, left_out) = served(&with_older(&all, &before));
@@ -156,25 +167,85 @@ fn a_newer_document_is_served_when_as_much_of_it_is_written() {
     assert_eq!(served(&with_older(&numbers, &older)), (Some(new), vec![]));
 }
 
-/// The share of the texts a document is given counts, not how many: a newer
-/// report that is given fewer is served once they are written.
 #[test]
-fn a_newer_document_with_fewer_texts_to_write_is_served_when_they_are() {
-    let candidate = |written, given| Candidate {
-        report: report(),
-        written,
-        given,
-    };
-    let chosen = |list: &[(usize, usize)]| {
-        let list: Vec<Candidate> = list.iter().map(|(w, g)| candidate(*w, *g)).collect();
-        choose(&list)
-    };
-    assert_eq!(chosen(&[(3, 3), (11, 11)]), Some(0));
-    assert_eq!(chosen(&[(2, 3), (11, 11)]), Some(1));
-    assert_eq!(chosen(&[(2, 3), (6, 11)]), Some(0));
-    assert_eq!(chosen(&[(0, 0), (1, 11)]), Some(1));
-    assert_eq!(chosen(&[(0, 0), (0, 11)]), Some(0));
-    assert_eq!(chosen(&[]), None);
+fn capture_time_orders_versions_even_when_an_older_job_finishes_last() {
+    let old = report();
+    let new = later(&old);
+    assert_eq!(
+        served(&with_older(&take_apart(&old), &take_apart(&new))).0,
+        Some(new)
+    );
+    assert_eq!(choose(&[]), None);
+    let list = vec![Candidate::of(old.clone()), Candidate::of(old)];
+    assert_eq!(choose(&list), Some(0));
+}
+
+#[test]
+fn an_invalid_new_capture_does_not_hide_the_last_complete_numbers() {
+    let mut stored = take_apart(&report());
+    stored.documents.insert(0, b"{}".to_vec());
+    let (selected, rejected) = served(&stored);
+    assert_eq!(selected, Some(report()));
+    assert_eq!(rejected.len(), 1);
+}
+
+#[test]
+fn freshness_without_a_committed_capture_boundary_is_unknown() {
+    let report = report();
+    let read = read_of(take_apart(&report), &[]);
+    let (form, _) = make(&read, read.stored.digest());
+    let value: serde_json::Value = serde_json::from_slice(&form.body.unwrap().plain).unwrap();
+    assert_eq!(
+        value["freshness"],
+        serde_json::json!({
+            "status": "unknown", "captured_at_ms": report.read_at_ms,
+            "reason": "capture_boundary_unavailable"
+        })
+    );
+    assert_eq!(value["version"], report.numbers_sha256().unwrap());
+    // No invented zero counts, observation time, or claim to freshness.
+    assert_eq!(
+        value["versions"],
+        serde_json::json!([{
+            "numbers_sha256": report.numbers_sha256().unwrap(), "read_at_ms": report.read_at_ms
+        }])
+    );
+}
+
+#[tokio::test]
+async fn dated_versions_have_separate_cached_forms_and_live_moderation() {
+    let old = report();
+    let new = later(&old);
+    let stored = with_older(&take_apart(&new), &take_apart(&old));
+    let all: Vec<i32> = old.comments.iter().map(|c| c.id).collect();
+    let state = State::default();
+    let place = state.admit().unwrap();
+    let latest = state
+        .form(read_of(stored.clone(), &all), place.clone())
+        .await
+        .unwrap();
+    let latest_body = latest.body.as_ref().unwrap();
+    assert_eq!(response_report(&latest_body.plain), new);
+    let value: serde_json::Value = serde_json::from_slice(&latest_body.plain).unwrap();
+    assert_eq!(value["versions"][0]["read_at_ms"], new.read_at_ms);
+    assert_eq!(value["versions"][1]["read_at_ms"], old.read_at_ms);
+    let mut dated = read_of(stored.clone(), &all);
+    dated.version = Some(old.numbers_sha256().unwrap());
+    let previous = state.form(dated, place.clone()).await.unwrap();
+    assert_eq!(response_report(&previous.body.as_ref().unwrap().plain), old);
+    assert_ne!(latest_body.tag, previous.body.as_ref().unwrap().tag);
+    let mut dated = read_of(stored.clone(), &all);
+    dated.version = Some(old.numbers_sha256().unwrap());
+    dated.shown.retain(|id| *id != 2);
+    let moderated = state.form(dated, place.clone()).await.unwrap();
+    assert_eq!(
+        response_report(&moderated.body.as_ref().unwrap().plain),
+        serde_json::from_str::<Report>(READER).unwrap()
+    );
+    let mut missing = read_of(stored, &all);
+    missing.version = Some("0".repeat(64));
+    let missing = state.form(missing, place).await.unwrap();
+    assert_eq!(missing.body.as_ref().err(), Some(&Refused::UnknownVersion));
 }
 
 #[test]
@@ -301,6 +372,7 @@ fn read_of(stored: Stored, shown: &[i32]) -> Read {
         zid: 7,
         stored,
         shown: shown.to_vec(),
+        version: None,
     }
 }
 
@@ -437,6 +509,7 @@ fn the_forms_kept_are_bounded_and_the_least_used_goes_first() {
     let form = |n: u8, bytes| {
         Arc::new(Form {
             stored: [n; 32],
+            version: None,
             comments: vec![],
             held_back: BTreeSet::new(),
             body: Ok(Body {
@@ -449,10 +522,10 @@ fn the_forms_kept_are_bounded_and_the_least_used_goes_first() {
     for n in 0..FORMS_KEPT as u8 {
         state.keep(form(n, 1));
     }
-    assert!(state.kept(&[0; 32], &[]).is_some());
+    assert!(state.kept(&[0; 32], &[], None).is_some());
     state.keep(form(200, 1));
-    assert!(state.kept(&[0; 32], &[]).is_some());
-    assert!(state.kept(&[1; 32], &[]).is_none());
+    assert!(state.kept(&[0; 32], &[], None).is_some());
+    assert!(state.kept(&[1; 32], &[], None).is_none());
     assert_eq!(lock(&state.0.forms).len(), FORMS_KEPT);
     state.keep(form(201, FORM_BYTES_KEPT));
     assert_eq!(lock(&state.0.forms).len(), 1);
@@ -547,7 +620,7 @@ mod database {
 
     fn served(out: &Outgoing) -> Report {
         assert_eq!(out.status, 200, "{}", String::from_utf8_lossy(&bytes(out)));
-        serde_json::from_slice(&bytes(out)).unwrap()
+        response_report(&bytes(out))
     }
 
     const TARGET: &str = "/api/v3/delphi/topicReport?report_id=r1";
@@ -677,6 +750,68 @@ mod database {
         .await
         .unwrap();
         assert_eq!(served(&ask(&app, TARGET, &[]).await), reader);
+        tokio::task::spawn_blocking(move || drop((app, db)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn version_requests_never_fall_back_to_newer_numbers() {
+        let db = tokio::task::spawn_blocking(|| database("report_versions"))
+            .await
+            .unwrap();
+        let app = app(&db);
+        let old = report();
+        let new = later(&old);
+        assert_eq!(
+            ask(
+                &app,
+                &format!("{TARGET}&version={}", old.numbers_sha256().unwrap()),
+                &[]
+            )
+            .await
+            .status,
+            404
+        );
+        stores(&app, with_older(&take_apart(&new), &take_apart(&old)));
+        let latest = ask(&app, TARGET, &[]).await;
+        assert_eq!(served(&latest), new);
+        let version = old.numbers_sha256().unwrap();
+        let target = format!("{TARGET}&version={version}");
+        let dated = ask(
+            &app,
+            &target,
+            &[("if-none-match", header(&latest, "ETag").unwrap())],
+        )
+        .await;
+        assert_eq!(served(&dated), old);
+        assert_eq!(
+            ask(
+                &app,
+                &target,
+                &[("if-none-match", header(&dated, "ETag").unwrap())]
+            )
+            .await
+            .status,
+            304
+        );
+        assert_eq!(
+            ask(&app, &format!("{TARGET}&version={}", "0".repeat(64)), &[])
+                .await
+                .status,
+            404
+        );
+        for invalid in [
+            "version=short".to_owned(),
+            "version=".to_owned(),
+            format!("version={version}&version={version}"),
+            format!("version={}", "G".repeat(64)),
+        ] {
+            assert_eq!(
+                ask(&app, &format!("{TARGET}&{invalid}"), &[]).await.status,
+                502
+            );
+        }
         tokio::task::spawn_blocking(move || drop((app, db)))
             .await
             .unwrap();

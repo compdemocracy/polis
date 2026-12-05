@@ -8,10 +8,9 @@
 //! 1. Each stored document is checked whole ([`document::Report::check`]) and
 //!    given the texts that name it and hold. A text that does not hold is left
 //!    out and logged; the others stay.
-//! 2. One document is chosen ([`choose`]): the one with the largest share of
-//!    its texts written, and of equals the newest. So while the texts of a
-//!    newer document are being written, readers keep the older one whole. The
-//!    answer is never put together from two documents.
+//! 2. The newest complete numbers are chosen by capture time ([`choose`]),
+//!    with only their matching texts. A version query selects a saved digest.
+//!    The answer is never put together from two documents.
 //! 3. The comments participants are not shown now go out of it, with every
 //!    sentence that cites them ([`document::Report::for_reader`]). Nothing is
 //!    worked out again.
@@ -172,6 +171,9 @@ impl Stored {
 /// - the texts published for them: how the groups differ, each topic's
 ///   narrative and each topic's statement, newest first.
 ///
+/// A requested version must also be read, even when outside the recent list,
+/// within the same document and byte limits. Never substitute the latest one.
+///
 /// Every row must name the job that published it, as the topic map's do. A text
 /// that names none of the documents read is left out and counted, so it reads
 /// only the texts of those.
@@ -184,6 +186,7 @@ fn stored(
     _env: &str,
     _zid: i32,
     _state: &State,
+    _version: Option<&str>,
 ) -> anyhow::Result<Stored> {
     #[cfg(test)]
     if let Some(stored) = lock(&_state.0.fixture).clone() {
@@ -210,6 +213,7 @@ struct Read {
     zid: i32,
     stored: Stored,
     shown: Vec<i32>,
+    version: Option<String>,
 }
 
 enum Found {
@@ -224,6 +228,7 @@ fn read(
     env: &str,
     report_id: &str,
     state: &State,
+    version: Option<String>,
 ) -> anyhow::Result<Found> {
     // As getZidFromReport: no row, a null and a zero name no conversation.
     let zid = c
@@ -238,7 +243,7 @@ fn read(
     let Some(zid) = zid else {
         return Ok(Found::UnknownReport);
     };
-    let stored = stored(c, env, zid, state)?;
+    let stored = stored(c, env, zid, state, version.as_deref())?;
     if stored.documents.is_empty() {
         return Ok(Found::NotStored);
     }
@@ -250,15 +255,17 @@ fn read(
     if shown.len() > MAX_SHOWN {
         return Ok(Found::TooLarge);
     }
-    Ok(Found::Read(Read { zid, stored, shown }))
+    Ok(Found::Read(Read {
+        zid,
+        stored,
+        shown,
+        version,
+    }))
 }
 
 /// One document with its texts, before any comment is taken out.
 pub(crate) struct Candidate {
     pub(crate) report: Report,
-    /// Texts in it, and texts its rule gives it.
-    written: usize,
-    given: usize,
 }
 
 /// Something stored that does not hold and so is not in the answer, for the
@@ -461,33 +468,21 @@ pub(crate) fn assemble(stored: &Stored) -> (Vec<Candidate>, Vec<LeftOut>) {
 
 impl Candidate {
     fn of(report: Report) -> Self {
-        let count =
-            |of: fn(&document::Topic) -> bool| report.topics.iter().filter(|t| of(t)).count();
-        let written = usize::from(report.how_groups_differ.is_some())
-            + count(|t| t.narrative.is_some())
-            + count(|t| t.statement.is_some());
-        let given = usize::from(report.groups.len() > 1)
-            + count(|t| t.chosen.narrative)
-            + count(|t| t.chosen.statement);
-        Self {
-            report,
-            written,
-            given,
-        }
+        Self { report }
     }
 }
 
-/// Which document is served, of candidates newest first: the one with the
-/// largest share of its texts written, and of equals the newest.
+/// The newest complete capture wins even if its text has not been written.
+/// Stored order breaks equal capture-time ties; completion order cannot move
+/// the default backwards to an older capture.
 pub(crate) fn choose(candidates: &[Candidate]) -> Option<usize> {
-    let mut best: Option<(usize, &Candidate)> = None;
-    for (i, c) in candidates.iter().enumerate() {
-        // written / given, compared across; a document given no text is 0.
-        if best.is_none_or(|(_, b)| c.written * b.given.max(1) > b.written * c.given.max(1)) {
-            best = Some((i, c));
+    let mut best: Option<usize> = None;
+    for (i, candidate) in candidates.iter().enumerate() {
+        if best.is_none_or(|b| candidate.report.read_at_ms > candidates[b].report.read_at_ms) {
+            best = Some(i);
         }
     }
-    best.map(|(i, _)| i)
+    best
 }
 
 /// The bytes of a form, ready to send.
@@ -503,6 +498,7 @@ struct Form {
     /// What it was made from: [`Stored::digest`], the document's comments, and
     /// those of them that were not shown. Without a document, no comments.
     stored: [u8; 32],
+    version: Option<String>,
     comments: Vec<i32>,
     held_back: BTreeSet<i32>,
     body: Result<Body, Refused>,
@@ -524,9 +520,24 @@ fn not_shown(comments: &[i32], shown: &[i32]) -> BTreeSet<i32> {
         .collect()
 }
 
-fn body(report: &Report, held_back: &BTreeSet<i32>) -> Result<Body, Refused> {
-    let plain =
-        serde_json::to_vec(&report.for_reader(held_back)).map_err(|_| Refused::Unreadable)?;
+fn body(
+    report: &Report,
+    held_back: &BTreeSet<i32>,
+    versions: Vec<contract::Version>,
+) -> Result<Body, Refused> {
+    let version = report.numbers_sha256().map_err(|_| Refused::Unreadable)?;
+    let response = contract::ReportResponse {
+        report: report.for_reader(held_back),
+        version,
+        versions,
+        // Neither latest-answer totals nor timestamps are a committed history
+        // boundary. Until capture stores one, do not invent zero or a delta.
+        freshness: contract::Freshness::Unknown {
+            captured_at_ms: report.read_at_ms,
+            reason: contract::UnknownReason::CaptureBoundaryUnavailable,
+        },
+    };
+    let plain = serde_json::to_vec(&response).map_err(|_| Refused::Unreadable)?;
     if plain.len() > MAX_FORM_BYTES {
         return Err(Refused::TooLarge);
     }
@@ -550,7 +561,28 @@ struct Making {
 /// The form of what was read, made from nothing but that.
 fn make(read: &Read, stored: [u8; 32]) -> (Form, Making) {
     let (candidates, left_out) = assemble(&read.stored);
-    let chosen = choose(&candidates);
+    let mut versions: Vec<contract::Version> = candidates
+        .iter()
+        .filter_map(|c| {
+            c.report
+                .numbers_sha256()
+                .ok()
+                .map(|numbers_sha256| contract::Version {
+                    numbers_sha256,
+                    read_at_ms: c.report.read_at_ms,
+                })
+        })
+        .collect();
+    versions.sort_by_key(|v| std::cmp::Reverse(v.read_at_ms));
+    let mut listed = BTreeSet::new();
+    versions.retain(|v| listed.insert(v.numbers_sha256.clone()));
+    let newest = choose(&candidates);
+    let chosen = match &read.version {
+        None => newest,
+        Some(version) => candidates
+            .iter()
+            .position(|c| c.report.numbers_sha256().is_ok_and(|sha| sha == *version)),
+    };
     let report = chosen.and_then(|i| candidates.get(i)).map(|c| &c.report);
     let comments: Vec<i32> = report
         .map(|r| r.comments.iter().map(|c| c.id).collect())
@@ -558,13 +590,18 @@ fn make(read: &Read, stored: [u8; 32]) -> (Form, Making) {
     let held_back = not_shown(&comments, &read.shown);
     let form = Form {
         stored,
+        version: read.version.clone(),
         body: report
-            .ok_or(Refused::Unreadable)
-            .and_then(|report| body(report, &held_back)),
+            .ok_or(if read.version.is_some() {
+                Refused::UnknownVersion
+            } else {
+                Refused::Unreadable
+            })
+            .and_then(|report| body(report, &held_back, versions)),
         comments,
         held_back,
     };
-    let older = chosen.is_some_and(|i| i > 0);
+    let older = chosen.is_some() && chosen != newest;
     (form, Making { left_out, older })
 }
 
@@ -625,11 +662,13 @@ impl State {
 
     /// The kept form of what was read, if it still is that form: the same
     /// stored bytes, and the same of its comments not shown.
-    fn kept(&self, stored: &[u8; 32], shown: &[i32]) -> Option<Arc<Form>> {
+    fn kept(&self, stored: &[u8; 32], shown: &[i32], version: Option<&str>) -> Option<Arc<Form>> {
         let mut forms = lock(&self.0.forms);
-        let at = forms
-            .iter()
-            .position(|f| f.stored == *stored && f.held_back == not_shown(&f.comments, shown))?;
+        let at = forms.iter().position(|f| {
+            f.stored == *stored
+                && f.version.as_deref() == version
+                && f.held_back == not_shown(&f.comments, shown)
+        })?;
         let form = forms.remove(at)?;
         forms.push_back(form.clone());
         Some(form)
@@ -684,7 +723,7 @@ impl State {
         })
         .await
         .map_err(|_| Refused::Busy)?;
-        if let Some(form) = self.kept(&stored, &read.shown) {
+        if let Some(form) = self.kept(&stored, &read.shown, read.version.as_deref()) {
             return Ok(form);
         }
         let Ok(making) = self.0.making.clone().try_acquire_owned() else {
@@ -692,7 +731,7 @@ impl State {
         };
         let mut maker = self.0.maker.clone().lock_owned().await;
         // Another request may have made it meanwhile.
-        if let Some(form) = self.kept(&stored, &read.shown) {
+        if let Some(form) = self.kept(&stored, &read.shown, read.version.as_deref()) {
             return Ok(form);
         }
         if let Some(next) = *maker {
@@ -734,10 +773,16 @@ impl State {
     }
 }
 
-/// The report id asked for: `Some(None)` is a request without one. `None`
+/// The report capability and optional immutable numbers digest.
+pub struct Query {
+    report_id: Option<String>,
+    version: Option<String>,
+}
+
+/// The report asked for. `None`
 /// hands the request back to Node, whose answer for this path is 404: another
 /// method or path, a body, or a query this route does not read.
-pub fn parse(app: &App, req: &Request) -> Option<Option<String>> {
+pub fn parse(app: &App, req: &Request) -> Option<Query> {
     if app.delphi_topic_report_db.is_none()
         || req.path() != PATH
         || !matches!(req.method.as_str(), "GET" | "HEAD")
@@ -752,7 +797,20 @@ pub fn parse(app: &App, req: &Request) -> Option<Option<String>> {
         return None;
     }
     let mut report_id = None;
+    let mut version = None;
     for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
+        if k == "version" {
+            if version.is_some()
+                || v.len() != 64
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            version = Some(v.into_owned());
+            continue;
+        }
         if k != "report_id"
             || report_id.is_some()
             || v.len() > 100
@@ -764,7 +822,10 @@ pub fn parse(app: &App, req: &Request) -> Option<Option<String>> {
         }
         report_id = Some(v.into_owned());
     }
-    Some(report_id.filter(|id| !id.is_empty()))
+    Some(Query {
+        report_id: report_id.filter(|id| !id.is_empty()),
+        version,
+    })
 }
 
 enum Answer {
@@ -823,15 +884,16 @@ async fn answer(
     state: &State,
     pool: &Arc<crate::db::Pool>,
     env: String,
-    report_id: Option<String>,
+    query: Query,
     place: Place,
 ) -> Result<Answer, Refused> {
-    let report_id = report_id.ok_or(Refused::MissingReport)?;
+    let report_id = query.report_id.ok_or(Refused::MissingReport)?;
+    let requested_version = query.version.is_some();
     let (asked, reading, held) = (report_id.clone(), state.clone(), place.clone());
     let found = pool
         .with(move |c| {
             let _place = held;
-            crate::delphi_topic_map::classified(read(c, &env, &asked, &reading))
+            crate::delphi_topic_map::classified(read(c, &env, &asked, &reading, query.version))
         })
         .await
         // No connection, or the database slower than its limits.
@@ -840,6 +902,7 @@ async fn answer(
         .map_err(|_| Refused::Unreadable)?;
     match found {
         Found::UnknownReport => Err(Refused::UnknownReport(report_id)),
+        Found::NotStored if requested_version => Err(Refused::UnknownVersion),
         Found::NotStored => Ok(Answer::NoReport(NoReport::new(report_id))),
         Found::TooLarge => Err(Refused::TooLarge),
         Found::Read(read) => state.form(read, place).await.map(Answer::Form),
