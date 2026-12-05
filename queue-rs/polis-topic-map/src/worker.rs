@@ -17,7 +17,9 @@
 //!
 //! What it can reach, by construction: this module and the daemon loop in
 //! `polis-topic-map derived-worker` are Rust reading stored rows. They link no
-//! embedding model, UMAP, EVoC, namer or pipeline, spawn no process, and the
+//! embedding model, UMAP, EVoC or pipeline and spawn no process. Optional
+//! report text uses the typed naming HTTP client only after dropping the
+//! reader, with its own key and switch. The
 //! only SQL they send is the queue's own functions (`pq_claim`,
 //! `pq_heartbeat`, `pq_reap`, `pq_fail`, `pq_finalize`,
 //! `pd_result_put_family`, `pd_result_seal`) and the two stored-run readers
@@ -388,6 +390,8 @@ pub struct Worker {
     pub cfg: Config,
     pub owner: String,
     rpc: Rpc,
+    pub text_settings: Option<crate::report_text::Settings>,
+    pub text_provider: Box<dyn crate::report_text::Provider>,
     /// Park at the calculation boundary to observe database session ownership.
     #[cfg(feature = "db-tests")]
     #[doc(hidden)]
@@ -405,6 +409,8 @@ impl Worker {
             owner: uuid::Uuid::new_v4().to_string(),
             cfg,
             rpc,
+            text_settings: None,
+            text_provider: Box::new(crate::report_text::LiveProvider),
             #[cfg(feature = "db-tests")]
             before_calculation: None,
         })
@@ -528,7 +534,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.lease_seconds / 4).max(1)),
         );
         let started = Instant::now();
-        let result = self.attempt(&id, &job, &attempt, started, crash);
+        let result = self.attempt(
+            &id,
+            &job,
+            &attempt,
+            started,
+            crash,
+            reply["attempt_count"].as_u64().unwrap_or(0),
+        );
         heartbeat.stop();
         let pass = match result {
             Ok(p) => p,
@@ -562,13 +575,41 @@ impl Worker {
         attempt: &str,
         started: Instant,
         crash: Option<CrashAt>,
+        attempt_count: u64,
     ) -> Result<Pass, Fail> {
         let deadline = Instant::now() + self.cfg.bounds.deadline;
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
+        let text_job = crate::report_text::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?;
         let numbers = crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
             .map_err(Fail::Transient)?;
         let (source_job, conversation, family, wire, outcome, parts) =
-            if let Some((zid, inputs)) = numbers {
+            if let Some(text_job) = text_job {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let text = crate::report_text::generate(
+                    &text_job.report,
+                    &text_job.task,
+                    job,
+                    attempt_count,
+                    self.text_settings.as_ref(),
+                    self.text_provider.as_mut(),
+                )
+                .map_err(|_| Fail::Permanent("report_text_not_generated"))?;
+                let wire = crate::report_text::wire(&text, &text_job.task, job, text_job.zid)
+                    .map_err(|_| Fail::Permanent("report_text_too_large"))?;
+                (
+                    text_job.source,
+                    text_job.zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "text".to_owned(),
+                    vec![text_job.task.part()],
+                )
+            } else if let Some((zid, inputs)) = numbers {
                 drop(reader);
                 #[cfg(feature = "db-tests")]
                 if let Some(before) = self.before_calculation.take() {
@@ -728,6 +769,7 @@ pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     };
     polis_queue_adapter::jobs::shutdown::install();
     let mut worker = Worker::new(cfg)?;
+    worker.text_settings = crate::report_text::Settings::load(&get)?;
     while !polis_queue_adapter::jobs::shutdown::requested() {
         let _ = worker.reap();
         match worker.pass() {

@@ -14,6 +14,7 @@ pub mod layout;
 pub mod page;
 pub mod palette;
 pub mod report_numbers;
+pub mod report_text;
 pub mod stored;
 pub mod worker;
 

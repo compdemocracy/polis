@@ -90,7 +90,103 @@ pub(super) fn read(
     )?;
     // Keep transport/database failures typed for the route's busy handling;
     // a successfully read row with invalid content is instead unreadable.
-    Ok(decode(rows).unwrap_or(Read::Unreadable))
+    let decoded = decode(rows).unwrap_or(Read::Unreadable);
+    let Read::Stored(mut stored) = decoded else {
+        return Ok(decoded);
+    };
+    // No generation from a read or stale badge. Only published text of the
+    // selected immutable captures is eligible, through this route's own pool.
+    let digests: Vec<String> = stored.captures.keys().cloned().collect();
+    if !digests.is_empty() {
+        let rows = c.query(TEXTS, &[&env, &zid, &digests, &FAMILY])?;
+        if rows.len() > 512 {
+            return Ok(Read::TooLarge);
+        }
+        for row in rows {
+            if row.try_get::<_, bool>(4)? {
+                return Ok(Read::TooLarge);
+            }
+            let job: String = row.try_get(0)?;
+            let digest: String = row.try_get(1)?;
+            let kind: String = row.try_get(2)?;
+            let wire: Option<String> = row.try_get(3)?;
+            if let Some(wire) = wire
+                && let Ok(text) = decode_text(&wire, &job, zid, &digest, &kind)
+            {
+                match kind.as_str() {
+                    "groups" => stored.how_groups_differ.push(text),
+                    "narrative" => stored.narratives.push(text),
+                    "statement" => stored.statements.push(text),
+                    _ => (),
+                }
+            }
+        }
+    }
+    if stored.bytes() > MAX_STORED_BYTES {
+        return Ok(Read::TooLarge);
+    }
+    Ok(Read::Stored(stored))
+}
+
+// The materialized size gate and total bound apply before bodies cross the
+// connection. Limits fail closed rather than silently dropping older text.
+const TEXTS: &str = r#"
+WITH selected AS MATERIALIZED (
+ SELECT j.job_id, j.job_config#>>'{derived,numbers_sha256}' AS digest,
+        j.job_config#>>'{derived,task,kind}' AS kind, p.artifact_id, j.created_at::timestamptz AS created_at
+ FROM delphi_result_publications p JOIN delphi_result_jobs j
+   ON j.env=p.env AND j.job_id=p.job_id
+ WHERE p.env=$1 AND p.zid=$2 AND j.conversation_id=$2::text
+   AND j.status='COMPLETED' AND j.job_type='derived'
+   AND j.job_config#>>'{derived,operation}'='topic_report_text'
+   AND j.job_config#>>'{derived,version}'='1'
+   AND j.job_config#>>'{derived,env}'=$1
+   AND j.job_config#>>'{derived,source,conversation_id}'=$2::text
+   AND j.job_config#>>'{derived,numbers_sha256}'=ANY($3::text[])
+   AND p.scope_key='derived:' || (j.job_config#>>'{derived,key}')
+ ORDER BY created_at DESC, j.job_id LIMIT 513
+), wire AS MATERIALIZED (
+ SELECT *, pd_result_artifact_wire($1,artifact_id,$4)->>'wire' AS body FROM selected
+), budget AS (
+ SELECT coalesce(sum(octet_length(body)),0)>4194304
+     OR coalesce(bool_or(octet_length(body)>1048576),false) AS exceeded FROM wire
+)
+SELECT job_id,digest,kind,CASE WHEN NOT exceeded THEN body END,exceeded
+FROM wire CROSS JOIN budget ORDER BY created_at DESC, job_id
+"#;
+
+fn decode_text(
+    wire: &str,
+    job: &str,
+    zid: i32,
+    digest: &str,
+    kind: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let rows: Vec<serde_json::Value> = wire
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    anyhow::ensure!(
+        rows.len() == 2 && rows[0]["family"] == FAMILY,
+        "text family"
+    );
+    let r = &rows[1];
+    let conversation = zid.to_string();
+    anyhow::ensure!(
+        r["job_id"]["S"] == job
+            && r["conversation_id"]["S"] == conversation
+            && r["part"]["S"] == kind,
+        "text owner"
+    );
+    let body = r["body"]["S"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("text body"))?;
+    let text: serde_json::Value = serde_json::from_str(body)?;
+    anyhow::ensure!(
+        text["made"]["job_id"] == job && text["made"]["numbers_sha256"] == digest,
+        "text numbers binding"
+    );
+    Ok(body.as_bytes().to_vec())
 }
 
 fn decode(rows: Vec<postgres::Row>) -> anyhow::Result<Read> {

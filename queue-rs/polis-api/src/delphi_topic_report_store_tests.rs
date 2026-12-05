@@ -130,14 +130,14 @@ impl Database {
         )
     }
 
-    fn work(&self) {
+    fn worker(&self) -> worker::Worker {
         let dsn = self.db.url(&self.db.writer);
         let get = move |key: &str| match key {
             "QUEUE_DATABASE_URL" => Some(dsn.clone()),
             "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
             _ => None,
         };
-        let mut worker = worker::Worker::new(worker::Config {
+        worker::Worker::new(worker::Config {
             env: ENV.into(),
             connector: Arc::new(worker::connector(&get).unwrap()),
             reader: Box::new(move |deadline| {
@@ -149,8 +149,11 @@ impl Database {
             lease_seconds: 60,
             bounds: worker::Bounds::default(),
         })
-        .unwrap();
-        let pass = worker.pass().unwrap();
+        .unwrap()
+    }
+
+    fn work(&self) {
+        let pass = self.worker().pass().unwrap();
         assert!(
             matches!(pass, worker::Pass::Stored { ref finalize, .. } if finalize == "succeeded"),
             "{pass:?}"
@@ -470,4 +473,86 @@ fn a_blocked_result_read_hits_its_own_deadline_and_releases_its_place() {
     tx.rollback().unwrap();
     let recovered = ask(app, None, map::header(&unknown, "ETag"));
     assert_eq!(body(&recovered)["freshness"]["status"], "fresh");
+}
+
+#[test]
+fn published_text_is_served_only_with_its_numbers_and_moderation_still_applies() {
+    use polis_topic_map::report_text as text;
+    struct Fake(String);
+    impl text::Provider for Fake {
+        fn call(&mut self, _: &str, _: &text::Settings) -> text::client::Call {
+            text::client::Call {
+                ended:text::client::Ended::Answered(serde_json::to_vec(&json!({"stop_reason":"end_turn","content":[{"type":"text","text":self.0}],"usage":{"input_tokens":100,"output_tokens":100}})).unwrap()),
+                sent:text::client::Sent::Once,attempts:1,http_status:Some(200),
+            }
+        }
+    }
+    let db = Database::new();
+    let (numbers, sha) = db.admit(db.inputs.read_at_ms);
+    db.work();
+    let settings = text::Settings::load(|k| match k {
+        text::SWITCH => Some("1".into()),
+        text::KEY => Some("fake-test-key".into()),
+        text::CAP => Some("50000000".into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    let report =
+        text::read_numbers(&mut db.db.connect(&db.db.writer), ENV, &numbers, map::ZID).unwrap();
+    let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
+    let tid = topic.comments[0];
+    let task = text::Task::Narrative(topic.id.clone());
+    let admitted = text::admit(
+        &mut db.db.connect(&db.db.writer),
+        &settings,
+        ENV,
+        &numbers,
+        map::ZID,
+        &task,
+    )
+    .unwrap();
+    assert_eq!(admitted["outcome"], "enqueued", "{admitted}");
+    let sentence =
+        json!({"clauses":[{"text":"Participants discuss this proposal.","citations":[tid]}]});
+    let mut worker = db.worker();
+    worker.text_settings = Some(settings);
+    worker.text_provider = Box::new(Fake(
+        json!({"lead":sentence,"paragraphs":[{"title":"Proposal","sentences":[sentence]}]})
+            .to_string(),
+    ));
+    assert!(matches!(
+        worker.pass().unwrap(),
+        worker::Pass::Stored { .. }
+    ));
+    drop(worker);
+    let app = db.app();
+    let first = body(&ask(app.clone(), None, None));
+    let narrative = |v: &Value| {
+        v["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == topic.id)
+            .unwrap()["narrative"]
+            .clone()
+    };
+    assert_eq!(narrative(&first)["made"]["numbers_sha256"], sha);
+    let (_, new_sha) = db.admit(db.inputs.read_at_ms + 60_000);
+    db.work();
+    let latest = body(&ask(app.clone(), None, None));
+    assert_eq!(latest["version"], new_sha);
+    assert!(
+        narrative(&latest).is_null(),
+        "older text never attaches to newest numbers"
+    );
+    assert!(!narrative(&body(&ask(app.clone(), Some(&sha), None))).is_null());
+    db.db
+        .connect("postgres")
+        .execute(
+            "UPDATE comments SET active=false WHERE zid=$1 AND tid=$2",
+            &[&map::ZID, &tid],
+        )
+        .unwrap();
+    assert!(narrative(&body(&ask(app, Some(&sha), None))).is_null());
 }
