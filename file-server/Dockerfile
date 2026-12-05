@@ -174,6 +174,32 @@ RUN npm test && npm run build
 
 
 
+###################### POLIS TOPIC REPORT PAGE #####################
+# /report_polis2_beta/<report id>: the topic report as one static page, its own
+# script and sheet and no library, built into /static/topic-report/.
+FROM docker.io/node:24.22.1-alpine AS client-topic-report
+RUN apk add --no-cache 'ca-certificates>=20261020-r0'
+
+WORKDIR /app/client-topic-report
+
+COPY client-topic-report/package*.json ./
+
+RUN npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+
+# The client error reporter the page installs inline, as every client does.
+COPY scripts/client-error-prelude.cjs /app/scripts/
+COPY client-report/src/util/clientErrorReporter.js /app/client-report/src/util/
+COPY client-topic-report/. .
+
+ARG GIT_HASH=unknown
+ENV GIT_HASH=$GIT_HASH
+RUN npm run build
+
+
+
 ############################ FILE SERVER ############################
 FROM docker.io/node:24.22.1-alpine
 RUN apk add --no-cache 'ca-certificates>=20261020-r0'
@@ -199,6 +225,7 @@ COPY --from=client-admin          /app/build/       /app/build
 COPY --from=client-participation  /app/dist/        /app/build
 COPY --from=client-report         /app/dist/        /app/build
 COPY --from=client-topic-map-embed /app/client-topic-map-embed/dist/ /app/build
+COPY --from=client-topic-report   /app/client-topic-report/dist/ /app/build
 
 EXPOSE 8080
 

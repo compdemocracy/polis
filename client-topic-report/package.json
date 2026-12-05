@@ -1,0 +1,14 @@
+{
+  "name": "polis-client-topic-report",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The topic report page: collective statements, topics and how the opinion groups differ, from one stored document",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -307,6 +307,22 @@
     "commands": [],
     "scope": "Rust-only report topic map, read as a run stored it in the PostgreSQL result store (the family Delphi_TopicMapDocument): Node has no handler, so a hand-back is Node's 404. No CLI command reaches this route; polis-api's database tests serve the whole request against the result store's read signatures, and the nginx switch test covers its selector."
   },
+  "delphiTopicReport": {
+    "path": "/api/v3/delphi/topicReport?report_id=fixture",
+    "minimum_rust_successes": 0,
+    "expected_requests": 0,
+    "expected_node_handoffs": 0,
+    "commands": [],
+    "scope": "Rust-only topic report of a conversation: Node has no handler, so a hand-back is Node's 404. No CLI command reaches this route; polis-api's database tests serve the whole request, and the nginx switch test covers its selector."
+  },
+  "delphiBlocs": {
+    "path": "/api/v3/delphi/blocs",
+    "minimum_rust_successes": 0,
+    "expected_requests": 0,
+    "expected_node_handoffs": 0,
+    "commands": [],
+    "scope": "Rust-only stored blocs report: Node has no handler, so a hand-back is Node's 404. No CLI command reaches this route; polis-api's database tests serve the whole request, and the nginx switch test covers its selector."
+  },
   "delphiVisualizations": {
     "path": "/api/v3/delphi/visualizations",
     "minimum_rust_successes": 0,
