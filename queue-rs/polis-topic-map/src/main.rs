@@ -40,11 +40,15 @@ const USAGE: &str = "polis-topic-map: the data and the standalone page of the fi
       DELPHI_SHADOW_DERIVED_BACKFILL=1. The same settings and exit codes.
 
   polis-topic-map blocs-numbers-admit --env ENV --job ID --conversation ZID --math-env ENV
+      Capture a private blocs atom and admit its derived computation. Off unless
+      POLIS_JOBS_BLOCS_NUMBERS=1. Requires the separate read-only setting
+      POLIS_TOPIC_REPORT_READ_DATABASE_URL and the queue settings.
+
   polis-topic-map report-numbers-admit --env ENV --job ID --conversation ZID --math-env ENV
       Capture a numbers-only report atom and admit its derived job. Off unless
       POLIS_JOBS_TOPIC_REPORT_NUMBERS=1. Requires the separate read-only setting
       POLIS_TOPIC_REPORT_READ_DATABASE_URL and the queue settings. The result
-      family and reader-role SQL are drafts, outside the migration queue.
+      family and reader role are installed by the release migrations.
 
   polis-topic-map derived-worker
       The worker of the derived stage: claims one derived job at a time

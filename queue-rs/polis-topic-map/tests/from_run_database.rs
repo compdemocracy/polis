@@ -3661,6 +3661,14 @@ mod report_numbers_job {
                     matches!(worker.pass().unwrap(), worker::Pass::Stored { outcome, .. } if outcome == "numbers")
                 );
             }
+            phase if phase.starts_with("refuse:") => {
+                let expected = phase.strip_prefix("refuse:").unwrap();
+                assert!(
+                    matches!(worker.pass().unwrap(), worker::Pass::Failed { code, state, .. }
+                    if code == expected && state == "dead")
+                );
+                assert!(matches!(worker.pass().unwrap(), worker::Pass::Idle));
+            }
             _ => panic!("unknown worker test phase"),
         }
         assert!(
@@ -3927,6 +3935,142 @@ mod blocs_numbers_job {
     use super::*;
     use polis_topic_map::{blocs_storage as job, report_numbers as report};
     use report::votes::{StorageConvention, VoteChoice};
+
+    fn refused_atom(text: &str, invalid_embedding: bool, expected: &str) {
+        let db = Db::new();
+        let mut admin = db.admin();
+        let fixture = support::run("biodiversity", 1424, Some(3));
+        let embedded: Vec<_> = fixture
+            .assignments
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let id = row["comment_id"]["N"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap();
+                (id, format!("Generated statement {id}"))
+            })
+            .collect();
+        let (run, _) = db.writer_run_with_embeddings(
+            "delphi",
+            json!({"selection":"participant-visible-v1"}),
+            &fixture,
+            true,
+            &embedded,
+        );
+        let (source, embeddings) = job::source(&mut db.executor(), ENV, &run.job_id, 1424).unwrap();
+        admin
+            .batch_execute("INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)")
+            .unwrap();
+        for (id, text) in &embedded {
+            let assigned: i32 = admin.query_one("INSERT INTO comments(zid,pid,uid,txt,mod,active,velocity) VALUES(1424,0,1,$1,1,true,1) RETURNING tid", &[text]).unwrap().get(0);
+            admin
+                .execute(
+                    "UPDATE comments SET tid=$2 WHERE zid=1424 AND tid=$1",
+                    &[&assigned, id],
+                )
+                .unwrap();
+        }
+        admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'test',7,$1,0)",
+            &[&json!({"base-clusters":{"id":[]},"group-clusters":[],"repness":{}})]).unwrap();
+        admin
+            .execute(
+                "INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'test',7,$1)",
+                &[&json!({"bidToPid":[]})],
+            )
+            .unwrap();
+        let (topic_run, topics) =
+            report::topics_from_map(&source.map, &run.job_id, source.selection.clone()).unwrap();
+        let mut reader = db.admin();
+        reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let sparse = report::capture_sparse_after_snapshot(
+            &mut reader,
+            1424,
+            "test",
+            topic_run,
+            topics,
+            || {},
+        )
+        .unwrap();
+        drop(reader);
+        let mut captured = job::assemble(sparse, source, embeddings).unwrap();
+        // Build immutable synthetic atoms at the admission boundary. Their
+        // stored size/shape is valid; computation must classify its own refusal.
+        let id = captured.embeddings[0].id;
+        captured
+            .report
+            .comments
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .text = text.into();
+        captured.embeddings[0].text_sha256 = hex(&Sha256::digest(text.as_bytes()));
+        if invalid_embedding {
+            captured.embeddings[0].vector.fill(0.0);
+        }
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        assert!(spec["atom"]["wire"].as_str().unwrap().len() < job::MAX_ATOM_BYTES);
+        let reply = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        let job_id = reply["job_id"].as_str().unwrap();
+        report_numbers_job::run_worker_process(&db, &format!("refuse:{expected}"));
+        // Read after the worker process exits: these are durable outcomes,
+        // not just the calculator's return value or a captured log message.
+        let mut observer = db.admin();
+        let row = observer.query_one("SELECT state,last_error_code,attempt_count FROM polis_queue_jobs WHERE job_id=$1::text::uuid", &[&job_id]).unwrap();
+        assert_eq!(row.get::<_, String>(0), "dead");
+        assert_eq!(row.get::<_, String>(1), expected);
+        assert_eq!(row.get::<_, i32>(2), 1);
+        assert_eq!(
+            observer
+                .query_one(
+                    "SELECT count(*) FROM delphi_result_batches WHERE job_id=$1::text::uuid",
+                    &[&job_id]
+                )
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+        assert_eq!(
+            job::read_job(&mut db.executor(), ENV, job_id)
+                .unwrap()
+                .unwrap()
+                .1,
+            captured
+        );
+    }
+
+    #[test]
+    fn accepted_atom_preserves_document_size_refusal_in_worker() {
+        refused_atom(
+            &"x".repeat(1_048_576),
+            false,
+            "blocs_size_refusal_document_byte_limit",
+        );
+    }
+
+    #[test]
+    fn accepted_atom_preserves_codec_size_refusal_in_worker() {
+        refused_atom(
+            &"\"".repeat(270_000),
+            false,
+            "blocs_size_refusal_codec_row_byte_limit",
+        );
+    }
+
+    #[test]
+    fn accepted_atom_preserves_invalid_prerequisite_in_worker() {
+        refused_atom(
+            "Generated statement",
+            true,
+            "blocs_invalid_input_embedding_norm",
+        );
+    }
 
     #[test]
     fn public_fixture_capture_compute_store_and_worker_retry() {

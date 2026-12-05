@@ -1,5 +1,6 @@
 //! Immutable, private capture for the bounded blocs analysis. Nothing is
 //! admitted by default. Calculation uses only the persisted atom on retries.
+use crate::blocs_numbers::{FailureKind, Refusal};
 use crate::{report_numbers as report, stored, worker};
 use postgres::{Client, IsolationLevel};
 use report::contract::Inputs as ReportInputs;
@@ -651,16 +652,49 @@ pub fn computation_capture(inputs: &Inputs) -> Result<crate::blocs_numbers::Capt
 
 /// Compute from the immutable capture only. Refusals propagate without
 /// publishing a placeholder or turning missing evidence into measured zero.
-pub fn select(inputs: &Inputs, zid: i32, job: &str) -> Result<String, String> {
-    let capture = computation_capture(inputs)?;
-    let document = crate::blocs_numbers::compute(&capture).map_err(bad)?;
-    encode_document(&serde_json::to_value(document).map_err(bad)?, zid, job)
+pub fn select(inputs: &Inputs, zid: i32, job: &str) -> Result<String, Refusal> {
+    let capture = computation_capture(inputs).map_err(|_| Refusal {
+        kind: FailureKind::InvalidInput,
+        reason: "stored capture adaptation".into(),
+    })?;
+    let document = crate::blocs_numbers::compute(&capture)?;
+    let document = serde_json::to_value(document).map_err(|_| Refusal {
+        kind: FailureKind::InvalidInput,
+        reason: "document serialization".into(),
+    })?;
+    encode_document(&document, zid, job)
+}
+
+/// Bounded queue code containing the numerical category and reason. Reasons
+/// originate in the calculator/codec, never in captured text or database errors.
+pub fn refusal_code(refusal: &Refusal) -> String {
+    let kind = match refusal.kind {
+        FailureKind::MissingPrerequisite => "missing_prerequisite",
+        FailureKind::InvalidInput => "invalid_input",
+        FailureKind::SizeRefusal => "size_refusal",
+    };
+    let reason: String = refusal
+        .reason
+        .chars()
+        .take(160)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("blocs_{kind}_{reason}")
 }
 
 /// Publication uses the existing fence, seal and finalization path. The codec
 /// row bound includes escaping and metadata, not just the document's raw bytes.
-pub fn encode_document(document: &Value, zid: i32, job: &str) -> Result<String, String> {
-    let document = serde_json::to_string(document).map_err(bad)?;
+pub fn encode_document(document: &Value, zid: i32, job: &str) -> Result<String, Refusal> {
+    let document = serde_json::to_string(document).map_err(|_| Refusal {
+        kind: FailureKind::InvalidInput,
+        reason: "document serialization".into(),
+    })?;
     let mut wire = format!(
         "{{\"codec\":\"delphi-storage-codec/1\",\"family\":\"{FAMILY}\",\"key\":[\"conversation_id\",\"part\"]}}\n"
     );
@@ -684,7 +718,10 @@ pub fn encode_document(document: &Value, zid: i32, job: &str) -> Result<String, 
                 .join(",")
         );
         if row.len() > 1_048_576 {
-            return Err("blocs_document_too_large".into());
+            return Err(Refusal {
+                kind: FailureKind::SizeRefusal,
+                reason: "codec row byte limit".into(),
+            });
         }
         wire.push_str(&row);
         wire.push('\n');

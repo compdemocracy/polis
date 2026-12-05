@@ -84,6 +84,8 @@ pub enum Fail {
     /// The source cannot be made into this job's map, now or later: the job
     /// ends dead with this one word, and is never retried.
     Permanent(&'static str),
+    /// An immutable blocs input was refused, with a bounded category/reason.
+    BlocsRefusal(String),
     /// The database or the transport failed: a retry within the queue's
     /// attempt budget (`max_attempts` 3, then dead).
     Transient(String),
@@ -93,6 +95,7 @@ impl Fail {
     pub fn code(&self) -> &str {
         match self {
             Self::Permanent(w) => w,
+            Self::BlocsRefusal(code) => code,
             Self::Transient(_) => "derived_transient",
         }
     }
@@ -536,7 +539,7 @@ impl Worker {
                 // No exit proof is claimed (`false`): this stage needs none.
                 let mut a = id.clone();
                 a.extend([
-                    json!(matches!(fail, Fail::Permanent(_))),
+                    json!(matches!(fail, Fail::Permanent(_) | Fail::BlocsRefusal(_))),
                     json!(fail.code()),
                     json!(false),
                 ]);
@@ -581,7 +584,7 @@ impl Worker {
                     before();
                 }
                 let wire = crate::blocs_storage::select(&inputs, zid, job)
-                    .map_err(|_| Fail::Permanent("blocs_numbers_invalid"))?;
+                    .map_err(|e| Fail::BlocsRefusal(crate::blocs_storage::refusal_code(&e)))?;
                 (
                     inputs.report.run.job_id,
                     zid.to_string(),

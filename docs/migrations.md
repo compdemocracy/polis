@@ -397,8 +397,9 @@ vote convention module. No participation request, write, or queue dependency
 is added. Report and blocs operator commands serialize captures with a shared analysis-only
 session advisory lock, released before pure computation. Admission shares the cooperative launch/conversation
 locks and snapshot/hour limits; direct SQL is not a substitute for the operator
-entry points. Deployment still requires resource/load validation. The initial
-compute boundary fails closed until the numerical implementation is integrated.
+entry points. Deployment still requires resource/load validation. The stored worker
+computes from the immutable capture and preserves bounded refusal categories
+and reasons in the durable job. All activation switches remain off by default.
 
 The initial admission path does not enforce a combined attributed-byte retention
 quota. A broader campaign needs that accounting, including uniquely retained

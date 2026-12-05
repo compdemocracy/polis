@@ -1,8 +1,9 @@
 # Pure blocs computation
 
-`compute(&Capture)` produces `polis-blocs/1` or a typed refusal. It is not
-registered with a job, route or storage adapter. It reads no files or database,
-writes no votes, and changes no participation or live math behavior. Call it on
+`compute(&Capture)` produces `polis-blocs/1` or a typed refusal. The default-off
+stored blocs worker calls it through the immutable capture adapter. The pure
+calculation reads no files or database, writes no votes, and changes no
+participation or live math behavior. Call it on
 report-side compute capacity only. The input is an immutable capture, not an
 instruction to fetch current data.
 
@@ -47,7 +48,9 @@ change seeds, omit failed repeats or silently truncate oversized inputs.
    standardization, ridge coefficients and component selection use only the
    relevant training rows. Project without the target or any embedding near-copy.
    Choose one grid entry minimizing total validation squared error over usable
-   seed statements within the outer training half. Smaller K wins ties.
+   seed statements within the outer training half. This population is rebuilt
+   independently for each half-split; failures in earlier repeats cannot remove
+   seeds from a later grid fit. Smaller K wins ties.
 3. For each observed target, average its paired squared-error improvement across
    all three repeats. Gain is their sum divided by mean fold-baseline SST; its
    standard error is the square root of the sum of squared deviations of those
