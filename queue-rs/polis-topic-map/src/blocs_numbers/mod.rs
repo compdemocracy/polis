@@ -1,5 +1,5 @@
 //! Pure, bounded blocs calculation over one immutable capture. This module is
-//! deliberately not registered with a worker, route, admission or storage API.
+//! called by the default-off stored blocs worker through its capture adapter.
 //! It has no I/O, global state, inference calls or changes to live math.
 //!
 //! See README.md for the complete numerical recipe and cost bounds.

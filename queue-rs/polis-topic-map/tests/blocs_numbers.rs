@@ -41,9 +41,15 @@ fn exact_atom_retry_new_capture_and_all_identity_boundaries() {
 fn invalid_source_never_publishes_a_zero() {
     let mut captured = inputs();
     captured.source.map_sha256 = "invalid".into();
+    let refusal = job::select(&captured, 7, "job").unwrap_err();
+    assert_eq!(refusal.reason, "source binding");
     assert_eq!(
-        job::select(&captured, 7, "job").unwrap_err(),
-        "source binding"
+        refusal.kind,
+        polis_topic_map::blocs_numbers::FailureKind::MissingPrerequisite
+    );
+    assert_eq!(
+        job::refusal_code(&refusal),
+        "blocs_missing_prerequisite_source_binding"
     );
 }
 
