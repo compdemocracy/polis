@@ -648,6 +648,10 @@ enum Caller {
     New,
 }
 
+/// Admission's placeholder until the transaction creates the participant.
+/// `Writable::authored` replaces it before the comment is inserted.
+const UNASSIGNED_PARTICIPANT_ID: i32 = -1;
+
 /// The person a first contact creates, inside the transaction that stores
 /// its comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,7 +696,9 @@ fn admit(
     let (pid, uid, person) = match caller {
         Caller::New => {
             match post_votes::first_contact_turn(c, zid, &join::Identity::Anonymous, admins)? {
-                Turned::FirstContact { .. } => (-1, 0, Some(NewPerson::Anonymous)),
+                Turned::FirstContact { .. } => {
+                    (UNASSIGNED_PARTICIPANT_ID, 0, Some(NewPerson::Anonymous))
+                }
                 Turned::Answer(status, code) => return Ok(Err(Turn::Answer(status, code))),
                 Turned::Back(reason) => return Ok(Err(Turn::Back(reason, Some(zid)))),
                 Turned::Rejoin { .. } | Turned::RowGone { .. } => {
@@ -710,7 +716,7 @@ fn admit(
                 Some(pid) => (pid.0 as i32, identity.uid().0, None),
                 None => match rejoin(c, zid, identity, first_contact, admins)? {
                     Some(Ok(())) => (
-                        -1,
+                        UNASSIGNED_PARTICIPANT_ID,
                         identity.uid().0,
                         Some(NewPerson::Rejoin(identity.uid())),
                     ),
