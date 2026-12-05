@@ -44,7 +44,7 @@ export function addresses(reportId) {
   return { report, how: `${report}/how`, statement: (topicId) => `${report}/statement/${topicId}` };
 }
 
-async function getJson(fetchFn, url) {
+export async function getJson(fetchFn, url) {
   let response;
   try {
     response = await fetchFn(url, { credentials: "omit", headers: { Accept: "application/json" } });

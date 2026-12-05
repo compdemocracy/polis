@@ -2705,3 +2705,48 @@ and `tests/no_rule_evaluation_crate.rs` refuse a build that reaches
 `polis-routing-equation` or `polis-routing-plan`, and the script refuses a
 polis-api source that calls the draw crate's hidden constructors (its README,
 "The hidden items").
+
+### Stored blocs preview
+
+`GET /api/v3/delphi/blocs?report_id=…[&version=…]` serves a stored
+`polis-blocs/1` document to holders of the report ID. It is disabled unless
+`POLIS_API_DELPHI_BLOCS_READS=1`; enabling it also requires the separate
+`POLIS_API_DELPHI_BLOCS_DATABASE_URL` and the topic-map shadow environment.
+The nginx selector is `delphiBlocs`. No default selector or switch is enabled.
+
+The dedicated read-only pool has two connections, 50 ms acquisition and 1 s
+statement limits. Four admitted requests share a 3 s absolute deadline; four
+candidate documents and their small metadata have a combined 4 MiB transfer
+ceiling before client allocation. Responses are at most 1.5 MiB before
+compression. Latest selection follows capture time; an exact historical digest
+receives one of the four places. Assembly is off-runtime, paced and serialized
+with topic-report assembly under one budget. Each route retains at most 64
+forms / 16 MiB. Neither pool nor admission place is shared with participation.
+Database CPU and I/O still require the full participation-under-load checks
+before enablement.
+
+The reader checks published producer, source, atom digest, capture time and
+math tick, plus document schema, finite values, references, array shapes and
+count sums. It performs no numerical selection or fitting. It calls
+`pd_blocs_metadata`, never `pd_blocs_atom`, and never transfers the private
+8 MiB capture. The dedicated login needs the capture reader's column grants,
+SELECT on `reports(report_id,zid)`, `delphi_result_jobs` and
+`delphi_result_publications`, and EXECUTE on `pd_result_artifact_wire`,
+`pd_blocs_metadata` and `pd_run_record`. It needs neither raw input-table access
+nor queue-executor membership. Release migrations through 000058 are required;
+this reader adds no migration or grants.
+
+Current visibility is reread for every request, including conditional requests.
+A hidden core removes the whole set, its sample classifications and introductory
+examples. Hidden neighbours, text, topic points and vote columns disappear too.
+Stored denominators describe the capture; `withheld_sets` makes this explicit.
+Raw vote-row and submitted-comment counts determine activity freshness. Failed,
+regressing or incomparable counts serve the document with unknown freshness,
+without invented deltas. Counts and visibility participate in cache identity.
+Postgres remains the record; cache eviction and process restart lose no result.
+
+The page `/blocs_preview/<report id>` uses `client-topic-report`'s static build,
+fonts and error reporter. It shows captured groups, sets of statements, aligned
+named votes, a bounded sample, explicit empty states and dated versions. Individual
+sample columns contain no participant keys; their joint-vote disclosure still
+requires the launch decision before enabling access.

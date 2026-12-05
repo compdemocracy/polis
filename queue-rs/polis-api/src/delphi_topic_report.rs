@@ -834,6 +834,10 @@ impl Default for State {
 type Place = Arc<OwnedSemaphorePermit>;
 
 impl State {
+    pub(crate) fn assembly_budget(&self) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+        self.0.maker.clone()
+    }
+
     fn admit(&self) -> Option<Place> {
         self.0.places.clone().try_acquire_owned().ok().map(Arc::new)
     }

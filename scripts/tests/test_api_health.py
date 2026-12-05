@@ -269,6 +269,18 @@ class DeployHealthCheck(unittest.TestCase):
             with self.subTest(selected=selected, switches=switches):
                 self.check_comments_health(selected, switches, accepted)
 
+    def test_blocs_switch_is_accepted_exactly_when_selected(self):
+        report = 'POLIS_API_DELPHI_BLOCS_READS'
+        for selected, switches, accepted in (
+                ('delphiBlocs', [report], True),
+                ('pca2,delphiTopicMap,delphiBlocs', [self.TOPIC_MAP, report], True),
+                ('delphiBlocs', [], False),
+                ('delphiTopicMap', [self.TOPIC_MAP, report], False),
+                ('delphiBlocs', [self.TOPIC_MAP], False),
+                ('', [report], False)):
+            with self.subTest(selected=selected, switches=switches):
+                self.check_comments_health(selected, switches, accepted)
+
     # The Polis 2 permission route (delphiEntitlements): its write switch is
     # accepted exactly when the route is selected, beside the other selectors.
     ENTITLEMENTS = 'POLIS_API_DELPHI_ENTITLEMENT_WRITES'

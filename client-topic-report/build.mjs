@@ -19,7 +19,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 // The client error reporter: the report client's copy (every copy is the same file).
 const REPORTER = join(here, "..", "client-report", "src", "util", "clientErrorReporter.js");
 const PRELUDE = join(here, "..", "scripts", "client-error-prelude.cjs");
-const PUBLIC_DIR = "static/topic-report";
+
 const YEAR = "no-transform,public,max-age=31536000,s-maxage=31536000";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 16);
@@ -40,9 +40,10 @@ function writeWithHeaders(path, bytes, headers) {
   writeFileSync(path + ".headersJson", JSON.stringify(headers));
 }
 
-async function main() {
+async function buildPage(entry, sheet, publicDir) {
+  const PUBLIC_DIR = publicDir;
   const script = await build({
-    entryPoints: [join(here, "src", "page.js")],
+    entryPoints: [join(here, "src", entry)],
     bundle: true,
     write: false,
     format: "iife",
@@ -52,10 +53,9 @@ async function main() {
     logLevel: "warning",
   });
   const js = script.outputFiles[0].contents;
-  const css = (await transform(readFileSync(join(here, "src", "style.css"), "utf8"), { loader: "css", minify: true, target: ["es2020"] })).code;
+  const css = (await transform(readFileSync(join(here, "src", sheet), "utf8"), { loader: "css", minify: true, target: ["es2020"] })).code;
 
   const out = join(here, "dist", PUBLIC_DIR);
-  rmSync(join(here, "dist"), { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   const jsName = `page.${hash(js)}.js`;
   const cssName = `style.${hash(css)}.css`;
@@ -67,6 +67,12 @@ async function main() {
     .replace("{{SCRIPT_URL}}", () => `/${PUBLIC_DIR}/${jsName}`);
   writeWithHeaders(join(out, "index.html"), html, { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "no-cache" });
   console.log(`wrote dist/${PUBLIC_DIR}: index.html, ${jsName} (${js.length} bytes), ${cssName} (${css.length} bytes)`);
+}
+
+async function main() {
+  rmSync(join(here, "dist"), { recursive: true, force: true });
+  await buildPage("page.js", "style.css", "static/topic-report");
+  await buildPage("blocs-page.js", "blocs.css", "static/blocs");
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

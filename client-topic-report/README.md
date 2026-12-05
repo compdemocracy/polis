@@ -54,3 +54,19 @@ npm run build && node tools/serve.mjs ../queue-rs/polis-contracts/tests/fixtures
 ```
 
 The Cypress spec is `e2e/cypress/e2e/self-contained/topic-report-page.cy.js`.
+
+## Blocs preview
+
+`/blocs_preview/<report id>` is a separate entry built to `dist/static/blocs`
+by the same build and error-reporting pipeline. It reads only
+`/api/v3/delphi/blocs`, optionally with a saved `version` digest, and makes no
+external request. The route and nginx selector remain disabled by default.
+`src/blocs.js` renders stored counts and sample votes; it never selects sets or
+fits a projection. Its maps distinguish people from statements and keep group
+geometry grey until a set is selected. Named agree/disagree choices determine
+vote colours; pass rings and missing dashes remain distinct. The selected set
+explains orientations, denominators and snapshot sampling. Native select
+controls support keyboards; the layout stacks at phone widths.
+
+Tests use only the synthetic `test/blocs.fixture.json`. The browser spec is
+`e2e/cypress/e2e/self-contained/blocs-page.cy.js`.
