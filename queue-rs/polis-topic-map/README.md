@@ -229,6 +229,20 @@ participation database login is used. The worker releases the source and
 claim connections before the model call; heartbeats use short separate
 connections. No key or switch is added to Compose by this change.
 
+Admission and execution also require the numbers capture's separate
+`POLIS_TOPIC_REPORT_READ_DATABASE_URL` (and, for TLS,
+`POLIS_TOPIC_REPORT_READ_PASSWORD_FILE`), using the existing
+`polis_topic_report_reader` role. Before admission and immediately before a
+provider call, a bounded read checks every captured comment's current
+visibility. Missing, inactive, muted, moderated-out, or unaccepted comments
+under strict moderation refuse the job, as does an unavailable check. The read
+connection is released before provider work. The saved numbers and prompt stay
+unchanged; refusal never buys a replacement. A later report read suppresses
+all generated prose for a capture containing any now-hidden comment, including
+prose that did not cite that comment. Saved numbers remain available through
+the existing comment filter. No comment lock is held across a model call, so
+visibility is checked at the read boundary, not frozen during generation.
+
 The cap is a lifetime ceiling across all report-text jobs and environments in
 that database. Admission serializes on a report-only lock and reserves each
 call's conservative maximum in its immutable job specification: one byte per

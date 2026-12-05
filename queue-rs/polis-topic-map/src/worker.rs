@@ -391,6 +391,8 @@ pub struct Worker {
     pub owner: String,
     rpc: Rpc,
     pub text_settings: Option<crate::report_text::Settings>,
+    /// Separate read-only report login, opened only for the visibility check.
+    pub text_visibility: Option<Arc<Connector>>,
     pub text_provider: Box<dyn crate::report_text::Provider>,
     /// Park at the calculation boundary to observe database session ownership.
     #[cfg(feature = "db-tests")]
@@ -410,6 +412,7 @@ impl Worker {
             cfg,
             rpc,
             text_settings: None,
+            text_visibility: None,
             text_provider: Box::new(crate::report_text::LiveProvider),
             #[cfg(feature = "db-tests")]
             before_calculation: None,
@@ -589,6 +592,21 @@ impl Worker {
                 #[cfg(feature = "db-tests")]
                 if let Some(before) = self.before_calculation.take() {
                     before();
+                }
+                {
+                    let connector = self
+                        .text_visibility
+                        .as_ref()
+                        .ok_or(Fail::Permanent("report_text_visibility_unavailable"))?;
+                    let mut visibility = connector
+                        .connect_bounded(deadline, Duration::from_secs(2))
+                        .map_err(|_| Fail::Permanent("report_text_visibility_unavailable"))?;
+                    crate::report_text::check_visibility(
+                        &mut visibility,
+                        text_job.zid,
+                        &text_job.report,
+                    )
+                    .map_err(|_| Fail::Permanent("report_text_visibility_refused"))?;
                 }
                 let text = crate::report_text::generate(
                     &text_job.report,
@@ -770,6 +788,9 @@ pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     polis_queue_adapter::jobs::shutdown::install();
     let mut worker = Worker::new(cfg)?;
     worker.text_settings = crate::report_text::Settings::load(&get)?;
+    if worker.text_settings.is_some() {
+        worker.text_visibility = Some(Arc::new(crate::report_text::visibility_connector(&get)?));
+    }
     while !polis_queue_adapter::jobs::shutdown::requested() {
         let _ = worker.reap();
         match worker.pass() {

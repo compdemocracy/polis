@@ -344,6 +344,49 @@ fn bounded(client: &mut Client) -> Result<(), String> {
         .map_err(bad)
 }
 
+/// Check the whole captured evidence, including comments that may have shaped
+/// topic names or group details without becoming explicit prose citations.
+/// Missing rows and unavailable reads fail closed. This is a short read on the
+/// dedicated report connection, never a lock held across provider work.
+pub fn check_visibility(client: &mut Client, zid: i32, report: &Report) -> Result<(), String> {
+    bounded(client)?;
+    let ids: Vec<i32> = report.comments.iter().map(|c| c.id).collect();
+    let visible: bool = client
+        .query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM unnest($2::integer[]) AS evidence(tid) \
+         WHERE NOT EXISTS (SELECT 1 FROM public.comments c \
+          JOIN public.conversations v ON v.zid=c.zid \
+          WHERE c.zid=$1 AND c.tid=evidence.tid AND c.active AND c.velocity>0 \
+          AND CASE WHEN v.strict_moderation THEN c.mod=1 ELSE c.mod<>-1 END))",
+            &[&zid, &ids],
+        )
+        .map_err(|_| "report_text_visibility_unavailable")?
+        .try_get(0)
+        .map_err(bad)?;
+    if !visible {
+        return Err("report_text_evidence_hidden".into());
+    }
+    Ok(())
+}
+
+/// Reuse the numbers capture's dedicated read-only login and transport.
+/// The queue login intentionally has no permission to read live comments.
+pub fn visibility_connector(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<polis_queue_adapter::jobs::transport::Connector, String> {
+    let dsn = get("POLIS_TOPIC_REPORT_READ_DATABASE_URL")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("POLIS_TOPIC_REPORT_READ_DATABASE_URL is required")?;
+    if get("QUEUE_DATABASE_URL").as_deref() == Some(&dsn) {
+        return Err("report_requires_separate_read_login".into());
+    }
+    worker::connector(&|k| match k {
+        "QUEUE_DATABASE_URL" => Some(dsn.clone()),
+        "POLIS_JOBS_PASSWORD_FILE" => get("POLIS_TOPIC_REPORT_READ_PASSWORD_FILE"),
+        _ => get(k),
+    })
+}
+
 pub fn read_numbers(
     client: &mut Client,
     env: &str,
@@ -435,6 +478,7 @@ fn after_narrative(spec: &mut Value, narrative: &str) {
 /// This application boundary is cooperative, as with numbers admission.
 pub fn admit(
     client: &mut Client,
+    visibility: &mut Client,
     settings: &Settings,
     env: &str,
     source: &str,
@@ -442,6 +486,7 @@ pub fn admit(
     task: &Task,
 ) -> Result<Value, String> {
     let report = read_numbers(client, env, source, zid)?;
+    check_visibility(visibility, zid, &report)?;
     let mut spec = specification(env, source, zid, &report, task)?;
     if let Task::Statement(topic) = task {
         // A statement depends on its completed narrative in the graph, while
@@ -602,5 +647,16 @@ pub fn command(
     let mut client = connector
         .connect_bounded(Instant::now() + LIMIT, Duration::from_secs(2))
         .map_err(bad)?;
-    admit(&mut client, &settings, env, source, zid, task)
+    let mut visibility = visibility_connector(&get)?
+        .connect_bounded(Instant::now() + LIMIT, Duration::from_secs(2))
+        .map_err(bad)?;
+    admit(
+        &mut client,
+        &mut visibility,
+        &settings,
+        env,
+        source,
+        zid,
+        task,
+    )
 }

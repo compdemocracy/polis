@@ -505,6 +505,7 @@ fn published_text_is_served_only_with_its_numbers_and_moderation_still_applies()
     let task = text::Task::Narrative(topic.id.clone());
     let admitted = text::admit(
         &mut db.db.connect(&db.db.writer),
+        &mut db.db.connect(&db.reader),
         &settings,
         ENV,
         &numbers,
@@ -517,6 +518,14 @@ fn published_text_is_served_only_with_its_numbers_and_moderation_still_applies()
         json!({"clauses":[{"text":"Participants discuss this proposal.","citations":[tid]}]});
     let mut worker = db.worker();
     worker.text_settings = Some(settings);
+    worker.text_visibility = Some(Arc::new(
+        text::visibility_connector(&|k| match k {
+            "POLIS_TOPIC_REPORT_READ_DATABASE_URL" => Some(db.db.url(&db.reader)),
+            "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+            _ => None,
+        })
+        .unwrap(),
+    ));
     worker.text_provider = Box::new(Fake(
         json!({"lead":sentence,"paragraphs":[{"title":"Proposal","sentences":[sentence]}]})
             .to_string(),
@@ -547,6 +556,45 @@ fn published_text_is_served_only_with_its_numbers_and_moderation_still_applies()
         "older text never attaches to newest numbers"
     );
     assert!(!narrative(&body(&ask(app.clone(), Some(&sha), None))).is_null());
+    // Hide evidence the prose did not cite: citation-only filtering would
+    // keep the generated words, including titles and uncited paraphrases.
+    let uncited = report.comments.iter().find(|c| c.id != tid).unwrap();
+    for sql in [
+        "UPDATE comments SET mod=-1 WHERE zid=$1 AND tid=$2",
+        "UPDATE comments SET active=false WHERE zid=$1 AND tid=$2",
+        "UPDATE comments SET velocity=0 WHERE zid=$1 AND tid=$2",
+        "UPDATE comments SET velocity=-1 WHERE zid=$1 AND tid=$2",
+        "DELETE FROM comments WHERE zid=$1 AND tid=$2",
+        "WITH changed AS (UPDATE comments SET mod=0 WHERE zid=$1 AND tid=$2) UPDATE conversations SET strict_moderation=true WHERE zid=$1",
+    ] {
+        let before = ask(app.clone(), Some(&sha), None);
+        assert!(!narrative(&body(&before)).is_null());
+        let mut admin = db.db.connect("postgres");
+        admin.execute(sql, &[&map::ZID, &uncited.id]).unwrap();
+        let after = ask(app.clone(), Some(&sha), map::header(&before, "ETag"));
+        let value = body(&after);
+        assert!(narrative(&value).is_null(), "{sql}");
+        assert!(
+            !value
+                .to_string()
+                .contains("Participants discuss this proposal.")
+        );
+        assert_eq!(value["version"], sha);
+        assert_eq!(value["held_back"], 1);
+        assert_ne!(map::header(&before, "ETag"), map::header(&after, "ETag"));
+        let mut restore = admin.transaction().unwrap();
+        restore
+            .batch_execute("SET LOCAL session_replication_role=replica")
+            .unwrap();
+        restore.execute("INSERT INTO comments(zid,tid,uid,pid,txt,mod) VALUES($1,$2,1,0,$3,1) ON CONFLICT (zid,tid) DO UPDATE SET mod=1,active=true,velocity=1", &[&map::ZID, &uncited.id, &uncited.text]).unwrap();
+        restore.commit().unwrap();
+        admin
+            .execute(
+                "UPDATE conversations SET strict_moderation=false WHERE zid=$1",
+                &[&map::ZID],
+            )
+            .unwrap();
+    }
     db.db
         .connect("postgres")
         .execute(

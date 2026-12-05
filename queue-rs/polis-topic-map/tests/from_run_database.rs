@@ -256,6 +256,7 @@ impl Drop for Db {
                 "DROP DATABASE IF EXISTS {} WITH (FORCE); DROP ROLE IF EXISTS {}",
                 self.name, self.login
             ));
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}_visible", self.login));
         }
     }
 }
@@ -3346,6 +3347,53 @@ mod report_numbers_job {
         job::admit(&mut db.executor(), true, spec, &"b".repeat(40)).unwrap()
     }
 
+    impl Db {
+        fn seed_text_visibility(&self, report: &job::contract::Report) {
+            let mut admin = self.admin();
+            admin
+                .batch_execute(&format!(
+                    "CREATE ROLE {}_visible LOGIN; GRANT polis_topic_report_reader TO {}_visible;
+                 INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)",
+                    self.login, self.login,
+                ))
+                .unwrap();
+            // Fixture ids belong to the saved report; the normal insert
+            // trigger allocates new consecutive ids instead.
+            let mut tx = admin.transaction().unwrap();
+            tx.batch_execute("SET LOCAL session_replication_role=replica")
+                .unwrap();
+            for comment in &report.comments {
+                tx.execute(
+                    "INSERT INTO comments(zid,tid,uid,pid,txt,mod) VALUES(1424,$1,1,0,$2,1)",
+                    &[&comment.id, &comment.text],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        fn visibility(&self) -> Client {
+            Client::connect(
+                &url_for(&self.name, &format!("{}_visible", self.login)),
+                NoTls,
+            )
+            .unwrap()
+        }
+        fn text_connector(
+            &self,
+        ) -> std::sync::Arc<polis_queue_adapter::jobs::transport::Connector> {
+            std::sync::Arc::new(
+                polis_topic_map::report_text::visibility_connector(&|k| match k {
+                    "POLIS_TOPIC_REPORT_READ_DATABASE_URL" => {
+                        Some(url_for(&self.name, &format!("{}_visible", self.login)))
+                    }
+                    "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+                    _ => None,
+                })
+                .unwrap(),
+            )
+        }
+    }
+
     fn text_settings(cap: u64) -> polis_topic_map::report_text::Settings {
         use polis_topic_map::report_text as text;
         text::Settings::load(|k| match k {
@@ -3380,7 +3428,7 @@ mod report_numbers_job {
                 let sessions: i64 = self
                     .observer
                     .query_one(
-                        "SELECT count(*) FROM pg_stat_activity WHERE usename=$1",
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename=$1 OR usename=$1 || '_visible'",
                         &[&self.login],
                     )
                     .unwrap()
@@ -3413,6 +3461,7 @@ mod report_numbers_job {
             worker::Pass::Stored { .. }
         ));
         let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
         let topic = report.topics.iter().find(|t| t.chosen.statement).unwrap();
         let task = text::Task::Statement(topic.id.clone());
         let narrative = text::Task::Narrative(topic.id.clone());
@@ -3420,11 +3469,21 @@ mod report_numbers_job {
             + text::reservation(&text::request(&report, &narrative).unwrap());
         let settings = text_settings(reserved);
         assert_eq!(
-            text::admit(&mut db.executor(), &settings, ENV, &numbers, 1424, &task).unwrap()["reason"],
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["reason"],
             "report_text_narrative_required"
         );
         let admitted = text::admit(
             &mut db.executor(),
+            &mut db.visibility(),
             &settings,
             ENV,
             &numbers,
@@ -3444,13 +3503,23 @@ mod report_numbers_job {
                 .to_string();
         let mut worker = super::derived_worker::worker(&db);
         worker.text_settings = Some(text_settings(reserved));
+        worker.text_visibility = Some(db.text_connector());
         worker.text_provider = Box::new(provider);
         assert!(matches!(
             worker.pass().unwrap(),
             worker::Pass::Stored { .. }
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let reply = text::admit(&mut db.executor(), &settings, ENV, &numbers, 1424, &task).unwrap();
+        let reply = text::admit(
+            &mut db.executor(),
+            &mut db.visibility(),
+            &settings,
+            ENV,
+            &numbers,
+            1424,
+            &task,
+        )
+        .unwrap();
         assert_eq!(reply["outcome"], "enqueued", "{reply}");
         assert_eq!(
             reply["derived"]["source"]["job_id"], admitted["job_id"],
@@ -3459,12 +3528,22 @@ mod report_numbers_job {
         assert_eq!(reply["derived"]["numbers_job_id"], numbers);
         let job = reply["job_id"].as_str().unwrap();
         assert_eq!(
-            text::admit(&mut db.executor(), &settings, ENV, &numbers, 1424, &task).unwrap()["job_id"],
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["job_id"],
             job
         );
         assert_eq!(
             text::admit(
                 &mut db.executor(),
+                &mut db.visibility(),
                 &settings,
                 ENV,
                 &numbers,
@@ -3486,6 +3565,7 @@ mod report_numbers_job {
         restarted.reap().unwrap();
         db.admin().execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE job_id=$1::text::uuid", &[&job]).unwrap();
         restarted.text_settings = Some(text_settings(reserved));
+        restarted.text_visibility = Some(db.text_connector());
         restarted.text_provider = Box::new(fake());
         assert!(matches!(
             restarted.pass().unwrap(),
@@ -3499,6 +3579,7 @@ mod report_numbers_job {
         assert_eq!(
             text::admit(
                 &mut db.executor(),
+                &mut db.visibility(),
                 &settings,
                 ENV,
                 &numbers,
@@ -3521,6 +3602,194 @@ mod report_numbers_job {
         );
     }
 
+    const HIDE_EVIDENCE: &[&str] = &[
+        "UPDATE comments SET mod=-1 WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET active=false WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET velocity=0 WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET velocity=-1 WHERE zid=1424 AND tid=$1",
+        "DELETE FROM comments WHERE zid=1424 AND tid=$1",
+        "WITH changed AS (UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1) UPDATE conversations SET strict_moderation=true WHERE zid=1424",
+    ];
+
+    #[test]
+    fn report_text_refuses_hidden_evidence_before_admission_without_reserving_or_calling() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for &sql in HIDE_EVIDENCE {
+            let db = Db::new();
+            let numbers = admit(&db, &admission_spec(&db))["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            super::derived_worker::worker(&db).pass().unwrap();
+            let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+            db.seed_text_visibility(&report);
+            db.admin()
+                .execute(sql, &[&report.groups_offered()[0]])
+                .unwrap();
+            let topic = report.topics.iter().find(|t| t.chosen.statement).unwrap();
+            for task in [
+                text::Task::Groups,
+                text::Task::Narrative(topic.id.clone()),
+                text::Task::Statement(topic.id.clone()),
+            ] {
+                assert_eq!(
+                    text::admit(
+                        &mut db.executor(),
+                        &mut db.visibility(),
+                        &text_settings(50_000_000),
+                        ENV,
+                        &numbers,
+                        1424,
+                        &task
+                    )
+                    .unwrap_err(),
+                    "report_text_evidence_hidden",
+                    "{sql}"
+                );
+            }
+            let reserved: i64 = db.executor().query_one("SELECT count(*) FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1", &[&text::OPERATION]).unwrap().get(0);
+            assert_eq!(reserved, 0);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = super::derived_worker::worker(&db);
+            worker.text_settings = Some(text_settings(50_000_000));
+            worker.text_visibility = Some(db.text_connector());
+            worker.text_provider = Box::new(TextProvider {
+                reply: "{}".into(),
+                calls: calls.clone(),
+                observer: db.admin(),
+                login: db.login.clone(),
+            });
+            assert_eq!(worker.pass().unwrap(), worker::Pass::Idle);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn report_text_rechecks_visibility_after_admission_at_the_provider_boundary() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for &sql in HIDE_EVIDENCE {
+            let db = Db::new();
+            let numbers = admit(&db, &admission_spec(&db))["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            super::derived_worker::worker(&db).pass().unwrap();
+            let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+            db.seed_text_visibility(&report);
+            let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
+            let task = text::Task::Narrative(topic.id.clone());
+            let reply = text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &text_settings(50_000_000),
+                ENV,
+                &numbers,
+                1424,
+                &task,
+            )
+            .unwrap();
+            assert_eq!(reply["outcome"], "enqueued");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = super::derived_worker::worker(&db);
+            worker.text_settings = Some(text_settings(50_000_000));
+            worker.text_visibility = Some(db.text_connector());
+            worker.text_provider = Box::new(TextProvider {
+                reply: "{}".into(),
+                calls: calls.clone(),
+                observer: db.admin(),
+                login: db.login.clone(),
+            });
+            // Change visibility after the worker has rehydrated the snapshot,
+            // so an admission-only or source-read-only guard cannot pass.
+            let tid = topic.comments[0];
+            let mut admin = db.admin();
+            worker.before_calculation = Some(Box::new(move || {
+                admin.execute(sql, &[&tid]).unwrap();
+            }));
+            assert!(
+                matches!(worker.pass().unwrap(), worker::Pass::Failed { code, .. } if code == "report_text_visibility_refused"),
+                "{sql}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn report_text_visibility_read_failure_never_calls_the_provider() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let db = Db::new();
+        let numbers = admit(&db, &admission_spec(&db))["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        super::derived_worker::worker(&db).pass().unwrap();
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        // The normal queue login cannot replace the dedicated reader.
+        assert!(text::check_visibility(&mut db.executor(), 1424, &report).is_err());
+        let task = text::Task::Groups;
+        let settings = text_settings(50_000_000);
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["outcome"],
+            "enqueued"
+        );
+        let mut admin = db.admin();
+        let mut lock = admin.transaction().unwrap();
+        lock.batch_execute("LOCK TABLE comments IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap_err(),
+            "report_text_visibility_unavailable"
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut worker = super::derived_worker::worker(&db);
+        worker.text_settings = Some(settings);
+        worker.text_visibility = Some(db.text_connector());
+        worker.text_provider = Box::new(TextProvider {
+            reply: "{}".into(),
+            calls: calls.clone(),
+            observer: db.admin(),
+            login: db.login.clone(),
+        });
+        assert!(
+            matches!(worker.pass().unwrap(), worker::Pass::Failed { code, .. } if code == "report_text_visibility_refused")
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        lock.rollback().unwrap();
+    }
+
     #[test]
     fn simultaneous_report_text_admissions_cannot_exceed_the_cap() {
         use polis_topic_map::report_text as text;
@@ -3529,6 +3798,7 @@ mod report_numbers_job {
         let numbers = admit(&db, &spec)["job_id"].as_str().unwrap().to_owned();
         super::derived_worker::worker(&db).pass().unwrap();
         let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
         let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
         let tasks = [text::Task::Groups, text::Task::Narrative(topic.id.clone())];
         let cap = tasks
@@ -3541,12 +3811,21 @@ mod report_numbers_job {
             .into_iter()
             .map(|task| {
                 let mut client = db.executor();
+                let mut visibility = db.visibility();
                 let numbers = numbers.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    text::admit(&mut client, &text_settings(cap), ENV, &numbers, 1424, &task)
-                        .unwrap()
+                    text::admit(
+                        &mut client,
+                        &mut visibility,
+                        &text_settings(cap),
+                        ENV,
+                        &numbers,
+                        1424,
+                        &task,
+                    )
+                    .unwrap()
                 })
             })
             .collect();
