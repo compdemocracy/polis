@@ -60,7 +60,10 @@ describe('Blocs preview page', () => {
       cy.get('.strip > span').should('have.length', 4800)
       cy.window().should(win => {
         const doc = win.document
-        expect(doc.documentElement.scrollWidth).to.equal(width)
+        expect(win.innerWidth).to.equal(width)
+        // A non-overlay vertical scrollbar occupies part of the viewport.
+        // The document must fit the remaining width without horizontal overflow.
+        expect(doc.documentElement.scrollWidth).to.equal(doc.documentElement.clientWidth)
         const region = doc.querySelector('.aligned.dense')
         expect(region.scrollWidth).to.be.greaterThan(region.clientWidth)
         for (const mark of doc.querySelectorAll('.strip > span')) {
