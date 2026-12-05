@@ -112,3 +112,16 @@ reads and writes continue; competing DDL and long snapshots may delay or fail a
 build. Successful earlier indexes remain after failure. Inspect any invalid index,
 explicitly drop only that expected interrupted index concurrently, and retry;
 valid indexes are reused. See [the runner contract](migrations.md#concurrent-index-file-header).
+
+## Topic report storage release
+
+The selected release adds 000055 (result family), 000056 (immutable report input
+snapshots and restricted access functions) and 000057 (a NOLOGIN column reader).
+They require the existing queue/input-store schema through 000054. Deploy with
+`polis-migrate deploy`; no manual draft application is needed. The job remains
+off and no login, membership or credential is created. See the
+[lock and reversal table](migrations.md#topic-report-storage) before deployment.
+The deployment login needs role administration when creating the new role.
+An unrelated existing `polis_topic_report_reader` is refused for review.
+Manual downs run in reverse order and preserve stored reports and input bytes;
+a rollback to the previous application may leave all three additive changes.
