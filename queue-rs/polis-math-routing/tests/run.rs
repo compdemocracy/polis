@@ -1585,6 +1585,12 @@ enum Cut {
     CommitAnswer,
     /// The finishing COMMIT never reaches the database.
     Commit,
+    /// The finishing COMMIT reaches the database, and the worker is cut off
+    /// while it is under way.
+    DuringCommit,
+    /// The finishing COMMIT never reaches the database, which does not learn
+    /// that the worker is gone: its session stays open.
+    Stranded,
     /// The NOTIFY never reaches the database.
     Notify,
 }
@@ -1593,9 +1599,11 @@ enum Cut {
 fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) {
     let has = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
     let swallow = Arc::new(AtomicBool::new(false));
+    // The worker is cut off and the database is not to notice.
+    let alone = Arc::new(AtomicBool::new(false));
     let (answered, answer) = mpsc::channel();
     let (mut from, mut to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
-    let quiet = swallow.clone();
+    let (quiet, left_alone) = (swallow.clone(), alone.clone());
     std::thread::spawn(move || {
         let mut buf = vec![0; 1 << 16];
         while let Ok(n) = from.read(&mut buf) {
@@ -1603,7 +1611,9 @@ fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) 
                 let _ = answered.send(());
                 break;
             }
-            if n == 0 || to.write_all(&buf[..n]).is_err() {
+            // What was still on its way to a worker cut off is dropped: closing
+            // the database's side for it would end the session.
+            if n == 0 || (to.write_all(&buf[..n]).is_err() && !left_alone.load(Ordering::SeqCst)) {
                 break;
             }
         }
@@ -1621,10 +1631,20 @@ fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) 
                 _ => finishing && has(bytes, b"COMMIT\0"),
             };
             if here && !done.swap(true, Ordering::SeqCst) {
-                if cut == Cut::CommitAnswer {
-                    swallow.store(true, Ordering::SeqCst);
-                    to.write_all(bytes).unwrap();
-                    answer.recv().unwrap();
+                match cut {
+                    Cut::CommitAnswer => {
+                        swallow.store(true, Ordering::SeqCst);
+                        to.write_all(bytes).unwrap();
+                        answer.recv().unwrap();
+                    }
+                    Cut::DuringCommit => to.write_all(bytes).unwrap(),
+                    Cut::Commit | Cut::Stranded | Cut::Notify => {}
+                }
+                if matches!(cut, Cut::DuringCommit | Cut::Stranded) {
+                    // The other thread still holds the database's side open.
+                    alone.store(true, Ordering::SeqCst);
+                    let _ = from.shutdown(Shutdown::Both);
+                    return;
                 }
                 break;
             }
@@ -1694,6 +1714,228 @@ fn an_uncertain_commit_notifies_only_if_it_happened() {
         }
         assert_eq!(Notice::parse(&listener.next()).unwrap().zid, ZID);
         assert_eq!(listener.newest().0, 1);
+        assert_eq!(counts(&told), (1, 0, 0));
+        listener.nothing_more(&mut db);
+    }
+}
+
+/// Makes every finishing COMMIT wait, under way in the server, for as long as
+/// the session returned holds its lock, and then land or fail.
+fn hold_commits(db: &mut Db, lands: bool) -> Client {
+    db.su
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.held() RETURNS trigger LANGUAGE plpgsql SET lock_timeout='0' AS $$
+             BEGIN
+               PERFORM pg_advisory_xact_lock(1);
+               IF NOT {lands} THEN RAISE EXCEPTION 'a commit that fails'; END IF;
+               RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER held AFTER INSERT ON public.math_job_results
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.held();"
+        ))
+        .unwrap();
+    let mut holder = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+    holder.execute("SELECT pg_advisory_lock(1)", &[]).unwrap();
+    holder
+}
+
+fn let_commits_go(holder: &mut Client) {
+    assert!(
+        holder
+            .query_one("SELECT pg_advisory_unlock(1)", &[])
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+}
+
+/// The job's whole row in the queue, as other sessions see it.
+fn queue_row(su: &mut Client, job: Uuid) -> String {
+    su.query_one(
+        "SELECT q::text FROM polis_queue_jobs q WHERE env=$1 AND job_id=$2",
+        &[&ENV, &job],
+    )
+    .unwrap()
+    .get(0)
+}
+
+/// A lease no renewal is due on while a test of a lost COMMIT runs.
+const LONG_LEASE: [(&str, &str); 2] = [
+    ("POLIS_JOBS_LEASE_SECONDS", "100"),
+    ("POLIS_JOBS_HEARTBEAT_SECONDS", "30"),
+];
+
+/// How the finishing transaction ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ends {
+    Lands,
+    Fails,
+    /// The server ends the session that never received its COMMIT.
+    WithItsSession,
+}
+
+/// The finishing transaction is still open when the worker, connected again,
+/// asks how it went. It ends only once the worker is seen waiting for it, and
+/// half a second more: an answer given before that is a guess.
+fn decided_only_once_it_is_over(ends: Ends) {
+    let mut db = Db::new();
+    let mut listener = Listener::new(&db);
+    let (cut, mut holder) = match ends {
+        Ends::WithItsSession => (Cut::Stranded, None),
+        _ => (
+            Cut::DuringCommit,
+            Some(hold_commits(&mut db, ends == Ends::Lands)),
+        ),
+    };
+    let (dsn, done) = cut_once(&db, cut);
+    let (program, mut w) = db.program_with(
+        &[RuleConfig::StoredWeights1],
+        &[&[("QUEUE_DATABASE_URL", dsn.as_str())], &LONG_LEASE[..]].concat(),
+    );
+    let told = program.notices();
+    db.python(1, &document(1));
+    let mut job = admit_one(&db);
+
+    let over = Arc::new(AtomicBool::new(false));
+    let (ended, url, id) = (over.clone(), url_for(&db.name, "postgres"), job.job_id);
+    let ender = std::thread::spawn(move || {
+        let mut su = Client::connect(&url, NoTls).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        // A session waiting for one that has finished the job.
+        let open: i32 = loop {
+            let found = su
+                .query_opt(
+                    "SELECT b.pid FROM pg_stat_activity w, unnest(pg_blocking_pids(w.pid)) b(pid)
+                     JOIN pg_stat_activity o ON o.pid=b.pid
+                     WHERE w.datname=current_database() AND w.usename=$1 AND o.usename=$1",
+                    &[&LOGIN],
+                )
+                .unwrap();
+            if let Some(row) = found {
+                break row.get(0);
+            }
+            assert!(Instant::now() < until, "nobody waits for the open commit");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let row = queue_row(&mut su, id);
+        std::thread::sleep(Duration::from_millis(500));
+        ended.store(true, Ordering::SeqCst);
+        match &mut holder {
+            Some(holder) => let_commits_go(holder),
+            None => {
+                su.execute("SELECT pg_terminate_backend($1)", &[&open])
+                    .unwrap();
+            }
+        }
+        row
+    });
+    let Pass::Ran { outcome, .. } = w.pass().unwrap() else {
+        panic!("idle")
+    };
+    assert!(done.load(Ordering::SeqCst), "the connection was cut");
+    assert!(
+        over.load(Ordering::SeqCst),
+        "{ends:?}: {outcome:?} said of a commit that was still open"
+    );
+    let row = ender.join().unwrap();
+    if ends == Ends::Lands {
+        assert_eq!(outcome, Outcome::Succeeded);
+        assert_eq!(db.job_state(job.job_id), "succeeded");
+    } else {
+        assert_eq!(outcome, Outcome::Fenced, "{ends:?}");
+        assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+        // Asking renewed no lease and changed nothing else of the job.
+        assert_eq!(queue_row(&mut db.su, job.job_id), row);
+        assert_eq!(counts(&told), (0, 0, 0));
+        listener.nothing_more(&mut db);
+        db.su
+            .batch_execute("DROP FUNCTION IF EXISTS public.held() CASCADE")
+            .unwrap();
+        expire(&mut db.su, job.job_id);
+        job = admit_one(&db);
+        assert!(job.after_a_lost_job);
+        assert_eq!(run_queued(&mut w), [job.job_id]);
+    }
+    assert_eq!(Notice::parse(&listener.next()).unwrap().zid, ZID);
+    assert_eq!(listener.newest().0, 1);
+    assert_eq!(counts(&told), (1, 0, 0));
+    listener.nothing_more(&mut db);
+}
+
+#[test]
+fn an_unanswered_commit_that_lands_late_is_a_success() {
+    decided_only_once_it_is_over(Ends::Lands);
+}
+
+#[test]
+fn an_unanswered_commit_that_fails_late_is_a_loss() {
+    decided_only_once_it_is_over(Ends::Fails);
+}
+
+#[test]
+fn an_unanswered_commit_whose_session_the_server_ends_is_a_loss() {
+    decided_only_once_it_is_over(Ends::WithItsSession);
+}
+
+/// A commit that outlasts the wait for it is neither a success nor a loss: the
+/// worker says so, sends nothing and goes on, and what is stored decides.
+#[test]
+fn a_commit_that_outlasts_the_wait_is_uncertain_and_sends_nothing() {
+    for lands in [true, false] {
+        let mut db = Db::new();
+        let mut listener = Listener::new(&db);
+        let mut holder = hold_commits(&mut db, lands);
+        let (dsn, done) = cut_once(&db, Cut::DuringCommit);
+        let (program, mut w) = db.program_with(
+            &[RuleConfig::StoredWeights1],
+            &[&[("QUEUE_DATABASE_URL", dsn.as_str())], &LONG_LEASE[..]].concat(),
+        );
+        let wait = Duration::from_secs(1);
+        w.settle_within(wait);
+        let told = program.notices();
+        db.python(1, &document(1));
+        let job = admit_one(&db);
+        let started = Instant::now();
+        let Pass::Ran { outcome, .. } = w.pass().unwrap() else {
+            panic!("idle")
+        };
+        assert!(done.load(Ordering::SeqCst), "the connection was cut");
+        assert_eq!(outcome, Outcome::Uncertain);
+        assert!(started.elapsed() >= wait);
+        assert_eq!(db.job_state(job.job_id), "running");
+        // The job is still this attempt's: nobody else is given it.
+        assert_eq!(w.pass().unwrap(), Pass::Idle);
+
+        let_commits_go(&mut holder);
+        let until = Instant::now() + Duration::from_secs(20);
+        while db.count(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname=current_database() AND query='COMMIT' AND state='active'",
+        ) > 0
+        {
+            assert!(Instant::now() < until, "the commit never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        db.su
+            .batch_execute("DROP FUNCTION public.held() CASCADE")
+            .unwrap();
+        assert_eq!(counts(&told), (0, 0, 0));
+        listener.nothing_more(&mut db);
+        let next = if lands {
+            assert_eq!(db.job_state(job.job_id), "succeeded");
+            db.python(2, &document(2));
+            let next = admit_one(&db);
+            assert_eq!(next.previous_job_id, Some(job.job_id));
+            next
+        } else {
+            assert_eq!(db.job_state(job.job_id), "running");
+            assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+            expire(&mut db.su, job.job_id);
+            let next = admit_one(&db);
+            assert!(next.after_a_lost_job);
+            next
+        };
+        assert_eq!(run_queued(&mut w), [next.job_id]);
+        listener.next();
         assert_eq!(counts(&told), (1, 0, 0));
         listener.nothing_more(&mut db);
     }
