@@ -1,0 +1,27 @@
+name: Topic report page
+permissions:
+  contents: read
+on:
+  pull_request:
+    paths:
+      - 'client-topic-report/**'
+      - 'queue-rs/polis-contracts/tests/fixtures/topic-report/**'
+      - 'client-report/src/util/clientErrorReporter.js'
+      - 'scripts/client-error-prelude.cjs'
+      - 'ci/local/**'
+      - 'Makefile'
+      - '.github/workflows/client-topic-report.yml'
+  push:
+    branches: [edge]
+concurrency:
+  group: client-topic-report-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+      - run: make check-client-topic-report
