@@ -21,271 +21,14 @@ use crate::latest::{CountPolicy, LatestCountFrame};
 use crate::registry::ParamSet;
 use crate::types::{
     CommentId, Counts, Explanation, Extremity, ExtremityFrame, Factor, FactorName,
-    HistoricalCountFrame, ParamError, Refusal, SourceId, Weight,
+    HistoricalCountFrame, Refusal, SourceId, Weight,
+};
+use polis_routing_draw::CorrectedProvenance;
+pub(crate) use polis_routing_draw::params::within;
+pub use polis_routing_draw::params::{
+    BaseCounts, ConsensusForm, GicParams, MetaPolicy, SymmetricGicParams, SymmetricParams,
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-pub(crate) fn within(
-    name: &'static str,
-    value: f64,
-    lo: f64,
-    hi: f64,
-    allowed: &'static str,
-) -> Result<(), ParamError> {
-    if value.is_finite() && value >= lo && value <= hi {
-        Ok(())
-    } else {
-        Err(ParamError {
-            name,
-            value: format!("{value:?}"),
-            allowed,
-        })
-    }
-}
-
-/// What a corrected rule does with a meta comment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetaPolicy {
-    /// A scored meta comment weighs `meta_inner ^ exponent` (49 at the
-    /// defaults), outside every other factor: today's behaviour.
-    Fixed,
-    /// A meta comment is scored like any other comment.
-    Ordinary,
-    /// A meta comment gets no weight and is listed as excluded; a draw must
-    /// not be given it as a candidate.
-    Exclude,
-}
-
-impl MetaPolicy {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Fixed => "fixed",
-            Self::Ordinary => "ordinary",
-            Self::Exclude => "exclude",
-        }
-    }
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Fixed, Self::Ordinary, Self::Exclude]
-            .into_iter()
-            .find(|m| m.name() == name)
-    }
-}
-
-/// The parameters of `symmetric/1`: those of `historical/1`, with one
-/// `side_prior` in place of the agree and pass priors, and the meta policy.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SymmetricParams {
-    side_prior: f64,
-    seen_prior: f64,
-    extremity_offset: f64,
-    novelty_amplitude: f64,
-    novelty_halving_votes: f64,
-    exponent: u8,
-    meta_inner: f64,
-    meta_policy: MetaPolicy,
-}
-
-impl Default for SymmetricParams {
-    fn default() -> Self {
-        Self {
-            side_prior: 1.0,
-            seen_prior: 2.0,
-            extremity_offset: 1.0,
-            novelty_amplitude: 8.0,
-            novelty_halving_votes: 5.0,
-            exponent: 2,
-            meta_inner: 7.0,
-            meta_policy: MetaPolicy::Fixed,
-        }
-    }
-}
-
-impl SymmetricParams {
-    /// Validates every range and the coupled one, `side_prior <= seen_prior`,
-    /// on which the side share is in (0, 1].
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        side_prior: f64,
-        seen_prior: f64,
-        extremity_offset: f64,
-        novelty_amplitude: f64,
-        novelty_halving_votes: f64,
-        exponent: u8,
-        meta_inner: f64,
-        meta_policy: MetaPolicy,
-    ) -> Result<Self, ParamError> {
-        const SIDE: &str = "[1e-3, 1000], and seen_prior - side_prior >= 0";
-        within("side_prior", side_prior, 1e-3, 1000.0, SIDE)?;
-        within("seen_prior", seen_prior, 1e-3, 1000.0, "[1e-3, 1000]")?;
-        within(
-            "extremity_offset",
-            extremity_offset,
-            1e-3,
-            100.0,
-            "[1e-3, 100]",
-        )?;
-        within(
-            "novelty_amplitude",
-            novelty_amplitude,
-            0.0,
-            1000.0,
-            "[0, 1000]",
-        )?;
-        within(
-            "novelty_halving_votes",
-            novelty_halving_votes,
-            1e-3,
-            1e6,
-            "[1e-3, 1e6]",
-        )?;
-        within("meta_inner", meta_inner, 1e-3, 1e6, "[1e-3, 1e6]")?;
-        if !(1..=4).contains(&exponent) {
-            return Err(ParamError {
-                name: "exponent",
-                value: exponent.to_string(),
-                allowed: "an integer from 1 to 4",
-            });
-        }
-        if seen_prior - side_prior < 0.0 {
-            return Err(ParamError {
-                name: "side_prior",
-                value: format!("{side_prior:?}"),
-                allowed: SIDE,
-            });
-        }
-        Ok(Self {
-            side_prior,
-            seen_prior,
-            extremity_offset,
-            // One representation of zero, as in `historical/1`.
-            novelty_amplitude: if novelty_amplitude == 0.0 {
-                0.0
-            } else {
-                novelty_amplitude
-            },
-            novelty_halving_votes,
-            exponent,
-            meta_inner,
-            meta_policy,
-        })
-    }
-
-    pub fn side_prior(&self) -> f64 {
-        self.side_prior
-    }
-    pub fn seen_prior(&self) -> f64 {
-        self.seen_prior
-    }
-    pub fn extremity_offset(&self) -> f64 {
-        self.extremity_offset
-    }
-    pub fn novelty_amplitude(&self) -> f64 {
-        self.novelty_amplitude
-    }
-    pub fn novelty_halving_votes(&self) -> f64 {
-        self.novelty_halving_votes
-    }
-    pub fn exponent(&self) -> u8 {
-        self.exponent
-    }
-    pub fn meta_inner(&self) -> f64 {
-        self.meta_inner
-    }
-    pub fn meta_policy(&self) -> MetaPolicy {
-        self.meta_policy
-    }
-
-    /// `(R * R * (E + offset) * novelty) ^ exponent`, with
-    /// `R = (A + D + side_prior) / (S + seen_prior)`, in that order.
-    fn ordinary(&self, counts: Counts, extremity: Extremity, outer: Vec<Factor>) -> Explanation {
-        // Exact: a seen count is at most 3 x (2^32 - 1), far below 2^53, and
-        // so is agreed + disagreed.
-        let seen = counts.seen() as f64;
-        let sides = f64::from(counts.agreed()) + f64::from(counts.disagreed());
-        let r = (sides + self.side_prior) / (seen + self.seen_prior);
-        let boost = extremity.get() + self.extremity_offset;
-        let novelty = 1.0 + self.novelty_amplitude * 2f64.powf(-seen / self.novelty_halving_votes);
-        Explanation::new(
-            vec![
-                Factor::new(FactorName::SideShare, r),
-                Factor::new(FactorName::SideShare, r),
-                Factor::new(FactorName::ExtremityBoost, boost),
-                Factor::new(FactorName::Novelty, novelty),
-            ],
-            self.exponent,
-            outer,
-        )
-    }
-
-    fn meta(&self) -> Explanation {
-        Explanation::new(
-            vec![Factor::new(FactorName::Meta, self.meta_inner)],
-            self.exponent,
-            vec![],
-        )
-    }
-}
-
-/// Which form of the group-informed consensus factor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsensusForm {
-    /// `gic-mean/1`: the report's form.
-    GicMean1,
-    /// `gic-geomean/1`: the geometric mean, passes included.
-    GicGeomean1,
-}
-
-impl ConsensusForm {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::GicMean1 => "gic-mean/1",
-            Self::GicGeomean1 => "gic-geomean/1",
-        }
-    }
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::GicMean1, Self::GicGeomean1]
-            .into_iter()
-            .find(|f| f.name() == name)
-    }
-}
-
-/// The parameters of the group-informed consensus factor (both forms).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GicParams {
-    offset: f64,
-    min_groups: u8,
-}
-
-impl Default for GicParams {
-    fn default() -> Self {
-        Self {
-            offset: 0.5,
-            min_groups: 2,
-        }
-    }
-}
-
-impl GicParams {
-    /// `gic_offset` in [1e-3, 100] (the factor is then always positive) and
-    /// `gic_min_groups` an integer from 1 to 64.
-    pub fn new(offset: f64, min_groups: u8) -> Result<Self, ParamError> {
-        within("gic_offset", offset, 1e-3, 100.0, "[1e-3, 100]")?;
-        if !(1..=64).contains(&min_groups) {
-            return Err(ParamError {
-                name: "gic_min_groups",
-                value: min_groups.to_string(),
-                allowed: "an integer from 1 to 64",
-            });
-        }
-        Ok(Self { offset, min_groups })
-    }
-    pub fn offset(&self) -> f64 {
-        self.offset
-    }
-    pub fn min_groups(&self) -> u8 {
-        self.min_groups
-    }
-}
 
 /// The factor for one comment: G (absent when too few groups exist for it to
 /// apply) and the multiplier, `gic_offset + G`, or exactly 1 when it does
@@ -320,7 +63,7 @@ pub fn consensus(
     groups: &CurrentGroupFrame,
     comment: CommentId,
 ) -> Consensus {
-    if groups.group_count() < usize::from(params.min_groups) {
+    if groups.group_count() < usize::from(params.min_groups()) {
         return Consensus {
             g: None,
             factor: 1.0,
@@ -359,69 +102,7 @@ pub fn consensus(
     };
     Consensus {
         g: Some(g),
-        factor: params.offset + g,
-    }
-}
-
-/// The parameters of `symmetric-gic/1`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SymmetricGicParams {
-    base: SymmetricParams,
-    form: ConsensusForm,
-    gic: GicParams,
-}
-
-impl Default for SymmetricGicParams {
-    fn default() -> Self {
-        Self {
-            base: SymmetricParams::default(),
-            form: ConsensusForm::GicGeomean1,
-            gic: GicParams::default(),
-        }
-    }
-}
-
-impl SymmetricGicParams {
-    pub fn new(base: SymmetricParams, form: ConsensusForm, gic: GicParams) -> Self {
-        Self { base, form, gic }
-    }
-    pub fn base(&self) -> &SymmetricParams {
-        &self.base
-    }
-    pub fn form(&self) -> ConsensusForm {
-        self.form
-    }
-    pub fn gic(&self) -> &GicParams {
-        &self.gic
-    }
-}
-
-/// Which counts a corrected rule's base count term read, and their source.
-/// Set only by the function that computed the weights: a `/1` rule (and
-/// `historical/1`) writes `Previous`, a `/2` rule writes `Latest`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BaseCounts {
-    /// Summed over the opinion groups of the update before the one read
-    /// (`base-counts:lag-1`).
-    Previous(SourceId),
-    /// Summed over the opinion groups of the update read
-    /// (`base-counts:lag-0`); its source is the group frame's.
-    Latest(SourceId),
-}
-
-impl BaseCounts {
-    /// The policy these counts were read under.
-    pub fn policy(&self) -> CountPolicy {
-        match self {
-            Self::Previous(_) => CountPolicy::Lag1,
-            Self::Latest(_) => CountPolicy::Lag0,
-        }
-    }
-    /// The source of the counts, whichever update they came from.
-    pub fn source(&self) -> &SourceId {
-        match self {
-            Self::Previous(s) | Self::Latest(s) => s,
-        }
+        factor: params.offset() + g,
     }
 }
 
@@ -613,7 +294,7 @@ fn weigh(
 ) -> Result<Weighed, Refusal> {
     let mut scored = BTreeMap::new();
     let mut unscored = BTreeSet::new();
-    let excluded: BTreeSet<_> = if base.meta_policy == MetaPolicy::Exclude {
+    let excluded: BTreeSet<_> = if base.meta_policy() == MetaPolicy::Exclude {
         meta.ids().collect()
     } else {
         BTreeSet::new()
@@ -627,7 +308,7 @@ fn weigh(
             unscored.insert(id);
             continue;
         };
-        let explanation = match (meta.contains(id), base.meta_policy) {
+        let explanation = match (meta.contains(id), base.meta_policy()) {
             (true, MetaPolicy::Fixed) => base.meta(),
             (true, MetaPolicy::Exclude) => {
                 continue;
@@ -682,8 +363,8 @@ pub fn symmetric_gic_1(
     groups: &CurrentGroupFrame,
     meta: &MetaComments,
 ) -> Result<CorrectedWeights, Refusal> {
-    let (scored, unscored, excluded) = weigh(&params.base, counts, extremity, meta, |id| {
-        let c = consensus(params.form, &params.gic, groups, id);
+    let (scored, unscored, excluded) = weigh(params.base(), counts, extremity, meta, |id| {
+        let c = consensus(params.form(), params.gic(), groups, id);
         vec![Factor::new(FactorName::GroupConsensus, c.factor)]
     })?;
     Ok(CorrectedWeights {
@@ -766,8 +447,8 @@ pub fn symmetric_gic_2(
     meta: &MetaComments,
 ) -> Result<CorrectedWeights, Refusal> {
     let counts = latest_counts(groups, extremity)?;
-    let (scored, unscored, excluded) = weigh(&params.base, &counts, extremity, meta, |id| {
-        let c = consensus(params.form, &params.gic, groups, id);
+    let (scored, unscored, excluded) = weigh(params.base(), &counts, extremity, meta, |id| {
+        let c = consensus(params.form(), params.gic(), groups, id);
         vec![Factor::new(FactorName::GroupConsensus, c.factor)]
     })?;
     Ok(CorrectedWeights {
@@ -781,4 +462,58 @@ pub fn symmetric_gic_2(
         terms: vec![],
         term_source: None,
     })
+}
+
+/// The explanation of a scored comment under a symmetric rule's parameters.
+trait SymmetricExplain {
+    fn ordinary(&self, counts: Counts, extremity: Extremity, outer: Vec<Factor>) -> Explanation;
+    fn meta(&self) -> Explanation;
+}
+
+impl SymmetricExplain for SymmetricParams {
+    /// `(R * R * (E + offset) * novelty) ^ exponent`, with
+    /// `R = (A + D + side_prior) / (S + seen_prior)`, in that order.
+    fn ordinary(&self, counts: Counts, extremity: Extremity, outer: Vec<Factor>) -> Explanation {
+        // Exact: a seen count is at most 3 x (2^32 - 1), far below 2^53, and
+        // so is agreed + disagreed.
+        let seen = counts.seen() as f64;
+        let sides = f64::from(counts.agreed()) + f64::from(counts.disagreed());
+        let r = (sides + self.side_prior()) / (seen + self.seen_prior());
+        let boost = extremity.get() + self.extremity_offset();
+        let novelty =
+            1.0 + self.novelty_amplitude() * 2f64.powf(-seen / self.novelty_halving_votes());
+        Explanation::new(
+            vec![
+                Factor::new(FactorName::SideShare, r),
+                Factor::new(FactorName::SideShare, r),
+                Factor::new(FactorName::ExtremityBoost, boost),
+                Factor::new(FactorName::Novelty, novelty),
+            ],
+            self.exponent(),
+            outer,
+        )
+    }
+
+    fn meta(&self) -> Explanation {
+        Explanation::new(
+            vec![Factor::new(FactorName::Meta, self.meta_inner())],
+            self.exponent(),
+            vec![],
+        )
+    }
+}
+
+impl CorrectedWeights {
+    /// What computed these weights: the rule with its complete parameter set
+    /// and the source of every frame it read, as a receipt names it.
+    pub fn provenance(&self) -> CorrectedProvenance {
+        CorrectedProvenance::from_parts(
+            *self.params(),
+            self.base_counts().clone(),
+            self.current_extremity().clone(),
+            self.current_groups().cloned(),
+            self.terms().to_vec(),
+            self.term_source().cloned(),
+        )
+    }
 }

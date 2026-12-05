@@ -1,7 +1,7 @@
 [workspace]
 # The root package (the polis-queue/1 adapter and the polis-jobs daemon) and the
 # polis-api route server share one lockfile, one toolchain and one CI job.
-members = [".", "polis-api", "polis-migrate", "polis-auth", "polis-topic-map", "polis-topic-names", "polis-routing-equation", "polis-routing-plan", "polis-pca-kmeans"]
+members = [".", "polis-api", "polis-migrate", "polis-auth", "polis-topic-map", "polis-topic-names", "polis-routing-draw", "polis-routing-equation", "polis-routing-plan", "polis-pca-kmeans", "polis-math-routing"]
 exclude = ["vendor/postgres"]
 resolver = "3"
 
@@ -26,13 +26,17 @@ anyhow = "1"
 bytes = "1"
 libc = "0.2"
 native-tls = "=0.2.14"
+# The math jobs' votes reader decodes into the fold's input type (src/math).
+polis-pca-kmeans = { path = "polis-pca-kmeans" }
 postgres = { version = "0.19", features = ["with-serde_json-1", "with-uuid-1"] }
 # The embeddings writer binds a two-dimensional real[] matrix, which the
 # postgres crate's Vec<Vec<f32>> cannot express; this gives array_to_sql.
 postgres-protocol = "0.6"
 postgres-native-tls = "=0.5.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: the math capture's digests are over floats as parsed, so
+# the parse must be exact, not left to feature unification with another crate.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 

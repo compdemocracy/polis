@@ -695,7 +695,9 @@ fn admit(
                 Turned::FirstContact { .. } => (-1, 0, Some(NewPerson::Anonymous)),
                 Turned::Answer(status, code) => return Ok(Err(Turn::Answer(status, code))),
                 Turned::Back(reason) => return Ok(Err(Turn::Back(reason, Some(zid)))),
-                Turned::Rejoin { .. } => return Ok(Err(Turn::Back("no_token", Some(zid)))),
+                Turned::Rejoin { .. } | Turned::RowGone { .. } => {
+                    return Ok(Err(Turn::Back("no_token", Some(zid))));
+                }
             }
         }
         Caller::Member(identity) => {
@@ -792,7 +794,9 @@ fn rejoin(
     Ok(match post_votes::rejoin_turn(c, zid, identity, admins)? {
         Turned::Rejoin { .. } => Some(Ok(())),
         Turned::Answer(status, code) => Some(Err(Turn::Answer(status, code))),
-        Turned::Back("not_a_participant") | Turned::FirstContact { .. } => None,
+        Turned::Back("not_a_participant")
+        | Turned::FirstContact { .. }
+        | Turned::RowGone { .. } => None,
         Turned::Back(reason) => Some(Err(Turn::Back(reason, Some(zid)))),
     })
 }

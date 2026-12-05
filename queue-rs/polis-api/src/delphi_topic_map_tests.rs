@@ -739,7 +739,7 @@ pub(crate) mod database_tests;
 
 #[cfg(feature = "db-tests")]
 #[path = "delphi_topic_map_migrated_database_tests.rs"]
-mod migrated_database_tests;
+pub(crate) mod migrated_database_tests;
 
 /// A map of two levels and five comments (ids 10 to 14): at the finer level
 /// topics 0_0 {10, 11}, 0_1 {12, 13} and 0_2 {14}; at the coarser 1_0 {10, 11,

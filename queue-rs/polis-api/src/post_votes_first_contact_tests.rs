@@ -731,10 +731,9 @@ fn pid_of(stage: &Stage, zid: i32, uid: i32) -> Option<i32> {
         .map(|row| row.get(0))
 }
 
-/// Colin's ruling of 2026-12-01, "New row and token (Recommended)": a valid
-/// participant token whose row is gone gets a new participant for its user
-/// and a new token, as Node's comment route does, and never votes under the
-/// number it carries, which here is another person's.
+/// A valid participant token whose row is gone gets a new participant for its
+/// user and a new token, and never votes under the number it carries, which
+/// here is another person's.
 #[test]
 fn a_member_whose_row_is_gone_gets_a_new_row_and_a_new_token() {
     let stage = stage_with_rows_gone("first_contact_rejoin");
@@ -790,7 +789,7 @@ fn a_member_whose_row_is_gone_gets_a_new_row_and_a_new_token() {
     );
 }
 
-/// Where the ruling does not reach, a member token with no row of its own
+/// Where the rule does not reach, a member token with no row of its own
 /// stays handed back with nothing written; into a closed conversation it is
 /// refused first, with nothing written and no token.
 #[test]
@@ -798,7 +797,7 @@ fn a_member_token_without_its_row_is_otherwise_handed_back_or_refused_first() {
     let stage = stage_with_rows_gone("first_contact_rejoin_not");
     let rt = runtime();
     let before = rows(&stage);
-    // The first-contact switch off: handed back, as before the ruling.
+    // The first-contact switch off: handed back, as before the rule.
     let off = app(&stage, &rt, false);
     assert_eq!(
         vote(
@@ -859,8 +858,111 @@ fn a_member_token_without_its_row_is_otherwise_handed_back_or_refused_first() {
     assert_eq!(rows(&stage), before);
 }
 
-/// Colin's ruling of 2026-12-01, "Refuse first, write nothing (Recommended)":
-/// a token issued for another conversation, anonymous or a signed-in
+/// The rule reaches a conversation that requires external ids, and one that
+/// keeps an allow-list: those rules stop a new user, and a member whose row is
+/// gone is a known one. An anonymous member and a signed-in member each get a
+/// new number and a new token; nothing goes under the old number.
+#[test]
+fn a_member_whose_row_is_gone_gets_a_new_row_where_external_ids_or_an_allow_list_are_required() {
+    for (label, rule) in [
+        ("first_contact_rejoin_xid_required", "xid_required=true"),
+        ("first_contact_rejoin_allow_list", "use_xid_whitelist=true"),
+    ] {
+        let stage = stage_with_rows_gone(label);
+        stage
+            .db
+            .connect()
+            .batch_execute(&format!("UPDATE conversations SET {rule} WHERE zid=1"))
+            .unwrap();
+        let rt = runtime();
+        let app = app(&stage, &rt, true);
+        let before = rows(&stage);
+        let (status, body) = vote(
+            &rt,
+            &app,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1)),
+        );
+        assert_eq!(status, 200, "{rule}: {body}");
+        assert_eq!(
+            rows(&stage),
+            vec![before[0], before[1] + 1, before[2] + 1, before[3] + 1],
+            "{rule}"
+        );
+        assert_eq!(pid_of(&stage, 1, 3), Some(2), "{rule}");
+        assert_eq!(stored_votes(&stage, 2, 7), vec![agree()], "{rule}");
+        assert!(
+            stored_votes(&stage, 1, 7).is_empty(),
+            "{rule}: nothing under uid 5's number"
+        );
+        assert_eq!(
+            claims(&stage, reply_token(&body)),
+            (participant::Kind::Anonymous, 3, 2, None),
+            "{rule}"
+        );
+        let after = rows(&stage);
+        let signed = token_for(
+            &stage,
+            polis_auth::participant_mint::Identity::standard_user(Uid(2), "auth0|fixture").unwrap(),
+            "2plain",
+            0,
+        );
+        let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&signed));
+        assert_eq!(status, 200, "{rule}: {body}");
+        assert_eq!(
+            rows(&stage),
+            vec![after[0], after[1] + 1, after[2] + 1, after[3] + 1],
+            "{rule}"
+        );
+        assert_eq!(pid_of(&stage, 1, 2), Some(3), "{rule}");
+        assert_eq!(stored_votes(&stage, 3, 7), vec![agree()], "{rule}");
+        assert!(stored_votes(&stage, 0, 7).is_empty(), "{rule}");
+        assert_eq!(
+            claims(&stage, reply_token(&body)),
+            (
+                participant::Kind::StandardUser,
+                2,
+                3,
+                Some("auth0|fixture".into())
+            ),
+            "{rule}"
+        );
+    }
+}
+
+/// A member token whose row is gone is identity work: the rejoin's reads take
+/// the identity pool. The members' admission pool lends only the admission
+/// that found the row missing and, after the commit, the next comment, as
+/// for a first contact.
+#[test]
+fn a_rejoins_reads_take_the_identity_pool_not_a_members_slot() {
+    let stage = stage_with_rows_gone("first_contact_rejoin_pools");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let writer = app.post_votes.as_ref().unwrap();
+    let identity = || writer.identity_reads.as_ref().unwrap().evidence.snapshot();
+    let reads = || writer.reads.evidence.snapshot();
+    let (identity_before, reads_before) = (identity(), reads());
+    let (status, body) = vote(
+        &rt,
+        &app,
+        ballot("2plain"),
+        Some(&member_token(&stage, 3, 1)),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        identity()[0],
+        identity_before[0] + 1,
+        "the rejoin's reads, on the identity pool"
+    );
+    assert_eq!(
+        reads()[0],
+        reads_before[0] + 2,
+        "the members' pool: the admission and the next comment only"
+    );
+}
+
+/// A token issued for another conversation, anonymous or a signed-in
 /// account's, on a first contact into a closed conversation gets Node's 403
 /// with nothing written and no token, as a first vote with no token does.
 #[test]
@@ -1792,11 +1894,14 @@ fn a_second_first_voter_waits_on_the_participant_number_lock_at_most_its_bound()
         .unwrap();
     let rt = runtime();
     let app = app(&stage, &rt, true);
+    // The test's own work, done before the clock starts: signing loads the
+    // private key and checks its primes, which can take longer than the vote.
+    let member = member_token(&stage, 2, 0);
     let member_vote = |tid: u64| {
         let body =
             json!({"conversation_id": "2plain", "tid": tid, "vote": crate::votes::WIRE_AGREE});
         let started = std::time::Instant::now();
-        let (status, reply) = vote(&rt, &app, body, Some(&member_token(&stage, 2, 0)));
+        let (status, reply) = vote(&rt, &app, body, Some(&member));
         (status, reply, started.elapsed())
     };
     // The member's pools are opened before the measurement.

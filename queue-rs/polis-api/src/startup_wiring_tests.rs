@@ -21,6 +21,7 @@ const SWITCHES: &[&str] = &[
     "POLIS_API_DATABASE_READS",
     "POLIS_API_DELPHI_ENTITLEMENT_WRITES",
     "POLIS_API_DELPHI_LOGS_READS",
+    "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES",
     "POLIS_API_DELPHI_READS",
     "POLIS_API_DELPHI_REPORTS_READS",
     "POLIS_API_DELPHI_RESULT_READS",
@@ -93,6 +94,7 @@ const DATABASES: &[&str] = &[
     "POLIS_API_DELPHI_ENTITLEMENT_DATABASE_URL",
     "POLIS_API_DELPHI_LOGS_AUTH_DATABASE_URL",
     "POLIS_API_DELPHI_LOGS_DATABASE_URL",
+    "POLIS_API_DELPHI_NARRATIVE_AUTH_DATABASE_URL",
     "POLIS_API_DELPHI_NARRATIVES_DATABASE_URL",
     "POLIS_API_DELPHI_REPORTS_DATABASE_URL",
     "POLIS_API_DELPHI_RESULT_AUTH_DATABASE_URL",
@@ -202,6 +204,54 @@ fn configured_pools_keep_next_statement_separate() {
             schema = fixture.schema
         ))
         .unwrap();
+    // The narrative key routes refuse to start unless their login acts as
+    // their role (migration 000052). The role is cluster-wide: it is created
+    // here when no migrated test has made it yet, under the lock those tests
+    // hold while they apply the release's migrations, and the routes' login
+    // takes it as its session role.
+    let _roles = crate::delphi_topic_map::tests::migrated_database_tests::exclusive();
+    fixture
+        .db
+        .batch_execute(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='polis_narrative_api') \
+             THEN CREATE ROLE polis_narrative_api NOLOGIN; END IF; END $$",
+        )
+        .unwrap();
+    // The role is set as the connection starts, by a role option in the
+    // routes' URL. The Postgres client decodes a query value by percent
+    // decoding only, never `+` as a space, so the two options are joined by
+    // %20: form encoding's `+` would reach the server inside the search path
+    // and the role would never be set.
+    let narrative_options = format!(
+        "-csearch_path={} -crole={}",
+        fixture.schema,
+        crate::delphi_narrative_keys::ROLE
+    );
+    let encoded = url::form_urlencoded::byte_serialize(narrative_options.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let mut narrative_url = url::Url::parse(&database).unwrap();
+    let query = match narrative_url.query().filter(|q| !q.is_empty()) {
+        Some(q) => format!("{q}&options={encoded}"),
+        None => format!("options={encoded}"),
+    };
+    narrative_url.set_query(Some(&query));
+    // What the startup check reads is what this URL gives.
+    let session = Client::connect(narrative_url.as_str(), NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT current_user::text, current_setting('search_path')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (session.get::<_, String>(0), session.get::<_, String>(1)),
+        (
+            crate::delphi_narrative_keys::ROLE.to_owned(),
+            fixture.schema.clone()
+        ),
+        "the routes' URL must give its login the role and the fixture's schema"
+    );
     let mut url = url::Url::parse(&database).unwrap();
     url.query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={}", fixture.schema));
@@ -250,6 +300,10 @@ fn configured_pools_keep_next_statement_separate() {
             ("AUTH_AUDIENCE", "test"),
             ("DELPHI_RESULT_BACKEND", "postgres"),
             ("DELPHI_RESULT_ENV", "test"),
+            (
+                crate::delphi_narrative_keys::SEALING_KEYS,
+                "generated-sealing-key",
+            ),
             ("STATIC_FILES_HOST", "127.0.0.1"),
             ("STATIC_FILES_PORT", "9"),
             ("ADMIN_UIDS", "[]"),
@@ -263,6 +317,10 @@ fn configured_pools_keep_next_statement_separate() {
     for database in DATABASES {
         command.env(database, url.as_str());
     }
+    command.env(
+        crate::delphi_narrative_keys::DATABASE_URL,
+        narrative_url.as_str(),
+    );
     let output = command.output().unwrap();
     drop(fixture);
     assert!(

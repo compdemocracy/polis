@@ -1485,7 +1485,7 @@ dependencies = [
  "polis-auth",
  "polis-migrate",
  "polis-queue-adapter",
- "polis-routing-plan",
+ "polis-routing-draw",
  "polis-topic-map",
  "postgres",
  "rand",
@@ -1519,6 +1519,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-math-routing"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "polis-migrate",
+ "polis-pca-kmeans",
+ "polis-queue-adapter",
+ "polis-routing-draw",
+ "polis-routing-plan",
+ "postgres",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
 name = "polis-migrate"
 version = "0.1.0"
 dependencies = [
@@ -1546,6 +1564,7 @@ dependencies = [
  "libc",
  "native-tls",
  "polis-migrate",
+ "polis-pca-kmeans",
  "postgres",
  "postgres-native-tls",
  "postgres-protocol",
@@ -1556,9 +1575,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-routing-draw"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "polis-routing-equation"
 version = "0.1.0"
 dependencies = [
+ "polis-routing-draw",
  "serde",
  "serde_json",
 ]
@@ -1567,6 +1596,7 @@ dependencies = [
 name = "polis-routing-plan"
 version = "0.1.0"
 dependencies = [
+ "polis-routing-draw",
  "polis-routing-equation",
  "serde",
  "serde_json",

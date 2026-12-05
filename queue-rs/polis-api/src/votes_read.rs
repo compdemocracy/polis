@@ -40,9 +40,10 @@ pub(crate) fn parse_reasoned(app: &App, req: &Request) -> Result<contract::Reque
     {
         return Err("shape_body");
     }
-    if req.headers.get("cookie").is_some() {
-        return Err("cookie");
-    }
+    // Node's API reads no cookie: it authenticates with the Authorization
+    // header alone. A Cookie header (the analytics cookies a browser sends
+    // with every request, among them) changes nothing here, as it changes
+    // nothing on Node.
     let mine = req.path() == ME_PATH;
     if mine && req.headers.get("authorization").is_none() {
         return Err("me_no_token");

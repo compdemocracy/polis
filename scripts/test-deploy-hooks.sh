@@ -22,6 +22,7 @@ inputs=(
   deploy/build-on-box.sh
   docker-compose.yml
   docker-compose.derived.yml
+  docker-compose.dev.yml
   docker-compose.test.yml
   delphi/Dockerfile
   delphi/.dockerignore
@@ -54,6 +55,12 @@ done
 if [ -n "${DEPLOY_HOOKS_COPY_ONLY:-}" ]; then
   echo "deploy-hook inputs copied; the hook tests run in another shard"
   exit 0
+fi
+# The hook's jq programs are tested with the real jq; without it those tests
+# would skip and the suite would still read green.
+if ! "${compose[@]}" exec -T delphi sh -c 'command -v jq' > /dev/null; then
+  echo "jq is missing in the Delphi test container; the deploy-hook jq tests would be skipped" >&2
+  exit 1
 fi
 # This suite needs neither database fixtures nor the unrelated Delphi session
 # conftest. Keep its configuration identical here and in hosted CI. The full

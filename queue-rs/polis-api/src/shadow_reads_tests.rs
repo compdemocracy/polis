@@ -68,7 +68,6 @@ const REASONS: &[&str] = &[
     "unconfigured",
     "shape_method",
     "shape_body",
-    "cookie",
     "no_conversation_id",
     "shape_conversation_id",
     "unknown_conversation",
@@ -118,8 +117,8 @@ const REASONS: &[&str] = &[
     "negative_offset",
     // GET /api/v3/nextComment.
     "lang",
+    "param_lang",
     "pid_parameter",
-    "lang_and_pid",
     "param_without",
     "param_initial_tid",
     "plain_off",
@@ -526,7 +525,15 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
     let base = format!("conversation_id={CODE}");
     let with = |more: &str| Some(format!("{base}&{more}"));
     let auth = |token: &str| vec![("authorization", token.to_owned())];
-    let cookie = || vec![("cookie", format!("session={COOKIE}"))];
+    // The analytics cookies a browser sends with every request. Node reads no
+    // cookie, and neither does a read: each request that carries them is
+    // read as it is without them.
+    let cookie = || {
+        vec![(
+            "cookie",
+            format!("_ga=GA1.1.{COOKIE}; _ga_FIXTURE01=GS1.1.{COOKIE}"),
+        )]
+    };
     let long = "a".repeat(101);
     let cases: Vec<(&Arc<App>, Case)> = vec![
         // ------------------------------------------------- GET /api/v3/votes
@@ -538,7 +545,7 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
                 cookie(),
                 "would_hand_back",
                 502,
-                "cookie",
+                "database",
             ),
         ),
         (
@@ -761,7 +768,7 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
                 cookie(),
                 "would_hand_back",
                 502,
-                "cookie",
+                "database",
             ),
         ),
         (
@@ -1011,11 +1018,15 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
             &verified,
             (
                 Route::NextComment,
-                with("lang=en"),
+                // A language Node's parser refuses or strips is handed back
+                // whatever the runner's translation setting: a valid one is
+                // served when SHOULD_USE_TRANSLATION_API=false, and that is
+                // read from this process's environment.
+                with("lang=abcdefghijk"),
                 vec![],
                 "would_hand_back",
                 502,
-                "lang",
+                "param_lang",
             ),
         ),
         (
@@ -1037,7 +1048,7 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
                 vec![],
                 "would_hand_back",
                 502,
-                "lang_and_pid",
+                "pid_parameter",
             ),
         ),
         (
@@ -1070,7 +1081,7 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
                 cookie(),
                 "would_hand_back",
                 502,
-                "cookie",
+                "database",
             ),
         ),
         (
@@ -1251,7 +1262,10 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
         assert!(REASONS.contains(reason));
         seen.insert(*reason);
     }
-    assert_eq!(seen.len(), 39, "the reasons these cases exercise");
+    // nextComment's `lang` is not among them: whether a valid language is
+    // handed back depends on this process's SHOULD_USE_TRANSLATION_API, and
+    // the unit tests in next_comment.rs cover it with the setting passed in.
+    assert_eq!(seen.len(), 37, "the reasons these cases exercise");
     // A request id that is not 32 lowercase hex is recorded as null.
     let odd = copy(
         Route::Votes,
@@ -2045,7 +2059,7 @@ fn nothing_the_process_prints_holds_a_query_string_a_token_or_a_cookie() {
 #[test]
 fn a_live_hand_back_is_the_bad_gateway_answer_in_every_field() {
     assert!(!observing());
-    let (answer, bare) = (handback("cookie"), route::bad_gateway());
+    let (answer, bare) = (handback("database"), route::bad_gateway());
     assert_eq!(answer.status, 502);
     assert_eq!(answer.status, bare.status);
     assert_eq!(answer.headers, bare.headers);

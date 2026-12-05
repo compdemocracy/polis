@@ -113,6 +113,7 @@ case "$SERVICE_FROM_FILE" in
 esac
 
 POLIS_API_IMAGE_AVAILABLE=1
+JWKS_SWITCHES_ON=""
 SHADOW_SELECTED=0
 COMMENTS_SHADOW_SELECTED=0
 READS_SHADOW_SELECTED=0
@@ -183,6 +184,66 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     if [ "$POLIS_API_TRANSPORT" != tls ]; then
       echo "The web deployment requires verified TLS for polis-api" >&2
       exit 1
+    fi
+    # The signing keys that verify a signed-in account's OIDC access token, for
+    # the main polis-api only, and only when a switch whose routes require them
+    # is on (polis-api stops at startup without them). They are the identity
+    # tenant's public keys, fetched from the env document's JWKS_URI, the
+    # endpoint Node verifies the same tokens against, written beside .env and
+    # mounted read-only by the image override below. The env document never
+    # names the file: every polis-api process reads that document, and the
+    # read shadow service, which has no mount, would stop at startup on a path
+    # it cannot read. Every Rust route that is on also recognises signed-in
+    # accounts once polis-api holds the keys. With no such switch on, nothing
+    # is fetched or mounted and polis-api starts as before. jq prints the
+    # names of the switches that are on, never a value.
+    JWKS_SWITCHES_ON=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment as $e | ["POLIS_API_DELPHI_ENTITLEMENT_WRITES", "POLIS_API_DELPHI_NARRATIVE_KEY_WRITES", "POLIS_API_TREEVITE_CODE_WRITES"] | map(select(($e[.] // "") == "1")) | join(" ")')
+    if [ -n "$JWKS_SWITCHES_ON" ]; then
+      # polis-api also needs the issuer and audience the keys are checked
+      # against; jq prints the names of the settings that are empty.
+      JWKS_SETTINGS_MISSING=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment as $e | ["JWKS_URI", "AUTH_ISSUER", "AUTH_AUDIENCE"] | map(select(($e[.] // "") == "")) | join(" ")')
+      if [ -n "$JWKS_SETTINGS_MISSING" ]; then
+        echo "$JWKS_SWITCHES_ON require the signing keys, and the env document leaves $JWKS_SETTINGS_MISSING empty; refusing service replacement" >&2
+        exit 1
+      fi
+      JWKS_URI_SET=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.JWKS_URI // ""')
+      # Signing keys polis-api's loader accepts, on purpose a little stricter
+      # than the loader (no encryption or symmetric keys): at most 64 KiB, 1 to
+      # 32 keys, each with its own nonempty key id and a type it can load.
+      jwks_usable() {
+        [ "$(printf '%s' "$1" | wc -c)" -le 65536 ] &&
+          printf '%s' "$1" | jq -e '(.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= 32 and ([.keys[].kid] | unique | length) == (.keys | length) and all(.keys[]; (.kid | type) == "string" and (.kid | length) > 0 and ((.alg // "RS256") as $a | ["HS256", "HS384", "HS512", "ES256", "ES384", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"] | any(. == $a)) and ((.kty == "RSA" and (.n | type) == "string" and (.e | type) == "string") or (.kty == "EC" and (.crv as $c | ["P-256", "P-384", "P-521"] | any(. == $c)) and (.x | type) == "string" and (.y | type) == "string") or (.kty == "OKP" and .crv == "Ed25519" and (.x | type) == "string")))' > /dev/null 2>&1
+      }
+      # Three tries a few seconds apart. If all fail, the keys an earlier
+      # deploy wrote on this box are kept when they still load, so a short
+      # outage at the identity tenant does not stop a deploy; a box with none
+      # refuses, before anything is pulled or replaced.
+      JWKS_FETCHED=0
+      JWKS_WHY=""
+      for JWKS_TRY in 1 2 3; do
+        if ! JWKS_BODY=$(curl -fsS --proto '=https' --proto-redir '=https' --max-time 10 --max-filesize 65536 "$JWKS_URI_SET"); then
+          JWKS_WHY="fetching JWKS_URI failed"
+        elif ! jwks_usable "$JWKS_BODY"; then
+          JWKS_WHY="what JWKS_URI answered is not a key set polis-api loads"
+        else
+          JWKS_FETCHED=1
+          break
+        fi
+        [ "$JWKS_TRY" = 3 ] || sleep $((JWKS_TRY * 2))
+      done
+      if [ "$JWKS_FETCHED" = 1 ]; then
+        printf '%s' "$JWKS_BODY" | sudo tee polis-api-read-jwks.json.new > /dev/null
+        sudo chmod 0644 polis-api-read-jwks.json.new
+        # A directory Docker made at a missing mount source is replaced too.
+        sudo rm -rf polis-api-read-jwks.json
+        sudo mv -f polis-api-read-jwks.json.new polis-api-read-jwks.json
+        echo "Wrote the signing keys polis-api verifies accounts with, for $JWKS_SWITCHES_ON"
+      elif [ -f polis-api-read-jwks.json ] && jwks_usable "$(cat polis-api-read-jwks.json)"; then
+        echo "Warning: $JWKS_WHY (3 tries); keeping the signing keys an earlier deploy wrote on this box, for $JWKS_SWITCHES_ON" >&2
+      else
+        echo "$JWKS_SWITCHES_ON require the signing keys: $JWKS_WHY (3 tries), and this box holds no keys from an earlier deploy that still load; refusing service replacement" >&2
+        exit 1
+      fi
     fi
   fi
   if [ "$SHADOW_SELECTED" = 1 ]; then
@@ -325,11 +386,37 @@ if [ "$DELPHI_SHADOW_SELECTED" = 1 ] && grep -qx 'DELPHI_SHADOW_DERIVED_BACKFILL
   DELPHI_DERIVED_BACKFILL_SELECTED=1
 fi
 
+# The math worker (docs/configuration.md, Math Worker; docker-compose.yml:
+# math-worker, profile-gated) is started on the Delphi box only, on the exact
+# line POLIS_JOBS_MATH_WORKER=1. It needs neither the shadow nor the derived
+# worker. Otherwise this file starts nothing of it. A container of it a
+# previous deploy started is removed on every Delphi deploy, as the shadow's
+# are, by the Delphi role's removal of the services it does not name.
+MATH_WORKER_SELECTED=0
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && grep -qx 'POLIS_JOBS_MATH_WORKER=1' .env 2>/dev/null; then
+  MATH_WORKER_SELECTED=1
+fi
+
+# The comment scores worker (docs/configuration.md, Comment Scores Worker;
+# docker-compose.yml: scores-worker, profile-gated): the same, on the exact line
+# POLIS_JOBS_ROUTING_WORKER=1. It and the math worker share a database login
+# and a queue env, and either runs without the other.
+SCORES_WORKER_SELECTED=0
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && grep -qx 'POLIS_JOBS_ROUTING_WORKER=1' .env 2>/dev/null; then
+  SCORES_WORKER_SELECTED=1
+fi
+
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
 if [ -n "$ROLE_IMAGES" ]; then
   { echo "services:"
-    for image in $ROLE_IMAGES; do printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"; done
+    for image in $ROLE_IMAGES; do
+      printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"
+      # The signing keys written above, for the main polis-api alone.
+      if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
+        printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
+      fi
+    done
     if [ "$DELPHI_SHADOW_SELECTED" = 1 ]; then
       SHADOW_IMAGES="delphi-shadow delphi-shadow-scheduler"
       if [ "$DELPHI_SHADOW_GRAPH_SELECTED" = 1 ]; then SHADOW_IMAGES="$SHADOW_IMAGES delphi-shadow-graph"; fi
@@ -339,6 +426,12 @@ if [ -n "$ROLE_IMAGES" ]; then
     fi
     if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
       printf '  delphi-derived-worker:\n    image: %s\n' "$(image_ref delphi)"
+    fi
+    if [ "$MATH_WORKER_SELECTED" = 1 ]; then
+      printf '  math-worker:\n    image: %s\n' "$(image_ref delphi)"
+    fi
+    if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+      printf '  scores-worker:\n    image: %s\n' "$(image_ref delphi)"
     fi
     # The shadow service runs the polis-api image pulled above. Its comment
     # observer's switch is written here and nowhere else, from the route
@@ -378,6 +471,21 @@ DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml 
 # only this Compose project below; never remove unrelated containers or prune here.
 "${COMPOSE[@]}" config --quiet
 
+# The signing keys: no file is left from an earlier deploy when no switch needs
+# one, and when one does, what starts must be the main polis-api with the file
+# mounted read-only where the path names it (its own settings intact) while
+# the read shadow service names no path. jq prints the names of the settings
+# that are not so, never a value. Never print config.
+if [ -z "$JWKS_SWITCHES_ON" ]; then
+  sudo rm -rf polis-api-read-jwks.json polis-api-read-jwks.json.new
+else
+  JWKS_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services as $s | [(if ($s["polis-api"].environment.POLIS_API_READ_JWKS_FILE // "") == "/etc/polis/read-jwks.json" then empty else "polis-api.POLIS_API_READ_JWKS_FILE" end), (if ($s["polis-api"].environment.POLIS_API_LISTEN // "") == "0.0.0.0:5100" then empty else "polis-api.POLIS_API_LISTEN" end), (if ([($s["polis-api"].volumes // [])[] | select(.target == "/etc/polis/read-jwks.json")] | length == 1 and all(.[]; .type == "bind" and .read_only == true and (.source | endswith("/polis-api-read-jwks.json")))) then empty else "polis-api.volumes" end), (if ($s["polis-api-shadow-reads"].environment.POLIS_API_READ_JWKS_FILE // "") == "" then empty else "polis-api-shadow-reads.POLIS_API_READ_JWKS_FILE" end)] | join(" ")')
+  if [ -n "$JWKS_SETTINGS_WRONG" ]; then
+    echo "The signing keys' composed settings are not polis-api's alone ($JWKS_SETTINGS_WRONG); refusing service replacement" >&2
+    exit 1
+  fi
+fi
+
 # The shadow service is about to start: the comment observer's switch that the
 # composed configuration gives it must be the one the route list calls for,
 # observe with commentsShadow and empty without. Never print config.
@@ -409,6 +517,18 @@ if [ "$SHADOW_SELECTED" = 1 ]; then
   fi
 fi
 
+# The routing comparison and its stored comment scores are the vote shadow's
+# alone: no other polis-api service may be given one of their settings, the
+# scores' database login among them. jq prints the names of the settings that
+# are somewhere else, never a value. Never print config.
+if [ -n "${RUST_API_ROUTES_NAMED:-}" ]; then
+  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | $name + "." + .] | join(" ")')
+  if [ -n "$ROUTING_SETTINGS_ELSEWHERE" ]; then
+    echo "The routing comparison's composed settings are not polis-api-shadow's alone ($ROUTING_SETTINGS_ELSEWHERE); refusing service replacement" >&2
+    exit 1
+  fi
+fi
+
 # The read shadow service is about to start: each lane's switch that the
 # composed configuration gives it must be the one the route list calls for,
 # observe exactly when its selector is named and empty otherwise; and what
@@ -423,7 +543,7 @@ if [ "$READS_SHADOW_SELECTED" = 1 ]; then
     echo "polis-api-shadow-reads's read lane switches do not follow RUST_API_ROUTES ($READS_SHADOW_SWITCHES_WRONG); refusing service replacement" >&2
     exit 1
   fi
-  READS_SHADOW_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services["polis-api-shadow-reads"].environment as $e | [(if ($e.POLIS_API_ROLE // "") == "shadow" then empty else "POLIS_API_ROLE" end), (if ($e.POLIS_API_SHADOW_LISTEN // "") == "0.0.0.0:5102" then empty else "POLIS_API_SHADOW_LISTEN" end), (if ($e.POLIS_API_POST_VOTES // "") == "" then empty else "POLIS_API_POST_VOTES" end), (if ($e.POLIS_API_POST_VOTES_IDENTITY // "") == "" then empty else "POLIS_API_POST_VOTES_IDENTITY" end), (if ($e.POLIS_API_POST_COMMENTS // "") == "" then empty else "POLIS_API_POST_COMMENTS" end), (if ($e.POLIS_API_PARTICIPANT_READS // "") == "observe" then empty else "POLIS_API_PARTICIPANT_READS" end), (if ($e.JWT_PRIVATE_KEY // "") == "" then empty else "JWT_PRIVATE_KEY" end), (if ($e.JWT_PRIVATE_KEY_PATH // "") == "" then empty else "JWT_PRIVATE_KEY_PATH" end)] | join(" ")')
+  READS_SHADOW_SETTINGS_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '.services["polis-api-shadow-reads"].environment as $e | [(if ($e.POLIS_API_ROLE // "") == "shadow" then empty else "POLIS_API_ROLE" end), (if ($e.POLIS_API_SHADOW_LISTEN // "") == "0.0.0.0:5102" then empty else "POLIS_API_SHADOW_LISTEN" end), (if ($e.POLIS_API_POST_VOTES // "") == "" then empty else "POLIS_API_POST_VOTES" end), (if ($e.POLIS_API_POST_VOTES_IDENTITY // "") == "" then empty else "POLIS_API_POST_VOTES_IDENTITY" end), (if ($e.POLIS_API_POST_COMMENTS // "") == "" then empty else "POLIS_API_POST_COMMENTS" end), (if ($e.POLIS_API_PARTICIPANT_READS // "") == "observe" then empty else "POLIS_API_PARTICIPANT_READS" end), (if ($e.JWT_PRIVATE_KEY // "") == "" then empty else "JWT_PRIVATE_KEY" end), (if ($e.JWT_PRIVATE_KEY_PATH // "") == "" then empty else "JWT_PRIVATE_KEY_PATH" end), (if ($e.POLIS_API_READ_JWKS_FILE // "") == "" then empty else "POLIS_API_READ_JWKS_FILE" end)] | join(" ")')
   if [ -n "$READS_SHADOW_SETTINGS_WRONG" ]; then
     echo "polis-api-shadow-reads's composed settings are not the read shadow service's ($READS_SHADOW_SETTINGS_WRONG); refusing service replacement" >&2
     exit 1
@@ -487,6 +607,39 @@ if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
   if [ -n "$DELPHI_DERIVED_WORKER_WRONG" ]; then
     echo "The derived topic map worker's composed settings cannot work ($DELPHI_DERIVED_WORKER_WRONG); not starting it" >&2
     DELPHI_DERIVED_WORKER_SELECTED=0
+  fi
+fi
+
+# The math worker must be the math worker: its command, switch, class and
+# kinds; a list of conversation ids; the label math-python writes and the
+# readers serve; a queue env no other service names and not a shadow- one,
+# whose jobs the shadow's storage budget counts; a database login no other
+# service uses, over verified TLS; never DATABASE_URL, and nothing on the box.
+# (The comment scores worker alone shares that login and that env with it.)
+# jq prints the names of the settings that are not so, never a value. Refused,
+# it is not started; the deploy goes on, as it does when its start fails. Never
+# print config.
+if [ "$MATH_WORKER_SELECTED" = 1 ]; then
+  MATH_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker config --format json | jq -r '.services as $s | ($s["math-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "math-worker" and .key != "scores-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "math-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-jobs"]), wrong("POLIS_JOBS_ENABLED"; $e.POLIS_JOBS_ENABLED == "1"), wrong("POLIS_JOBS_MATH_WORKER"; $e.POLIS_JOBS_MATH_WORKER == "1"), wrong("POLIS_JOBS_WORKER_CLASS"; $e.POLIS_JOBS_WORKER_CLASS == "math_compute"), wrong("POLIS_JOBS_MATH_KINDS"; $e.POLIS_JOBS_MATH_KINDS == "math_pca,math_kmeans,math_repness"), wrong("POLIS_JOBS_MATH_CONVERSATIONS"; ($e.POLIS_JOBS_MATH_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_MATH_ENV"; ($e.POLIS_JOBS_MATH_ENV | blank | not) and $e.POLIS_JOBS_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+    || MATH_WORKER_WRONG="unreadable"
+  if [ -n "$MATH_WORKER_WRONG" ]; then
+    echo "The math worker's composed settings cannot work ($MATH_WORKER_WRONG); not starting it" >&2
+    MATH_WORKER_SELECTED=0
+  fi
+fi
+
+# The comment scores worker likewise: its command and switch; its own list of
+# conversation ids, rules (each line a JSON object that names its rule; whether
+# it is a rule the worker has, the worker says) and count of updates; and the
+# label, queue env, login, transport and empty box the math worker must have,
+# where the math worker is the one other service that may have that login and
+# env. A refusal of either leaves the other as it is.
+if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+  SCORES_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker --profile scores-worker config --format json | jq -r '.services as $s | ($s["scores-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "scores-worker" and .key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "scores-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-routing-jobs"]), wrong("POLIS_JOBS_ROUTING_WORKER"; $e.POLIS_JOBS_ROUTING_WORKER == "1"), wrong("POLIS_JOBS_ROUTING_CONVERSATIONS"; ($e.POLIS_JOBS_ROUTING_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_ROUTING_RULES"; ($e.POLIS_JOBS_ROUTING_RULES // "") | split("\n") | map(select(blank | not) | split("\t")[0] | (try (fromjson | .rule) catch null) | type == "string") | length > 0 and all), wrong("POLIS_JOBS_ROUTING_EVERY_UPDATES"; $e.POLIS_JOBS_ROUTING_EVERY_UPDATES // "" | test("^[0-9]{1,9}$") and tonumber >= 1), wrong("POLIS_JOBS_ROUTING_MATH_ENV"; ($e.POLIS_JOBS_ROUTING_MATH_ENV | blank | not) and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+    || SCORES_WORKER_WRONG="unreadable"
+  if [ -n "$SCORES_WORKER_WRONG" ]; then
+    echo "The comment scores worker's composed settings cannot work ($SCORES_WORKER_WRONG); not starting it" >&2
+    SCORES_WORKER_SELECTED=0
   fi
 fi
 
@@ -721,7 +874,28 @@ elif [ "$SERVICE_FROM_FILE" == "delphi" ]; then
   done
   if [ "${#DELPHI_UNNAMED[@]}" -gt 0 ]; then
     echo "Removing containers of services this box no longer runs: ${DELPHI_UNNAMED[*]}"
-    "${COMPOSE[@]}" rm -s -f "${DELPHI_UNNAMED[@]}"
+    if ! "${COMPOSE[@]}" rm -s -f "${DELPHI_UNNAMED[@]}"; then
+      # Compose refuses the whole list for one name this release's file does not
+      # have: a service a later release added, on a rollback to this one. Remove
+      # by the two labels Compose wrote on the containers, this project's name
+      # and the exact service name, so nothing but the listed services'
+      # containers matches. Stop each first: none is killed without its grace
+      # period. Each result is read into a variable, so a command that fails
+      # (and a container that still cannot be removed) ends the deploy here.
+      DELPHI_PROJECT=$("${COMPOSE[@]}" config --format json | jq -r '.name // empty')
+      if [ -z "$DELPHI_PROJECT" ]; then
+        echo "The Compose project has no name; cannot remove these containers by label" >&2
+        exit 1
+      fi
+      echo "Compose did not remove them; removing them by their labels (project $DELPHI_PROJECT)"
+      for service in "${DELPHI_UNNAMED[@]}"; do
+        DELPHI_UNNAMED_IDS=$(sudo docker ps -aq --filter "label=com.docker.compose.project=$DELPHI_PROJECT" --filter "label=com.docker.compose.service=$service")
+        for id in $DELPHI_UNNAMED_IDS; do
+          sudo docker stop -t 60 "$id" > /dev/null || true
+          sudo docker rm -f "$id" > /dev/null
+        done
+      done
+    fi
   fi
   "${COMPOSE[@]}" up -d "${DELPHI_SERVICES[@]}" --no-build --force-recreate
 elif [ "$SERVICE_FROM_FILE" == "delphi-large" ]; then
@@ -788,6 +962,44 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_SHADOW_SELECTED" = 1 ]; th
   fi
   "${DELPHI_SHADOW_COMPOSE[@]}" up -d delphi-shadow delphi-shadow-scheduler --no-build --force-recreate \
     || echo "The Delphi shadow did not start; the deploy continues without it" >&2
+fi
+
+# The math worker and the comment scores worker, likewise optional and
+# Delphi-only, and each without the other. The Delphi role has already removed
+# any container of either a previous deploy started, so an old worker never runs
+# beside its new one (two builds of the comment scores worker side by side would
+# do each other's work again). `up -d` returns before the worker has
+# checked its settings and its login. A refusal there ends its process, which
+# Docker starts again, at most about once a minute; a database it cannot reach
+# or log in to leaves it running and trying again. So a few seconds later this
+# looks at the container, and for the worker's own line that it started
+# (written once it has logged in; both programs run one loop, which writes it),
+# and says in the deploy log whether it is up. It never fails the deploy.
+start_jobs_worker() { # its name in the deploy log, its service, its switch
+  local name=$1 service=$2 switch=$3 id state lines
+  echo "$switch=1: starting the $name ($service)"
+  if "${COMPOSE[@]}" up -d "$service" --no-build --force-recreate; then
+    sleep 10
+    id=$("${COMPOSE[@]}" ps -a -q "$service") || id=""
+    state=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${id:-$service}" 2>/dev/null) || state="its container cannot be read"
+    if [ "$state" = "running, 0 restarts, last exit code 0" ]; then
+      lines=$(sudo docker logs "$id" 2>&1) || lines=""
+      case "$lines" in
+        *"polis_jobs math started "*) echo "The $name is up 10 seconds after its start, logged in to its database" ;;
+        *) echo "The $name is running 10 seconds after its start but has not logged in to its database; it keeps trying, and its own log line says why; the deploy continues" >&2 ;;
+      esac
+    else
+      echo "The $name is not up 10 seconds after its start ($state); its own log line says why (exit 2: a setting or the login is refused; 3: the database lacks its tables); Docker keeps restarting it, at most about once a minute; the deploy continues" >&2
+    fi
+  else
+    echo "The $name did not start; the deploy continues without it" >&2
+  fi
+}
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$MATH_WORKER_SELECTED" = 1 ]; then
+  start_jobs_worker "math worker" math-worker POLIS_JOBS_MATH_WORKER
+fi
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+  start_jobs_worker "comment scores worker" scores-worker POLIS_JOBS_ROUTING_WORKER
 fi
 
 # Free the disk the previous deployment's images held, now replaced. Only the

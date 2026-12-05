@@ -43,7 +43,7 @@ impl Db {
             .batch_execute(&format!(
                 "CREATE FUNCTION public.now_as_millis() RETURNS bigint
                    AS $$ SELECT (extract(epoch FROM now()) * 1000)::bigint $$ LANGUAGE sql;
-                 CREATE TABLE public.users(uid integer PRIMARY KEY, email text);
+                 CREATE TABLE public.users(uid integer PRIMARY KEY, email varchar(256) UNIQUE);
                  CREATE TABLE public.oidc_user_mappings(
                    uid integer REFERENCES public.users(uid), oidc_sub text UNIQUE);
                  CREATE TABLE public.delphi_entitlements(
@@ -366,6 +366,136 @@ fn who_is_refused_and_with_which_code() {
         ),
         400,
         code::BAD_REQUEST,
+    );
+}
+
+#[test]
+fn an_email_finds_its_one_account_for_a_give_and_a_removal() {
+    let db = Db::new("by_email");
+    let e = db.entitlements();
+    let mut signer = None;
+    let app = app(&mut signer);
+    let admin = signer.as_ref().unwrap().bearer("fixture|admin");
+    let ask =
+        |method: &str, email: &str| request(method, Some(&admin), Some(json!({"email": email})));
+
+    let (status, given) = call(&e, &app, &ask("POST", "grantee@example.invalid"));
+    assert_eq!(status, 200, "{given}");
+    assert_eq!(given["uid"], GRANTEE);
+    assert_eq!(given["changed"], true);
+    assert_eq!(given["row"]["granted_by"], ADMIN);
+    assert_eq!(given["row"]["email"], "grantee@example.invalid");
+    // Typed with capitals, the account stored in lower case is still found.
+    let (status, again) = call(&e, &app, &ask("POST", "Grantee@Example.invalid"));
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["uid"], GRANTEE);
+    assert_eq!(again["changed"], false);
+    assert_eq!(db.rows(), vec![(GRANTEE, Some(ADMIN), "site_admin".into())]);
+    let (status, removed) = call(&e, &app, &ask("DELETE", "grantee@example.invalid"));
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["uid"], GRANTEE);
+    assert_eq!(removed["changed"], true);
+    assert!(db.rows().is_empty());
+
+    // No account: refused, nothing written. An account with no email is not
+    // matched by anything, and a wildcard is a letter like any other.
+    for method in ["POST", "DELETE"] {
+        for email in ["nobody@example.invalid", "%@example.invalid"] {
+            refused(
+                &call(&e, &app, &ask(method, email)),
+                404,
+                code::NO_ACCOUNT_EMAIL,
+            );
+        }
+    }
+
+    // Two accounts whose emails differ only in capitals: refused when both
+    // match, and never guessed.
+    db.connect()
+        .batch_execute("INSERT INTO users VALUES (900005, 'Grantee@Example.invalid')")
+        .unwrap();
+    for method in ["POST", "DELETE"] {
+        refused(
+            &call(&e, &app, &ask(method, "Grantee@Example.invalid")),
+            409,
+            code::EMAIL_AMBIGUOUS,
+        );
+    }
+    assert!(db.rows().is_empty());
+}
+
+#[test]
+fn an_email_is_never_looked_up_for_anyone_but_a_site_administrator() {
+    let db = Db::new("email_refused");
+    // The pool the lookup uses is down: reaching it would be a 500, as it is for
+    // the site administrator, who does reach it.
+    let e = Entitlements::with_pools(
+        warm(db::Pool::new(db.connector(), read_limits())),
+        down(read_limits(), false),
+        warm(db::Pool::writer(db.connector(), write_limits())),
+    );
+    let mut signer = None;
+    let app = app(&mut signer);
+    let member = signer.as_ref().unwrap().bearer("fixture|member");
+    let admin = signer.as_ref().unwrap().bearer("fixture|admin");
+    let lookup = Some(json!({"email": "grantee@example.invalid"}));
+    refused(
+        &call(&e, &app, &request("POST", Some(&admin), lookup)),
+        500,
+        code::READ,
+    );
+    for method in ["POST", "DELETE"] {
+        // An email that has an account and one that has none are answered
+        // alike: the answer cannot tell a member which emails have accounts.
+        for email in ["grantee@example.invalid", "nobody@example.invalid"] {
+            let body = Some(json!({"email": email}));
+            refused(
+                &call(&e, &app, &request(method, Some(&member), body.clone())),
+                403,
+                code::NOT_SITE_ADMIN,
+            );
+            refused(
+                &call(&e, &app, &request(method, None, body)),
+                401,
+                code::AUTH_REQUIRED,
+            );
+        }
+    }
+    assert!(db.rows().is_empty());
+}
+
+#[test]
+fn the_caller_is_told_about_itself_alone() {
+    let db = Db::new("caller");
+    // The list and write pools are down: the answer needs the identity only.
+    let e = Entitlements::with_pools(
+        warm(db::Pool::new(db.connector(), read_limits())),
+        down(read_limits(), false),
+        down(write_limits(), true),
+    );
+    let mut signer = None;
+    let app = app(&mut signer);
+    let signer = signer.unwrap();
+    let ask = |auth: Option<&str>| {
+        let mut req = request("GET", auth, None);
+        req.target = format!("{PATH}?caller=me");
+        call(&e, &app, &req)
+    };
+    assert_eq!(
+        ask(Some(&signer.bearer("fixture|admin"))),
+        (200, json!({"site_admin": true}))
+    );
+    assert_eq!(
+        ask(Some(&signer.bearer("fixture|member"))),
+        (200, json!({"site_admin": false}))
+    );
+    for auth in [None, Some("Bearer not-a-token".to_owned())] {
+        refused(&ask(auth.as_deref()), 401, code::AUTH_REQUIRED);
+    }
+    refused(
+        &ask(Some(&signer.bearer("fixture|nobody"))),
+        401,
+        code::AUTH_REQUIRED,
     );
 }
 
