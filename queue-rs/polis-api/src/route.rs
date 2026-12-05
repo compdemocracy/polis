@@ -243,6 +243,11 @@ pub struct App {
     pub delphi_topic_report_served: AtomicU64,
     pub delphi_topic_report_fallback: AtomicU64,
     pub delphi_topic_report: crate::delphi_topic_report::State,
+    pub delphi_blocs_db: Option<Arc<Pool>>,
+    pub delphi_blocs_env: String,
+    pub delphi_blocs_served: AtomicU64,
+    pub delphi_blocs_fallback: AtomicU64,
+    pub delphi_blocs: crate::delphi_blocs::State,
     pub collective_statement_db: Option<Arc<Pool>>,
     pub collective_statement_served: AtomicU64,
     pub collective_statement_fallback: AtomicU64,
@@ -327,6 +332,8 @@ impl App {
     }
 
     pub fn new(cfg: &Config, db: Arc<Pool>) -> Self {
+        let report = crate::delphi_topic_report::State::default();
+        let blocs = crate::delphi_blocs::State::with_budget(report.assembly_budget());
         Self {
             domain_whitelist_db: None,
             domain_whitelist_auth_db: None,
@@ -519,7 +526,12 @@ impl App {
             delphi_topic_report_env: String::new(),
             delphi_topic_report_served: AtomicU64::new(0),
             delphi_topic_report_fallback: AtomicU64::new(0),
-            delphi_topic_report: crate::delphi_topic_report::State::default(),
+            delphi_topic_report: report,
+            delphi_blocs_db: None,
+            delphi_blocs_env: String::new(),
+            delphi_blocs_served: AtomicU64::new(0),
+            delphi_blocs_fallback: AtomicU64::new(0),
+            delphi_blocs: blocs,
             collective_statement_db: None,
             collective_statement_served: AtomicU64::new(0),
             collective_statement_fallback: AtomicU64::new(0),
@@ -1657,6 +1669,13 @@ pub async fn handle(app: Arc<App>, req: Request) -> Outgoing {
                 .fetch_add(1, Ordering::Relaxed);
         }
     }
+    if req.path() == crate::delphi_blocs::PATH {
+        if out.status == 502 {
+            app.delphi_blocs_fallback.fetch_add(1, Ordering::Relaxed);
+        } else {
+            app.delphi_blocs_served.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if req.path() == crate::collective_statement::PATH {
         if out.status == 502 {
             app.collective_statement_fallback
@@ -2102,6 +2121,9 @@ pub(crate) async fn serve(app: &App, req: &Request) -> Outgoing {
     {
         return bad_gateway();
     }
+    if req.path() == crate::delphi_blocs::PATH && crate::delphi_blocs::parse(app, req).is_none() {
+        return bad_gateway();
+    }
     if req.path() == crate::collective_statement::PATH
         && crate::collective_statement::parse(app, req).is_none()
     {
@@ -2300,6 +2322,9 @@ pub(crate) async fn serve(app: &App, req: &Request) -> Outgoing {
     }
     if req.path() == crate::delphi_topic_report::PATH {
         return crate::delphi_topic_report::handle(app, req, res).await;
+    }
+    if req.path() == crate::delphi_blocs::PATH {
+        return crate::delphi_blocs::handle(app, req, res).await;
     }
     if req.path() == crate::collective_statement::PATH {
         return crate::collective_statement::handle(app, req, res).await;

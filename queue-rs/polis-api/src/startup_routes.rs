@@ -434,6 +434,13 @@ const ROUTES: &[Route] = &[
         "delphi_topic_report::PATH"
     ),
     exact!(
+        delphi_blocs,
+        ["GET", "HEAD"],
+        crate::delphi_blocs::PATH,
+        ["POLIS_API_DELPHI_BLOCS_READS"],
+        "delphi_blocs::PATH"
+    ),
+    exact!(
         votes_famous,
         ["GET", "HEAD"],
         crate::votes_famous::PATH,

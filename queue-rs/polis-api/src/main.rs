@@ -35,6 +35,7 @@ mod delphi_job_result;
 #[rustfmt::skip]
 #[path = "../../polis-contracts/src/delphi_run.rs"]
 mod delphi_run;
+mod delphi_blocs;
 mod delphi_entitlements;
 mod delphi_logs;
 mod delphi_narrative_keys;
@@ -363,6 +364,7 @@ fn health_response(
         js::Js::Num(app.delphi_topic_report_fallback.load(Ordering::Relaxed) as f64),
     );
     body.set("delphiTopicReport", app.delphi_topic_report.health());
+    body.set("delphiBlocs", app.delphi_blocs.health());
     body.set(
         "collectiveStatementServed",
         js::Js::Num(app.collective_statement_served.load(Ordering::Relaxed) as f64),
@@ -797,6 +799,7 @@ async fn dispatch_at_clock(
         | votes_famous::PATH
         | delphi_topic_map::PATH
         | delphi_topic_report::PATH
+        | delphi_blocs::PATH
         | delphi_entitlements::PATH
         | delphi_narrative_keys::PATH
         | metadata_answers::PATH => route::handle(app, req).await,
@@ -1247,6 +1250,22 @@ async fn startup() -> Result<Startup> {
         state.delphi_topic_report_db = Some(db::Pool::new(
             config::connector_for_dsn(&dsn, "polis-api-delphi-topic-report/1")?,
             delphi_topic_report::pool_limits(),
+        ));
+    }
+    if std::env::var("POLIS_API_DELPHI_BLOCS_READS")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        // The blocs reads the same env's results as the topic map's
+        // shadow side, on its own pool, and no identity.
+        let dsn = std::env::var("POLIS_API_DELPHI_BLOCS_DATABASE_URL")
+            .context("POLIS_API_DELPHI_BLOCS_DATABASE_URL is required for blocs reads")?;
+        state.delphi_blocs_env =
+            delphi_blocs::env_from_setting(std::env::var(delphi_blocs::ENV).ok().as_deref())?;
+        state.delphi_blocs_db = Some(db::Pool::new(
+            config::connector_for_dsn(&dsn, "polis-api-delphi-blocs/1")?,
+            delphi_blocs::pool_limits(),
         ));
     }
     if std::env::var("POLIS_API_COLLECTIVE_STATEMENT_READS")
@@ -2205,7 +2224,7 @@ mod health_tests {
                 ),
                 if reachable { 200 } else { 503 },
             );
-            assert_eq!(body.as_object().unwrap().len(), 139);
+            assert_eq!(body.as_object().unwrap().len(), 140);
             // The report topic map: its two counters, its places and its
             // readers' forms (made, at most at once, reused, kept and their
             // bytes), at zero. The deploy's validation reads none of these;
@@ -2225,6 +2244,11 @@ mod health_tests {
                 body["delphiTopicReport"],
                 json!({"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,
                     "madeOfOlder":0,"leftOut":0,"formsKept":0})
+            );
+            assert_eq!(
+                body["delphiBlocs"],
+                json!({"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,
+                    "formsKept":0})
             );
             // The featured-participants route: its two counters, and every
             // hand-back reason by name, at zero.

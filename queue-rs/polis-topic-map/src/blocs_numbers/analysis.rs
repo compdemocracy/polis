@@ -100,7 +100,7 @@ impl Geometry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Signal {
     pub k: usize,
     pub gain: f64,
@@ -229,7 +229,7 @@ pub(super) fn split_statements(v: &Matrix) -> Vec<bool> {
         .collect()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Core {
     pub columns: Vec<usize>,
     pub orientations: Vec<VoteChoice>,
@@ -380,6 +380,23 @@ pub(super) fn validate(
     statements: &[&Statement],
     allowed: Option<&BTreeSet<usize>>,
 ) -> (Vec<Validated>, usize, bool) {
+    validate_observed(v, geometry, statements, allowed, |_, _| {})
+}
+
+/// Inspect the training boundary without letting an observer affect selection.
+pub(super) struct Training {
+    pub candidates: BTreeMap<usize, Vec<usize>>,
+    pub signals: BTreeMap<usize, Signal>,
+    pub cores: BTreeMap<usize, Core>,
+}
+
+pub(super) fn validate_observed(
+    v: &Matrix,
+    geometry: &Geometry,
+    statements: &[&Statement],
+    allowed: Option<&BTreeSet<usize>>,
+    mut observe: impl FnMut(usize, &Training),
+) -> (Vec<Validated>, usize, bool) {
     let potential: Vec<_> = (0..v.m)
         .filter(|&j| {
             geometry.candidate(j, &vec![true; v.m], allowed).len() > RULE.minimum_neighbours
@@ -397,24 +414,35 @@ pub(super) fn validate(
         let train = v.rows(&order[..v.n / 2]);
         let test = v.rows(&order[v.n / 2..]);
         let split = split_statements(&train);
-        // A measured failure of a signal/variance gate is different from a
-        // failed fit or too little support. Only the latter is insufficient.
-        for &j in &potential {
-            if records.get(&j).is_some_and(|r| r.len() == repeat)
-                && !split[j]
-                && stats(&train, j).0 < RULE.minimum_observed
-            {
-                insufficient = true;
-            }
-        }
+        let support_missing: Vec<_> = (0..v.m)
+            .map(|j| stats(&train, j).0 < RULE.minimum_observed)
+            .collect();
+        let support_relaxed: Vec<_> = split
+            .iter()
+            .zip(&support_missing)
+            .map(|(&eligible, &missing)| eligible || missing)
+            .collect();
+        // Each repeat learns its shared grid from current training data and
+        // fixed geometry only. Earlier signal or held-out failures must not
+        // remove another seed's errors from that objective.
         let candidates: BTreeMap<_, _> = potential
             .iter()
-            .filter(|&&j| split[j] && records.get(&j).is_some_and(|r| r.len() == repeat))
+            .filter(|&&j| split[j])
             .map(|&j| (j, geometry.candidate(j, &split, allowed)))
             .filter(|(_, a)| a.len() > RULE.minimum_neighbours)
             .collect();
+        for &j in &potential {
+            // Variance failures with enough observations are measured. If
+            // absent observations prevent a required neighbourhood, it was
+            // not measured, including when the seed itself has full support.
+            insufficient |= support_missing[j]
+                || (split[j]
+                    && !candidates.contains_key(&j)
+                    && geometry.candidate(j, &support_relaxed, allowed).len()
+                        > RULE.minimum_neighbours);
+        }
         if candidates.is_empty() {
-            break;
+            continue;
         }
         let signal = signals(
             &train,
@@ -430,6 +458,17 @@ pub(super) fn validate(
             .filter(|(j, _)| signal.get(j).is_some_and(Signal::passes))
             .map(|(&j, a)| (j, Core::fit(&residual, a)))
             .collect();
+        let training = Training {
+            candidates,
+            signals: signal,
+            cores,
+        };
+        observe(repeat, &training);
+        let Training {
+            candidates,
+            signals: signal,
+            cores,
+        } = training;
         let mut null_scores: BTreeMap<usize, Vec<(f64, usize)>> =
             cores.keys().map(|&j| (j, Vec::new())).collect();
         for world in 0..RULE.null_worlds {

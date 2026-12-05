@@ -1232,6 +1232,31 @@ start delphiTopicReport,delphiTopicMap
 expect '/api/v3/delphi/topicMap?report_id=r1' rust "Topic map and topic report together"
 echo "ok topic report: unselected, on/deduplicated, its template to the byte, methods/body, its bound answered by nginx"
 
+# The blocs has its own default-off selector, as the topic map.
+start delphiTopicMap,delphiReports
+expect '/api/v3/delphi/blocs?report_id=r1' node "Blocs unselected beside the topic map"
+! included | grep -q 'blocs\|polis_blocs' || fail "blocs: rendered without its selector"
+start delphiBlocs,delphiBlocs
+expect '/api/v3/delphi/blocs?report_id=r1' rust "Blocs on"
+[[ $(included | grep -c 'location = /api/v3/delphi/blocs {') == 1 ]] || fail "Blocs duplicated"
+blocs=$(docker exec "$p-proxy" sed -n '/^location = \/api\/v3\/delphi\/blocs {$/,/^}$/p' /etc/nginx/rust-api-templates/delphiBlocs.location.conf.template)
+[[ -n $blocs && $(included | sed -n '/^location = \/api\/v3\/delphi\/blocs {$/,/^}$/p') == "$blocs" ]] || fail "blocs: rendered location differs from its template"
+expect /api/v3/delphi/topicMap node "Blocs leaves the topic map alone"
+expect /api/v3/delphi/reports node "Blocs leaves narrative reports alone"
+expect /api/v3/delphi/blocsx node "Blocs path is exact"
+expect /api/v3/comments node "Blocs leaves comments alone"
+expect /api/v3/votes node "Blocs leaves voting alone"
+expect /api/v3/nextComment node "Blocs leaves the next comment alone"
+expect_upstream polis-api HEAD '/api/v3/delphi/blocs?report_id=r1'
+expect_upstream server POST /api/v3/delphi/blocs $'Content-Length: 2\r\n' '{}'
+expect_upstream server GET /api/v3/delphi/blocs $'Content-Length: 2\r\n' '{}'
+# Over the bound nginx answers itself, with polis-api's own busy answer.
+over=$(docker exec "$p-proxy" sh -c 'for i in $(seq 1 400); do wget -qO- "http://127.0.0.1/api/v3/delphi/blocs?report_id=r1" >/dev/null 2>&1 || { wget -S -qO- "http://127.0.0.1/api/v3/delphi/blocs?report_id=r1" 2>&1 | grep -o "HTTP/1.1 503" | head -1; break; }; done')
+[[ $over == "HTTP/1.1 503" ]] || fail "Blocs over its bound answered '$over'"
+start delphiBlocs,delphiTopicMap
+expect '/api/v3/delphi/topicMap?report_id=r1' rust "Topic map and blocs together"
+echo "ok blocs: unselected, on/deduplicated, its template to the byte, methods/body, its bound answered by nginx"
+
 docker rm -f "$p-rust" >/dev/null
 stub "$p-rust" polis-api 5100 200 rust
 start ""

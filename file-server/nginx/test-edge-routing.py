@@ -139,7 +139,7 @@ pages = ['/', '/4fixture', '/4fixture/suffix', '/m/4fixture/topics', '/polis_sit
 for family in ['report', 'narrativeReport', 'stats', 'commentsReport', 'topicReport', 'topicsVizReport', 'report_polis2_beta',
                'topicHierarchy', 'collectiveStatements', 'exportReport', 'topicMapNarrativeReport', 'topicStats']:
     pages += [f'/{family}/r4fixture', f'/{family}/4fixture/suffix']
-pages += ['/report_polis2_beta/r4fixture/how', '/report_polis2_beta/r4fixture/statement/1_1']
+pages += ['/blocs_preview/r4fixture', '/blocs_preview/4fixture', '/report_polis2_beta/r4fixture/how', '/report_polis2_beta/r4fixture/statement/1_1']
 for path in pages:
     for method in ['GET', 'HEAD']:
         got = request(edge_port, method, path)
@@ -157,6 +157,8 @@ node_log = docker('logs', prefix + '-node')
 assert 'GET /static/topic-map/index.html?job_id=fixture ' in node_log, 'the topic map page must reach Node as its static file, query kept'
 assert 'GET /topicsVizReport/' not in node_log, 'the topic map page must not reach the report shell'
 assert 'GET /static/topic-report/index.html ' in node_log, 'the topic report page must reach Node as its static file'
+assert 'GET /static/blocs/index.html ' in node_log, 'blocs preview must reach its static file'
+assert 'GET /blocs_preview/' not in node_log, 'blocs preview must not reach the report shell'
 assert 'GET /report_polis2_beta/' not in node_log, 'Node has no page at /report_polis2_beta'
 print(f'ok {len(pages)} page samples (GET/HEAD), both embed scripts and alpha assets', flush=True)
 

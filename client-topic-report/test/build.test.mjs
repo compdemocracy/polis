@@ -46,3 +46,11 @@ test("the sheet: a white ground, nothing under 13 px, nothing translucent", () =
   for (const [, size] of css.matchAll(/font(?:-size)?:\s*(?:[0-9]+ )?([0-9.]+)px/g)) assert.ok(+size >= 13, size);
   assert.doesNotMatch(css, /opacity|rgba\(|hsla\(/);
 });
+
+test("blocs entry uses the same build and error reporting with separate hashed assets", () => {
+  const dir=join(here,'dist','static','blocs');const files=readdirSync(dir);
+  const html=readFileSync(join(dir,'index.html'),'utf8');
+  assert.equal(files.length,6);assert.match(html,/PolisClientErrors.install/);assert.match(html,/\/static\/blocs\/page\.[a-f0-9]+\.js/);
+  const js=readFileSync(join(dir,files.find((f)=>/^page\..*\.js$/.test(f))),'utf8');
+  assert.doesNotMatch(js,/https?:/);assert.match(js,/\/api\/v3\/delphi\/blocs/);
+});

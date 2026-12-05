@@ -310,6 +310,12 @@ for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
 "
       rust_api_locations="${rust_api_locations} delphiTopicReport"
       ;;
+    delphiBlocs)
+      case " $rust_api_locations " in *" delphiBlocs "*) continue ;; esac
+      RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/delphi/blocs ${RUST_API_UPSTREAM};
+"
+      rust_api_locations="${rust_api_locations} delphiBlocs"
+      ;;
     collectiveStatement)
       case " $rust_api_locations " in *" collectiveStatement "*) continue ;; esac
       RUST_API_MAP_ENTRIES="${RUST_API_MAP_ENTRIES}    /api/v3/collectiveStatement ${RUST_API_UPSTREAM};
@@ -482,7 +488,7 @@ for shadow in $rust_api_read_shadows; do
   esac
 done
 if [ -n "$rust_api_unknown" ]; then
-  echo "ERROR RUST_API_ROUTES: unknown route(s):${rust_api_unknown} (known: pca2 owner-conversations comments reportComments nextComment reportExportPg metadataQuery testConnection perfStats testDatabase contexts domainWhitelist metadataQuestions metadataAnswers conversationPage locations bid myInvitesCsv participantsRead ptptois votesRead votesFamous postVotes postComments votesShadow commentsShadow votesReadShadow commentsReadShadow nextCommentShadow metadataRead metadataChoices recentStarted recentActivity treeviteWaves treeviteInvites treeviteCsv conversationPreload participationRead allConversations reportsRead bidToPid conversationStats statementImportance topicSelections treeviteMyInvites treeviteMe topicPrioritize xidReport opsCatchall opsPage opsWhoami collectiveStatement topicStats delphiLogs delphiRun delphiResult delphiTopicMap delphiTopicReport delphiVisualizations delphiReports delphiRead integratePage adminPage einvitesRead legacyConversations robots delphiEntitlements). Selection rejected." >&2
+  echo "ERROR RUST_API_ROUTES: unknown route(s):${rust_api_unknown} (known: pca2 owner-conversations comments reportComments nextComment reportExportPg metadataQuery testConnection perfStats testDatabase contexts domainWhitelist metadataQuestions metadataAnswers conversationPage locations bid myInvitesCsv participantsRead ptptois votesRead votesFamous postVotes postComments votesShadow commentsShadow votesReadShadow commentsReadShadow nextCommentShadow metadataRead metadataChoices recentStarted recentActivity treeviteWaves treeviteInvites treeviteCsv conversationPreload participationRead allConversations reportsRead bidToPid conversationStats statementImportance topicSelections treeviteMyInvites treeviteMe topicPrioritize xidReport opsCatchall opsPage opsWhoami collectiveStatement topicStats delphiLogs delphiRun delphiResult delphiTopicMap delphiTopicReport delphiBlocs delphiVisualizations delphiReports delphiRead integratePage adminPage einvitesRead legacyConversations robots delphiEntitlements). Selection rejected." >&2
   exit 1
 elif [ -n "$rust_api_conflict" ]; then
   echo "ERROR RUST_API_ROUTES: ${rust_api_conflict} cannot be selected together (the shadow observes the votes Node answers). Selection rejected." >&2
@@ -520,6 +526,11 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   case " $rust_api_locations " in
     *" delphiTopicReport "*)
       cat /etc/nginx/rust-api-templates/delphiTopicReport-rate.conf.template >>${1}/upstreams.conf ;;
+  esac
+  # The topic report's, the same.
+  case " $rust_api_locations " in
+    *" delphiBlocs "*)
+      cat /etc/nginx/rust-api-templates/delphiBlocs-rate.conf.template >>${1}/upstreams.conf ;;
   esac
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in

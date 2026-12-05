@@ -32,6 +32,7 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   cargo test --locked --features jobs-integration,graph-test-models --test delphi_shadow -- --test-threads 2
   # The topic map a run stores: the backfill command reads a run stored
   # through the release's writer functions and writes the step's bytes.
+  # Also covers report/blocs capture, immutable atoms and derived publication.
   cargo test --locked -p polis-topic-map --features db-tests --test from_run_database
   # The math worker: the stored math state, the due query and admission, the
   # worker mode, the three math steps and the line that compares each update

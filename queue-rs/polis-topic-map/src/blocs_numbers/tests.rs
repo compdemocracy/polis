@@ -774,3 +774,110 @@ fn opposing_statement_orientations_align_people_without_flipping_raw_choices() {
     assert!((eigen[0] - expected).abs() < 1e-12);
     assert!((eigen[1] - expected).abs() < 1e-12);
 }
+
+#[test]
+fn missing_neighbour_observations_are_not_measured_zero() {
+    let mut c = capture(256, 10);
+    c.groups = Some(vec![]);
+    for person in &mut c.people {
+        person.group = None;
+    }
+    for (j, statement) in c.statements.iter_mut().enumerate() {
+        statement.embedding = vec![0.0; 10];
+        if (1..5).contains(&j) {
+            statement.embedding[0] = 0.8;
+            statement.embedding[j] = 0.6;
+        } else {
+            statement.embedding[j] = 1.0;
+        }
+    }
+    c.source.embedding_sha256 = embedding_digest(&c.statements);
+    for i in 0..256 {
+        for j in 0..10 {
+            if !(1..5).contains(&j) || i < 49 {
+                add(
+                    &mut c,
+                    i,
+                    j,
+                    if i % 2 == 0 {
+                        VoteChoice::Agree
+                    } else {
+                        VoteChoice::Disagree
+                    },
+                );
+            }
+        }
+    }
+    let document = compute(&c).unwrap();
+    assert_eq!(document.counts.geometric_seeds, 1);
+    assert!(document.sets.is_empty());
+    assert!(matches!(document.evidence, Evidence::InsufficientEvidence));
+    // The same geometry with fully observed constant neighbours has a
+    // measured variance failure, not a missing-observation failure.
+    c.votes.retain(|v| !(1..5).contains(&v.statement));
+    for i in 0..256 {
+        for j in 1..5 {
+            add(&mut c, i, j, VoteChoice::Agree);
+        }
+    }
+    assert!(matches!(
+        compute(&c).unwrap().evidence,
+        Evidence::MeasuredZero
+    ));
+}
+
+#[test]
+fn repeat_training_is_independent_of_earlier_failures_and_current_held_out_votes() {
+    let mut c = planted();
+    let mut order: Vec<_> = (0..256).collect();
+    Random(RULE.split_seed + 1).shuffle(&mut order);
+    let training: BTreeSet<_> = order[..128].iter().copied().collect();
+    let observed: BTreeSet<_> = order[..80].iter().copied().collect();
+    // This seed has sufficient observations in repeat one's training half,
+    // but relies on repeat one's held-out people to be eligible in repeat zero.
+    c.votes.retain(|v| {
+        v.statement != 24
+            || !training.contains(&(v.person as usize))
+            || observed.contains(&(v.person as usize))
+    });
+    let mut changed = c.clone();
+    changed
+        .votes
+        .retain(|v| v.statement != 24 || training.contains(&(v.person as usize)));
+    let a = prepare(&c).unwrap();
+    let b = prepare(&changed).unwrap();
+    for &i in &training {
+        for j in 0..a.matrix.m {
+            assert_eq!(a.matrix.at(i, j).to_bits(), b.matrix.at(i, j).to_bits());
+        }
+    }
+    let trace = |p: &Prepared<'_>| {
+        let geometry = Geometry::new(&p.statements);
+        let mut traces = Vec::new();
+        analysis::validate_observed(&p.matrix, &geometry, &p.statements, None, |repeat, t| {
+            traces.push((
+                repeat,
+                t.candidates.clone(),
+                t.signals.clone(),
+                t.cores.clone(),
+            ));
+        });
+        traces
+    };
+    let a = trace(&a);
+    let b = trace(&b);
+    assert!(
+        a[0].3.contains_key(&24),
+        "baseline seed passes the earlier signal gate"
+    );
+    assert!(
+        !b[0].1.contains_key(&24),
+        "changed seed fails earlier support"
+    );
+    assert!(a[1].1.contains_key(&24));
+    assert!(!a[1].2.is_empty());
+    assert!(!a[1].3.is_empty());
+    // Includes candidates, selected component counts, gains/standard errors,
+    // fitted core columns, orientations and minimum signed correlations.
+    assert_eq!(a[1], b[1]);
+}

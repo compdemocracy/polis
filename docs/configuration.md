@@ -955,3 +955,10 @@ publication again, and they ignore the graphs let go as unclaimed, so they
 neither hold admission after one nor admit its unchanged conversation again.
 Do not remove scheduler state or a
 journal to force progress.
+
+- **`POLIS_API_DELPHI_BLOCS_READS`** defaults off; only `1` enables the stored
+  blocs reader. It requires **`POLIS_API_DELPHI_BLOCS_DATABASE_URL`** for its own
+  read-only two-connection pool and `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV`.
+  The optional nginx selector is `delphiBlocs`. The `/blocs_preview/<report id>`
+  page uses the topic-report static build. Neither switch is enabled by this
+  configuration documentation.
