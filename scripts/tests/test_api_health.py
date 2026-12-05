@@ -492,8 +492,6 @@ class DeployHealthCheck(unittest.TestCase):
     # Route names with no switch: pca2 has none, and the shadows run elsewhere.
     NO_SWITCH_NAMES = {'pca2', 'votesShadow', 'commentsShadow', 'votesReadShadow',
                        'commentsReadShadow', 'nextCommentShadow'}
-    # The settings script names the narrative key routes before nginx does.
-    NAMES_AHEAD_OF_NGINX = {'delphiNarrativeKeys'}
 
     def switch_table(self):
         import re
@@ -523,7 +521,12 @@ class DeployHealthCheck(unittest.TestCase):
             for folder in (src, contracts):
                 path = folder / (module + '.rs')
                 if path.exists():
-                    found = re.search(r'pub const ' + name + r': &str = "([^"]+)";', path.read_text())
+                    source = path.read_text()
+                    # Some routes re-export their shared contract's path.
+                    contract = re.search(r'#\[path = "([^"]+)"\]\s*pub\(crate\) mod contract;', source)
+                    if contract and f'pub(crate) use contract::{name};' in source:
+                        source = (path.parent / contract.group(1)).read_text()
+                    found = re.search(r'pub const ' + name + r': &str = "([^"]+)";', source)
                     if found:
                         return found.group(1)
             return None
@@ -541,9 +544,7 @@ class DeployHealthCheck(unittest.TestCase):
     def test_switch_table_names_every_nginx_route_with_a_switch(self):
         table, templates = self.switch_table(), self.templates()
         named = set(templates) - {'node'}
-        self.assertEqual(set(table) - self.NAMES_AHEAD_OF_NGINX, named - self.NO_SWITCH_NAMES)
-        self.assertFalse(self.NAMES_AHEAD_OF_NGINX & named,
-                         'nginx now has this selector: drop it from NAMES_AHEAD_OF_NGINX')
+        self.assertEqual(set(table), named - self.NO_SWITCH_NAMES)
 
     def test_switch_table_matches_the_startup_route_catalog(self):
         table, routes = self.switch_table(), self.catalog()
@@ -562,8 +563,6 @@ class DeployHealthCheck(unittest.TestCase):
         import re
         table, templates, routes = self.switch_table(), self.templates(), self.catalog()
         for name, switch in table.items():
-            if name in self.NAMES_AHEAD_OF_NGINX:
-                continue
             with self.subTest(name=name, switch=switch):
                 template = templates[name]
                 exact = re.search(r'^\s*location = (\S+) \{', template, re.M)

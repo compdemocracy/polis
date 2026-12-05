@@ -2028,8 +2028,7 @@ async fn startup() -> Result<Startup> {
     // their own pool on their own login, which must act as their role, and an
     // identity pool of their own; never a participation pool.
     state.delphi_narrative_keys = delphi_narrative_keys::NarrativeKeys::from_env()?;
-    if let Some(keys) = state.delphi_narrative_keys.as_ref() {
-        keys.check_login().await?;
+    if state.delphi_narrative_keys.is_some() {
         state.read_oidc = hybrid_read::Oidc::from_env()?;
         anyhow::ensure!(
             state.read_oidc.is_some(),
@@ -2041,6 +2040,17 @@ async fn startup() -> Result<Startup> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[]".into());
         state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+    }
+    // Validate every setting before probing the optional login. A database
+    // outage or wrong role closes only these routes, never participation.
+    if let Some(keys) = state.delphi_narrative_keys.as_ref()
+        && keys.check_login().await.is_err()
+    {
+        eprintln!(
+            "{}: login check failed; narrative key routes disabled",
+            delphi_narrative_keys::DATABASE_URL
+        );
+        state.delphi_narrative_keys = None;
     }
     let refresh_task = revocation::configure(&mut state).await?;
     let app = Arc::new(state);

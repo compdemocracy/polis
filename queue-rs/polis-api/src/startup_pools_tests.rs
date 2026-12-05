@@ -11,11 +11,12 @@ macro_rules! configured_pools {
         arrays: [$($array:ident),* $(,)?],
         nested: [$($nested:ident),* $(,)?],
         optional_nested: [$($optional_nested:ident),* $(,)?],
+        probed_nested: [$($probed_nested:ident),* $(,)?],
         other: [$($other:ident),* $(,)?] $(,)?
     ) => {{
         let App {
             $($required,)* $($optional,)* $($array,)* $($nested,)*
-            $($optional_nested,)* $($other: _,)*
+            $($optional_nested,)* $($probed_nested,)* $($other: _,)*
         } = $app;
         let mut pools: Vec<(&'static str, &Arc<Pool>)> = vec![
             $((stringify!($required), $required),)*
@@ -35,6 +36,13 @@ macro_rules! configured_pools {
             concat!(stringify!($optional_nested), " configured")
         ).startup_pools() {
             pools.push((stringify!($optional_nested), pool));
+        })*
+        // A failed startup probe disables these handlers. The startup test
+        // asserts their presence separately for each healthy/failure case.
+        $(if let Some(handler) = $probed_nested.as_ref() {
+            for pool in handler.startup_pools() {
+                pools.push((stringify!($probed_nested), pool));
+            }
         })*
         pools
     }};
@@ -145,9 +153,9 @@ impl App {
                 treevite_write,
                 treevite_codes,
                 delphi_entitlements,
-                delphi_narrative_keys,
                 revocations,
             ],
+            probed_nested: [delphi_narrative_keys],
             other: [
                 // Never configured in the main role, whose startup refuses
                 // observe mode. The shadow role's two read-only pools are

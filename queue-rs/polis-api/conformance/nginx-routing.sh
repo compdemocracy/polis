@@ -1323,6 +1323,89 @@ stub "$p-node" server 5000 200 node
 stub "$p-rust" polis-api 5100 200 rust
 echo "ok 63 Polis 2 permission route: off gives Node's 404 on every method; on/deduplicated, its template to the byte; GET, POST and DELETE reach polis-api; votes, comments, next comment and /delphi/me stay on Node; its 502 and an absent polis-api give Node's 404; its own 403 and 503 reach the caller"
 
+# The narrative key route (delphiNarrativeKeys). Node has no handler for
+# this path, so with the route off every method gets Node's own 404, and with
+# the route selected but its handler not built (polis-api answers 502) the
+# caller gets that same 404 from Node: the off state cannot be told apart from
+# the route not existing. Selected, every method goes to polis-api and the
+# route's own refusals and its 503 reach the caller.
+# start() waits for nginx to answer / with a success, and / goes to Node, so
+# Node's stub answers 200 whenever start() runs; its 404 is swapped in (and
+# nginx given time to re-resolve) only where Node's 404 is what is checked.
+docker rm -f "$p-rust" >/dev/null
+stub "$p-rust" polis-api 5100 200 rust
+start ""
+for m in GET POST DELETE; do expect_upstream server "$m" /api/v3/delphi/narrative/keys $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"key":42}'; done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/narrative/keys"
+sleep 6
+off=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/narrative/keys 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+[[ $off == "HTTP/1.1 404" ]] || fail "Narrative key route off answered '$off', expected Node's 404"
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
+start delphiRead,delphiReports,delphiTopicMap,delphiRun,delphiEntitlements
+! included | grep -q 'delphi/narrative/keys' || fail "narrative key route: rendered without its selector"
+expect_upstream server GET /api/v3/delphi/narrative/keys
+start delphiNarrativeKeys,delphiNarrativeKeys
+[[ $(included | grep -c 'location = /api/v3/delphi/narrative/keys {') == 1 ]] || fail "Narrative key route duplicated"
+narrative_keys=$(docker exec "$p-proxy" sed -n '/^location = \/api\/v3\/delphi\/narrative\/keys {$/,/^}$/p' /etc/nginx/rust-api-templates/delphiNarrativeKeys.location.conf.template)
+[[ -n $narrative_keys && $(included | sed -n '/^location = \/api\/v3\/delphi\/narrative\/keys {$/,/^}$/p') == "$narrative_keys" ]] || fail "narrative key route: rendered location differs from its template"
+expect_upstream polis-api GET /api/v3/delphi/narrative/keys
+expect_upstream polis-api HEAD /api/v3/delphi/narrative/keys
+expect_upstream polis-api OPTIONS /api/v3/delphi/narrative/keys
+expect_upstream polis-api GET '/api/v3/delphi/narrative/keys?caller=me'
+expect_upstream polis-api POST /api/v3/delphi/narrative/keys $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"key":42}'
+expect_upstream polis-api DELETE /api/v3/delphi/narrative/keys $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"key":42}'
+expect_upstream server GET /api/v3/delphi/narrative/keysx
+expect_upstream server GET /api/v3/delphi/narrative/keys/
+expect_upstream server GET /api/v3/delphi/entitlements
+expect_upstream server GET /api/v3/delphi/narrative
+expect_upstream server GET /api/v3/delphi/me
+expect_upstream server GET /api/v3/delphi
+expect_upstream server POST /api/v3/votes $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
+expect_upstream server POST /api/v3/comments $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
+expect_upstream server GET /api/v3/nextComment
+# Selected, but polis-api's handler is not built: its 502 falls to Node's 404,
+# for a write too (the buffered body is handed over).
+docker rm -f "$p-rust" "$p-node" >/dev/null
+stub "$p-node" server 5000 404 "Cannot GET /api/v3/delphi/narrative/keys"
+stub "$p-rust" polis-api 5100 502 "handoff"
+sleep 6
+expect_upstream server GET /api/v3/delphi/narrative/keys
+expect_upstream server POST /api/v3/delphi/narrative/keys $'Content-Type: application/json\r\nContent-Length: 10\r\n' '{"key":42}'
+handback=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/narrative/keys 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+[[ $handback == "HTTP/1.1 404" ]] || fail "Narrative key route with no handler answered '$handback', expected Node's 404"
+# polis-api gone: Node's 404 again.
+docker rm -f "$p-rust" >/dev/null
+sleep 6
+expect_upstream server GET /api/v3/delphi/narrative/keys
+# The route's own refusal and its 503 reach the caller, not Node.
+for code in 400 401 403 405 409 413 422 503; do
+  stub "$p-rust" polis-api 5100 "$code" "route"
+  sleep 6
+  own=$(docker exec "$p-proxy" wget -S -qO- http://127.0.0.1/api/v3/delphi/narrative/keys 2>&1 | grep -o 'HTTP/1.1 [0-9]*' | head -1 || true)
+  [[ $own == "HTTP/1.1 $code" ]] || fail "Narrative key route's own $code answered '$own'"
+  python3 - "$p-proxy" "$code" <<'PYTHON'
+import http.client, subprocess, sys
+address = subprocess.check_output(['docker', 'port', sys.argv[1], '80/tcp'], text=True).strip()
+host, port = address.rsplit(':', 1)
+for method in ('GET', 'POST', 'DELETE'):
+    c = http.client.HTTPConnection(host, int(port), timeout=5)
+    c.request(method, '/api/v3/delphi/narrative/keys', body='{}',
+              headers={'Content-Type': 'application/json'})
+    r = c.getresponse()
+    assert r.status == int(sys.argv[2]), (method, r.status)
+    assert r.getheader('X-Upstream') == 'polis-api'
+    assert r.read() == b'route\n'
+    c.close()
+PYTHON
+  docker rm -f "$p-rust" >/dev/null
+done
+docker rm -f "$p-node" >/dev/null
+stub "$p-node" server 5000 200 node
+stub "$p-rust" polis-api 5100 200 rust
+echo "ok narrative keys Narrative key route: off gives Node's 404 on every method; on/deduplicated, its template to the byte; GET, POST and DELETE reach polis-api; votes, comments, next comment and /delphi/me stay on Node; its 502 and an absent polis-api give Node's 404; its own 400, 401, 403, 405, 409, 413, 422 and 503 reach the caller"
+
 # Both vote read paths share a selector; POST remains entirely on Node.
 docker rm -f "$p-rust" >/dev/null
 stub "$p-rust" polis-api 5100 200 rust

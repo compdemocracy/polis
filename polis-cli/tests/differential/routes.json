@@ -455,6 +455,14 @@
     "commands": ["delphi access list", "delphi access grant", "delphi access revoke", "auth login", "auth status"],
     "scope": "Rust-only Polis 2 permission route (GET, POST, DELETE), and the question auth login and auth status each ask it once (GET ?caller=me). Its write switch is unset in this fixture, so polis-api has no handler and each of the five CLI requests hands back with its 502; nginx sends it to Node, whose answer for this path is 404, and the CLI exits 8 in both phases. No Rust answer is claimed; polis-api's database tests and the route's conformance run serve it with the switch on, and the nginx routing test covers its selector."
   },
+  "delphiNarrativeKeys": {
+    "path": "/api/v3/delphi/narrative/keys",
+    "minimum_rust_successes": 0,
+    "expected_requests": 2,
+    "expected_node_handoffs": 2,
+    "commands": ["delphi key list", "delphi key revoke"],
+    "scope": "The key write switch is unset in this fixture. List and revoke each reach polis-api through the selector and hand back with 502 to Node's 404; the CLI exits 8 in both phases. Add stops before HTTP because the fixture site has no sealing key. No Rust key operation is claimed; the route's database tests cover add/list/revoke and the nginx routing test covers all three methods."
+  },
   "delphiLogs": {
     "path": "/api/v3/delphi/logs",
     "minimum_rust_successes": 0,

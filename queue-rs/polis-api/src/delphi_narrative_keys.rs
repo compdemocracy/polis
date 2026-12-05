@@ -184,8 +184,9 @@ impl NarrativeKeys {
     /// [`ROLE`] (its `current_user`; a login granted the role gets it as its
     /// session role with `ALTER ROLE <login> SET role = 'polis_narrative_api'`),
     /// so every statement the routes run has that role's grants and none
-    /// wider. Another role, or no answer, refuses to start. The error names the
-    /// setting, never the login or its connection string.
+    /// wider. Another role, or no answer, disables only these routes until
+    /// restart. The error names the setting, never the login or its connection
+    /// string; malformed settings still refuse process startup.
     pub(crate) async fn check_login(&self) -> Result<()> {
         let current = self
             .pool

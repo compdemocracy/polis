@@ -204,7 +204,7 @@ fn configured_pools_keep_next_statement_separate() {
             schema = fixture.schema
         ))
         .unwrap();
-    // The narrative key routes refuse to start unless their login acts as
+    // The narrative key routes stay disabled unless their login acts as
     // their role (migration 000052). The role is cluster-wide: it is created
     // here when no migrated test has made it yet, under the lock those tests
     // hold while they apply the release's migrations, and the routes' login
@@ -321,23 +321,90 @@ fn configured_pools_keep_next_statement_separate() {
         crate::delphi_narrative_keys::DATABASE_URL,
         narrative_url.as_str(),
     );
-    let output = command.output().unwrap();
+    // Run the real startup with healthy, unreachable and wrong-role narrative
+    // logins. Other routes must still dispatch with either login failure.
+    for (mode, narrative_dsn) in [
+        ("healthy", narrative_url.as_str()),
+        ("unreachable", "postgresql://fixture@127.0.0.1:1/fixture"),
+        ("wrong-role", url.as_str()),
+    ] {
+        command
+            .env("POLIS_API_STARTUP_NARRATIVE_CASE", mode)
+            .env(crate::delphi_narrative_keys::DATABASE_URL, narrative_dsn);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "startup case {mode} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = String::from_utf8_lossy(&output.stderr);
+        let diagnostic =
+            "POLIS_API_NARRATIVE_DATABASE_URL: login check failed; narrative key routes disabled";
+        assert_eq!(
+            log.matches(diagnostic).count(),
+            usize::from(mode != "healthy")
+        );
+        assert!(!log.contains(narrative_dsn), "login URL leaked");
+    }
+    // A failed database probe must not hide invalid required settings.
+    for (setting, value) in [
+        (crate::delphi_narrative_keys::SWITCH, "invalid"),
+        (crate::delphi_narrative_keys::DATABASE_URL, ""),
+        (crate::delphi_narrative_keys::SEALING_KEYS, ""),
+        ("POLIS_API_READ_JWKS_FILE", ""),
+    ] {
+        command
+            .env("POLIS_API_STARTUP_NARRATIVE_CASE", setting)
+            .env(crate::delphi_narrative_keys::SWITCH, "1")
+            .env(
+                crate::delphi_narrative_keys::DATABASE_URL,
+                "postgresql://fixture@127.0.0.1:1/fixture",
+            )
+            .env(
+                crate::delphi_narrative_keys::SEALING_KEYS,
+                "generated-sealing-key",
+            )
+            .env("POLIS_API_READ_JWKS_FILE", &jwks_path)
+            // Other routes must not detect the missing JWKS first.
+            .env("POLIS_API_DELPHI_ENTITLEMENT_WRITES", "0")
+            .env("POLIS_API_TREEVITE_CODE_WRITES", "0")
+            .env(setting, value);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "invalid setting {setting}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     drop(fixture);
-    assert!(
-        output.status.success(),
-        "startup process failed: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 async fn check_startup() {
+    let mode = std::env::var("POLIS_API_STARTUP_NARRATIVE_CASE").unwrap();
+    if mode.starts_with("POLIS_API_") {
+        let error = startup()
+            .await
+            .err()
+            .expect("invalid setting must refuse startup");
+        assert!(error.to_string().contains(&mode), "{error}");
+        return;
+    }
     let Startup {
         cfg,
         app,
         owner,
         refresh_task,
     } = startup().await.unwrap();
+    assert_eq!(app.delphi_narrative_keys.is_some(), mode == "healthy");
+    if mode != "healthy" {
+        for method in ["GET", "POST", "DELETE"] {
+            let mut req = request(crate::delphi_narrative_keys::PATH);
+            req.method = method.into();
+            assert_eq!(dispatch(app.clone(), owner.clone(), req).await.status, 502);
+        }
+    }
     assert_eq!(cfg.listen, "127.0.0.1:0");
     // The snapshot was loaded by startup. Stop its periodic task before observing
     // request acquisitions so a background refresh cannot change the baseline.

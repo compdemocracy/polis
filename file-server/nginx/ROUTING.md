@@ -434,3 +434,14 @@ requires the same bytes.
 - **Selected but not taking the request:** polis-api's 502 (its handler not built), an unreachable polis-api, or a timeout falls to Node, so the caller gets Node's 404, the same answer as when the route is off.
 
 Votes, comments, the next comment and `/api/v3/delphi/me` are not touched by it. Proved by case 63 of `queue-rs/polis-api/conformance/nginx-routing.sh`.
+
+
+## The owner's sealed model keys (`delphiNarrativeKeys`)
+
+`/api/v3/delphi/narrative/keys` adds (POST), lists (GET) and revokes (DELETE) the signed-in owner's sealed model keys. Off by default: select `delphiNarrativeKeys` in `RUST_API_ROUTES` and set `POLIS_API_DELPHI_NARRATIVE_KEY_WRITES=1` together (the deploy check requires both). The database URL, identity database URL and accepted sealing keys reach polis-api through its env file; see `docs/configuration.md`.
+
+- **Off:** nothing is rendered for the path; Node answers its own 404.
+- **Selected:** every method reaches polis-api. Its own responses, including 401, 403, 405, 409, 413, 422 and 503, reach the caller unchanged. The request body is buffered; connect timeout is 100 ms, send 1 s and read 3 s, beyond the route's own 2 s deadline.
+- **Selected but unavailable:** a disabled handler's 502, an unreachable API or a proxy timeout falls back to Node's 404. A failed narrative database login check disables only these key routes until restart; malformed required settings still refuse API startup.
+
+Only this exact path is selected. Votes, comments, the next comment and other Delphi paths retain their existing routing. The routes use their own bounded writer and identity pools, and store the keys and their events in Postgres. Routing and fallback are covered by `queue-rs/polis-api/conformance/nginx-routing.sh`.

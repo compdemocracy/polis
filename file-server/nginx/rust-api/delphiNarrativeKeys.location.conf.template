@@ -1,0 +1,20 @@
+# The owner's sealed model keys: GET lists, POST adds and DELETE revokes.
+# Every method goes to polis-api when delphiNarrativeKeys is selected; its
+# own refusals, including 503, reach the caller unchanged. Node has no handler
+# for this path. A disabled handler's 502 or an unreachable/timed-out API
+# falls back to Node's 404, just as when this selector is off.
+# Buffer the body for that fallback. Read timeout exceeds the route's 2 s
+# deadline so its own 503 can reach the caller.
+location = /api/v3/delphi/narrative/keys {
+    proxy_pass http://$polis_api_target;
+    proxy_intercept_errors on;
+    error_page 502 504 = @polis_node_api;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+    proxy_set_header Connection close;
+    proxy_connect_timeout 100ms;
+    proxy_send_timeout 1s;
+    proxy_read_timeout 3s;
+    proxy_buffering off;
+    proxy_request_buffering on;
+}

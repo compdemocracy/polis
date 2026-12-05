@@ -117,9 +117,7 @@ polis_api_ready() {
           // A switch whose route has no name here is refused at 1, because
           // nginx would send it nothing: the treevite writes and login codes,
           // the treevite wave writes, the topic selection writes, and the
-          // moderation and participant comment lists. delphiNarrativeKeys is
-          // the name the settings script gives the narrative key routes; the
-          // renderer refuses it until nginx has a selector by that name.
+          // moderation and participant comment lists.
           const switchFor = new Map([
             ["adminPage", "POLIS_API_ADMIN_PAGE_READS"],
             ["allConversations", "POLIS_API_ALL_CONVERSATIONS_READS"],
