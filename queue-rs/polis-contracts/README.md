@@ -356,8 +356,9 @@ change).
 hold, for a job that must know that its text does. `Report::with_texts_that_hold`
 leaves that one out, and says which and why, for whoever serves the document.
 When the numbers are worked out again, the texts still name the document they
-were written from: serve the document its texts name, not the newest one, until
-there are texts for the newest.
+were written from: serve the newest complete numbers with only their matching
+texts. Missing text does not delay newer numbers; keep older captures as dated
+versions.
 
 **What a reader gets.** Comments can be held back after the document was stored
 (moderated out, say). `Report::for_reader` gives the same document without them:

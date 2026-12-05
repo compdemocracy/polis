@@ -24,8 +24,8 @@
 //!    ([`Report::for_reader`]).
 //!
 //! When the numbers are worked out again later, the texts still name the
-//! document they were written from. So serve the document the texts name, not
-//! the newest one, until there are texts for the newest.
+//! document they were written from. Serve the newest complete numbers with
+//! only their matching texts; older captures remain dated versions.
 //!
 //! **Votes are counts with names** (`agree`, `disagree`, `pass`), never signed
 //! numbers: whoever reads stored votes decodes them with the storage

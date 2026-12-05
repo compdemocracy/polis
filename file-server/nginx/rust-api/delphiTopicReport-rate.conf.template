@@ -1,0 +1,6 @@
+
+# delphiTopicReport: how many report requests this box sends to polis-api: 20 a
+# second, and 40 more at once (in the route's location). The key is a constant:
+# one state for the whole location on this box, whoever asks. Rendered only
+# when RUST_API_ROUTES names delphiTopicReport.
+limit_req_zone polis_topic_report zone=polis_topic_report:1m rate=20r/s;

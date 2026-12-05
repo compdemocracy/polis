@@ -427,6 +427,13 @@ const ROUTES: &[Route] = &[
         "delphi_topic_map::PATH"
     ),
     exact!(
+        delphi_topic_report,
+        ["GET", "HEAD"],
+        crate::delphi_topic_report::PATH,
+        ["POLIS_API_DELPHI_TOPIC_REPORT_READS"],
+        "delphi_topic_report::PATH"
+    ),
+    exact!(
         votes_famous,
         ["GET", "HEAD"],
         crate::votes_famous::PATH,
