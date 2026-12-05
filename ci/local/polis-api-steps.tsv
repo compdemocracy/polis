@@ -1,0 +1,19 @@
+# step	shard	coverage (ordered as the complete check)
+dependency-rule	format	routing dependency and source guard
+vendor-postgres	format	offline vendored postgres verification
+vendor-tests	format	Python test_vendor_postgres.py
+toolchain	format	rustup show active-toolchain
+format	format	cargo fmt -p polis-api --check
+clippy	clippy	Clippy all targets, default features
+clippy-db	clippy-db	Clippy all targets, db-tests
+db-current	db-current	full cargo test --locked -p polis-api --features db-tests, current shape
+sustained-votes	sustained-votes	release db-tests sustained_votes_keep_delivering -- --nocapture
+db-older	db-older	same full db-tests suite, older shape; install and remove template1 fixture
+release	images	release binary build
+api-image	images	API image build
+version-images	images	server image build and version-images.py
+startup-health	images	image-start.sh and Python test_api_health.py
+nginx-routing	nginx-routing	nginx-routing.sh
+shadow-failures	shadow-failures	nginx-shadow.sh (without optional --load/--measure)
+shadow-stack	images	shadow-stack.sh, real write and read shadow stacks
+statement-importance	images	statement-importance-run.sh

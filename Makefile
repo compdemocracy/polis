@@ -444,6 +444,42 @@ check-polis-cli-differential: ## Run polis-cli-differential checks
 check-polis-api: ## Run polis-api checks
 	@bash ci/local/polis-api.sh
 
+.PHONY: check-polis-api-format
+check-polis-api-format: ## Run the API format shard
+	@bash ci/local/polis-api.sh --shard format
+
+.PHONY: check-polis-api-clippy
+check-polis-api-clippy: ## Run the API clippy shard
+	@bash ci/local/polis-api.sh --shard clippy
+
+.PHONY: check-polis-api-clippy-db
+check-polis-api-clippy-db: ## Run the API clippy-db shard
+	@bash ci/local/polis-api.sh --shard clippy-db
+
+.PHONY: check-polis-api-db-current
+check-polis-api-db-current: ## Run the API db-current shard
+	@bash ci/local/polis-api.sh --shard db-current
+
+.PHONY: check-polis-api-sustained-votes
+check-polis-api-sustained-votes: ## Run the API sustained-votes shard
+	@bash ci/local/polis-api.sh --shard sustained-votes
+
+.PHONY: check-polis-api-db-older
+check-polis-api-db-older: ## Run the API db-older shard
+	@bash ci/local/polis-api.sh --shard db-older
+
+.PHONY: check-polis-api-images
+check-polis-api-images: ## Run the API images shard
+	@bash ci/local/polis-api.sh --shard images
+
+.PHONY: check-polis-api-nginx-routing
+check-polis-api-nginx-routing: ## Run the API nginx-routing shard
+	@bash ci/local/polis-api.sh --shard nginx-routing
+
+.PHONY: check-polis-api-shadow-failures
+check-polis-api-shadow-failures: ## Run the API shadow-failures shard
+	@bash ci/local/polis-api.sh --shard shadow-failures
+
 .PHONY: check-collective-statement-recordings
 check-collective-statement-recordings: ## Run collective-statement-recordings checks
 	@bash ci/local/collective-statement-recordings.sh

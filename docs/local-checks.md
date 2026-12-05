@@ -112,6 +112,49 @@ the API job derives `GITHUB_SHA` from the full checked-out commit using Git
 when it is unset or empty; an explicitly supplied hosted SHA is preserved.
 Local runs therefore need a real Git checkout or an explicit `GITHUB_SHA`.
 
+The API check also has nine independent entry points. The complete command
+retains its original order and stops with a nonzero status on a failing step;
+the hosted workflow still calls `make check-polis-api`.
+
+| Shard | Command | Coverage |
+| --- | --- | --- |
+| Format | `make check-polis-api-format` | Routing dependency/source guard, vendored PostgreSQL verification and tests, toolchain, formatting |
+| Clippy | `make check-polis-api-clippy` | All targets, default features |
+| Clippy with database tests | `make check-polis-api-clippy-db` | All targets, `db-tests` features |
+| Current database | `make check-polis-api-db-current` | Complete `db-tests` suite on the current shape |
+| Sustained votes | `make check-polis-api-sustained-votes` | The existing optimized sustained-vote test |
+| Older database | `make check-polis-api-db-older` | Complete `db-tests` suite on the older shape |
+| Images | `make check-polis-api-images` | Release build, API/server images, version comparison, startup/health, real shadow stack, statement importance, in dependency order |
+| Nginx routing | `make check-polis-api-nginx-routing` | Routing and fallback cases |
+| Shadow failures | `make check-polis-api-shadow-failures` | Shadow failure-mode cases |
+
+The database shards each start and remove their own PostgreSQL 17 container,
+named `$COMPOSE_PROJECT_NAME-<shard>-pg` (a process-specific name if unset).
+They use `POLIS_API_CHECK_PG_PORT` (default `25460`) and set their own API and
+authority database URLs. Give concurrent shards distinct project names, ports,
+and writable `CARGO_TARGET_DIR` directories. Separate database names on one
+server are insufficient: the older-shape fixture changes `template1`. The whole
+entry point keeps using the supplied API/authority database URLs sequentially,
+including its original fixture cleanup. Image consumers stay with their builds
+in one shard; there is no cross-host image or mutable Cargo target sharing.
+On shared hosts use owned image tags and the project/port variables above,
+including a unique `COMPOSE_PROJECT_NAME` for the image-start test. Keep the
+open-file limit at least `10240` for the loaded vote tests.
+
+`bash ci/local/polis-api.sh --list` lists every ordered step and its sole shard
+owner; append a shard name to list that shard. To verify command preservation,
+partitioning, error propagation and database cleanup, run
+`python3 ci/tests/test_polis_api_shards.py`. For coverage evidence, save the
+complete check and each of the nine shard logs from the same tree/toolchain,
+then run `python3 ci/polis_api_coverage.py whole.log shard-*.log`. The report
+lists each step and emitted Rust/Python test name, ignored/filtered counts and
+conformance case labels, with equal whole/shard counts. Missing, incomplete or
+duplicate shards fail the comparison. Shell conformance suites are accounted
+for by their emitted case labels and successful completion; measured latencies
+and connection counts are not compared. No new Rust test-name filtering or
+ignored-test policy is introduced. Optional `nginx-shadow.sh --load` and
+`--measure` remain outside this check, as before.
+
 The API entry point pins `RUST_TEST_THREADS=2` for its full Rust test suite,
 overriding any inherited value for that step. Local and hosted runs both use
 `make check-polis-api`. Each database test can open several pools: on a 14-core
