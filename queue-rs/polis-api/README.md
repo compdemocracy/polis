@@ -1603,15 +1603,20 @@ capture. The storage adapter must explicitly include a requested older capture
 within the existing document/byte bounds. `madeOfOlder` counts forms explicitly
 made from a historical capture.
 
-Freshness currently says `status: unknown`, `reason: capture_boundary_unavailable`,
-and `captured_at_ms`. The immutable inputs do not record a committed vote-history
-baseline. Capture timestamps and latest-answer totals cannot recover exact
-submission deltas: revotes, equal timestamps and transactions crossing capture
-would be miscounted. No activity count query runs until a comparable durable
-baseline is available. This is a launch integration dependency, not evidence of
-zero new votes or comments. Freshness metadata is outside the numbers digest and
-inside the response ETag; it does not modify the stored document or its text
-binding. No schema or participation-path change is made.
+Freshness says `fresh` when both raw-count deltas are zero, or `stale` when
+either is positive, with `captured_at_ms`, `new_votes`, and `new_comments`.
+One statement counts all vote rows and all submitted comments for the conversation
+once each on the report pool, capped by its statement timeout and remaining
+request deadline. Revotes, passes, importance rows and held-back comments count;
+creation timestamps and latest-answer totals are not submission boundaries.
+Counts are compared with `inputs.freshness` in the numbers job's captured atom.
+The storage adapter must bind each atom to its numbers output and include it in
+the bounded read. Reports without a baseline say `unknown` with
+`reason: capture_boundary_unavailable`; a count failure or a count below baseline
+refuses the request instead of claiming freshness. Deltas assume stored history
+has not been removed and replaced; raw totals cannot detect that replacement.
+Freshness is outside the numbers digest, inside the response ETag, and part of
+cache matching. No schema or participation-path change is made.
 
 Comments participants are not shown now (inactive, muted, moderated out, or not
 accepted under strict moderation: what `/api/v3/comments` leaves out) are taken
@@ -1620,8 +1625,8 @@ worked out. Everyone gets this form, moderators too; the route reads no
 identity. The ETag is the SHA-256 of the form sent.
 
 **Where it is stored** is one function, `stored` in
-`src/delphi_topic_report.rs`. It finds nothing yet: the result store's catalog
-has no family for the numbers. So the route, switched on today, answers
+`src/delphi_topic_report.rs`. It finds nothing yet: the adapter is not wired
+to the numbers job’s stored family. So the route, switched on today, answers
 `not_stored` for every conversation.
 
 Both switches default off: `POLIS_API_DELPHI_TOPIC_REPORT_READS=1` in polis-api

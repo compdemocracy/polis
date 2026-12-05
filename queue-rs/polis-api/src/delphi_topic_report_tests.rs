@@ -32,6 +32,7 @@ fn response_report(bytes: &[u8]) -> Report {
 fn take_apart(report: &Report) -> Stored {
     Stored {
         documents: vec![json(&report.without_texts())],
+        captures: BTreeMap::new(),
         how_groups_differ: report.how_groups_differ.iter().map(json).collect(),
         narratives: report
             .topics
@@ -78,6 +79,12 @@ fn with_older(newer: &Stored, older: &Stored) -> Stored {
     let both = |a: &Vec<Vec<u8>>, b: &Vec<Vec<u8>>| a.iter().chain(b).cloned().collect();
     Stored {
         documents: both(&newer.documents, &older.documents),
+        captures: newer
+            .captures
+            .iter()
+            .chain(&older.captures)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         how_groups_differ: both(&newer.how_groups_differ, &older.how_groups_differ),
         narratives: both(&newer.narratives, &older.narratives),
         statements: both(&newer.statements, &older.statements),
@@ -367,12 +374,131 @@ fn the_env_is_a_shadows() {
     }
 }
 
+fn captured(report: &Report, votes: u64, comments: u64) -> Stored {
+    let mut stored = take_apart(report);
+    stored.captures.insert(
+        report.numbers_sha256().unwrap(),
+        json(&serde_json::json!({
+            "schema": "polis-topic-report.inputs/1",
+            "inputs": {"read_at_ms": report.read_at_ms, "freshness": {
+                "vote_count": votes, "comment_count": comments, "newest_vote_created_ms": 203
+            }}
+        })),
+    );
+    stored
+}
+
+#[test]
+fn exact_counts_use_the_selected_capture_and_keep_unknown_for_legacy_reports() {
+    let old = report();
+    let new = later(&old);
+    let stored = with_older(&captured(&new, 12, 5), &captured(&old, 8, 3));
+    let current = Activity {
+        votes: 12,
+        comments: 5,
+    };
+    assert_eq!(
+        freshness(&new, &stored, Some(&current)),
+        Ok(contract::Freshness::Fresh {
+            captured_at_ms: new.read_at_ms,
+            new_votes: 0,
+            new_comments: 0
+        })
+    );
+    assert_eq!(
+        freshness(&old, &stored, Some(&current)),
+        Ok(contract::Freshness::Stale {
+            captured_at_ms: old.read_at_ms,
+            new_votes: 4,
+            new_comments: 2
+        })
+    );
+    for current in [
+        Activity {
+            votes: 7,
+            comments: 5,
+        },
+        Activity {
+            votes: 12,
+            comments: 2,
+        },
+    ] {
+        assert_eq!(freshness(&old, &stored, Some(&current)), Err(Refused::Busy));
+    }
+    assert_eq!(freshness(&old, &stored, None), Err(Refused::Busy));
+    let mut legacy = take_apart(&old);
+    legacy.captures.insert(
+        old.numbers_sha256().unwrap(),
+        json(&serde_json::json!({
+            "schema": "polis-topic-report.inputs/1", "inputs": {"read_at_ms": old.read_at_ms}
+        })),
+    );
+    assert!(matches!(
+        freshness(&old, &legacy, None),
+        Ok(contract::Freshness::Unknown { .. })
+    ));
+    legacy
+        .captures
+        .insert(old.numbers_sha256().unwrap(), b"{}".to_vec());
+    assert_eq!(
+        freshness(&old, &legacy, Some(&current)),
+        Err(Refused::Unreadable)
+    );
+    let mut mismatch = captured(&new, 12, 5);
+    mismatch.captures.insert(
+        old.numbers_sha256().unwrap(),
+        mismatch.captures[&new.numbers_sha256().unwrap()].clone(),
+    );
+    assert_eq!(
+        freshness(&old, &mismatch, Some(&current)),
+        Err(Refused::Unreadable)
+    );
+}
+
+#[tokio::test]
+async fn activity_changes_invalidate_the_form_and_etag_without_changing_numbers() {
+    let report = report();
+    let stored = captured(&report, 10, 3);
+    let state = State::default();
+    let place = state.admit().unwrap();
+    let mut read = read_of(stored.clone(), &[]);
+    read.activity = Some(Activity {
+        votes: 10,
+        comments: 3,
+    });
+    let first = state.form(read, place.clone()).await.unwrap();
+    let mut read = read_of(stored.clone(), &[]);
+    read.activity = Some(Activity {
+        votes: 11,
+        comments: 3,
+    });
+    let next = state.form(read, place.clone()).await.unwrap();
+    assert_ne!(
+        first.body.as_ref().unwrap().tag,
+        next.body.as_ref().unwrap().tag
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&next.body.as_ref().unwrap().plain).unwrap();
+    assert_eq!(value["freshness"]["new_votes"], 1);
+    assert_eq!(value["freshness"]["new_comments"], 0);
+    assert_eq!(value["freshness"]["status"], "stale");
+    assert_eq!(value["version"], report.numbers_sha256().unwrap());
+    let mut read = read_of(stored, &[]);
+    read.activity = Some(Activity {
+        votes: 11,
+        comments: 3,
+    });
+    let again = state.form(read, place).await.unwrap();
+    assert!(Arc::ptr_eq(&next, &again));
+}
+
 fn read_of(stored: Stored, shown: &[i32]) -> Read {
     Read {
         zid: 7,
         stored,
         shown: shown.to_vec(),
         version: None,
+        activity: None,
     }
 }
 
@@ -510,6 +636,7 @@ fn the_forms_kept_are_bounded_and_the_least_used_goes_first() {
         Arc::new(Form {
             stored: [n; 32],
             version: None,
+            activity: None,
             comments: vec![],
             held_back: BTreeSet::new(),
             body: Ok(Body {
@@ -522,10 +649,10 @@ fn the_forms_kept_are_bounded_and_the_least_used_goes_first() {
     for n in 0..FORMS_KEPT as u8 {
         state.keep(form(n, 1));
     }
-    assert!(state.kept(&[0; 32], &[], None).is_some());
+    assert!(state.kept(&[0; 32], &[], None, None).is_some());
     state.keep(form(200, 1));
-    assert!(state.kept(&[0; 32], &[], None).is_some());
-    assert!(state.kept(&[1; 32], &[], None).is_none());
+    assert!(state.kept(&[0; 32], &[], None, None).is_some());
+    assert!(state.kept(&[1; 32], &[], None, None).is_none());
     assert_eq!(lock(&state.0.forms).len(), FORMS_KEPT);
     state.keep(form(201, FORM_BYTES_KEPT));
     assert_eq!(lock(&state.0.forms).len(), 1);
@@ -624,6 +751,188 @@ mod database {
     }
 
     const TARGET: &str = "/api/v3/delphi/topicReport?report_id=r1";
+
+    fn vote_history(c: &mut postgres::Client) {
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS votes(zid integer, pid integer, tid integer,
+            vote smallint, high_priority boolean, created bigint);
+            CREATE INDEX ON votes(zid);",
+        )
+        .unwrap();
+    }
+
+    fn append_vote(
+        c: &mut impl postgres::GenericClient,
+        choice: crate::votes::VoteChoice,
+        important: bool,
+    ) {
+        let stored =
+            i16::try_from(crate::votes::StorageConvention::CURRENT.encode(choice)).unwrap();
+        c.execute(
+            "INSERT INTO votes(zid,pid,tid,vote,high_priority,created) VALUES($1,1,2,$2,$3,203)",
+            &[&ZID, &stored, &important],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_counts_include_revotes_passes_importance_and_held_back_comments() {
+        let db = tokio::task::spawn_blocking(|| {
+            let db = database("report_counts");
+            vote_history(&mut db.connect());
+            db
+        })
+        .await
+        .unwrap();
+        let app = app(&db);
+        let baseline = report().comments.len() as u64;
+        stores(&app, captured(&report(), 0, baseline));
+        let first = ask(&app, TARGET, &[]).await;
+        assert_eq!(first.status, 200);
+        let tag = header(&first, "ETag").unwrap().to_owned();
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&first)).unwrap();
+        assert_eq!(value["freshness"]["status"], "fresh");
+        let config = db.config.clone();
+        // Uncommitted submissions remain invisible; creation timestamps are
+        // identical. Only committed raw rows change the later observation.
+        let (ready, wait_ready) = tokio::sync::oneshot::channel();
+        let (commit, wait_commit) = std::sync::mpsc::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut c = config.connect(postgres::NoTls).unwrap();
+            let mut tx = c.transaction().unwrap();
+            use crate::votes::VoteChoice::{Agree, Disagree, Pass};
+            for (choice, important) in [
+                (Agree, false),
+                (Disagree, false),
+                (Pass, false),
+                (Agree, true),
+            ] {
+                append_vote(&mut tx, choice, important);
+            }
+            tx.execute(
+                "INSERT INTO comments(zid,tid,mod,active) VALUES($1,999,1,false)",
+                &[&ZID],
+            )
+            .unwrap();
+            ready.send(()).unwrap();
+            wait_commit.recv().unwrap();
+            tx.commit().unwrap();
+        });
+        wait_ready.await.unwrap();
+        let unchanged = ask(&app, TARGET, &[("if-none-match", &tag)]).await;
+        assert_eq!(unchanged.status, 304);
+        commit.send(()).unwrap();
+        writer.await.unwrap();
+        let next = ask(&app, TARGET, &[("if-none-match", &tag)]).await;
+        assert_eq!(served(&next), report());
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&next)).unwrap();
+        assert_eq!(
+            value["freshness"],
+            serde_json::json!({"status":"stale",
+            "captured_at_ms":report().read_at_ms, "new_votes":4, "new_comments":1})
+        );
+        assert_ne!(header(&next, "ETag"), Some(tag.as_str()));
+        let config = db.config.clone();
+        tokio::task::spawn_blocking(move || {
+            config
+                .connect(postgres::NoTls)
+                .unwrap()
+                .execute(
+                    "INSERT INTO comments(zid,tid,mod,active) VALUES($1,1000,1,false)",
+                    &[&ZID],
+                )
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let comment_only = ask(&app, TARGET, &[]).await;
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&comment_only)).unwrap();
+        assert_eq!(value["freshness"]["new_votes"], 4);
+        assert_eq!(value["freshness"]["new_comments"], 2);
+        // The same observation compares against the explicitly selected version.
+        let old = report();
+        let new = later(&old);
+        stores(
+            &app,
+            with_older(
+                &captured(&new, 4, baseline + 2),
+                &captured(&old, 0, baseline),
+            ),
+        );
+        let current = ask(&app, TARGET, &[]).await;
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&current)).unwrap();
+        assert_eq!(value["freshness"]["status"], "fresh");
+        let historical = ask(
+            &app,
+            &format!("{TARGET}&version={}", old.numbers_sha256().unwrap()),
+            &[],
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&historical)).unwrap();
+        assert_eq!(value["freshness"]["new_votes"], 4);
+        assert_eq!(value["freshness"]["new_comments"], 2);
+        tokio::task::spawn_blocking(move || drop((app, db)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blocked_count_refuses_within_its_limit_and_legacy_needs_no_count() {
+        let db = tokio::task::spawn_blocking(|| {
+            let db = database("report_count_timeout");
+            vote_history(&mut db.connect());
+            db
+        })
+        .await
+        .unwrap();
+        let app = app(&db);
+        stores(&app, captured(&report(), 0, report().comments.len() as u64));
+        let config = db.config.clone();
+        let (ready, wait_ready) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let mut c = config.connect(postgres::NoTls).unwrap();
+            let mut tx = c.transaction().unwrap();
+            tx.batch_execute("LOCK TABLE votes IN ACCESS EXCLUSIVE MODE")
+                .unwrap();
+            ready.send(()).unwrap();
+            wait_release.recv().unwrap();
+            tx.rollback().unwrap();
+        });
+        wait_ready.await.unwrap();
+        let blocked = ask(&app, TARGET, &[]).await;
+        assert_eq!(blocked.status, 503);
+        assert_eq!(header(&blocked, "Retry-After"), Some(contract::RETRY_AFTER));
+        // A baseline-free report does not wait on the vote table at all.
+        stores(&app, take_apart(&report()));
+        let legacy = ask(&app, TARGET, &[]).await;
+        assert_eq!(legacy.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&legacy)).unwrap();
+        assert_eq!(value["freshness"]["status"], "unknown");
+        let mut legacy_atom = take_apart(&report());
+        legacy_atom.captures.insert(
+            report().numbers_sha256().unwrap(),
+            json(&serde_json::json!({
+                "schema": "polis-topic-report.inputs/1",
+                "inputs": {"read_at_ms": report().read_at_ms}
+            })),
+        );
+        stores(&app, legacy_atom);
+        let legacy = ask(&app, TARGET, &[]).await;
+        assert_eq!(legacy.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&legacy)).unwrap();
+        assert_eq!(value["freshness"]["status"], "unknown");
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        stores(&app, captured(&report(), 0, report().comments.len() as u64));
+        assert_eq!(ask(&app, TARGET, &[]).await.status, 200);
+        // A replica behind the captured total or removed history is not zero.
+        stores(&app, captured(&report(), 1, report().comments.len() as u64));
+        assert_eq!(ask(&app, TARGET, &[]).await.status, 503);
+        tokio::task::spawn_blocking(move || drop((app, db)))
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn the_request_is_answered_from_what_is_stored_and_shown_now() {

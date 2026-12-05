@@ -34,10 +34,20 @@ pub struct Version {
 }
 
 /// Missing capture provenance is unknown, never evidence of no new activity.
-/// Exact deltas require a durable, comparable committed-history baseline.
+/// Deltas compare raw stored vote rows and submitted comments with the capture.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Freshness {
+    Fresh {
+        captured_at_ms: u64,
+        new_votes: u64,
+        new_comments: u64,
+    },
+    Stale {
+        captured_at_ms: u64,
+        new_votes: u64,
+        new_comments: u64,
+    },
     Unknown {
         captured_at_ms: u64,
         reason: UnknownReason,

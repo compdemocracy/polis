@@ -16,8 +16,8 @@
 //!    worked out again.
 //!
 //! **Where it is stored** is one function, [`stored`], which today finds
-//! nothing: the result store has no family for the numbers yet. Everything
-//! else here is as it will be.
+//! nothing: the adapter is not yet wired to the numbers job’s stored family.
+//! The bounded read below describes what that integration must provide.
 //!
 //! **Who**: anyone who holds the report id, and everyone gets the same form,
 //! moderators too. The route reads no identity.
@@ -45,7 +45,7 @@ use crate::{
     route::{self, App, Res},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -124,6 +124,10 @@ pub fn env_from_setting(value: Option<&str>) -> anyhow::Result<String> {
 pub(crate) struct Stored {
     /// Numbers documents, newest first, without texts.
     pub(crate) documents: Vec<Vec<u8>>,
+    /// Captured atom envelopes, keyed by the numbers digest of the job that
+    /// published each document. The store must verify that job/atom binding.
+    /// Older stored reports may have no atom or no freshness in their atom.
+    pub(crate) captures: BTreeMap<String, Vec<u8>>,
     /// Texts, newest first in each list: the first that holds is in.
     pub(crate) how_groups_differ: Vec<Vec<u8>>,
     pub(crate) narratives: Vec<Vec<u8>>,
@@ -141,7 +145,16 @@ impl Stored {
     }
 
     fn bytes(&self) -> usize {
-        self.parts().into_iter().flatten().map(Vec::len).sum()
+        self.parts()
+            .into_iter()
+            .flatten()
+            .map(Vec::len)
+            .sum::<usize>()
+            + self
+                .captures
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
     }
 
     /// The SHA-256 of all of it: what a form is kept under.
@@ -154,6 +167,12 @@ impl Stored {
                 sha.update(bytes);
             }
         }
+        for (key, value) in &self.captures {
+            sha.update((key.len() as u64).to_be_bytes());
+            sha.update(key);
+            sha.update((value.len() as u64).to_be_bytes());
+            sha.update(value);
+        }
         sha.finalize().into()
     }
 }
@@ -162,12 +181,14 @@ impl Stored {
 /// [`MAX_DOCUMENTS`] documents and [`MAX_STORED_BYTES`], counted in the
 /// statement before any of it crosses the connection.
 ///
-/// It finds nothing today, and sends no statement. The result store takes a
-/// document only under a family of its catalog, and there is none for the
-/// numbers. When there is one, this function reads, in `env` for `zid`:
+/// It finds nothing today, and sends no statement. The adapter is not yet
+/// wired to the numbers job’s stored family. Its integration must read,
+/// in `env` for `zid`:
 ///
 /// - the numbers job's published documents, newest first, and any older one a
 ///   stored text names;
+/// - each numbers job's immutable input atom (`spec.atom.wire`), keyed by
+///   that output's numbers digest in `captures`, within the same byte bound;
 /// - the texts published for them: how the groups differ, each topic's
 ///   narrative and each topic's statement, newest first.
 ///
@@ -208,12 +229,122 @@ fn shown(c: &mut postgres::Client, zid: i32) -> anyhow::Result<Vec<i32>> {
     Ok(row.try_get(0)?)
 }
 
+/// Raw history rows and all submitted comments, never latest-answer totals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Activity {
+    votes: u64,
+    comments: u64,
+}
+
+/// One statement takes one MVCC snapshot and counts each table once. The
+/// conversation indexes bound the scan; this uses only the report read pool.
+/// Its statement timeout is capped by the remaining request deadline.
+fn activity(c: &mut postgres::Client, zid: i32, deadline: Instant) -> anyhow::Result<Activity> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(
+        !remaining.is_zero(),
+        crate::db::Unavailable("report deadline".into())
+    );
+    let mut tx = c.transaction()?;
+    let timeout = remaining
+        .min(pool_limits().statement_timeout)
+        .as_millis()
+        .max(1);
+    tx.query_one(
+        "SELECT set_config('statement_timeout', $1, true)",
+        &[&format!("{timeout}ms")],
+    )?;
+    let row = tx.query_one(
+        "SELECT (SELECT count(*) FROM public.votes WHERE zid=$1), \
+                (SELECT count(*) FROM public.comments WHERE zid=$1)",
+        &[&zid],
+    )?;
+    let counts = Activity {
+        votes: u64::try_from(row.try_get::<_, i64>(0)?)?,
+        comments: u64::try_from(row.try_get::<_, i64>(1)?)?,
+    };
+    tx.commit()?;
+    Ok(counts)
+}
+
+// Decode only capture metadata; the immutable numbers schema stays unchanged.
+#[derive(serde::Deserialize)]
+struct Capture {
+    schema: String,
+    inputs: CaptureInputs,
+}
+#[derive(serde::Deserialize)]
+struct CaptureInputs {
+    read_at_ms: u64,
+    freshness: Option<CaptureCounts>,
+}
+#[derive(serde::Deserialize)]
+struct CaptureCounts {
+    vote_count: u64,
+    comment_count: u64,
+    newest_vote_created_ms: Option<u64>,
+}
+
+fn freshness(
+    report: &Report,
+    stored: &Stored,
+    current: Option<&Activity>,
+) -> Result<contract::Freshness, Refused> {
+    let digest = report.numbers_sha256().map_err(|_| Refused::Unreadable)?;
+    let baseline = stored
+        .captures
+        .get(&digest)
+        .map(|wire| {
+            let capture: Capture = serde_json::from_slice(wire).map_err(|_| Refused::Unreadable)?;
+            if capture.schema != "polis-topic-report.inputs/1"
+                || capture.inputs.read_at_ms != report.read_at_ms
+            {
+                return Err(Refused::Unreadable);
+            }
+            Ok(capture.inputs.freshness)
+        })
+        .transpose()?
+        .flatten();
+    let Some(baseline) = baseline else {
+        return Ok(contract::Freshness::Unknown {
+            captured_at_ms: report.read_at_ms,
+            reason: contract::UnknownReason::CaptureBoundaryUnavailable,
+        });
+    };
+    // Creation time is provenance, not an event boundary: equal timestamps
+    // and transactions committed after capture still count by raw row delta.
+    let _ = baseline.newest_vote_created_ms;
+    let current = current.ok_or(Refused::Busy)?;
+    let new_votes = current
+        .votes
+        .checked_sub(baseline.vote_count)
+        .ok_or(Refused::Busy)?;
+    let new_comments = current
+        .comments
+        .checked_sub(baseline.comment_count)
+        .ok_or(Refused::Busy)?;
+    Ok(if new_votes == 0 && new_comments == 0 {
+        contract::Freshness::Fresh {
+            captured_at_ms: report.read_at_ms,
+            new_votes,
+            new_comments,
+        }
+    } else {
+        contract::Freshness::Stale {
+            captured_at_ms: report.read_at_ms,
+            new_votes,
+            new_comments,
+        }
+    })
+}
+
 /// What one request read.
 struct Read {
     zid: i32,
     stored: Stored,
     shown: Vec<i32>,
     version: Option<String>,
+    activity: Option<Activity>,
 }
 
 enum Found {
@@ -229,6 +360,7 @@ fn read(
     report_id: &str,
     state: &State,
     version: Option<String>,
+    deadline: Instant,
 ) -> anyhow::Result<Found> {
     // As getZidFromReport: no row, a null and a zero name no conversation.
     let zid = c
@@ -255,11 +387,22 @@ fn read(
     if shown.len() > MAX_SHOWN {
         return Ok(Found::TooLarge);
     }
+    let needs_activity = stored.captures.iter().any(|(digest, wire)| {
+        version.as_ref().is_none_or(|v| v == digest)
+            && serde_json::from_slice::<Capture>(wire)
+                .is_ok_and(|capture| capture.inputs.freshness.is_some())
+    });
+    let activity = if needs_activity {
+        Some(activity(c, zid, deadline)?)
+    } else {
+        None
+    };
     Ok(Found::Read(Read {
         zid,
         stored,
         shown,
         version,
+        activity,
     }))
 }
 
@@ -499,6 +642,7 @@ struct Form {
     /// those of them that were not shown. Without a document, no comments.
     stored: [u8; 32],
     version: Option<String>,
+    activity: Option<Activity>,
     comments: Vec<i32>,
     held_back: BTreeSet<i32>,
     body: Result<Body, Refused>,
@@ -524,18 +668,14 @@ fn body(
     report: &Report,
     held_back: &BTreeSet<i32>,
     versions: Vec<contract::Version>,
+    freshness: contract::Freshness,
 ) -> Result<Body, Refused> {
     let version = report.numbers_sha256().map_err(|_| Refused::Unreadable)?;
     let response = contract::ReportResponse {
         report: report.for_reader(held_back),
         version,
         versions,
-        // Neither latest-answer totals nor timestamps are a committed history
-        // boundary. Until capture stores one, do not invent zero or a delta.
-        freshness: contract::Freshness::Unknown {
-            captured_at_ms: report.read_at_ms,
-            reason: contract::UnknownReason::CaptureBoundaryUnavailable,
-        },
+        freshness,
     };
     let plain = serde_json::to_vec(&response).map_err(|_| Refused::Unreadable)?;
     if plain.len() > MAX_FORM_BYTES {
@@ -591,13 +731,17 @@ fn make(read: &Read, stored: [u8; 32]) -> (Form, Making) {
     let form = Form {
         stored,
         version: read.version.clone(),
+        activity: read.activity.clone(),
         body: report
             .ok_or(if read.version.is_some() {
                 Refused::UnknownVersion
             } else {
                 Refused::Unreadable
             })
-            .and_then(|report| body(report, &held_back, versions)),
+            .and_then(|report| {
+                let freshness = freshness(report, &read.stored, read.activity.as_ref())?;
+                body(report, &held_back, versions, freshness)
+            }),
         comments,
         held_back,
     };
@@ -662,10 +806,17 @@ impl State {
 
     /// The kept form of what was read, if it still is that form: the same
     /// stored bytes, and the same of its comments not shown.
-    fn kept(&self, stored: &[u8; 32], shown: &[i32], version: Option<&str>) -> Option<Arc<Form>> {
+    fn kept(
+        &self,
+        stored: &[u8; 32],
+        shown: &[i32],
+        version: Option<&str>,
+        activity: Option<&Activity>,
+    ) -> Option<Arc<Form>> {
         let mut forms = lock(&self.0.forms);
         let at = forms.iter().position(|f| {
             f.stored == *stored
+                && f.activity.as_ref() == activity
                 && f.version.as_deref() == version
                 && f.held_back == not_shown(&f.comments, shown)
         })?;
@@ -723,7 +874,12 @@ impl State {
         })
         .await
         .map_err(|_| Refused::Busy)?;
-        if let Some(form) = self.kept(&stored, &read.shown, read.version.as_deref()) {
+        if let Some(form) = self.kept(
+            &stored,
+            &read.shown,
+            read.version.as_deref(),
+            read.activity.as_ref(),
+        ) {
             return Ok(form);
         }
         let Ok(making) = self.0.making.clone().try_acquire_owned() else {
@@ -731,7 +887,12 @@ impl State {
         };
         let mut maker = self.0.maker.clone().lock_owned().await;
         // Another request may have made it meanwhile.
-        if let Some(form) = self.kept(&stored, &read.shown, read.version.as_deref()) {
+        if let Some(form) = self.kept(
+            &stored,
+            &read.shown,
+            read.version.as_deref(),
+            read.activity.as_ref(),
+        ) {
             return Ok(form);
         }
         if let Some(next) = *maker {
@@ -887,13 +1048,21 @@ async fn answer(
     query: Query,
     place: Place,
 ) -> Result<Answer, Refused> {
+    let deadline = Instant::now() + DEADLINE;
     let report_id = query.report_id.ok_or(Refused::MissingReport)?;
     let requested_version = query.version.is_some();
     let (asked, reading, held) = (report_id.clone(), state.clone(), place.clone());
     let found = pool
         .with(move |c| {
             let _place = held;
-            crate::delphi_topic_map::classified(read(c, &env, &asked, &reading, query.version))
+            crate::delphi_topic_map::classified(read(
+                c,
+                &env,
+                &asked,
+                &reading,
+                query.version,
+                deadline,
+            ))
         })
         .await
         // No connection, or the database slower than its limits.
