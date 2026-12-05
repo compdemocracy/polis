@@ -44,6 +44,9 @@ const PACE: u32 = 3;
 const CODE: &str = "0123456789abcdef0123456789abcdef01234567";
 static BUILT: Mutex<bool> = Mutex::new(false);
 
+#[path = "support/math_retention.rs"]
+mod retention;
+
 fn admin_url() -> String {
     std::env::var("POLIS_JOBS_TEST_DATABASE_URL")
         .expect("POLIS_JOBS_TEST_DATABASE_URL is required with --features jobs-integration")

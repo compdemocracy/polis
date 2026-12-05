@@ -114,6 +114,9 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/joint_worker_load.rs"]
+pub mod joint;
+
 use polis_pca_kmeans::kmeans::{BaseCluster, GroupCluster};
 use polis_pca_kmeans::state::{read_kmeans, read_pca, read_repness};
 use polis_pca_kmeans::votes::{SOURCE_AGREE_EXPORT, StorageConvention};

@@ -217,3 +217,12 @@ fn scores_at_their_cap(site: &Site, phase: &str, running: &AtomicBool) -> Vec<St
 fn participation_is_answered_as_when_idle_while_both_workers_run_at_their_caps() {
     load::series(Some(&scores_at_their_cap));
 }
+
+#[test]
+#[ignore = "released workers with vote, comment and next-comment SQL: disk-backed PostgreSQL and a quiet host; ci/math-joint-load.sh"]
+fn participation_is_answered_with_released_workers_separately_and_together() {
+    load::joint::series(
+        env!("CARGO_BIN_EXE_polis-routing-jobs"),
+        &RuleConfig::StoredWeights1.to_plain(),
+    );
+}

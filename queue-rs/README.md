@@ -352,6 +352,61 @@ rows cannot be read in time is skipped for that pass and reported, never the
 others; active chains admitted under another label are left alone. Tests:
 `tests/math_chains.rs`.
 
+**Stored math history and removal.** PostgreSQL holds the chain, admission,
+capture, seed, admission manifest, task frame, step input, result, queue job,
+run, attempt and completion log. Inputs are deduplicated by their bytes within
+an environment and conversation. A capture size limit, one running job, or a
+delay between attempts bounds individual work or its rate; none bounds the
+accumulated rows or bytes. There is currently no automatic retention sweep,
+age limit or storage budget for math or comment scores. Restarting a worker,
+removing a conversation from its list, or switching it off deletes nothing.
+
+The existing `math_job_delete(env, job)` function is a guarded removal
+primitive, not a policy. It refuses unfinished jobs, jobs with results, active
+roots and protected references; it can splice a finished middle job only after
+its successor finishes. On success it removes that job's admission and queue
+records, attempts and logs. Results must be removed explicitly first, in the
+same transaction if removal must be atomic. Inputs are not swept. A result's
+input foreign key protects that input, but captures, seeds and upstream results
+are also named inside stored manifests, without equivalent foreign keys.
+Deleting rows merely because no result foreign key names them is unsafe.
+Retention must preserve current tails, readers' results, and all inputs or
+outputs needed by pending and downstream work. Row deletion makes space
+reusable after vacuum; it does not promise smaller relation files or reclaim
+WAL. No automatic deletion is enabled here. Database tests of the existing
+boundary are in `tests/support/math_retention.rs`, included by `math_chains`.
+
+**Manual joint worker load test.** `ci/math-joint-load.sh --compile-only`
+builds the released math executable and joint test without starting database
+traffic. On a reserved quiet host, from the repository root:
+
+```sh
+COMPOSE_PROJECT_NAME=joint-worker-test POLIS_RECOVERY_PG_PORT=45765 \
+POLIS_MATH_LOAD_EXPORT=/path/to/pinned-export bash ci/math-joint-load.sh --run
+```
+
+The pinned export and its digests are documented in
+`tests/math_participation_load.rs`. The runner owns a fresh target directory,
+disk-backed two-CPU PostgreSQL container and volume, and host monitors. It
+refuses resource reuse and retains logs after cleanup. It runs three series;
+each compares math alone, scores alone, and both released worker processes
+against participation-only controls, with paced and surge traffic. Workers
+share the same source label and use their default pace and poll settings.
+Both must store results during their measured window. Votes and comments
+must have no errors or lost writes; comment p95 uses the existing control
+plus 20 ms bound. The existing vote/next-comment comparison and pacing are
+unchanged, including its control-plus-five-percent next-comment miss allowance.
+Database CPU, worker relation sizes, attempt counts and cumulative WAL are
+recorded; incremental average database CPU must stay within the existing
+worker budget, including when both workers run together. WAL includes
+participation writes. Inspect the continuous host logs before accepting a run.
+
+This is SQL contention coverage, including the comment writer's real insert
+and numbering trigger. It does not cover HTTP, identity or admission pools,
+shadow/report workloads, physical space reclamation, or pressure-based worker
+shedding. Compilation and the untimed comment/retention tests are not a load
+verdict. The older narrowed-list/backlog series remains a separate requirement.
+
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its
 conversation forever. The daemon now releases it: after a terminal reply
