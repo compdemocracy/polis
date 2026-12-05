@@ -1,0 +1,559 @@
+{
+ "inputs": {
+  "run": {
+   "job_id": "00000000-0000-4000-8000-000000000001",
+   "created_at": "2026-11-01T00:00:00Z",
+   "selection": "participant_visible/1",
+   "topic_model": "example-namer"
+  },
+  "read_at_ms": 1764547200000,
+  "math": {
+   "env": "example",
+   "tick": 412
+  },
+  "conversation": {
+   "title": "What should our town do about its river?",
+   "participants": 170,
+   "comments": {
+    "submitted": 15,
+    "moderated_out": 3,
+    "waiting": 2
+   },
+   "first_vote_ms": 1764000000000,
+   "last_vote_ms": 1764500000000
+  },
+  "groups": [
+   {
+    "id": 0,
+    "members": 40,
+    "representative": [
+     {
+      "comment": 3,
+      "by": "agree"
+     },
+     {
+      "comment": 5,
+      "by": "agree"
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "members": 20,
+    "representative": [
+     {
+      "comment": 3,
+      "by": "disagree"
+     },
+     {
+      "comment": 5,
+      "by": "disagree"
+     }
+    ]
+   },
+   {
+    "id": 2,
+    "members": 100,
+    "representative": [
+     {
+      "comment": 5,
+      "by": "agree"
+     }
+    ]
+   }
+  ],
+  "comments": [
+   {
+    "id": 0,
+    "text": "The river path should stay open to everyone.",
+    "votes": {
+     "agree": 149,
+     "disagree": 2,
+     "pass": 6
+    },
+    "important": 30,
+    "groups": [
+     {
+      "agree": 38,
+      "disagree": 0,
+      "pass": 0
+     },
+     {
+      "agree": 18,
+      "disagree": 0,
+      "pass": 1
+     },
+     {
+      "agree": 90,
+      "disagree": 2,
+      "pass": 4
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "text": "Build a car park on the river bank.",
+    "votes": {
+     "agree": 4,
+     "disagree": 143,
+     "pass": 7
+    },
+    "important": 20,
+    "groups": [
+     {
+      "agree": 1,
+      "disagree": 36,
+      "pass": 2
+     },
+     {
+      "agree": 0,
+      "disagree": 19,
+      "pass": 0
+     },
+     {
+      "agree": 3,
+      "disagree": 88,
+      "pass": 5
+     }
+    ]
+   },
+   {
+    "id": 2,
+    "text": "We need to test the water every week.",
+    "votes": {
+     "agree": 132,
+     "disagree": 7,
+     "pass": 5
+    },
+    "important": 60,
+    "groups": [
+     {
+      "agree": 30,
+      "disagree": 2,
+      "pass": 3
+     },
+     {
+      "agree": 17,
+      "disagree": 1,
+      "pass": 0
+     },
+     {
+      "agree": 85,
+      "disagree": 4,
+      "pass": 2
+     }
+    ]
+   },
+   {
+    "id": 3,
+    "text": "Dogs should be on a lead by the river.",
+    "votes": {
+     "agree": 82,
+     "disagree": 61,
+     "pass": 3
+    },
+    "important": 5,
+    "groups": [
+     {
+      "agree": 30,
+      "disagree": 5,
+      "pass": 0
+     },
+     {
+      "agree": 2,
+      "disagree": 16,
+      "pass": 0
+     },
+     {
+      "agree": 50,
+      "disagree": 40,
+      "pass": 3
+     }
+    ]
+   },
+   {
+    "id": 4,
+    "text": "Plant more trees along the water.",
+    "votes": {
+     "agree": 150,
+     "disagree": 2,
+     "pass": 1
+    },
+    "important": 12,
+    "groups": [
+     {
+      "agree": 36,
+      "disagree": 1,
+      "pass": 1
+     },
+     {
+      "agree": 19,
+      "disagree": 0,
+      "pass": 0
+     },
+     {
+      "agree": 95,
+      "disagree": 1,
+      "pass": 0
+     }
+    ]
+   },
+   {
+    "id": 5,
+    "text": "The council should publish what the cleaning costs.",
+    "votes": {
+     "agree": 144,
+     "disagree": 9,
+     "pass": 2
+    },
+    "important": 8,
+    "groups": [
+     {
+      "agree": 39,
+      "disagree": 0,
+      "pass": 0
+     },
+     {
+      "agree": 7,
+      "disagree": 9,
+      "pass": 1
+     },
+     {
+      "agree": 98,
+      "disagree": 0,
+      "pass": 1
+     }
+    ]
+   },
+   {
+    "id": 6,
+    "text": "Hold the summer fair by the river again.",
+    "votes": {
+     "agree": 32,
+     "disagree": 3,
+     "pass": 1
+    },
+    "important": 2,
+    "groups": [
+     {
+      "agree": 12,
+      "disagree": 1,
+      "pass": 0
+     },
+     {
+      "agree": 0,
+      "disagree": 0,
+      "pass": 0
+     },
+     {
+      "agree": 20,
+      "disagree": 2,
+      "pass": 1
+     }
+    ]
+   },
+   {
+    "id": 7,
+    "text": "Close the road by the river on Sundays.",
+    "votes": {
+     "agree": 75,
+     "disagree": 74,
+     "pass": 7
+    },
+    "important": 9,
+    "groups": [
+     {
+      "agree": 20,
+      "disagree": 18,
+      "pass": 1
+     },
+     {
+      "agree": 10,
+      "disagree": 9,
+      "pass": 0
+     },
+     {
+      "agree": 45,
+      "disagree": 47,
+      "pass": 6
+     }
+    ]
+   },
+   {
+    "id": 8,
+    "text": "Lights on the path would make it safer at night.",
+    "votes": {
+     "agree": 131,
+     "disagree": 7,
+     "pass": 6
+    },
+    "important": 15,
+    "groups": [
+     {
+      "agree": 35,
+      "disagree": 1,
+      "pass": 2
+     },
+     {
+      "agree": 16,
+      "disagree": 1,
+      "pass": 1
+     },
+     {
+      "agree": 80,
+      "disagree": 5,
+      "pass": 3
+     }
+    ]
+   }
+  ],
+  "topics": [
+   {
+    "level": 0,
+    "cluster": 0,
+    "name": "The path",
+    "comments": [
+     0,
+     3,
+     7,
+     8
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 1,
+    "name": "Clean water",
+    "comments": [
+     2,
+     4,
+     5
+    ]
+   },
+   {
+    "level": 0,
+    "cluster": 2,
+    "name": "Events",
+    "comments": [
+     6
+    ]
+   },
+   {
+    "level": 1,
+    "cluster": 0,
+    "name": "Paths and roads",
+    "comments": [
+     0,
+     3,
+     7,
+     8
+    ]
+   },
+   {
+    "level": 1,
+    "cluster": 1,
+    "name": "The river and its banks",
+    "comments": [
+     1,
+     2,
+     4,
+     5,
+     6
+    ]
+   }
+  ]
+ },
+ "how_groups_differ": {
+  "groups": [
+   {
+    "group": "A",
+    "sentences": [
+     {
+      "clauses": [
+       {
+        "text": "Group A would have dogs on a lead by the river.",
+        "claims": [
+         {
+          "comment": 3,
+          "sides": [
+           {
+            "group": "A",
+            "side": "agrees"
+           },
+           {
+            "group": "B",
+            "side": "disagrees"
+           },
+           {
+            "group": "C",
+            "side": "split"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "group": "B",
+    "sentences": [
+     {
+      "clauses": [
+       {
+        "text": "Group B would let dogs run",
+        "claims": [
+         {
+          "comment": 3,
+          "sides": [
+           {
+            "group": "A",
+            "side": "agrees"
+           },
+           {
+            "group": "B",
+            "side": "disagrees"
+           },
+           {
+            "group": "C",
+            "side": "split"
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "text": ", and is split on publishing what the cleaning costs, which the other groups want.",
+        "claims": [
+         {
+          "comment": 5,
+          "sides": [
+           {
+            "group": "A",
+            "side": "agrees"
+           },
+           {
+            "group": "B",
+            "side": "split"
+           },
+           {
+            "group": "C",
+            "side": "agrees"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "group": "C",
+    "sentences": []
+   }
+  ]
+ },
+ "narratives": [
+  {
+   "topic": "1_1",
+   "lead": {
+    "clauses": [
+     {
+      "text": "All groups want the water tested",
+      "citations": [
+       2
+      ]
+     },
+     {
+      "text": ", and all groups are against a car park on the bank.",
+      "citations": [
+       1
+      ]
+     }
+    ]
+   },
+   "paragraphs": [
+    {
+     "title": "Clean, and green",
+     "sentences": [
+      {
+       "clauses": [
+        {
+         "text": "More people called testing every week important than anything else.",
+         "citations": [
+          2
+         ]
+        }
+       ]
+      },
+      {
+       "clauses": [
+        {
+         "text": "More trees along the water would be welcome",
+         "citations": [
+          4
+         ]
+        },
+        {
+         "text": "; what the cleaning costs divides Group B.",
+         "citations": [
+          5
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "title": "The summer fair",
+     "sentences": [
+      {
+       "clauses": [
+        {
+         "text": "Groups A and C would hold it by the river again; nobody in Group B has voted on that.",
+         "citations": [
+          6
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "statements": [
+  {
+   "topic": "1_1",
+   "sentences": [
+    {
+     "clauses": [
+      {
+       "text": "We want the water tested every week",
+       "citations": [
+        2
+       ]
+      },
+      {
+       "text": "and more trees along the river.",
+       "citations": [
+        4
+       ]
+      }
+     ]
+    },
+    {
+     "clauses": [
+      {
+       "text": "We do not want a car park on the river bank.",
+       "citations": [
+        1
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
