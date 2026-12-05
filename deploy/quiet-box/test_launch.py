@@ -1,15 +1,14 @@
 import contextlib
-from datetime import datetime, timezone
 import io
 import json
-from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import launch
-
 
 COMMIT = "a" * 40
 
@@ -26,6 +25,7 @@ class LauncherTest(unittest.TestCase):
         self.full = False
         self.missing = False
         self.delete_errors = 0
+        self.settlement = self.enterContext(patch.object(launch, "settle"))
         self.api = patch.object(launch, "aws", side_effect=self.fake)
         self.api.start()
         self.addCleanup(self.api.stop)
@@ -37,21 +37,26 @@ class LauncherTest(unittest.TestCase):
         key = args[args.index("--key") + 1] if "--key" in args else ""
         call = key if key else action
         self.calls.append(call)
-        if action == "create-fleet":
-            self.request = json.loads(args[-1])
+        if action == "invoke":
+            self.event = json.loads(args[-2])
+            self.request = launch.guard.fleet_request("lt-test", "1", "subnet-test", self.event["kind"],
+                self.event["token"], self.event["expires"])
         if self.failed == call:
             raise RuntimeError("injected failure: " + call)
-        if self.full and key.startswith("admission/"):
-            raise RuntimeError("(PreconditionFailed)")
+
         if action == "describe-stacks":
-            outputs = {k: k for k in ("TemplateId", "TemplateVersion", "Subnet", "Bucket")}
+            outputs = {k: k for k in ("TemplateId", "TemplateVersion", "Subnet", "Bucket", "Broker")}
             return {"Stacks": [{"Outputs": [{"OutputKey": k, "OutputValue": v} for k, v in outputs.items()]}]}
-        if action == "create-fleet":
-            return {"FleetId": "fleet-owned"}
+        if action == "invoke":
+            if self.full:
+                Path(args[-1]).write_text(json.dumps({"errorMessage": "budget exhausted"}))
+                return {"FunctionError": "Unhandled"}
+            Path(args[-1]).write_text(json.dumps({"FleetId": "fleet-owned"}))
+            return {}
         if action == "describe-fleets":
             self.assertEqual(args[-1], "Name=type,Values=request")
             return {"Fleets": [{"FleetId": "unrelated", "Tags": []},
-                               {"FleetId": "fleet-owned", "Tags": self.request["TagSpecifications"][0]["Tags"]}]}
+                               {"FleetId": "fleet-owned", "Tags": [] if self.full else self.request["TagSpecifications"][0]["Tags"]}]}
         if action == "describe-fleet-instances":
             return {"ActiveInstances": [{"InstanceId": "i-owned", "InstanceType": self.capacity}]}
         if action == "describe-instances":
@@ -98,6 +103,7 @@ class LauncherTest(unittest.TestCase):
         self.run_series()
         self.assertEqual(self.calls[-2:], ["delete-fleets", "wait"])
         self.assertTrue((self.out / "logs.tar.gz").is_file())
+        self.settlement.assert_called_once()
         r = self.request
         self.assertEqual(r["Type"], "request")
         self.assertTrue(r["TerminateInstancesWithExpiration"])
@@ -112,17 +118,17 @@ class LauncherTest(unittest.TestCase):
         self.full = True
         with self.assertRaisesRegex(RuntimeError, "budget exhausted"):
             self.run_series()
-        self.assertEqual(len(self.calls), 1 + launch.MONTHLY_LAUNCHES)
+        self.assertNotIn("inputs/digest.tar.gz", self.calls)
         self.assertNotIn("create-fleet", self.calls)
 
-    def test_upload_failure_does_not_launch(self):
+    def test_upload_failure_terminates_admitted_fleet(self):
         self.failed = "inputs/digest.tar.gz"
         with self.assertRaisesRegex(RuntimeError, "injected"):
             self.run_series()
-        self.assertNotIn("create-fleet", self.calls)
+        self.assertEqual(self.calls[-1], "delete-fleets")
 
     def test_lost_launch_response_recovers_only_its_fleet(self):
-        self.failed = "create-fleet"
+        self.failed = "invoke"
         with self.assertRaisesRegex(RuntimeError, "injected"):
             self.run_series()
         self.assertEqual(self.calls[-2:], ["describe-fleets", "delete-fleets"])

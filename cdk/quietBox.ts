@@ -1,5 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import { aws_ec2 as ec2, aws_iam as iam, aws_s3 as s3 } from 'aws-cdk-lib';
+import { checkBoxes } from './checkBox';
+import { testBoxBudget } from './testBoxBudget';
 import { Construct } from 'constructs';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -21,6 +23,7 @@ export class QuietBoxStack extends cdk.Stack {
         { prefix: 'admission/', expiration: cdk.Duration.days(62) },
       ],
     });
+    cdk.Tags.of(this).add('Purpose', 'polis-quiet-timing');
     const endpoint = vpc.addGatewayEndpoint('PackagesAndArtifacts', { service: ec2.GatewayVpcEndpointAwsService.S3 });
     const role = new iam.Role(this, 'TimingRole', { assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com') });
     for (const [action, prefix] of [['s3:GetObject', 'inputs/*'], ['s3:PutObject', 'results/*']]) {
@@ -58,6 +61,8 @@ export class QuietBoxStack extends cdk.Stack {
         })),
       },
     });
+    testBoxBudget(this, bucket, role, { ...checkBoxes(this, profile, bucket), Quiet: template.ref, QuietVersion: template.attrLatestVersionNumber,
+      SUBNET: vpc.isolatedSubnets[0].subnetId });
     new cdk.CfnOutput(this, 'Subnet', { value: vpc.isolatedSubnets[0].subnetId });
     new cdk.CfnOutput(this, 'Bucket', { value: bucket.bucketName });
     new cdk.CfnOutput(this, 'TemplateId', { value: template.ref });

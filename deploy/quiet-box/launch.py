@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Run one prebuilt arm64 timing series and collect its evidence."""
 import argparse
-from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-from pathlib import Path
 import re
 import signal
 import subprocess
@@ -12,50 +10,40 @@ import sys
 import tarfile
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from control import guard
 
 REGION = "us-east-1"
 STACK = "PolisQuietBox"
 HOURS = 3
-MONTHLY_LAUNCHES = 48
 MAX_BUNDLE_BYTES = 2 << 30
 
 
 def aws(service, action, *args):
     command = ["aws", "--region", REGION, "--no-cli-pager", "--output", "json", service, action, *map(str, args)]
-    proc = subprocess.run(command, capture_output=True, text=True)
+    proc = subprocess.run(command, capture_output=True, text=True, check=False)
     if proc.returncode:
         raise RuntimeError(f"{service} {action}: {proc.stderr.strip()}")
     return json.loads(proc.stdout or "{}")
 
 
-def reserve(bucket, now, receipt):
-    # Conditional writes serialize competing launchers, including across workstations.
-    # Failed runs spend their reservation too. Guest IAM cannot write these keys.
-    for slot in range(MONTHLY_LAUNCHES):
-        try:
-            aws("s3api", "put-object", "--bucket", bucket, "--body", receipt,
-                "--key", f"admission/{now:%Y-%m}/{slot}", "--if-none-match", "*")
-            return
-        except RuntimeError as exc:
-            if "(PreconditionFailed)" not in str(exc):
-                raise
-    raise RuntimeError("monthly quiet-box launch budget exhausted")
+def admit(outputs, dest, event):
+    result = dest / ("settlement.json" if event.get("operation") == "settle" else "admission.json")
+    response = aws("lambda", "invoke", "--function-name", outputs["Broker"],
+                   "--cli-binary-format", "raw-in-base64-out", "--payload", json.dumps(event), result)
+    answer = json.loads(result.read_text())
+    if response.get("FunctionError"):
+        raise RuntimeError(f"admission refused: {answer.get('errorMessage', 'unknown error')}")
+    return answer
 
 
-def fleet_request(outputs, token, expires):
-    return {
-        "Type": "request", "ClientToken": token, "ValidUntil": expires.isoformat(),
-        "TerminateInstancesWithExpiration": True,
-        "TargetCapacitySpecification": {"TotalTargetCapacity": 1, "OnDemandTargetCapacity": 1,
-                                        "SpotTargetCapacity": 0, "DefaultTargetCapacityType": "on-demand"},
-        "OnDemandOptions": {"MaxTotalPrice": "0.29"},
-        "LaunchTemplateConfigs": [{
-            "LaunchTemplateSpecification": {"LaunchTemplateId": outputs["TemplateId"],
-                                            "Version": outputs["TemplateVersion"]},
-            "Overrides": [{"SubnetId": outputs["Subnet"]}],
-        }],
-        "TagSpecifications": [{"ResourceType": "fleet", "Tags": [{"Key": "TimingRun", "Value": token}]}],
-    }
+def settle(outputs, dest, event, handle):
+    try:
+        admit(outputs, dest, dict(event, operation="settle", handle=handle))
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f"Full reservation retained: {error}", file=sys.stderr)
 
 
 def delete_fleet(fleet_id):
@@ -71,22 +59,51 @@ def delete_fleet(fleet_id):
             time.sleep(2)
 
 
-def wait_instance(fleet_id):
+def recover_launch(token, market):
+    # A lost response may hide an accepted launch. Match only the original
+    # request token; its independent provider expiry remains armed throughout.
+    for attempt in range(4):
+        if market == "spot":
+            page = aws("ec2", "describe-instances", "--filters", f"Name=client-token,Values={token}",
+                       "Name=tag:Purpose,Values=polis-quiet-timing")
+            ids = [i["InstanceId"] for r in page["Reservations"] for i in r["Instances"]
+                   if i["State"]["Name"] in ("pending", "running", "stopping", "stopped")]
+            if ids:
+                aws("ec2", "terminate-instances", "--instance-ids", *ids)
+                aws("ec2", "wait", "instance-terminated", "--instance-ids", *ids)
+                return
+        else:
+            tag = {"Key": "TimingRun", "Value": token}
+            fleets = aws("ec2", "describe-fleets", "--filters", "Name=type,Values=request")["Fleets"]
+            owned = [f["FleetId"] for f in fleets if tag in f.get("Tags", [])]
+            if owned:
+                for fleet in owned:
+                    delete_fleet(fleet)
+                return
+        if attempt < 3:
+            time.sleep(2)
+
+
+def wait_instance(fleet_id, kind="c7g.2xlarge", stop=None):
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
+        if stop is not None and stop.exists():
+            raise RuntimeError("table stopped")
         instances = aws("ec2", "describe-fleet-instances", "--fleet-id", fleet_id)["ActiveInstances"]
         if instances:
             instance, = instances
-            if instance["InstanceType"] != "c7g.2xlarge" or instance.get("SpotInstanceRequestId"):
+            if instance["InstanceType"] != kind or instance.get("SpotInstanceRequestId"):
                 raise RuntimeError(f"unexpected timing host: {instance}")
             return instance["InstanceId"]
         time.sleep(5)
     raise RuntimeError("no instance from timing fleet")
 
 
-def get_result(bucket, instance, dest, deadline):
+def get_result(bucket, instance, dest, deadline, stop=None):
     prefix = f"results/{instance}"
     while time.monotonic() < deadline:
+        if stop is not None and stop.exists():
+            raise RuntimeError("table stopped")
         try:
             aws("s3api", "get-object", "--bucket", bucket, "--key", f"{prefix}/status", dest / "status")
             break
@@ -116,16 +133,15 @@ def launch(commit, series, bundle, dest, digest):
     token = str(uuid.uuid4())
     receipt = dest / "request"
     receipt.write_text(f"{commit} {series} {digest}\n")
-    now = datetime.now(timezone.utc)
-    reserve(bucket, now, receipt)
-    aws("s3api", "put-object", "--bucket", bucket, "--key", f"inputs/{digest}.tar.gz", "--body", bundle)
     expires = datetime.now(timezone.utc) + timedelta(hours=HOURS)
     deadline = time.monotonic() + HOURS * 3600
-    request = fleet_request(outputs, token, expires)
-    (dest / "fleet-request.json").write_text(json.dumps(request, indent=2))
+    event = {"kind": "c7g.2xlarge", "market": "on-demand", "lane": "Quiet",
+             "token": token, "expires": expires.isoformat()}
+    (dest / "fleet-request.json").write_text(json.dumps(event, indent=2))
     fleet_id = instance = None
     try:
-        fleet_id = aws("ec2", "create-fleet", "--cli-input-json", json.dumps(request))["FleetId"]
+        fleet_id = admit(outputs, dest, event)["FleetId"]
+        aws("s3api", "put-object", "--bucket", bucket, "--key", f"inputs/{digest}.tar.gz", "--body", bundle)
         (dest / "fleet-id").write_text(fleet_id + "\n")
         print(f"Requested {fleet_id}; EC2 expiry {expires.isoformat()}", flush=True)
         instance = wait_instance(fleet_id)
@@ -150,19 +166,9 @@ def launch(commit, series, bundle, dest, digest):
                 delete_fleet(fleet_id)
                 if instance:
                     aws("ec2", "wait", "instance-terminated", "--instance-ids", instance)
+                settle(outputs, dest, event, fleet_id)
             else:
-                # The service may have accepted create-fleet before the connection broke.
-                tag = {"Key": "TimingRun", "Value": token}
-                for attempt in range(4):
-                    fleets = aws("ec2", "describe-fleets", "--filters", "Name=type,Values=request")["Fleets"]
-                    owned = [f["FleetId"] for f in fleets if tag in f.get("Tags", [])]
-                    if owned:
-                        for recovered in owned:
-                            delete_fleet(recovered)
-                        break
-                    if attempt < 3:
-                        time.sleep(2)
-                # Even an unobservable accepted request already carries ValidUntil.
+                recover_launch(token, "on-demand")
 
 
 def main(argv=None):
@@ -177,7 +183,7 @@ def main(argv=None):
         parser.error("expected a full lowercase Git commit ID")
     if args.dry_run:
         print(f"{args.series} at {args.commit}: one c7g.2xlarge On-Demand in {REGION}, "
-              f"64 GiB gp3, maximum ${0.29:.2f}/compute-hour for {HOURS} hours, {MONTHLY_LAUNCHES} launches/UTC month")
+              f"64 GiB gp3, {HOURS} hours, ${guard.charge('c7g.2xlarge', True)/100:.2f} reservation, $500/UTC month")
         return
     if args.bundle is None or args.out is None:
         parser.error("--bundle and --out required to launch")
