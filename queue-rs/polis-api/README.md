@@ -358,15 +358,17 @@ a separate check.
 
 `POLIS_API_COMMENT_READS=1` enables bodyless GET/HEAD `/api/v3/comments`.
 It requires `POLIS_API_COMMENTS_DATABASE_URL` for conversation lookup and rows.
-Pagination and moderator checks use the separate `READ_ONLY_DATABASE_URL` pool,
-falling back to the comments DSN when unset. The pools have two and one connections,
-a 100 ms acquisition deadline and a 1 s statement deadline; sessions are read-only.
+Pagination, moderator checks and moderation-list rows use the separate
+`READ_ONLY_DATABASE_URL` pool, falling back to the comments DSN when unset.
+The pools have two and one connections,
+a 100 ms acquisition deadline, a 1 s statement deadline and a 2 s complete-read
+deadline; sessions are read-only. Expiry hands the request back to Node.
 They never borrow the vote, comment-write or next-statement pools. This bounds
 waiting within this process; it does not prove shared database load isolation.
 
 In Compose the `polis-api` service gives `POLIS_API_COMMENTS_DATABASE_URL` the
 box's own `DATABASE_URL` unless the key is set, as the shadow's read lane does, so
-the deploy's env document never carries a database credential for it.
+no additional database credential is required in the deploy's env document.
 
 Both the process flag and nginx's `RUST_API_ROUTES=comments` remain off by default.
 Plain lists retain their existing participant-token admission. Moderation lists
@@ -375,8 +377,8 @@ also admit already-mapped OIDC users through the existing static JWKS verifier
 Verified users use Node's site-moderator predicate and configured `ADMIN_UIDS`.
 No identity claims from query parameters confer authority. A Cookie header is
 ignored, as Node ignores it: Node reads no cookie. Unsupported
-credentials, absent mappings, report enrichment, provider-dependent `mod_gt`
-values and failures retain the 502 handoff to Node; no user or membership is created.
+credentials, absent mappings, report enrichment and failures retain the 502
+handoff to Node; no user or membership is created.
 
 For `moderation=true`, callers without moderator rights get active, unmuted,
 participant-visible statements and the plain fields. Requested vote counts remain.
@@ -392,7 +394,7 @@ semantics. Count, authority and row reads remain separate observations, includin
 replica lag; no snapshot consistency or deterministic unordered-row claim is made.
 
 `conformance/comments-run.sh` replays all 396 archived requests against fresh Node
-and Rust, then 42 additional moderation count/filter/page requests. The six actor
+and Rust, then 90 additional moderation count/filter/page requests. The six actor
 moderation cases must be served by Rust, including anonymous, bound participant and
 foreign-owner callers. Results contain fresh Node/Rust raw response recordings for
 these cases. Status, headers, field/array order and body bytes compare exactly;
@@ -405,12 +407,15 @@ fixture conformance, not production-load or activation approval.
 
 `POLIS_API_NEXT_COMMENT_READS=1` and nginx's `RUST_API_ROUTES=nextComment`
 are separate gates, both off by default. The process requires an explicit
-`POLIS_API_NEXT_COMMENT_DATABASE_URL` primary read DSN. Bodyless GET/HEAD
-requests may carry only `conversation_id`, `without`, and `initial_tid`.
-Authorization, language and identity parameters, unknown parameters,
-other methods and request bodies stay with Node; a Cookie header is ignored, as
-Node ignores it. No participant resolution,
-translation, topical-storage call or write is performed by this Rust branch.
+`POLIS_API_NEXT_COMMENT_DATABASE_URL` primary read DSN. Compose defaults it to
+`DATABASE_URL`, with an explicit override supported, without enabling the handler.
+Bodyless GET/HEAD
+requests accept `conversation_id`, `without`, `initial_tid` and `lang`, plus the
+legacy parameters described below. With `SHOULD_USE_TRANSLATION_API=false`, a
+language returns the stored translations as Node does; other provider settings
+hand language requests back. Participant tokens require the participant-read
+switch. Unsupported identities, unknown parameters, other methods and bodies
+stay with Node. Cookies are ignored, as on Node. No provider call or write is made.
 
 The legacy participation client's form is read too. It sends
 `not_voted_by_pid` (its participant number, or minus one before it has
@@ -430,10 +435,11 @@ Normal weighted selection requires `TOPICAL_COMMENT_RATIO=0` in both Node and
 Rust. Preserve the same value when configuring the processes. Any other Rust
 value hands normal selection to Node. `initial_tid` bypasses topical selection
 in Node and can be served independently of that setting. The response retains
-Node's visibility rules, created-only ordering, 999-candidate cap, zero-weight
-fallback, `randomN`, initial status, count semantics and empty translations.
-The initial branch retains Node's negative participant sentinel in eligibility
-reads; it never resolves or creates a participant. Committed math priorities
+Node's visibility rules, created-only ordering over all candidate ids, zero-weight
+fallback, `randomN`, initial status, count semantics and stored translations.
+The anonymous initial branch retains Node's negative participant sentinel in
+eligibility reads; token holders resolve an existing participant, never create one.
+Committed math priorities
 have a bounded three-second process-local cache keyed by math environment and
 conversation. On expiry, one database exchange checks the committed tick and
 returns only `data->'comment-priorities'` when it differs. An unchanged tick
@@ -504,6 +510,48 @@ nextComment retains its own two slots, 1 ms admission, 50 ms statements and
 This does not eliminate shared-host CPU or database contention. Health reports
 `participantServed` and `participantFallback` for credential-bearing requests to
 these two routes, alongside the existing nextComment counters.
+
+### Turning on the comment reads
+
+Run the comments, participant and next-comment byte replays on the release
+being deployed, and the participation isolation tests, before selecting a route.
+Also prove isolation under the deployed CPU quota with ingress bounded on every
+slower route sharing the process. Separate database pools do not protect a
+participation read from CPU starvation. The topic-map ingress bound alone does
+not bound pca2 or the other routes in the same service.
+The read shadows log eligibility, statuses, row classes and latency. They discard
+response bodies and do not compare Node/Rust bytes. `would_serve` is coverage,
+not a production parity verdict; independent next-comment draws may differ.
+
+Enable participant reads first (`POLIS_API_PARTICIPANT_READS=1`) with Node's
+participant keys, issuer and audience. The deploy validator requires loaded keys.
+This also changes credential admission on already-selected routes using the
+shared verifier; verify those routes at this stage before enabling another read.
+Then replace only `commentsReadShadow` with `comments` in `RUST_API_ROUTES`
+and set `POLIS_API_COMMENT_READS=1`. Preserve every unrelated selector. Do not
+select a read and its read shadow together. The comment-write shadow may remain.
+The comment primary URL defaults from `DATABASE_URL`; its read-only source
+defaults from that URL unless `READ_ONLY_DATABASE_URL` is configured. The
+deploy hook supplies the account JWKS file to the main service when needed.
+
+After the comment list is verified, replace only `nextCommentShadow` with
+`nextComment`, and set `POLIS_API_NEXT_COMMENT_READS=1`. Its own primary URL
+also defaults from `DATABASE_URL`. Normal selection requires the same
+`TOPICAL_COMMENT_RATIO=0` as Node; language requests require the same
+`SHOULD_USE_TRANSLATION_API=false`. Changing either shared setting as part of
+the route flip would change Node's behavior too and needs separate review.
+
+Check each instance's release and enabled switches, then main-service
+`http_request` counts, status distribution and latency for both read paths.
+Check Node fallback volume and vote/comment write errors and latency alongside
+them. Keep the shadow's pre-switch coverage, reasons and latency as the baseline;
+after replacement that lane stops observing. A Rust 502 is a hand-back, so use
+the final proxy/Node response when counting participant-visible failures.
+
+To roll a read back, restore its shadow selector, remove its live selector and
+set its read switch to `0`, then deploy through the same validated settings
+workflow. Preserve other switches and selectors. Participant verification can
+remain enabled for other reads. No database rollback is involved.
 
 Generated-fixture proof: `queue-rs/polis-api/conformance/participant-run.sh`.
 Its test-only control wrapper invokes Node's actual JWT issuers, exports only the
@@ -2250,7 +2298,7 @@ the three does either. The reasons:
   conversation's own), `schema`.
 - `GET /api/v3/comments`: `report_id`, `param_moderation`, `moderation_body`,
   `identity_parameter`, `moderation_key`, `param_mod_in`,
-  `param_voting_patterns`, `param_mod_gt`, `moderation_mod_gt`,
+  `param_voting_patterns`, `param_mod_gt`,
   `moderation_pid`, `param_pid`, `param_tids`, `param_mod`, `param_limit`,
   `param_offset`, `negative_offset`.
 - `GET /api/v3/nextComment`: `lang` (the query names a language and the

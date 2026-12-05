@@ -1,5 +1,5 @@
 //! Comment reads, including the legacy moderator/participant projection.
-//! Report enrichment and provider-dependent filters retain the Node handoff.
+//! Report enrichment retains the Node handoff.
 use crate::{
     db,
     http::{Outgoing, Request},
@@ -14,7 +14,11 @@ use postgres::Client;
 use crate::votes;
 
 pub const PATH: &str = "/api/v3/comments";
-/// The pool the lists are read on.
+/// Bound the complete read, including identity, counts and connection setup,
+/// before nginx's five-second fallback. The pools remain owned by any work
+/// still finishing after the caller hands back to Node.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// The primary pool for plain lists, conversation context and identity.
 pub(crate) fn pool_limits() -> db::Limits {
     db::Limits {
         size: 2,
@@ -23,7 +27,7 @@ pub(crate) fn pool_limits() -> db::Limits {
         max_lifetime: std::time::Duration::from_secs(300),
     }
 }
-/// The pool totals and moderator permissions are read on.
+/// The replica-capable pool for totals, moderator permissions and moderation rows.
 pub(crate) fn count_pool_limits() -> db::Limits {
     db::Limits {
         size: 1,
@@ -144,11 +148,6 @@ impl Query {
             .map(integer)
             .transpose_option()
             .ok_or("param_mod_gt")?;
-        // This branch calls the external subscription provider on Node, even
-        // when an explicit mod would eventually override its filter.
-        if moderation && mod_gt.is_some_and(|n| n != 0 && n > -2) {
-            return Err("moderation_mod_gt");
-        }
         if moderation && present("pid").is_some() {
             return Err("moderation_pid");
         }
@@ -266,10 +265,8 @@ fn moderation_filter(q: &Query, strict: bool, visible: bool, counting: bool) -> 
     let mut filter = String::from("comments.zid = ($1)");
     if let Some(value) = q.moderation_value {
         filter.push_str(&format!(" and comments.mod = {value}"));
-    } else if counting && q.mod_gt.is_some() {
-        if let Some(value) = q.mod_gt {
-            filter.push_str(&format!(" and comments.mod > {value}"));
-        }
+    } else if let Some(value) = q.mod_gt.filter(|value| counting || *value > -2) {
+        filter.push_str(&format!(" and comments.mod > {value}"));
     } else if let Some(included) = q.mod_in {
         let predicate = match (included, counting && strict) {
             (true, true) => "> 0",
@@ -449,6 +446,13 @@ pub(crate) fn project(r: &postgres::Row) -> Result<Js> {
     Ok(Js::Obj(o))
 }
 pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Outgoing {
+    match tokio::time::timeout(DEADLINE, handle_until(app, req, body, res)).await {
+        Ok(out) => out,
+        Err(_) => reads::handback("deadline"),
+    }
+}
+
+async fn handle_until(app: &App, req: &Request, body: &Js, res: Res) -> Outgoing {
     let (Some(pool), Some(read_pool)) = (&app.comments_db, &app.comments_count_db) else {
         return reads::handback("unconfigured");
     };
@@ -523,7 +527,10 @@ pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Out
         None
     };
     let copy = q.clone();
-    let values = match pool
+    // Node's plain list uses query(), but its moderation list uses
+    // queryP_metered_readOnly(). Preserve that split when a replica is set.
+    let rows_pool = if q.moderation { read_pool } else { pool };
+    let values = match rows_pool
         .with(move |c| {
             if copy.moderation {
                 moderation_rows(c, &copy, zid, strict, visible)
@@ -618,7 +625,6 @@ mod tests {
     fn unmoved_boundaries_return_to_node_before_database_work() {
         for query in [
             "",
-            "conversation_id=abc&moderation=true&mod_gt=1",
             "conversation_id=abc&report_id=x",
             "conversation_id=abc&limit[]=1",
             "conversation_id=abc&mod=bad",
@@ -660,6 +666,77 @@ mod tests {
         assert!(Query::parse_reasoned(&request("conversation_id=abc"), &Js::Null).is_ok());
     }
     #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn comments_connection_setup_hands_back_at_the_complete_read_deadline() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        // A peer accepting TCP but never completing PostgreSQL startup proves
+        // the caller deadline also covers connection setup, not just SQL.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut pg = postgres::Config::new();
+        pg.host("127.0.0.1").port(addr.port()).user("fixture");
+        let make = |limits| {
+            db::Pool::new(
+                polis_queue_adapter::jobs::transport::Connector::Plain(Box::new(pg.clone())),
+                limits,
+            )
+        };
+        let cfg = crate::config::Config {
+            listen: String::new(),
+            math_env: "test".into(),
+            cache_size: 10,
+            pca_cache_size: 10,
+            pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+            dev_mode: true,
+            use_network_host: false,
+            production: true,
+            pool: pool_limits(),
+        };
+        let mut app = App::new(&cfg, make(pool_limits()));
+        let pool = make(pool_limits());
+        app.comments_db = Some(pool.clone());
+        app.comments_count_db = Some(make(count_pool_limits()));
+        app.next_comment_db = Some(make(crate::next_comment::pool_limits()));
+        let app = Arc::new(app);
+        let pending = tokio::spawn(route::handle(
+            app.clone(),
+            request("conversation_id=fixture"),
+        ));
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let out = tokio::time::timeout(DEADLINE + Duration::from_millis(500), pending)
+            .await
+            .expect("connection setup exceeded the complete-read bound")
+            .unwrap();
+        assert_eq!(out.status, 502);
+        assert_eq!(pool.evidence.snapshot()[0], 1);
+        assert_eq!(
+            pool.evidence.snapshot()[3],
+            0,
+            "caller timeout released unfinished work"
+        );
+        assert_eq!(app.db.evidence.snapshot(), [0; 6]);
+        assert_eq!(
+            app.comments_count_db.as_ref().unwrap().evidence.snapshot(),
+            [0; 6]
+        );
+        assert_eq!(
+            app.next_comment_db.as_ref().unwrap().evidence.snapshot(),
+            [0; 6]
+        );
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.evidence.snapshot()[3] == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("finished connection work did not reclaim its slot");
+    }
+    #[cfg(feature = "db-tests")]
     #[test]
     fn typed_comment_queries_preserve_visibility_projection_and_pagination() {
         let url =
@@ -697,6 +774,78 @@ mod tests {
         assert!(rows(&mut c, &q, 1, true).unwrap().is_empty());
         c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .unwrap();
+    }
+    #[cfg(feature = "db-tests")]
+    #[tokio::test]
+    async fn comments_plain_rows_use_primary_and_moderation_rows_use_read_only_source() {
+        use std::sync::Arc;
+        let url = std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap();
+        let primary = format!("comments_primary_{}", std::process::id());
+        let replica = format!("comments_replica_{}", std::process::id());
+        let setup_url = url.clone();
+        let schemas = [primary.clone(), replica.clone()];
+        tokio::task::spawn_blocking(move || {
+            let mut c = Client::connect(&setup_url, postgres::NoTls).unwrap();
+            for (schema, txt, n) in [(&schemas[0], "primary", 1), (&schemas[1], "replica", 2)] {
+                c.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path={schema};
+                    CREATE TABLE comments(zid integer,tid integer,txt text,created bigint,quote_src_url text,is_seed boolean,is_meta boolean,lang text,pid integer,original_id uuid,active boolean,velocity real,mod integer);
+                    INSERT INTO comments SELECT 1,n,'{txt}',n,null,false,false,'en',0,null,true,1,1 FROM generate_series(1,{n}) n;")).unwrap();
+            }
+            c.batch_execute(&format!("SET search_path={};
+                CREATE TABLE zinvites(zid integer,zinvite text);
+                CREATE TABLE conversations(zid integer,strict_moderation boolean);
+                INSERT INTO zinvites VALUES(1,'fixture'); INSERT INTO conversations VALUES(1,false);", schemas[0])).unwrap();
+        }).await.unwrap();
+        let make = |schema: &str, limits| {
+            let mut pg: postgres::Config = url.parse().unwrap();
+            pg.options(&format!("-c search_path={schema}"));
+            db::Pool::new(
+                polis_queue_adapter::jobs::transport::Connector::Plain(Box::new(pg)),
+                limits,
+            )
+        };
+        let cfg = crate::config::Config {
+            listen: String::new(),
+            math_env: "test".into(),
+            cache_size: 10,
+            pca_cache_size: 10,
+            pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+            dev_mode: true,
+            use_network_host: false,
+            production: true,
+            pool: pool_limits(),
+        };
+        let mut app = App::new(&cfg, make(&primary, pool_limits()));
+        app.comments_db = Some(make(&primary, pool_limits()));
+        app.comments_count_db = Some(make(&replica, count_pool_limits()));
+        let app = Arc::new(app);
+        for (query, source, rows) in [("", "primary", 1), ("&moderation=true", "replica", 2)] {
+            let out = route::handle(
+                app.clone(),
+                request(&format!("conversation_id=fixture&limit=10{query}")),
+            )
+            .await;
+            assert_eq!(out.status, 200);
+            let crate::http::Body::Fixed(body) = out.body else {
+                panic!("expected JSON");
+            };
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let comments = body["comments"].as_array().unwrap();
+            assert_eq!(comments.len(), rows);
+            assert!(comments.iter().all(|c| c["txt"] == source));
+            assert_eq!(
+                body["pagination"]["total"], 2,
+                "totals use the read-only source for both forms"
+            );
+        }
+        assert_eq!(app.db.evidence.snapshot(), [0; 6]);
+        tokio::task::spawn_blocking(move || {
+            let mut c = Client::connect(&url, postgres::NoTls).unwrap();
+            c.batch_execute(&format!("DROP SCHEMA {primary},{replica} CASCADE"))
+                .unwrap();
+        })
+        .await
+        .unwrap();
     }
     #[cfg(feature = "db-tests")]
     #[test]
@@ -779,6 +928,33 @@ mod tests {
                 );
                 assert_eq!(moderation_count(&mut c, &q, 1, strict, true).unwrap(), 0);
             }
+        }
+        // Node applies mod_gt to rows only above -2, but to counts at every
+        // value. An explicit mod wins; otherwise mod_gt wins over modIn.
+        // Zero must filter too: it is present, even though JS treats it as falsy.
+        for (tail, row_count, total) in [
+            ("&mod_gt=0", 3, 3),
+            ("&mod_gt=-1", 4, 4),
+            ("&mod_gt=1", 0, 0),
+            ("&mod_gt=-2&modIn=false", 1, 5),
+            ("&mod_gt=0&modIn=false", 3, 3),
+            ("&mod_gt=1&mod=0", 1, 1),
+        ] {
+            let q = Query::parse(
+                &request(&format!("conversation_id=abc&moderation=true{tail}")),
+                &Js::Null,
+            )
+            .unwrap();
+            assert_eq!(
+                moderation_rows(&mut c, &q, 1, false, false).unwrap().len(),
+                row_count,
+                "{tail}"
+            );
+            assert_eq!(
+                moderation_count(&mut c, &q, 1, false, false).unwrap(),
+                total,
+                "{tail}"
+            );
         }
         // Node ignores tids on moderation and does not use offset without limit.
         let q = Query::parse(

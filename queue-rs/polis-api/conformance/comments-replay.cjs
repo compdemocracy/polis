@@ -1,6 +1,6 @@
 "use strict";
 // Byte conformance for GET /api/v3/comments, including moderator visibility.
-// Unsupported identities, report and provider paths are counted as Node handoffs.
+// Unsupported identities and report paths are counted as Node handoffs.
 //
 // Sends every recorded comments request in the pinned public-fixture archive
 // (server/characterization/artifacts/baseline.json.gz), in recorded order, to
@@ -154,6 +154,14 @@ async function main() {
       ["rejected","&mod=-1&limit=2"],
       ["in","&modIn=true"], ["out","&modIn=false"],
       ["report-filter","&mod_gt=-2&include_voting_patterns=true"],
+      ["approved-filter","&mod_gt=0"],
+      ["approved-page","&mod_gt=0&limit=2"],
+      ["approved-counts","&mod_gt=0&include_voting_patterns=true"],
+      ["filter-before-in","&mod_gt=0&modIn=false"],
+      ["filter-negative","&mod_gt=-1"],
+      ["filter-positive","&mod_gt=1"],
+      ["mod-before-filter","&mod_gt=1&mod=0"],
+      ["count-row-filters","&mod_gt=-2&modIn=false&limit=2"],
     ]) {
       const target=Buffer.from(request.target.base64,"base64").toString("latin1")+query;
       extra.push({...request, request_id:request.request_id+"/"+name, target:{base64:Buffer.from(target).toString("base64")}});

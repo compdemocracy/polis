@@ -1107,8 +1107,14 @@ mod tests {
             Connector::Plain(Box::new(pg.clone())),
             crate::participant_comments::pool_limits(),
         ));
-        app.comments_db = Some(make());
-        app.comments_count_db = Some(make());
+        app.comments_db = Some(db::Pool::new(
+            Connector::Plain(Box::new(pg.clone())),
+            comments::pool_limits(),
+        ));
+        app.comments_count_db = Some(db::Pool::new(
+            Connector::Plain(Box::new(pg.clone())),
+            comments::count_pool_limits(),
+        ));
         app.statement_importance_db = Some(db::Pool::new(
             Connector::Plain(Box::new(pg.clone())),
             crate::statement_importance::pool_limits(),

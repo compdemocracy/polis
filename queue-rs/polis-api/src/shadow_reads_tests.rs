@@ -108,7 +108,6 @@ const REASONS: &[&str] = &[
     "param_mod_in",
     "param_voting_patterns",
     "param_mod_gt",
-    "moderation_mod_gt",
     "moderation_pid",
     "param_tids",
     "param_mod",
@@ -830,17 +829,6 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
             &verified,
             (
                 Route::Comments,
-                with("moderation=true&mod_gt=1"),
-                vec![],
-                "would_hand_back",
-                502,
-                "moderation_mod_gt",
-            ),
-        ),
-        (
-            &verified,
-            (
-                Route::Comments,
                 with(&format!("moderation=true&pid={PID}")),
                 vec![],
                 "would_hand_back",
@@ -1265,7 +1253,7 @@ async fn each_hand_back_has_its_reason_and_the_line_holds_nothing_of_the_request
     // nextComment's `lang` is not among them: whether a valid language is
     // handed back depends on this process's SHOULD_USE_TRANSLATION_API, and
     // the unit tests in next_comment.rs cover it with the setting passed in.
-    assert_eq!(seen.len(), 37, "the reasons these cases exercise");
+    assert_eq!(seen.len(), 36, "the reasons these cases exercise");
     // A request id that is not 32 lowercase hex is recorded as null.
     let odd = copy(
         Route::Votes,

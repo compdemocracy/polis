@@ -1052,13 +1052,16 @@ services:
       # migrations and so can read the result store.
       - POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL:-${DATABASE_URL:-}}
       # The comment list's own read-only pools (GET /api/v3/comments: two
-      # connections for rows, one for totals and moderator checks; they read
+      # connections for plain rows, one for totals and moderation lists; they read
       # nothing unless POLIS_API_COMMENT_READS=1, which only the env file
       # sets): a dedicated login when the key is set, otherwise the box's own
       # DATABASE_URL (the deploy appends it to the project .env), the primary
-      # Node reads the list from. Totals and moderator checks use the env
+      # Node reads the plain list from. Totals and moderation reads use the env
       # file's READ_ONLY_DATABASE_URL when it sets one.
       - POLIS_API_COMMENTS_DATABASE_URL=${POLIS_API_COMMENTS_DATABASE_URL:-${DATABASE_URL:-}}
+      # Next-statement reads use their own two read-only primary connections.
+      # The handler remains off unless the env file enables its read switch.
+      - POLIS_API_NEXT_COMMENT_DATABASE_URL=${POLIS_API_NEXT_COMMENT_DATABASE_URL:-${DATABASE_URL:-}}
       # The Polis 2 permission route (list, give, remove rows of
       # delphi_entitlements, for site administrators in ADMIN_UIDS, which
       # reaches this service through the env file above). Off unless 1, and

@@ -271,9 +271,35 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
             "{field}"
         );
     }
+    for subject in ["owner", "foreign"] {
+        let mut c = claims.clone();
+        c["sub"] = json!(subject);
+        for (filter, tids) in [("0", vec![0]), ("1", vec![])] {
+            let response = route::handle(
+                app.clone(),
+                request(
+                    "plain",
+                    &format!("&moderation=true&mod_gt={filter}"),
+                    Some(&sign(&c)),
+                ),
+            )
+            .await;
+            assert_eq!(response.status, 200);
+            let rows: Value = serde_json::from_slice(&bytes(response)).unwrap();
+            let rows = rows.as_array().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r["tid"].as_i64().unwrap())
+                    .collect::<Vec<_>>(),
+                tids
+            );
+            for row in rows {
+                assert_eq!(row.get("mod").is_some(), subject == "owner");
+            }
+        }
+    }
     for query in [
         "&report_id=report",
-        "&moderation=true&mod_gt=1",
         "&xid=other",
         "&pid=0",
         "&limit=1&limit=2",
