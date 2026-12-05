@@ -53,7 +53,11 @@
 //!   post_votes_first_contact_load_tests.rs); zero pacing overruns in every
 //!   paced window, so that both windows sent requests at the same rate and a
 //!   starved connection cannot hide its slow period by sending fewer of them
-//!   (the surge has no period, so no overruns; its throughput is printed);
+//!   (the surge has no period, so no overruns; its throughput is printed).
+//!   Start lateness is measured after sleeping against the absolute schedule;
+//!   a harness stall also fails this test, without proving a worker delay.
+//!   Pre-sleep counts and contiguous overrun episodes are diagnostic only;
+//!   request latency remains separate from time spent waiting to send;
 //!   zero votes refused (any statement error); next-comment misses within the
 //!   control's plus 5 % of the samples; every committed vote found in
 //!   `votes` afterwards. Why a bound this close: a lock wait past the vote
@@ -1204,6 +1208,309 @@ enum Kind {
     Next,
 }
 
+/// The clock and sleeper are injected so late wakes and request delays can be
+/// tested independently, without relying on the test runner's scheduling.
+trait ParticipationClock {
+    fn now(&self) -> Instant;
+    fn sleep(&mut self, duration: Duration);
+}
+
+struct WallClock;
+impl ParticipationClock for WallClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PacingStart {
+    due: Instant,
+    before_sleep: Instant,
+    started: Instant,
+    episode: usize,
+}
+
+impl PacingStart {
+    fn lag(self) -> Duration {
+        self.started.saturating_duration_since(self.due)
+    }
+    fn overrun(self) -> bool {
+        self.lag() > PERIOD
+    }
+    fn legacy_overrun(self) -> bool {
+        self.before_sleep.saturating_duration_since(self.due) > PERIOD
+    }
+    fn harness_late_wake(self) -> bool {
+        // No request is in flight during this interval. This locates the
+        // delay in the harness's sleep/wake interval, not its underlying cause.
+        self.before_sleep < self.due && self.overrun()
+    }
+}
+
+#[derive(Default)]
+struct PacingSummary {
+    overruns: usize,
+    legacy_overruns: usize,
+    max_lag: Duration,
+    episodes: usize,
+    in_overrun: bool,
+}
+
+struct ParticipationPacer {
+    due: Instant,
+    summary: PacingSummary,
+}
+
+impl ParticipationPacer {
+    fn new(due: Instant) -> Self {
+        Self {
+            due,
+            summary: PacingSummary::default(),
+        }
+    }
+
+    fn start(&mut self, clock: &mut impl ParticipationClock) -> PacingStart {
+        let before_sleep = clock.now();
+        if self.due > before_sleep {
+            clock.sleep(self.due - before_sleep);
+        }
+        let mut start = PacingStart {
+            due: self.due,
+            before_sleep,
+            started: clock.now(),
+            episode: 0,
+        };
+        // Always measure after the optional sleep. Never reset the schedule or
+        // skip overdue requests: recovery still offers every scheduled request.
+        self.due += PERIOD;
+        self.summary.max_lag = self.summary.max_lag.max(start.lag());
+        self.summary.legacy_overruns += usize::from(start.legacy_overrun());
+        if start.overrun() {
+            self.summary.overruns += 1;
+            if !self.summary.in_overrun {
+                self.summary.episodes += 1;
+            }
+            start.episode = self.summary.episodes;
+        }
+        self.summary.in_overrun = start.overrun();
+        start
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    struct SimulatedClock {
+        now: Instant,
+        oversleep: Duration,
+        sleeps: Vec<Duration>,
+    }
+
+    impl SimulatedClock {
+        fn new(now: Instant) -> Self {
+            Self {
+                now,
+                oversleep: Duration::ZERO,
+                sleeps: vec![],
+            }
+        }
+        fn advance(&mut self, duration: Duration) {
+            self.now += duration;
+        }
+    }
+
+    impl ParticipationClock for SimulatedClock {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, duration: Duration) {
+            self.sleeps.push(duration);
+            self.advance(duration + self.oversleep);
+        }
+    }
+
+    fn window(overruns: usize, elapsed: Duration) -> Window {
+        Window {
+            samples: [Kind::Vote, Kind::Next]
+                .map(|kind| Sample {
+                    kind,
+                    elapsed,
+                    miss: None,
+                })
+                .to_vec(),
+            committed: vec![],
+            overruns,
+            elapsed: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn on_time_and_exact_period_late_keep_the_existing_boundary() {
+        for lag in [Duration::ZERO, PERIOD, PERIOD + Duration::from_nanos(1)] {
+            let origin = Instant::now();
+            let mut clock = SimulatedClock::new(origin);
+            clock.oversleep = lag;
+            let mut pacer = ParticipationPacer::new(origin + PERIOD);
+            let start = pacer.start(&mut clock);
+            assert_eq!(start.lag(), lag);
+            assert_eq!(start.overrun(), lag > PERIOD);
+            assert_eq!(pacer.summary.overruns, usize::from(lag > PERIOD));
+            assert_eq!(pacer.summary.max_lag, lag);
+            assert_eq!(pacer.due, origin + PERIOD * 2);
+            assert_eq!(clock.sleeps, vec![PERIOD]);
+        }
+    }
+
+    #[test]
+    fn late_wake_is_a_harness_delay_and_still_fails_the_test() {
+        let origin = Instant::now();
+        let mut clock = SimulatedClock::new(origin);
+        clock.oversleep = Duration::from_millis(80);
+        let mut pacer = ParticipationPacer::new(origin + PERIOD);
+        let first = pacer.start(&mut clock);
+        assert_eq!(first.started - origin, Duration::from_millis(130));
+        assert_eq!(first.lag(), Duration::from_millis(80));
+        assert!(first.harness_late_wake());
+        assert!(!first.legacy_overrun());
+        assert_eq!(first.episode, 1);
+        let request_duration = Duration::from_millis(5);
+        clock.advance(request_duration);
+        let second = pacer.start(&mut clock);
+        assert_eq!(second.lag(), Duration::from_millis(35));
+        assert!(!second.overrun());
+        assert_eq!(pacer.summary.overruns, 1);
+        assert_eq!(pacer.summary.legacy_overruns, 0);
+        assert_eq!(pacer.summary.episodes, 1);
+        assert_eq!(clock.sleeps, vec![PERIOD]);
+        let event = Event {
+            event: EventKind::Overrun,
+            at: first.started - origin,
+            connection: 0,
+            kind: Kind::Vote,
+            phase: Phase::Idle,
+            latency: request_duration,
+            lag: first.lag(),
+            pacing: Some(PacingEvent {
+                start: first,
+                previous: None,
+                origin,
+            }),
+        };
+        let detail = pacing_detail("simulated", &event).unwrap();
+        assert!(detail.contains("harness_late_wake=true"));
+        assert!(detail.contains("legacy_overrun=false"));
+        assert!(detail.contains("request_start_s=0.130000; request_complete_s=0.135000"));
+        assert!(detail.contains("previous_request_ms=None"));
+        let failures = compare(
+            PACED,
+            &window(0, request_duration),
+            &window(pacer.summary.overruns, request_duration),
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("loaded: 1 request starts overran"));
+        assert!(failures[0].contains("harness or request delay"));
+        // The same invalid pacing in a control window must also fail.
+        assert_eq!(
+            compare(
+                PACED,
+                &window(1, request_duration),
+                &window(0, request_duration)
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn slow_request_fails_and_recovers_without_skipping_due_requests() {
+        let origin = Instant::now();
+        let mut clock = SimulatedClock::new(origin);
+        let mut pacer = ParticipationPacer::new(origin + PERIOD);
+        assert!(!pacer.start(&mut clock).overrun());
+        let request_duration = Duration::from_millis(180);
+        clock.advance(request_duration);
+        for (lag_ms, episode) in [(130, 1), (85, 1), (40, 0)] {
+            let start = pacer.start(&mut clock);
+            assert_eq!(start.lag(), Duration::from_millis(lag_ms));
+            assert_eq!(start.episode, episode);
+            assert_eq!(start.legacy_overrun(), start.overrun());
+            assert!(!start.harness_late_wake());
+            clock.advance(Duration::from_millis(5));
+        }
+        assert_eq!(pacer.due, origin + PERIOD * 5);
+        assert_eq!(pacer.summary.overruns, 2);
+        assert_eq!(pacer.summary.legacy_overruns, 2);
+        assert_eq!(pacer.summary.episodes, 1);
+        assert_eq!(pacer.summary.max_lag, Duration::from_millis(130));
+        assert!(!pacer.start(&mut clock).overrun());
+        assert_eq!(clock.sleeps, vec![PERIOD, Duration::from_millis(5)]);
+        let failures = compare(
+            PACED,
+            &window(0, Duration::from_millis(5)),
+            &window(pacer.summary.overruns, request_duration),
+        );
+        assert_eq!(failures.len(), 3); // pacing, vote p95, next-comment p95
+        assert!(failures.iter().any(|f| f.contains("Vote: p95")));
+        assert!(failures.iter().any(|f| f.contains("Next: p95")));
+        // A new stall after recovery is a new diagnostic episode, still fatal.
+        clock.advance(Duration::from_millis(180));
+        assert_eq!(pacer.start(&mut clock).episode, 2);
+        assert_eq!(pacer.summary.episodes, 2);
+    }
+
+    #[test]
+    fn delay_before_pacing_preserves_every_legacy_failure() {
+        let origin = Instant::now();
+        let mut clock = SimulatedClock::new(origin);
+        let mut pacer = ParticipationPacer::new(origin + PERIOD);
+        clock.advance(Duration::from_millis(130));
+        let start = pacer.start(&mut clock);
+        assert!(start.legacy_overrun());
+        assert!(start.overrun());
+        // A pre-existing lag alone cannot attribute the delay to sleep or SQL.
+        assert!(!start.harness_late_wake());
+        assert!(clock.sleeps.is_empty());
+        assert_eq!(pacer.summary.overruns, 1);
+        assert_eq!(pacer.summary.legacy_overruns, 1);
+    }
+
+    #[test]
+    fn request_delay_below_a_period_still_fails_the_latency_bound() {
+        let origin = Instant::now();
+        let mut clock = SimulatedClock::new(origin);
+        let mut pacer = ParticipationPacer::new(origin + PERIOD);
+        let start = pacer.start(&mut clock);
+        clock.advance(Duration::from_millis(30));
+        let elapsed = clock.now() - start.started;
+        assert!(!pacer.start(&mut clock).overrun());
+        assert_eq!(pacer.summary.overruns, 0);
+        let failures = compare(
+            PACED,
+            &window(0, Duration::from_millis(5)),
+            &window(0, elapsed),
+        );
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|f| f.contains("p95")));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RequestTiming {
+    started: Instant,
+    completed: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct PacingEvent {
+    start: PacingStart,
+    previous: Option<RequestTiming>,
+    origin: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum EventKind {
     Overrun,
@@ -1221,6 +1528,7 @@ struct Event {
     /// The following request for an overrun; the missed request otherwise.
     latency: Duration,
     lag: Duration,
+    pacing: Option<PacingEvent>,
 }
 
 type EventCounts = BTreeMap<(EventKind, Phase), usize>;
@@ -1237,6 +1545,27 @@ fn event_counts(events: &[Event]) -> (EventCounts, EventBuckets) {
     (phases, buckets)
 }
 
+fn pacing_detail(window: &str, e: &Event) -> Option<String> {
+    let pacing = e.pacing.as_ref()?;
+    let start = pacing.start;
+    let relative = |at: Instant| (at - pacing.origin).as_secs_f64();
+    Some(format!(
+        "{window} pacing detail: event={:?}; connection={}; episode={}; due_s={:.6}; before_sleep_s={:.6}; request_start_s={:.6}; request_complete_s={:.6}; legacy_overrun={}; harness_late_wake={}; previous_request_start_s={:?}; previous_request_complete_s={:?}; previous_request_ms={:?}",
+        e.event,
+        e.connection,
+        start.episode,
+        relative(start.due),
+        relative(start.before_sleep),
+        relative(start.started),
+        relative(start.started + e.latency),
+        start.legacy_overrun(),
+        start.harness_late_wake(),
+        pacing.previous.map(|p| relative(p.started)),
+        pacing.previous.map(|p| relative(p.completed)),
+        pacing.previous.map(|p| ms(p.completed - p.started)),
+    ))
+}
+
 fn report_events(window: &str, events: &mut [Event]) {
     events.sort_by_key(|event| (event.at, event.connection));
     for e in events.iter() {
@@ -1249,6 +1578,29 @@ fn report_events(window: &str, events: &mut [Event]) {
             ms(e.latency),
             e.phase.name(),
             ms(e.lag)
+        ));
+        if let Some(detail) = pacing_detail(window, e) {
+            report(detail);
+        }
+    }
+    // Episodes are consecutive overrun starts on one connection, not an
+    // allowance or an attribution. Catch-up can count many starts per episode.
+    let mut episodes: BTreeMap<(usize, usize), Vec<&Event>> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.event == EventKind::Overrun) {
+        if let Some(pacing) = &e.pacing {
+            episodes
+                .entry((e.connection, pacing.start.episode))
+                .or_default()
+                .push(e);
+        }
+    }
+    for ((connection, episode), events) in episodes {
+        report(format!(
+            "{window} pacing episode: connection={connection}; episode={episode}; first_overrun_s={:.6}; last_overrun_s={:.6}; overruns={}; max_lag_ms={:.3}",
+            events.first().unwrap().at.as_secs_f64(),
+            events.last().unwrap().at.as_secs_f64(),
+            events.len(),
+            ms(events.iter().map(|e| e.lag).max().unwrap()),
         ));
     }
     let counts = |phases: &EventCounts| {
@@ -1308,6 +1660,7 @@ fn diagnostic_events_keep_their_phase_and_bucket_boundaries() {
             } else {
                 Duration::ZERO
             },
+            pacing: None,
         });
     }
     assert_eq!(monitor.sample(), Phase::Idle);
@@ -1461,7 +1814,7 @@ fn next(
     Ok(())
 }
 
-type Thread = thread::JoinHandle<(Vec<Sample>, Vec<Committed>, usize, Vec<Event>)>;
+type Thread = thread::JoinHandle<(Vec<Sample>, Vec<Committed>, PacingSummary, Vec<Event>)>;
 
 struct Participation {
     stop: Arc<AtomicBool>,
@@ -1480,7 +1833,7 @@ fn start_participation(
     let origin = Instant::now();
     let name = format!("{} {window}", shape.name);
     report(format!(
-        "{name} event clock: unix_s={:.6}; at_s=0; overrun time/phase sampled before the following request; deadline time/phase sampled at completion; capture includes admission and input reads; idle includes queue bookkeeping and waits",
+        "{name} event clock: unix_s={:.6}; at_s=0; overrun time sampled after optional sleep at request start; phase sampled immediately afterwards; harness_late_wake locates a delay with no request in flight, not its cause; deadline time/phase sampled at completion; capture includes admission and input reads; idle includes queue bookkeeping and waits",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1511,25 +1864,21 @@ fn start_participation(
             .unwrap();
             let tids_sql = NEXT_TIDS.replace("{REJECTED_COMMENT_MOD}", &rejected_comment_mod());
             let mut rng = Rng(seed ^ ((i as u64 + 1) << 32));
-            let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
+            let (mut samples, mut committed) = (vec![], vec![]);
             // Sparse, thread-local diagnostics: no shared lock or output while
             // requests are measured. Capacity covers ordinary rare events.
             let mut events = Vec::with_capacity(64);
-            let mut due = Instant::now() + PERIOD.mul_f64((i as f64) / (connections as f64));
+            let mut pacer = ParticipationPacer::new(
+                Instant::now() + PERIOD.mul_f64((i as f64) / (connections as f64)),
+            );
+            let mut previous = None;
             while !stop.load(Ordering::Relaxed) {
-                let mut overrun = None;
-                if shape.paced {
-                    let now = Instant::now();
-                    if due > now {
-                        thread::sleep(due - now);
-                    } else if now - due > PERIOD {
-                        overruns += 1;
-                        overrun = Some((now - origin, now - due, phase.sample()));
-                    }
-                    due += PERIOD;
-                }
                 let pid = rng.pick(&pids);
-                let started = Instant::now();
+                let pacing = shape.paced.then(|| pacer.start(&mut WallClock));
+                // The request clock begins at the same instant as the pacing
+                // observation, so bookkeeping after it cannot hide a delay.
+                let started = pacing.map_or_else(Instant::now, |p| p.started);
+                let overrun = pacing.filter(|p| p.overrun()).map(|p| (p, phase.sample()));
                 let miss = match kind {
                     Kind::Vote => {
                         let choice = [VoteChoice::Agree, VoteChoice::Disagree, VoteChoice::Pass]
@@ -1548,7 +1897,8 @@ fn start_participation(
                         Err(e) => Some(format!("error: {e}")),
                     },
                 };
-                let elapsed = started.elapsed();
+                let completed = Instant::now();
+                let elapsed = completed - started;
                 if miss.as_deref() == Some("deadline") {
                     events.push(Event {
                         event: EventKind::DeadlineMiss,
@@ -1558,26 +1908,29 @@ fn start_participation(
                         phase: phase.sample(),
                         latency: elapsed,
                         lag: Duration::ZERO,
+                        pacing: pacing.map(|start| PacingEvent { start, previous, origin }),
                     });
                 }
-                if let Some((at, lag, phase)) = overrun {
+                if let Some((start, phase)) = overrun {
                     events.push(Event {
                         event: EventKind::Overrun,
-                        at,
+                        at: start.started - origin,
                         connection: i,
                         kind,
                         phase,
                         latency: elapsed,
-                        lag,
+                        lag: start.lag(),
+                        pacing: Some(PacingEvent { start, previous, origin }),
                     });
                 }
+                previous = Some(RequestTiming { started, completed });
                 samples.push(Sample {
                     kind,
                     elapsed,
                     miss,
                 });
             }
-            (samples, committed, overruns, events)
+            (samples, committed, pacer.summary, events)
         }));
     }
     Participation {
@@ -1592,12 +1945,25 @@ impl Participation {
         self.stop.store(true, Ordering::Relaxed);
         let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
         let mut events = vec![];
+        let mut summaries = vec![];
         for t in self.threads {
-            let (s, c, o, e) = t.join().unwrap();
+            let (s, c, pacing, e) = t.join().unwrap();
             samples.extend(s);
             committed.extend(c);
-            overruns += o;
+            overruns += pacing.overruns;
             events.extend(e);
+            summaries.push(pacing);
+        }
+        // Output only after every connection has stopped measuring requests.
+        for (connection, pacing) in summaries.into_iter().enumerate() {
+            report(format!(
+                "{} pacing summary: connection={connection}; overruns={}; legacy_overruns={}; max_lag_ms={:.3}; episodes={}",
+                self.name,
+                pacing.overruns,
+                pacing.legacy_overruns,
+                ms(pacing.max_lag),
+                pacing.episodes,
+            ));
         }
         report_events(&self.name, &mut events);
         (samples, committed, overruns)
@@ -1757,7 +2123,7 @@ fn compare(shape: Shape, control: &Window, loaded: &Window) -> Vec<String> {
         for (which, window) in [("control", control), ("loaded", loaded)] {
             if window.overruns > 0 {
                 failures.push(format!(
-                    "{} {which}: {} requests overran their {PERIOD:?} period",
+                    "{} {which}: {} request starts overran their {PERIOD:?} period (harness or request delay; see pacing diagnostics)",
                     shape.name, window.overruns
                 ));
             }
@@ -2059,7 +2425,7 @@ pub fn series(beside: Option<&Beside>) {
     assert!(worker.is_empty(), "{worker:?}");
     assert!(
         latency.is_empty(),
-        "participation waited on the math worker: {latency:?}"
+        "participation load test failed: {latency:?}"
     );
 }
 
