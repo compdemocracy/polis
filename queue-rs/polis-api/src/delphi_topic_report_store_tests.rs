@@ -452,5 +452,22 @@ fn a_blocked_result_read_hits_its_own_deadline_and_releases_its_place() {
         crate::delphi_topic_report::MAX_IN_FLIGHT
     );
     tx.rollback().unwrap();
-    body(&ask(app, None, None));
+    let fresh = ask(app.clone(), None, None);
+    body(&fresh);
+    // The same real stored report survives an optional count failure, while
+    // required result reads above still shed. Recovery changes the ETag.
+    let mut tx = blocker.transaction().unwrap();
+    tx.batch_execute("LOCK TABLE votes IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let attempted_at = crate::clock::now_ms() as u64;
+    let unknown = ask(app.clone(), None, map::header(&fresh, "ETag"));
+    let value = body(&unknown);
+    assert_eq!(value["freshness"]["status"], "unknown");
+    assert_eq!(value["freshness"]["reason"], "observation_unavailable");
+    assert!(value["freshness"]["checked_at_ms"].as_u64().unwrap() >= attempted_at);
+    assert!(value["freshness"].get("new_votes").is_none());
+    assert_eq!(value["version"], body(&fresh)["version"]);
+    tx.rollback().unwrap();
+    let recovered = ask(app, None, map::header(&unknown, "ETag"));
+    assert_eq!(body(&recovered)["freshness"]["status"], "fresh");
 }

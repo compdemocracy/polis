@@ -206,11 +206,13 @@ fn freshness_without_a_committed_capture_boundary_is_unknown() {
         value["freshness"],
         serde_json::json!({
             "status": "unknown", "captured_at_ms": report.read_at_ms,
-            "reason": "capture_boundary_unavailable"
+            "reason": "capture_boundary_unavailable",
+            "checked_at_ms": value["freshness"]["checked_at_ms"]
         })
     );
     assert_eq!(value["version"], report.numbers_sha256().unwrap());
-    // No invented zero counts, observation time, or claim to freshness.
+    assert!(value["freshness"]["checked_at_ms"].as_u64().unwrap() > 0);
+    // No invented zero counts or claim to freshness.
     assert_eq!(
         value["versions"],
         serde_json::json!([{
@@ -394,8 +396,8 @@ fn exact_counts_use_the_selected_capture_and_keep_unknown_for_legacy_reports() {
     let new = later(&old);
     let stored = with_older(&captured(&new, 12, 5), &captured(&old, 8, 3));
     let current = Activity {
-        votes: 12,
-        comments: 5,
+        votes: Some(12),
+        comments: Some(5),
         checked_at_ms: report().read_at_ms + 120_000,
     };
     assert_eq!(
@@ -418,19 +420,41 @@ fn exact_counts_use_the_selected_capture_and_keep_unknown_for_legacy_reports() {
     );
     for current in [
         Activity {
-            votes: 7,
-            comments: 5,
+            votes: Some(7),
+            comments: Some(5),
             checked_at_ms: report().read_at_ms + 120_000,
         },
         Activity {
-            votes: 12,
-            comments: 2,
+            votes: Some(12),
+            comments: Some(2),
             checked_at_ms: report().read_at_ms + 120_000,
         },
     ] {
-        assert_eq!(freshness(&old, &stored, Some(&current)), Err(Refused::Busy));
+        assert_eq!(
+            freshness(&old, &stored, Some(&current)),
+            Ok(contract::Freshness::Unknown {
+                captured_at_ms: old.read_at_ms,
+                checked_at_ms: current.checked_at_ms,
+                reason: contract::UnknownReason::ObservationIncomparable,
+            })
+        );
     }
-    assert_eq!(freshness(&old, &stored, None), Err(Refused::Busy));
+    assert!(
+        matches!(freshness(&old, &stored, None), Ok(contract::Freshness::Unknown {
+        reason: contract::UnknownReason::ObservationUnavailable, checked_at_ms, ..
+    }) if checked_at_ms > 0)
+    );
+    let before_capture = Activity {
+        checked_at_ms: old.read_at_ms - 1,
+        ..current.clone()
+    };
+    assert!(matches!(
+        freshness(&old, &stored, Some(&before_capture)),
+        Ok(contract::Freshness::Unknown {
+            reason: contract::UnknownReason::ObservationIncomparable,
+            ..
+        })
+    ));
     let mut legacy = take_apart(&old);
     legacy.captures.insert(
         old.numbers_sha256().unwrap(),
@@ -468,18 +492,32 @@ async fn activity_changes_invalidate_the_form_and_etag_without_changing_numbers(
     let place = state.admit().unwrap();
     let mut read = read_of(stored.clone(), &[]);
     read.activity = Some(Activity {
-        votes: 10,
-        comments: 3,
+        votes: Some(10),
+        comments: Some(3),
         checked_at_ms: report.read_at_ms + 120_000,
     });
     let first = state.form(read, place.clone()).await.unwrap();
+    let mut missing = read_of(stored.clone(), &[]);
+    missing.activity = Some(Activity::unavailable());
+    let unknown = state.form(missing, place.clone()).await.unwrap();
+    let value: serde_json::Value =
+        serde_json::from_slice(&unknown.body.as_ref().unwrap().plain).unwrap();
+    assert_eq!(value["freshness"]["status"], "unknown");
+    assert_ne!(
+        first.body.as_ref().unwrap().tag,
+        unknown.body.as_ref().unwrap().tag
+    );
     let mut read = read_of(stored.clone(), &[]);
     read.activity = Some(Activity {
-        votes: 11,
-        comments: 3,
+        votes: Some(11),
+        comments: Some(3),
         checked_at_ms: report.read_at_ms + 120_000,
     });
     let next = state.form(read, place.clone()).await.unwrap();
+    assert_ne!(
+        unknown.body.as_ref().unwrap().tag,
+        next.body.as_ref().unwrap().tag
+    );
     assert_ne!(
         first.body.as_ref().unwrap().tag,
         next.body.as_ref().unwrap().tag
@@ -492,8 +530,8 @@ async fn activity_changes_invalidate_the_form_and_etag_without_changing_numbers(
     assert_eq!(value["version"], report.numbers_sha256().unwrap());
     let mut read = read_of(stored, &[]);
     read.activity = Some(Activity {
-        votes: 11,
-        comments: 3,
+        votes: Some(11),
+        comments: Some(3),
         checked_at_ms: report.read_at_ms + 120_000,
     });
     let again = state.form(read, place).await.unwrap();
@@ -893,7 +931,7 @@ mod database {
     }
 
     #[tokio::test]
-    async fn a_blocked_count_refuses_within_its_limit_and_legacy_needs_no_count() {
+    async fn a_blocked_count_preserves_the_report_and_recovers_from_unknown() {
         let db = tokio::task::spawn_blocking(|| {
             let db = database("report_count_timeout");
             vote_history(&mut db.connect());
@@ -917,8 +955,14 @@ mod database {
         });
         wait_ready.await.unwrap();
         let blocked = ask(&app, TARGET, &[]).await;
-        assert_eq!(blocked.status, 503);
-        assert_eq!(header(&blocked, "Retry-After"), Some(contract::RETRY_AFTER));
+        assert_eq!(served(&blocked), report());
+        assert_eq!(header(&blocked, "Retry-After"), None);
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&blocked)).unwrap();
+        assert_eq!(value["freshness"]["status"], "unknown");
+        assert_eq!(value["freshness"]["reason"], "observation_unavailable");
+        assert!(value["freshness"]["checked_at_ms"].as_u64().unwrap() > 0);
+        assert!(value["freshness"].get("new_votes").is_none());
+        let unknown_tag = header(&blocked, "ETag").unwrap().to_owned();
         // A baseline-free report does not wait on the vote table at all.
         stores(&app, take_apart(&report()));
         let legacy = ask(&app, TARGET, &[]).await;
@@ -941,10 +985,24 @@ mod database {
         release.send(()).unwrap();
         blocker.await.unwrap();
         stores(&app, captured(&report(), 0, report().comments.len() as u64));
-        assert_eq!(ask(&app, TARGET, &[]).await.status, 200);
-        // A replica behind the captured total or removed history is not zero.
-        stores(&app, captured(&report(), 1, report().comments.len() as u64));
-        assert_eq!(ask(&app, TARGET, &[]).await.status, 503);
+        let recovered = ask(&app, TARGET, &[("if-none-match", &unknown_tag)]).await;
+        assert_eq!(served(&recovered), report());
+        let value: serde_json::Value = serde_json::from_slice(&bytes(&recovered)).unwrap();
+        assert_eq!(value["freshness"]["status"], "fresh");
+        assert_ne!(header(&recovered, "ETag"), Some(unknown_tag.as_str()));
+        // A replica behind either captured total is unknown, never zero.
+        for (votes, comments) in [
+            (1, report().comments.len() as u64),
+            (0, report().comments.len() as u64 + 1),
+        ] {
+            stores(&app, captured(&report(), votes, comments));
+            let regressed = ask(&app, TARGET, &[]).await;
+            assert_eq!(served(&regressed), report());
+            let value: serde_json::Value = serde_json::from_slice(&bytes(&regressed)).unwrap();
+            assert_eq!(value["freshness"]["reason"], "observation_incomparable");
+            assert!(value["freshness"]["checked_at_ms"].as_u64().unwrap() > 0);
+            assert!(value["freshness"].get("new_votes").is_none());
+        }
         tokio::task::spawn_blocking(move || drop((app, db)))
             .await
             .unwrap();

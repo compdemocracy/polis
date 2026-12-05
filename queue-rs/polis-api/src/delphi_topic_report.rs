@@ -211,12 +211,20 @@ fn shown(c: &mut postgres::Client, zid: i32) -> anyhow::Result<Vec<i32>> {
 /// Raw history rows and all submitted comments, never latest-answer totals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Activity {
-    votes: u64,
-    comments: u64,
+    votes: Option<u64>,
+    comments: Option<u64>,
     checked_at_ms: u64,
 }
 
 impl Activity {
+    fn unavailable() -> Self {
+        Self {
+            votes: None,
+            comments: None,
+            checked_at_ms: crate::clock::now_ms() as u64,
+        }
+    }
+
     // Keep an actual observation time, never a rounded invented timestamp.
     // Identical counts reuse that observation only within its clock minute.
     fn matches(&self, other: &Self) -> bool {
@@ -256,8 +264,8 @@ fn activity(c: &mut postgres::Client, zid: i32, deadline: Instant) -> anyhow::Re
             &[&zid],
         )?;
         let counts = Activity {
-            votes: u64::try_from(row.try_get::<_, i64>(0)?)?,
-            comments: u64::try_from(row.try_get::<_, i64>(1)?)?,
+            votes: Some(u64::try_from(row.try_get::<_, i64>(0)?)?),
+            comments: Some(u64::try_from(row.try_get::<_, i64>(1)?)?),
             checked_at_ms: u64::try_from(row.try_get::<_, i64>(2)?)?,
         };
         tx.commit()?;
@@ -305,27 +313,37 @@ fn freshness(
         })
         .transpose()?
         .flatten();
-    let Some(baseline) = baseline else {
-        return Ok(contract::Freshness::Unknown {
+    // A failed attempt is stamped by the API clock; successful counts carry
+    // the database statement time. Neither invents counts for an unknown.
+    let checked_at_ms = current.map_or_else(|| crate::clock::now_ms() as u64, |c| c.checked_at_ms);
+    let unknown = |reason| {
+        Ok(contract::Freshness::Unknown {
             captured_at_ms: report.read_at_ms,
-            reason: contract::UnknownReason::CaptureBoundaryUnavailable,
-        });
+            checked_at_ms,
+            reason,
+        })
+    };
+    let Some(baseline) = baseline else {
+        return unknown(contract::UnknownReason::CaptureBoundaryUnavailable);
     };
     // Creation time is provenance, not an event boundary: equal timestamps
     // and transactions committed after capture still count by raw row delta.
     let _ = baseline.newest_vote_created_ms;
-    let current = current.ok_or(Refused::Busy)?;
+    let Some(current) = current else {
+        return unknown(contract::UnknownReason::ObservationUnavailable);
+    };
+    let (Some(votes), Some(comments)) = (current.votes, current.comments) else {
+        return unknown(contract::UnknownReason::ObservationUnavailable);
+    };
+    let (Some(new_votes), Some(new_comments)) = (
+        votes.checked_sub(baseline.vote_count),
+        comments.checked_sub(baseline.comment_count),
+    ) else {
+        return unknown(contract::UnknownReason::ObservationIncomparable);
+    };
     if current.checked_at_ms < report.read_at_ms {
-        return Err(Refused::Busy);
+        return unknown(contract::UnknownReason::ObservationIncomparable);
     }
-    let new_votes = current
-        .votes
-        .checked_sub(baseline.vote_count)
-        .ok_or(Refused::Busy)?;
-    let new_comments = current
-        .comments
-        .checked_sub(baseline.comment_count)
-        .ok_or(Refused::Busy)?;
     Ok(if new_votes == 0 && new_comments == 0 {
         contract::Freshness::Fresh {
             captured_at_ms: report.read_at_ms,
@@ -403,7 +421,13 @@ fn read(
                 .is_ok_and(|capture| capture.inputs.freshness.is_some())
     });
     let activity = if needs_activity {
-        Some(activity(c, zid, deadline)?)
+        // Leave room to assemble the already-read report after an optional
+        // observation fails. Its one absolute deadline still covers setup,
+        // counts, commit and rollback, within the whole request's deadline.
+        let observation_deadline = deadline
+            .checked_sub(Duration::from_millis(500))
+            .unwrap_or(deadline);
+        Some(activity(c, zid, observation_deadline).unwrap_or_else(|_| Activity::unavailable()))
     } else {
         None
     };

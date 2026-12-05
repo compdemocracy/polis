@@ -52,6 +52,7 @@ pub enum Freshness {
     },
     Unknown {
         captured_at_ms: u64,
+        checked_at_ms: u64,
         reason: UnknownReason,
     },
 }
@@ -60,6 +61,8 @@ pub enum Freshness {
 #[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
     CaptureBoundaryUnavailable,
+    ObservationUnavailable,
+    ObservationIncomparable,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

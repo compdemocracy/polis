@@ -1612,8 +1612,19 @@ creation timestamps and latest-answer totals are not submission boundaries.
 Counts are compared with `inputs.freshness` in the numbers job's captured atom.
 The storage reader binds each atom to its producing job and numbers output and
 includes it in the bounded read. Reports without a baseline say `unknown` with
-`reason: capture_boundary_unavailable`; a count failure or a count below baseline
-refuses the request instead of claiming freshness. Deltas assume stored history
+`reason: capture_boundary_unavailable`. Failed counts produce `unknown` with
+`reason: observation_unavailable`; counts below the captured baseline, or an
+observation dated before capture, produce `unknown` with
+`reason: observation_incomparable`. These optional observation failures preserve
+the stored report and its current visibility filtering, without invented zeroes.
+Every freshness form includes `checked_at_ms`: the database statement time for
+successful observations, or the API clock when an observation fails or missing
+capture metadata is assessed. Identical observations may reuse that actual time
+within its clock minute; recovery changes cache matching and the ETag.
+The count transaction has one absolute transport deadline covering setup,
+counting, commit and rollback, with 500 ms reserved from the overall request
+budget for the saved response. Required report/visibility failures and exhausted
+whole-request deadlines still refuse the request. Deltas assume stored history
 has not been removed and replaced; raw totals cannot detect that replacement.
 Freshness is outside the numbers digest, inside the response ETag, and part of
 cache matching. No schema or participation-path change is made.
