@@ -42,12 +42,12 @@ use std::{
 
 pub const PATH: &str = contract::PATH;
 pub(crate) const MAX_BODY_BYTES: usize = 65536;
-const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
 /// How long the reply waits for the dispatched write. Longer than the wait
 /// for a writer connection plus the insert's statement bound, so that an
 /// insert PostgreSQL refuses at either of the pool's bounds is reported, and
 /// handed back to Node, before the deadline answers "unknown".
-const DISPATCH_DEADLINE: Duration = Duration::from_millis(1500);
+pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_millis(1500);
 const BACKGROUND_MAX_PENDING: usize = 64;
 
 pub(crate) struct Writer {
