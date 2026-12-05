@@ -52,6 +52,7 @@ fn inputs(groups: usize, comments: Vec<CommentInput>, topics: Vec<TopicInput>) -
         },
         read_at_ms: 2,
         math: None,
+        freshness: None,
         conversation: Conversation {
             title: "t".into(),
             participants: 1000,
