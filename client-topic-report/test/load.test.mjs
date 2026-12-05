@@ -6,14 +6,20 @@ import { fixture } from "./fixtures.mjs";
 const answer = (status, body) => async () => ({ status, json: async () => body });
 
 test("the address names the report and what to show of it", () => {
-  assert.deepEqual(fromAddress("/conversationReport/r2abc"), { reportId: "r2abc", view: "report", topic: null });
-  assert.deepEqual(fromAddress("/conversationReport/r2abc/"), { reportId: "r2abc", view: "report", topic: null });
-  assert.deepEqual(fromAddress("/conversationReport/r2abc/how"), { reportId: "r2abc", view: "how", topic: null });
-  assert.deepEqual(fromAddress("/conversationReport/r2abc/statement/0_16"), { reportId: "r2abc", view: "statement", topic: "0_16" });
-  assert.deepEqual(fromAddress("/conversationReport/r2abc/statement/<b>"), { reportId: "r2abc", view: "report", topic: null });
-  assert.equal(fromAddress("/conversationReport/").reportId, null);
+  assert.deepEqual(fromAddress("/report_polis2_beta/r2abc"), { reportId: "r2abc", view: "report", topic: null });
+  assert.deepEqual(fromAddress("/report_polis2_beta/r2abc/"), { reportId: "r2abc", view: "report", topic: null });
+  assert.deepEqual(fromAddress("/report_polis2_beta/r2abc/how"), { reportId: "r2abc", view: "how", topic: null });
+  assert.deepEqual(fromAddress("/report_polis2_beta/r2abc/statement/0_16"), { reportId: "r2abc", view: "statement", topic: "0_16" });
+  assert.deepEqual(fromAddress("/report_polis2_beta/r2abc/statement/<b>"), { reportId: "r2abc", view: "report", topic: null });
+  assert.equal(fromAddress("/report_polis2_beta/").reportId, null);
   assert.equal(fromAddress("/topicStats/r2abc").reportId, null);
+  for (const suffix of ["", "/", "/how", "/statement/0_16"]) {
+    assert.equal(fromAddress(`/conversationReport/r2abc${suffix}`).reportId, null);
+  }
   const links = addresses("r2abc");
+  assert.equal(links.report, "/report_polis2_beta/r2abc");
+  assert.equal(links.how, "/report_polis2_beta/r2abc/how");
+  assert.equal(links.statement("1_2"), "/report_polis2_beta/r2abc/statement/1_2");
   assert.equal(fromAddress(links.statement("1_2")).topic, "1_2");
   assert.equal(fromAddress(links.how).view, "how");
 });

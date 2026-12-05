@@ -175,7 +175,7 @@ RUN npm test && npm run build
 
 
 ###################### POLIS TOPIC REPORT PAGE #####################
-# /conversationReport/<report id>: the topic report as one static page, its own
+# /report_polis2_beta/<report id>: the topic report as one static page, its own
 # script and sheet and no library, built into /static/topic-report/.
 FROM docker.io/node:24.22.1-alpine AS client-topic-report
 RUN apk add --no-cache 'ca-certificates>=20261020-r0'

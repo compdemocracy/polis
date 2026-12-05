@@ -1,4 +1,4 @@
-/* The script of /conversationReport/<report id> and the two addresses under it:
+/* The script of /report_polis2_beta/<report id> and the two addresses under it:
    reads the report once, draws the page the address names, and answers what is
    chosen on it. */
 import { locator, scatter, swarm } from "./charts.js";

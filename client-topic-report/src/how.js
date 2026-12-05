@@ -1,4 +1,4 @@
-/* /conversationReport/<report id>/how: what ran, in order, from what the report
+/* /report_polis2_beta/<report id>/how: what ran, in order, from what the report
    itself records. Nothing is said here that the document or its contract does
    not hold, but for the last step, which is true of any report. */
 import { code, seconds, thresholdWords, took } from "./statement.js";

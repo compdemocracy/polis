@@ -1,4 +1,4 @@
-/* /conversationReport/<report id>/statement/<topic id>: one collective statement,
+/* /report_polis2_beta/<report id>/statement/<topic id>: one collective statement,
    the comment behind every part of it, what had enough consensus and is not in
    it, and how it was generated. */
 import { commentRows } from "./marks.js";

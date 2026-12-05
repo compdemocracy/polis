@@ -3,7 +3,7 @@
 //   node build.mjs
 //     dist/static/topic-report/index.html, page.<hash>.js and style.<hash>.css,
 //     each with the .headersJson sidecar the file-server and the static asset
-//     deploy read. nginx serves index.html at /conversationReport/<report id>
+//     deploy read. nginx serves index.html at /report_polis2_beta/<report id>
 //     and every address under it.
 //
 // The page is this repository's own code: no library, and the system's font.

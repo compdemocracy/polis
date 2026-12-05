@@ -16,7 +16,7 @@ for (const [name, doc] of documents) {
     const text = textOf(allPages(readDocument(ownWords(doc))));
     absent(text, /\bnull\b|\bboth\b|the two groups/i);
     absent(text, /\b1 (comments|votes|people|seconds)\b/);
-    absent(html, /\b(?:src|href)="(?!\/conversationReport\/2fixture|#)/, "every link is to this page");
+    absent(html, /\b(?:src|href)="(?!\/report_polis2_beta\/2fixture|#)/, "every link is to this page");
     for (const tag of ["div", "section", "p", "ul", "ol", "li", "span", "button", "figure", "article", "details"]) {
       assert.equal(html.split(new RegExp(`<${tag}[ >]`)).length, html.split(`</${tag}>`).length, `every ${tag} is closed`);
     }

@@ -1,14 +1,14 @@
 # The topic report page
 
-`/conversationReport/<report id>`: how the opinion groups of a conversation
+`/report_polis2_beta/<report id>`: how the opinion groups of a conversation
 differ, its collective statements, and every topic by importance and
 group-informed consensus. Every sentence carries the votes of the comments it
 rests on. Under it:
 
-- `/conversationReport/<report id>/statement/<topic id>`: one collective
+- `/report_polis2_beta/<report id>/statement/<topic id>`: one collective
   statement, the comment behind each part, what had enough consensus and is not
   in it, and how it was generated. *Share* gives this address.
-- `/conversationReport/<report id>/how`: how the report was generated.
+- `/report_polis2_beta/<report id>/how`: how the report was generated.
 
 It is one static page (`dist/static/topic-report/`), which nginx serves at all
 three. It has no library and loads nothing from another host. It reads one

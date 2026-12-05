@@ -1,4 +1,4 @@
-/* /conversationReport/<report id>: how the groups differ, the collective
+/* /report_polis2_beta/<report id>: how the groups differ, the collective
    statements, the topics by importance and consensus, every topic, and how to
    read it. A topic with no narrative report and no statement has its numbers. */
 import { hasScatter, strip } from "./charts.js";

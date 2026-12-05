@@ -1,4 +1,4 @@
-// The topic report page, /conversationReport/<report id> and the addresses under
+// The topic report page, /report_polis2_beta/<report id> and the addresses under
 // it, in a real browser with every non-local host blocked. The topic report
 // route is answered with the report document's own fixtures, written by its
 // contract (queue-rs/polis-contracts/tests/fixtures/topic-report): a made-up
@@ -9,7 +9,7 @@
 const FIXTURES = '../queue-rs/polis-contracts/tests/fixtures/topic-report'
 const ROUTE = '**/api/v3/delphi/topicReport*'
 const REPORT_ID = 'r2topicreportfixture'
-const PAGE = `/conversationReport/${REPORT_ID}`
+const PAGE = `/report_polis2_beta/${REPORT_ID}`
 
 const LOCAL_HOST = String.raw`(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?`
 const NON_LOCAL_URL = new RegExp(String.raw`^(?!https?://${LOCAL_HOST}/)[a-z][a-z0-9+.-]*://`, 'i')

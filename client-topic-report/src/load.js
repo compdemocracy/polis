@@ -10,7 +10,7 @@
  *    small map beside the narrative is left out and nothing else changes.
  *      GET /api/v3/delphi/topicMap?report_id=<id>&job_id=<run>
  */
-export const PAGE = "conversationReport";
+export const PAGE = "report_polis2_beta";
 export const REPORT_PATH = "/api/v3/delphi/topicReport";
 export const MAP_PATH = "/api/v3/delphi/topicMap";
 export const SCHEMA = "polis-topic-report/1";
@@ -26,9 +26,9 @@ export const TEXT = {
   undrawable: "The topic report could not be drawn.",
 };
 
-/* /conversationReport/<report id>                        everything
-   /conversationReport/<report id>/statement/<topic id>   one collective statement
-   /conversationReport/<report id>/how                    how this was generated */
+/* /report_polis2_beta/<report id>                        everything
+   /report_polis2_beta/<report id>/statement/<topic id>   one collective statement
+   /report_polis2_beta/<report id>/how                    how this was generated */
 export function fromAddress(pathname) {
   const m = new RegExp(`^/${PAGE}/(r?[0-9][0-9A-Za-z]+)(?:/(.*))?$`).exec(pathname || "");
   if (!m) return { reportId: null, view: "report", topic: null };

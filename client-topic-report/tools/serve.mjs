@@ -2,7 +2,7 @@
 //
 //   npm run build && node tools/serve.mjs [<document.json>] [<map.json>] [--port 4790]
 //
-// http://127.0.0.1:4790/conversationReport/2fixture and the addresses under it.
+// http://127.0.0.1:4790/report_polis2_beta/2fixture and the addresses under it.
 // map.json is a stored topic map (polis-topic-map/1) for the small map beside a
 // narrative report; without it there is none. A file that is not given answers
 // 404, as when its route is off.
@@ -22,8 +22,8 @@ createServer((request, response) => {
   const { pathname } = new URL(request.url, "http://localhost");
   const send = (status, type, body) => response.writeHead(status, { "Content-Type": type }).end(body);
   if (API[pathname]) return send(200, "application/json", readFileSync(API[pathname]));
-  if (pathname.startsWith("/conversationReport/")) return send(200, "text/html; charset=UTF-8", readFileSync(join(dist, "static/topic-report/index.html")));
+  if (pathname.startsWith("/report_polis2_beta/")) return send(200, "text/html; charset=UTF-8", readFileSync(join(dist, "static/topic-report/index.html")));
   const file = join(dist, normalize(pathname));
   if (!file.startsWith(dist) || !existsSync(file + ".headersJson")) return send(404, "text/plain", "Not Found");
   return send(200, JSON.parse(readFileSync(file + ".headersJson", "utf8"))["Content-Type"], readFileSync(file));
-}).listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/conversationReport/2fixture`));
+}).listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/report_polis2_beta/2fixture`));
