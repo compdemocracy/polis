@@ -699,6 +699,305 @@ fn with_the_first_contact_switch_off_tokens_for_another_conversation_are_handed_
     assert_eq!(rows(&stage), before);
 }
 
+/// Drops members' rows: uid 3's (participant 1) and uid 2's (participant 0),
+/// and gives participant number 1 to another person, uid 5, as the highest
+/// plus one would after uid 3's row was removed.
+fn stage_with_rows_gone(label: &str) -> Stage {
+    let stage = stage(label);
+    stage
+        .db
+        .connect()
+        .batch_execute(
+            "INSERT INTO users(uid) VALUES (5);
+             DELETE FROM participants WHERE zid=1 AND uid IN (2,3);
+             ALTER TABLE participants DISABLE TRIGGER USER;
+             INSERT INTO participants(zid,pid,uid,nsli) VALUES (1,1,5,0);
+             ALTER TABLE participants ENABLE TRIGGER USER;",
+        )
+        .unwrap();
+    stage
+}
+
+fn pid_of(stage: &Stage, zid: i32, uid: i32) -> Option<i32> {
+    stage
+        .db
+        .connect()
+        .query_opt(
+            "select pid from participants where zid=$1 and uid=$2",
+            &[&zid, &uid],
+        )
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+/// A valid participant token whose row is gone gets a new participant for its
+/// user and a new token, and never votes under the number it carries, which
+/// here is another person's.
+#[test]
+fn a_member_whose_row_is_gone_gets_a_new_row_and_a_new_token() {
+    let stage = stage_with_rows_gone("first_contact_rejoin");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    // An anonymous member, its number now uid 5's.
+    let before = rows(&stage);
+    let stale = member_token(&stage, 3, 1);
+    let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&stale));
+    assert_eq!(status, 200, "{body}");
+    // No user; a participant, its extended row and the vote.
+    assert_eq!(
+        rows(&stage),
+        vec![before[0], before[1] + 1, before[2] + 1, before[3] + 1]
+    );
+    assert_eq!(pid_of(&stage, 1, 3), Some(2));
+    assert_eq!(stored_votes(&stage, 2, 7), vec![agree()]);
+    assert!(
+        stored_votes(&stage, 1, 7).is_empty(),
+        "nothing under uid 5's number"
+    );
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["currentPid"], json!(2));
+    let token = reply_token(&body).to_owned();
+    assert_eq!(
+        claims(&stage, &token),
+        (participant::Kind::Anonymous, 3, 2, None)
+    );
+    // Its new token makes it a member: no token in the reply, nobody new.
+    let after = rows(&stage);
+    let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(r#""auth""#));
+    assert_eq!(rows(&stage), after);
+    // A signed-in member keeps its account: a standard-user token back.
+    let signed = token_for(
+        &stage,
+        polis_auth::participant_mint::Identity::standard_user(Uid(2), "auth0|fixture").unwrap(),
+        "2plain",
+        0,
+    );
+    let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&signed));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(pid_of(&stage, 1, 2), Some(3));
+    assert_eq!(
+        claims(&stage, reply_token(&body)),
+        (
+            participant::Kind::StandardUser,
+            2,
+            3,
+            Some("auth0|fixture".into())
+        )
+    );
+}
+
+/// Where the rule does not reach, a member token with no row of its own
+/// stays handed back with nothing written; into a closed conversation it is
+/// refused first, with nothing written and no token.
+#[test]
+fn a_member_token_without_its_row_is_otherwise_handed_back_or_refused_first() {
+    let stage = stage_with_rows_gone("first_contact_rejoin_not");
+    let rt = runtime();
+    let before = rows(&stage);
+    // The first-contact switch off: handed back, as before the rule.
+    let off = app(&stage, &rt, false);
+    assert_eq!(
+        vote(
+            &rt,
+            &off,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1))
+        )
+        .0,
+        502
+    );
+    let on = app(&stage, &rt, true);
+    // A row with another number is not the token's: handed back.
+    assert_eq!(
+        vote(
+            &rt,
+            &on,
+            ballot("2plain"),
+            Some(&member_token(&stage, 5, 4))
+        )
+        .0,
+        502
+    );
+    // A user that no longer exists: handed back.
+    assert_eq!(
+        vote(
+            &rt,
+            &on,
+            ballot("2plain"),
+            Some(&member_token(&stage, 77, 1))
+        )
+        .0,
+        502
+    );
+    // A Treevite conversation: with no row there is no membership, and Node
+    // admits nobody new without an invite. Handed back.
+    stage
+        .db
+        .connect()
+        .batch_execute("UPDATE conversations SET treevite_enabled=true WHERE zid=1")
+        .unwrap();
+    assert_eq!(
+        vote(
+            &rt,
+            &on,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1))
+        )
+        .0,
+        502
+    );
+    // Closed: Node's 403, nobody created, no token.
+    let closed = token_for(&stage, anonymous(2), "2closed", 0);
+    assert_eq!(
+        vote(&rt, &on, ballot("2closed"), Some(&closed)),
+        (403, node_refusal(403, "polis_err_conversation_is_closed"))
+    );
+    assert_eq!(rows(&stage), before);
+}
+
+/// The rule reaches a conversation that requires external ids, and one that
+/// keeps an allow-list: those rules stop a new user, and a member whose row is
+/// gone is a known one. An anonymous member and a signed-in member each get a
+/// new number and a new token; nothing goes under the old number.
+#[test]
+fn a_member_whose_row_is_gone_gets_a_new_row_where_external_ids_or_an_allow_list_are_required() {
+    for (label, rule) in [
+        ("first_contact_rejoin_xid_required", "xid_required=true"),
+        ("first_contact_rejoin_allow_list", "use_xid_whitelist=true"),
+    ] {
+        let stage = stage_with_rows_gone(label);
+        stage
+            .db
+            .connect()
+            .batch_execute(&format!("UPDATE conversations SET {rule} WHERE zid=1"))
+            .unwrap();
+        let rt = runtime();
+        let app = app(&stage, &rt, true);
+        let before = rows(&stage);
+        let (status, body) = vote(
+            &rt,
+            &app,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1)),
+        );
+        assert_eq!(status, 200, "{rule}: {body}");
+        assert_eq!(
+            rows(&stage),
+            vec![before[0], before[1] + 1, before[2] + 1, before[3] + 1],
+            "{rule}"
+        );
+        assert_eq!(pid_of(&stage, 1, 3), Some(2), "{rule}");
+        assert_eq!(stored_votes(&stage, 2, 7), vec![agree()], "{rule}");
+        assert!(
+            stored_votes(&stage, 1, 7).is_empty(),
+            "{rule}: nothing under uid 5's number"
+        );
+        assert_eq!(
+            claims(&stage, reply_token(&body)),
+            (participant::Kind::Anonymous, 3, 2, None),
+            "{rule}"
+        );
+        let after = rows(&stage);
+        let signed = token_for(
+            &stage,
+            polis_auth::participant_mint::Identity::standard_user(Uid(2), "auth0|fixture").unwrap(),
+            "2plain",
+            0,
+        );
+        let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&signed));
+        assert_eq!(status, 200, "{rule}: {body}");
+        assert_eq!(
+            rows(&stage),
+            vec![after[0], after[1] + 1, after[2] + 1, after[3] + 1],
+            "{rule}"
+        );
+        assert_eq!(pid_of(&stage, 1, 2), Some(3), "{rule}");
+        assert_eq!(stored_votes(&stage, 3, 7), vec![agree()], "{rule}");
+        assert!(stored_votes(&stage, 0, 7).is_empty(), "{rule}");
+        assert_eq!(
+            claims(&stage, reply_token(&body)),
+            (
+                participant::Kind::StandardUser,
+                2,
+                3,
+                Some("auth0|fixture".into())
+            ),
+            "{rule}"
+        );
+    }
+}
+
+/// A member token whose row is gone is identity work: the rejoin's reads take
+/// the identity pool. The members' admission pool lends only the admission
+/// that found the row missing and, after the commit, the next comment, as
+/// for a first contact.
+#[test]
+fn a_rejoins_reads_take_the_identity_pool_not_a_members_slot() {
+    let stage = stage_with_rows_gone("first_contact_rejoin_pools");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let writer = app.post_votes.as_ref().unwrap();
+    let identity = || writer.identity_reads.as_ref().unwrap().evidence.snapshot();
+    let reads = || writer.reads.evidence.snapshot();
+    let (identity_before, reads_before) = (identity(), reads());
+    let (status, body) = vote(
+        &rt,
+        &app,
+        ballot("2plain"),
+        Some(&member_token(&stage, 3, 1)),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        identity()[0],
+        identity_before[0] + 1,
+        "the rejoin's reads, on the identity pool"
+    );
+    assert_eq!(
+        reads()[0],
+        reads_before[0] + 2,
+        "the members' pool: the admission and the next comment only"
+    );
+}
+
+/// A token issued for another conversation, anonymous or a signed-in
+/// account's, on a first contact into a closed conversation gets Node's 403
+/// with nothing written and no token, as a first vote with no token does.
+#[test]
+fn a_token_for_another_conversation_into_a_closed_conversation_is_refused_first() {
+    let stage = stage_with_another("first_contact_other_closed");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let before = rows(&stage);
+    let tokens = [
+        token_for(&stage, anonymous(4), "2other", 0),
+        token_for(
+            &stage,
+            polis_auth::participant_mint::Identity::standard_user(Uid(4), "auth0|fixture").unwrap(),
+            "2other",
+            0,
+        ),
+    ];
+    for presented in &tokens {
+        assert_eq!(
+            vote(&rt, &app, ballot("2closed"), Some(presented)),
+            (403, node_refusal(403, "polis_err_conversation_is_closed"))
+        );
+    }
+    // Closed, with a rule Node answers before it creates anybody: handed
+    // back, as a first vote with no token is.
+    stage
+        .db
+        .connect()
+        .batch_execute("UPDATE conversations SET xid_required=true WHERE zid=5")
+        .unwrap();
+    for presented in &tokens {
+        assert_eq!(vote(&rt, &app, ballot("2closed"), Some(presented)).0, 502);
+    }
+    assert_eq!(rows(&stage), before);
+}
+
 /// With the first-contact switch on, a request with no token into a
 /// Treevite conversation is still not a first contact Rust answers: with no
 /// external id, or one bound to nobody, Node creates a user before its

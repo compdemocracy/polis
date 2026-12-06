@@ -233,7 +233,11 @@ fn identity_no_write_switch() -> Result<bool> {
 /// switch existed. `1` serves it: the conversation's open check and the
 /// fields first, with nothing written; then a user and a participant on a pool
 /// of the first contact's own, the vote, and an anonymous participant token in
-/// the reply. Read only by the main role, and accepted only beside
+/// the reply. With it, a member token whose participant row is gone gets a
+/// new participant for its user and a new token (`rejoin_turn`), and the vote
+/// is never stored under the number the token carries; a token for another
+/// conversation into a closed conversation is refused first, with nothing
+/// written and no token. Read only by the main role, and accepted only beside
 /// `POLIS_API_POST_VOTES=1` and `POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1`;
 /// the participant signing key is then required. Another value is a startup
 /// error.
@@ -655,6 +659,10 @@ enum Caller {
 /// it when it signs: not the code the request used.
 struct NewParticipant {
     account: Option<(Uid, String)>,
+    /// A member whose participant row is gone (`rejoin_turn`): the token's
+    /// user, kept, with a new participant. An anonymous member's new token is
+    /// anonymous; a signed-in member's is `account`'s.
+    user: Option<Uid>,
 }
 
 /// Whether a token issued for conversation code `code` is for the
@@ -676,6 +684,19 @@ enum Turned {
     FirstContact {
         zid: i32,
         active: bool,
+    },
+    /// A member token whose participant row is gone (`rejoin_turn`): a new
+    /// participant for the token's user, written as a first contact is, after
+    /// the fields and the open check, with a new token in the reply.
+    Rejoin {
+        zid: i32,
+        active: bool,
+    },
+    /// A member token with no row of its own, found on the members' pool:
+    /// `prepare` gives the members' connection back and decides the rejoin
+    /// (`rejoin_turn`) on the identity pool. Never leaves `prepare`.
+    RowGone {
+        zid: i32,
     },
 }
 
@@ -711,6 +732,7 @@ fn admit(
     cid: &str,
     caller: &Caller,
     identity_on: bool,
+    first_contact: bool,
     admins: &[i32],
     env: &str,
     cache: Arc<writer_priorities::Cache>,
@@ -771,6 +793,12 @@ fn admit(
         participant::resolve(c, Zid(zid), identity)?
     };
     let Some(pid) = pid else {
+        // With the first-contact switch, a member token whose row is gone
+        // may get a new row and a new token: identity work, decided by
+        // `prepare` on the identity pool once this connection is back.
+        if identity_on && first_contact && matches!(caller, Caller::Member(_)) {
+            return Ok(Err(Turned::RowGone { zid }));
+        }
         return Ok(Err(Turned::Back("not_a_participant")));
     };
     // A token's member is qualified before any answer is given for it: a
@@ -886,6 +914,61 @@ fn first_contact_turn(
         }
         turned => turned,
     })
+}
+
+/// A participant token, valid and for this conversation, whose participant row
+/// is gone. The rule: a new participant for the token's user and a new token;
+/// the vote is never stored under the number the token carries, and the old
+/// votes stay where they are. Nothing is written here. Read on the identity
+/// pool (`prepare`), never on a members' admission slot.
+///
+/// Against Node: Node's vote route stores the vote under the token's number,
+/// which, numbers being the highest plus one, may by then be another
+/// person's. Node's comment route creates the row, as this does, but issues
+/// no new token (its middleware trusted the token's number), and it creates
+/// the row before its closed check.
+///
+/// The rule holds in a conversation that requires external ids or keeps an
+/// allow-list too: those rules stop a new user, and this user is known. Only a
+/// row that is absent: a row with another number (the token is not that
+/// row's), a user that no longer exists, or any decision but a first contact
+/// for the user (Treevite, an account Node would not admit) stays handed back
+/// as before. A closed conversation is refused first, with nothing written and
+/// no token, as a first vote into a closed conversation is.
+fn rejoin_turn(
+    c: &mut Client,
+    zid: i32,
+    member: &participant::Verified,
+    admins: &[i32],
+) -> Result<Turned> {
+    const GONE: Turned = Turned::Back("not_a_participant");
+    let uid = member.uid();
+    let row = c.query_one(
+        "select exists(select 1 from participants where zid=$1 and uid=$2),
+         exists(select 1 from users where uid=$2),
+         coalesce((select u.site_id is not null and u.site_id = owner_user.site_id
+                   from conversations c join users owner_user on owner_user.uid=c.owner
+                   join users u on u.uid=$2 where c.zid=$1), false)",
+        &[&zid, &uid.0],
+    )?;
+    let (has_row, user_exists, site_owner) = (
+        row.try_get::<_, bool>(0)?,
+        row.try_get::<_, bool>(1)?,
+        row.try_get::<_, bool>(2)?,
+    );
+    if has_row || !user_exists {
+        return Ok(GONE);
+    }
+    // The account test a member's standard-user token gets in `admit`.
+    if member.kind == participant::Kind::StandardUser && site_owner {
+        return Ok(Turned::Back("site_owner_standard_user"));
+    }
+    Ok(
+        match first_contact_turn(c, zid, &join::Identity::Account(uid), admins)? {
+            Turned::FirstContact { zid, active } => Turned::Rejoin { zid, active },
+            _ => GONE,
+        },
+    )
 }
 
 /// A request with no token: what admission's participation entry decides, by
@@ -1367,6 +1450,8 @@ async fn prepare(
     let auth = req.headers.get("authorization");
     let now = (crate::clock::now_ms() / 1000.0) as u64;
     let mut account = None;
+    // A member token's user and subject, should its row be gone (`Rejoin`).
+    let mut rejoin = None;
     let caller = match auth {
         None if writer.first_contact && named.is_none() => Caller::FirstContact { other: None },
         None if writer.identity => Caller::Tokenless(named),
@@ -1427,7 +1512,21 @@ async fn prepare(
                 // row is gone, or an unknown conversation, is handed back.
                 (participant::Kind::Xid, Some(xid)) => Caller::Xid { member, xid },
                 (participant::Kind::Xid, None) => return Err(Refused::handback("token_refused")),
-                _ => Caller::Member(member),
+                _ => {
+                    let subject = scoped.as_ref().and_then(|s| s.subject());
+                    rejoin = match (member.kind, subject) {
+                        (participant::Kind::Anonymous, _) => Some(NewParticipant {
+                            account: None,
+                            user: Some(member.uid()),
+                        }),
+                        (participant::Kind::StandardUser, Some(subject)) => Some(NewParticipant {
+                            account: Some((member.uid(), subject.to_owned())),
+                            user: Some(member.uid()),
+                        }),
+                        _ => None,
+                    };
+                    Caller::Member(member)
+                }
             }
         }
         Some(auth) => match writer.verifier.verify(auth, &cid, now) {
@@ -1443,26 +1542,34 @@ async fn prepare(
     // An ordinary member token's admission reads on the members' pool, as
     // before the identity switch existed. Every other caller reads on the
     // identity pool, whose work, finished or cut by the deadline, can never
-    // hold a member's slot.
-    let (pool, unavailable) = match (&caller, writer.identity_reads) {
+    // hold a member's slot. A member token whose row is gone is identity work
+    // too: its admission ends at the missing row, the members' connection goes
+    // back to its pool, and the rejoin's reads (`rejoin_turn`) run on the
+    // identity pool, inside the same admission deadline.
+    let identity_pool = writer.identity_reads;
+    let (pool, unavailable) = match (&caller, identity_pool) {
         (Caller::Member(_), _) => (writer.reads, "admission_unavailable"),
         (_, Some(identity_reads)) => (identity_reads, "identity_reads_unavailable"),
         (_, None) => return Err(Refused::handback("identity_reads_unconfigured")),
     };
+    let caller = Arc::new(caller);
     let env = app.math_env.clone();
     let started = tokio::time::Instant::now();
     let admission = tokio::time::timeout(ADMISSION_DEADLINE, async {
         let cache = writer.priorities.clone();
         let follow_on = writer.follow_on.clone();
         let identity_on = writer.identity;
+        let first_contact_on = writer.first_contact;
         let admins = writer.admins.to_vec();
+        let admit_caller = caller.clone();
         let prepared = pool
             .with(move |c| {
                 admit(
                     c,
                     &cid,
-                    &caller,
+                    &admit_caller,
                     identity_on,
+                    first_contact_on,
                     &admins,
                     &env,
                     cache,
@@ -1471,6 +1578,24 @@ async fn prepare(
             })
             .await
             .map_err(|_| Turned::Back(unavailable))?;
+        let prepared = match prepared {
+            Err(Turned::RowGone { zid }) => {
+                let Some(identity_pool) = identity_pool else {
+                    return Err(Turned::Back("identity_reads_unconfigured"));
+                };
+                let admins = writer.admins.to_vec();
+                let caller = caller.clone();
+                let turned = identity_pool
+                    .with(move |c| match &*caller {
+                        Caller::Member(member) => rejoin_turn(c, zid, member, &admins),
+                        _ => Ok(Turned::Back("not_a_participant")),
+                    })
+                    .await
+                    .map_err(|_| Turned::Back("identity_reads_unavailable"))?;
+                return Err(turned);
+            }
+            prepared => prepared,
+        };
         let (mut admitted, snapshot) = prepared?;
         // Parsing, coalescing and shape validation hold no admission SQL
         // slot. A timed-out first caller can leave the generation warming,
@@ -1497,6 +1622,7 @@ async fn prepare(
         Ok(Err(Turned::FirstContact { zid, active })) => {
             first_contact = Some(NewParticipant {
                 account: account.take(),
+                user: None,
             });
             Admitted {
                 zid,
@@ -1507,6 +1633,28 @@ async fn prepare(
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }
+        }
+        Ok(Err(Turned::Rejoin { zid, active })) => {
+            let Some(new) = rejoin.take() else {
+                let mut refused = Refused::handback("not_a_participant");
+                refused.admission = Some(admission_time);
+                return Err(refused);
+            };
+            first_contact = Some(new);
+            Admitted {
+                zid,
+                pid: -1,
+                uid: 0,
+                active,
+                _priority_lease: None,
+                priorities: writer.priorities.clone(),
+                follow_on: writer.follow_on.clone(),
+            }
+        }
+        Ok(Err(Turned::RowGone { .. })) => {
+            let mut refused = Refused::handback("not_a_participant");
+            refused.admission = Some(admission_time);
+            return Err(refused);
         }
         Ok(Err(Turned::Back(reason))) => {
             let mut refused = Refused::handback(reason);
@@ -2214,7 +2362,7 @@ async fn first_contact_vote(
         status_reads,
         &admins,
         &admitted,
-        new.account.as_ref().map(|(uid, _)| *uid),
+        new.account.as_ref().map(|(uid, _)| *uid).or(new.user),
         &fields,
         &dispatch.receipt,
         settler,
