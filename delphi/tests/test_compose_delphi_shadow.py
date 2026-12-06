@@ -524,7 +524,7 @@ def test_worker_rejects_unrelated_settings_in_its_report_file():
     document = _worker_composed(env)
     document["services"][WORKER]["environment"]["POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"] = "generated"
     proc = subprocess.run(["jq", "-r", _worker_program()], input=json.dumps(document), text=True, capture_output=True)
-    assert (proc.returncode, proc.stdout) == (0, f"{WORKER}.POLIS_TOPIC_REPORT_WORKER_ENV_FILE\n")
+    assert (proc.returncode, proc.stdout) == (0, f"{WORKER}.environment\n")
 
 
 @requires_checkout

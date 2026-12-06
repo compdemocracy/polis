@@ -35,7 +35,11 @@ class TopicReportCompose(unittest.TestCase):
         # settings for another project. config does not need a Docker daemon.
         env = {k: v for k, v in os.environ.items() if k.startswith("DOCKER_") or k in ("PATH", "HOME")}
         env["COMPOSE_PROJECT_NAME"] = "report-compose-test"
-        files = ["-f", "docker-compose.yml"] + (["-f", "-"] if override else [])
+        files = ["-f", "docker-compose.yml"]
+        if (self.project / "docker-compose.images.yml").exists():
+            files.extend(["-f", "docker-compose.images.yml"])
+        if override:
+            files.extend(["-f", "-"])
         result = subprocess.run(
             ["docker", "compose", *files, "--profile", "*",
              "config", "--format", "json"], cwd=self.project, env=env,
@@ -44,6 +48,7 @@ class TopicReportCompose(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_absent_settings_leave_reports_off(self):
+        self.prepare((self.project / ".env").read_text(), worker=True)
         services = self.compose()["services"]
         worker = services[WORKER]["environment"]
         self.assertEqual([worker[k] for k in (NUMBERS, TEXT, CAP)], ["0", "0", "0"])
@@ -53,54 +58,87 @@ class TopicReportCompose(unittest.TestCase):
             for setting in (READER, KEY, ROUTE_READER):
                 self.assertFalse(service.get("environment", {}).get(setting))
 
-    def test_report_scope_reaches_only_the_derived_worker(self):
-        shared = self.project / ".env"
-        shutil.copy(shared, self.project / "web.env")
-        with shared.open("a") as project:
-            project.write(f"\nSERVER_ENV_FILE=web.env\n{SCOPE}=1\n")
-        model = self.compose()
-        self.assertEqual(model["x-derived-report-only"], "1")
-        self.assertEqual({name: service["environment"][SCOPE]
-                          for name, service in model["services"].items()
-                          if SCOPE in service.get("environment", {})}, {WORKER: "1"})
+    def prepare(self, document, worker=False):
+        helper = [sys.executable, str(ROOT / "scripts/topic-report-environment.py")]
+        directory = str(self.project / "service-settings")
+        result = subprocess.run([*helper, "split", directory], input=document, cwd=self.project,
+                                text=True, capture_output=True, check=True)
+        if worker:
+            header = subprocess.check_output([*helper, "worker-image", directory, "polis/delphi:test"], text=True)
+            (self.project / "docker-compose.images.yml").write_text(header)
+        return result.stderr
+
+    def test_deploy_scope_in_each_web_env_shape(self):
+        program = (ROOT / "scripts/after_install.sh").read_text().split("derived_worker_settings_wrong() {", 1)[1]
+        program = program.split("jq -r '", 1)[1].split("'\n", 1)[0]
+        document = (self.project / ".env").read_text() + (
+            "\nPOLIS_JOBS_DERIVED_WORKER=1\nQUEUE_DATABASE_URL=postgres://queue@db.invalid/polis\n"
+            "DELPHI_SHADOW_ENV=shadow-test\nPOLIS_JOBS_CA_FILE=/c\nPOLIS_JOBS_HOST_ALLOWLIST=db.invalid\n")
+        for scope, web in (("1", None), (None, None), ("1", "present"), ("1", "missing"), ("wrong", None)):
+            with self.subTest(scope=scope, web=web):
+                source = document + (f"{SCOPE}={scope}\n" if scope is not None else "")
+                if web:
+                    source += f"SERVER_ENV_FILE={web}.env # web services\n"
+                if web == "present":
+                    (self.project / "present.env").write_text(f"WEB_ONLY=yes\n{SCOPE}=1\n{KEY}=stale\n")
+                self.prepare(source, worker=True)
+                model = self.compose()
+                expected = "invalid" if scope == "wrong" else scope or "0"
+                self.assertEqual(model["x-derived-report-only"], expected)
+                self.assertEqual({name: svc["environment"][SCOPE] for name, svc in model["services"].items()
+                                  if SCOPE in svc.get("environment", {})}, {WORKER: expected})
+                self.assertFalse(any(KEY in svc.get("environment", {}) for svc in model["services"].values()))
+                server = model["services"]["server"]["environment"]
+                self.assertEqual(server.get("WEB_ONLY"), "yes" if web == "present" else None)
+                wrong = subprocess.check_output(["jq", "-r", program], input=json.dumps(model), text=True)
+                self.assertEqual(wrong.strip(), f"{WORKER}.{SCOPE}" if scope == "wrong" else "")
 
     def projection(self, model, target):
-        return subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"), target],
+        return subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
+                               target, str(self.project / "service-settings")],
                               input=json.dumps(model), capture_output=True, text=True)
 
-    def test_unselected_report_files_are_never_opened(self):
-        with (self.project / ".env").open("a") as shared:
-            shared.write(f"\nRUST_API_ROUTES=pca2\nPOLIS_JOBS_DERIVED_WORKER=1\n"
-                         f"POLIS_TOPIC_REPORT_API_ENV_FILE={self.project}\n"
-                         f"POLIS_TOPIC_REPORT_WORKER_ENV_FILE={self.project}\n")
-        services = self.compose()["services"]
-        self.assertEqual(services["nginx-proxy"]["environment"]["RUST_API_ROUTES"], "pca2")
-        self.assertFalse(services[API]["environment"].get(ROUTE_READER))
-        self.assertFalse(services[WORKER]["environment"].get(READER))
+    def test_disabling_report_reaches_nginx_api_and_validation(self):
+        for separate in (False, True):
+            with self.subTest(separate=separate):
+                document = f"RUST_API_ROUTES=delphiTopicReport,nextComment,pca2\n{READS}=1\n"
+                if separate:
+                    (self.project / "web-source.env").write_text(f"{READS}=1\n")
+                    document += "SERVER_ENV_FILE=web-source.env\n"
+                self.prepare(document)
+                before = self.compose()["services"]
+                routes = before["nginx-proxy"]["environment"]["RUST_API_ROUTES"]
+                self.assertEqual(before[API]["environment"][READS], "1")
+                result = subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
+                                         "disable", str(self.project / "service-settings")],
+                                        input=routes, cwd=self.project, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), "nextComment,pca2")
+                after = self.compose()["services"]
+                self.assertEqual(after[API]["environment"][READS], "0")
+                for service in (API, "nginx-proxy"):
+                    self.assertEqual(after[service]["environment"]["RUST_API_ROUTES"], "nextComment,pca2")
 
     def test_selected_worker_and_api_get_their_own_credentials(self):
         reader = "postgres://capture@reader.invalid/example"
         route = "postgres://published@reader.invalid/example"
         key = "generated-$literal"
-        (self.project / "worker.env").write_text(f"{READER}={reader}\n{KEY}={key}\n")
-        (self.project / "api.env").write_text(f"{ROUTE_READER}={route}\n")
-        with (self.project / ".env").open("a") as shared:
-            shared.write(f"\nPOLIS_TOPIC_REPORT_WORKER_ENV_FILE={self.project}/worker.env\n"
-                         f"POLIS_TOPIC_REPORT_API_ENV_FILE={self.project}/api.env\n"
-                         f"POLIS_JOBS_DERIVED_WORKER=1\n{NUMBERS}=1\n{TEXT}=1\n{CAP}=42\n"
-                         f"{READS}=1\nRUST_API_ROUTES=delphiTopicReport\n"
-                         "POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV=shadow-report\n")
+        document = (self.project / ".env").read_text() + (
+            f"\n{READER}={reader}\n{KEY}={key}\n{ROUTE_READER}={route}\n{SCOPE}=1\n"
+            f"POLIS_JOBS_DERIVED_WORKER=1\n{NUMBERS}=1\n{TEXT}=1\n{CAP}=42\n"
+            f"{READS}=1\nRUST_API_ROUTES=delphiTopicReport\n"
+            "POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV=shadow-report\n")
+        self.prepare(document, worker=True)
         model = self.compose()
         services = model["services"]
         for target, expected in ((WORKER, {READER: reader, KEY: key}), (API, {ROUTE_READER: route})):
             result = self.projection(model, target)
             self.assertEqual(result.returncode, 0, result.stderr)
             projected = self.compose(result.stdout)["services"]
-            for setting, value in expected.items():
-                supplied = {name: service["environment"][setting] for name, service in projected.items()
-                            if service.get("environment", {}).get(setting)}
-                # Compose quotes dollars in its serialized model for re-interpolation.
-                self.assertEqual({k: v.replace("$$", "$") for k, v in supplied.items()}, {target: value})
+            for setting in (READER, KEY, ROUTE_READER, SCOPE):
+                supplied = {name: svc["environment"][setting].replace("$$", "$")
+                            for name, svc in projected.items() if svc.get("environment", {}).get(setting)}
+                wanted = {target: expected[setting]} if setting in expected else {}
+                self.assertEqual(supplied, {WORKER: "1"} if setting == SCOPE else wanted)
         self.assertEqual([name for name, service in services.items()
                           if service.get("command") == ["polis-topic-map", "derived-worker"]], [WORKER])
         worker = services[WORKER]["environment"]
@@ -111,17 +149,17 @@ class TopicReportCompose(unittest.TestCase):
 
     def test_private_files_cannot_change_other_settings_or_reuse_web_logins(self):
         shared_path = self.project / ".env"
-        private = self.project / "reader.env"
+        directory = self.project / "service-settings"
+        directory.mkdir()
         with shared_path.open("a") as shared:
-            shared.write(f"\nPOLIS_TOPIC_REPORT_API_ENV_FILE={private}\n"
-                         f"POLIS_TOPIC_REPORT_WORKER_ENV_FILE={private}\n"
-                         "READ_ONLY_DATABASE_URL=postgres://common@db.invalid/db\n"
+            shared.write("\nREAD_ONLY_DATABASE_URL=postgres://common@db.invalid/db\n"
                          "POLIS_API_DATABASE_URL=postgres://main@db.invalid/db\n"
                          "QUEUE_DATABASE_URL=postgres://queue@db.invalid/db\n"
                          "POLIS_API_POST_VOTES_DATABASE_URL=postgres://voter@db.invalid/db\n"
                          "POLIS_API_DB_PASSWORD_FILE=/private/common-password\n")
         model = self.compose()
         for service, name in ((API, ROUTE_READER), (WORKER, READER)):
+            private = directory / (service + ".env")
             for login, extra in (("com%6don", ""), ("main", ""), ("queue", ""), ("voter", ""),
                                  ("published", "POLIS_API_POST_VOTES=1\n"),
                                  ("published", f"{name}=duplicate\n")):
@@ -134,25 +172,37 @@ class TopicReportCompose(unittest.TestCase):
             private.write_text(f"{name}=postgres://dedicated@replica.invalid/db\n")
             self.assertEqual(self.projection(model, service).returncode, 0)
 
-    def test_removing_route_settings_discards_previous_reader(self):
-        shared = self.project / ".env"
-        original = shared.read_text()
-        private = self.project / "api.env"
-        private.write_text(f"{ROUTE_READER}=postgres://published@db.invalid/db\n")
-        shared.write_text(original + f"\nRUST_API_ROUTES=pca2,delphiTopicReport\n{READS}=1\n"
-                          f"POLIS_TOPIC_REPORT_API_ENV_FILE={private}\n")
-        (self.project / "web.env").write_text(f"{READS}=1\n")
-        with shared.open("a") as project:
-            project.write("SERVER_ENV_FILE=web.env\n")
-        result = self.projection(self.compose(), API)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.compose(result.stdout)["services"][API]["environment"][ROUTE_READER])
-        private.unlink()
-        shared.write_text(original + "\nRUST_API_ROUTES=pca2\n")
-        withdrawn = self.compose()["services"]
-        self.assertEqual(withdrawn["nginx-proxy"]["environment"]["RUST_API_ROUTES"], "pca2")
-        self.assertFalse(withdrawn[API]["environment"].get(READS))
-        self.assertFalse(withdrawn[API]["environment"].get(ROUTE_READER))
+    def test_redeploy_discards_removed_credentials_and_refuses_old_file_selectors(self):
+        document = (self.project / ".env").read_text()
+        credentials = f"{ROUTE_READER}=postgres://published@db.invalid/db\n"
+        self.prepare(document + "\n" + credentials)
+        self.assertEqual(self.projection(self.compose(), API).returncode, 0)
+        for extra in ("", "POLIS_TOPIC_REPORT_API_ENV_FILE=/old/api.env\n" + credentials):
+            with self.subTest(extra=bool(extra)):
+                diagnostic = self.prepare(document + "\n" + extra)
+                self.assertEqual("no longer used" in diagnostic, bool(extra))
+                self.assertNotIn("published@", diagnostic)
+                self.assertNotEqual(self.projection(self.compose(), API).returncode, 0)
+                self.assertEqual((self.project / "service-settings/polis-api.env").read_text(), "")
+
+    def test_malformed_scoped_assignments_never_enter_shared_env(self):
+        for entry in (f"{KEY} private-test-value", f"export {KEY}: private-test-value", f"{KEY}='private-test-value\ncontinued-secret'",
+                      f"{KEY}=private-test-value\n{KEY}=duplicate", f"{KEY}='private-test-value"):
+            with self.subTest(entry=entry):
+                self.prepare(f"{READER}=postgres://capture@db.invalid/db\n{entry}\n"
+                             f"{ROUTE_READER}=postgres://published@db.invalid/db\nUNRELATED=kept\n")
+                shared = (self.project / ".env").read_text()
+                self.assertIn("UNRELATED=kept", shared)
+                for excluded in (KEY, "private-test-value", "continued-secret", "duplicate"):
+                    self.assertNotIn(excluded, shared)
+                self.assertEqual(self.projection(self.compose(), API).returncode, 0)
+                self.assertNotEqual(self.projection(self.compose(), WORKER).returncode, 0)
+
+    def test_report_readers_cannot_share_a_login(self):
+        self.prepare(f"{ROUTE_READER}=postgres://%72eader@primary.invalid/db\n"
+                     f"{READER}=postgres://reader@replica.invalid/db\n")
+        for service in (API, WORKER):
+            self.assertNotEqual(self.projection(self.compose(), service).returncode, 0)
 
 
 if __name__ == "__main__":

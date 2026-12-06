@@ -59,17 +59,11 @@ fi
 
 echo "Retrieved pre-configured .env from SSM Parameter"
 
-# The shared document is also the server and migration environment. Report
-# credentials belong in the corresponding service's private env file.
-if printf '%s\n' "$PRE_CONFIGURED_ENV" | grep -E '^[[:space:]]*(export[[:space:]]+)?(POLIS_TOPIC_REPORT_READ_DATABASE_URL|POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY|POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL)[[:space:]]*[:=]' > /dev/null; then
-  echo "Report credentials must be supplied through POLIS_TOPIC_REPORT_WORKER_ENV_FILE or POLIS_TOPIC_REPORT_API_ENV_FILE" >&2
-  exit 1
-fi
-
-# --- Create/Overwrite .env file with pre-configured content ---
-echo "Creating/Overwriting .env file with pre-configured content from SSM"
-echo "$PRE_CONFIGURED_ENV" | sudo tee .env > /dev/null
-echo ".env file created/overwritten with pre-configured content."
+# The fetched document is the record. Split it before the first Compose
+# render or migration so the shared env file never contains report credentials.
+REPORT_SETTINGS=/opt/polis/service-settings
+printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
+unset PRE_CONFIGURED_ENV
 
 # --- Database Configuration and Environment Variables from Secrets Manager ---
 # Original logic and commands preserved
@@ -128,9 +122,28 @@ READS_SHADOW_SELECTED=0
 VOTES_READ_SHADOW_SELECTED=0
 COMMENTS_READ_SHADOW_SELECTED=0
 NEXT_COMMENT_SHADOW_SELECTED=0
+# Keep the selected service's credentials out of the project environment and
+# image override. Preflight and start use the same private snapshot. Other
+# services and future deployments use the ordinary Compose files.
+REPORT_OVERRIDE=""
+report_environment() {
+  REPORT_OVERRIDE=$("${COMPOSE[@]}" --profile rust-api --profile delphi-derived-worker config --format json |
+    sudo python3 scripts/topic-report-environment.py "$1" "$REPORT_SETTINGS")
+}
+
+disable_topic_report() {
+  echo "Topic report settings or connector refused; disabling the report route for this deploy" >&2
+  RUST_API_ROUTES_SELECTED=$(printf '%s' "$RUST_API_ROUTES_SELECTED" |
+    sudo python3 scripts/topic-report-environment.py disable "$REPORT_SETTINGS")
+  RUST_API_ROUTES_NAMED=$RUST_API_ROUTES_SELECTED
+  TOPIC_REPORT_SELECTED=0
+  REPORT_OVERRIDE=""
+}
+
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # Resolve the new revision's environment before pulling images. The previous
   # image override is not needed here. Never print config: it contains credentials.
+  COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml)
   WEB_MODEL=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json)
   RUST_API_ROUTES_SELECTED=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
   RUST_API_ROUTES_NAMED=$(printf '%s' "$RUST_API_ROUTES_SELECTED" | tr -d ', \t\r\n')
@@ -186,10 +199,12 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   fi
   REPORT_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_TOPIC_REPORT_READS // ""')
   unset WEB_MODEL
-  if { [ "$TOPIC_REPORT_SELECTED" = 1 ] && [ "$REPORT_READ_SWITCH" != 1 ]; } ||
-     { [ "$TOPIC_REPORT_SELECTED" = 0 ] && [ "$REPORT_READ_SWITCH" = 1 ]; }; then
-    echo "delphiTopicReport and POLIS_API_DELPHI_TOPIC_REPORT_READS=1 must be selected together; refusing service replacement" >&2
-    exit 1
+  if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
+    if [ "$REPORT_READ_SWITCH" != 1 ] || ! report_environment polis-api; then
+      disable_topic_report
+    fi
+  elif [ "$REPORT_READ_SWITCH" = 1 ]; then
+    disable_topic_report
   fi
   POLIS_API_START=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   case "$POLIS_API_START" in
@@ -426,7 +441,12 @@ fi
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
 if [ -n "$ROLE_IMAGES" ]; then
-  { echo "services:"
+  {
+    if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
+      sudo python3 scripts/topic-report-environment.py worker-image "$REPORT_SETTINGS" "$(image_ref delphi)" || exit 1
+    else
+      echo "services:"
+    fi
     for image in $ROLE_IMAGES; do
       printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"
       # The signing keys written above, for the main polis-api alone.
@@ -440,9 +460,6 @@ if [ -n "$ROLE_IMAGES" ]; then
       for image in $SHADOW_IMAGES; do
         printf '  %s:\n    image: %s\n' "$image" "$(image_ref delphi)"
       done
-    fi
-    if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
-      printf '  delphi-derived-worker:\n    image: %s\n' "$(image_ref delphi)"
     fi
     if [ "$MATH_WORKER_SELECTED" = 1 ]; then
       printf '  math-worker:\n    image: %s\n' "$(image_ref delphi)"
@@ -488,15 +505,6 @@ DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml 
 # only this Compose project below; never remove unrelated containers or prune here.
 "${COMPOSE[@]}" config --quiet
 
-# Keep the selected service's credentials out of the project environment and
-# image override. Preflight and start use the same private snapshot. Other
-# services and future deployments use the ordinary Compose files.
-REPORT_OVERRIDE=""
-report_environment() {
-  REPORT_OVERRIDE=$("${COMPOSE[@]}" --profile rust-api --profile delphi-derived-worker config --format json |
-    sudo python3 scripts/topic-report-environment.py "$1")
-}
-
 report_compose() {
   if [ -n "$REPORT_OVERRIDE" ]; then
     printf '%s\n' "$REPORT_OVERRIDE" | "${COMPOSE[@]}" -f - "$@"
@@ -506,10 +514,11 @@ report_compose() {
 }
 
 if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
-  report_environment polis-api
   # Construct the same report connector as startup, with the pulled image's CA
   # and the selected environment. This command opens no database connection.
-  report_compose run --rm --no-deps -T polis-api check-topic-report-reader
+  if ! report_compose run --rm --no-deps -T polis-api check-topic-report-reader >/dev/null 2>&1; then
+    disable_topic_report
+  fi
 fi
 
 # The signing keys: no file is left from an earlier deploy when no switch needs
@@ -666,7 +675,7 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_DERIVED_WORKER_SELECTED" =
            "POLIS_JOBS_TRANSPORT", "POLIS_JOBS_CA_FILE", "POLIS_JOBS_HOST_ALLOWLIST",
            "POLIS_JOBS_TOPIC_REPORT_NUMBERS", "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD",
            "POLIS_TOPIC_REPORT_READ_DATABASE_URL", "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY", "DATABASE_URL"] | length) > 0
-      then wrong("POLIS_TOPIC_REPORT_WORKER_ENV_FILE") else empty end),
+      then wrong("environment") else empty end),
      (if $report then
         ($e.POLIS_TOPIC_REPORT_READ_DATABASE_URL | login) as $reader |
         if ($reader | blank) or

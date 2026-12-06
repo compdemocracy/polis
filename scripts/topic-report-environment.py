@@ -1,7 +1,10 @@
-"""Build a private Compose override for the selected report service only."""
+"""Separate deployment settings and build the selected service’s report override."""
 import json
-from pathlib import Path
+import os
+import re
 import sys
+import tempfile
+from pathlib import Path
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 
@@ -10,6 +13,12 @@ WORKER = "delphi-derived-worker"
 API_READER = "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"
 WORKER_READER = "POLIS_TOPIC_REPORT_READ_DATABASE_URL"
 TEXT_KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
+
+SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
+FILE_KEYS = {API: "POLIS_TOPIC_REPORT_API_ENV_FILE", WORKER: "POLIS_TOPIC_REPORT_WORKER_ENV_FILE"}
+OWNERS = {API_READER: API, WORKER_READER: WORKER, TEXT_KEY: WORKER, SCOPE: WORKER}
+# The fetched document also feeds docker run --env-file (one assignment per line).
+SETTING_NAME = re.compile(r"^\s*(?:export\s+)?([\w.-]+)(.*)$")
 
 
 def logins(url, *, report=False):
@@ -38,15 +47,124 @@ def logins(url, *, report=False):
     return users
 
 
-def override(model, service):
+def write_private(path, contents):
+    # mkstemp creates a new 0600 inode even when replacing an older file.
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(contents)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def separate(document):
+    shared, settings = [], {}
+    special = set(OWNERS) | set(FILE_KEYS.values()) | {"SERVER_ENV_FILE"}
+    # Consume a complete quoted value, including continuation lines. A
+    # multiline credential is invalid, but none of it belongs in shared env.
+    lines = document.lstrip("\ufeff").split("\n")
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        match = SETTING_NAME.fullmatch(line.rstrip("\r"))
+        if not match or match[1] not in special:
+            shared.append(line)
+            continue
+        key, assignment = match.groups()
+        assignment = assignment.lstrip()
+        value = assignment[1:].lstrip()
+        if value and value[0] in ("'", '"'):
+            quote = value[0]
+            end = re.compile(r"((?:\\.|[^\\" + quote + r"])*)" + quote + r"\s*(?:#.*)?$")
+            closing = end.fullmatch(value[1:])
+            if closing:
+                value = closing[1]
+            else:
+                # Only consume a continuation when there is a terminator.
+                # A broken single-line setting cannot erase the rest of the deploy.
+                for i in range(index, len(lines)):
+                    if end.fullmatch(lines[i]):
+                        index = i + 1
+                        break
+                value = None
+        elif key not in (API_READER, WORKER_READER, TEXT_KEY):
+            # Scope and paths follow the ordinary unquoted setting syntax.
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        if (key in settings and key in OWNERS) or not assignment.startswith("=") or "\x00" in (value or ""):
+            value = None
+        settings[key] = value
+    return "\n".join(shared) + "\n", settings
+
+
+def split_settings(directory, document):
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    shared, settings = separate(document)
+    files = {API: {}, WORKER: {}}
+    invalid = set()
+    for key in (API_READER, WORKER_READER, TEXT_KEY):
+        if key in settings:
+            if settings[key] is None:
+                invalid.add(OWNERS[key])
+            else:
+                files[OWNERS[key]][key] = settings[key]
+    for service, key in FILE_KEYS.items():
+        if key in settings and settings[key] != "":
+            print(f"{key} is no longer used on deploy; report credentials for {service} are disabled. "
+                  "Put that service's settings in the fetched document",
+                  file=sys.stderr)
+            invalid.add(service)
+    identities = {}
+    for service, key in ((API, API_READER), (WORKER, WORKER_READER)):
+        try:
+            identities[service] = logins(files[service][key], report=True)
+        except (KeyError, ValueError):
+            invalid.add(service)
+    if API in identities and WORKER in identities and identities[API] & identities[WORKER]:
+        invalid.update(files)
+    for service, values in files.items():
+        path = directory / (service + ".env")
+        write_private(path, "" if service in invalid else "".join(f"{k}={v}\n" for k, v in values.items()))
+
+    scope = settings.get(SCOPE, "0")
+    write_private(directory / "worker-scope", scope if scope in ("0", "1") else "invalid")
+
+    # Keep a supplied web env file's other settings. A replacement host
+    # without the file uses the current sanitized deployment document.
+    web = Path((settings.get("SERVER_ENV_FILE") or ".env").strip()).resolve()
+    separate_web = web != Path(".env").resolve()
+    if separate_web and web.is_file():
+        web_text, _ = separate(web.read_text(encoding="utf-8"))
+        write_private(directory / "web.env", web_text)
+        shared += f"SERVER_ENV_FILE={directory / 'web.env'}\n"
+    else:
+        if separate_web:
+            print("SERVER_ENV_FILE is missing; using the fetched settings for web services", file=sys.stderr)
+        (directory / "web.env").unlink(missing_ok=True)
+    write_private(Path(".env"), shared)
+
+
+def disable_report(directory, routes):
+    # ValidateService and subsequent Compose commands must see the same
+    # effective routes as nginx and the API. The source is fetched again on retry.
+    remaining = ",".join(r for r in re.split(r"[,\s]+", routes) if r and r != "delphiTopicReport")
+    for path in (Path(".env"), directory / "web.env"):
+        if path.is_file():
+            with path.open("a", encoding="utf-8") as f:
+                # Route selectors are names. Quote a literal for Compose.
+                quoted = remaining.replace("'", "\\'")
+                f.write(f"\nRUST_API_ROUTES='{quoted}'\nPOLIS_API_DELPHI_TOPIC_REPORT_READS=0\n")
+    return remaining
+
+
+def override(model, service, directory):
     services = model["services"]
     reader = API_READER if service == API else WORKER_READER
     allowed = {reader} if service == API else {reader, TEXT_KEY}
 
-    # Compose escapes dollars in its serialized model for re-interpolation.
-    path = Path(model["x-topic-report-files"][service].replace("$$", "$"))
-    if not path.is_absolute() or not path.is_file():
-        raise ValueError("missing report file")
+    path = directory / (service + ".env")
     values = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.startswith("#"):
@@ -70,11 +188,27 @@ def override(model, service):
 
 
 if __name__ == "__main__":
-    service, = sys.argv[1:]
-    if service not in (API, WORKER):
-        sys.exit("unknown report service")
+    action = sys.argv[1]
     try:
-        json.dump(override(json.load(sys.stdin), service), sys.stdout)
+        if action == "split":
+            split_settings(Path(sys.argv[2]), sys.stdin.read())
+        elif action == "worker-image":
+            # This begins docker-compose.images.yml. A single scalar pins the
+            # requested scope and the worker environment for every Compose run.
+            scope = Path(sys.argv[2], "worker-scope").read_text()
+            if scope not in ("0", "1", "invalid"):
+                raise ValueError("invalid scope file")
+            print(f'x-derived-report-only: &report_scope "{scope}"')
+            print(f"services:\n  {WORKER}:\n    image: {json.dumps(sys.argv[3])}")
+            print(f"    environment:\n      {SCOPE}: *report_scope")
+        elif action == "disable":
+            print(disable_report(Path(sys.argv[2]), sys.stdin.read()))
+        elif action in (API, WORKER):
+            json.dump(override(json.load(sys.stdin), action, Path(sys.argv[2])), sys.stdout)
+        else:
+            sys.exit("unknown report settings action")
     except (KeyError, OSError, ValueError):
         # Paths, parse errors and values can contain credentials.
-        sys.exit(f"{service} needs its private report file and a dedicated database login")
+        if action in (API, WORKER):
+            sys.exit(f"{action} needs its private report settings and a dedicated database login")
+        sys.exit("Could not prepare deployment settings")

@@ -24,12 +24,8 @@
 # such as when using postgres on your host machine, or a remote server.
 # (by default, the Makefile will include --profile postgres, unless POSTGRES_DOCKER=false in your env)
 
-# The deploy hook resolves these paths from the project environment. It opens
-# only the file for the selected service. Compose never loads either as env_file.
+# The deploy override pins the requested worker scope for startup and validation.
 x-derived-report-only: ${POLIS_JOBS_DERIVED_REPORT_ONLY-0}
-x-topic-report-files:
-  polis-api: ${POLIS_TOPIC_REPORT_API_ENV_FILE:-}
-  delphi-derived-worker: ${POLIS_TOPIC_REPORT_WORKER_ENV_FILE:-}
 
 services:
   coordinator-idle:
