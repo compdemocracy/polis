@@ -817,6 +817,17 @@ pub(crate) mod database {
         }
     }
 
+    pub(crate) fn waiting_writer_on(config: &postgres::Config, public_pem: &[u8]) -> Writer {
+        Writer::new(
+            |_| Ok(Connector::Plain(Box::new(config.clone()))),
+            participant::Verifier::new(public_pem, "fixture", "fixture").unwrap(),
+            vec![],
+            true,
+            false,
+        )
+        .unwrap()
+    }
+
     /// The insert pool's bounds with a statement bound no test reaches, for
     /// the tests that hold an insert at the comment-number lock.
     pub(crate) fn patient_insert_limits() -> db::Limits {

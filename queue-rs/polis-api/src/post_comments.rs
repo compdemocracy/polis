@@ -1501,9 +1501,16 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     }
 }
 
+/// A first comment's wait once admission has taken `admission`: the whole
+/// `wait` when admission ended inside `ADMISSION_DEADLINE`, and shorter by
+/// whatever admission took beyond it (the wait switch allows more).
+pub(crate) fn first_contact_wait_after(wait: Duration, admission: Duration) -> Duration {
+    wait.saturating_sub(admission.saturating_sub(ADMISSION_DEADLINE))
+}
+
 /// A first contact's reply. Nothing is written before its dispatch. The
 /// worker claims its COMMIT as the last step inside the transaction
-/// (`first_contact_claim::Claim`). Until `post_votes::FIRST_CONTACT_WAIT`
+/// (`first_contact_claim::Claim`). Until the wait left after admission expires,
 /// the request answers from the worker's outcome. Past it, the request hands
 /// the comment back only if it abandons it before the worker's claim, and the
 /// worker then rolls back whenever it gets there; otherwise it waits for the
@@ -1517,13 +1524,6 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
 /// still unresolved at the end of the window, Node's answer to a comment it
 /// failed to write (`failed_write`), logged and counted, and never handed to
 /// Node, which could store the person a second time.
-/// A first comment's wait once admission has taken `admission`: the whole
-/// `wait` when admission ended inside `ADMISSION_DEADLINE`, and shorter by
-/// whatever admission took beyond it (the wait switch allows more).
-pub(crate) fn first_contact_wait_after(wait: Duration, admission: Duration) -> Duration {
-    wait.saturating_sub(admission.saturating_sub(ADMISSION_DEADLINE))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn serve_first_contact(
     req: &Request,

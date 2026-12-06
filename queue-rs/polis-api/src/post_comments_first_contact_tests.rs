@@ -62,29 +62,19 @@ fn app(
     identity: bool,
     first_contact: bool,
 ) -> Arc<App> {
-    let connector = || Connector::Plain(Box::new(stage.db.config.clone()));
     let writer = post_comments::tests::database::writer_on(
         &stage.db.config,
         stage.public.as_bytes(),
         vec![],
         post_comments::tests::database::patient_insert_limits(),
-    )
-    .with_identity(
-        identity,
-        first_contact.then(|| FirstContact {
-            pool: db::Pool::writer(connector(), first_contact_limits()),
-            looks: db::Pool::new(connector(), crate::post_votes::commit_look_limits()),
-            keys: Arc::new(keys(stage)),
-            issuer: "fixture".into(),
-            audience: "fixture".into(),
-        }),
     );
-    let mut app = App::new(
-        &post_comments::tests::database::app_config(),
-        db::Pool::new(connector(), read_limits()),
+    let app = comment_app(
+        stage,
+        writer.with_identity(
+            identity,
+            first_contact.then(|| first_contact_lane(stage, first_contact_limits())),
+        ),
     );
-    app.post_comments = Some(writer);
-    let app = Arc::new(app);
     // Every pool's first connection, before anything is timed.
     rt.block_on(async {
         if let Some(lane) = &app.post_comments.as_ref().unwrap().first_contact_pool() {
@@ -94,6 +84,29 @@ fn app(
         }
     });
     app
+}
+
+fn first_contact_lane(stage: &Stage, limits: db::Limits) -> FirstContact {
+    let connector = || Connector::Plain(Box::new(stage.db.config.clone()));
+    FirstContact {
+        pool: db::Pool::writer(connector(), limits),
+        looks: db::Pool::new(connector(), crate::post_votes::commit_look_limits()),
+        keys: Arc::new(keys(stage)),
+        issuer: "fixture".into(),
+        audience: "fixture".into(),
+    }
+}
+
+fn comment_app(stage: &Stage, writer: post_comments::Writer) -> Arc<App> {
+    let mut app = App::new(
+        &post_comments::tests::database::app_config(),
+        db::Pool::new(
+            Connector::Plain(Box::new(stage.db.config.clone())),
+            read_limits(),
+        ),
+    );
+    app.post_comments = Some(writer);
+    Arc::new(app)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -124,18 +137,7 @@ fn comment_with(
     token: Option<&str>,
     extra: &[(&str, &str)],
 ) -> (u16, String, Option<String>) {
-    let mut r = post_comments::tests::req(&body.to_string());
-    let bearer = token.map(|token| format!("Bearer {token}"));
-    let mut headers = vec![
-        ("host", "localhost:5000"),
-        ("content-type", "application/json"),
-        ("x-forwarded-proto", "https"),
-    ];
-    if let Some(bearer) = &bearer {
-        headers.push(("authorization", bearer.as_str()));
-    }
-    headers.extend_from_slice(extra);
-    r.headers = Headers::from_raw(headers);
+    let r = comment_request(body, token, extra);
     let out = rt.block_on(route::handle(app.clone(), r));
     post_comments::tests::database::settle(rt, app);
     let mark = out
@@ -148,6 +150,22 @@ fn comment_with(
         post_comments::tests::database::body_of(&out),
         mark,
     )
+}
+
+fn comment_request(body: Value, token: Option<&str>, extra: &[(&str, &str)]) -> Request {
+    let mut r = post_comments::tests::req(&body.to_string());
+    let bearer = token.map(|token| format!("Bearer {token}"));
+    let mut headers = vec![
+        ("host", "localhost:5000"),
+        ("content-type", "application/json"),
+        ("x-forwarded-proto", "https"),
+    ];
+    if let Some(bearer) = &bearer {
+        headers.push(("authorization", bearer.as_str()));
+    }
+    headers.extend_from_slice(extra);
+    r.headers = Headers::from_raw(headers);
+    r
 }
 
 fn now() -> u64 {
@@ -430,6 +448,93 @@ fn answered_with_its_author(stage: &Stage, before: [i64; 4], text: &str, body: &
     assert_eq!(kind, participant::Kind::Anonymous);
     assert_eq!(author_of(stage, text), Some((pid, uid)));
     assert!(value["tid"].as_i64().is_some(), "{body}");
+}
+
+#[test]
+fn a_tokenless_first_comment_shortens_its_wait_after_slow_admission() {
+    let stage = stage("comment_slow_admission");
+    check_wait_after_slow_admission(&stage, None);
+}
+
+#[test]
+fn a_rejoining_first_comment_shortens_its_wait_after_slow_admission() {
+    let stage = stage_with_row_gone("comment_rejoin_slow_admission");
+    check_wait_after_slow_admission(&stage, Some(&member_token(&stage, 3, 1)));
+}
+
+fn check_wait_after_slow_admission(stage: &Stage, token: Option<&str>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::time::{advance, timeout};
+
+    async fn wait_for(count: &std::sync::atomic::AtomicUsize) {
+        let start = std::time::Instant::now();
+        while count.load(SeqCst) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "pool operation never reached"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let writer = post_comments::tests::database::waiting_writer_on(
+        &stage.db.config,
+        stage.public.as_bytes(),
+    );
+    let reads = writer.startup_pools()[1].clone();
+    // Keep the worker before its claim. Its pool must outwait either reply
+    // deadline so a pool timeout cannot supply the hand-back under test.
+    let lane = first_contact_lane(
+        stage,
+        db::Limits {
+            acquire_timeout: Duration::from_secs(5),
+            ..first_contact_limits()
+        },
+    );
+    let writes = lane.pool.clone();
+    let app = comment_app(stage, writer.with_identity(true, Some(lane)));
+    let req = comment_request(
+        json!({"conversation_id":"2plain","txt":"A generated first comment after slow admission"}),
+        token,
+        &[],
+    );
+    let before = rows(stage);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let admission = reads.hold_all_slots().unwrap();
+        let worker = writes.hold_all_slots().unwrap();
+        let mut request = tokio::spawn(route::handle(app, req));
+        // Yield without advancing the clock while real database work runs.
+        wait_for(&reads.evidence.pending).await;
+        advance(Duration::from_millis(1250)).await;
+        drop(admission);
+        wait_for(&writes.evidence.pending).await;
+        // Of the 2200 ms wait, slow admission used 1000 ms beyond its
+        // usual 250 ms. Check both sides of the remaining 1200 ms.
+        assert!(
+            timeout(Duration::from_millis(1190), &mut request)
+                .await
+                .is_err(),
+            "handed back early"
+        );
+        let out = timeout(Duration::from_millis(20), request)
+            .await
+            .expect("the handler must hand back after 1200 ms of waiting")
+            .unwrap();
+        assert_eq!(out.status, 502);
+        assert!(
+            out.headers
+                .iter()
+                .any(|(k, v)| k == "X-Polis-Comment-Dispatch" && v == "refused")
+        );
+        drop(worker);
+        wait_for(&writes.evidence.completed).await;
+    });
+    assert_eq!(rows(stage), before);
 }
 
 #[test]

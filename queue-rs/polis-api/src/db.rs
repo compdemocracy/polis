@@ -213,6 +213,15 @@ impl Drop for Pool {
 }
 
 impl Pool {
+    /// Keep all connections occupied until a test releases the permit.
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn hold_all_slots(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(self
+            .permits
+            .clone()
+            .try_acquire_many_owned(self.limits.size as u32)?)
+    }
+
     pub(crate) fn refresh_timeout(&self) -> Duration {
         self.limits
             .acquire_timeout
