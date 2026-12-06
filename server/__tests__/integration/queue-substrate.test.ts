@@ -135,6 +135,8 @@ let foundationInstalled = false;
  * one more pq_ function (pq_class_depth) exists and is granted.
  */
 let largeClassInstalled = false;
+/** 000059 adds the claim and reap functions scoped to derived operations. */
+let derivedByOperationInstalled = false;
 /** Public-fixture parent zid inside the scratch database. */
 const SCRATCH_ZID = 1;
 
@@ -666,6 +668,10 @@ beforeAll(async () => {
   largeClassInstalled = await sql(
     mainPool,
     "SELECT to_regclass('public.polis_queue_large_class_install') IS NOT NULL"
+  );
+  derivedByOperationInstalled = await sql(
+    mainPool,
+    "SELECT to_regprocedure('public.pq_claim_derived_by_operation(text,smallint,uuid,uuid,integer,text[])') IS NOT NULL"
   );
   if (foundationInstalled) {
     await expect(runMigration(mainPool)).rejects.toThrow(/queue catalog drift/);
@@ -1637,7 +1643,7 @@ describe("P-024 queue substrate protocol", () => {
     // for a reply, and the daemon never compares their timestamps. 000024
     // (polis-queue/3) adds pq_class_depth, which pins both. 000051 adds the
     // claim by a list of computed job kinds, which pins search_path only,
-    // like the claim it extends.
+    // like the claim it extends. Both functions added by 000059 do the same.
     const computedJobsInstalled = await sql(
       mainPool,
       "SELECT to_regclass('public.math_job_results') IS NOT NULL"
@@ -1648,19 +1654,29 @@ describe("P-024 queue substrate protocol", () => {
       ...(computedJobsInstalled
         ? ["pq_claim(text,smallint,uuid,uuid,integer,text,text[])"]
         : []),
+      ...(derivedByOperationInstalled
+        ? [
+            "pq_claim_derived_by_operation(text,smallint,uuid,uuid,integer,text[])",
+          ]
+        : []),
       "pq_fail(text,uuid,uuid,uuid,bigint,boolean,text,boolean)",
       "pq_park(text,uuid,uuid,uuid,bigint,text,boolean,timestamp with time zone)",
       "pq_reap(text,uuid,integer,text)",
+      ...(derivedByOperationInstalled
+        ? ["pq_reap_derived_by_operation(text,uuid,integer,text[])"]
+        : []),
       "pq_release(text,uuid,uuid,uuid,bigint,boolean)",
     ];
     expect(functions).toHaveLength(
-      computedJobsInstalled
+      derivedByOperationInstalled
+        ? 32
+        : computedJobsInstalled
         ? 30
         : largeClassInstalled
-          ? 29
-          : foundationInstalled
-            ? 28
-            : 21
+        ? 29
+        : foundationInstalled
+        ? 28
+        : 21
     );
     const utcUnpinned: string[] = [];
     for (const fn of functions) {
@@ -1680,7 +1696,7 @@ describe("P-024 queue substrate protocol", () => {
     ).toBe(false);
   }, 30000);
 
-  it("40. grants EXECUTE to the executor on exactly the twelve RPCs (plus the three /2 names once 000023 is in place, plus pq_class_depth once 000024 is)", async () => {
+  it("40. grants EXECUTE to the executor on exactly the RPC names provided by the installed migrations", async () => {
     const acl = await rows(
       mainPool,
       "SELECT p.proname, has_function_privilege('polis_queue_executor', p.oid, 'EXECUTE') AS granted " +
@@ -1712,6 +1728,9 @@ describe("P-024 queue substrate protocol", () => {
           : []),
         // 000024 grants the class depth read.
         ...(largeClassInstalled ? ["pq_class_depth"] : []),
+        ...(derivedByOperationInstalled
+          ? ["pq_claim_derived_by_operation", "pq_reap_derived_by_operation"]
+          : []),
       ].sort()
     );
     expect(acl.length).toBeGreaterThan(granted.length);

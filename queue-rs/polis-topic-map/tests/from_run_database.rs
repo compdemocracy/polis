@@ -14,6 +14,8 @@
 #![cfg(feature = "db-tests")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/derived_operations.rs"]
+mod derived_operations;
 mod support;
 
 use polis_topic_map::stored::{self, RunIdentity, Wires};
@@ -941,7 +943,7 @@ mod derived_worker {
     }
 
     /// A succeeded source run (no map of its own) and its admitted derived job.
-    fn admitted(db: &Db, keep: Option<usize>) -> (RunIdentity, String, String) {
+    pub(super) fn admitted(db: &Db, keep: Option<usize>) -> (RunIdentity, String, String) {
         let run = support::run("biodiversity", 1424, keep);
         let (src, _) = db.writer_run("delphi", json!({}), &run, false);
         let req = Request {
@@ -963,27 +965,32 @@ mod derived_worker {
     /// A worker as a fresh process on any box would start it: it has no
     /// directory, journal or box identity, only the queue login.
     pub(super) fn worker(db: &Db) -> Worker {
-        let (url, login) = (url_for(&db.name, &db.login), db.login.clone());
+        worker_with_scope(db, worker::Scope::All).unwrap()
+    }
+
+    pub(super) fn worker_with_scope(db: &Db, scope: worker::Scope) -> Result<Worker, String> {
+        let url = url_for(&db.name, &db.login);
         let get = move |k: &str| match k {
             "QUEUE_DATABASE_URL" => Some(url.clone()),
             "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
             _ => None,
         };
-        let _ = login;
         let connector = worker::connector(&get).unwrap();
-        Worker::new(worker::Config {
-            env: ENV.into(),
-            connector: std::sync::Arc::new(connector),
-            reader: Box::new(move |deadline| {
-                worker::connector(&get)
-                    .unwrap()
-                    .connect_bounded(deadline, std::time::Duration::from_secs(30))
-                    .map_err(|e| e.to_string())
-            }),
-            lease_seconds: 60,
-            bounds: worker::Bounds::default(),
-        })
-        .unwrap()
+        Worker::with_scope(
+            worker::Config {
+                env: ENV.into(),
+                connector: std::sync::Arc::new(connector),
+                reader: Box::new(move |deadline| {
+                    worker::connector(&get)
+                        .unwrap()
+                        .connect_bounded(deadline, std::time::Duration::from_secs(30))
+                        .map_err(|e| e.to_string())
+                }),
+                lease_seconds: 60,
+                bounds: worker::Bounds::default(),
+            },
+            scope,
+        )
     }
 
     /// Every family of a job's batches: (batch, family, codec bytes).
@@ -3354,7 +3361,7 @@ mod report_numbers_job {
         "../../../server/postgres/migrations/down/000056_remove_topic_report_inputs.sql"
     );
 
-    fn admission_spec(db: &Db) -> Value {
+    pub(super) fn admission_spec(db: &Db) -> Value {
         let fixture = support::run("biodiversity", 1424, None);
         let (source, _) = db.writer_run("delphi", json!({}), &fixture, true);
         let mut inputs: job::contract::Inputs = serde_json::from_value(
@@ -3375,7 +3382,7 @@ mod report_numbers_job {
         job::specification(env, zid, &inputs).unwrap()
     }
 
-    fn admit(db: &Db, spec: &Value) -> Value {
+    pub(super) fn admit(db: &Db, spec: &Value) -> Value {
         job::admit(&mut db.executor(), true, spec, &"b".repeat(40)).unwrap()
     }
 
@@ -3533,7 +3540,8 @@ mod report_numbers_job {
         provider.reply =
             json!({"lead":sentence,"paragraphs":[{"title":"Proposal","sentences":[sentence]}]})
                 .to_string();
-        let mut worker = super::derived_worker::worker(&db);
+        let mut worker =
+            super::derived_worker::worker_with_scope(&db, worker::Scope::Reports).unwrap();
         worker.text_settings = Some(text_settings(reserved));
         worker.text_visibility = Some(db.text_connector());
         worker.text_provider = Box::new(provider);
@@ -4437,8 +4445,7 @@ mod blocs_numbers_job {
     use polis_topic_map::{blocs_storage as job, report_numbers as report};
     use report::votes::{StorageConvention, VoteChoice};
 
-    fn refused_atom(text: &str, invalid_embedding: bool, expected: &str) {
-        let db = Db::new();
+    pub(super) fn capture_fixture(db: &Db) -> job::Inputs {
         let mut admin = db.admin();
         let fixture = support::run("biodiversity", 1424, Some(3));
         let embedded: Vec<_> = fixture
@@ -4499,7 +4506,12 @@ mod blocs_numbers_job {
         )
         .unwrap();
         drop(reader);
-        let mut captured = job::assemble(sparse, source, embeddings).unwrap();
+        job::assemble(sparse, source, embeddings).unwrap()
+    }
+
+    fn refused_atom(text: &str, invalid_embedding: bool, expected: &str) {
+        let db = Db::new();
+        let mut captured = capture_fixture(&db);
         // Build immutable synthetic atoms at the admission boundary. Their
         // stored size/shape is valid; computation must classify its own refusal.
         let id = captured.embeddings[0].id;

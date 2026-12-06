@@ -285,7 +285,11 @@ def web_services(script, compose):
         if compose_at is None:
             continue
         command = words[compose_at + 1:]
-        if command == ['run', '--rm', '--no-deps', '-T', 'polis-api', 'check-topic-report-reader']:
+        # A disposable connector preflight starts no serving process. Only the
+        # two known commands, including the hook's quiet conditional, qualify.
+        if (command[:5] == ['run', '--rm', '--no-deps', '-T', 'polis-api']
+                and command[5:6] in (['check-topic-report-reader'], ['check-blocs-reader'])
+                and command[6:] in ([], ['>/dev/null', '2>', '&', '1', ';', 'then'])):
             continue
         if command in (['--profile', 'rust-api', 'down'], ['config', '--quiet']):
             continue

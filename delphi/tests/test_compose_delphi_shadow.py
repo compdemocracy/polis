@@ -331,7 +331,7 @@ def test_an_operator_may_resize_or_remove_the_cpu_limit_and_size_the_ceiling():
 
 # --- Derived topic maps: the worker's service and the scheduler's settings ---
 
-DERIVED_KEYS = ("POLIS_JOBS_DERIVED_ADMISSION", "POLIS_JOBS_DERIVED_WORKER", "DELPHI_SHADOW_DERIVED_BACKFILL",
+DERIVED_KEYS = ("POLIS_JOBS_DERIVED_REPORT_ONLY", "POLIS_JOBS_DERIVED_ADMISSION", "POLIS_JOBS_DERIVED_WORKER", "DELPHI_SHADOW_DERIVED_BACKFILL",
                 "DELPHI_SHADOW_DERIVED_PER_CYCLE", "DELPHI_SHADOW_DERIVED_DAILY",
                 "DELPHI_SHADOW_DERIVED_EVERY_SECONDS", "DELPHI_SHADOW_DERIVED_STORAGE_BYTES",
                 "POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS")
@@ -391,7 +391,7 @@ def test_the_derived_worker_is_off_by_default_and_has_its_own_report_credentials
     assert off["POLIS_JOBS_ENV"] == "shadow-delphi-1"
     on = _environment(worker, dict(PRODUCTION_LIKE, POLIS_JOBS_DERIVED_WORKER="1"))
     assert on["POLIS_JOBS_DERIVED_WORKER"] == "1"
-    assert set(on) == {"POLIS_JOBS_DERIVED_WORKER", "POLIS_JOBS_ENV", "QUEUE_DATABASE_URL", "POLIS_JOBS_TRANSPORT",
+    assert set(on) == {"POLIS_JOBS_DERIVED_REPORT_ONLY", "POLIS_JOBS_DERIVED_WORKER", "POLIS_JOBS_ENV", "QUEUE_DATABASE_URL", "POLIS_JOBS_TRANSPORT",
                        "POLIS_JOBS_CA_FILE", "POLIS_JOBS_HOST_ALLOWLIST", "POLIS_JOBS_TOPIC_REPORT_NUMBERS",
                        "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"}
     assert on["QUEUE_DATABASE_URL"] == PRODUCTION_LIKE["QUEUE_DATABASE_URL"]
@@ -433,7 +433,8 @@ def _worker_composed(env, worker_changes=None):
     services, _ = _services()
     worker = {"environment": _environment(services[WORKER], env), "command": services[WORKER]["command"]}
     worker.update(worker_changes or {})
-    return {"services": {WORKER: worker, "delphi-shadow-scheduler": {
+    return {"x-derived-report-only": env.get("POLIS_JOBS_DERIVED_REPORT_ONLY", "0"),
+            "services": {WORKER: worker, "delphi-shadow-scheduler": {
         "environment": _environment(services["delphi-shadow-scheduler"], env)}}}
 
 
@@ -462,6 +463,23 @@ def test_the_deploy_hooks_worker_read_back_passes_this_file_and_names_what_canno
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == named + "\n"
     assert "db.internal" not in proc.stdout
+
+
+@requires_checkout
+@pytest.mark.parametrize("requested,actual,other,valid", [
+    ("0", "0", {}, True), ("1", "1", {}, True), ("1", "0", {}, False),
+    ("", "", {}, False), ("true", "true", {}, False),
+    ("1", "1", {"POLIS_JOBS_DERIVED_REPORT_ONLY": "1"}, False),
+])
+def test_deploy_checks_the_requested_worker_scope(requested, actual, other, valid):
+    key = "POLIS_JOBS_DERIVED_REPORT_ONLY"
+    env = dict(PRODUCTION_LIKE, POLIS_JOBS_DERIVED_WORKER="1", POLIS_JOBS_CA_FILE="/c")
+    document = _worker_composed({**env, key: requested})
+    document["services"][WORKER]["environment"][key] = actual
+    document["services"]["server"] = {"environment": other}
+    proc = subprocess.run(["jq", "-r", _worker_program()], input=json.dumps(document),
+                          text=True, capture_output=True, check=True)
+    assert proc.stdout.strip() == ("" if valid else f"{WORKER}.{key}")
 
 
 @requires_checkout
@@ -506,7 +524,7 @@ def test_worker_rejects_unrelated_settings_in_its_report_file():
     document = _worker_composed(env)
     document["services"][WORKER]["environment"]["POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"] = "generated"
     proc = subprocess.run(["jq", "-r", _worker_program()], input=json.dumps(document), text=True, capture_output=True)
-    assert (proc.returncode, proc.stdout) == (0, f"{WORKER}.POLIS_TOPIC_REPORT_WORKER_ENV_FILE\n")
+    assert (proc.returncode, proc.stdout) == (0, f"{WORKER}.environment\n")
 
 
 @requires_checkout

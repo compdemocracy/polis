@@ -14,6 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub enum Selection<'a> {
+    Class(&'a str),
+    DerivedOperations(&'a [&'a str]),
+}
+
 pub struct Reaper {
     unconfirmed: BTreeMap<String, Instant>,
     alarm_after: Duration,
@@ -35,14 +40,25 @@ impl Reaper {
         owner: &str,
         counters: &Counters,
     ) -> anyhow::Result<usize> {
+        self.tick_selected(rpc, Selection::Class(worker_class), owner, counters)
+    }
+
+    pub fn tick_selected(
+        &mut self,
+        rpc: &mut Rpc,
+        selection: Selection<'_>,
+        owner: &str,
+        counters: &Counters,
+    ) -> anyhow::Result<usize> {
+        let (function, filter) = match selection {
+            Selection::Class(class) => ("pq_reap", json!(class)),
+            Selection::DerivedOperations(ops) => ("pq_reap_derived_by_operation", json!(ops)),
+        };
         let env = rpc.env().to_owned();
         let mut after: Value = Value::Null;
         let mut count = 0;
         loop {
-            let page = rpc.committed(
-                "pq_reap",
-                &[json!(env), after.clone(), json!(100), json!(worker_class)],
-            )?;
+            let page = rpc.committed(function, &[json!(env), after, json!(100), filter.clone()])?;
             for t in page["transitions"].as_array().into_iter().flatten() {
                 count += 1;
                 let job = t["job_id"].as_str().unwrap_or_default().to_owned();
