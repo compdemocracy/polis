@@ -130,3 +130,19 @@ The selected release also includes additive migration 000058 for the blocs
 result family and scoped immutable input storage. It creates no table or login
 and enables no job. See the production lock and guarded reversal description
 in [migrations.md](migrations.md#blocs-snapshot-storage).
+
+## Derived queue functions by operation
+
+The next minor release after 2.52.0 selects additive migration 000059.
+Run `polis-migrate deploy` before starting workers that claim or recover
+derived jobs by operation. Earlier workers can continue using the existing
+queue functions. For lock details and manual reversal, see
+[derived queue functions by operation](migrations.md#derived-queue-functions-by-operation).
+
+The same release selects additive migration 000060. Run `polis-migrate deploy`
+before provisioning the dedicated page logins. The migrating login needs
+role administration, ownership of the application grants and permission to
+set the queue owner role. An unrelated or elevated role of the same name
+causes the migration to roll back. Previous application releases can run
+with both roles present. See [report page readers](migrations.md#report-page-readers)
+for manual reversal.

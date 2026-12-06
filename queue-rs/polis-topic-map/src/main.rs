@@ -55,8 +55,9 @@ const USAGE: &str = "polis-topic-map: the data and the standalone page of the fi
       family and reader role are installed by the release migrations.
 
   polis-topic-map derived-worker
-      The worker of the derived stage: claims one derived job at a time
-      (class derived) and stores its source run's map in the job's own batch.
+      Claims one derived job at a time. POLIS_JOBS_DERIVED_REPORT_ONLY=1
+      restricts claims and recovery to topic report numbers, topic report text
+      and blocs preview numbers.
       Off unless POLIS_JOBS_DERIVED_WORKER=1. Needs POLIS_JOBS_ENV and the
       queue settings of from-run. Keeps nothing on disk.
 ";
@@ -231,7 +232,14 @@ fn run() -> Result<(), String> {
             println!("{reply}");
             Ok(())
         }
-        "derived-worker" => polis_topic_map::worker::daemon(|k| std::env::var(k).ok()),
+        "derived-worker" => polis_topic_map::worker::daemon(|key| {
+            if key == polis_topic_map::worker::REPORT_ONLY {
+                // Preserve an explicitly malformed value for the scope parser.
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            } else {
+                std::env::var(key).ok()
+            }
+        }),
         "shadow-scheduler" => std::process::exit(polis_topic_map::backfill::scheduler_main()),
         "from-run" => {
             let (env, job) = (one(&args, "env")?, one(&args, "job")?);

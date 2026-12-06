@@ -19,7 +19,16 @@ impl Database {
         let db = Migrated::new();
         let reader = format!("blocs_reader_{}", std::process::id());
         let mut admin = db.connect("postgres");
-        admin.batch_execute(&format!("CREATE ROLE {reader} LOGIN; GRANT polis_topic_report_reader TO {reader}; GRANT SELECT(report_id,zid) ON reports TO {reader}; GRANT SELECT ON delphi_result_jobs,delphi_result_publications TO {reader}; GRANT EXECUTE ON FUNCTION pd_result_artifact_wire(text,uuid,text),pd_blocs_metadata(text,uuid),pd_run_record(text,uuid) TO {reader}; INSERT INTO users(uid,hname) VALUES(1,'generated'); INSERT INTO conversations(zid,owner,topic) VALUES({},1,'generated blocs'); INSERT INTO reports(report_id,zid) VALUES('{REPORT}',{}); INSERT INTO participants(zid,pid,uid) VALUES({},0,1);",map::ZID,map::ZID,map::ZID)).unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {reader} LOGIN IN ROLE polis_blocs_page_reader;
+                 INSERT INTO users(uid,hname) VALUES(1,'generated');
+                 INSERT INTO conversations(zid,owner,topic) VALUES({zid},1,'generated blocs');
+                 INSERT INTO reports(report_id,zid) VALUES('{REPORT}',{zid});
+                 INSERT INTO participants(zid,pid,uid) VALUES({zid},0,1);",
+                zid = map::ZID,
+            ))
+            .unwrap();
         for i in 0..4 {
             admin
                 .execute(

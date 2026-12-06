@@ -89,3 +89,17 @@ evidence of a production application, and enables no report job.
 one result family and restricted, immutable blocs-input functions on the existing
 input store, with no participation table change or activation. Its guarded
 manual down leaves input bytes and migration history intact.
+
+## Derived queue functions by operation
+
+`000059_derived_queue_by_operation.sql` is selected after 000058 as additive
+for the next minor release after 2.52.0. Its release version is **UNASSIGNED**
+until publication. The first-deploy report and coordinator schema catalog pin
+the source hash. The manual down script is outside the forward release.
+
+## Report page readers
+
+`000060_add_report_page_readers.sql` follows 000059 as an additive migration
+in the same **UNASSIGNED** minor release. It grants separate read access for
+the published topic report and blocs preview. The release manifest selects
+the forward migration. The manual reversal lives under `down/`.

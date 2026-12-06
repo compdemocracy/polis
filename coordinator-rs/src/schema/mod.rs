@@ -1,7 +1,7 @@
 //! Descriptive storage types only. No runtime caller adopts these rows.
 //!
 //! Source inventory: server/postgres/migrations/000000_initial.sql through
-//! 000058_store_blocs_inputs.sql. The adjacent catalog was measured
+//! 000060_add_report_page_readers.sql. The adjacent catalog was measured
 //! on PostgreSQL 17.12; tests bind it to every migration's bytes. A changed or new
 //! migration requires a fresh isolated census and review, even for a change
 //! that does not alter columns. This intentionally avoids parsing PL/pgSQL DDL.
