@@ -278,7 +278,8 @@ fn operation_list_bounds_and_executor_privileges() {
 
 #[test]
 fn existing_derived_jobs_work_after_upgrade_and_each_function_is_required() {
-    let db = Db::new_without("000059");
+    const MIGRATION: &str = "000059_derived_queue_by_operation.sql";
+    let db = Db::new_without(MIGRATION);
     let spec = admission_spec(&db);
     let numbers = admit(&db, &spec)["job_id"].as_str().unwrap().to_owned();
     let before = snapshot(&db, &numbers);
@@ -295,7 +296,15 @@ fn existing_derived_jobs_work_after_upgrade_and_each_function_is_required() {
         url_for(&db.name, "postgres")
     ))
     .unwrap();
-    assert_eq!(polis_migrate::apply(&mut runner, &release).unwrap(), 1);
+    polis_migrate::apply(&mut runner, &release).unwrap();
+    let status: String = runner
+        .query_one(
+            "SELECT status FROM public.migrations WHERE name=$1",
+            &[&MIGRATION],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(status, "APPLIED");
     assert_eq!(polis_migrate::apply(&mut runner, &release).unwrap(), 0);
     let mut worker = worker_with_scope(&db, Scope::Reports).unwrap();
     assert!(matches!(worker.pass().unwrap(), Pass::Stored { job_id, .. } if job_id == numbers));
