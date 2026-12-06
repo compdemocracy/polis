@@ -2605,12 +2605,19 @@ SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
 
 
 @pytest.mark.parametrize("role", ["server", "delphi"])
-def test_ambiguous_scoped_quote_stops_before_service_changes(tmp_path, role):
+@pytest.mark.parametrize("separate_web", [False, True])
+def test_non_plain_settings_stop_before_service_changes(tmp_path, role, separate_web):
     previous = b"RUNNING_SETTING=yes\r\n"
-    document = f'{TEXT_KEY}="example-first-line\noption=example-second-line"'
+    document = f"{TEXT_KEY}=example-first-line\nexample-second-line"
+    if separate_web:
+        web = tmp_path / "web-source.env"
+        web.write_text(document)
+        document = f"SERVER_ENV_FILE={web}"
     proc, log = _deploy(tmp_path, role, env_extra=document, previous_env=previous)
     assert proc.returncode != 0
-    assert TEXT_KEY in proc.stderr
+    source = "separate web settings" if separate_web else "fetched settings"
+    line = 2 if separate_web else 3  # The fetched settings fixture starts with PUBLIC_SERVICE_URL.
+    assert proc.stderr == f"Refusing {source}\nline {line}: expected NAME=VALUE in column one\n"
     output = proc.stdout + proc.stderr + "\n".join(log)
     assert "example-first-line" not in output
     assert "example-second-line" not in output

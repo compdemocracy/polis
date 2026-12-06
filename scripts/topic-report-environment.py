@@ -19,12 +19,15 @@ TEXT_KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
 SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
 FILE_KEYS = {API: "POLIS_TOPIC_REPORT_API_ENV_FILE", WORKER: "POLIS_TOPIC_REPORT_WORKER_ENV_FILE"}
 OWNERS = {API_READER: API, BLOCS_READER: API, WORKER_READER: WORKER, TEXT_KEY: WORKER, SCOPE: WORKER}
-# The fetched document also feeds docker run --env-file (one assignment per line).
-SETTING_NAME = re.compile(r"^\s*(?:export\s+)?([\w.-]+)(.*)$")
+SELECTORS = {*FILE_KEYS.values(), "SERVER_ENV_FILE"}
+SCOPED = set(OWNERS) | SELECTORS
+SCOPED_WORD = re.compile(r"\b(?:" + "|".join(sorted(SCOPED)) + r")\b")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+QUOTED = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*')""")
 
 
-class AmbiguousQuotedSetting(ValueError):
-    """The setting name is safe to report. Its value may contain credentials."""
+class NonPlainSettings(ValueError):
+    """Contains only the input label, line numbers and fixed rule descriptions."""
 
 
 def logins(url, *, report=False):
@@ -57,64 +60,56 @@ def write_private(path, contents):
     # mkstemp creates a new 0600 inode even when replacing an older file.
     fd, temporary = tempfile.mkstemp(dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as stream:
             stream.write(contents)
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
-def separate(document):
-    shared, settings = [], {}
-    special = set(OWNERS) | set(FILE_KEYS.values()) | {"SERVER_ENV_FILE"}
-    # Consume a complete quoted value, including continuation lines. A
-    # multiline credential is invalid, but none of it belongs in shared env.
-    lines = StringIO(document).readlines()
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        name_line = line.lstrip("\ufeff") if index == 0 else line
-        index += 1
-        match = SETTING_NAME.fullmatch(name_line.rstrip("\r\n"))
-        if not match or match[1] not in special:
-            shared.append(line)
+def separate(document, source="fetched settings"):
+    if not SCOPED_WORD.search(document):
+        return document, {}
+
+    shared, settings, errors = [], {}, []
+    for number, record in enumerate(StringIO(document), 1):
+        line = record.rstrip("\n")
+        if "\r" in line:
+            errors.append(f"line {number}: carriage return")
+        if not line or line.startswith("#"):
+            shared.append(record)
             continue
-        key, assignment = match.groups()
-        assignment = assignment.lstrip()
-        value = assignment[1:].lstrip()
-        if value and value[0] in ("'", '"'):
-            quote = value[0]
-            end = re.compile(r"((?:\\.|[^\\" + quote + r"])*)" + quote + r"\s*(?:#.*)?$")
-            closing = end.fullmatch(value[1:])
-            if closing:
-                value = closing[1]
-            else:
-                while index < len(lines):
-                    continuation = lines[index].rstrip("\r\n")
-                    following = SETTING_NAME.fullmatch(continuation)
-                    # This could be another setting or part of the credential.
-                    if following and following[2].lstrip().startswith(("=", ":")):
-                        break
-                    index += 1
-                    closing = end.fullmatch(continuation)
-                    if closing:
-                        break
-                if not closing:
-                    raise AmbiguousQuotedSetting(key)
-                value = None
-        elif key not in (API_READER, BLOCS_READER, WORKER_READER, TEXT_KEY):
-            # Scope and paths follow the ordinary unquoted setting syntax.
+        key, equals, raw = line.partition("=")
+        if not equals or not NAME.fullmatch(key):
+            errors.append(f"line {number}: expected NAME=VALUE in column one")
+            continue
+        value = raw.lstrip()
+        if value.startswith(('"', "'")):
+            if not QUOTED.fullmatch(raw):
+                errors.append(f"line {number}: expected one enclosing quote pair with no backslash")
+                continue
+            value = raw[1:-1]
+        elif key == SCOPE or key in SELECTORS:
             value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
-        if (key in settings and key in OWNERS) or not assignment.startswith("=") or "\x00" in (value or ""):
-            value = None
-        settings[key] = value
+        if key in SCOPED:
+            settings[key] = None if (key in OWNERS and key in settings) or "\x00" in value else value
+        else:
+            shared.append(record)
+    if errors:
+        raise NonPlainSettings("\n".join([f"Refusing {source}", *errors]))
     return "".join(shared), settings
 
 
 def split_settings(directory, document):
+    shared, settings = separate(document)
+    web = Path((settings.get("SERVER_ENV_FILE") or ".env").strip()).resolve()
+    separate_web = web != Path(".env").resolve()
+    web_text = None
+    if separate_web and web.is_file():
+        web_text, _ = separate(web.read_bytes().decode("utf-8", "surrogateescape"), "separate web settings")
+
     directory.mkdir(mode=0o700, exist_ok=True)
     directory.chmod(0o700)
-    shared, settings = separate(document)
     # Refuse each feature independently. In particular, a reused blocs
     # login withdraws blocs even when both readers run in the same API.
     invalid = set()
@@ -151,10 +146,7 @@ def split_settings(directory, document):
 
     # Keep a supplied web env file's other settings. A replacement host
     # without the file uses the current sanitized deployment document.
-    web = Path((settings.get("SERVER_ENV_FILE") or ".env").strip()).resolve()
-    separate_web = web != Path(".env").resolve()
-    if separate_web and web.is_file():
-        web_text, _ = separate(web.read_text(encoding="utf-8"))
+    if web_text is not None:
         write_private(directory / "web.env", web_text)
         if shared and not shared.endswith("\n"):
             shared += "\n"
@@ -216,7 +208,7 @@ if __name__ == "__main__":
     action = sys.argv[1]
     try:
         if action == "split":
-            split_settings(Path(sys.argv[2]), sys.stdin.read())
+            split_settings(Path(sys.argv[2]), sys.stdin.buffer.read().decode("utf-8", "surrogateescape"))
         elif action == "worker-image":
             # This begins docker-compose.images.yml. A single scalar pins the
             # requested scope and the worker environment for every Compose run.
@@ -233,8 +225,8 @@ if __name__ == "__main__":
             json.dump(override(json.load(sys.stdin), OWNERS[reader], Path(sys.argv[2]), reader), sys.stdout)
         else:
             sys.exit("unknown report settings action")
-    except AmbiguousQuotedSetting as key:
-        sys.exit(f"Refusing deployment settings: ambiguous quoted value for {key}")
+    except NonPlainSettings as error:
+        sys.exit(str(error))
     except (KeyError, OSError, ValueError):
         # Paths, parse errors and values can contain credentials.
         if action in (API, WORKER):

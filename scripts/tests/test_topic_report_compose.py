@@ -25,6 +25,9 @@ READS = "POLIS_API_DELPHI_TOPIC_REPORT_READS"
 BLOCS_READER = "POLIS_API_DELPHI_BLOCS_DATABASE_URL"
 BLOCS_READS = "POLIS_API_DELPHI_BLOCS_READS"
 
+ASSIGNMENT_RULE = "expected NAME=VALUE in column one"
+QUOTE_RULE = "expected one enclosing quote pair with no backslash"
+
 
 class TopicReportCompose(unittest.TestCase):
     def setUp(self):
@@ -218,94 +221,149 @@ class TopicReportCompose(unittest.TestCase):
                 self.assertEqual((self.project / "service-settings/polis-api.env").read_text(), "")
 
     def test_malformed_scoped_assignments_never_enter_shared_env(self):
-        for entry in (f"{KEY} private-test-value", f"export {KEY}: private-test-value", f"{KEY}='private-test-value\ncontinued-secret'",
-                      f"{KEY}=private-test-value\n{KEY}=duplicate"):
-            with self.subTest(entry=entry):
-                self.prepare(f"{READER}=postgres://capture@db.invalid/db\n{entry}\n"
-                             f"{ROUTE_READER}=postgres://published@db.invalid/db\nUNRELATED=kept\n")
-                shared = (self.project / ".env").read_text()
-                self.assertIn("UNRELATED=kept", shared)
-                for excluded in (KEY, "private-test-value", "continued-secret", "duplicate"):
-                    self.assertNotIn(excluded, shared)
-                self.assertEqual(self.projection(self.compose(), API).returncode, 0)
-                self.assertNotEqual(self.projection(self.compose(), WORKER).returncode, 0)
+        # A duplicate is a valid document with unusable worker credentials.
+        self.prepare(f"{READER}=postgres://capture@db.invalid/db\n{KEY}=first\n{KEY}=duplicate\n"
+                     f"{ROUTE_READER}=postgres://published@db.invalid/db\nUNRELATED=kept\n")
+        self.assertEqual((self.project / ".env").read_text(), "UNRELATED=kept\n")
+        self.assertEqual(self.projection(self.compose(), API).returncode, 0)
+        self.assertNotEqual(self.projection(self.compose(), WORKER).returncode, 0)
 
-    def assert_split_refused(self, document, key):
         before = (self.project / ".env").read_bytes()
-        settings = self.project / "service-settings"
-        result = subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
-                                 "split", str(settings)], input=document, cwd=self.project,
-                                capture_output=True, text=True)
+        for entry, errors in (
+            (f"{KEY} private-test-value", [(1, ASSIGNMENT_RULE)]),
+            (f"export {KEY}: private-test-value", [(1, ASSIGNMENT_RULE)]),
+            (f"{KEY}='private-test-value\ncontinued-secret'", [(1, QUOTE_RULE), (2, ASSIGNMENT_RULE)]),
+        ):
+            with self.subTest(entry=entry):
+                self.assert_refusal(self.split(entry), "fetched settings", errors)
+                self.assertEqual((self.project / ".env").read_bytes(), before)
+
+    def split(self, document):
+        return subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
+                               "split", str(self.project / "service-settings")], cwd=self.project,
+                              input=document.encode("utf-8"), capture_output=True)
+
+    def assert_refusal(self, result, source, errors):
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(result.stderr, f"Refusing deployment settings: ambiguous quoted value for {key}\n")
-        self.assertEqual(result.stdout, "")
-        self.assertEqual((self.project / ".env").read_bytes(), before)
-        self.assertFalse(any(path.is_file() for path in settings.rglob("*")))
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr.decode(), f"Refusing {source}\n" + "".join(
+            f"line {number}: {rule}\n" for number, rule in errors))
 
-    def test_unterminated_provider_key_refuses_document(self):
-        shared = ('DATABASE_SSL=true\nMATH_ENV=python\nJWT_PRIVATE_KEY="-----BEGIN TEST KEY-----\n'
-                  'xyz\n-----END TEST KEY-----"\nOTHER=kept\n')
-        self.assert_split_refused(f'{KEY}="generated-unterminated\n' + shared, KEY)
+    def test_non_plain_documents_are_refused_before_writing(self):
+        cases = (
+            (f'{KEY}="generated-unterminated\nDATABASE_SSL=true\nMATH_ENV=python\n'
+             'JWT_PRIVATE_KEY="-----BEGIN TEST KEY-----\nxyz\n-----END TEST KEY-----"\nOTHER=kept\n',
+             [(1, QUOTE_RULE), (4, QUOTE_RULE), (5, ASSIGNMENT_RULE), (6, ASSIGNMENT_RULE)]),
+            (f'X=1\n{READER}="postgres://\nreader:FAKEPW@replica.invalid/db"\nY=2\n',
+             [(2, QUOTE_RULE), (3, ASSIGNMENT_RULE)]),
+            (f'X=1\n{ROUTE_READER}="postgres://reader:\nFAKEPW@replica.invalid/db?\nsslmode=require"\nY=2\n',
+             [(2, QUOTE_RULE), (3, ASSIGNMENT_RULE)]),
+            (f"{READER}=postgres://\nreader:FAKEPW@replica.invalid/db", [(2, ASSIGNMENT_RULE)]),
+            (f"{ROUTE_READER}=postgres://reader:\nFAKEPW@replica.invalid/db", [(2, ASSIGNMENT_RULE)]),
+            (f"{KEY}=first-fragment\nsecond-fragment", [(2, ASSIGNMENT_RULE)]),
+            (f'JWT="-----BEGIN\n{SCOPE}=1\n-----END"', [(1, QUOTE_RULE), (3, ASSIGNMENT_RULE)]),
+        )
+        previous = (self.project / ".env").read_bytes()
+        for index, (document, errors) in enumerate(cases):
+            with self.subTest(case=index):
+                result = self.split(document)
+                self.assert_refusal(result, "fetched settings", errors)
+                for line in document.splitlines():
+                    self.assertNotIn(line.encode(), result.stderr)
+                    value = line.partition("=")[2]
+                    if value and not value.isdecimal():  # Line numbers can coincide with numeric values.
+                        self.assertNotIn(value.encode(), result.stderr)
+                self.assertEqual((self.project / ".env").read_bytes(), previous)
+                self.assertFalse((self.project / "service-settings").exists())
 
-    def test_wrapped_database_credentials_refuse_document(self):
-        for key, value in ((READER, 'postgres://\nreader:FAKEPW@replica.invalid/db"'),
-                           (ROUTE_READER, 'postgres://reader:\nFAKEPW@replica.invalid/db?\nsslmode=require"')):
-            with self.subTest(key=key):
-                self.assert_split_refused(f'X=1\n{key}="{value}\nY=2\n', key)
+    def test_documents_without_scoped_names_are_copied_byte_for_byte(self):
+        document = ('\ufeffJWT="first\r\nmiddle\nlast"\r\nexport EXPORTED=value\n'
+                    f'COLON: other\r# {SCOPE}_suffix prefix{KEY}\nNO_FINAL_NEWLINE=yes')
+        self.assertEqual(self.split(document).returncode, 0)
+        self.assertEqual((self.project / ".env").read_bytes(), document.encode())
+        (self.project / "input.env").write_bytes(document.encode())
+        self.assertEqual(self.split("SERVER_ENV_FILE=input.env").returncode, 0)
+        self.assertEqual((self.project / "service-settings/web.env").read_bytes(), document.encode())
 
-    def test_unterminated_scoped_value_refuses_assignment_or_end_of_document(self):
-        keys = (ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER)
-        for index, key in enumerate(keys):
-            following = keys[(index + 1) % len(keys)]
-            for quote in ("'", '"'):
-                for tail in ("", "\ncontinued", f"\n export {following} = 1\nAFTER={quote}first\nlast{quote}"):
-                    with self.subTest(key=key, quote=quote, tail=tail):
-                        self.assert_split_refused(f"FIRST=kept\n{key}={quote}broken{tail}", key)
+    def test_plain_split_and_refused_web_file_preserve_service_settings(self):
+        directory = self.project / "service-settings"
+        web = self.project / "input.env"
+        shared = f"# {KEY} is mentioned here\n\nSHARED=  keep # literal bytes\n"
+        api = f"{ROUTE_READER}=postgres://published@db.invalid/db\n{BLOCS_READER}=postgres://blocs@db.invalid/db\n"
+        worker = f"{READER}=postgres://capture@db.invalid/db\n{KEY}=example-key\n"
+        document = (api + shared + worker + f"{SCOPE}='1'\nPOLIS_TOPIC_REPORT_API_ENV_FILE=\n"
+                    "POLIS_TOPIC_REPORT_WORKER_ENV_FILE=\nSERVER_ENV_FILE=input.env\nTAIL=kept")
+        web.write_text(f"WEB=keep\n{KEY}=ignored\n{SCOPE}=0\nLAST=kept")
+        self.assertEqual(self.split(document).returncode, 0)
+        expected = {directory / "web.env": "WEB=keep\nLAST=kept",
+                    directory / "worker-scope": "1", directory / f"{API}.env": api,
+                    directory / f"{WORKER}.env": worker,
+                    self.project / ".env": shared + f"TAIL=kept\nSERVER_ENV_FILE={directory / 'web.env'}\n"}
+        for path, contents in expected.items():
+            self.assertEqual(path.read_bytes(), contents.encode())
+        inodes = {path: path.stat().st_ino for path in expected}
+
+        web.write_bytes(f"# {SCOPE}\r\nOTHER=   'private-fragment'\n".encode())
+        result = self.split(document)
+        self.assert_refusal(result, "separate web settings", [(1, "carriage return"), (2, QUOTE_RULE)])
+        for path, contents in expected.items():
+            self.assertEqual(path.stat().st_ino, inodes[path])
+            self.assertEqual(path.read_bytes(), contents.encode())
 
     def test_generated_documents_preserve_shared_lines_or_refuse(self):
-        separate = runpy.run_path(str(ROOT / "scripts/topic-report-environment.py"))["separate"]
+        helper = runpy.run_path(str(ROOT / "scripts/topic-report-environment.py"))
+        separate = helper["separate"]
         rng = random.Random(0)
+        keys = (ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER, "SERVER_ENV_FILE",
+                "POLIS_TOPIC_REPORT_API_ENV_FILE", "POLIS_TOPIC_REPORT_WORKER_ENV_FILE")
         for case in range(4000):
-            lines, expected, private = [], [], []
-            refused_key = None
-            for index in range(rng.randrange(12)):
-                key = rng.choice((ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER))
-                quote = rng.choice(("'", '"'))
-                prefix = rng.choice(("", "  ", "\texport "))
-                separator = rng.choice(("=", " = ", ": "))
-                opener = f"{prefix}{key}{separator}{quote}"
-                owner, block = rng.choice((
-                    ("shared", [f"{prefix}OTHER_{index}{separator}kept # ends in {quote}"]),
-                    ("shared", [f"{prefix}OTHER_{index}{separator}{quote}first", "body", f"last{quote} # end"]),
-                    ("shared", [f"# comment {index} ends in {quote}", ""]),
-                    ("scoped", [f"{prefix}{key}{separator}value"]),
-                    ("scoped", [opener + "first", "private body", f"private end{quote}"]),
-                    ("scoped", [opener + "first", f"# private continuation {index}{quote}"]),
-                    ("ambiguous", [opener + "first", f"reader:private-{index}{quote}"]),
-                    ("ambiguous", [opener + "first", "private body", f"option=private-{index}{quote}"]),
-                    ("unfinished", [opener + "unfinished"]),
+            lines, shared, settings, errors = [], [], {}, []
+            mentions_name = False
+            chosen = rng.sample(keys, rng.randrange(1, len(keys) + 1))
+            final_newline = rng.choice((True, False))
+            for index, key in enumerate(chosen):
+                q = rng.choice(('"', "'"))
+                value = f"sample-{index}"
+                # Each choice labels its own name occurrence, extracted value and syntax error.
+                line, mentions, extracted, error = rng.choice((
+                    ("", False, None, None),
+                    (f"# {q} ends a comment", False, None, None),
+                    (f"OTHER_{index}=mid{q}quote\\", False, None, None),
+                    (f"OTHER_{index}={key}_suffix", False, None, None),
+                    (f"# ({key})", True, None, None),
+                    (f"OTHER_{index}=prefix:{key}", True, None, None),
+                    (f"{key}={q}{value}{q}", True, value, None),
+                    (f"{key}={value}", True, value, None),
+                    (f"export {key}={value}", True, None, ASSIGNMENT_RULE),
+                    (f" {key}:{value}", True, None, ASSIGNMENT_RULE),
+                    ("\ufeffOTHER=value", False, None, ASSIGNMENT_RULE),
+                    (f"reader:{value}", False, None, ASSIGNMENT_RULE),
+                    (f"OTHER={q}first", False, None, QUOTE_RULE),
+                    (f"{key}={q}first", True, None, QUOTE_RULE),
+                    (f"OTHER=\t{q}body{q}", False, None, QUOTE_RULE),
+                    (f"OTHER={q}body\\end{q}", False, None, QUOTE_RULE),
+                    (f"OTHER={q}body{q}tail{q}", False, None, QUOTE_RULE),
+                    (f"OTHER={q}body{q} # tail", False, None, QUOTE_RULE),
+                    ("# comment\r", False, None, "carriage return"),
                 ))
-                if owner in ("ambiguous", "unfinished") and refused_key is None:
-                    refused_key = key
-                for line in block:
-                    if not lines and rng.choice((True, False)):
-                        line = "\ufeff" + line
-                    lines.append(line + rng.choice(("\n", "\r\n")))
-                    (expected if owner == "shared" else private).append(lines[-1])
-                if owner == "unfinished":
-                    break  # No terminator before EOF.
-            if lines and rng.choice((True, False)):
-                lines[-1] = lines[-1].rstrip("\r\n")
-                (expected if owner == "shared" else private)[-1] = lines[-1]
+                mentions_name |= mentions
+                if error:
+                    errors.append(f"line {index + 1}: {error}\n")
+                if index + 1 < len(chosen) or final_newline:
+                    line += "\n"
+                lines.append(line)
+                if extracted is None:
+                    shared.append(line)
+                else:
+                    settings[key] = extracted
             document = "".join(lines)
-            if refused_key is not None:
-                with self.assertRaisesRegex(ValueError, refused_key, msg=(case, document)):
+            if mentions_name and errors:
+                with self.assertRaises(ValueError, msg=case) as refused:
                     separate(document)
+                self.assertIs(type(refused.exception), helper["NonPlainSettings"])
+                self.assertEqual(str(refused.exception) + "\n", "Refusing fetched settings\n" + "".join(errors), case)
             else:
-                # Retain exactly the shared lines in order, with no line of a scoped value.
-                shared, _ = separate(document)
-                self.assertEqual(shared, "".join(expected), (case, document))
-                self.assertTrue(set(private).isdisjoint(shared.splitlines(keepends=True)), (case, document))
+                self.assertEqual(separate(document), ("".join(shared), settings) if mentions_name else (document, {}), case)
 
     def test_report_readers_cannot_share_a_login(self):
         self.prepare(f"{ROUTE_READER}=postgres://%72eader@primary.invalid/db\n"
