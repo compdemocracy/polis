@@ -542,9 +542,10 @@ if [ "$BLOCS_SELECTED" = 1 ]; then
     disable_reader blocs
   elif [ -z "$REPORT_OVERRIDE" ]; then
     REPORT_OVERRIDE=$BLOCS_OVERRIDE
+  elif merged=$(printf '%s\n' "$REPORT_OVERRIDE" "$BLOCS_OVERRIDE" | jq -s '.[0] * .[1]' 2>/dev/null); then
+    REPORT_OVERRIDE=$merged
   else
-    # Both connectors passed independently. Supply both private logins at API start.
-    REPORT_OVERRIDE=$(printf '%s\n' "$REPORT_OVERRIDE" "$BLOCS_OVERRIDE" | jq -s '.[0] * .[1]')
+    disable_reader blocs
   fi
 fi
 

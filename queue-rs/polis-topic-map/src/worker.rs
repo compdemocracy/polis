@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 /// The worker's switch: only `1` is on.
 pub const SWITCH: &str = "POLIS_JOBS_DERIVED_WORKER";
 pub const REPORT_ONLY: &str = "POLIS_JOBS_DERIVED_REPORT_ONLY";
+// The report-only setting includes blocs preview numbers jobs.
 const REPORT_OPERATIONS: &[&str] = &[
     crate::report_numbers::OPERATION,
     crate::report_text::OPERATION,

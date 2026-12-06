@@ -56,7 +56,8 @@ const USAGE: &str = "polis-topic-map: the data and the standalone page of the fi
 
   polis-topic-map derived-worker
       Claims one derived job at a time. POLIS_JOBS_DERIVED_REPORT_ONLY=1
-      restricts claims and recovery to topic report numbers and text.
+      restricts claims and recovery to topic report numbers, topic report text
+      and blocs preview numbers.
       Off unless POLIS_JOBS_DERIVED_WORKER=1. Needs POLIS_JOBS_ENV and the
       queue settings of from-run. Keeps nothing on disk.
 ";

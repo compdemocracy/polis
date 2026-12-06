@@ -126,8 +126,9 @@ printf 'location /example { proxy_pass http://%s; }' "$RUST_API_UPSTREAM" > "$1/
             check = f'report_compose run --rm --no-deps -T polis-api {reader}'
             for command in (check, f'if ! {check} >/dev/null 2>&1; then\nfi'):
                 self.assertEqual(web_services(command + '\n' + changed, COMPOSE), {'server', 'nginx-proxy', 'polis-api'})
-            for line in (check.replace('--rm', '-d'), check + ' unexpected', 'report_compose up -d unexpected'):
-                with self.assertRaises(ValueError):
+            for line in (check.replace('--rm', '-d'), check + ' unexpected', 'report_compose up -d unexpected',
+                         check + ' &', check + ' | cat', check + ' && true', check + ' || true', check + '; true'):
+                with self.subTest(line=line), self.assertRaises(ValueError):
                     web_services(line + '\n' + changed, COMPOSE)
 
     def test_foreground_run_options_can_change(self):
