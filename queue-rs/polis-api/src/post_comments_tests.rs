@@ -10,7 +10,7 @@ const CID: &str = "2p027generated";
 /// request body: "not known".
 const NO_PID: i32 = -1;
 
-fn req(body: &str) -> Request {
+pub(crate) fn req(body: &str) -> Request {
     typed(body, Some("application/json"))
 }
 
@@ -605,6 +605,7 @@ fn nothing_the_handler_holds_formats_the_text() {
         printed.push_str(&format!("{decision:?} {decision:#?}"));
         let prepared = Prepared {
             decision: decision.clone(),
+            person: Some(NewPerson::Anonymous),
             admission: Duration::ZERO,
         };
         printed.push_str(&format!("{prepared:?} {:?}", decision.live()));
@@ -810,6 +811,8 @@ pub(crate) mod database {
             admins,
             seeds: false,
             email: None,
+            identity: false,
+            first_contact: None,
             reasons: Mutex::default(),
         }
     }
@@ -2873,3 +2876,36 @@ pub(crate) mod database {
 #[cfg(feature = "db-tests")]
 #[path = "post_comments_replay.rs"]
 mod replay;
+
+/// The two identity switches are the live handler's: two values each, the
+/// first contact only beside the identity switch, and observe mode refuses
+/// either rather than ignore it.
+#[test]
+fn the_identity_switches_are_the_live_handlers_and_first_contact_needs_identity() {
+    for value in [None, Some(""), Some("0")] {
+        assert!(!parse_flag("generated", value).unwrap());
+    }
+    assert!(parse_flag("generated", Some("1")).unwrap());
+    for value in ["yes", "true", "2", " 1"] {
+        assert!(parse_flag("generated", Some(value)).is_err(), "{value}");
+    }
+    assert_eq!(
+        identity_modes(Switch::Live, false, false).unwrap(),
+        (false, false)
+    );
+    assert_eq!(
+        identity_modes(Switch::Live, true, false).unwrap(),
+        (true, false)
+    );
+    assert_eq!(
+        identity_modes(Switch::Live, true, true).unwrap(),
+        (true, true)
+    );
+    assert!(identity_modes(Switch::Live, false, true).is_err());
+    assert!(identity_modes(Switch::Observe, true, false).is_err());
+    assert!(identity_modes(Switch::Observe, false, true).is_err());
+    assert_eq!(
+        identity_modes(Switch::Observe, false, false).unwrap(),
+        (false, false)
+    );
+}

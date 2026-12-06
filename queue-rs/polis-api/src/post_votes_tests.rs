@@ -431,6 +431,10 @@ mod identity_serve;
 mod first_contact;
 
 #[cfg(feature = "db-tests")]
+#[path = "post_comments_first_contact_tests.rs"]
+mod comment_first_contact;
+
+#[cfg(feature = "db-tests")]
 #[path = "post_votes_first_contact_load_tests.rs"]
 mod first_contact_load;
 

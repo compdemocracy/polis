@@ -84,7 +84,9 @@ numbers.
 Every hand-back is a 502 with the header `X-Polis-Comment-Dispatch`. Its
 value is `not-started` when nothing was dispatched, and `refused` when the
 write was dispatched and PostgreSQL refused it before any commit (the last
-two rows of the table); either way nothing is stored. While the handler is on, each is counted
+two rows of the table), or when a first comment's claimed COMMIT is reported
+aborted by the database (`txid_status` answers `aborted`, so neither the
+comment nor its author exists); either way nothing is stored. While the handler is on, each is counted
 by reason in `/health` (`postComments.handBackReasons`); with the handler off
 there is nothing to count on, so `unconfigured` is never counted.
 

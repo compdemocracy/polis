@@ -118,6 +118,25 @@ fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
             COMMENT,
             writer_wait::ADMISSION + writer_wait::COMMENT_REPLY + OUTSIDE_BOUNDS,
         ),
+        (
+            "a first comment (POLIS_API_POST_COMMENTS_FIRST_CONTACT), claimed at the end of its wait",
+            COMMENT,
+            post_comments::ADMISSION_DEADLINE
+                + post_votes::FIRST_CONTACT_WAIT
+                + claimed_commit
+                + OUTSIDE_BOUNDS,
+        ),
+        (
+            "a first comment with POLIS_API_POST_COMMENTS_WAIT, admission at its longest, claimed at the end of its wait",
+            COMMENT,
+            writer_wait::ADMISSION
+                + post_comments::first_contact_wait_after(
+                    post_votes::FIRST_CONTACT_WAIT,
+                    writer_wait::ADMISSION,
+                )
+                + claimed_commit
+                + OUTSIDE_BOUNDS,
+        ),
     ]
 }
 
@@ -161,6 +180,37 @@ fn a_first_votes_wait_is_anchored_to_admission() {
 }
 
 #[test]
+fn a_first_comments_wait_is_anchored_to_admission() {
+    use crate::post_comments::{ADMISSION_DEADLINE, first_contact_wait_after};
+    use crate::post_votes::FIRST_CONTACT_WAIT;
+    // Inside the ordinary admission bound the wait is the whole wait.
+    for admission in [
+        Duration::ZERO,
+        Duration::from_millis(100),
+        ADMISSION_DEADLINE,
+    ] {
+        assert_eq!(
+            first_contact_wait_after(FIRST_CONTACT_WAIT, admission),
+            FIRST_CONTACT_WAIT,
+            "admission {admission:?}"
+        );
+    }
+    // A slower admission (the wait switch's) shortens it by as much: the
+    // first comment's worst case is the same with the switch on or off.
+    for admission in [
+        Duration::from_millis(300),
+        Duration::from_secs(1),
+        crate::post_votes::wait::ADMISSION,
+    ] {
+        assert_eq!(
+            admission + first_contact_wait_after(FIRST_CONTACT_WAIT, admission),
+            ADMISSION_DEADLINE + FIRST_CONTACT_WAIT,
+            "admission {admission:?}"
+        );
+    }
+}
+
+#[test]
 fn every_writer_path_answers_inside_its_locations_read_timeout() {
     let mut over = Vec::new();
     for (name, (template, location), worst) in paths() {
@@ -174,6 +224,34 @@ fn every_writer_path_answers_inside_its_locations_read_timeout() {
         }
     }
     assert!(over.is_empty(), "past nginx's read timeout: {over:#?}");
+}
+
+#[test]
+fn the_first_comment_waits_as_a_first_vote_does() {
+    // The comment writer's first contact writes on a pool built with the vote
+    // writer's first-contact limits, and waits the vote writer's
+    // FIRST_CONTACT_WAIT, so the first vote's claimed COMMIT is the first
+    // comment's too. A change to either is a new row above.
+    let source = include_str!("post_comments.rs");
+    assert!(source.contains("post_votes::first_contact_limits(),"));
+    assert!(source.contains("let wait = post_votes::FIRST_CONTACT_WAIT;"));
+    // Every statement after the comment's claim is counted in its row, as the
+    // vote's: one, the COMMIT. The claim is `admit_then_claimed`'s last hook
+    // (after the transaction id is read), and the hook itself sends nothing
+    // from the claim to its end.
+    assert!(source.contains("join::admit_then_claimed("));
+    assert!(!source.contains("join::admit_then("));
+    let claim = source
+        .find("if !claim.commit()")
+        .expect("the comment's first contact claims its COMMIT");
+    let hook = &source[claim..];
+    let hook = &hook[..hook.find("Ok(())").expect("the claim hook ends")];
+    for statement in ["tx.", ".query", ".execute", ".batch_execute", ".prepare"] {
+        assert!(
+            !hook.contains(statement),
+            "a statement after the comment's claim: {statement}"
+        );
+    }
 }
 
 #[test]

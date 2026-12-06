@@ -65,7 +65,8 @@ location @polis_api_comment_write {
 # Node takes a comment back only when nothing can have been stored: polis-api
 # said so (every hand-back of its comment handler is a 502 marked
 # X-Polis-Comment-Dispatch: not-started, when nothing was dispatched, or
-# refused, when PostgreSQL refused the write before any commit), or no byte of
+# refused, when PostgreSQL refused the write before any commit or reported a
+# first comment's claimed COMMIT aborted), or no byte of
 # the request reached polis-api (no such host, connection refused, connect
 # timeout). Any other failure (a reset, a close or a timeout after polis-api
 # received the request) can follow a stored comment, and Node would store it

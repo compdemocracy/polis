@@ -89,6 +89,7 @@ mod post_comments;
 #[rustfmt::skip]
 #[path = "../../polis-contracts/src/post_comments.rs"]
 mod post_comments_contract;
+mod first_contact_claim;
 mod post_comments_decision;
 mod post_comments_text;
 mod post_treevite_waves;
