@@ -1,4 +1,5 @@
 """Separate deployment settings and build the selected service’s report override."""
+from io import StringIO
 import json
 import os
 import re
@@ -64,12 +65,13 @@ def separate(document):
     special = set(OWNERS) | set(FILE_KEYS.values()) | {"SERVER_ENV_FILE"}
     # Consume a complete quoted value, including continuation lines. A
     # multiline credential is invalid, but none of it belongs in shared env.
-    lines = document.lstrip("\ufeff").split("\n")
+    lines = StringIO(document).readlines()
     index = 0
     while index < len(lines):
         line = lines[index]
+        name_line = line.lstrip("\ufeff") if index == 0 else line
         index += 1
-        match = SETTING_NAME.fullmatch(line.rstrip("\r"))
+        match = SETTING_NAME.fullmatch(name_line.rstrip("\r\n"))
         if not match or match[1] not in special:
             shared.append(line)
             continue
@@ -86,7 +88,11 @@ def separate(document):
                 # Only consume a continuation when there is a terminator.
                 # A broken single-line setting cannot erase the rest of the deploy.
                 for i in range(index, len(lines)):
-                    if end.fullmatch(lines[i]):
+                    continuation = lines[i].rstrip("\r\n")
+                    following = SETTING_NAME.fullmatch(continuation)
+                    if following and following[2].lstrip().startswith(("=", ":")):
+                        break
+                    if end.fullmatch(continuation):
                         index = i + 1
                         break
                 value = None
@@ -96,7 +102,7 @@ def separate(document):
         if (key in settings and key in OWNERS) or not assignment.startswith("=") or "\x00" in (value or ""):
             value = None
         settings[key] = value
-    return "\n".join(shared) + "\n", settings
+    return "".join(shared), settings
 
 
 def split_settings(directory, document):
@@ -144,6 +150,8 @@ def split_settings(directory, document):
     if separate_web and web.is_file():
         web_text, _ = separate(web.read_text(encoding="utf-8"))
         write_private(directory / "web.env", web_text)
+        if shared and not shared.endswith("\n"):
+            shared += "\n"
         shared += f"SERVER_ENV_FILE={directory / 'web.env'}\n"
     else:
         if separate_web:

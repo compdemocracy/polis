@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import random
+import runpy
 import shutil
 import subprocess
 import sys
@@ -227,6 +229,59 @@ class TopicReportCompose(unittest.TestCase):
                     self.assertNotIn(excluded, shared)
                 self.assertEqual(self.projection(self.compose(), API).returncode, 0)
                 self.assertNotEqual(self.projection(self.compose(), WORKER).returncode, 0)
+
+    def test_unterminated_provider_key_preserves_shared_settings(self):
+        shared = ('DATABASE_SSL=true\nMATH_ENV=python\nJWT_PRIVATE_KEY="-----BEGIN TEST KEY-----\n'
+                  'xyz\n-----END TEST KEY-----"\nOTHER=kept\n')
+        self.prepare(f'{KEY}="generated-unterminated\n' + shared)
+        self.assertEqual((self.project / ".env").read_bytes(), shared.encode())
+        self.assertEqual((self.project / f"service-settings/{WORKER}.env").read_bytes(), b"")
+
+    def test_unterminated_value_before_another_scoped_assignment(self):
+        separate = runpy.run_path(str(ROOT / "scripts/topic-report-environment.py"))["separate"]
+        keys = (ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER)
+        for index, key in enumerate(keys):
+            following = keys[(index + 1) % len(keys)]
+            for quote in ("'", '"'):
+                with self.subTest(key=key, quote=quote):
+                    tail = f"AFTER={quote}first\nlast{quote}"
+                    document = f"FIRST=kept\n{key}={quote}broken\n export {following} = 1\n{tail}"
+                    shared, settings = separate(document)
+                    self.assertEqual(settings, {key: None, following: "1"})
+                    self.assertEqual(shared, "FIRST=kept\n" + tail)
+                    shared, settings = separate(f"FIRST=kept\n{key}={quote}broken")
+                    self.assertEqual((shared, settings), ("FIRST=kept\n", {key: None}))
+
+    def test_generated_documents_preserve_shared_lines(self):
+        separate = runpy.run_path(str(ROOT / "scripts/topic-report-environment.py"))["separate"]
+        rng = random.Random(0)
+        for case in range(4000):
+            lines, expected = [], []
+            for index in range(rng.randrange(12)):
+                key = rng.choice((ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER))
+                quote = rng.choice(("'", '"'))
+                prefix = rng.choice(("", "  ", "\texport "))
+                separator = rng.choice(("=", " = ", ": "))
+                shared, block = rng.choice((
+                    (True, [f"{prefix}OTHER_{index}{separator}kept # ends in {quote}"]),
+                    (True, [f"{prefix}OTHER_{index}{separator}{quote}first", "body", f"last{quote} # end"]),
+                    (True, [f"# comment {index}", ""]),
+                    (False, [f"{prefix}{key}{separator}value"]),
+                    (False, [f"{prefix}{key}{separator}{quote}unfinished"]),
+                    (False, [f"{prefix}{key}{separator}{quote}first", "private body", f"last{quote}"]),
+                ))
+                for line in block:
+                    if not lines and rng.choice((True, False)):
+                        line = "\ufeff" + line
+                    lines.append(line + rng.choice(("\n", "\r\n")))
+                    if shared:
+                        expected.append(lines[-1])
+            if lines and rng.choice((True, False)):
+                lines[-1] = lines[-1].rstrip("\r\n")
+                if shared:
+                    expected[-1] = lines[-1]
+            document = "".join(lines)
+            self.assertEqual(separate(document)[0], "".join(expected), (case, document))
 
     def test_report_readers_cannot_share_a_login(self):
         self.prepare(f"{ROUTE_READER}=postgres://%72eader@primary.invalid/db\n"
