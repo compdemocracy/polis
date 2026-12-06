@@ -4445,8 +4445,7 @@ mod blocs_numbers_job {
     use polis_topic_map::{blocs_storage as job, report_numbers as report};
     use report::votes::{StorageConvention, VoteChoice};
 
-    fn refused_atom(text: &str, invalid_embedding: bool, expected: &str) {
-        let db = Db::new();
+    pub(super) fn capture_fixture(db: &Db) -> job::Inputs {
         let mut admin = db.admin();
         let fixture = support::run("biodiversity", 1424, Some(3));
         let embedded: Vec<_> = fixture
@@ -4507,7 +4506,12 @@ mod blocs_numbers_job {
         )
         .unwrap();
         drop(reader);
-        let mut captured = job::assemble(sparse, source, embeddings).unwrap();
+        job::assemble(sparse, source, embeddings).unwrap()
+    }
+
+    fn refused_atom(text: &str, invalid_embedding: bool, expected: &str) {
+        let db = Db::new();
+        let mut captured = capture_fixture(&db);
         // Build immutable synthetic atoms at the admission boundary. Their
         // stored size/shape is valid; computation must classify its own refusal.
         let id = captured.embeddings[0].id;

@@ -116,6 +116,7 @@ esac
 POLIS_API_IMAGE_AVAILABLE=1
 JWKS_SWITCHES_ON=""
 TOPIC_REPORT_SELECTED=0
+BLOCS_SELECTED=0
 SHADOW_SELECTED=0
 COMMENTS_SHADOW_SELECTED=0
 READS_SHADOW_SELECTED=0
@@ -126,18 +127,21 @@ NEXT_COMMENT_SHADOW_SELECTED=0
 # image override. Preflight and start use the same private snapshot. Other
 # services and future deployments use the ordinary Compose files.
 REPORT_OVERRIDE=""
+BLOCS_OVERRIDE=""
 report_environment() {
-  REPORT_OVERRIDE=$("${COMPOSE[@]}" --profile rust-api --profile delphi-derived-worker config --format json |
-    sudo python3 scripts/topic-report-environment.py "$1" "$REPORT_SETTINGS")
+  "${COMPOSE[@]}" --profile rust-api --profile delphi-derived-worker config --format json |
+    sudo python3 scripts/topic-report-environment.py "$1" "$REPORT_SETTINGS"
 }
 
-disable_topic_report() {
-  echo "Topic report settings or connector refused; disabling the report route for this deploy" >&2
+disable_reader() {
+  echo "Reader settings or connector refused; disabling the $1 route for this deploy" >&2
   RUST_API_ROUTES_SELECTED=$(printf '%s' "$RUST_API_ROUTES_SELECTED" |
-    sudo python3 scripts/topic-report-environment.py disable "$REPORT_SETTINGS")
+    sudo python3 scripts/topic-report-environment.py disable "$REPORT_SETTINGS" "$1")
   RUST_API_ROUTES_NAMED=$RUST_API_ROUTES_SELECTED
-  TOPIC_REPORT_SELECTED=0
-  REPORT_OVERRIDE=""
+  case "$1" in
+    report) TOPIC_REPORT_SELECTED=0; REPORT_OVERRIDE="" ;;
+    blocs) BLOCS_SELECTED=0; BLOCS_OVERRIDE="" ;;
+  esac
 }
 
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
@@ -165,6 +169,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   for route in $(printf '%s' "$RUST_API_ROUTES_SELECTED" | tr ',' ' '); do
     case "$route" in
       delphiTopicReport) TOPIC_REPORT_SELECTED=1 ;;
+      delphiBlocs) BLOCS_SELECTED=1 ;;
       votesShadow) VOTES_SHADOW_SELECTED=1; SHADOW_SELECTED=1 ;;
       commentsShadow) COMMENTS_SHADOW_SELECTED=1; SHADOW_SELECTED=1 ;;
       votesReadShadow) VOTES_READ_SHADOW_SELECTED=1; READS_SHADOW_SELECTED=1 ;;
@@ -198,13 +203,21 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     exit 1
   fi
   REPORT_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_TOPIC_REPORT_READS // ""')
+  BLOCS_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_BLOCS_READS // ""')
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
-    if [ "$REPORT_READ_SWITCH" != 1 ] || ! report_environment polis-api; then
-      disable_topic_report
+    if [ "$REPORT_READ_SWITCH" != 1 ] || ! REPORT_OVERRIDE=$(report_environment polis-api); then
+      disable_reader report
     fi
   elif [ "$REPORT_READ_SWITCH" = 1 ]; then
-    disable_topic_report
+    disable_reader report
+  fi
+  if [ "$BLOCS_SELECTED" = 1 ]; then
+    if [ "$BLOCS_READ_SWITCH" != 1 ] || ! BLOCS_OVERRIDE=$(report_environment blocs); then
+      disable_reader blocs
+    fi
+  elif [ "$BLOCS_READ_SWITCH" = 1 ]; then
+    disable_reader blocs
   fi
   POLIS_API_START=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   case "$POLIS_API_START" in
@@ -517,7 +530,21 @@ if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
   # Construct the same report connector as startup, with the pulled image's CA
   # and the selected environment. This command opens no database connection.
   if ! report_compose run --rm --no-deps -T polis-api check-topic-report-reader >/dev/null 2>&1; then
-    disable_topic_report
+    disable_reader report
+  fi
+fi
+
+if [ "$BLOCS_SELECTED" = 1 ]; then
+  if ! (
+    REPORT_OVERRIDE=$BLOCS_OVERRIDE
+    report_compose run --rm --no-deps -T polis-api check-blocs-reader
+  ) >/dev/null 2>&1; then
+    disable_reader blocs
+  elif [ -z "$REPORT_OVERRIDE" ]; then
+    REPORT_OVERRIDE=$BLOCS_OVERRIDE
+  else
+    # Both connectors passed independently. Supply both private logins at API start.
+    REPORT_OVERRIDE=$(printf '%s\n' "$REPORT_OVERRIDE" "$BLOCS_OVERRIDE" | jq -s '.[0] * .[1]')
   fi
 fi
 
@@ -696,7 +723,7 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_DERIVED_WORKER_SELECTED" =
     model=$("${COMPOSE[@]}" "${profiles[@]}" config --format json) || return 1
     report_jobs=$(printf '%s\n' "$model" | jq -r '.services["delphi-derived-worker"].environment | (.POLIS_JOBS_TOPIC_REPORT_NUMBERS == "1" or .POLIS_JOBS_TOPIC_REPORT_TEXT == "1")') || return 1
     if [ "$report_jobs" = true ]; then
-      report_environment delphi-derived-worker || return 1
+      REPORT_OVERRIDE=$(report_environment delphi-derived-worker) || return 1
       model=$(report_compose "${profiles[@]}" config --format json) || return 1
     fi
     DELPHI_DERIVED_WORKER_WRONG=$(printf '%s\n' "$model" | derived_worker_settings_wrong)

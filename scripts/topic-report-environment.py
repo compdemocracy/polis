@@ -11,12 +11,13 @@ from urllib.parse import unquote, unquote_plus, urlsplit
 API = "polis-api"
 WORKER = "delphi-derived-worker"
 API_READER = "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"
+BLOCS_READER = "POLIS_API_DELPHI_BLOCS_DATABASE_URL"
 WORKER_READER = "POLIS_TOPIC_REPORT_READ_DATABASE_URL"
 TEXT_KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
 
 SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
 FILE_KEYS = {API: "POLIS_TOPIC_REPORT_API_ENV_FILE", WORKER: "POLIS_TOPIC_REPORT_WORKER_ENV_FILE"}
-OWNERS = {API_READER: API, WORKER_READER: WORKER, TEXT_KEY: WORKER, SCOPE: WORKER}
+OWNERS = {API_READER: API, BLOCS_READER: API, WORKER_READER: WORKER, TEXT_KEY: WORKER, SCOPE: WORKER}
 # The fetched document also feeds docker run --env-file (one assignment per line).
 SETTING_NAME = re.compile(r"^\s*(?:export\s+)?([\w.-]+)(.*)$")
 
@@ -89,7 +90,7 @@ def separate(document):
                         index = i + 1
                         break
                 value = None
-        elif key not in (API_READER, WORKER_READER, TEXT_KEY):
+        elif key not in (API_READER, BLOCS_READER, WORKER_READER, TEXT_KEY):
             # Scope and paths follow the ordinary unquoted setting syntax.
             value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
         if (key in settings and key in OWNERS) or not assignment.startswith("=") or "\x00" in (value or ""):
@@ -102,31 +103,36 @@ def split_settings(directory, document):
     directory.mkdir(mode=0o700, exist_ok=True)
     directory.chmod(0o700)
     shared, settings = separate(document)
-    files = {API: {}, WORKER: {}}
+    # Refuse each feature independently. In particular, a reused blocs
+    # login withdraws blocs even when both readers run in the same API.
     invalid = set()
-    for key in (API_READER, WORKER_READER, TEXT_KEY):
-        if key in settings:
-            if settings[key] is None:
-                invalid.add(OWNERS[key])
-            else:
-                files[OWNERS[key]][key] = settings[key]
     for service, key in FILE_KEYS.items():
         if key in settings and settings[key] != "":
             print(f"{key} is no longer used on deploy; report credentials for {service} are disabled. "
                   "Put that service's settings in the fetched document",
                   file=sys.stderr)
-            invalid.add(service)
+            invalid.add(API_READER if service == API else WORKER_READER)
     identities = {}
-    for service, key in ((API, API_READER), (WORKER, WORKER_READER)):
+    for key in (API_READER, WORKER_READER, BLOCS_READER):
         try:
-            identities[service] = logins(files[service][key], report=True)
-        except (KeyError, ValueError):
-            invalid.add(service)
-    if API in identities and WORKER in identities and identities[API] & identities[WORKER]:
-        invalid.update(files)
-    for service, values in files.items():
-        path = directory / (service + ".env")
-        write_private(path, "" if service in invalid else "".join(f"{k}={v}\n" for k, v in values.items()))
+            identities[key] = logins(settings.get(key) or "", report=True)
+        except ValueError:
+            invalid.add(key)
+    published = identities.get(API_READER, set())
+    capture = identities.get(WORKER_READER, set())
+    if published & capture:
+        invalid.update((API_READER, WORKER_READER))
+    if identities.get(BLOCS_READER, set()) & (published | capture):
+        invalid.add(BLOCS_READER)
+    if TEXT_KEY in settings and settings[TEXT_KEY] is None:
+        invalid.add(WORKER_READER)
+    if WORKER_READER in invalid:
+        invalid.add(TEXT_KEY)
+
+    for service in (API, WORKER):
+        contents = "".join(f"{key}={settings[key]}\n" for key, owner in OWNERS.items()
+                           if owner == service and key != SCOPE and key in settings and key not in invalid)
+        write_private(directory / (service + ".env"), contents)
 
     scope = settings.get(SCOPE, "0")
     write_private(directory / "worker-scope", scope if scope in ("0", "1") else "invalid")
@@ -146,27 +152,30 @@ def split_settings(directory, document):
     write_private(Path(".env"), shared)
 
 
-def disable_report(directory, routes):
+def disable_route(directory, routes, feature):
+    selector, switch = {
+        "report": ("delphiTopicReport", "POLIS_API_DELPHI_TOPIC_REPORT_READS"),
+        "blocs": ("delphiBlocs", "POLIS_API_DELPHI_BLOCS_READS"),
+    }[feature]
     # ValidateService and subsequent Compose commands must see the same
     # effective routes as nginx and the API. The source is fetched again on retry.
-    remaining = ",".join(r for r in re.split(r"[,\s]+", routes) if r and r != "delphiTopicReport")
+    remaining = ",".join(r for r in re.split(r"[,\s]+", routes) if r and r != selector)
     for path in (Path(".env"), directory / "web.env"):
         if path.is_file():
             with path.open("a", encoding="utf-8") as f:
                 # Route selectors are names. Quote a literal for Compose.
                 quoted = remaining.replace("'", "\\'")
-                f.write(f"\nRUST_API_ROUTES='{quoted}'\nPOLIS_API_DELPHI_TOPIC_REPORT_READS=0\n")
+                f.write(f"\nRUST_API_ROUTES='{quoted}'\n{switch}=0\n")
     return remaining
 
 
-def override(model, service, directory):
+def override(model, service, directory, reader):
     services = model["services"]
-    reader = API_READER if service == API else WORKER_READER
-    allowed = {reader} if service == API else {reader, TEXT_KEY}
+    allowed = {API_READER, BLOCS_READER} if service == API else {WORKER_READER, TEXT_KEY}
 
     path = directory / (service + ".env")
     values = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         if not line.strip() or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
@@ -174,12 +183,14 @@ def override(model, service, directory):
             raise ValueError("invalid report file")
         values[key] = value
 
+    if service == API:
+        values = {reader: values[reader]}
     identity = logins(values[reader], report=True)
     for name in ("server", API, "polis-api-shadow", "polis-api-shadow-reads", WORKER):
         for key, value in services[name]["environment"].items():
             if key in ("DATABASE_URL", "READ_ONLY_DATABASE_URL", "QUEUE_DATABASE_URL",
                        "POLIS_API_DATABASE_PROBE_URL") or (
-                    key.startswith("POLIS_API_") and key.endswith("DATABASE_URL") and key != API_READER):
+                    key.startswith("POLIS_API_") and key.endswith("DATABASE_URL") and key != reader):
                 if value and identity.intersection(logins(value.replace("$$", "$"))):
                     raise ValueError(reader)
     return {"services": {service: {"environment": {
@@ -202,9 +213,10 @@ if __name__ == "__main__":
             print(f"services:\n  {WORKER}:\n    image: {json.dumps(sys.argv[3])}")
             print(f"    environment:\n      {SCOPE}: *report_scope")
         elif action == "disable":
-            print(disable_report(Path(sys.argv[2]), sys.stdin.read()))
-        elif action in (API, WORKER):
-            json.dump(override(json.load(sys.stdin), action, Path(sys.argv[2])), sys.stdout)
+            print(disable_route(Path(sys.argv[2]), sys.stdin.read(), sys.argv[3]))
+        elif action in (API, WORKER, "blocs"):
+            reader = {API: API_READER, WORKER: WORKER_READER, "blocs": BLOCS_READER}[action]
+            json.dump(override(json.load(sys.stdin), OWNERS[reader], Path(sys.argv[2]), reader), sys.stdout)
         else:
             sys.exit("unknown report settings action")
     except (KeyError, OSError, ValueError):

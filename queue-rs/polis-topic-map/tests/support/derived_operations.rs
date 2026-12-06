@@ -70,7 +70,6 @@ fn report_scope_selects_before_claim_and_recovery_while_the_default_handles_all_
         let report = admit(&db, &spec);
         assert_eq!(report["outcome"], "enqueued", "{report}");
         let numbers = report["job_id"].as_str().unwrap().to_owned();
-        let blocs = other_job(&db, source, Some("blocs_numbers"));
         let missing = other_job(&db, source, None);
         let unknown = other_job(&db, source, Some("future_operation"));
         // All queued exclusions precede the report in the eligibility ordering.
@@ -80,7 +79,6 @@ fn report_scope_selects_before_claim_and_recovery_while_the_default_handles_all_
             &unknown_due,
             &missing_due,
             &map,
-            &blocs,
             &missing,
             &unknown,
         ];
@@ -133,6 +131,40 @@ fn report_scope_selects_before_claim_and_recovery_while_the_default_handles_all_
             assert_eq!(snapshot(&db, &numbers)["job"]["attempt_count"], 0);
         }
     }
+}
+
+#[test]
+fn confined_worker_recovers_and_completes_blocs_while_a_topic_map_waits() {
+    use polis_topic_map::blocs_storage as blocs;
+
+    let db = Db::new();
+    let (_, map, _) = admitted(&db, Some(3));
+    let before = snapshot(&db, &map);
+    let inputs = super::blocs_numbers_job::capture_fixture(&db);
+    let spec = blocs::specification(ENV, 1424, &inputs).unwrap();
+    let admission = blocs::admit(&mut db.executor(), true, &spec, &blocs::code_digest()).unwrap();
+    assert_eq!(admission["outcome"], "enqueued");
+    let id = admission["job_id"].as_str().unwrap();
+
+    let mut worker = worker_with_scope(&db, Scope::Reports).unwrap();
+    assert!(
+        matches!(worker.pass_until(Some(CrashAt::AfterPut)).unwrap(),
+        Pass::Crashed { job_id } if job_id == id)
+    );
+    drop(worker);
+    expire(&db, id);
+
+    let mut replacement = worker_with_scope(&db, Scope::Reports).unwrap();
+    assert_eq!(replacement.reap().unwrap(), 1);
+    assert_eq!(snapshot(&db, id)["attempts"][0]["outcome"], "expired");
+    make_eligible(&db, id);
+    assert!(matches!(replacement.pass().unwrap(),
+        Pass::Stored { job_id, outcome, .. } if job_id == id && outcome == "numbers"));
+    let stored = snapshot(&db, id);
+    assert_eq!(stored["job"]["state"], "succeeded");
+    assert_eq!(stored["job"]["attempt_count"], 2);
+    assert_eq!(replacement.pass().unwrap(), Pass::Idle);
+    assert_eq!(snapshot(&db, &map), before);
 }
 
 #[test]

@@ -80,8 +80,8 @@ FAKES = {
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
     "docker-compose": RECORD
-                      + 'case "$*" in *" -f - "*) cat >/dev/null;; esac\n'
-                      + 'case "$*" in *" check-topic-report-reader") exit "${FAKE_CONNECTOR_STATUS:-0}";; *"--profile rust-api --profile delphi-derived-worker config --format json") echo "$FAKE_REPORT_MODEL"; exit 0;; esac\n'
+                      + 'case "$*" in *" -f - up -d --no-deps --no-build --force-recreate polis-api") cat > "$HOME/api-start.json";; *" -f - "*) cat >/dev/null;; esac\n'
+                      + 'case "$*" in *" check-blocs-reader") exit "${FAKE_BLOCS_CONNECTOR_STATUS:-0}";; *" check-topic-report-reader") exit "${FAKE_CONNECTOR_STATUS:-0}";; *"--profile rust-api --profile delphi-derived-worker config --format json") echo "$FAKE_REPORT_MODEL"; exit 0;; esac\n'
                       + 'case "$*" in *" ps -a --services") [ "${FAKE_COMPOSE_PS_FAILURE:-0}" != 1 ] || exit 1; printf "%s\\n" ${FAKE_COMPOSE_PS-}; exit 0;; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow-reads"*) [ "${FAKE_READS_START_FAILURE:-0}" != 1 ]; exit $?;; esac\n' + 'case "$*" in *"--profile rust-api down"*) rm -f "$HOME/rust-running";; *"up -d --no-deps --no-build --force-recreate polis-api"*) [ "$FAKE_RUST_START_FAILURE" = 1 ] || touch "$HOME/rust-running";; esac\n' + 'case "$*" in *"--force-recreate polis-api-shadow"*) [ "${FAKE_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"up -d delphi-shadow delphi-shadow-scheduler "*) [ "${FAKE_DELPHI_SHADOW_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n' + 'case "$*" in *"shadow-graph-off.yml --profile delphi-shadow config"*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __compose_fail__ ] || exit 1;; esac\n'                      + 'case "$*" in *"up -d delphi-derived-worker "*) [ "${FAKE_DERIVED_WORKER_START_FAILURE:-0}" != 1 ] || exit 1;; esac\n'
                       # `rm` refuses its whole list when a name is not in the Compose file, or fails.
                       + 'case "$*" in *" rm -s -f "*) [ "${FAKE_COMPOSE_RM_FAILURE:-0}" != 1 ] || { echo "no such service" >&2; exit 1; };; esac\n'
@@ -111,7 +111,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *POLIS_API_DELPHI_TOPIC_REPORT_READS*) echo "${FAKE_REPORT_READS:-0}";; *"or .POLIS_JOBS_TOPIC_REPORT_TEXT"*) echo "${FAKE_REPORT_JOBS:-false}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'if [ "$1" = -s ]; then PATH=/usr/bin:/bin exec jq "$@"; fi\nstdin=$(cat)\n' + 'case "$*" in *POLIS_API_DELPHI_BLOCS_READS*) echo "${FAKE_BLOCS_READS:-0}";; *POLIS_API_DELPHI_TOPIC_REPORT_READS*) echo "${FAKE_REPORT_READS:-0}";; *"or .POLIS_JOBS_TOPIC_REPORT_TEXT"*) echo "${FAKE_REPORT_JOBS:-false}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -2590,6 +2590,7 @@ def test_the_real_jq_names_exactly_the_empty_settings_the_signing_keys_need(envi
     assert "not-printed" not in proc.stdout + proc.stderr
 
 API_READER = "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"
+BLOCS_READER = "POLIS_API_DELPHI_BLOCS_DATABASE_URL"
 WORKER_READER = "POLIS_TOPIC_REPORT_READ_DATABASE_URL"
 TEXT_KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
 SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
@@ -2600,6 +2601,8 @@ def _report_model():
                 ("server", "polis-api", "polis-api-shadow", "polis-api-shadow-reads", "delphi-derived-worker")}
     services["polis-api"]["environment"].update(READ_ONLY_DATABASE_URL="postgres://common@db.invalid/web",
                                                 POLIS_API_DB_PASSWORD_FILE="/private/common-password")
+    services["delphi-derived-worker"]["environment"]["QUEUE_DATABASE_URL"] = "postgres://queue@db.invalid/db"
+    services["polis-api-shadow"]["environment"]["POLIS_API_POST_VOTES_DATABASE_URL"] = "postgres://voter@db.invalid/db"
     return json.dumps({"services": services})
 
 
@@ -2664,7 +2667,8 @@ def test_withdraw_report_and_keep_the_other_rust_route(tmp_path):
     assert proc.returncode == 0, proc.stderr
     calls = _compose(log)
     assert "up -d --no-deps --no-build --force-recreate polis-api" in calls
-    assert not any("check-topic-report-reader" in c or "-f -" in c for c in calls)
+    assert not any("check-topic-report-reader" in c or "check-blocs-reader" in c or "-f -" in c for c in calls)
+    assert "disabling" not in proc.stderr
 
 @pytest.mark.parametrize("role,reader,accepted", [
     ("server", "common", False), ("delphi", "common", False), ("delphi", "capture", True),
@@ -2682,3 +2686,64 @@ def test_only_a_distinct_report_reader_can_start(tmp_path, role, reader, accepte
     if web:
         assert UNCHANGED["server"][0] in calls
     assert "replica.invalid" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("login", [None, "invalid", "common", "queue", "voter", "%70ublished", "capture"])
+def test_unusable_blocs_login_withdraws_only_blocs(tmp_path, login):
+    routes = "pca2,delphiBlocs,delphiTopicReport"
+    settings = (f"{API_READER}=postgres://published@replica.invalid/db\n"
+                f"{WORKER_READER}=postgres://capture@replica.invalid/db")
+    if login:
+        url = login if login == "invalid" else f"postgres://{login}@replica.invalid/db"
+        settings += f"\n{BLOCS_READER}={url}"
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, env_extra=settings,
+                        fakes={"FAKE_REPORT_READS": "1", "FAKE_BLOCS_READS": "1",
+                               "FAKE_REPORT_MODEL": _report_model()})
+    assert proc.returncode == 0, proc.stderr
+    assert "disabling the blocs route" in proc.stderr
+    assert "disabling the report route" not in proc.stderr
+    assert UNCHANGED["server"][0] in _compose(log)
+    env = (_box_dir(tmp_path) / ".env").read_text()
+    assert "RUST_API_ROUTES='pca2,delphiTopicReport'\nPOLIS_API_DELPHI_BLOCS_READS=0" in env
+    assert BLOCS_READER not in env
+    assert json.loads((tmp_path / "api-start.json").read_text())["services"] == {
+        "polis-api": {"environment": {API_READER: "postgres://published@replica.invalid/db"}}}
+    assert "replica.invalid" not in proc.stdout + proc.stderr + str(log)
+
+
+@pytest.mark.parametrize("report,report_check,blocs_check", [(False, "0", "0"), (True, "0", "0"),
+                                                           (True, "1", "0"), (True, "0", "1")])
+def test_selected_blocs_connector_and_service_credentials(tmp_path, report, report_check, blocs_check):
+    routes = "pca2,delphiBlocs" + (",delphiTopicReport" if report else "")
+    login = "postgres://blocs@replica.invalid/db"
+    published = "postgres://published@replica.invalid/db"
+    document = f"{BLOCS_READER}={login}" + (f"\n{API_READER}={published}" if report else "")
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, env_extra=document,
+                        fakes={"FAKE_REPORT_READS": str(int(report)), "FAKE_BLOCS_READS": "1",
+                               "FAKE_CONNECTOR_STATUS": report_check, "FAKE_BLOCS_CONNECTOR_STATUS": blocs_check,
+                               "FAKE_REPORT_MODEL": _report_model()})
+    assert proc.returncode == 0, proc.stderr
+    private = tmp_path / "root/opt/polis/service-settings/polis-api.env"
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert f"{BLOCS_READER}={login}" in private.read_text().splitlines()
+    calls = _compose(log)
+    assert calls.index("-f - run --rm --no-deps -T polis-api check-blocs-reader") < calls.index("--profile rust-api down")
+    expected = {BLOCS_READER: login} if blocs_check == "0" else {}
+    if report and report_check == "0":
+        expected[API_READER] = published
+    assert json.loads((tmp_path / "api-start.json").read_text()) == {"services": {"polis-api": {"environment": expected}}}
+    shared = (_box_dir(tmp_path) / ".env").read_text()
+    assert BLOCS_READER not in shared
+    if blocs_check != "0":
+        assert "RUST_API_ROUTES='pca2,delphiTopicReport'\nPOLIS_API_DELPHI_BLOCS_READS=0" in shared
+    if report_check != "0":
+        assert "RUST_API_ROUTES='pca2,delphiBlocs'\nPOLIS_API_DELPHI_TOPIC_REPORT_READS=0" in shared
+    assert "replica.invalid" not in proc.stdout + proc.stderr + str(log)
+
+
+@pytest.mark.parametrize("routes,reads", [("pca2", "1"), ("pca2,delphiBlocs", "0")])
+def test_mismatched_blocs_switch_withdraws_only_blocs(tmp_path, routes, reads):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes={"FAKE_BLOCS_READS": reads})
+    assert proc.returncode == 0, proc.stderr
+    assert "RUST_API_ROUTES='pca2'\nPOLIS_API_DELPHI_BLOCS_READS=0" in (_box_dir(tmp_path) / ".env").read_text()
+    assert "up -d --no-deps --no-build --force-recreate polis-api" in _compose(log)

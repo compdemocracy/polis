@@ -1251,16 +1251,9 @@ async fn startup() -> Result<Startup> {
         .as_deref()
         == Some("1")
     {
-        // The blocs reads the same env's results as the topic map's
-        // shadow side, on its own pool, and no identity.
-        let dsn = std::env::var("POLIS_API_DELPHI_BLOCS_DATABASE_URL")
-            .context("POLIS_API_DELPHI_BLOCS_DATABASE_URL is required for blocs reads")?;
-        state.delphi_blocs_env =
-            delphi_blocs::env_from_setting(std::env::var(delphi_blocs::ENV).ok().as_deref())?;
-        state.delphi_blocs_db = Some(db::Pool::new(
-            config::connector_for_dsn(&dsn, "polis-api-delphi-blocs/1")?,
-            delphi_blocs::pool_limits(),
-        ));
+        let (env, connector) = blocs_reader()?;
+        state.delphi_blocs_env = env;
+        state.delphi_blocs_db = Some(db::Pool::new(connector, delphi_blocs::pool_limits()));
     }
     if std::env::var("POLIS_API_COLLECTIVE_STATEMENT_READS")
         .ok()
@@ -2107,9 +2100,20 @@ fn topic_report_reader() -> Result<(String, polis_queue_adapter::jobs::transport
     Ok((env, connector))
 }
 
+fn blocs_reader() -> Result<(String, polis_queue_adapter::jobs::transport::Connector)> {
+    let dsn = std::env::var("POLIS_API_DELPHI_BLOCS_DATABASE_URL")
+        .context("POLIS_API_DELPHI_BLOCS_DATABASE_URL is required for blocs reads")?;
+    let env = delphi_blocs::env_from_setting(std::env::var(delphi_blocs::ENV).ok().as_deref())?;
+    let connector =
+        config::connector_for_dsn_with_password(&dsn, "polis-api-delphi-blocs/1", None)?;
+    Ok((env, connector))
+}
+
 fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("check-topic-report-reader") {
-        return topic_report_reader().map(|_| ());
+    match std::env::args().nth(1).as_deref() {
+        Some("check-topic-report-reader") => return topic_report_reader().map(|_| ()),
+        Some("check-blocs-reader") => return blocs_reader().map(|_| ()),
+        _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

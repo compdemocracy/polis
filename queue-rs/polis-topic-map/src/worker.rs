@@ -54,6 +54,7 @@ pub const REPORT_ONLY: &str = "POLIS_JOBS_DERIVED_REPORT_ONLY";
 const REPORT_OPERATIONS: &[&str] = &[
     crate::report_numbers::OPERATION,
     crate::report_text::OPERATION,
+    crate::blocs_storage::OPERATION,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

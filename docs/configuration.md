@@ -596,7 +596,7 @@ The way back: turn the switches off in the reverse order (admission, then the ba
 
 ### Topic reports
 
-Set `POLIS_JOBS_DERIVED_REPORT_ONLY=1` to confine a derived worker's claims and recovery to topic report numbers and text in its queue environment. Unset or `0` keeps the full derived class. Other values stop startup. A confined worker requires both operation-filtered queue functions from migration 000059. This setting does not admit jobs or enable text. For a managed deployment, set it in the fetched settings document. The hook applies it only to the derived worker and checks the running worker against the requested scope.
+With `POLIS_JOBS_DERIVED_REPORT_ONLY=1`, a derived worker claims and recovers only topic report numbers, topic report text and blocs preview numbers jobs in its queue environment. Unset or `0` keeps the full derived class. Other values stop startup. A confined worker requires both operation-filtered queue functions from migration 000059. This setting does not admit jobs or enable text. For a managed deployment, set it in the fetched settings document. The hook applies it only to the derived worker and checks the running worker against the requested scope.
 
 Report jobs use the existing `delphi-derived-worker`. Enable `POLIS_JOBS_DERIVED_WORKER=1` on one Delphi worker for the chosen `DELPHI_SHADOW_ENV`. Stop older map-only consumers of that derived queue before admitting a report. The worker processes one job at a time. The two admission switches start off and work requires an explicit command.
 
@@ -608,12 +608,13 @@ Report jobs use the existing `delphi-derived-worker`. Enable `POLIS_JOBS_DERIVED
 | `POLIS_TOPIC_REPORT_READ_DATABASE_URL` | Dedicated capture and visibility reader for the derived worker. Grant its login the `polis_topic_report_reader` role. |
 | `POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY` | Provider key for paid text processing on the derived worker. |
 | `POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` | Dedicated read-only login for published results and report identity reads on the main API. |
+| `POLIS_API_DELPHI_BLOCS_DATABASE_URL` | Dedicated read-only login for stored blocs previews on the main API. |
 
-Put these three credentials in the fetched deployment settings as unquoted, single-line `NAME=value` entries. On each deploy the hook rebuilds private files under `/opt/polis/service-settings` with directory mode `0700` and file mode `0600`. It also writes the shared `.env` with mode `0600`, removing the credentials and worker scope before running Compose or migrations. A replacement host uses the same settings document. If a separate `SERVER_ENV_FILE` exists, web services use a copy with the scoped settings removed. If it is missing, they use the sanitized deployment document.
+Put these four credentials in the fetched deployment settings as unquoted, single-line `NAME=value` entries. On each deploy the hook rebuilds private files under `/opt/polis/service-settings` with directory mode `0700` and file mode `0600`. It also writes the shared `.env` with mode `0600`, removing the credentials and worker scope before running Compose or migrations. A replacement host uses the same settings document. If a separate `SERVER_ENV_FILE` exists, web services use a copy with the scoped settings removed. If it is missing, they use the sanitized deployment document.
 
 Remove `POLIS_TOPIC_REPORT_API_ENV_FILE` and `POLIS_TOPIC_REPORT_WORKER_ENV_FILE` from managed deployment settings. A nonempty legacy selector disables report credentials for its service because a replacement host cannot recover an operator-installed file.
 
-Use different PostgreSQL logins for the two readers, each separate from the queue, web and participation logins. Put the explicit login in the URL authority, percent-encode reserved characters in the password and omit the `user` and `options` query parameters. The worker uses the queue’s TLS CA and host allowlist for both endpoints. The route uses the API’s TLS CA and host allowlist. Before web replacement the hook constructs the selected route’s connector. If the route and read switch disagree, the reader is unavailable, or its connector check fails, the hook switches off the report read and removes only `delphiTopicReport` from the effective route list. The report endpoint then follows the normal Node 404 path. Correct the source settings and redeploy to retry. Invalid report worker settings skip the optional worker.
+Use different PostgreSQL logins for all three readers, each separate from the queue, web and participation logins. Put the explicit login in the URL authority, percent-encode reserved characters in the password and omit the `user` and `options` query parameters. The worker uses the queue’s TLS CA and host allowlist for both endpoints. Both API readers use the API’s TLS CA and host allowlist and the password from their own URL. Before web replacement the hook constructs each selected reader’s connector. For topic reports, if the selector and read switch disagree, the reader is unavailable, or its connector check fails, the hook switches off the report read and removes only `delphiTopicReport` from the effective route list. The report endpoint then follows the normal Node 404 path. Correct the source settings and redeploy to retry. Invalid report worker settings skip the optional worker.
 
 From the deployed project directory, with root access to the generated environment files, run admissions with `docker compose -f docker-compose.yml -f docker-compose.images.yml --profile delphi-derived-worker exec -T delphi-derived-worker polis-topic-map` followed by the admission subcommand and its arguments. This uses the running service’s credentials and settings. Postgres holds the captured inputs, reservations and published results. A report read never admits another job. To withdraw, remove the report route and its paired read switch, turn off text and numbers admission and redeploy. Keep the derived worker enabled if other derived jobs still need it.
 
@@ -983,5 +984,10 @@ journal to force progress.
   blocs reader. It requires **`POLIS_API_DELPHI_BLOCS_DATABASE_URL`** for its own
   read-only two-connection pool and `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV`.
   The optional nginx selector is `delphiBlocs`. The `/blocs_preview/<report id>`
-  page uses the topic-report static build. Neither switch is enabled by this
-  configuration documentation.
+  page uses the topic-report static build. On a managed deploy the hook takes
+  the blocs login from the fetched settings and supplies it only to the main
+  API for this route. The login needs permission to execute
+  `pd_blocs_metadata(text, uuid)` in addition to reading published results.
+  If the selector and switch disagree, the login is missing or reused, or
+  the API cannot construct its connector, the hook disables blocs reads and
+  removes `delphiBlocs` for that deployment. Other routes keep their selectors.

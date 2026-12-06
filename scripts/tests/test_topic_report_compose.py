@@ -20,6 +20,8 @@ READER = "POLIS_TOPIC_REPORT_READ_DATABASE_URL"
 KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
 ROUTE_READER = "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"
 READS = "POLIS_API_DELPHI_TOPIC_REPORT_READS"
+BLOCS_READER = "POLIS_API_DELPHI_BLOCS_DATABASE_URL"
+BLOCS_READS = "POLIS_API_DELPHI_BLOCS_READS"
 
 
 class TopicReportCompose(unittest.TestCase):
@@ -54,8 +56,9 @@ class TopicReportCompose(unittest.TestCase):
         self.assertEqual([worker[k] for k in (NUMBERS, TEXT, CAP)], ["0", "0", "0"])
         self.assertEqual(worker[SCOPE], "0")
         self.assertFalse(services[API]["environment"].get(READS))
+        self.assertFalse(services[API]["environment"].get(BLOCS_READS))
         for service in services.values():
-            for setting in (READER, KEY, ROUTE_READER):
+            for setting in (READER, KEY, ROUTE_READER, BLOCS_READER):
                 self.assertFalse(service.get("environment", {}).get(setting))
 
     def prepare(self, document, worker=False):
@@ -98,25 +101,52 @@ class TopicReportCompose(unittest.TestCase):
                                target, str(self.project / "service-settings")],
                               input=json.dumps(model), capture_output=True, text=True)
 
-    def test_disabling_report_reaches_nginx_api_and_validation(self):
+    def test_disabling_one_route_reaches_nginx_api_and_validation(self):
+        for feature, switch, remaining, other_switch in (
+            ("report", READS, "nextComment,pca2,delphiBlocs", BLOCS_READS),
+            ("blocs", BLOCS_READS, "delphiTopicReport,nextComment,pca2", READS),
+        ):
+            for separate in (False, True):
+                with self.subTest(feature=feature, separate=separate):
+                    routes = "delphiTopicReport,nextComment,pca2,delphiBlocs"
+                    document = f"RUST_API_ROUTES={routes}\n{READS}=1\n{BLOCS_READS}=1\n"
+                    if separate:
+                        (self.project / "web-source.env").write_text(document)
+                        document += "SERVER_ENV_FILE=web-source.env\n"
+                    self.prepare(document)
+                    before = self.compose()["services"]
+                    self.assertEqual(before["nginx-proxy"]["environment"]["RUST_API_ROUTES"], routes)
+                    self.assertEqual(before[API]["environment"][switch], "1")
+                    result = subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
+                                             "disable", str(self.project / "service-settings"), feature],
+                                            input=routes, cwd=self.project, capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout.strip(), remaining)
+                    after = self.compose()["services"]
+                    self.assertEqual(after[API]["environment"][switch], "0")
+                    self.assertEqual(after[API]["environment"][other_switch], "1")
+                    for service in (API, "nginx-proxy"):
+                        self.assertEqual(after[service]["environment"]["RUST_API_ROUTES"], remaining)
+
+    def test_fresh_web_host_projects_blocs_reader_only_into_the_main_api(self):
+        document = (self.project / ".env").read_text()
+        login = "postgres://blocs:test-$literal@replica.invalid/db"
         for separate in (False, True):
             with self.subTest(separate=separate):
-                document = f"RUST_API_ROUTES=delphiTopicReport,nextComment,pca2\n{READS}=1\n"
+                settings = f"{BLOCS_READS}=1\nRUST_API_ROUTES=delphiBlocs\n"
                 if separate:
-                    (self.project / "web-source.env").write_text(f"{READS}=1\n")
-                    document += "SERVER_ENV_FILE=web-source.env\n"
+                    (self.project / "server.env").write_text(f"{BLOCS_READER}=stale\n" + settings)
+                    settings += "SERVER_ENV_FILE=server.env\n"
+                self.prepare(document + f"\n{BLOCS_READER}={login}\n" + settings)
+                model = self.compose()
+                result = self.projection(model, "blocs")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                projected = self.compose(result.stdout)["services"]
+                self.assertEqual({name: svc["environment"][BLOCS_READER].replace("$$", "$")
+                                  for name, svc in projected.items() if svc.get("environment", {}).get(BLOCS_READER)},
+                                 {API: login})
                 self.prepare(document)
-                before = self.compose()["services"]
-                routes = before["nginx-proxy"]["environment"]["RUST_API_ROUTES"]
-                self.assertEqual(before[API]["environment"][READS], "1")
-                result = subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
-                                         "disable", str(self.project / "service-settings")],
-                                        input=routes, cwd=self.project, capture_output=True, text=True, check=True)
-                self.assertEqual(result.stdout.strip(), "nextComment,pca2")
-                after = self.compose()["services"]
-                self.assertEqual(after[API]["environment"][READS], "0")
-                for service in (API, "nginx-proxy"):
-                    self.assertEqual(after[service]["environment"]["RUST_API_ROUTES"], "nextComment,pca2")
+                self.assertNotIn(BLOCS_READER, (self.project / "service-settings/polis-api.env").read_text())
+                self.assertNotEqual(self.projection(self.compose(), "blocs").returncode, 0)
 
     def test_selected_worker_and_api_get_their_own_credentials(self):
         reader = "postgres://capture@reader.invalid/example"
