@@ -297,6 +297,7 @@ fn recorded_votes_pin_node_differences_or_pre_mutation_handoff() {
     );
     app = App::new(&cfg, db::Pool::new(connector(), limits.clone()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         background: NotificationPool::new(db::Pool::writer(
             connector(),

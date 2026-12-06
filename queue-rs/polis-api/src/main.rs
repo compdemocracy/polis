@@ -89,6 +89,7 @@ mod post_comments;
 #[rustfmt::skip]
 #[path = "../../polis-contracts/src/post_comments.rs"]
 mod post_comments_contract;
+mod first_contact_claim;
 mod post_comments_decision;
 mod post_comments_text;
 mod post_treevite_waves;
@@ -2342,3 +2343,6 @@ mod startup_wiring_tests;
 
 #[cfg(all(test, feature = "db-tests"))]
 mod older_database_shape_tests;
+
+#[cfg(test)]
+mod writer_reply_bounds_tests;
