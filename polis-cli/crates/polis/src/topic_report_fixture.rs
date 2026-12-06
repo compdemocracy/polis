@@ -8,6 +8,7 @@ use polis_contracts::topic_report::{
     TopicInput, Votes,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 pub const READ_AT: u64 = 1_764_968_040_000;
 
@@ -188,7 +189,23 @@ pub fn report() -> Report {
 pub fn route_body() -> Value {
     let report = report();
     let sha = report.numbers_sha256().unwrap();
-    let mut value = serde_json::to_value(&report).unwrap();
+    body(&report, sha)
+}
+
+/// The route's answer when the comments `held` are held back now, made as
+/// the route makes it: the stored document without its texts (the route
+/// serves no text from a capture once any of its comments is held back), in
+/// the contract's reader form (`Report::for_reader`), named by the stored
+/// document's digest.
+pub fn served_body(held: &[i32]) -> Value {
+    let stored = report();
+    let held: BTreeSet<i32> = held.iter().copied().collect();
+    let reader = stored.without_texts().for_reader(&held);
+    body(&reader, stored.numbers_sha256().unwrap())
+}
+
+fn body(report: &Report, sha: String) -> Value {
+    let mut value = serde_json::to_value(report).unwrap();
     let object = value.as_object_mut().unwrap();
     object.insert("version".into(), Value::String(sha.clone()));
     object.insert(

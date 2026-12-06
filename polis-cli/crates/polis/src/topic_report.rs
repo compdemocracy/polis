@@ -8,15 +8,22 @@
 //! page uses for it. Two are counted from fields it carries, as the page
 //! counts them: a topic's `divided` (its comments on which one group clearly
 //! agrees and another clearly disagrees, from each group's `side`) and a
-//! comment's `stand`. Votes are the document's named counts (`agree`,
-//! `disagree`, `pass`); nothing here reads or turns a signed vote.
+//! comment's `stand`. A topic's `votes` is counted as the page counts it,
+//! from the voters of the comments it still shows. Votes are the document's
+//! named counts (`agree`, `disagree`, `pass`); nothing here reads or turns
+//! a signed vote.
+//!
+//! When any comment of the capture is held back now, the route serves no
+//! narrative or statement from it at all (it sends the document without its
+//! texts, in the reader form). A text the rule gives a topic is then
+//! `withheld`, never `chosen`: it may have been written.
 //!
 //! Sorting, keeping the first rows, choosing columns and choosing a level all
 //! happen here, after the read, on the one document: they ask the site for
 //! nothing more.
 use crate::{profiles, public_client, public_id, str_arg};
 use clap::ArgMatches;
-use polis_contracts::delphi_topic_report::{Freshness, NoReport, Version, PATH};
+use polis_contracts::delphi_topic_report::{Freshness, NoReport, Refused, Version, PATH};
 use polis_contracts::topic_report::{self as doc, Comment, Report, Side, Topic};
 use polis_contracts::{Error, Result};
 use serde_json::{json, Map, Value};
@@ -97,7 +104,30 @@ pub const SORTS: &[&str] = &[
     "included",
 ];
 
-const NOT_FOUND_MESSAGE: &str = "Could not find conversation for report_id";
+/// The contract's own message for an unknown report, so that a change of its
+/// wording cannot make every unknown report read as a site without the route.
+fn not_found_message() -> String {
+    Refused::UnknownReport(String::new()).body().message
+}
+
+fn newer() -> Error {
+    Error::new(
+        "topic_report_newer",
+        "The site sent a newer form of the topic report than this polis reads.",
+        "Run polis update, then read again. Nothing was written or generated.",
+        1,
+    )
+}
+
+/// A body the document's types refuse: a field they do not know means a newer
+/// document; anything else is not a topic report.
+fn refused(e: serde_json::Error) -> Error {
+    if e.to_string().contains("unknown field") {
+        newer()
+    } else {
+        invalid()
+    }
+}
 
 fn invalid() -> Error {
     Error::new(
@@ -219,6 +249,11 @@ pub fn parse(mut value: Value) -> Result<Read> {
         }
         return Err(invalid());
     }
+    match value.get("schema").and_then(Value::as_str) {
+        Some(doc::SCHEMA) => {}
+        Some(other) if other.starts_with("polis-topic-report/") => return Err(newer()),
+        _ => return Err(invalid()),
+    }
     let object = value.as_object_mut().ok_or_else(invalid)?;
     let version = match object.remove("version") {
         None | Some(Value::Null) => None,
@@ -227,13 +262,13 @@ pub fn parse(mut value: Value) -> Result<Read> {
     };
     let versions = match object.remove("versions") {
         None | Some(Value::Null) => Vec::new(),
-        Some(list) => serde_json::from_value(list).map_err(|_| invalid())?,
+        Some(list) => serde_json::from_value(list).map_err(refused)?,
     };
     let freshness = match object.remove("freshness") {
         None | Some(Value::Null) => None,
-        Some(f) => Some(serde_json::from_value(f).map_err(|_| invalid())?),
+        Some(f) => Some(serde_json::from_value(f).map_err(refused)?),
     };
-    let report: Report = serde_json::from_value(value).map_err(|_| invalid())?;
+    let report: Report = serde_json::from_value(value).map_err(refused)?;
     if report.schema != doc::SCHEMA {
         return Err(invalid());
     }
@@ -266,15 +301,19 @@ pub fn stand(sides: &[Side]) -> &'static str {
     }
 }
 
-/// Whether a text is in the document (`written`), given to the topic by the
-/// rule and not written yet (`chosen`), or neither (`none`).
-fn text_state(written: bool, chosen: bool) -> &'static str {
+/// Whether a text is in the document (`written`); given to the topic by the
+/// rule but not served because a comment of the capture is held back now, so
+/// it may have been written (`withheld`); given by the rule and not written
+/// (`chosen`); or not given by the rule (`none`).
+fn text_state(written: bool, chosen: bool, withheld: bool) -> &'static str {
     if written {
         "written"
-    } else if chosen {
-        "chosen"
-    } else {
+    } else if !chosen {
         "none"
+    } else if withheld {
+        "withheld"
+    } else {
+        "chosen"
     }
 }
 
@@ -283,11 +322,15 @@ fn level_of(id: &str) -> Option<u32> {
 }
 
 /// A topic as the list shows it: its place among the topics that still have
-/// comments, in the report's order, and how many of its comments divide.
+/// comments, in the report's order, how many of its comments divide, its
+/// votes over the comments it still shows (as the page counts them), and
+/// whether the route withheld the report's texts.
 struct Row<'a> {
     place: usize,
     topic: &'a Topic,
     divided: usize,
+    votes: u64,
+    withheld: bool,
 }
 
 fn rows<'a>(report: &'a Report, by_id: &BTreeMap<i32, &'a Comment>) -> Vec<Row<'a>> {
@@ -307,6 +350,15 @@ fn rows<'a>(report: &'a Report, by_id: &BTreeMap<i32, &'a Comment>) -> Vec<Row<'
                 .filter_map(|id| by_id.get(id))
                 .filter(|c| stand(&c.sides) == "opposed")
                 .count(),
+            votes: topic
+                .comments
+                .iter()
+                .filter_map(|id| by_id.get(id))
+                .map(|c| c.votes.voters())
+                .sum(),
+            // The route sends no text from a capture once any of its comments
+            // is held back, and held_back counts exactly those comments.
+            withheld: report.held_back > 0,
         })
         .collect()
 }
@@ -319,15 +371,23 @@ fn topic_cell(row: &Row, column: &str) -> Value {
         "level" => json!(t.level),
         "name" => json!(t.name),
         "comments" => json!(t.comments.len()),
-        "votes" => json!(t.votes),
+        "votes" => json!(row.votes),
         "important" => json!(t.important),
         "importance" => json!(t.importance),
         "consensus" => json!(t.consensus),
         "consensus_either_way" => json!(t.consensus_either_way),
         "divided" => json!(row.divided),
         "included" => json!(t.included.len()),
-        "narrative" => json!(text_state(t.narrative.is_some(), t.chosen.narrative)),
-        "statement" => json!(text_state(t.statement.is_some(), t.chosen.statement)),
+        "narrative" => json!(text_state(
+            t.narrative.is_some(),
+            t.chosen.narrative,
+            row.withheld
+        )),
+        "statement" => json!(text_state(
+            t.statement.is_some(),
+            t.chosen.statement,
+            row.withheld
+        )),
         "also" => json!(t.also.iter().map(|a| a.id.as_str()).collect::<Vec<_>>()),
         "inside" => json!(t.inside),
         _ => Value::Null,
@@ -371,7 +431,7 @@ fn topic_key(row: &Row, sort: &str) -> Option<f64> {
         "consensus" => t.consensus,
         // The page's "Most divided": the share of the topic's comments.
         "divided" => Some(row.divided as f64 / t.comments.len() as f64),
-        "votes" => Some(t.votes as f64),
+        "votes" => Some(row.votes as f64),
         "comments" => Some(t.comments.len() as f64),
         "included" => Some(t.included.len() as f64),
         _ => None,
@@ -519,7 +579,7 @@ pub fn view(read: &Read, report_id: &str, options: &Options) -> Result<Value> {
 fn read_error(mut e: Error) -> Error {
     match e.upstream["status"].as_u64() {
         // The contract's own 404 names the report it could not find.
-        Some(404) if e.upstream["message"] == NOT_FOUND_MESSAGE => {
+        Some(404) if e.upstream["message"] == not_found_message() => {
             e.code = "report_not_found";
             e.message = "The site has no report with this ID.".into();
             e.action =
@@ -913,45 +973,216 @@ mod tests {
 
     #[test]
     fn texts_are_written_chosen_or_none() {
-        let read = read();
         let v = view(
-            &read,
+            &read(),
             "r0examplereportid0000",
             &options("place", None, Some("id,narrative,statement"), None, None),
         )
         .unwrap();
-        for (row, topic) in v["topics"]
+        let got: Vec<(&str, &str, &str)> = v["topics"]
             .as_array()
             .unwrap()
             .iter()
-            .zip(&read.report.topics)
-        {
-            let want = |written: bool, chosen: bool| {
-                if written {
-                    "written"
-                } else if chosen {
-                    "chosen"
-                } else {
-                    "none"
-                }
-            };
-            assert_eq!(
-                row["narrative"],
-                want(topic.narrative.is_some(), topic.chosen.narrative)
-            );
-            assert_eq!(
-                row["statement"],
-                want(topic.statement.is_some(), topic.chosen.statement)
-            );
-        }
-        let states: Vec<&str> = v["topics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["statement"].as_str().unwrap())
+            .map(|t| {
+                (
+                    t["id"].as_str().unwrap(),
+                    t["narrative"].as_str().unwrap(),
+                    t["statement"].as_str().unwrap(),
+                )
+            })
             .collect();
-        assert!(states.contains(&"written"));
-        assert!(states.contains(&"none"));
+        // Nothing is held back: Public spaces has both texts, two topics are
+        // given a narrative that is not written, and two are given none.
+        assert_eq!(
+            got,
+            vec![
+                ("0_1", "chosen", "none"),
+                ("1_0", "written", "written"),
+                ("0_3", "chosen", "none"),
+                ("0_0", "none", "none"),
+                ("0_2", "none", "none"),
+            ]
+        );
+    }
+
+    #[test]
+    fn texts_are_withheld_not_chosen_when_a_comment_is_held_back() {
+        let stored = read();
+        // The route's answer with comment 1 held back: the document without its
+        // texts, in the contract's reader form.
+        let served = parse(fixture::served_body(&[1])).unwrap();
+        assert_eq!(served.report.held_back, 1);
+        let v = view(
+            &served,
+            "r0examplereportid0000",
+            &options(
+                "place",
+                None,
+                Some("id,votes,narrative,statement"),
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+        let rows = v["topics"].as_array().unwrap();
+        let got: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|t| {
+                (
+                    t["id"].as_str().unwrap(),
+                    t["narrative"].as_str().unwrap(),
+                    t["statement"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        // Public spaces' texts were written and are not served now; a text
+        // the rule gives is withheld, never chosen; none stays none.
+        assert_eq!(
+            got,
+            vec![
+                ("0_1", "withheld", "none"),
+                ("1_0", "withheld", "withheld"),
+                ("0_3", "withheld", "none"),
+                ("0_0", "none", "none"),
+                ("0_2", "none", "none"),
+            ]
+        );
+        // A topic's votes are its shown comments' voters, as the page counts
+        // them; the stored total still counts the held-back comment.
+        for row in rows {
+            let topic = served
+                .report
+                .topics
+                .iter()
+                .find(|t| t.id == row["id"].as_str().unwrap())
+                .unwrap();
+            let shown: u64 = topic
+                .comments
+                .iter()
+                .map(|id| {
+                    served
+                        .report
+                        .comments
+                        .iter()
+                        .find(|c| c.id == *id)
+                        .unwrap()
+                        .votes
+                        .voters()
+                })
+                .sum();
+            assert_eq!(row["votes"], shown, "{row}");
+        }
+        let stored_votes = |r: &Read| {
+            r.report
+                .topics
+                .iter()
+                .find(|t| t.id == "0_1")
+                .unwrap()
+                .votes
+        };
+        assert_eq!(stored_votes(&served), stored_votes(&stored));
+        let roads = rows.iter().find(|t| t["id"] == "0_1").unwrap();
+        assert!(roads["votes"].as_u64().unwrap() < stored_votes(&stored));
+        // Sorting by votes sorts by the shown number.
+        let v = view(
+            &served,
+            "r0examplereportid0000",
+            &options("votes", Some(1), Some("id,votes"), None, None),
+        )
+        .unwrap();
+        assert_eq!(v["topics"][0]["id"], "1_0");
+        assert_eq!(v["topics"][0]["votes"], 77 - 16);
+        // The header says how many were held back.
+        let full = view(
+            &served,
+            "r0examplereportid0000",
+            &options("place", None, None, None, None),
+        )
+        .unwrap();
+        let out = text(&full);
+        assert!(
+            out.lines()
+                .nth(1)
+                .unwrap()
+                .ends_with("; 1 comments held back since the capture"),
+            "{out}"
+        );
+        assert!(!out.contains("chosen"), "{out}");
+    }
+
+    #[test]
+    fn ties_keep_the_reports_order() {
+        let read = read();
+        // 0_1 (a half) and 1_0 (a fifth) divide; the other three tie at none
+        // and keep the report's order, which is not their id order.
+        let v = view(
+            &read,
+            "r0examplereportid0000",
+            &options("divided", None, Some("id,divided"), None, None),
+        )
+        .unwrap();
+        assert_eq!(ids(&v), vec!["0_1", "1_0", "0_3", "0_0", "0_2"]);
+        // In one topic, comments 3 and 4 have 15 voters each and keep the
+        // topic's order.
+        let v = view(
+            &read,
+            "r0examplereportid0000",
+            &options("votes", None, Some("id,voters"), None, Some("1_0")),
+        )
+        .unwrap();
+        let got: Vec<(i64, u64)> = v["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_i64().unwrap(), c["voters"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(got, vec![(0, 18), (1, 16), (3, 15), (4, 15), (2, 13)]);
+    }
+
+    #[test]
+    fn the_first_line_reads_fresh_unknown_and_absent_freshness() {
+        use polis_contracts::delphi_topic_report::UnknownReason;
+        let mut read = read();
+        let first = |read: &Read| {
+            text(
+                &view(
+                    read,
+                    "r0examplereportid0000",
+                    &options("place", None, None, None, None),
+                )
+                .unwrap(),
+            )
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+        };
+        read.freshness = Some(Freshness::Fresh {
+            captured_at_ms: fixture::READ_AT,
+            checked_at_ms: fixture::READ_AT + 60_000,
+            new_votes: 0,
+            new_comments: 0,
+        });
+        let line = first(&read);
+        assert!(
+            line.ends_with(
+                "captured 2025-12-05T20:54:00Z; fresh at 2025-12-05T20:55:00Z: 0 new votes, 0 new comments since"
+            ),
+            "{line}"
+        );
+        read.freshness = Some(Freshness::Unknown {
+            captured_at_ms: fixture::READ_AT,
+            checked_at_ms: fixture::READ_AT + 60_000,
+            reason: UnknownReason::ObservationUnavailable,
+        });
+        let line = first(&read);
+        assert!(
+            line.ends_with("freshness unknown at 2025-12-05T20:55:00Z (observation_unavailable)"),
+            "{line}"
+        );
+        read.freshness = None;
+        let line = first(&read);
+        assert!(line.ends_with("; freshness not given"), "{line}");
     }
 
     #[test]
@@ -1070,12 +1301,27 @@ mod tests {
             parse(json!({"status":"success"})).unwrap_err().code,
             "invalid_response"
         );
+        // A newer document: another version of the schema, or a field this
+        // polis does not know, at the top or inside.
         let mut other = fixture::route_body();
         other["schema"] = json!("polis-topic-report/2");
-        assert_eq!(parse(other).unwrap_err().code, "invalid_response");
+        assert_eq!(parse(other).unwrap_err().code, "topic_report_newer");
         let mut extra = fixture::route_body();
         extra["unexpected"] = json!(1);
-        assert_eq!(parse(extra).unwrap_err().code, "invalid_response");
+        assert_eq!(parse(extra).unwrap_err().code, "topic_report_newer");
+        let mut inner = fixture::route_body();
+        inner["topics"][0]["unexpected"] = json!(1);
+        assert_eq!(parse(inner).unwrap_err().code, "topic_report_newer");
+        // Not a topic report at all.
+        let mut foreign = fixture::route_body();
+        foreign["schema"] = json!("something-else/1");
+        assert_eq!(parse(foreign).unwrap_err().code, "invalid_response");
+        let mut broken = fixture::route_body();
+        broken["topics"] = json!("x");
+        assert_eq!(parse(broken).unwrap_err().code, "invalid_response");
+        let e = newer();
+        assert_eq!(e.exit, 1);
+        assert!(e.action.contains("polis update"));
     }
 
     #[test]
@@ -1088,7 +1334,8 @@ mod tests {
             }
             read_error(e)
         };
-        let e = error(404, Some(NOT_FOUND_MESSAGE));
+        // The contract's own refusal of an unknown report, word for word.
+        let e = error(404, Some(&not_found_message()));
         assert_eq!((e.code, e.exit), ("report_not_found", 1));
         let e = error(404, None);
         assert_eq!((e.code, e.exit), ("capability_unavailable", 8));

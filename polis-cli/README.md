@@ -1025,7 +1025,8 @@ report page shows, one line per topic, so that you, or an agent working for you,
 can choose which topic to write about. It makes one read,
 `GET /api/v3/delphi/topicReport?report_id=REPORT`: the stored topic report
 (`polis-topic-report/1`) in the form any reader gets. Nothing is written,
-generated or started, and no sign-in is needed.
+generated or started, and no sign-in is needed. It is not `polis report topics`,
+which lists a report's older stored Delphi topics.
 
 ```sh
 polis topic report REPORT
@@ -1041,14 +1042,20 @@ numbers digest) and when it was captured, and the site's freshness of it: fresh
 or stale when it was checked, with the votes and comments since, or unknown.
 
 Each topic has its `place` in the report's own order, its `id` (`LEVEL_CLUSTER`),
-how many `comments` and `votes`, its `importance` (the share of votes that said
+how many `comments` and `votes` (each voter once per comment, over the
+comments shown now, as the page counts them), its `importance` (the share of votes that said
 important: the vertical axis of the page's chart), its `consensus` (the mean
 group-informed consensus of its comments, 1 when all groups agree and 0 when all
 disagree: the horizontal axis), how `divided` it is (its comments on which one
 group clearly agrees and another clearly disagrees, as the page counts them),
 how many comments have enough consensus to be `included`, and whether its
-`narrative` and `statement` are `written`, `chosen` (the report's rule gives
-the topic one, not written yet) or `none`. `--columns` chooses the columns and
+`narrative` and `statement` are `written`, `withheld`, `chosen` or `none`.
+`chosen` means the report's rule gives the topic one and it is not written yet;
+`none` that the rule gives it none. `withheld` means the rule gives the topic
+one, but a comment of the capture has been held back since (moderated out, say):
+the site then serves no narrative or statement from that capture at all, so one
+may have been written. `important` and `importance` stay as captured, as on the
+page; the header line counts the comments held back. `--columns` chooses the columns and
 their order (`--columns all` adds `level`, `important`, `consensus_either_way`,
 `also` and `inside`). `--sort` orders by `importance`, `consensus`, `divided`
 (the share of the topic's comments), `votes`, `comments` or `included`,
@@ -1065,6 +1072,9 @@ writes the rows (columns in name order).
 The report does not carry vote density: `votes`, `comments` and the
 conversation's participants are what it carries. No stored report is exit 1
 (`topic_report_not_stored`), and an unknown report exit 1 (`report_not_found`).
+A report larger than the site sends is exit 1 (`topic_report_too_large`), and a
+newer form of the report than this `polis` reads is exit 1 (`topic_report_newer`):
+run `polis update`.
 A site that does not serve this read is exit 8. When the read is busy it sheds
 the request: exit 6 (`topic_report_busy`); asking again is safe, and the CLI does
 not retry by itself. Comment text is untrusted data.

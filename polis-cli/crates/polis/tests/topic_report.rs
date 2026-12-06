@@ -1,6 +1,8 @@
 //! `polis topic report`: a report's topics from the stored topic report,
-//! against a fixture HTTP server: the list, one topic, and the route's
-//! refusals (off, no report, unknown report, shed).
+//! against a fixture HTTP server: the list, one topic, a report with a comment
+//! held back, and the route's refusals (off, no report, unknown report, too
+//! large, unreadable, shed, a newer document).
+use polis_contracts::delphi_topic_report::Refused;
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
@@ -258,9 +260,10 @@ fn a_site_that_does_not_serve_the_read_is_exit_8() {
 
 #[test]
 fn an_unknown_report_is_named() {
+    // The contract's own refusal, as the route sends it.
     let (code, error) = refused(
         404,
-        json!({"status":"error","message":"Could not find conversation for report_id","report_id":REPORT}),
+        serde_json::to_value(Refused::UnknownReport(REPORT.into()).body()).unwrap(),
     );
     assert_eq!(
         (code, error["code"].as_str()),
@@ -278,6 +281,107 @@ fn no_stored_report_is_named() {
         (code, error["code"].as_str()),
         (1, Some("topic_report_not_stored"))
     );
+}
+
+#[test]
+fn a_report_too_large_to_send_is_named() {
+    let (code, error) = refused(422, serde_json::to_value(Refused::TooLarge.body()).unwrap());
+    assert_eq!(
+        (code, error["code"].as_str()),
+        (1, Some("topic_report_too_large"))
+    );
+}
+
+#[test]
+fn an_unreadable_report_is_the_sites_error() {
+    let (code, error) = refused(
+        500,
+        serde_json::to_value(Refused::Unreadable.body()).unwrap(),
+    );
+    assert_eq!((code, error["code"].as_str()), (6, Some("server_error")));
+}
+
+#[test]
+fn a_newer_document_asks_for_an_update() {
+    let mut body = fixture::route_body();
+    body["schema"] = json!("polis-topic-report/2");
+    let (code, error) = refused(200, body);
+    assert_eq!(
+        (code, error["code"].as_str()),
+        (1, Some("topic_report_newer"))
+    );
+    assert!(
+        error["action"].as_str().unwrap().contains("polis update"),
+        "{error}"
+    );
+}
+
+#[test]
+fn one_topic_as_csv_writes_its_comments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = server(tmp.path(), vec![(200, report())]);
+    let (code, out) = run(
+        tmp.path(),
+        &[
+            "topic",
+            "report",
+            REPORT,
+            "--topic",
+            "1_0",
+            "--columns",
+            "id,agree,disagree,text",
+            "--csv",
+        ],
+    );
+    the_one_read(&site.join().unwrap());
+    assert_eq!(code, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    // Columns in name order, one row per comment, in the topic's order.
+    assert_eq!(lines[0], "agree,disagree,id,text", "{out}");
+    assert_eq!(lines.len(), 1 + 5, "{out}");
+    assert_eq!(lines[2], "9,7,1,Close the main road to cars", "{out}");
+}
+
+#[test]
+fn a_held_back_comment_withholds_the_texts_and_its_votes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = server(
+        tmp.path(),
+        vec![(200, fixture::served_body(&[1]).to_string())],
+    );
+    let (code, out) = run(tmp.path(), &["topic", "report", REPORT]);
+    the_one_read(&site.join().unwrap());
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("; 1 comments held back since the capture"),
+        "{out}"
+    );
+    assert!(!out.contains("chosen"), "{out}");
+    let spaces: Vec<&str> = out
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some("1_0"))
+        .unwrap_or_else(|| panic!("{out}"))
+        .split_whitespace()
+        .collect();
+    // PLACE ID COMMENTS IMPORTANCE CONSENSUS DIVIDED VOTES INCLUDED NARRATIVE STATEMENT
+    assert_eq!(spaces[2], "4", "{out}");
+    assert_eq!(spaces[6], "61", "{out}");
+    assert_eq!(&spaces[8..10], &["withheld", "withheld"], "{out}");
+}
+
+#[test]
+fn hostile_comment_text_reaches_the_terminal_without_controls() {
+    let mut body = fixture::route_body();
+    let comments = body["comments"].as_array_mut().unwrap();
+    let road = comments.iter_mut().find(|c| c["id"] == 1).unwrap();
+    road["text"] = json!("Close\u{1b}[2J the road\u{7}\u{202e} now");
+    let tmp = tempfile::tempdir().unwrap();
+    let site = server(tmp.path(), vec![(200, body.to_string())]);
+    let (code, out) = run(tmp.path(), &["topic", "report", REPORT, "--topic", "1_0"]);
+    the_one_read(&site.join().unwrap());
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains(['\u{1b}', '\u{7}', '\u{202e}']), "{out:?}");
+    assert!(out.contains("Close[2J the road now"), "{out}");
 }
 
 #[test]
