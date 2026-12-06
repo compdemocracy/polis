@@ -26,6 +26,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const READER: &str = "math_capture_reader";
@@ -238,7 +239,12 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
     };
     let mut reader = db.reader();
     let mut seen = BTreeSet::new();
-    for _ in 0..400 {
+    // 400 reads, and on until the row was seen to move, however slowly its
+    // writer gets through its commits.
+    let until = Instant::now() + Duration::from_secs(120);
+    let mut reads = 0;
+    while reads < 400 || (seen.len() <= 10 && Instant::now() < until) {
+        reads += 1;
         let c = read_capture(&mut reader, ZID, ENV, &CaptureLimits::default()).unwrap();
         let k = c.math_tick();
         assert_eq!(
@@ -271,7 +277,11 @@ fn capture_reads_tick_t_and_fields_in_one_statement() {
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     // The writer moved the row while the reads ran.
-    assert!(seen.len() > 10, "only {} ticks seen", seen.len());
+    assert!(
+        seen.len() > 10,
+        "only {} ticks seen in {reads} reads",
+        seen.len()
+    );
 
     // The projection limit is checked in the statement: past it only the
     // length is read.

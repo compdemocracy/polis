@@ -25,6 +25,7 @@ import {
 } from "../server-helpers";
 import Config from "../config";
 import { mayStartDelphiWork } from "./delphi/generationOwner";
+import { isDelphiEntitled } from "./delphi/entitlement";
 import { SendMessageCommand } from "@aws-sdk/client-sqs";
 import { sqsClient } from "../utils/sqs";
 import {
@@ -433,26 +434,24 @@ async function handle_POST_votes_bulk(
   req: RequestWithP,
   res: Response & { json: (data: any) => void }
 ): Promise<void> {
-  // Express 3.21.2 invokes a route callback and moves on
-  // (express/lib/router/index.js:164): it neither awaits the returned promise
-  // nor attaches a catch. Throwing here — outside the try below — produced no
-  // response at all, so the request hung until the client gave up and the
-  // rejection surfaced as an unhandled rejection on the process. Answer.
-  if (!req.p.delphiEnabled) {
-    failJson(res, 403, "polis_err_votes_bulk_delphi_disabled");
-    return;
-  }
   const { zid, uid } = req.p;
 
-  // The claim says the account may use Delphi, not on whose conversation. A
-  // caller with it must also own the conversation it names (the zid every
+  // The permission says the account may use Delphi, not on whose conversation.
+  // An entitled caller must also own the conversation it names (the zid every
   // read, upload, job row and queued message below uses) or be a site
   // administrator: the rule the Delphi generation routes apply, by the same
   // function (one owner read by primary key, on the ordinary pool). Anyone
   // else is refused here, before the CSV is read and before anything is read
   // or written for the conversation. A failed read answers as the route
-  // always has, inside a try for the reason above.
+  // always has. Both checks stay inside the try: Express 3 does not catch a
+  // rejected route promise. The permission uses the configured source, with
+  // no database read in the default claim mode. Neither read uses a
+  // participation connection; this import is outside participation scope.
   try {
+    if (!(await isDelphiEntitled(req.p))) {
+      failJson(res, 403, "polis_err_votes_bulk_delphi_disabled");
+      return;
+    }
     if (!(await mayStartDelphiWork(zid, uid))) {
       failJson(res, 403, "polis_err_votes_bulk_not_conversation_owner");
       return;

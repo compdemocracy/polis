@@ -50,7 +50,8 @@ struct Fixture {
     name: String,
     login: String,
     dir: PathBuf,
-    /// Every conversation code this fixture created (`c<zid>`).
+    /// Every conversation code this fixture created (`z<zid>`: a letter no
+    /// digest or id has, so that no part of one is ever a code).
     codes: std::cell::RefCell<Vec<String>>,
     /// Every line a scheduler process this fixture started wrote, on
     /// standard output and standard error (`scheduler_output`).
@@ -175,10 +176,10 @@ impl Fixture {
         .unwrap();
         c.execute(
             "INSERT INTO zinvites(zid,zinvite) VALUES($1,$2)",
-            &[&zid, &format!("c{zid}")],
+            &[&zid, &format!("z{zid}")],
         )
         .unwrap();
-        self.codes.borrow_mut().push(format!("c{zid}"));
+        self.codes.borrow_mut().push(format!("z{zid}"));
         let pid: i32 = c
             .query_one(
                 "INSERT INTO participants(zid,uid) VALUES($1,$2) RETURNING pid",
@@ -738,8 +739,8 @@ fn a_conversation_on_both_lists_runs_under_all_three_rules_each_its_own_job() {
     }
     let mut c = f.superuser();
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_ALL_COMMENTS", "c321 c322"),
-        ("DELPHI_SHADOW_ALL_BUT_MODERATED_OUT", "c321"),
+        ("DELPHI_SHADOW_ALL_COMMENTS", "z321 z322"),
+        ("DELPHI_SHADOW_ALL_BUT_MODERATED_OUT", "z321"),
         ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", "0"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -884,7 +885,7 @@ fn a_code_taken_off_and_put_back_runs_only_when_its_selection_changed() {
             } else {
                 "DELPHI_SHADOW_ALL_BUT_MODERATED_OUT"
             };
-            let listed = f.config(&[(key, "c331"), ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", rerun)]);
+            let listed = f.config(&[(key, "z331"), ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", rerun)]);
             let off = f.config(&[("DELPHI_SHADOW_RERUN_AFTER_SECONDS", rerun)]);
             // Past the rerun window, at the default: the runs made so far are
             // set two days back, as if two days had passed (the run records,
@@ -1009,7 +1010,7 @@ fn a_rule_run_already_in_the_queue_is_taken_up_not_run_twice() {
     let f = Fixture::new();
     three_states(&f, 341);
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_ALL_COMMENTS", "c341"),
+        ("DELPHI_SHADOW_ALL_COMMENTS", "z341"),
         ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", "0"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -1054,7 +1055,7 @@ fn a_stale_code_queues_nothing_and_aliases_are_one_job_per_list() {
         f.codes.borrow_mut().push(code.into());
     }
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_ALL_COMMENTS", "moved351 alias351 c351"),
+        ("DELPHI_SHADOW_ALL_COMMENTS", "moved351 alias351 z351"),
         ("DELPHI_SHADOW_ALL_BUT_MODERATED_OUT", "later351"),
         ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", "0"),
     ]);
@@ -1084,7 +1085,7 @@ fn a_stale_code_queues_nothing_and_aliases_are_one_job_per_list() {
     // the codes: 351 is nominated, refused at its census, and nothing is
     // queued under the rule for it.
     c.batch_execute(
-        "DELETE FROM zinvites WHERE zinvite IN ('alias351', 'c351');
+        "DELETE FROM zinvites WHERE zinvite IN ('alias351', 'z351');
          UPDATE zinvites SET zid = 352 WHERE zinvite = 'moved351';
          UPDATE comments SET txt = txt || ' (edited)', modified = now_as_millis() WHERE zid = 351 AND tid = 20;",
     )
@@ -1406,7 +1407,7 @@ fn with_every_naming_setting_absent_the_plan_and_its_lines_are_as_before() {
         three_states(&f, 372);
         let mut extra = vec![
             ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", "0"),
-            ("DELPHI_SHADOW_BENCHMARK", "c372"),
+            ("DELPHI_SHADOW_BENCHMARK", "z372"),
         ];
         extra.extend_from_slice(settings);
         let cfg = f.config(&extra);
@@ -1452,7 +1453,7 @@ fn a_listed_conversation_is_named_once_and_only_under_a_daily_limit() {
     let f = Fixture::new();
     f.conversation(381, 3); // under the floor: no keyword run is admitted
     let (source, _) = keyword_source(&f, 381, "digest381");
-    let list = [("DELPHI_SHADOW_BENCHMARK", "c381"), (NAMED, "c381")];
+    let list = [("DELPHI_SHADOW_BENCHMARK", "z381"), (NAMED, "z381")];
     let cfg = f.config(&list);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
@@ -1530,8 +1531,8 @@ fn the_daily_limit_admits_up_to_exactly_its_amount_and_not_past_it() {
             (1, 0),
         );
         let cfg = f.config(&[
-            ("DELPHI_SHADOW_BENCHMARK", "c391"),
-            (NAMED, "c391"),
+            ("DELPHI_SHADOW_BENCHMARK", "z391"),
+            (NAMED, "z391"),
             (DAILY, "5"),
             (RUN_CAP, "0.5"),
         ]);
@@ -1573,8 +1574,8 @@ fn a_restart_mid_day_reaches_the_same_tally_from_what_is_stored() {
     keyword_source(&f, 401, "digest401");
     keyword_source(&f, 402, "digest402");
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c401 c402"),
-        (NAMED, "c401 c402"),
+        ("DELPHI_SHADOW_BENCHMARK", "z401 z402"),
+        (NAMED, "z401 z402"),
         // The least that admits a 0.50 run: room for its three attempts.
         (DAILY, "1.5"),
     ]);
@@ -1620,8 +1621,8 @@ fn a_named_run_sends_at_most_its_three_attempts_and_the_day_stays_within_its_lim
     keyword_source(&f, 421, "digest421");
     keyword_source(&f, 422, "digest422");
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c421 c422"),
-        (NAMED, "c421 c422"),
+        ("DELPHI_SHADOW_BENCHMARK", "z421 z422"),
+        (NAMED, "z421 z422"),
         (DAILY, "1.5"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -1704,8 +1705,8 @@ fn a_named_run_that_fell_back_is_asked_again_on_a_later_day_only() {
     named_outcome(&f, 442, &s442, "digest442", "keywords", false);
     named_outcome(&f, 443, &s443, "digest443", "claude-sonnet-5-5", true);
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c441 c442 c443"),
-        (NAMED, "c443 c442 c441"),
+        ("DELPHI_SHADOW_BENCHMARK", "z441 z442 z443"),
+        (NAMED, "z443 z442 z441"),
         (DAILY, "5"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -1757,8 +1758,8 @@ fn a_fallback_today_holds_a_newer_keyword_run_of_the_same_comments() {
     named_outcome(&f, 451, &first, "digest451", "keywords", false);
     let (_rerun, _) = keyword_source(&f, 451, "digest451");
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c451"),
-        (NAMED, "c451"),
+        ("DELPHI_SHADOW_BENCHMARK", "z451"),
+        (NAMED, "z451"),
         (DAILY, "5"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -1790,8 +1791,8 @@ fn a_conversation_already_named_for_the_same_comments_is_passed_over() {
     );
     let (rerun, _) = keyword_source(&f, 411, "digest411");
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c411"),
-        (NAMED, "c411"),
+        ("DELPHI_SHADOW_BENCHMARK", "z411"),
+        (NAMED, "z411"),
         (DAILY, "5"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -1883,9 +1884,9 @@ fn identical_comment_sets_under_two_rules_are_named_once_and_differing_ones_each
     stored_names_of(&f, 432, &shown432, &shown432_config);
     let (every432, _) = rule_keyword_source(&f, 432, plan::ALL_COMMENTS, &"b".repeat(64), 3);
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c431 c432"),
-        (NAMED, "c431 c432"),
-        ("DELPHI_SHADOW_ALL_COMMENTS", "c431 c432"),
+        ("DELPHI_SHADOW_BENCHMARK", "z431 z432"),
+        (NAMED, "z431 z432"),
+        ("DELPHI_SHADOW_ALL_COMMENTS", "z431 z432"),
         (DAILY, "5"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -1929,8 +1930,8 @@ fn a_named_run_in_flight_is_taken_up_not_doubled() {
     keyword_source(&f, 421, "digest421");
     keyword_source(&f, 422, "digest422");
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c421 c422"),
-        (NAMED, "c421 c422"),
+        ("DELPHI_SHADOW_BENCHMARK", "z421 z422"),
+        (NAMED, "z421 z422"),
         (DAILY, "5"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -2004,7 +2005,7 @@ fn the_benchmark_set_then_the_featured_set_then_the_current_set_whatever_their_a
     f.quiet(307, 3, 900); // featured but below the comment floor
     f.open_data(307);
     let cfg = f.config(&[
-        ("DELPHI_SHADOW_BENCHMARK", "c303,c999unknown,c302,c303"),
+        ("DELPHI_SHADOW_BENCHMARK", "z303,c999unknown,z302,z303"),
         ("DELPHI_SHADOW_RERUN_AFTER_SECONDS", "0"),
     ]);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -2177,7 +2178,7 @@ fn the_schedulers_sessions_never_make_a_vote_a_comment_or_the_next_comment_wait(
     f.conversation(201, 30);
     // A benchmark and open data, so every cycle's roster reads find it.
     f.open_data(201);
-    let cfg = f.config(&[("DELPHI_SHADOW_BENCHMARK", "c201")]);
+    let cfg = f.config(&[("DELPHI_SHADOW_BENCHMARK", "z201")]);
     let mut part = f.superuser();
 
     // 1. The read session, held open across the participation statements: its
@@ -2185,7 +2186,7 @@ fn the_schedulers_sessions_never_make_a_vote_a_comment_or_the_next_comment_wait(
     let mut read = Client::connect(&cfg.read_dsn, NoTls).unwrap();
     let slow_read = db::read_only(&mut read, 30_000, |tx| {
         db::live(tx, 0)?;
-        assert_eq!(db::benchmark(tx, &["c201".to_owned()])?.len(), 1);
+        assert_eq!(db::benchmark(tx, &["z201".to_owned()])?.len(), 1);
         assert_eq!(db::featured(tx)?.len(), 1);
         db::comment_set(tx, 201)?;
         db::math_lag(tx, "python")?;
@@ -2778,7 +2779,7 @@ fn the_live_reserve_stops_the_benchmark_and_featured_sets_while_current_runs_go_
     // A shadow run already stored, about 20 MB (more than 8 MiB).
     let mut c = f.superuser();
     stored_run(&mut c, "shadow-twin-1", 804, 1000, 6000);
-    let sources = [("DELPHI_SHADOW_BENCHMARK", "c801")];
+    let sources = [("DELPHI_SHADOW_BENCHMARK", "z801")];
     // With the budget less the reserve (4 MiB) already passed, the benchmark
     // and featured sets wait and the current set runs, smallest first,
     // against the whole budget (1 GiB).
@@ -2896,7 +2897,7 @@ fn graph_snapshot_keeps_moderation_and_active_status_and_refuses_oversize() {
     }
     let snapshot = graph::snapshot(&db, 901).unwrap();
     assert_eq!(snapshot.ids, vec![0, 2, 3, 4, 5]);
-    let list = graph::listed(&db, &["c901".into()]).unwrap();
+    let list = graph::listed(&db, &["z901".into()]).unwrap();
     assert_eq!(list[0].comments, snapshot.ids.len() as i64);
     assert_eq!(graph::snapshot(&db, 902).unwrap().ids.len(), 2000);
     c.execute(
@@ -2905,14 +2906,14 @@ fn graph_snapshot_keeps_moderation_and_active_status_and_refuses_oversize() {
     )
     .unwrap();
     assert!(graph::snapshot(&db, 901).is_err());
-    assert_eq!(graph::listed(&db, &["c901".into()]).unwrap()[0].comments, 5);
+    assert_eq!(graph::listed(&db, &["z901".into()]).unwrap()[0].comments, 5);
 }
 
 #[test]
 fn graph_recovery_cancels_overdue_nodes_without_rewriting_terminal_results() {
     use polis_queue_adapter::shadow::graph;
     let f = Fixture::new();
-    let mut cfg = f.config(&[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c911,c912")]);
+    let mut cfg = f.config(&[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z911,z912")]);
     cfg.job_deadline = Duration::ZERO;
     let env = cfg.graph.as_ref().unwrap().env.clone();
     for zid in [911, 912] {
@@ -3042,8 +3043,8 @@ fn graph_refusals_and_errors_allow_benchmark_admission_and_are_remembered() {
     let cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c921"),
-            ("DELPHI_SHADOW_BENCHMARK", "c922,c923"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z921"),
+            ("DELPHI_SHADOW_BENCHMARK", "z922,z923"),
         ],
     );
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -3064,8 +3065,8 @@ fn graph_refusals_and_errors_allow_benchmark_admission_and_are_remembered() {
     let cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c924"),
-            ("DELPHI_SHADOW_BENCHMARK", "c925"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z924"),
+            ("DELPHI_SHADOW_BENCHMARK", "z925"),
         ],
     );
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -3078,8 +3079,8 @@ fn graph_refusals_and_errors_allow_benchmark_admission_and_are_remembered() {
     let mut cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c924"),
-            ("DELPHI_SHADOW_BENCHMARK", "c926,c927"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z924"),
+            ("DELPHI_SHADOW_BENCHMARK", "z926,z927"),
         ],
     );
     cfg.roster_retry = Duration::ZERO;
@@ -3120,8 +3121,8 @@ fn graph_snapshot_and_serialized_bounds_are_conversation_refusals() {
         let cfg = graph_config(
             &f,
             &[
-                ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c931"),
-                ("DELPHI_SHADOW_BENCHMARK", "c932"),
+                ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z931"),
+                ("DELPHI_SHADOW_BENCHMARK", "z932"),
             ],
         );
         if count == 1000 {
@@ -3180,7 +3181,7 @@ fn graph_scheduler_admits_publishes_and_accepts_only_its_lost_reply() {
         let f = Fixture::new();
         f.quiet(941, 25, 1);
         graph_catalog(&f);
-        let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c941")]);
+        let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z941")]);
         let mut s = Scheduler::new(&cfg).unwrap();
         s.cycle().unwrap();
         let flight = s.state.graph_flight.clone().unwrap();
@@ -3242,8 +3243,8 @@ fn graph_publish_exception_counts_failure_once_and_allows_the_next_benchmark() {
     let cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c951"),
-            ("DELPHI_SHADOW_BENCHMARK", "c952"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z951"),
+            ("DELPHI_SHADOW_BENCHMARK", "z952"),
         ],
     );
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -3289,8 +3290,8 @@ fn graph_provenance_is_cached_until_source_metadata_changes() {
     let mut cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c961"),
-            ("DELPHI_SHADOW_BENCHMARK", "c962,c963"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z961"),
+            ("DELPHI_SHADOW_BENCHMARK", "z962,z963"),
         ],
     );
     cfg.roster_retry = Duration::ZERO;
@@ -3333,7 +3334,7 @@ fn typed_admission_resolves_external_producers_with_executor_privileges() {
     use polis_queue_adapter::{job_graph_contract::Image, jobs::admission};
     let f = Fixture::new();
     f.quiet(961, 25, 1);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c961")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z961")]);
     let mut scheduler = Scheduler::new(&cfg).unwrap();
     scheduler.cycle().unwrap();
     let flight = scheduler.state.graph_flight.clone().unwrap();
@@ -3413,8 +3414,8 @@ fn lost_graph_attempt_does_not_hold_other_conversations_after_restart_and_list_c
     let mut cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c971"),
-            ("DELPHI_SHADOW_BENCHMARK", "c971,c972"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z971"),
+            ("DELPHI_SHADOW_BENCHMARK", "z971,z972"),
         ],
     );
     let mut scheduler = Scheduler::new(&cfg).unwrap();
@@ -3460,8 +3461,8 @@ fn committed_graph_admission_with_unread_reply_is_recovered_before_full_pipeline
     let cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c981"),
-            ("DELPHI_SHADOW_BENCHMARK", "c981"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z981"),
+            ("DELPHI_SHADOW_BENCHMARK", "z981"),
         ],
     );
     let mut scheduler = Scheduler::new(&cfg).unwrap();
@@ -3490,7 +3491,7 @@ fn transient_publish_before_commit_retries_and_keeps_one_generation() {
     let f = Fixture::new();
     f.quiet(991, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c991")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z991")]);
     let mut scheduler = Scheduler::new(&cfg).unwrap();
     scheduler.cycle().unwrap();
     let flight = scheduler.state.graph_flight.clone().unwrap();
@@ -3568,8 +3569,8 @@ fn an_unclaimed_graph_is_let_go_after_a_short_deadline_and_the_full_pipeline_goe
     let cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1011"),
-            ("DELPHI_SHADOW_BENCHMARK", "c1012"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1011"),
+            ("DELPHI_SHADOW_BENCHMARK", "z1012"),
         ],
     );
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -3621,7 +3622,7 @@ fn a_claimed_graph_is_not_let_go_at_the_short_deadline() {
     let f = Fixture::new();
     f.quiet(1016, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1016")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1016")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -3647,7 +3648,7 @@ fn a_graph_whose_claimed_node_was_put_back_in_the_queue_is_not_let_go() {
     let f = Fixture::new();
     f.quiet(1017, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1017")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1017")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -3693,7 +3694,7 @@ fn a_graph_with_a_node_out_of_the_queue_is_not_let_go_whatever_the_attempts_tabl
     let f = Fixture::new();
     f.quiet(1018, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1018")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1018")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -3790,8 +3791,8 @@ fn a_let_go_graph_is_admitted_again_as_a_new_graph_after_its_hold_across_a_resta
     f.quiet(1051, 25, 1);
     f.quiet(1052, 25, 1);
     graph_catalog(&f);
-    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1051");
-    let cfg = graph_config(&f, &[list, ("DELPHI_SHADOW_BENCHMARK", "c1052")]);
+    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1051");
+    let cfg = graph_config(&f, &[list, ("DELPHI_SHADOW_BENCHMARK", "z1052")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let first = let_go_unclaimed(&f, &mut s);
@@ -3861,7 +3862,7 @@ fn a_let_go_graph_returns_at_the_next_build_its_hold_doubles_and_its_publication
     let f = Fixture::new();
     f.quiet(1061, 25, 1);
     graph_catalog(&f);
-    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1061");
+    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1061");
     let build = |code: &str| graph_config(&f, &[list, ("DELPHI_SHADOW_CODE_VERSION", code)]);
     let cfg = build(CODE);
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -3944,7 +3945,7 @@ fn a_graph_found_cancelled_with_no_claim_or_past_its_deadline_with_none_is_let_g
         let f = Fixture::new();
         f.quiet(1071, 25, 1);
         graph_catalog(&f);
-        let mut cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1071")]);
+        let mut cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1071")]);
         if how == "overdue" {
             cfg.job_deadline = Duration::from_secs(60);
         }
@@ -4003,7 +4004,7 @@ fn a_claim_racing_the_let_go_does_not_make_it_permanent() {
     let f = Fixture::new();
     f.quiet(1076, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1076")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1076")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -4053,7 +4054,7 @@ fn a_let_go_says_so_with_its_count_and_its_hold_once() {
     let f = Fixture::new();
     f.quiet(1081, 25, 1);
     graph_catalog(&f);
-    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1081");
+    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1081");
     let cfg = graph_config(&f, &[list]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
@@ -4146,7 +4147,7 @@ fn a_transient_publication_failure_keeps_the_flight_and_is_retried_on_later_poll
     let f = Fixture::new();
     f.quiet(1021, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1021")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1021")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -4184,8 +4185,8 @@ fn a_publication_that_keeps_failing_is_counted_once_and_its_snapshot_is_not_reme
     f.quiet(1031, 25, 1);
     f.quiet(1032, 25, 1);
     graph_catalog(&f);
-    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1031");
-    let benchmark = ("DELPHI_SHADOW_BENCHMARK", "c1032");
+    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1031");
+    let benchmark = ("DELPHI_SHADOW_BENCHMARK", "z1032");
     let cfg = graph_config(&f, &[list, benchmark]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
@@ -4355,7 +4356,7 @@ fn a_held_graph_admission_says_so_once_with_its_reason() {
     f.quiet(1041, 25, 1);
     f.quiet(1042, 25, 1);
     graph_catalog(&f);
-    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1041,c1042");
+    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1041,z1042");
     let mut cfg = graph_config(&f, &[list]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
@@ -4657,7 +4658,7 @@ fn a_let_go_whose_cancel_raced_a_claim_then_a_lost_state_file_is_one_error_line_
     f.quiet(1101, 25, 1);
     f.quiet(1102, 25, 1);
     graph_catalog(&f);
-    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1101,c1102");
+    let list = ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1101,z1102");
     let cfg = graph_config(&f, &[list]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
@@ -4761,7 +4762,7 @@ fn a_let_go_chain_is_learned_from_the_database_when_the_state_file_is_lost() {
     f.quiet(1111, 25, 1);
     f.quiet(1112, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1111,c1112")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1111,z1112")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     // The first conversation is let go once, then claimed and published.
     s.cycle().unwrap();
@@ -4846,7 +4847,7 @@ fn a_claim_on_record_ends_the_run_of_let_gos_the_database_counts_after_a_lost_st
     f.quiet(1221, 25, 1);
     f.quiet(1222, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1221,c1222")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1221,z1222")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let claimed = s.state.graph_flight.clone().unwrap();
@@ -4901,7 +4902,7 @@ fn a_let_go_dropped_from_the_bounded_record_is_learned_from_the_database() {
     let f = Fixture::new();
     f.quiet(1121, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1121")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1121")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let first = let_go_unclaimed(&f, &mut s);
@@ -4956,7 +4957,7 @@ fn a_snapshot_let_go_that_changes_is_let_go_again_and_comes_back_is_a_new_graph_
     let f = Fixture::new();
     f.quiet(1131, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1131")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1131")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let first = let_go_unclaimed(&f, &mut s);
@@ -5005,7 +5006,7 @@ fn a_claim_that_beats_the_cancel_of_the_let_go_graph_resets_the_count_and_holds_
     let f = Fixture::new();
     f.quiet(1141, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1141")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1141")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -5060,7 +5061,7 @@ fn a_let_go_whose_claim_beat_its_cancel_and_whose_node_then_died_is_an_ordinary_
     f.quiet(1191, 25, 1);
     f.quiet(1192, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1191,c1192")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1191,z1192")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let g0 = let_go_unclaimed(&f, &mut s);
@@ -5123,7 +5124,7 @@ fn a_let_go_whose_claim_beat_its_cancel_and_whose_node_then_succeeded_is_admitte
     let f = Fixture::new();
     f.quiet(1231, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1231")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1231")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let g0 = let_go_unclaimed(&f, &mut s);
@@ -5179,7 +5180,7 @@ fn a_returning_snapshot_names_only_its_own_let_go_graph_in_its_key() {
     let f = Fixture::new();
     f.quiet(1151, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1151")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1151")]);
     let two = "generated comment 0 of conversation 1151, two";
     let three = "generated comment 0 of conversation 1151, three";
     let mut s = Scheduler::new(&cfg).unwrap();
@@ -5231,7 +5232,7 @@ fn a_graph_cancelled_after_a_claim_while_watched_is_counted_failed_and_not_let_g
     let f = Fixture::new();
     f.quiet(1161, 25, 1);
     graph_catalog(&f);
-    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1161")]);
+    let cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1161")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let flight = s.state.graph_flight.clone().unwrap();
@@ -5264,10 +5265,10 @@ fn a_person_cancelling_a_running_graph_then_a_lost_state_file_holds_up_no_other_
     f.quiet(1201, 25, 1);
     f.quiet(1202, 25, 1);
     graph_catalog(&f);
-    let before = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1200,c1201")]);
+    let before = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1200,z1201")]);
     let cfg = graph_config(
         &f,
-        &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1200,c1201,c1202")],
+        &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1200,z1201,z1202")],
     );
     assert_eq!(before.state_path, cfg.state_path);
     let mut s = Scheduler::new(&before).unwrap();
@@ -5319,7 +5320,7 @@ fn a_graph_cancelled_after_a_claim_is_said_once_though_an_older_snapshot_of_it_r
     let f = Fixture::new();
     f.quiet(1211, 25, 1);
     graph_catalog(&f);
-    let mut cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1211")]);
+    let mut cfg = graph_config(&f, &[("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1211")]);
     let mut s = Scheduler::new(&cfg).unwrap();
     s.cycle().unwrap();
     let older = s.state.graph_flight.clone().unwrap();
@@ -5364,8 +5365,8 @@ fn an_admission_error_after_the_admission_committed_admits_no_full_pipeline_run_
     let cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1171"),
-            ("DELPHI_SHADOW_BENCHMARK", "c1172"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1171"),
+            ("DELPHI_SHADOW_BENCHMARK", "z1172"),
         ],
     );
     f.superuser().batch_execute("CREATE SEQUENCE view_calls; ALTER FUNCTION pd_graph_view(text,uuid) RENAME TO view_before_failure;
@@ -5411,8 +5412,8 @@ fn a_restart_from_a_state_file_with_only_the_recovery_env_and_the_list_empty_fin
     let mut cfg = graph_config(
         &f,
         &[
-            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "c1181"),
-            ("DELPHI_SHADOW_BENCHMARK", "c1181,c1182"),
+            ("DELPHI_SHADOW_GRAPH_CONVERSATIONS", "z1181"),
+            ("DELPHI_SHADOW_BENCHMARK", "z1181,z1182"),
         ],
     );
     let env = cfg.graph.as_ref().unwrap().env.clone();

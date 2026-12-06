@@ -391,6 +391,53 @@ fn an_account_holds_at_most_five_keys_that_are_not_revoked() {
     assert_eq!(keys.iter().filter(|k| k.status == "revoked").count(), 1);
 }
 
+/// These routes always use rows, independently of Node's source setting.
+/// A verified legacy claim must never revive a removed permission.
+#[test]
+fn a_permission_row_decides_even_when_the_signed_claim_disagrees() {
+    // Match the authority test's split spelling: this fixture supplies the
+    // legacy claim, but no Rust authorization code may read it.
+    const POLIS_2_CLAIM: &str = concat!("namespace/delphi", "_enabled");
+    let f = Fixture::new();
+    let token = f.signer.sign(json!({
+        "sub":"fixture|plain", "iss":"issuer", "aud":"audience",
+        "exp":Signer::now()+300, "email":"fixture@example.invalid",
+        (POLIS_2_CLAIM):true
+    }));
+    let add = |credential_id: &str| {
+        f.call_raw("POST", Some(&token), Some(add_body(credential_id, SEALING)))
+    };
+    refused(&add(ID), 403, code::NOT_PERMITTED);
+    assert!(f.rows().is_empty() && f.events().is_empty());
+
+    // A row-only owner is admitted, without any legacy claim.
+    assert_eq!(f.add("fixture|owner", &id(1)).0, 201);
+    f.db.connect(&f.db.app)
+        .execute(
+            "INSERT INTO delphi_entitlements(uid,source) VALUES ($1,'site_admin')",
+            &[&PLAIN],
+        )
+        .unwrap();
+    assert_eq!(add(ID).0, 201);
+    f.db.connect(&f.db.app)
+        .execute("DELETE FROM delphi_entitlements WHERE uid=$1", &[&PLAIN])
+        .unwrap();
+    // Reuse the very same token, with the claim still true.
+    refused(&add(&id(2)), 403, code::NOT_PERMITTED);
+    assert_eq!(f.rows().len(), 2);
+    assert_eq!(f.events().len(), 2);
+
+    // Loss of permission must not prevent managing one's already stored keys.
+    let (status, list) = f.call_raw("GET", Some(&token), None);
+    assert_eq!(status, 200);
+    assert_eq!(ListKeysResponse::read(&list).unwrap().keys.len(), 1);
+    assert_eq!(
+        f.call_raw("DELETE", Some(&token), Some(json!({"credential_id": ID})))
+            .0,
+        200
+    );
+}
+
 #[test]
 fn who_may_ask() {
     let f = Fixture::new();

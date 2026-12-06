@@ -184,6 +184,12 @@ impl Rpc {
         &self.env
     }
 
+    /// Release the session between database work and a slow step. The next
+    /// call opens a fresh connection with the same transport and environment.
+    pub fn release(&mut self) {
+        self.client = None;
+    }
+
     fn client(&mut self) -> Result<&mut Client> {
         if self.client.as_ref().is_none_or(Client::is_closed) {
             self.client = Some(self.connector.connect()?);

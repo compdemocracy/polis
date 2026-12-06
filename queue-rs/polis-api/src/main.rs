@@ -35,6 +35,7 @@ mod delphi_job_result;
 #[rustfmt::skip]
 #[path = "../../polis-contracts/src/delphi_run.rs"]
 mod delphi_run;
+mod delphi_blocs;
 mod delphi_entitlements;
 mod delphi_logs;
 mod delphi_narrative_keys;
@@ -44,6 +45,7 @@ mod delphi_reports;
 mod delphi_result_read;
 mod delphi_run_read;
 mod delphi_topic_map;
+mod delphi_topic_report;
 mod delphi_topics;
 mod delphi_visualizations;
 mod domain_whitelist;
@@ -353,6 +355,16 @@ fn health_response(
         js::Js::Num(app.delphi_topic_map_fallback.load(Ordering::Relaxed) as f64),
     );
     body.set("delphiTopicMap", app.delphi_topic_map.health());
+    body.set(
+        "delphiTopicReportServed",
+        js::Js::Num(app.delphi_topic_report_served.load(Ordering::Relaxed) as f64),
+    );
+    body.set(
+        "delphiTopicReportFallback",
+        js::Js::Num(app.delphi_topic_report_fallback.load(Ordering::Relaxed) as f64),
+    );
+    body.set("delphiTopicReport", app.delphi_topic_report.health());
+    body.set("delphiBlocs", app.delphi_blocs.health());
     body.set(
         "collectiveStatementServed",
         js::Js::Num(app.collective_statement_served.load(Ordering::Relaxed) as f64),
@@ -786,6 +798,8 @@ async fn dispatch_at_clock(
         | votes_read::ME_PATH
         | votes_famous::PATH
         | delphi_topic_map::PATH
+        | delphi_topic_report::PATH
+        | delphi_blocs::PATH
         | delphi_entitlements::PATH
         | delphi_narrative_keys::PATH
         | metadata_answers::PATH => route::handle(app, req).await,
@@ -1219,6 +1233,34 @@ async fn startup() -> Result<Startup> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[]".into());
         state.legacy_admin_uids = recent_started::admin_uids(&admins)?;
+    }
+    if std::env::var("POLIS_API_DELPHI_TOPIC_REPORT_READS")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        // The topic report reads the same env's results as the topic map's
+        // shadow side, on its own pool, and no identity.
+        let (env, connector) = topic_report_reader()?;
+        state.delphi_topic_report_env = env;
+        state.delphi_topic_report_db =
+            Some(db::Pool::new(connector, delphi_topic_report::pool_limits()));
+    }
+    if std::env::var("POLIS_API_DELPHI_BLOCS_READS")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        // The blocs reads the same env's results as the topic map's
+        // shadow side, on its own pool, and no identity.
+        let dsn = std::env::var("POLIS_API_DELPHI_BLOCS_DATABASE_URL")
+            .context("POLIS_API_DELPHI_BLOCS_DATABASE_URL is required for blocs reads")?;
+        state.delphi_blocs_env =
+            delphi_blocs::env_from_setting(std::env::var(delphi_blocs::ENV).ok().as_deref())?;
+        state.delphi_blocs_db = Some(db::Pool::new(
+            config::connector_for_dsn(&dsn, "polis-api-delphi-blocs/1")?,
+            delphi_blocs::pool_limits(),
+        ));
     }
     if std::env::var("POLIS_API_COLLECTIVE_STATEMENT_READS")
         .ok()
@@ -2053,7 +2095,22 @@ async fn startup() -> Result<Startup> {
     })
 }
 
+fn topic_report_reader() -> Result<(String, polis_queue_adapter::jobs::transport::Connector)> {
+    let dsn = std::env::var("POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL")
+        .context("POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL is required for topic report reads")?;
+    let env = delphi_topic_report::env_from_setting(
+        std::env::var(delphi_topic_report::ENV).ok().as_deref(),
+    )?;
+    // The common pool can use a password file for a different login.
+    let connector =
+        config::connector_for_dsn_with_password(&dsn, "polis-api-delphi-topic-report/1", None)?;
+    Ok((env, connector))
+}
+
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("check-topic-report-reader") {
+        return topic_report_reader().map(|_| ());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -2176,7 +2233,7 @@ mod health_tests {
                 ),
                 if reachable { 200 } else { 503 },
             );
-            assert_eq!(body.as_object().unwrap().len(), 136);
+            assert_eq!(body.as_object().unwrap().len(), 140);
             // The report topic map: its two counters, its places and its
             // readers' forms (made, at most at once, reused, kept and their
             // bytes), at zero. The deploy's validation reads none of these;
@@ -2188,6 +2245,19 @@ mod health_tests {
                 json!({"inFlight":0,"maxInFlight":0,"busy":0,"sent":0,"notModified":0,
                     "heldBytes":0,"maxHeldBytes":0,"checked":0,"rewrites":0,"maxRewriting":0,
                     "formsReused":0,"formsKept":0,"formBytesKept":0})
+            );
+            // The topic report: the same of its own.
+            assert_eq!(body["delphiTopicReportServed"], 0);
+            assert_eq!(body["delphiTopicReportFallback"], 0);
+            assert_eq!(
+                body["delphiTopicReport"],
+                json!({"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,
+                    "madeOfOlder":0,"leftOut":0,"formsKept":0})
+            );
+            assert_eq!(
+                body["delphiBlocs"],
+                json!({"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,
+                    "formsKept":0})
             );
             // The featured-participants route: its two counters, and every
             // hand-back reason by name, at zero.

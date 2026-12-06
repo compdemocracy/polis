@@ -1,6 +1,7 @@
 //! Per-job heartbeat (build spec §1.3 "job task"). Every
 //! `POLIS_JOBS_HEARTBEAT_SECONDS` it calls `pq_heartbeat` on its own
-//! connection. A `fenced` reply (cancel, expiry, a newer epoch) sets the
+//! connection, releasing it after every bounded call. A `fenced` reply
+//! (cancel, expiry, a newer epoch) sets the
 //! fenced flag; so does having no successful heartbeat for a whole lease,
 //! since the lease is then gone whether or not the database can say so. The
 //! job task then kills and reaps the child's group. The thread keeps running
@@ -62,7 +63,9 @@ impl Heartbeat {
                     json!(epoch),
                     json!(lease_seconds),
                 ];
-                match rpc.call("pq_heartbeat", &args) {
+                let reply = rpc.call("pq_heartbeat", &args);
+                rpc.release();
+                match reply {
                     Ok(Completion::Committed(reply)) => match reply["outcome"].as_str() {
                         Some("owned") => {
                             last_success = Instant::now();

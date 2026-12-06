@@ -111,6 +111,17 @@ impl Db {
         run: &support::Run,
         map: bool,
     ) -> (RunIdentity, Option<String>) {
+        self.writer_run_with_embeddings(scope, config, run, map, &[])
+    }
+
+    fn writer_run_with_embeddings(
+        &self,
+        scope: &str,
+        config: Value,
+        run: &support::Run,
+        map: bool,
+        embeddings: &[(i32, String)],
+    ) -> (RunIdentity, Option<String>) {
         let (job, run_id, owner, attempt) = (
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -177,6 +188,24 @@ impl Db {
                 hex(&Sha256::digest(wire.as_bytes())),
                 "{family}"
             );
+        }
+        for (tid, text) in embeddings {
+            ex.query_one("SELECT pd_embedding_put($1,$2,$3,$4,$5,$6,ARRAY[$7::integer],ARRAY[sha256(convert_to($8,'UTF8'))],array_fill(0.5::real,ARRAY[1,384]))",
+                &[&ENV,&job,&owner,&attempt,&epoch,&support::models()["embed"].as_str().unwrap(),tid,text]).unwrap();
+        }
+        if !embeddings.is_empty() {
+            ex.query_one(
+                "SELECT pd_embedding_close($1,$2,$3,$4,$5,$6)",
+                &[
+                    &ENV,
+                    &job,
+                    &owner,
+                    &attempt,
+                    &epoch,
+                    &support::models()["embed"].as_str().unwrap(),
+                ],
+            )
+            .unwrap();
         }
         let seal: Value = ex
             .query_one(
@@ -252,10 +281,14 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
+            // DROP DATABASE must be its own statement, outside an implicit
+            // transaction created by a multi-statement simple query.
             let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE); DROP ROLE IF EXISTS {}",
-                self.name, self.login
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.name
             ));
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.login));
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}_visible", self.login));
         }
     }
 }
@@ -929,7 +962,7 @@ mod derived_worker {
 
     /// A worker as a fresh process on any box would start it: it has no
     /// directory, journal or box identity, only the queue login.
-    fn worker(db: &Db) -> Worker {
+    pub(super) fn worker(db: &Db) -> Worker {
         let (url, login) = (url_for(&db.name, &db.login), db.login.clone());
         let get = move |k: &str| match k {
             "QUEUE_DATABASE_URL" => Some(url.clone()),
@@ -1130,7 +1163,7 @@ mod derived_worker {
     }
 
     /// Expire a job's lease now, by moving the lease's end into the past.
-    fn expire(db: &Db, job: &str) {
+    pub(super) fn expire(db: &Db, job: &str) {
         db.admin()
             .execute(
                 "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second'
@@ -3305,5 +3338,1801 @@ mod backfill {
                 .any(|l| l["reason"] == "derived_storage_budget")
         );
         std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+mod report_numbers_job {
+    use super::*;
+    use job::votes::{StorageConvention, VoteChoice};
+    use polis_topic_map::{report_numbers as job, worker};
+    use std::collections::BTreeSet;
+
+    const FAMILY_DOWN: &str = include_str!(
+        "../../../server/postgres/migrations/down/000055_remove_topic_report_family.sql"
+    );
+    const ATOM_DOWN: &str = include_str!(
+        "../../../server/postgres/migrations/down/000056_remove_topic_report_inputs.sql"
+    );
+
+    fn admission_spec(db: &Db) -> Value {
+        let fixture = support::run("biodiversity", 1424, None);
+        let (source, _) = db.writer_run("delphi", json!({}), &fixture, true);
+        let mut inputs: job::contract::Inputs = serde_json::from_value(
+            serde_json::from_str::<Value>(include_str!(
+                "../../polis-contracts/tests/fixtures/topic-report/biodiversity.inputs.json"
+            ))
+            .unwrap()["inputs"]
+                .clone(),
+        )
+        .unwrap();
+        inputs.run.job_id = source.job_id;
+        job::specification(ENV, 1424, &inputs).unwrap()
+    }
+
+    fn next_spec(spec: &Value, env: &str, zid: i32) -> Value {
+        let mut inputs = job::atom(spec, ENV, 1424).unwrap();
+        inputs.read_at_ms += 1;
+        job::specification(env, zid, &inputs).unwrap()
+    }
+
+    fn admit(db: &Db, spec: &Value) -> Value {
+        job::admit(&mut db.executor(), true, spec, &"b".repeat(40)).unwrap()
+    }
+
+    impl Db {
+        fn seed_text_visibility(&self, report: &job::contract::Report) {
+            let mut admin = self.admin();
+            admin
+                .batch_execute(&format!(
+                    "CREATE ROLE {}_visible LOGIN; GRANT polis_topic_report_reader TO {}_visible;
+                 INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)",
+                    self.login, self.login,
+                ))
+                .unwrap();
+            // Fixture ids belong to the saved report; the normal insert
+            // trigger allocates new consecutive ids instead.
+            let mut tx = admin.transaction().unwrap();
+            tx.batch_execute("SET LOCAL session_replication_role=replica")
+                .unwrap();
+            for comment in &report.comments {
+                tx.execute(
+                    "INSERT INTO comments(zid,tid,uid,pid,txt,mod) VALUES(1424,$1,1,0,$2,1)",
+                    &[&comment.id, &comment.text],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        fn visibility(&self) -> Client {
+            Client::connect(
+                &url_for(&self.name, &format!("{}_visible", self.login)),
+                NoTls,
+            )
+            .unwrap()
+        }
+        fn text_connector(
+            &self,
+        ) -> std::sync::Arc<polis_queue_adapter::jobs::transport::Connector> {
+            std::sync::Arc::new(
+                polis_topic_map::report_text::visibility_connector(&|k| match k {
+                    "POLIS_TOPIC_REPORT_READ_DATABASE_URL" => {
+                        Some(url_for(&self.name, &format!("{}_visible", self.login)))
+                    }
+                    "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+                    _ => None,
+                })
+                .unwrap(),
+            )
+        }
+    }
+
+    fn text_settings(cap: u64) -> polis_topic_map::report_text::Settings {
+        use polis_topic_map::report_text as text;
+        text::Settings::load(|k| match k {
+            text::SWITCH => Some("1".into()),
+            text::KEY => Some("fake-test-key".into()),
+            text::CAP => Some(cap.to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    struct TextProvider {
+        reply: String,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        observer: Client,
+        login: String,
+    }
+    impl polis_topic_map::report_text::Provider for TextProvider {
+        fn call(
+            &mut self,
+            _: &str,
+            _: &polis_topic_map::report_text::Settings,
+        ) -> polis_topic_names::client::Call {
+            use polis_topic_names::client::{Call, Ended, Sent};
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A model can wait indefinitely without retaining either the input
+            // reader or the claim/publication connection. Heartbeats release
+            // their short-lived connection after each renewal.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let sessions: i64 = self
+                    .observer
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename=$1 OR usename=$1 || '_visible'",
+                        &[&self.login],
+                    )
+                    .unwrap()
+                    .get(0);
+                if sessions == 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "worker holds a connection during model call"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Call { ended:Ended::Answered(serde_json::to_vec(&json!({"stop_reason":"end_turn","content":[{"type":"text","text":self.reply}],"usage":{"input_tokens":100,"output_tokens":100}})).unwrap()), sent:Sent::Once, attempts:1, http_status:Some(200) }
+        }
+    }
+
+    #[test]
+    fn report_text_budget_publication_and_crash_do_not_repeat_a_paid_call() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let numbers = admit(&db, &spec)["job_id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            super::derived_worker::worker(&db).pass().unwrap(),
+            worker::Pass::Stored { .. }
+        ));
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        let topic = report.topics.iter().find(|t| t.chosen.statement).unwrap();
+        let task = text::Task::Statement(topic.id.clone());
+        let narrative = text::Task::Narrative(topic.id.clone());
+        let reserved = text::reservation(&text::request(&report, &task).unwrap())
+            + text::reservation(&text::request(&report, &narrative).unwrap());
+        let settings = text_settings(reserved);
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["reason"],
+            "report_text_narrative_required"
+        );
+        let admitted = text::admit(
+            &mut db.executor(),
+            &mut db.visibility(),
+            &settings,
+            ENV,
+            &numbers,
+            1424,
+            &narrative,
+        )
+        .unwrap();
+        assert_eq!(admitted["outcome"], "enqueued");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = || {
+            TextProvider {reply:json!({"sentences":[{"clauses":[{"text":"We support this proposal.","citations":[topic.offered(&report.rule)[0]]}]}]}).to_string(),calls:calls.clone(),observer:db.admin(),login:db.login.clone()}
+        };
+        let sentence = json!({"clauses":[{"text":"Participants discuss the proposal.","citations":[topic.comments[0]]}]});
+        let mut provider = fake();
+        provider.reply =
+            json!({"lead":sentence,"paragraphs":[{"title":"Proposal","sentences":[sentence]}]})
+                .to_string();
+        let mut worker = super::derived_worker::worker(&db);
+        worker.text_settings = Some(text_settings(reserved));
+        worker.text_visibility = Some(db.text_connector());
+        worker.text_provider = Box::new(provider);
+        assert!(matches!(
+            worker.pass().unwrap(),
+            worker::Pass::Stored { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let reply = text::admit(
+            &mut db.executor(),
+            &mut db.visibility(),
+            &settings,
+            ENV,
+            &numbers,
+            1424,
+            &task,
+        )
+        .unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        assert_eq!(
+            reply["derived"]["source"]["job_id"], admitted["job_id"],
+            "statement follows its narrative in the graph"
+        );
+        assert_eq!(reply["derived"]["numbers_job_id"], numbers);
+        let job = reply["job_id"].as_str().unwrap();
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["job_id"],
+            job
+        );
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &text::Task::Groups
+            )
+            .unwrap()["reason"],
+            "report_text_cap"
+        );
+        worker.text_provider = Box::new(fake());
+        assert!(matches!(
+            worker.pass_until(Some(worker::CrashAt::AfterPut)).unwrap(),
+            worker::Pass::Crashed { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(worker);
+        super::derived_worker::expire(&db, job);
+        let mut restarted = super::derived_worker::worker(&db);
+        restarted.reap().unwrap();
+        db.admin().execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE job_id=$1::text::uuid", &[&job]).unwrap();
+        restarted.text_settings = Some(text_settings(reserved));
+        restarted.text_visibility = Some(db.text_connector());
+        restarted.text_provider = Box::new(fake());
+        assert!(matches!(
+            restarted.pass().unwrap(),
+            worker::Pass::Failed { .. }
+        ));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a crash cannot spend again"
+        );
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &text::Task::Groups
+            )
+            .unwrap()["reason"],
+            "report_text_cap",
+            "failed reservations remain spent"
+        );
+        let text_job = admitted["job_id"].as_str().unwrap();
+        let record: Value = db.call(
+            "SELECT pd_run_record($1,$2::text::uuid)",
+            &[&ENV, &text_job],
+        );
+        assert_eq!(record["state"], "succeeded");
+        assert_eq!(
+            record["config_effective"]["derived"]["numbers_sha256"],
+            report.numbers_sha256().unwrap()
+        );
+    }
+
+    const HIDE_EVIDENCE: &[&str] = &[
+        "UPDATE comments SET mod=-1 WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET active=false WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET velocity=0 WHERE zid=1424 AND tid=$1",
+        "UPDATE comments SET velocity=-1 WHERE zid=1424 AND tid=$1",
+        "DELETE FROM comments WHERE zid=1424 AND tid=$1",
+        "WITH changed AS (UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1) UPDATE conversations SET strict_moderation=true WHERE zid=1424",
+    ];
+
+    #[test]
+    fn report_text_refuses_hidden_evidence_before_admission_without_reserving_or_calling() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for &sql in HIDE_EVIDENCE {
+            let db = Db::new();
+            let numbers = admit(&db, &admission_spec(&db))["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            super::derived_worker::worker(&db).pass().unwrap();
+            let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+            db.seed_text_visibility(&report);
+            db.admin()
+                .execute(sql, &[&report.groups_offered()[0]])
+                .unwrap();
+            let topic = report.topics.iter().find(|t| t.chosen.statement).unwrap();
+            for task in [
+                text::Task::Groups,
+                text::Task::Narrative(topic.id.clone()),
+                text::Task::Statement(topic.id.clone()),
+            ] {
+                assert_eq!(
+                    text::admit(
+                        &mut db.executor(),
+                        &mut db.visibility(),
+                        &text_settings(50_000_000),
+                        ENV,
+                        &numbers,
+                        1424,
+                        &task
+                    )
+                    .unwrap_err(),
+                    "report_text_evidence_hidden",
+                    "{sql}"
+                );
+            }
+            let reserved: i64 = db.executor().query_one("SELECT count(*) FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1", &[&text::OPERATION]).unwrap().get(0);
+            assert_eq!(reserved, 0);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = super::derived_worker::worker(&db);
+            worker.text_settings = Some(text_settings(50_000_000));
+            worker.text_visibility = Some(db.text_connector());
+            worker.text_provider = Box::new(TextProvider {
+                reply: "{}".into(),
+                calls: calls.clone(),
+                observer: db.admin(),
+                login: db.login.clone(),
+            });
+            assert_eq!(worker.pass().unwrap(), worker::Pass::Idle);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn report_text_rechecks_visibility_after_admission_at_the_provider_boundary() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for &sql in HIDE_EVIDENCE {
+            let db = Db::new();
+            let numbers = admit(&db, &admission_spec(&db))["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            super::derived_worker::worker(&db).pass().unwrap();
+            let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+            db.seed_text_visibility(&report);
+            let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
+            let task = text::Task::Narrative(topic.id.clone());
+            let reply = text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &text_settings(50_000_000),
+                ENV,
+                &numbers,
+                1424,
+                &task,
+            )
+            .unwrap();
+            assert_eq!(reply["outcome"], "enqueued");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut worker = super::derived_worker::worker(&db);
+            worker.text_settings = Some(text_settings(50_000_000));
+            worker.text_visibility = Some(db.text_connector());
+            worker.text_provider = Box::new(TextProvider {
+                reply: "{}".into(),
+                calls: calls.clone(),
+                observer: db.admin(),
+                login: db.login.clone(),
+            });
+            // Change visibility after the worker has rehydrated the snapshot,
+            // so an admission-only or source-read-only guard cannot pass.
+            let tid = topic.comments[0];
+            let mut admin = db.admin();
+            worker.before_calculation = Some(Box::new(move || {
+                admin.execute(sql, &[&tid]).unwrap();
+            }));
+            assert!(
+                matches!(worker.pass().unwrap(), worker::Pass::Failed { code, .. } if code == "report_text_visibility_refused"),
+                "{sql}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn report_text_visibility_read_failure_never_calls_the_provider() {
+        use polis_topic_map::report_text as text;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let db = Db::new();
+        let numbers = admit(&db, &admission_spec(&db))["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        super::derived_worker::worker(&db).pass().unwrap();
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        // The normal queue login cannot replace the dedicated reader.
+        assert!(text::check_visibility(&mut db.executor(), 1424, &report).is_err());
+        let task = text::Task::Groups;
+        let settings = text_settings(50_000_000);
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap()["outcome"],
+            "enqueued"
+        );
+        let mut admin = db.admin();
+        let mut lock = admin.transaction().unwrap();
+        lock.batch_execute("LOCK TABLE comments IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            text::admit(
+                &mut db.executor(),
+                &mut db.visibility(),
+                &settings,
+                ENV,
+                &numbers,
+                1424,
+                &task
+            )
+            .unwrap_err(),
+            "report_text_visibility_unavailable"
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut worker = super::derived_worker::worker(&db);
+        worker.text_settings = Some(settings);
+        worker.text_visibility = Some(db.text_connector());
+        worker.text_provider = Box::new(TextProvider {
+            reply: "{}".into(),
+            calls: calls.clone(),
+            observer: db.admin(),
+            login: db.login.clone(),
+        });
+        assert!(
+            matches!(worker.pass().unwrap(), worker::Pass::Failed { code, .. } if code == "report_text_visibility_refused")
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        lock.rollback().unwrap();
+    }
+
+    #[test]
+    fn simultaneous_report_text_admissions_cannot_exceed_the_cap() {
+        use polis_topic_map::report_text as text;
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let numbers = admit(&db, &spec)["job_id"].as_str().unwrap().to_owned();
+        super::derived_worker::worker(&db).pass().unwrap();
+        let report = text::read_numbers(&mut db.executor(), ENV, &numbers, 1424).unwrap();
+        db.seed_text_visibility(&report);
+        let topic = report.topics.iter().find(|t| t.chosen.narrative).unwrap();
+        let tasks = [text::Task::Groups, text::Task::Narrative(topic.id.clone())];
+        let cap = tasks
+            .iter()
+            .map(|task| text::reservation(&text::request(&report, task).unwrap()))
+            .max()
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|task| {
+                let mut client = db.executor();
+                let mut visibility = db.visibility();
+                let numbers = numbers.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    text::admit(
+                        &mut client,
+                        &mut visibility,
+                        &text_settings(cap),
+                        ENV,
+                        &numbers,
+                        1424,
+                        &task,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        let answers: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|a| a["outcome"] == "enqueued")
+                .count(),
+            1,
+            "{answers:?}"
+        );
+        assert_eq!(
+            answers.iter().filter(|a| a["outcome"] == "refused").count(),
+            1,
+            "{answers:?}"
+        );
+        let sum:i64=db.executor().query_one("SELECT sum((job_config#>>'{derived,reserved_micro_usd}')::bigint)::bigint FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1",&[&text::OPERATION]).unwrap().get(0);
+        assert!(sum as u64 <= cap);
+    }
+
+    #[test]
+    fn report_snapshot_limit_counts_failed_jobs_and_reuses_exact_keys() {
+        let db = Db::new();
+        let mut spec = admission_spec(&db);
+        let mut saved = Vec::new();
+        for _ in 0..10 {
+            let reply = admit(&db, &spec);
+            assert_eq!(reply["outcome"], "enqueued", "{reply}");
+            saved.push((spec.clone(), reply["job_id"].clone()));
+            // Simulate retained historical failures; they still occupy slots.
+            db.admin().execute("UPDATE delphi_jobs SET status='dead', created_at=clock_timestamp()-interval '2 hours' WHERE job_id=$1::text::uuid", &[&reply["job_id"].as_str().unwrap()]).unwrap();
+            spec = next_spec(&spec, ENV, 1424);
+        }
+        let refused = admit(&db, &spec);
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(
+            refused["reason"],
+            "This conversation already has ten report snapshots."
+        );
+        // Environment changes do not reset conversation quotas.
+        assert_eq!(
+            admit(&db, &next_spec(&spec, "another-env", 1424))["reason"],
+            refused["reason"]
+        );
+        for (spec, id) in saved {
+            let retry = admit(&db, &spec);
+            assert_eq!(retry["outcome"], "existing");
+            assert_eq!(retry["job_id"], id);
+        }
+        assert_eq!(
+            db.admin()
+                .query_one("SELECT count(*) FROM math_job_inputs WHERE env=$1", &[&ENV])
+                .unwrap()
+                .get::<_, i64>(0),
+            10
+        );
+        assert_eq!(db.executor().query_one("SELECT count(*) FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'=$1", &[&job::OPERATION]).unwrap().get::<_, i64>(0), 10);
+    }
+
+    #[test]
+    fn report_capture_rolling_hour_survives_failure_and_allows_boundary() {
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let first = admit(&db, &spec);
+        let id = first["job_id"].as_str().unwrap();
+        db.admin().execute("UPDATE delphi_jobs SET status='dead',created_at=clock_timestamp()-interval '3599 seconds' WHERE job_id=$1::text::uuid", &[&id]).unwrap();
+        assert_eq!(admit(&db, &spec)["job_id"], id);
+        let later = next_spec(&spec, ENV, 1424);
+        let refused = admit(&db, &later);
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(
+            refused["reason"],
+            "This conversation already captured a report within the last hour."
+        );
+        db.admin().execute("UPDATE delphi_jobs SET created_at=clock_timestamp()-interval '1 hour' WHERE job_id=$1::text::uuid", &[&id]).unwrap();
+        assert_eq!(admit(&db, &later)["outcome"], "enqueued");
+    }
+
+    #[test]
+    fn report_active_generation_limits_cover_conversation_and_launch_set() {
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let first = admit(&db, &spec);
+        let id = first["job_id"].as_str().unwrap();
+        for status in ["queued", "running", "retry_wait", "parked"] {
+            db.admin().execute("UPDATE delphi_jobs SET status=$1,created_at=clock_timestamp()-interval '2 hours' WHERE job_id=$2::text::uuid", &[&status,&id]).unwrap();
+            assert_eq!(admit(&db, &spec)["job_id"], id);
+            let same = admit(&db, &next_spec(&spec, ENV, 1424));
+            assert_eq!(same["outcome"], "refused");
+            assert_eq!(
+                same["reason"],
+                "A report generation is already active for this conversation."
+            );
+            for env in [ENV, "another-env"] {
+                let other = admit(&db, &next_spec(&spec, env, 1425));
+                assert_eq!(other["outcome"], "refused");
+                assert_eq!(
+                    other["reason"],
+                    "A report generation is already active in the launch set."
+                );
+            }
+        }
+        for status in ["succeeded", "dead", "cancelled"] {
+            db.admin()
+                .execute(
+                    "UPDATE delphi_jobs SET status=$1 WHERE job_id=$2::text::uuid",
+                    &[&status, &id],
+                )
+                .unwrap();
+            // The source belongs to the first conversation: reaching this
+            // refusal proves terminal reports no longer occupy the slot.
+            assert_eq!(
+                admit(&db, &next_spec(&spec, ENV, 1425))["reason"],
+                "source_conversation"
+            );
+        }
+        assert_eq!(
+            admit(&db, &next_spec(&spec, ENV, 1424))["outcome"],
+            "enqueued"
+        );
+    }
+
+    #[test]
+    fn report_admission_locks_refuse_new_work_but_allow_exact_retries() {
+        let db = Db::new();
+        let spec = admission_spec(&db);
+        let first = admit(&db, &spec);
+        for sql in [
+            "SELECT pg_advisory_xact_lock(hashtextextended('[\"pd:topic-report:launch\"]',0))",
+            "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array('pd:topic-report:conversation',1424)::text,0))",
+        ] {
+            let mut holder = db.executor();
+            let mut tx = holder.transaction().unwrap();
+            tx.query_one(sql, &[]).unwrap();
+            let refused = admit(&db, &next_spec(&spec, ENV, 1424));
+            assert_eq!(refused["outcome"], "refused");
+            assert_eq!(
+                refused["reason"],
+                "Report admission is busy; retry the same request."
+            );
+            assert_eq!(admit(&db, &spec)["job_id"], first["job_id"]);
+            tx.rollback().unwrap();
+        }
+        // Both refusal paths release their transaction locks.
+        db.admin().execute("UPDATE delphi_jobs SET status='dead',created_at=clock_timestamp()-interval '2 hours' WHERE job_id=$1::text::uuid", &[&first["job_id"].as_str().unwrap()]).unwrap();
+        assert_eq!(
+            admit(&db, &next_spec(&spec, ENV, 1424))["outcome"],
+            "enqueued"
+        );
+    }
+
+    #[test]
+    fn report_concurrent_admissions_store_one_snapshot() {
+        for identical in [false, true] {
+            let db = Db::new();
+            let spec = admission_spec(&db);
+            let other = if identical {
+                spec.clone()
+            } else {
+                next_spec(&spec, ENV, 1424)
+            };
+            let barrier = std::sync::Barrier::new(2);
+            let replies = std::thread::scope(|scope| {
+                let calls: Vec<_> = [&spec, &other]
+                    .into_iter()
+                    .map(|spec| {
+                        let barrier = &barrier;
+                        let mut client = db.executor();
+                        scope.spawn(move || {
+                            barrier.wait();
+                            job::admit(&mut client, true, spec, &"b".repeat(40)).unwrap()
+                        })
+                    })
+                    .collect();
+                calls
+                    .into_iter()
+                    .map(|c| c.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                replies
+                    .iter()
+                    .filter(|r| r["outcome"] == "enqueued")
+                    .count(),
+                1,
+                "{replies:?}"
+            );
+            assert!(replies.iter().all(|r| {
+                ["enqueued", "existing", "refused"].contains(&r["outcome"].as_str().unwrap())
+            }));
+            let winner = replies
+                .iter()
+                .position(|r| r["outcome"] == "enqueued")
+                .unwrap();
+            assert_eq!(
+                admit(&db, [&spec, &other][winner])["job_id"],
+                replies[winner]["job_id"]
+            );
+            assert_eq!(
+                db.admin()
+                    .query_one("SELECT count(*) FROM math_job_inputs WHERE env=$1", &[&ENV])
+                    .unwrap()
+                    .get::<_, i64>(0),
+                1
+            );
+        }
+    }
+
+    // Re-enter this test in a child process with only connection settings.
+    // Neither the captured inputs nor a Worker can survive between attempts.
+    fn worker_process(phase: &str) {
+        use std::time::{Duration, Instant};
+        let database = std::env::var("POLIS_REPORT_TEST_DATABASE").unwrap();
+        let login = std::env::var("POLIS_REPORT_TEST_LOGIN").unwrap();
+        let url = url_for(&database, &login);
+        let get = move |k: &str| match k {
+            "QUEUE_DATABASE_URL" => Some(url.clone()),
+            "POLIS_JOBS_TRANSPORT" => Some("loopback".into()),
+            _ => None,
+        };
+        let connector = std::sync::Arc::new(worker::connector(&get).unwrap());
+        let read_connector = connector.clone();
+        let mut worker = worker::Worker::new(worker::Config {
+            env: ENV.into(),
+            connector,
+            reader: Box::new(move |deadline| {
+                read_connector
+                    .connect_bounded(deadline, Duration::from_secs(2))
+                    .map_err(|e| e.to_string())
+            }),
+            lease_seconds: 10,
+            bounds: worker::Bounds::default(),
+        })
+        .unwrap();
+        worker.before_calculation = Some(Box::new(move || {
+            let mut observer = Client::connect(&url_for(&database, "postgres"), NoTls).unwrap();
+            let expiry = |observer: &mut Client| -> f64 {
+                observer.query_one(
+                    "SELECT extract(epoch FROM locked_until)::float8 FROM polis_queue_jobs WHERE env=$1 AND state='running' AND stage='delphi_derived'",
+                    &[&ENV],
+                ).unwrap().get(0)
+            };
+            let sessions = |observer: &mut Client| -> i64 {
+                // Include claim, input-reader and heartbeat sessions, not just
+                // the reader. The observer is a separate administrative login.
+                observer.query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=$1 AND application_name='polis-topic-map-derived/1'",
+                    &[&login],
+                ).unwrap().get(0)
+            };
+            let mut previous = expiry(&mut observer);
+            let released = |observer: &mut Client, boundary: &str| {
+                // Backend exit is asynchronous. Allow it to finish, but less
+                // than the two-second heartbeat interval: a cached idle
+                // session must fail even when the next renewal would use it.
+                let until = Instant::now() + Duration::from_secs(1);
+                while sessions(observer) != 0 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(
+                    sessions(observer),
+                    0,
+                    "worker retained a session {boundary}"
+                );
+            };
+            released(&mut observer, "before calculation");
+            for _ in 0..2 {
+                let until = Instant::now() + Duration::from_secs(6);
+                loop {
+                    let current = expiry(&mut observer);
+                    if current > previous {
+                        previous = current;
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "heartbeat did not renew while calculation was parked"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                released(&mut observer, "after heartbeat renewal");
+            }
+        }));
+        match phase {
+            "put" => assert!(matches!(
+                worker.pass_until(Some(worker::CrashAt::AfterPut)).unwrap(),
+                worker::Pass::Crashed { .. }
+            )),
+            "finish" => {
+                worker.reap().unwrap();
+                let mut admin = Client::connect(
+                    &url_for(
+                        &std::env::var("POLIS_REPORT_TEST_DATABASE").unwrap(),
+                        "postgres",
+                    ),
+                    NoTls,
+                )
+                .unwrap();
+                admin.execute("UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()-interval '1 second' WHERE env=$1 AND stage='delphi_derived'", &[&ENV]).unwrap();
+                assert!(
+                    matches!(worker.pass().unwrap(), worker::Pass::Stored { outcome, .. } if outcome == "numbers")
+                );
+            }
+            phase if phase.starts_with("refuse:") => {
+                let expected = phase.strip_prefix("refuse:").unwrap();
+                assert!(
+                    matches!(worker.pass().unwrap(), worker::Pass::Failed { code, state, .. }
+                    if code == expected && state == "dead")
+                );
+                assert!(matches!(worker.pass().unwrap(), worker::Pass::Idle));
+            }
+            _ => panic!("unknown worker test phase"),
+        }
+        assert!(
+            worker.before_calculation.is_none(),
+            "calculation was observed"
+        );
+    }
+
+    pub(super) fn run_worker_process(db: &Db, phase: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "report_numbers_job::report_numbers_capture_store_retry_and_migration_reversal",
+                "--nocapture",
+            ])
+            .env("POLIS_REPORT_TEST_PROCESS", phase)
+            .env("POLIS_REPORT_TEST_DATABASE", &db.name)
+            .env("POLIS_REPORT_TEST_LOGIN", &db.login)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "worker process {phase} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn report_numbers_capture_store_retry_and_migration_reversal() {
+        if let Ok(phase) = std::env::var("POLIS_REPORT_TEST_PROCESS") {
+            worker_process(&phase);
+            return;
+        }
+        let db = Db::new();
+        let mut admin = db.admin();
+        // These objects and their receipts must come from the release runner.
+        assert_eq!(
+            admin.query_one(
+                "SELECT count(*) FROM migrations WHERE name >= '000055' AND name < '000058' AND status='APPLIED' AND compat='additive'",
+                &[],
+            ).unwrap().get::<_, i64>(0),
+            3
+        );
+        assert!(
+            admin
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM delphi_result_catalog WHERE family=$1)",
+                    &[&job::FAMILY],
+                )
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        // Other input kinds keep their existing lifecycle.
+        admin.batch_execute("SET ROLE polis_math_worker; INSERT INTO math_job_inputs(env,zid,digest,body) VALUES('report-test',1424,encode(sha256(convert_to('other-input','UTF8')),'hex'),convert_to('other-input','UTF8')); DELETE FROM math_job_inputs WHERE env='report-test'; RESET ROLE").unwrap();
+        admin
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        assert!(
+            admin
+                .batch_execute("UPDATE conversations SET topic='changed' WHERE false")
+                .is_err()
+        );
+        assert!(
+            admin
+                .batch_execute("SELECT email FROM users LIMIT 1")
+                .is_err()
+        );
+        admin.batch_execute("RESET ROLE").unwrap();
+
+        let fixture = support::run("biodiversity", 1424, None);
+        let (source, _) = db.writer_run("delphi", json!({}), &fixture, true);
+        let (run, topics) = job::source(&mut db.executor(), ENV, &source.job_id, 1424).unwrap();
+        let ids: BTreeSet<i32> = topics
+            .iter()
+            .flat_map(|t| t.comments.iter().copied())
+            .collect();
+        let ids: Vec<i32> = ids.into_iter().take(3).collect();
+        admin
+            .batch_execute("UPDATE conversations SET strict_moderation=true WHERE zid=1424")
+            .unwrap();
+        admin.batch_execute("INSERT INTO users(uid,hname) VALUES(2,'generated voter two'),(3,'generated voter three'); INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1),(1424,1,2),(1424,2,3)").unwrap();
+        for tid in &ids {
+            admin.execute("INSERT INTO comments(zid,tid,pid,uid,txt,mod,active,velocity) VALUES(1424,$1,0,1,$2,1,true,1)",&[tid,&format!("generated report comment {tid}")]).unwrap();
+        }
+        admin
+            .execute(
+                "UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1",
+                &[&ids[2]],
+            )
+            .unwrap();
+        let main = json!({"base-clusters":{"id":[42,9]},"group-clusters":[{"id":0,"members":[42]},{"id":1,"members":[9]}],"repness":{"0":[],"1":[]}});
+        let mapping = json!({"bidToPid":[[0],[1]]});
+        admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'report-test',7,$1,203)",&[&main]).unwrap();
+        admin.execute("INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'report-test',7,$1)",&[&mapping]).unwrap();
+        let mut empty_reader = db.admin();
+        empty_reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let empty = job::capture(
+            &mut empty_reader,
+            1424,
+            "report-test",
+            run.clone(),
+            topics.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            empty.freshness,
+            Some(job::contract::Freshness {
+                vote_count: 0,
+                comment_count: 3,
+                newest_vote_created_ms: None,
+            })
+        );
+        drop(empty_reader);
+        let vote = |admin: &mut Client,
+                    pid: i32,
+                    tid: i32,
+                    choice: VoteChoice,
+                    at: i64,
+                    important: bool| {
+            let stored = i16::try_from(StorageConvention::CURRENT.encode(choice)).unwrap();
+            admin.execute("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES(1424,$1,$2,$3,$4,$5)",&[&pid,&tid,&stored,&at,&important]).unwrap();
+        };
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 100, false);
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 200, true);
+        vote(&mut admin, 1, ids[0], VoteChoice::Pass, 201, false);
+        vote(&mut admin, 2, ids[0], VoteChoice::Agree, 202, false); // ungrouped
+        vote(&mut admin, 0, ids[2], VoteChoice::Agree, 203, true); // held back
+        let mut read_db = db.admin();
+        read_db
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let captured = job::capture_after_snapshot(&mut read_db,1424,"report-test",run.clone(),topics.clone(), || {
+            vote(&mut admin,0,ids[0],VoteChoice::Disagree,250,false);
+            admin.execute("UPDATE comments SET txt='committed after snapshot' WHERE zid=1424 AND tid=$1",&[&ids[0]]).unwrap();
+            admin.batch_execute("INSERT INTO comments(zid,tid,pid,uid,txt,mod,active,velocity) VALUES(1424,2000000000,0,1,'new comment after snapshot',0,true,1)").unwrap();
+        }).unwrap();
+        drop(read_db);
+        assert!(
+            captured
+                .comments
+                .iter()
+                .all(|c| c.text.starts_with("generated report comment "))
+        );
+        assert_eq!(captured.conversation.participants, 3);
+        assert_eq!(captured.conversation.first_vote_ms, Some(100));
+        assert_eq!(captured.conversation.last_vote_ms, Some(203));
+        assert_eq!(captured.conversation.comments.waiting, 1);
+        assert_eq!(
+            captured.freshness,
+            Some(job::contract::Freshness {
+                vote_count: 5,
+                comment_count: 3,
+                newest_vote_created_ms: Some(203),
+            })
+        );
+        let mut fresh_reader = db.admin();
+        fresh_reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let fresh = job::capture(
+            &mut fresh_reader,
+            1424,
+            "report-test",
+            run.clone(),
+            topics.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            fresh.freshness,
+            Some(job::contract::Freshness {
+                vote_count: 6,
+                comment_count: 4,
+                newest_vote_created_ms: Some(250),
+            })
+        );
+        drop(fresh_reader);
+        assert_eq!(captured.comments.len(), 2);
+        let comment = captured.comments.iter().find(|c| c.id == ids[0]).unwrap();
+        assert_eq!(
+            (
+                comment.votes.agree,
+                comment.votes.disagree,
+                comment.votes.pass,
+                comment.important
+            ),
+            (2, 0, 1, 1)
+        );
+        assert_eq!(comment.groups[0].agree, 1);
+        assert_eq!(comment.groups[1].pass, 1);
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        assert_eq!(
+            job::admit(&mut db.executor(), false, &spec, &"b".repeat(40)).unwrap()["outcome"],
+            "switched_off"
+        );
+        let admitted = job::admit(&mut db.executor(), true, &spec, &"b".repeat(40)).unwrap();
+        assert_eq!(admitted["outcome"], "enqueued");
+        assert!(admin.batch_execute(ATOM_DOWN).is_err());
+        admin.batch_execute("ROLLBACK; RESET ROLE").unwrap();
+        assert!(
+            admin
+                .execute(
+                    "DELETE FROM math_job_inputs WHERE env=$1 AND zid=1424",
+                    &[&ENV]
+                )
+                .is_err()
+        );
+
+        let job_id = admitted["job_id"].as_str().unwrap();
+        assert_eq!(
+            job::admit(&mut db.executor(), true, &spec, &"b".repeat(40)).unwrap()["job_id"],
+            job_id
+        );
+        // Later live changes do not change the atom or the retry's output.
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 300, false);
+        admin
+            .execute(
+                "UPDATE comments SET txt='new words' WHERE zid=1424 AND tid=$1",
+                &[&ids[0]],
+            )
+            .unwrap();
+        let (_, stored_atom) = job::read_job(&mut db.executor(), ENV, job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_atom, captured);
+        run_worker_process(&db, "put");
+        admin.execute("UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid",&[&ENV,&job_id]).unwrap();
+        run_worker_process(&db, "finish");
+        let rows = admin.query("SELECT f.codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2 ORDER BY b.batch_id",&[&job_id,&job::FAMILY]).unwrap();
+        let expected = job::select(&captured, 1424, job_id).unwrap();
+        assert_eq!(rows.len(), 2, "both processes stored their own attempt");
+        for row in rows {
+            assert_eq!(row.get::<_, String>(0), expected);
+        }
+        assert!(admin.batch_execute(FAMILY_DOWN).is_err());
+        admin.batch_execute("ROLLBACK; RESET ROLE").unwrap();
+        assert!(
+            admin
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM delphi_result_catalog WHERE family=$1)",
+                    &[&job::FAMILY]
+                )
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        // Incoherent math and tied, different latest answers refuse only the report.
+        admin
+            .execute("UPDATE math_bidtopid SET math_tick=8 WHERE zid=1424", &[])
+            .unwrap();
+        assert!(
+            job::capture(&mut admin, 1424, "report-test", run.clone(), topics.clone()).is_err()
+        );
+        admin
+            .execute("UPDATE math_bidtopid SET math_tick=7 WHERE zid=1424", &[])
+            .unwrap();
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 300, false);
+        assert!(job::capture(&mut admin, 1424, "report-test", run, topics).is_err());
+    }
+}
+
+mod blocs_numbers_job {
+    use super::*;
+    use polis_topic_map::{blocs_storage as job, report_numbers as report};
+    use report::votes::{StorageConvention, VoteChoice};
+
+    fn refused_atom(text: &str, invalid_embedding: bool, expected: &str) {
+        let db = Db::new();
+        let mut admin = db.admin();
+        let fixture = support::run("biodiversity", 1424, Some(3));
+        let embedded: Vec<_> = fixture
+            .assignments
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let id = row["comment_id"]["N"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap();
+                (id, format!("Generated statement {id}"))
+            })
+            .collect();
+        let (run, _) = db.writer_run_with_embeddings(
+            "delphi",
+            json!({"selection":"participant-visible-v1"}),
+            &fixture,
+            true,
+            &embedded,
+        );
+        let (source, embeddings) = job::source(&mut db.executor(), ENV, &run.job_id, 1424).unwrap();
+        admin
+            .batch_execute("INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)")
+            .unwrap();
+        for (id, text) in &embedded {
+            let assigned: i32 = admin.query_one("INSERT INTO comments(zid,pid,uid,txt,mod,active,velocity) VALUES(1424,0,1,$1,1,true,1) RETURNING tid", &[text]).unwrap().get(0);
+            admin
+                .execute(
+                    "UPDATE comments SET tid=$2 WHERE zid=1424 AND tid=$1",
+                    &[&assigned, id],
+                )
+                .unwrap();
+        }
+        admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'test',7,$1,0)",
+            &[&json!({"base-clusters":{"id":[]},"group-clusters":[],"repness":{}})]).unwrap();
+        admin
+            .execute(
+                "INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'test',7,$1)",
+                &[&json!({"bidToPid":[]})],
+            )
+            .unwrap();
+        let (topic_run, topics) =
+            report::topics_from_map(&source.map, &run.job_id, source.selection.clone()).unwrap();
+        let mut reader = db.admin();
+        reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let sparse = report::capture_sparse_after_snapshot(
+            &mut reader,
+            1424,
+            "test",
+            topic_run,
+            topics,
+            || {},
+        )
+        .unwrap();
+        drop(reader);
+        let mut captured = job::assemble(sparse, source, embeddings).unwrap();
+        // Build immutable synthetic atoms at the admission boundary. Their
+        // stored size/shape is valid; computation must classify its own refusal.
+        let id = captured.embeddings[0].id;
+        captured
+            .report
+            .comments
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .text = text.into();
+        captured.embeddings[0].text_sha256 = hex(&Sha256::digest(text.as_bytes()));
+        if invalid_embedding {
+            captured.embeddings[0].vector.fill(0.0);
+        }
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        assert!(spec["atom"]["wire"].as_str().unwrap().len() < job::MAX_ATOM_BYTES);
+        let reply = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        let job_id = reply["job_id"].as_str().unwrap();
+        report_numbers_job::run_worker_process(&db, &format!("refuse:{expected}"));
+        // Read after the worker process exits: these are durable outcomes,
+        // not just the calculator's return value or a captured log message.
+        let mut observer = db.admin();
+        let row = observer.query_one("SELECT state,last_error_code,attempt_count FROM polis_queue_jobs WHERE job_id=$1::text::uuid", &[&job_id]).unwrap();
+        assert_eq!(row.get::<_, String>(0), "dead");
+        assert_eq!(row.get::<_, String>(1), expected);
+        assert_eq!(row.get::<_, i32>(2), 1);
+        assert_eq!(
+            observer
+                .query_one(
+                    "SELECT count(*) FROM delphi_result_batches WHERE job_id=$1::text::uuid",
+                    &[&job_id]
+                )
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+        assert_eq!(
+            job::read_job(&mut db.executor(), ENV, job_id)
+                .unwrap()
+                .unwrap()
+                .1,
+            captured
+        );
+    }
+
+    #[test]
+    fn accepted_atom_preserves_document_size_refusal_in_worker() {
+        refused_atom(
+            &"x".repeat(1_048_576),
+            false,
+            "blocs_size_refusal_document_byte_limit",
+        );
+    }
+
+    #[test]
+    fn accepted_atom_preserves_codec_size_refusal_in_worker() {
+        refused_atom(
+            &"\"".repeat(270_000),
+            false,
+            "blocs_size_refusal_codec_row_byte_limit",
+        );
+    }
+
+    #[test]
+    fn accepted_atom_preserves_invalid_prerequisite_in_worker() {
+        refused_atom(
+            "Generated statement",
+            true,
+            "blocs_invalid_input_embedding_norm",
+        );
+    }
+
+    #[test]
+    fn public_fixture_capture_compute_store_and_worker_retry() {
+        use polis_topic_map::blocs_numbers;
+        use report::votes::SOURCE_AGREE_EXPORT;
+        use std::collections::BTreeSet;
+
+        let db = Db::new();
+        let mut admin = db.admin();
+        assert_eq!(
+            admin.query_one(
+                "SELECT count(*) FROM migrations WHERE name >= '000055' AND name < '000059' AND status='APPLIED' AND compat='additive'",
+                &[],
+            ).unwrap().get::<_, i64>(0),
+            4
+        );
+        let recorded: Value = serde_json::from_str(include_str!(
+            "../../polis-contracts/tests/fixtures/topic-report/biodiversity.inputs.json"
+        ))
+        .unwrap();
+        let comments = recorded["inputs"]["comments"].as_array().unwrap();
+        let mut embedded: Vec<_> = comments
+            .iter()
+            .map(|c| {
+                (
+                    i32::try_from(c["id"].as_i64().unwrap()).unwrap(),
+                    c["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        embedded.sort_by_key(|(id, _)| *id);
+        let visible: BTreeSet<_> = embedded.iter().map(|(id, _)| *id).collect();
+        // Public exports contain no original embeddings. The writer helper
+        // stores constant test vectors with a real closed receipt. This tests
+        // counts and explicit empty evidence, not semantic blocs discovery.
+        let fixture = support::run("biodiversity", 1424, None);
+        let (run, _) = db.writer_run_with_embeddings(
+            "delphi",
+            json!({"selection":"participant-visible-v1"}),
+            &fixture,
+            true,
+            &embedded,
+        );
+        let directory = std::fs::read_dir(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../delphi/real_data"),
+        )
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-biodiversity")
+        })
+        .unwrap();
+        let files: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let file = |suffix: &str| {
+            files
+                .iter()
+                .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(suffix))
+                .unwrap()
+        };
+        let math: Value =
+            serde_json::from_str(&std::fs::read_to_string(file("_math_blob.json")).unwrap())
+                .unwrap();
+        // Decode the explicitly named export convention, then encode every
+        // valid database write through the storage convention module.
+        let source_convention = StorageConvention {
+            agree: SOURCE_AGREE_EXPORT.parse().unwrap(),
+        };
+        let mut tx = admin.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1)",
+            &[],
+        )
+        .unwrap();
+        for (id, text) in &embedded {
+            // The release's insert trigger assigns contiguous ids. Restore
+            // the public fixture's sparse ids before loading its vote rows.
+            let assigned: i32 = tx.query_one("INSERT INTO comments(zid,pid,uid,txt,mod,active,velocity) VALUES(1424,0,1,$1,1,true,1) RETURNING tid", &[text]).unwrap().get(0);
+            tx.execute(
+                "UPDATE comments SET tid=$2 WHERE zid=1424 AND tid=$1",
+                &[&assigned, id],
+            )
+            .unwrap();
+        }
+        let insert = tx.prepare("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES(1424,$1,$2,$3,$4,false)").unwrap();
+        for line in std::fs::read_to_string(file("-votes.csv"))
+            .unwrap()
+            .lines()
+            .skip(1)
+        {
+            let fields: Vec<_> = line.split(',').collect();
+            let tid: i32 = fields[2].parse().unwrap();
+            if !visible.contains(&tid) {
+                continue;
+            }
+            let pid: i32 = fields[3].parse().unwrap();
+            let at: i64 = fields[0].parse().unwrap();
+            let choice = source_convention
+                .decode(Some(fields[4].parse().unwrap()))
+                .unwrap();
+            let value = i16::try_from(StorageConvention::CURRENT.encode(choice)).unwrap();
+            tx.execute(&insert, &[&pid, &tid, &value, &at]).unwrap();
+        }
+        tx.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'test',7,$1,$2)",
+            &[&math, &math["lastVoteTimestamp"].as_i64().unwrap()]).unwrap();
+        tx.execute(
+            "INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'test',7,$1)",
+            &[&json!({"bidToPid":math["base-clusters"]["members"]})],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let (source, embeddings) = job::source(&mut db.executor(), ENV, &run.job_id, 1424).unwrap();
+        let mut reader = db.admin();
+        reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let captured = job::capture(&mut reader, 1424, "test", source, embeddings).unwrap();
+        drop(reader);
+        let first = &comments[0];
+        let check = captured
+            .report
+            .comments
+            .iter()
+            .find(|c| i64::from(c.id) == first["id"].as_i64().unwrap())
+            .unwrap();
+        assert_eq!(
+            check.votes.agree, 45,
+            "public export agree-count self-check"
+        );
+        let numerical = job::computation_capture(&captured).unwrap();
+        let expected = serde_json::to_value(blocs_numbers::compute(&numerical).unwrap()).unwrap();
+        assert_eq!(expected["schema"], blocs_numbers::SCHEMA);
+        assert_eq!(expected["code_sha256"], blocs_numbers::code_digest());
+        assert_eq!(
+            expected["source"]["artifact_sha256"],
+            captured.source.map_sha256
+        );
+        assert!(expected["sets"].as_array().unwrap().is_empty());
+        assert!(expected["counts"]["ungrouped_people"].as_u64().unwrap() > 0);
+        let statement = expected["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == first["id"])
+            .unwrap();
+        for choice in ["agree", "disagree", "pass"] {
+            assert_eq!(statement["counts"][choice], first["votes"][choice]);
+        }
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        let admitted = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(admitted["outcome"], "enqueued", "{admitted}");
+        let id = admitted["job_id"].as_str().unwrap();
+        // Later live text changes cannot affect either worker attempt. The
+        // process helper also verifies all worker sessions close before the
+        // calculation, including across heartbeat renewals while it is parked.
+        admin
+            .execute(
+                "UPDATE comments SET txt='Later public fixture words '||tid::text WHERE zid=1424",
+                &[],
+            )
+            .unwrap();
+        report_numbers_job::run_worker_process(&db, "put");
+        admin.execute("UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2::text::uuid", &[&ENV,&id]).unwrap();
+        report_numbers_job::run_worker_process(&db, "finish");
+        let (_, replayed) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
+        assert_eq!(replayed, captured);
+        let expected_wire = job::select(&replayed, 1424, id).unwrap();
+        let rows = admin.query("SELECT f.codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2", &[&id,&job::FAMILY]).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let wire: String = row.get(0);
+            assert_eq!(wire, expected_wire);
+            let parts: Vec<Value> = wire
+                .lines()
+                .skip(1)
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let body = parts.iter().find(|r| r["part"]["S"] == "document").unwrap()["body"]["S"]
+                .as_str()
+                .unwrap();
+            let sha = &parts.iter().find(|r| r["part"]["S"] == "sha256").unwrap()["body"]["S"];
+            assert_eq!(sha, &json!(hex(&Sha256::digest(body.as_bytes()))));
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn blocs_capture_embeddings_private_atom_retry_and_reversal() {
+        let db = Db::new();
+        let mut admin = db.admin();
+        let mut guard = db.executor();
+        assert!(report::try_capture_lock(&mut guard).unwrap());
+        assert!(!report::try_capture_lock(&mut db.executor()).unwrap());
+        guard
+            .batch_execute("SELECT pg_advisory_unlock_all()")
+            .unwrap();
+        drop(guard);
+        assert!(report::try_capture_lock(&mut db.executor()).unwrap());
+        let fixture = support::run("biodiversity", 1424, Some(3));
+        let ids: Vec<i32> = fixture
+            .assignments
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["comment_id"]["N"].as_str().unwrap().parse().unwrap()
+            })
+            .collect();
+        let embedded: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, format!("Generated statement {id}")))
+            .collect();
+        let (run, _) = db.writer_run_with_embeddings(
+            "delphi",
+            json!({"selection":"participant-visible-v1"}),
+            &fixture,
+            true,
+            &embedded,
+        );
+        let (source, embeddings) = job::source(&mut db.executor(), ENV, &run.job_id, 1424).unwrap();
+        assert_eq!(embeddings.len(), 3);
+        assert_eq!(source.selection, Some("participant-visible-v1".into()));
+        assert!(job::source(&mut db.executor(), "another", &run.job_id, 1424).is_err());
+        assert!(job::source(&mut db.executor(), ENV, &run.job_id, 1425).is_err());
+        admin.batch_execute("INSERT INTO users(uid,hname) VALUES(2,'generated second voter'); INSERT INTO participants(zid,pid,uid) VALUES(1424,0,1),(1424,1,2); UPDATE conversations SET strict_moderation=true WHERE zid=1424").unwrap();
+        for (id, text) in &embedded {
+            admin.execute("INSERT INTO comments(zid,tid,pid,uid,txt,mod,active,velocity) VALUES(1424,$1,0,1,$2,1,true,1)",&[id,text]).unwrap();
+        }
+        admin
+            .execute(
+                "UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1",
+                &[&ids[2]],
+            )
+            .unwrap();
+        let main = json!({"base-clusters":{"id":[5]},"group-clusters":[{"id":3,"members":[5]}],"repness":{"3":[]}});
+        admin.execute("INSERT INTO math_main(zid,math_env,math_tick,data,last_vote_timestamp) VALUES(1424,'test',7,$1,100)",&[&main]).unwrap();
+        admin
+            .execute(
+                "INSERT INTO math_bidtopid(zid,math_env,math_tick,data) VALUES(1424,'test',7,$1)",
+                &[&json!({"bidToPid":[[0]]})],
+            )
+            .unwrap();
+        let vote = |db: &mut Client, pid: i32, tid: i32, choice: VoteChoice, at: i64| {
+            let value = i16::try_from(StorageConvention::CURRENT.encode(choice)).unwrap();
+            db.execute("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES(1424,$1,$2,$3,$4,false)",&[&pid,&tid,&value,&at]).unwrap();
+        };
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 10);
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 20);
+        vote(&mut admin, 1, ids[0], VoteChoice::Pass, 20);
+        vote(&mut admin, 0, ids[2], VoteChoice::Agree, 20);
+        let mut reader = db.admin();
+        reader
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        let (topic_run, topics) =
+            report::topics_from_map(&source.map, &run.job_id, source.selection.clone()).unwrap();
+        let sparse = report::capture_sparse_after_snapshot(
+            &mut reader,
+            1424,
+            "test",
+            topic_run,
+            topics,
+            || {
+                vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 25);
+                admin
+                    .execute(
+                        "UPDATE comments SET mod=0 WHERE zid=1424 AND tid=$1",
+                        &[&ids[1]],
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+        let captured = job::assemble(sparse, source.clone(), embeddings.clone()).unwrap();
+        admin
+            .execute(
+                "UPDATE comments SET mod=1 WHERE zid=1424 AND tid=$1",
+                &[&ids[1]],
+            )
+            .unwrap();
+        drop(reader);
+        assert_eq!(captured.embeddings.len(), 2);
+        assert_eq!(captured.votes.len(), 2);
+        assert_eq!(captured.votes[0].choice, VoteChoice::Agree);
+        assert_eq!(captured.votes[1].choice, VoteChoice::Pass);
+        assert_eq!(captured.membership.get(&0), Some(&0));
+        assert!(!captured.membership.contains_key(&1));
+        assert_eq!(captured.report.freshness.as_ref().unwrap().vote_count, 4);
+        let numerical = job::computation_capture(&captured).unwrap();
+        assert_eq!(numerical.people.len(), 2);
+        assert_eq!(numerical.people[0].group, Some(3));
+        assert_eq!(numerical.people[1].group, None);
+        assert_eq!(numerical.statements.len(), 2);
+        assert_eq!(
+            numerical.votes[0].storage_value,
+            StorageConvention::CURRENT.encode(VoteChoice::Agree)
+        );
+        assert_eq!(
+            numerical.votes[1].storage_value,
+            StorageConvention::CURRENT.encode(VoteChoice::Pass)
+        );
+        assert_eq!(numerical.source.math_tick, 7);
+        let spec = job::specification(ENV, 1424, &captured).unwrap();
+        assert_eq!(numerical.source.input_sha256, spec["atom"]["sha256"]);
+        let reply = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        let id = reply["job_id"].as_str().unwrap();
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..2)
+                .map(|_| {
+                    let spec = &spec;
+                    let mut client = db.executor();
+                    scope.spawn(move || {
+                        job::admit(&mut client, true, spec, &job::code_digest()).unwrap()
+                    })
+                })
+                .collect();
+            for call in calls {
+                assert_eq!(call.join().unwrap()["job_id"], id);
+            }
+        });
+        let mut later = captured.clone();
+        later.report.read_at_ms += 1;
+        let next = job::specification(ENV, 1424, &later).unwrap();
+        assert_ne!(next["key"], spec["key"]);
+        assert_eq!(
+            job::admit(&mut db.executor(), true, &next, &job::code_digest()).unwrap()["outcome"],
+            "refused"
+        );
+        let mut sql_spec = spec.clone();
+        let wire = sql_spec["atom"]
+            .as_object_mut()
+            .unwrap()
+            .remove("wire")
+            .unwrap();
+        for bad_spec in [
+            {
+                let mut v = sql_spec.clone();
+                v["atom"]["sha256"] = json!("0".repeat(64));
+                v
+            },
+            {
+                let mut v = sql_spec.clone();
+                v["version"] = json!(2);
+                v
+            },
+            {
+                let mut v = sql_spec.clone();
+                v["env"] = json!("other");
+                v
+            },
+            {
+                let mut v = sql_spec.clone();
+                v["source"]["job_id"] = json!(Uuid::new_v4().to_string());
+                v
+            },
+        ] {
+            assert!(
+                db.executor()
+                    .query_one(
+                        "SELECT pd_blocs_admit($1,$2,$3::text::uuid,1424,$4::text::jsonb,$5,$6)",
+                        &[
+                            &ENV,
+                            &spec["key"].as_str().unwrap(),
+                            &run.job_id,
+                            &bad_spec.to_string(),
+                            &wire.as_str().unwrap(),
+                            &job::code_digest()
+                        ]
+                    )
+                    .is_err()
+            );
+        }
+
+        let repeat = job::admit(&mut db.executor(), true, &spec, &job::code_digest()).unwrap();
+        assert_eq!(repeat["job_id"], id);
+        assert_eq!(repeat["outcome"], "existing");
+        let metadata: Value = db
+            .executor()
+            .query_one("SELECT pd_blocs_metadata($1,$2::text::uuid)", &[&ENV, &id])
+            .unwrap()
+            .get(0);
+        assert_eq!(metadata["sha256"], spec["atom"]["sha256"]);
+        assert_eq!(metadata["freshness"]["vote_count"], 4);
+        assert!(!metadata.to_string().contains("person"));
+        assert!(!metadata.to_string().contains("embedding"));
+        let mut denied = db.admin();
+        denied
+            .batch_execute("SET ROLE polis_topic_report_reader")
+            .unwrap();
+        assert!(
+            denied
+                .query_one("SELECT pd_blocs_atom($1,$2::text::uuid)", &[&ENV, &id])
+                .is_err()
+        );
+        drop(denied);
+        assert!(
+            admin
+                .batch_execute(include_str!(
+                    "../../../server/postgres/migrations/down/000058_remove_blocs_inputs.sql"
+                ))
+                .is_err()
+        );
+        admin.batch_execute("ROLLBACK; RESET ROLE").unwrap();
+        assert!(
+            admin
+                .execute("DELETE FROM math_job_inputs WHERE env=$1", &[&ENV])
+                .is_err()
+        );
+        vote(&mut admin, 0, ids[0], VoteChoice::Disagree, 30);
+        admin
+            .execute(
+                "UPDATE comments SET txt='Later words' WHERE zid=1424 AND tid=$1",
+                &[&ids[0]],
+            )
+            .unwrap();
+        let (_, replayed) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
+        assert_eq!(
+            replayed, captured,
+            "a new connection reconstructs everything from PostgreSQL"
+        );
+        assert_eq!(
+            job::select(&replayed, 1424, id).unwrap(),
+            job::select(&captured, 1424, id).unwrap()
+        );
+        assert_eq!(
+            job::capture(
+                &mut db.admin(),
+                1424,
+                "test",
+                source.clone(),
+                embeddings.clone()
+            )
+            .unwrap_err(),
+            "blocs_embedding_text_mismatch"
+        );
+        admin
+            .execute(
+                "UPDATE comments SET txt=$2 WHERE zid=1424 AND tid=$1",
+                &[&ids[0], &embedded[0].1],
+            )
+            .unwrap();
+        admin
+            .batch_execute("UPDATE math_bidtopid SET math_tick=8 WHERE zid=1424")
+            .unwrap();
+        assert!(
+            job::capture(
+                &mut db.admin(),
+                1424,
+                "test",
+                source.clone(),
+                embeddings.clone()
+            )
+            .is_err()
+        );
+        admin
+            .batch_execute("UPDATE math_bidtopid SET math_tick=7 WHERE zid=1424")
+            .unwrap();
+        vote(&mut admin, 0, ids[0], VoteChoice::Agree, 30);
+        assert!(job::capture(&mut db.admin(), 1424, "test", source, embeddings).is_err());
+        // Both admission paths share the active-generation quota.
+        let report_spec = report::specification(ENV, 1424, &captured.report).unwrap();
+        assert_eq!(
+            report::admit(
+                &mut db.executor(),
+                true,
+                &report_spec,
+                &report::code_digest()
+            )
+            .unwrap()["outcome"],
+            "refused"
+        );
+        // The computed document exercises this family's real fenced writer
+        // and seal. Retrying a lost finalization reply publishes only once.
+        let owner = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let job_uuid = Uuid::parse_str(id).unwrap();
+        let mut writer = db.executor();
+        let claim: Value = writer
+            .query_one(
+                "SELECT pq_claim($1,1::smallint,$2,$3,60,'derived')",
+                &[&ENV, &owner, &attempt],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(claim["job_id"], id, "{claim}");
+        let epoch: i64 = claim["lease_epoch"].as_str().unwrap().parse().unwrap();
+        let wire = job::select(&captured, 1424, id).unwrap();
+        assert!(
+            writer
+                .query_one(
+                    "SELECT pd_result_put_family($1,$2,$3,$4,$5,$6,$7)",
+                    &[
+                        &ENV,
+                        &job_uuid,
+                        &Uuid::new_v4(),
+                        &attempt,
+                        &epoch,
+                        &job::FAMILY,
+                        &wire
+                    ]
+                )
+                .is_err()
+        );
+        let put: Value = writer
+            .query_one(
+                "SELECT pd_result_put_family($1,$2,$3,$4,$5,$6,$7)",
+                &[
+                    &ENV,
+                    &job_uuid,
+                    &owner,
+                    &attempt,
+                    &epoch,
+                    &job::FAMILY,
+                    &wire,
+                ],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(put["sha256"], hex(&Sha256::digest(wire.as_bytes())));
+        let sealed: Value = writer
+            .query_one(
+                "SELECT pd_result_seal($1,$2,$3,$4,$5)",
+                &[&ENV, &job_uuid, &owner, &attempt, &epoch],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(sealed["families"], json!([job::FAMILY]));
+        drop(writer);
+        let (_, restarted) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
+        assert_eq!(
+            restarted, captured,
+            "replay survives a disconnect after seal"
+        );
+        let manifest=json!({"schema":"polis-jobs.output-manifest/2","job_id":id,"attempt_id":attempt.to_string(),
+            "stage":"delphi_derived","phase":"run","outcome":"succeeded","inputs":{},"outputs":[],
+            "models":{"embed":null,"topic":null,"narrative":null},"cost":{},"results":sealed}).to_string();
+        admin.execute("INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line) VALUES($1,$2,0,'manifest',$3)",&[&ENV,&attempt,&manifest]).unwrap();
+        for expected in ["succeeded", "already_succeeded"] {
+            let done: Value = db
+                .executor()
+                .query_one(
+                    "SELECT pq_finalize($1,$2,$3,$4,$5,'file:///generated/blocs-manifest.json',$6)",
+                    &[
+                        &ENV,
+                        &job_uuid,
+                        &owner,
+                        &attempt,
+                        &epoch,
+                        &hex(&Sha256::digest(manifest.as_bytes())),
+                    ],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(done["outcome"], expected);
+        }
+        assert_eq!(admin.query_one("SELECT codec_wire FROM delphi_result_families WHERE env=$1 AND batch_id=$2 AND family=$3",&[&ENV,&attempt,&job::FAMILY]).unwrap().get::<_,String>(0),wire);
     }
 }

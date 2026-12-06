@@ -17,7 +17,9 @@
 //!
 //! What it can reach, by construction: this module and the daemon loop in
 //! `polis-topic-map derived-worker` are Rust reading stored rows. They link no
-//! embedding model, UMAP, EVoC, namer or pipeline, spawn no process, and the
+//! embedding model, UMAP, EVoC or pipeline and spawn no process. Optional
+//! report text uses the typed naming HTTP client only after dropping the
+//! reader, with its own key and switch. The
 //! only SQL they send is the queue's own functions (`pq_claim`,
 //! `pq_heartbeat`, `pq_reap`, `pq_fail`, `pq_finalize`,
 //! `pd_result_put_family`, `pd_result_seal`) and the two stored-run readers
@@ -84,6 +86,8 @@ pub enum Fail {
     /// The source cannot be made into this job's map, now or later: the job
     /// ends dead with this one word, and is never retried.
     Permanent(&'static str),
+    /// An immutable blocs input was refused, with a bounded category/reason.
+    BlocsRefusal(String),
     /// The database or the transport failed: a retry within the queue's
     /// attempt budget (`max_attempts` 3, then dead).
     Transient(String),
@@ -93,6 +97,7 @@ impl Fail {
     pub fn code(&self) -> &str {
         match self {
             Self::Permanent(w) => w,
+            Self::BlocsRefusal(code) => code,
             Self::Transient(_) => "derived_transient",
         }
     }
@@ -388,6 +393,14 @@ pub struct Worker {
     pub cfg: Config,
     pub owner: String,
     rpc: Rpc,
+    pub text_settings: Option<crate::report_text::Settings>,
+    /// Separate read-only report login, opened only for the visibility check.
+    pub text_visibility: Option<Arc<Connector>>,
+    pub text_provider: Box<dyn crate::report_text::Provider>,
+    /// Park at the calculation boundary to observe database session ownership.
+    #[cfg(feature = "db-tests")]
+    #[doc(hidden)]
+    pub before_calculation: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn args(v: &[Value]) -> Vec<Value> {
@@ -401,6 +414,11 @@ impl Worker {
             owner: uuid::Uuid::new_v4().to_string(),
             cfg,
             rpc,
+            text_settings: None,
+            text_visibility: None,
+            text_provider: Box::new(crate::report_text::LiveProvider),
+            #[cfg(feature = "db-tests")]
+            before_calculation: None,
         })
     }
 
@@ -491,6 +509,10 @@ impl Worker {
         reply: Value,
         crash: Option<CrashAt>,
     ) -> Result<Pass, String> {
+        // Both ordinary and uncertain claims reach here. Neither the claim
+        // nor an earlier publication/reaper session may survive computation.
+        // Result publication (or failure) reconnects through the same RPC.
+        self.rpc.release();
         let attempt = attempt.to_owned();
         if reply["outcome"] != "owned" {
             return Ok(Pass::Idle);
@@ -518,7 +540,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.lease_seconds / 4).max(1)),
         );
         let started = Instant::now();
-        let result = self.attempt(&id, &job, &attempt, started, crash);
+        let result = self.attempt(
+            &id,
+            &job,
+            &attempt,
+            started,
+            crash,
+            reply["attempt_count"].as_u64().unwrap_or(0),
+        );
         heartbeat.stop();
         let pass = match result {
             Ok(p) => p,
@@ -526,7 +555,7 @@ impl Worker {
                 // No exit proof is claimed (`false`): this stage needs none.
                 let mut a = id.clone();
                 a.extend([
-                    json!(matches!(fail, Fail::Permanent(_))),
+                    json!(matches!(fail, Fail::Permanent(_) | Fail::BlocsRefusal(_))),
                     json!(fail.code()),
                     json!(false),
                 ]);
@@ -552,21 +581,134 @@ impl Worker {
         attempt: &str,
         started: Instant,
         crash: Option<CrashAt>,
+        attempt_count: u64,
     ) -> Result<Pass, Fail> {
         let deadline = Instant::now() + self.cfg.bounds.deadline;
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
-        let (source, read) =
-            read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
-        drop(reader);
-        let made = make(&read, job)?;
+        let text_job = crate::report_text::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?;
+        let blocs = crate::blocs_storage::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?;
+        let numbers = if blocs.is_none() {
+            crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
+                .map_err(Fail::Transient)?
+        } else {
+            None
+        };
+        let (source_job, conversation, family, wire, outcome, parts) =
+            if let Some(text_job) = text_job {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                {
+                    let connector = self
+                        .text_visibility
+                        .as_ref()
+                        .ok_or(Fail::Permanent("report_text_visibility_unavailable"))?;
+                    let mut visibility = connector
+                        .connect_bounded(deadline, Duration::from_secs(2))
+                        .map_err(|_| Fail::Permanent("report_text_visibility_unavailable"))?;
+                    crate::report_text::check_visibility(
+                        &mut visibility,
+                        text_job.zid,
+                        &text_job.report,
+                    )
+                    .map_err(|_| Fail::Permanent("report_text_visibility_refused"))?;
+                }
+                let text = crate::report_text::generate(
+                    &text_job.report,
+                    &text_job.task,
+                    job,
+                    attempt_count,
+                    self.text_settings.as_ref(),
+                    self.text_provider.as_mut(),
+                )
+                .map_err(|_| Fail::Permanent("report_text_not_generated"))?;
+                let wire = crate::report_text::wire(&text, &text_job.task, job, text_job.zid)
+                    .map_err(|_| Fail::Permanent("report_text_too_large"))?;
+                (
+                    text_job.source,
+                    text_job.zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "text".to_owned(),
+                    vec![text_job.task.part()],
+                )
+            } else if let Some((zid, inputs)) = blocs {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::blocs_storage::select(&inputs, zid, job)
+                    .map_err(|e| Fail::BlocsRefusal(crate::blocs_storage::refusal_code(&e)))?;
+                (
+                    inputs.report.run.job_id,
+                    zid.to_string(),
+                    crate::blocs_storage::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else if let Some((zid, inputs)) = numbers {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::report_numbers::select(&inputs, zid, job)
+                    .map_err(|_| Fail::Permanent("report_numbers_invalid"))?;
+                (
+                    inputs.run.job_id,
+                    zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else {
+                let (source, read) =
+                    read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let made = make(&read, job)?;
+                let (outcome, parts) = match &made.outcome {
+                    Outcome::Map { .. } => (
+                        "map".to_owned(),
+                        vec![
+                            stored::part::DOCUMENT,
+                            stored::part::GZIP,
+                            stored::part::EXECUTION,
+                            stored::part::SHA256,
+                        ],
+                    ),
+                    Outcome::NoMap { reason, .. } => (
+                        reason.as_str().to_owned(),
+                        vec![stored::part::EXECUTION, stored::part::NO_MAP],
+                    ),
+                };
+                (
+                    source.job_id,
+                    read.run.conversation_id.to_string(),
+                    stored::FAMILY,
+                    made.wire,
+                    outcome,
+                    parts,
+                )
+            };
         let crashed = || Ok(Pass::Crashed { job_id: job.into() });
         let mut put = id.to_vec();
-        put.extend([json!(stored::FAMILY), json!(made.wire)]);
+        put.extend([json!(family), json!(wire)]);
         let receipt = self
             .rpc
             .committed("pd_result_put_family", &put)
             .map_err(transient)?;
-        if receipt["sha256"] != hex(&Sha256::digest(made.wire.as_bytes())) {
+        if receipt["sha256"] != hex(&Sha256::digest(wire.as_bytes())) {
             return Err(Fail::Transient("put receipt".into()));
         }
         if crash == Some(CrashAt::AfterPut) {
@@ -576,35 +718,19 @@ impl Worker {
             .rpc
             .committed("pd_result_seal", id)
             .map_err(transient)?;
-        if results["batch_id"] != attempt || results["families"] != json!([stored::FAMILY]) {
+        if results["batch_id"] != attempt || results["families"] != json!([family]) {
             return Err(Fail::Transient("seal receipt".into()));
         }
         if crash == Some(CrashAt::AfterSeal) {
             return crashed();
         }
-        let conversation = read.run.conversation_id.to_string();
-        let (outcome, parts): (String, Vec<&str>) = match &made.outcome {
-            Outcome::Map { .. } => (
-                "map".into(),
-                vec![
-                    stored::part::DOCUMENT,
-                    stored::part::GZIP,
-                    stored::part::EXECUTION,
-                    stored::part::SHA256,
-                ],
-            ),
-            Outcome::NoMap { reason, .. } => (
-                reason.as_str().to_owned(),
-                vec![stored::part::EXECUTION, stored::part::NO_MAP],
-            ),
-        };
         let manifest = serde_json::to_string(&json!({
             "schema": "polis-jobs.output-manifest/2",
             "job_id": job, "attempt_id": attempt, "stage": STAGE,
             "phase": "run", "outcome": "succeeded",
             "inputs": {"math_env": null, "math_tick": null, "math_caching_tick": null,
                        "comment_set_sha256": null, "vote_hwm": null},
-            "outputs": [{"store": "postgres", "family": stored::FAMILY, "table": stored::FAMILY,
+            "outputs": [{"store": "postgres", "family": family, "table": family,
                          "rows": parts.len(),
                          "keys": parts.iter().map(|p| json!({"conversation_id": conversation, "part": p})).collect::<Vec<_>>()}],
             "models": {"embed": null, "topic": null, "narrative": null},
@@ -640,7 +766,7 @@ impl Worker {
         if word != "succeeded" && word != "already_succeeded" {
             return Err(Fail::Transient(format!("finalize: {word}")));
         }
-        log(job, attempt, "stored", &outcome, &source.job_id);
+        log(job, attempt, "stored", &outcome, &source_job);
         Ok(Pass::Stored {
             job_id: job.into(),
             outcome,
@@ -686,6 +812,10 @@ pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     };
     polis_queue_adapter::jobs::shutdown::install();
     let mut worker = Worker::new(cfg)?;
+    worker.text_settings = crate::report_text::Settings::load(&get)?;
+    if worker.text_settings.is_some() {
+        worker.text_visibility = Some(Arc::new(crate::report_text::visibility_connector(&get)?));
+    }
     while !polis_queue_adapter::jobs::shutdown::requested() {
         let _ = worker.reap();
         match worker.pass() {

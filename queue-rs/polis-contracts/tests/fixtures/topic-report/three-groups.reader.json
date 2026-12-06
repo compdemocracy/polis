@@ -1,0 +1,703 @@
+{
+  "schema": "polis-topic-report/1",
+  "run": {
+    "job_id": "00000000-0000-4000-8000-000000000001",
+    "created_at": "2026-11-01T00:00:00Z",
+    "selection": "participant_visible/1",
+    "topic_model": "example-namer"
+  },
+  "read_at_ms": 1764547200000,
+  "math": {
+    "env": "example",
+    "tick": 412
+  },
+  "conversation": {
+    "title": "What should our town do about its river?",
+    "participants": 170,
+    "comments": {
+      "submitted": 15,
+      "moderated_out": 3,
+      "waiting": 2
+    },
+    "first_vote_ms": 1764000000000,
+    "last_vote_ms": 1764500000000
+  },
+  "rule": {
+    "consensus": 0.8,
+    "group_share": 0.05,
+    "importance_least": 1,
+    "statement_least": 3,
+    "statement_most": 10,
+    "narrative_one_in": 3,
+    "narrative_least": 3,
+    "narrative_most": 10,
+    "side_tail": 0.05,
+    "split_within": 0.1,
+    "apart_most": 40
+  },
+  "groups": [
+    {
+      "id": 0,
+      "label": "A",
+      "members": 40,
+      "representative": [
+        {
+          "comment": 3,
+          "by": "agree"
+        },
+        {
+          "comment": 5,
+          "by": "agree"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "label": "B",
+      "members": 20,
+      "representative": [
+        {
+          "comment": 3,
+          "by": "disagree"
+        },
+        {
+          "comment": 5,
+          "by": "disagree"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "label": "C",
+      "members": 100,
+      "representative": [
+        {
+          "comment": 5,
+          "by": "agree"
+        }
+      ]
+    }
+  ],
+  "apart": [
+    3,
+    7
+  ],
+  "how_groups_differ": {
+    "groups": [
+      {
+        "group": "A",
+        "sentences": [
+          {
+            "clauses": [
+              {
+                "text": "Group A would have dogs on a lead by the river.",
+                "claims": [
+                  {
+                    "comment": 3,
+                    "sides": [
+                      {
+                        "group": "A",
+                        "side": "agrees"
+                      },
+                      {
+                        "group": "B",
+                        "side": "disagrees"
+                      },
+                      {
+                        "group": "C",
+                        "side": "split"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "group": "B",
+        "sentences": [
+          {
+            "clauses": [
+              {
+                "text": "Group B would let dogs run",
+                "claims": [
+                  {
+                    "comment": 3,
+                    "sides": [
+                      {
+                        "group": "A",
+                        "side": "agrees"
+                      },
+                      {
+                        "group": "B",
+                        "side": "disagrees"
+                      },
+                      {
+                        "group": "C",
+                        "side": "split"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "text": ", and is split on publishing what the cleaning costs, which the other groups want.",
+                "claims": [
+                  {
+                    "comment": 5,
+                    "sides": [
+                      {
+                        "group": "A",
+                        "side": "agrees"
+                      },
+                      {
+                        "group": "B",
+                        "side": "split"
+                      },
+                      {
+                        "group": "C",
+                        "side": "agrees"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "group": "C",
+        "sentences": []
+      }
+    ],
+    "offered": [
+      3,
+      5,
+      7
+    ],
+    "made": {
+      "job_id": "00000000-0000-4000-8000-000000000300",
+      "provider": "example",
+      "model": "example-model",
+      "effort": "high",
+      "instructions": {
+        "version": "example/1",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "numbers_sha256": "73fd433dcbef4d21bf66ea44a40338179b6aa1a6205fd8c25e27e3cbc29e9c7a",
+      "input_tokens": 1000,
+      "output_tokens": 100,
+      "thinking_tokens": 40,
+      "started_at_ms": 1764547201000,
+      "finished_at_ms": 1764547202000
+    }
+  },
+  "order": "importance",
+  "totals": {
+    "votes": 1245,
+    "important": 161,
+    "importance": 0.12931726907630522,
+    "consensus": 0.7102861055455668,
+    "consensus_either_way": 0.8108852276500653
+  },
+  "topics": [
+    {
+      "id": "0_1",
+      "level": 0,
+      "cluster": 1,
+      "name": "Clean water",
+      "also": [],
+      "inside": "1_1",
+      "comments": [
+        4,
+        5
+      ],
+      "votes": 452,
+      "important": 80,
+      "importance": 0.17699115044247787,
+      "consensus": 0.8941738432569886,
+      "consensus_either_way": 0.8941738432569886,
+      "included": [
+        4,
+        5
+      ],
+      "chosen": {
+        "narrative": true,
+        "statement": true
+      },
+      "narrative": null,
+      "statement": null
+    },
+    {
+      "id": "1_1",
+      "level": 1,
+      "cluster": 1,
+      "name": "The river and its banks",
+      "also": [],
+      "inside": null,
+      "comments": [
+        1,
+        4,
+        5,
+        6
+      ],
+      "votes": 642,
+      "important": 102,
+      "importance": 0.1588785046728972,
+      "consensus": 0.695409540504589,
+      "consensus_either_way": 0.876487960292686,
+      "included": [
+        1,
+        4,
+        5
+      ],
+      "chosen": {
+        "narrative": true,
+        "statement": true
+      },
+      "narrative": {
+        "topic": "1_1",
+        "lead": null,
+        "paragraphs": [
+          {
+            "title": "The summer fair",
+            "sentences": [
+              {
+                "clauses": [
+                  {
+                    "text": "Groups A and C would hold it by the river again; nobody in Group B has voted on that.",
+                    "citations": [
+                      6
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "made": {
+          "job_id": "00000000-0000-4000-8000-000000000100",
+          "provider": "example",
+          "model": "example-model",
+          "effort": "high",
+          "instructions": {
+            "version": "example/1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "numbers_sha256": "73fd433dcbef4d21bf66ea44a40338179b6aa1a6205fd8c25e27e3cbc29e9c7a",
+          "input_tokens": 1000,
+          "output_tokens": 100,
+          "thinking_tokens": 40,
+          "started_at_ms": 1764547201000,
+          "finished_at_ms": 1764547202000
+        }
+      },
+      "statement": {
+        "topic": "1_1",
+        "sentences": [
+          {
+            "clauses": [
+              {
+                "text": "We do not want a car park on the river bank.",
+                "citations": [
+                  1
+                ]
+              }
+            ]
+          }
+        ],
+        "offered": [
+          1,
+          4,
+          5
+        ],
+        "made": {
+          "job_id": "00000000-0000-4000-8000-000000000200",
+          "provider": "example",
+          "model": "example-model",
+          "effort": "high",
+          "instructions": {
+            "version": "example/1",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "prompt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "numbers_sha256": "73fd433dcbef4d21bf66ea44a40338179b6aa1a6205fd8c25e27e3cbc29e9c7a",
+          "input_tokens": 1000,
+          "output_tokens": 100,
+          "thinking_tokens": 40,
+          "started_at_ms": 1764547201000,
+          "finished_at_ms": 1764547202000
+        }
+      }
+    },
+    {
+      "id": "0_0",
+      "level": 0,
+      "cluster": 0,
+      "name": "The path",
+      "also": [
+        {
+          "id": "1_0",
+          "name": "Paths and roads"
+        }
+      ],
+      "inside": null,
+      "comments": [
+        0,
+        3,
+        7,
+        8
+      ],
+      "votes": 603,
+      "important": 59,
+      "importance": 0.0978441127694859,
+      "consensus": 0.7288818118467894,
+      "consensus_either_way": 0.7288818118467894,
+      "included": [
+        0,
+        8
+      ],
+      "chosen": {
+        "narrative": true,
+        "statement": false
+      },
+      "narrative": null,
+      "statement": null
+    },
+    {
+      "id": "0_2",
+      "level": 0,
+      "cluster": 2,
+      "name": "Events",
+      "also": [],
+      "inside": "1_1",
+      "comments": [
+        6
+      ],
+      "votes": 36,
+      "important": 2,
+      "importance": 0.05555555555555555,
+      "consensus": 0.7472222222222222,
+      "consensus_either_way": 0.7472222222222222,
+      "included": [],
+      "chosen": {
+        "narrative": false,
+        "statement": false
+      },
+      "narrative": null,
+      "statement": null
+    }
+  ],
+  "held_back": 1,
+  "comments": [
+    {
+      "id": 0,
+      "text": "The river path should stay open to everyone.",
+      "votes": {
+        "agree": 149,
+        "disagree": 2,
+        "pass": 6
+      },
+      "important": 30,
+      "importance": 0.1910828025477707,
+      "groups": [
+        {
+          "agree": 38,
+          "disagree": 0,
+          "pass": 0
+        },
+        {
+          "agree": 18,
+          "disagree": 0,
+          "pass": 1
+        },
+        {
+          "agree": 90,
+          "disagree": 2,
+          "pass": 4
+        }
+      ],
+      "consensus": 0.9643617021276595,
+      "consensus_either_way": 0.9643617021276595,
+      "inclusion": "agree",
+      "same_side": true,
+      "distance": 0.025000000000000022,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
+    },
+    {
+      "id": 1,
+      "text": "Build a car park on the river bank.",
+      "votes": {
+        "agree": 4,
+        "disagree": 143,
+        "pass": 7
+      },
+      "important": 20,
+      "importance": 0.12987012987012986,
+      "groups": [
+        {
+          "agree": 1,
+          "disagree": 36,
+          "pass": 2
+        },
+        {
+          "agree": 0,
+          "disagree": 19,
+          "pass": 0
+        },
+        {
+          "agree": 3,
+          "disagree": 88,
+          "pass": 5
+        }
+      ],
+      "consensus": 0.04730395052975698,
+      "consensus_either_way": 0.952696049470243,
+      "inclusion": "disagree",
+      "same_side": true,
+      "distance": 0.008271298593879234,
+      "sides": [
+        "disagrees",
+        "nobody_agreed",
+        "disagrees"
+      ]
+    },
+    {
+      "id": 3,
+      "text": "Dogs should be on a lead by the river.",
+      "votes": {
+        "agree": 82,
+        "disagree": 61,
+        "pass": 3
+      },
+      "important": 5,
+      "importance": 0.03424657534246575,
+      "groups": [
+        {
+          "agree": 30,
+          "disagree": 5,
+          "pass": 0
+        },
+        {
+          "agree": 2,
+          "disagree": 16,
+          "pass": 0
+        },
+        {
+          "agree": 50,
+          "disagree": 40,
+          "pass": 3
+        }
+      ],
+      "consensus": 0.5140618879749315,
+      "consensus_either_way": 0.5140618879749315,
+      "inclusion": "not_enough",
+      "same_side": false,
+      "distance": 0.6878378378378378,
+      "sides": [
+        "agrees",
+        "disagrees",
+        "split"
+      ]
+    },
+    {
+      "id": 4,
+      "text": "Plant more trees along the water.",
+      "votes": {
+        "agree": 150,
+        "disagree": 2,
+        "pass": 1
+      },
+      "important": 12,
+      "importance": 0.0784313725490196,
+      "groups": [
+        {
+          "agree": 36,
+          "disagree": 1,
+          "pass": 1
+        },
+        {
+          "agree": 19,
+          "disagree": 0,
+          "pass": 0
+        },
+        {
+          "agree": 95,
+          "disagree": 1,
+          "pass": 0
+        }
+      ],
+      "consensus": 0.9602302459445315,
+      "consensus_either_way": 0.9602302459445315,
+      "inclusion": "agree",
+      "same_side": true,
+      "distance": 0.030873888016745177,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
+    },
+    {
+      "id": 5,
+      "text": "The council should publish what the cleaning costs.",
+      "votes": {
+        "agree": 144,
+        "disagree": 9,
+        "pass": 2
+      },
+      "important": 8,
+      "importance": 0.05161290322580645,
+      "groups": [
+        {
+          "agree": 39,
+          "disagree": 0,
+          "pass": 0
+        },
+        {
+          "agree": 7,
+          "disagree": 9,
+          "pass": 1
+        },
+        {
+          "agree": 98,
+          "disagree": 0,
+          "pass": 1
+        }
+      ],
+      "consensus": 0.8033514001806684,
+      "consensus_either_way": 0.8033514001806684,
+      "inclusion": "agree",
+      "same_side": false,
+      "distance": 0.5455555555555556,
+      "sides": [
+        "agrees",
+        "split",
+        "agrees"
+      ]
+    },
+    {
+      "id": 6,
+      "text": "Hold the summer fair by the river again.",
+      "votes": {
+        "agree": 32,
+        "disagree": 3,
+        "pass": 1
+      },
+      "important": 2,
+      "importance": 0.05555555555555555,
+      "groups": [
+        {
+          "agree": 12,
+          "disagree": 1,
+          "pass": 0
+        },
+        {
+          "agree": 0,
+          "disagree": 0,
+          "pass": 0
+        },
+        {
+          "agree": 20,
+          "disagree": 2,
+          "pass": 1
+        }
+      ],
+      "consensus": 0.7472222222222222,
+      "consensus_either_way": 0.7472222222222222,
+      "inclusion": "too_few_votes",
+      "same_side": false,
+      "distance": 0.375,
+      "sides": [
+        "agrees",
+        "too_few_votes",
+        "agrees"
+      ]
+    },
+    {
+      "id": 7,
+      "text": "Close the road by the river on Sundays.",
+      "votes": {
+        "agree": 75,
+        "disagree": 74,
+        "pass": 7
+      },
+      "important": 9,
+      "importance": 0.057692307692307696,
+      "groups": [
+        {
+          "agree": 20,
+          "disagree": 18,
+          "pass": 1
+        },
+        {
+          "agree": 10,
+          "disagree": 9,
+          "pass": 0
+        },
+        {
+          "agree": 45,
+          "disagree": 47,
+          "pass": 6
+        }
+      ],
+      "consensus": 0.5127237419790611,
+      "consensus_either_way": 0.5127237419790611,
+      "inclusion": "not_enough",
+      "same_side": false,
+      "distance": 0.03563829787234046,
+      "sides": [
+        "split",
+        "split",
+        "split"
+      ]
+    },
+    {
+      "id": 8,
+      "text": "Lights on the path would make it safer at night.",
+      "votes": {
+        "agree": 131,
+        "disagree": 7,
+        "pass": 6
+      },
+      "important": 15,
+      "importance": 0.10416666666666667,
+      "groups": [
+        {
+          "agree": 35,
+          "disagree": 1,
+          "pass": 2
+        },
+        {
+          "agree": 16,
+          "disagree": 1,
+          "pass": 1
+        },
+        {
+          "agree": 80,
+          "disagree": 5,
+          "pass": 3
+        }
+      ],
+      "consensus": 0.9243799153055051,
+      "consensus_either_way": 0.9243799153055051,
+      "inclusion": "agree",
+      "same_side": true,
+      "distance": 0.05263157894736836,
+      "sides": [
+        "agrees",
+        "agrees",
+        "agrees"
+      ]
+    }
+  ]
+}

@@ -13959,6 +13959,22 @@
     {
       "path": "server/postgres/migrations/000054_add_narrative_credentials.sql",
       "sha256": "ccbd530627fca31a898822318a2ac56545a8ab18e7770c14ad3ef2b9e4a50b58"
+    },
+    {
+      "path": "server/postgres/migrations/000055_add_topic_report_family.sql",
+      "sha256": "dd4305418aae2c86cc84a18bdbe6d9524858f07cbf4a196a7406acfc69b8dd20"
+    },
+    {
+      "path": "server/postgres/migrations/000056_store_topic_report_inputs.sql",
+      "sha256": "05356085dc76ff15385e44923056d4abc0d52f84ace68475c44edf9ba36cc3eb"
+    },
+    {
+      "path": "server/postgres/migrations/000057_add_topic_report_reader.sql",
+      "sha256": "1062ebcf752af800d949d4961fbe1ac4bd6b9aedfb5775baf247a6e953bbf049"
+    },
+    {
+      "path": "server/postgres/migrations/000058_store_blocs_inputs.sql",
+      "sha256": "05cd4e263f504a5ba712a97323778250d0000ea5a77980b8d8ee19050cc53c2e"
     }
   ]
 }

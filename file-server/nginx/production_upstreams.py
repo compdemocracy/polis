@@ -220,7 +220,7 @@ def web_services(script, compose):
     started = set()
     for number, line in web_lines(script):
         # Unrelated shell text (including multi-line messages) needs no lexer.
-        if not re.search(r'\bdocker\b', line) and '${COMPOSE[@]}' not in line:
+        if not re.search(r'\b(?:docker|report_compose)\b', line) and '${COMPOSE[@]}' not in line:
             continue
         location = f'line {number}: {line.strip()}'
         try:
@@ -280,9 +280,13 @@ def web_services(script, compose):
                 command = command[1:]
             if command[:1] in (['run'], ['start']):
                 require(foreground_run(command), f'unrecognized direct container startup at {location}')
-        if '${COMPOSE[@]}' not in words:
+        compose_at = (words.index('${COMPOSE[@]}') if '${COMPOSE[@]}' in words else
+                      next((i for i in command_positions(words) if words[i] == 'report_compose'), None))
+        if compose_at is None:
             continue
-        command = words[words.index('${COMPOSE[@]}') + 1:]
+        command = words[compose_at + 1:]
+        if command == ['run', '--rm', '--no-deps', '-T', 'polis-api', 'check-topic-report-reader']:
+            continue
         if command in (['--profile', 'rust-api', 'down'], ['config', '--quiet']):
             continue
         require(command and command[0] == 'up', f'unrecognized web Compose command at {location}')

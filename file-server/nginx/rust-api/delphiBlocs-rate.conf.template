@@ -1,0 +1,6 @@
+
+# delphiBlocs: how many report requests this box sends to polis-api: 20 a
+# second, and 40 more at once (in the route's location). The key is a constant:
+# one state for the whole location on this box, whoever asks. Rendered only
+# when RUST_API_ROUTES names delphiBlocs.
+limit_req_zone polis_blocs zone=polis_blocs:1m rate=20r/s;
