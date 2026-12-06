@@ -255,7 +255,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
             jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None,
-            routing_settings_elsewhere=None, **kw):
+            routing_settings_elsewhere=None, previous_env=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
     env.update(fakes or {})
     if routing_settings_elsewhere is not None:
@@ -318,6 +318,10 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if previous is not None:
         (root / "opt/polis").mkdir()
         (root / "opt/polis/deployed-images.txt").write_text(previous)
+    if previous_env is not None:
+        checkout = root / "opt/polis/polis"
+        checkout.mkdir(parents=True, exist_ok=True)
+        (checkout / ".env").write_bytes(previous_env)
     # What an earlier deploy left at the keys' path: file text, or "dir".
     if jwks_stale is not None:
         (root / "opt/polis/polis").mkdir(parents=True, exist_ok=True)
@@ -2598,6 +2602,22 @@ BLOCS_READER = "POLIS_API_DELPHI_BLOCS_DATABASE_URL"
 WORKER_READER = "POLIS_TOPIC_REPORT_READ_DATABASE_URL"
 TEXT_KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
 SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
+
+
+@pytest.mark.parametrize("role", ["server", "delphi"])
+def test_ambiguous_scoped_quote_stops_before_service_changes(tmp_path, role):
+    previous = b"RUNNING_SETTING=yes\r\n"
+    document = f'{TEXT_KEY}="example-first-line\noption=example-second-line"'
+    proc, log = _deploy(tmp_path, role, env_extra=document, previous_env=previous)
+    assert proc.returncode != 0
+    assert TEXT_KEY in proc.stderr
+    output = proc.stdout + proc.stderr + "\n".join(log)
+    assert "example-first-line" not in output
+    assert "example-second-line" not in output
+    assert (tmp_path / "root/opt/polis/polis/.env").read_bytes() == previous
+    assert not _compose(log)
+    assert not _calls(log, "docker")
+    assert not _calls(log, "systemctl")
 
 
 def _report_model():

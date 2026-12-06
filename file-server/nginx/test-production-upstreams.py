@@ -127,7 +127,8 @@ printf 'location /example { proxy_pass http://%s; }' "$RUST_API_UPSTREAM" > "$1/
             for command in (check, f'if ! {check} >/dev/null 2>&1; then\nfi'):
                 self.assertEqual(web_services(command + '\n' + changed, COMPOSE), {'server', 'nginx-proxy', 'polis-api'})
             for line in (check.replace('--rm', '-d'), check + ' unexpected', 'report_compose up -d unexpected',
-                         check + ' &', check + ' | cat', check + ' && true', check + ' || true', check + '; true'):
+                         check + ' &', check + ' >/dev/null 2>&1 &',
+                         check + ' | cat', check + ' && true', check + ' || true', check + '; true'):
                 with self.subTest(line=line), self.assertRaises(ValueError):
                     web_services(line + '\n' + changed, COMPOSE)
 

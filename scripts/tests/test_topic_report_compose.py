@@ -219,7 +219,7 @@ class TopicReportCompose(unittest.TestCase):
 
     def test_malformed_scoped_assignments_never_enter_shared_env(self):
         for entry in (f"{KEY} private-test-value", f"export {KEY}: private-test-value", f"{KEY}='private-test-value\ncontinued-secret'",
-                      f"{KEY}=private-test-value\n{KEY}=duplicate", f"{KEY}='private-test-value"):
+                      f"{KEY}=private-test-value\n{KEY}=duplicate"):
             with self.subTest(entry=entry):
                 self.prepare(f"{READER}=postgres://capture@db.invalid/db\n{entry}\n"
                              f"{ROUTE_READER}=postgres://published@db.invalid/db\nUNRELATED=kept\n")
@@ -230,58 +230,82 @@ class TopicReportCompose(unittest.TestCase):
                 self.assertEqual(self.projection(self.compose(), API).returncode, 0)
                 self.assertNotEqual(self.projection(self.compose(), WORKER).returncode, 0)
 
-    def test_unterminated_provider_key_preserves_shared_settings(self):
+    def assert_split_refused(self, document, key):
+        before = (self.project / ".env").read_bytes()
+        settings = self.project / "service-settings"
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"),
+                                 "split", str(settings)], input=document, cwd=self.project,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, f"Refusing deployment settings: ambiguous quoted value for {key}\n")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual((self.project / ".env").read_bytes(), before)
+        self.assertFalse(any(path.is_file() for path in settings.rglob("*")))
+
+    def test_unterminated_provider_key_refuses_document(self):
         shared = ('DATABASE_SSL=true\nMATH_ENV=python\nJWT_PRIVATE_KEY="-----BEGIN TEST KEY-----\n'
                   'xyz\n-----END TEST KEY-----"\nOTHER=kept\n')
-        self.prepare(f'{KEY}="generated-unterminated\n' + shared)
-        self.assertEqual((self.project / ".env").read_bytes(), shared.encode())
-        self.assertEqual((self.project / f"service-settings/{WORKER}.env").read_bytes(), b"")
+        self.assert_split_refused(f'{KEY}="generated-unterminated\n' + shared, KEY)
 
-    def test_unterminated_value_before_another_scoped_assignment(self):
-        separate = runpy.run_path(str(ROOT / "scripts/topic-report-environment.py"))["separate"]
+    def test_wrapped_database_credentials_refuse_document(self):
+        for key, value in ((READER, 'postgres://\nreader:FAKEPW@replica.invalid/db"'),
+                           (ROUTE_READER, 'postgres://reader:\nFAKEPW@replica.invalid/db?\nsslmode=require"')):
+            with self.subTest(key=key):
+                self.assert_split_refused(f'X=1\n{key}="{value}\nY=2\n', key)
+
+    def test_unterminated_scoped_value_refuses_assignment_or_end_of_document(self):
         keys = (ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER)
         for index, key in enumerate(keys):
             following = keys[(index + 1) % len(keys)]
             for quote in ("'", '"'):
-                with self.subTest(key=key, quote=quote):
-                    tail = f"AFTER={quote}first\nlast{quote}"
-                    document = f"FIRST=kept\n{key}={quote}broken\n export {following} = 1\n{tail}"
-                    shared, settings = separate(document)
-                    self.assertEqual(settings, {key: None, following: "1"})
-                    self.assertEqual(shared, "FIRST=kept\n" + tail)
-                    shared, settings = separate(f"FIRST=kept\n{key}={quote}broken")
-                    self.assertEqual((shared, settings), ("FIRST=kept\n", {key: None}))
+                for tail in ("", "\ncontinued", f"\n export {following} = 1\nAFTER={quote}first\nlast{quote}"):
+                    with self.subTest(key=key, quote=quote, tail=tail):
+                        self.assert_split_refused(f"FIRST=kept\n{key}={quote}broken{tail}", key)
 
-    def test_generated_documents_preserve_shared_lines(self):
+    def test_generated_documents_preserve_shared_lines_or_refuse(self):
         separate = runpy.run_path(str(ROOT / "scripts/topic-report-environment.py"))["separate"]
         rng = random.Random(0)
         for case in range(4000):
-            lines, expected = [], []
+            lines, expected, private = [], [], []
+            refused_key = None
             for index in range(rng.randrange(12)):
                 key = rng.choice((ROUTE_READER, READER, KEY, SCOPE, BLOCS_READER))
                 quote = rng.choice(("'", '"'))
                 prefix = rng.choice(("", "  ", "\texport "))
                 separator = rng.choice(("=", " = ", ": "))
-                shared, block = rng.choice((
-                    (True, [f"{prefix}OTHER_{index}{separator}kept # ends in {quote}"]),
-                    (True, [f"{prefix}OTHER_{index}{separator}{quote}first", "body", f"last{quote} # end"]),
-                    (True, [f"# comment {index}", ""]),
-                    (False, [f"{prefix}{key}{separator}value"]),
-                    (False, [f"{prefix}{key}{separator}{quote}unfinished"]),
-                    (False, [f"{prefix}{key}{separator}{quote}first", "private body", f"last{quote}"]),
+                opener = f"{prefix}{key}{separator}{quote}"
+                owner, block = rng.choice((
+                    ("shared", [f"{prefix}OTHER_{index}{separator}kept # ends in {quote}"]),
+                    ("shared", [f"{prefix}OTHER_{index}{separator}{quote}first", "body", f"last{quote} # end"]),
+                    ("shared", [f"# comment {index} ends in {quote}", ""]),
+                    ("scoped", [f"{prefix}{key}{separator}value"]),
+                    ("scoped", [opener + "first", "private body", f"private end{quote}"]),
+                    ("scoped", [opener + "first", f"# private continuation {index}{quote}"]),
+                    ("ambiguous", [opener + "first", f"reader:private-{index}{quote}"]),
+                    ("ambiguous", [opener + "first", "private body", f"option=private-{index}{quote}"]),
+                    ("unfinished", [opener + "unfinished"]),
                 ))
+                if owner in ("ambiguous", "unfinished") and refused_key is None:
+                    refused_key = key
                 for line in block:
                     if not lines and rng.choice((True, False)):
                         line = "\ufeff" + line
                     lines.append(line + rng.choice(("\n", "\r\n")))
-                    if shared:
-                        expected.append(lines[-1])
+                    (expected if owner == "shared" else private).append(lines[-1])
+                if owner == "unfinished":
+                    break  # No terminator before EOF.
             if lines and rng.choice((True, False)):
                 lines[-1] = lines[-1].rstrip("\r\n")
-                if shared:
-                    expected[-1] = lines[-1]
+                (expected if owner == "shared" else private)[-1] = lines[-1]
             document = "".join(lines)
-            self.assertEqual(separate(document)[0], "".join(expected), (case, document))
+            if refused_key is not None:
+                with self.assertRaisesRegex(ValueError, refused_key, msg=(case, document)):
+                    separate(document)
+            else:
+                # Retain exactly the shared lines in order, with no line of a scoped value.
+                shared, _ = separate(document)
+                self.assertEqual(shared, "".join(expected), (case, document))
+                self.assertTrue(set(private).isdisjoint(shared.splitlines(keepends=True)), (case, document))
 
     def test_report_readers_cannot_share_a_login(self):
         self.prepare(f"{ROUTE_READER}=postgres://%72eader@primary.invalid/db\n"

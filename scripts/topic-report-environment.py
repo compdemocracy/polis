@@ -23,6 +23,10 @@ OWNERS = {API_READER: API, BLOCS_READER: API, WORKER_READER: WORKER, TEXT_KEY: W
 SETTING_NAME = re.compile(r"^\s*(?:export\s+)?([\w.-]+)(.*)$")
 
 
+class AmbiguousQuotedSetting(ValueError):
+    """The setting name is safe to report. Its value may contain credentials."""
+
+
 def logins(url, *, report=False):
     # Web clients can take the user from the authority or the query. Reserve
     # both names. Report URLs always name one login and cannot set a role.
@@ -85,16 +89,18 @@ def separate(document):
             if closing:
                 value = closing[1]
             else:
-                # Only consume a continuation when there is a terminator.
-                # A broken single-line setting cannot erase the rest of the deploy.
-                for i in range(index, len(lines)):
-                    continuation = lines[i].rstrip("\r\n")
+                while index < len(lines):
+                    continuation = lines[index].rstrip("\r\n")
                     following = SETTING_NAME.fullmatch(continuation)
+                    # This could be another setting or part of the credential.
                     if following and following[2].lstrip().startswith(("=", ":")):
                         break
-                    if end.fullmatch(continuation):
-                        index = i + 1
+                    index += 1
+                    closing = end.fullmatch(continuation)
+                    if closing:
                         break
+                if not closing:
+                    raise AmbiguousQuotedSetting(key)
                 value = None
         elif key not in (API_READER, BLOCS_READER, WORKER_READER, TEXT_KEY):
             # Scope and paths follow the ordinary unquoted setting syntax.
@@ -227,6 +233,8 @@ if __name__ == "__main__":
             json.dump(override(json.load(sys.stdin), OWNERS[reader], Path(sys.argv[2]), reader), sys.stdout)
         else:
             sys.exit("unknown report settings action")
+    except AmbiguousQuotedSetting as key:
+        sys.exit(f"Refusing deployment settings: ambiguous quoted value for {key}")
     except (KeyError, OSError, ValueError):
         # Paths, parse errors and values can contain credentials.
         if action in (API, WORKER):
