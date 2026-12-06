@@ -26,6 +26,10 @@ def cases():
     add('site remove',['example'],scope='local')
     # Successful statistics/optional importance are covered by generated HTTP tests.
     add('comment stats',['--conversation','invalid/id'],exit=2,scope='invalid-input')
+    # The topic report read is Rust-only and this fixture stores no topic
+    # report, so no row here reaches its route (routes.json); its reads, refusals
+    # and held-back form are covered by the generated HTTP tests.
+    add('topic report',['invalid/id'],exit=2,scope='invalid-input')
     add('api',['/api/v3/users'])
     add('join',[C],actor='participant')
     for path,args in [
