@@ -2075,10 +2075,8 @@ mod embeddings_table {
 }
 
 /// Migration 000041's run-record read, `pd_run_record(env, job)`, against the
-/// whole release chain: the executor role may call it and nothing else gains
-/// a grant (its login still cannot read the job tables it reads); it returns
-/// a seeded job's record from the tables in one statement; a job graph's root
-/// lists its other nodes.
+/// whole release chain. Checks the run record, its callers' grants, and the
+/// nodes listed by a job graph's root.
 mod run_record {
     use super::{ENV, LOGIN, admin_url, root, url_for};
     use postgres::{Client, NoTls};
@@ -2171,7 +2169,7 @@ mod run_record {
     }
 
     #[test]
-    fn the_executor_reads_a_seeded_jobs_record_and_nothing_else_is_granted() {
+    fn the_executor_reads_a_seeded_jobs_record_and_only_the_expected_roles_can_execute_it() {
         let db = FullDb::new();
         let mut admin = db.admin();
         let first = db.save("first");
@@ -2331,7 +2329,7 @@ mod run_record {
                 "{table}: {message:?}"
             );
         }
-        // Only the executor role may call it: a login outside it is refused.
+        // A login without a grant cannot call the function.
         let mut outsider =
             Client::connect(&url_for(&db.name, "run_record_outsider"), NoTls).unwrap();
         let err = outsider
@@ -2345,7 +2343,8 @@ mod run_record {
             "{message:?}"
         );
         // Its catalog shape: owned by the queue owner, a definer with a pinned
-        // search path, STABLE SQL, EXECUTE for the owner and the executor only.
+        // search path and STABLE SQL. Migration 000060 also grants EXECUTE
+        // to the blocs page reader for the source run's creation time.
         let shape = admin
             .query_one(
                 "SELECT pg_get_userbyid(p.proowner),p.prosecdef,p.provolatile::text,l.lanname,p.proconfig,\
@@ -2367,6 +2366,7 @@ mod run_record {
         assert_eq!(
             shape.get::<_, Vec<String>>(5),
             vec![
+                "polis_blocs_page_reader".to_owned(),
                 "polis_queue_executor".to_owned(),
                 "polis_queue_owner".to_owned()
             ]

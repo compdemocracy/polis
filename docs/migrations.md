@@ -233,7 +233,7 @@ before. `apply` never runs this release's pending SQL after a tolerated newer
 migration; that order is refused before any change. The rule only helps
 releases that contain it: a release built before it refuses every newer row.
 
-Declarations for 000019–000058 (the older code is the release just before each
+Declarations for 000019–000060 (the older code is the release just before each
 migration, as recorded in `release.txt` history):
 
 | Migration | Declared | Evidence |
@@ -266,7 +266,7 @@ migration, as recorded in `release.txt` history):
 | 000054 narrative credentials | additive | Two new tables and one new role without login, for a conversation owner's own model API key, kept sealed so that Polis can run a narrative report with it. `narrative_credentials`: one row per key; `credential_id` uuid primary key (made by the CLI and also sealed inside the ciphertext); `owner_uid` integer not null, references `users(uid)` on delete cascade; `provider` text, a lowercase name (the allowed providers are checked by the application, not listed here, so adding one needs no migration); `sealed` bytea, the ciphertext only (1 to 8192 bytes), NULL once revoked and required while active (two CHECKs); `sealing_key_ref` text; `hint` text of one to four characters (a CHECK keeps any longer piece of a key out of it); `status` text, a lowercase name, not a list; `monthly_ceiling_cents` integer, US cents, positive; `created_at`, `status_at` timestamptz. `narrative_credential_events`: the append-only history, holding no secret; identity `event_id`; `credential_id` (no foreign key, so the history outlives the key); `uid` references `users(uid)` on delete set null; `event` and `actor` lowercase names; `job_id`; `provider_request_id`; `created_at`. No column holds a plaintext key. Deleting an account deletes its keys and keeps its events with no account named. `polis_narrative_worker` (no login; an operator grants it to the narrative worker's login): `SELECT` on `narrative_credentials`, the ciphertext included, `UPDATE` of `status` and `status_at`, `INSERT` on the events. `polis_narrative_api` (000052) gains `INSERT` on `narrative_credentials`, `UPDATE` of `status`, `status_at` and `sealed` (so revoking sets the ciphertext to NULL), `SELECT` of every column except `sealed`, and `INSERT` on the events. No role may update or delete an event. No existing table, column, index, constraint, function, trigger, rule, view or row changes; the file creates no function, trigger or rule (the foreign keys add PostgreSQL's internal referential triggers). No earlier release names the tables or the role. Locks: the two foreign keys take SHARE ROW EXCLUSIVE on `users` until commit (milliseconds), as in 000048. While the file's transaction is held open after its last statement, vote, comment, participant and conversation writes take their locks `NOWAIT`, a participant is inserted, a conversation row updates and the next-comment reads answer; a write to `users` (a new anonymous participant's account, a first sign-in) waits for the commit (`server/postgres/migrations/test_000054.sh`). The file sets `lock_timeout` to 200 ms, as 000048 and for the same reason: beside an open transaction that wrote `users`, the same test shows the file giving up with nothing changed (no table, no role, no history row), so nobody waits longer than that, and the deploy is run again. The same test applies the chain, the up and the down as a login that is not a superuser and fails on any warning. Reversal: `down/000054_drop_narrative_credentials.sql`, run as the migrating login, refused while either table holds a row; it drops both tables and the role if the up created it (a role that existed before is kept, with the up's grant revoked); dropping the foreign keys takes ACCESS EXCLUSIVE on `users` until commit (milliseconds, 200 ms bound); a database test compares `pg_get_functiondef` of every public function and the whole schema dump with a database migrated to 000052. Number 000053 is reserved for another draft. |
 
 So a rollback to a release with this rule that lists 000027 starts beside
-000028–000031, 000038, 000039, 000041–000052, 000054–000058; a rollback past 000027 (or 000024) refuses, as it must: the
+000028–000031, 000038, 000039, 000041–000052, 000054–000060; a rollback past 000027 (or 000024) refuses, as it must: the
 earlier queue daemon would exit on the newer contract.
 
 ## Topic report storage
@@ -405,3 +405,36 @@ The initial admission path does not enforce a combined attributed-byte retention
 quota. A broader campaign needs that accounting, including uniquely retained
 source artifacts, before expansion; the atom and codec bounds alone do not
 provide a storage retention policy.
+
+## Derived queue functions by operation
+
+Migration `000059_derived_queue_by_operation.sql` adds
+`pq_claim_derived_by_operation` and `pq_reap_derived_by_operation`. A worker
+can claim or recover derived queue jobs for a specified list of operations.
+Both functions belong to `polis_queue_owner`, pin the search path to
+`pg_catalog, pg_temp`, and grant EXECUTE to `polis_queue_executor`. The
+migration revokes PUBLIC access.
+
+The forward migration installs functions and their grants with a 200 ms lock
+wait. It takes no locks on participation tables and updates no jobs. Older
+workers can continue to use the existing functions after an application rollback.
+For manual reversal, stop workers that call the new functions, then run
+`down/000059_remove_derived_queue_by_operation.sql`. It takes the migration
+advisory lock and drops only those two functions. It preserves jobs and runner
+history. Remove the receipt after a successful reversal before reapplying.
+
+## Report page readers
+
+Migration `000060_add_report_page_readers.sql` creates two NOLOGIN roles for
+the dedicated API connections. Both read report identity, moderation fields,
+conversation IDs for activity counts, selected result view columns, and stored
+artifact wire. The published topic report reader also reads the job timestamp
+and report input snapshot. The blocs reader calls the metadata and run record
+functions. The capture job keeps its separate reader.
+
+Role creation, comments and grants update PostgreSQL catalogs with a 200 ms
+lock wait. Participation reads and writes continue. To reverse, withdraw both
+routes and run `down/000060_remove_report_page_readers.sql` as the migrating
+login. This revokes the grants and drops the roles in one transaction. Grants
+in another database prevent the drop. The runner retains the receipt until
+an operator removes it after successful reversal.

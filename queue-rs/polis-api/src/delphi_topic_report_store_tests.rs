@@ -26,12 +26,7 @@ impl Database {
         let mut admin = db.connect("postgres");
         admin
             .batch_execute(&format!(
-                "DROP ROLE IF EXISTS {reader}; CREATE ROLE {reader} LOGIN;
-             GRANT polis_topic_report_reader TO {reader};
-             GRANT SELECT(report_id,zid) ON reports TO {reader};
-             GRANT SELECT ON delphi_result_jobs,delphi_result_publications TO {reader};
-             GRANT EXECUTE ON FUNCTION pd_result_artifact_wire(text,uuid,text),
-               pd_topic_report_atom(text,uuid) TO {reader};
+                "DROP ROLE IF EXISTS {reader}; CREATE ROLE {reader} LOGIN IN ROLE polis_topic_report_page_reader;
              INSERT INTO users(uid,hname) VALUES(1,'generated report owner');
              INSERT INTO conversations(zid,owner,topic) VALUES({},1,'generated report');
              INSERT INTO reports(report_id,zid) VALUES('{REPORT_ID}',{});",

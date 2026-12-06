@@ -40,6 +40,7 @@ use crate::from_run;
 use crate::stored::{self, Outcome, RunIdentity, Wires};
 use polis_queue_adapter::Completion;
 use polis_queue_adapter::jobs::lease::Heartbeat;
+use polis_queue_adapter::jobs::reaper::{Reaper, Selection};
 use polis_queue_adapter::jobs::rpc::Rpc;
 use polis_queue_adapter::jobs::transport::Connector;
 use serde_json::{Value, json};
@@ -49,6 +50,30 @@ use std::time::{Duration, Instant};
 
 /// The worker's switch: only `1` is on.
 pub const SWITCH: &str = "POLIS_JOBS_DERIVED_WORKER";
+pub const REPORT_ONLY: &str = "POLIS_JOBS_DERIVED_REPORT_ONLY";
+// The report-only setting includes blocs preview numbers jobs.
+const REPORT_OPERATIONS: &[&str] = &[
+    crate::report_numbers::OPERATION,
+    crate::report_text::OPERATION,
+    crate::blocs_storage::OPERATION,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Reports,
+}
+
+impl Scope {
+    pub fn load(get: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        match get(REPORT_ONLY).as_deref() {
+            None | Some("0") => Ok(Self::All),
+            Some("1") => Ok(Self::Reports),
+            _ => Err(format!("{REPORT_ONLY} must be 0 or 1")),
+        }
+    }
+}
+
 pub const CLASS: &str = "derived";
 pub const STAGE: &str = "delphi_derived";
 
@@ -393,6 +418,7 @@ pub struct Worker {
     pub cfg: Config,
     pub owner: String,
     rpc: Rpc,
+    scope: Scope,
     pub text_settings: Option<crate::report_text::Settings>,
     /// Separate read-only report login, opened only for the visibility check.
     pub text_visibility: Option<Arc<Connector>>,
@@ -409,11 +435,31 @@ fn args(v: &[Value]) -> Vec<Value> {
 
 impl Worker {
     pub fn new(cfg: Config) -> Result<Self, String> {
+        Self::with_scope(cfg, Scope::All)
+    }
+
+    pub fn with_scope(cfg: Config, scope: Scope) -> Result<Self, String> {
+        if scope == Scope::Reports {
+            let mut client = cfg.connector.connect().map_err(|e| e.to_string())?;
+            let ready: bool = client.query_one(
+                "SELECT coalesce(has_function_privilege(to_regprocedure(
+                    'public.pq_claim_derived_by_operation(text,smallint,uuid,uuid,integer,text[])'), 'EXECUTE'), false)
+                    AND coalesce(has_function_privilege(to_regprocedure(
+                    'public.pq_reap_derived_by_operation(text,uuid,integer,text[])'), 'EXECUTE'), false)",
+                &[],
+            ).map_err(|e| e.to_string())?.get(0);
+            if !ready {
+                return Err(format!(
+                    "{REPORT_ONLY} requires the derived claim and reap functions"
+                ));
+            }
+        }
         let rpc = Rpc::new(cfg.connector.clone(), &cfg.env);
         Ok(Self {
             owner: uuid::Uuid::new_v4().to_string(),
             cfg,
             rpc,
+            scope,
             text_settings: None,
             text_visibility: None,
             text_provider: Box::new(crate::report_text::LiveProvider),
@@ -425,8 +471,12 @@ impl Worker {
     /// One reaper pass over class `derived` (the daemon's own reaper).
     pub fn reap(&mut self) -> Result<usize, String> {
         let counters = polis_queue_adapter::jobs::readiness::Counters::default();
-        polis_queue_adapter::jobs::reaper::Reaper::new(self.cfg.lease_seconds, Duration::ZERO)
-            .tick(&mut self.rpc, CLASS, &self.owner, &counters)
+        let selection = match self.scope {
+            Scope::All => Selection::Class(CLASS),
+            Scope::Reports => Selection::DerivedOperations(REPORT_OPERATIONS),
+        };
+        Reaper::new(self.cfg.lease_seconds, Duration::ZERO)
+            .tick_selected(&mut self.rpc, selection, &self.owner, &counters)
             .map_err(|e| e.to_string())
     }
 
@@ -438,18 +488,22 @@ impl Worker {
     #[doc(hidden)]
     pub fn pass_until(&mut self, crash: Option<CrashAt>) -> Result<Pass, String> {
         let attempt = uuid::Uuid::new_v4().to_string();
+        let (function, filter) = match self.scope {
+            Scope::All => ("pq_claim", json!(CLASS)),
+            Scope::Reports => ("pq_claim_derived_by_operation", json!(REPORT_OPERATIONS)),
+        };
         let claim = self
             .rpc
             .call(
-                "pq_claim",
-                &args(&[
+                function,
+                &[
                     json!(self.cfg.env),
                     json!(1),
                     json!(self.owner),
                     json!(attempt),
                     json!(self.cfg.lease_seconds),
-                    json!(CLASS),
-                ]),
+                    filter,
+                ],
             )
             .map_err(|e| e.to_string())?;
         match claim {
@@ -786,6 +840,7 @@ fn log(job: &str, attempt: &str, event: &str, word: &str, detail: &dyn std::fmt:
 /// The daemon: off unless [`SWITCH`] is `1`; then reap and claim
 /// one job at a time until a shutdown signal.
 pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let scope = Scope::load(&get)?;
     if get(SWITCH).as_deref() != Some("1") {
         eprintln!(
             "{}",
@@ -811,14 +866,18 @@ pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         bounds,
     };
     polis_queue_adapter::jobs::shutdown::install();
-    let mut worker = Worker::new(cfg)?;
+    let mut worker = Worker::with_scope(cfg, scope)?;
     worker.text_settings = crate::report_text::Settings::load(&get)?;
     if worker.text_settings.is_some() {
         worker.text_visibility = Some(Arc::new(crate::report_text::visibility_connector(&get)?));
     }
     while !polis_queue_adapter::jobs::shutdown::requested() {
-        let _ = worker.reap();
+        let reaped = worker.reap();
+        if scope == Scope::Reports {
+            reaped?;
+        }
         match worker.pass() {
+            Err(error) if scope == Scope::Reports => return Err(error),
             Ok(Pass::Idle) | Err(_) => std::thread::sleep(Duration::from_secs(5)),
             Ok(_) => {}
         }
