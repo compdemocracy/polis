@@ -758,7 +758,7 @@ services:
   # scheduler needs to ask for derived jobs (docker-compose.derived.yml) are
   # the only ones it reads.
   #   Database: the job daemon's own login (QUEUE_DATABASE_URL, the queue
-  #   executor) and nothing else; never DATABASE_URL or a web pool. At most
+  #   executor). Report capture and visibility use a separate reader. At most
   #   three connections: the claim/put/finalize calls, the heartbeat, and the
   #   source read, which is opened per job and closed before the map is made.
   #   Box: it keeps nothing on the box. No volume, a read-only root and a
@@ -783,7 +783,16 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
+    # A private, service-specific file holds the report reader URL and paid
+    # text key. Raw values preserve dollar signs. Only the path is shared.
+    env_file:
+      - path: ${POLIS_TOPIC_REPORT_WORKER_ENV_FILE:-/dev/null}
+        required: false
+        format: raw
     environment:
+      - POLIS_JOBS_TOPIC_REPORT_NUMBERS=${POLIS_JOBS_TOPIC_REPORT_NUMBERS:-0}
+      - POLIS_JOBS_TOPIC_REPORT_TEXT=${POLIS_JOBS_TOPIC_REPORT_TEXT:-0}
+      - POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD=${POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD:-0}
       - POLIS_JOBS_DERIVED_WORKER=${POLIS_JOBS_DERIVED_WORKER:-0}
       # The env its jobs are in: the shadow's, where the scheduler asks for
       # them (the deploy hook refuses any other).
@@ -1025,7 +1034,14 @@ services:
         NODE_ENV: production
     env_file:
       - ${SERVER_ENV_FILE:-.env}
+      # The dedicated report route login belongs to this service alone.
+      - path: ${POLIS_TOPIC_REPORT_API_ENV_FILE:-/dev/null}
+        required: false
+        format: raw
     environment:
+      # Worker credentials have no use here, even if the wrong file is staged.
+      - POLIS_TOPIC_REPORT_READ_DATABASE_URL=
+      - POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY=
       # The routing comparison, and the stored comment scores it draws from,
       # run only in polis-api-shadow: empty here.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
@@ -1051,10 +1067,6 @@ services:
       # appends it to the project .env), the login that applied the
       # migrations and so can read the result store.
       - POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_MAP_DATABASE_URL:-${DATABASE_URL:-}}
-      # The topic report's own read-only pool (two connections; it reads
-      # nothing unless POLIS_API_DELPHI_TOPIC_REPORT_READS=1), on the same
-      # terms as the topic map's.
-      - POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL=${POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL:-${DATABASE_URL:-}}
       # The comment list's own read-only pools (GET /api/v3/comments: two
       # connections for rows, one for totals and moderator checks; they read
       # nothing unless POLIS_API_COMMENT_READS=1, which only the env file

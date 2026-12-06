@@ -398,6 +398,14 @@ derived_worker_report() {
     fi
     return 0
   fi
+  if grep -Eqx 'POLIS_JOBS_TOPIC_REPORT_(NUMBERS|TEXT)=1' .env; then
+    local workers
+    workers=$(compose ps -q delphi-derived-worker) || return 1
+    if [[ "$workers" == *$'\n'* ]]; then
+      echo "Multiple delphi-derived-worker containers are consuming the report queue; exactly one is required" >&2
+      return 1
+    fi
+  fi
   if containers_ready delphi-derived-worker; then
     echo "delphi-derived-worker running (POLIS_JOBS_DERIVED_WORKER=1)"
   else

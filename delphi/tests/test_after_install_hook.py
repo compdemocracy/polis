@@ -108,7 +108,7 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
-    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+    "jq": RECORD + 'stdin=$(cat)\n' + 'case "$*" in *POLIS_API_DELPHI_TOPIC_REPORT_READS*) exit "${FAKE_TOPIC_REPORT_CHECK:-0}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -2318,7 +2318,8 @@ def _early_program(name):
 
 def _jwks_check_program():
     """The jq -e program the hook checks what JWKS_URI answered with."""
-    (line,) = [line for line in HOOK_PATH.read_text().splitlines() if "| jq -e '" in line]
+    function = HOOK_PATH.read_text().split("jwks_usable() {", 1)[1].split("\n    }", 1)[0]
+    (line,) = [line for line in function.splitlines() if "| jq -e '" in line]
     return line.split("jq -e '", 1)[1].split("'", 1)[0]
 
 
@@ -2581,3 +2582,40 @@ def test_the_real_jq_names_exactly_the_empty_settings_the_signing_keys_need(envi
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == named + "\n"
     assert "not-printed" not in proc.stdout + proc.stderr
+
+@pytest.mark.parametrize("setting", ["POLIS_TOPIC_REPORT_READ_DATABASE_URL",
+                                     "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY",
+                                     "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"])
+def test_report_credentials_in_the_shared_document_are_refused_before_use(tmp_path, setting):
+    proc, log = _deploy(tmp_path, "delphi", env_extra=f"{setting}=generated-private-value")
+    assert proc.returncode != 0
+    assert "private-value" not in proc.stdout + proc.stderr
+    assert "POLIS_TOPIC_REPORT_WORKER_ENV_FILE" in proc.stderr
+    assert not any("polis-migrate:deploy deploy" in call for call in log)
+
+
+def test_invalid_report_route_settings_are_refused_before_service_replacement(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="delphiTopicReport", fakes={"FAKE_TOPIC_REPORT_CHECK": "1"})
+    assert proc.returncode != 0
+    assert "a dedicated POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL" in proc.stderr
+    assert "down" not in _compose(log)
+
+@pytest.mark.parametrize("changed,accepted", [
+    ({}, True),
+    ({"POLIS_API_DELPHI_TOPIC_REPORT_READS": "0"}, False),
+    ({"POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV": ""}, False),
+    ({"POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL": ""}, False),
+    ({"POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL": "postgres://web@replica/polis"}, False),
+    ({"QUEUE_DATABASE_URL": "postgres://published:generated@queue/polis"}, False),
+])
+def test_report_route_preflight_checks_the_effective_api_settings(changed, accepted):
+    block = HOOK_PATH.read_text().split('if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then', 1)[1]
+    program = block.split("jq -e '", 1)[1].split("' > /dev/null", 1)[0]
+    env = {"DATABASE_URL": "postgres://web@db/polis",
+           "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL": "postgres://published@db/polis",
+           "POLIS_API_DELPHI_TOPIC_REPORT_READS": "1",
+           "POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV": "shadow-report", **changed}
+    result = subprocess.run(["jq", "-e", program], input=json.dumps({"services": {"polis-api": {"environment": env}}}),
+                            capture_output=True, text=True)
+    assert result.returncode == (0 if accepted else 1)
+    assert result.stdout.strip() == ("true" if accepted else "false")

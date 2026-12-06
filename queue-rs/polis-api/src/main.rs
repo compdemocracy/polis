@@ -1248,7 +1248,9 @@ async fn startup() -> Result<Startup> {
             std::env::var(delphi_topic_report::ENV).ok().as_deref(),
         )?;
         state.delphi_topic_report_db = Some(db::Pool::new(
-            config::connector_for_dsn(&dsn, "polis-api-delphi-topic-report/1")?,
+            // The dedicated reader URL carries its own credential. The common
+            // pool can use a password file for a different database role.
+            config::connector_for_dsn_with_password(&dsn, "polis-api-delphi-topic-report/1", None)?,
             delphi_topic_report::pool_limits(),
         ));
     }

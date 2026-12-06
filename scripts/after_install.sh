@@ -59,6 +59,13 @@ fi
 
 echo "Retrieved pre-configured .env from SSM Parameter"
 
+# The shared document is also the server and migration environment. Report
+# credentials belong in the corresponding service's private env file.
+if printf '%s\n' "$PRE_CONFIGURED_ENV" | grep -E '^[[:space:]]*(export[[:space:]]+)?(POLIS_TOPIC_REPORT_READ_DATABASE_URL|POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY|POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL)[[:space:]]*[:=]' > /dev/null; then
+  echo "Report credentials must be supplied through POLIS_TOPIC_REPORT_WORKER_ENV_FILE or POLIS_TOPIC_REPORT_API_ENV_FILE" >&2
+  exit 1
+fi
+
 # --- Create/Overwrite .env file with pre-configured content ---
 echo "Creating/Overwriting .env file with pre-configured content from SSM"
 echo "$PRE_CONFIGURED_ENV" | sudo tee .env > /dev/null
@@ -130,6 +137,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # runs when either is selected. The list is split on commas and blanks, as
   # nginx's renderer splits it. Each shadow is refused together with the
   # route that writes what it observes.
+  TOPIC_REPORT_SELECTED=0
   VOTES_SHADOW_SELECTED=0
   POST_VOTES_SELECTED=0
   POST_COMMENTS_SELECTED=0
@@ -142,6 +150,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   NEXT_COMMENT_SELECTED=0
   for route in $(printf '%s' "$RUST_API_ROUTES_SELECTED" | tr ',' ' '); do
     case "$route" in
+      delphiTopicReport) TOPIC_REPORT_SELECTED=1 ;;
       votesShadow) VOTES_SHADOW_SELECTED=1; SHADOW_SELECTED=1 ;;
       commentsShadow) COMMENTS_SHADOW_SELECTED=1; SHADOW_SELECTED=1 ;;
       votesReadShadow) VOTES_READ_SHADOW_SELECTED=1; READS_SHADOW_SELECTED=1 ;;
@@ -173,6 +182,24 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   if [ "$NEXT_COMMENT_SHADOW_SELECTED" = 1 ] && [ "$NEXT_COMMENT_SELECTED" = 1 ]; then
     echo "nextCommentShadow and nextComment cannot be selected together; refusing service replacement" >&2
     exit 1
+  fi
+  if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
+    # Refuse incomplete route settings before replacing a serving API.
+    topic_report_route_ready() {
+      jq -e '
+      def login: (try capture("^postgres(?:ql)?://(?<user>[^:@/?#]+)(?::[^@/?#]*)?@").user catch null) // null;
+      .services["polis-api"].environment as $e |
+      ($e.POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL | login) as $reader |
+      $e.POLIS_API_DELPHI_TOPIC_REPORT_READS == "1" and
+      (($e.POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV // "") | startswith("shadow-")) and
+      $reader != null and
+      ([$e.DATABASE_URL, $e.POLIS_API_DATABASE_URL, $e.QUEUE_DATABASE_URL] | all(.[]; login != $reader))
+    ' > /dev/null
+    }
+    if ! sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | topic_report_route_ready; then
+      echo "delphiTopicReport requires POLIS_API_DELPHI_TOPIC_REPORT_READS, POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV and a dedicated POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL; refusing service replacement" >&2
+      exit 1
+    fi
   fi
   POLIS_API_START=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   case "$POLIS_API_START" in
@@ -598,11 +625,44 @@ fi
 
 # The derived worker must be the derived worker, able to log in to the job
 # queue, under the shadow's env (where the scheduler asks for its jobs), with
-# no other login and nothing on the box. jq prints the names of the settings
+# a separate reader for reports and nothing stored on the box. jq names settings
 # that are not so, never a value. Refused, it is not started; the deploy goes
 # on, as it does when its start fails. Never print config.
 if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
-  DELPHI_DERIVED_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile delphi-shadow --profile delphi-derived-worker config --format json | jq -r '.services as $s | ($s["delphi-derived-worker"] // {}) as $w | ($w.environment // {}) as $e | (($s["delphi-shadow-scheduler"].environment // {}).DELPHI_SHADOW_ENV // "") as $shadow | [(if ($w.command // []) == ["polis-topic-map", "derived-worker"] then empty else "delphi-derived-worker.command" end), (if ($e.POLIS_JOBS_DERIVED_WORKER // "") == "1" then empty else "delphi-derived-worker.POLIS_JOBS_DERIVED_WORKER" end), (if (($e.QUEUE_DATABASE_URL // "") | test("^[[:space:]]*$")) then "delphi-derived-worker.QUEUE_DATABASE_URL" else empty end), (if (($e.POLIS_JOBS_ENV // "") | test("^shadow-[a-z0-9_-]{1,57}$")) and ($e.POLIS_JOBS_ENV == $shadow) then empty else "delphi-derived-worker.POLIS_JOBS_ENV" end), (if ($e.POLIS_JOBS_TRANSPORT // "tls") == "tls" then (if ($e.POLIS_JOBS_CA_FILE // "") == "" then "delphi-derived-worker.POLIS_JOBS_CA_FILE" else empty end) elif ($e.POLIS_JOBS_TRANSPORT == "local" or $e.POLIS_JOBS_TRANSPORT == "loopback") then empty else "delphi-derived-worker.POLIS_JOBS_TRANSPORT" end), (if ($e.POLIS_JOBS_TRANSPORT // "tls") == "tls" and (($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) == "") then "delphi-derived-worker.POLIS_JOBS_HOST_ALLOWLIST" else empty end), (if ($e | has("DATABASE_URL")) then "delphi-derived-worker.DATABASE_URL" else empty end), (if (($w.volumes // []) | length) == 0 then empty else "delphi-derived-worker.volumes" end)] | join(" ")') \
+  derived_worker_settings_wrong() {
+    jq -r '.services as $s | ($s["delphi-derived-worker"] // {}) as $w | ($w.environment // {}) as $e | (($s["delphi-shadow-scheduler"].environment // {}).DELPHI_SHADOW_ENV // "") as $shadow |
+    def blank: (. // "") | test("^[[:space:]]*$");
+    def login: (try capture("^postgres(?:ql)?://(?<user>[^:@/?#]+)(?::[^@/?#]*)?@").user catch null) // null;
+    def wrong($key): "delphi-derived-worker." + $key;
+    ($e.POLIS_JOBS_TOPIC_REPORT_NUMBERS == "1" or $e.POLIS_JOBS_TOPIC_REPORT_TEXT == "1") as $report |
+    [(if ($w.command // []) == ["polis-topic-map", "derived-worker"] then empty else "delphi-derived-worker.command" end),
+     (if ($e.POLIS_JOBS_DERIVED_WORKER // "") == "1" then empty else "delphi-derived-worker.POLIS_JOBS_DERIVED_WORKER" end),
+     (if (($e.QUEUE_DATABASE_URL // "") | test("^[[:space:]]*$")) then "delphi-derived-worker.QUEUE_DATABASE_URL" else empty end),
+     (if (($e.POLIS_JOBS_ENV // "") | test("^shadow-[a-z0-9_-]{1,57}$")) and ($e.POLIS_JOBS_ENV == $shadow) then empty else "delphi-derived-worker.POLIS_JOBS_ENV" end),
+     (if ($e.POLIS_JOBS_TRANSPORT // "tls") == "tls" then (if ($e.POLIS_JOBS_CA_FILE // "") == "" then "delphi-derived-worker.POLIS_JOBS_CA_FILE" else empty end) elif ($e.POLIS_JOBS_TRANSPORT == "local" or $e.POLIS_JOBS_TRANSPORT == "loopback") then empty else "delphi-derived-worker.POLIS_JOBS_TRANSPORT" end),
+     (if ($e.POLIS_JOBS_TRANSPORT // "tls") == "tls" and (($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) == "") then "delphi-derived-worker.POLIS_JOBS_HOST_ALLOWLIST" else empty end),
+     (if ($e | has("DATABASE_URL")) then "delphi-derived-worker.DATABASE_URL" else empty end),
+     (if (($w.volumes // []) | length) == 0 then empty else "delphi-derived-worker.volumes" end),
+     (if (($e | keys) - ["POLIS_JOBS_DERIVED_WORKER", "POLIS_JOBS_ENV", "QUEUE_DATABASE_URL",
+           "POLIS_JOBS_TRANSPORT", "POLIS_JOBS_CA_FILE", "POLIS_JOBS_HOST_ALLOWLIST",
+           "POLIS_JOBS_TOPIC_REPORT_NUMBERS", "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD",
+           "POLIS_TOPIC_REPORT_READ_DATABASE_URL", "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY", "DATABASE_URL"] | length) > 0
+      then wrong("POLIS_TOPIC_REPORT_WORKER_ENV_FILE") else empty end),
+     (if $report then
+        ($e.POLIS_TOPIC_REPORT_READ_DATABASE_URL | login) as $reader |
+        if ($reader | blank) or
+           ([$e.QUEUE_DATABASE_URL, $s.server.environment.DATABASE_URL] |
+             any(.[]; login == $reader))
+        then wrong("POLIS_TOPIC_REPORT_READ_DATABASE_URL") else empty end
+      else empty end),
+     (if $report and $e.POLIS_JOBS_TRANSPORT != "tls" then wrong("POLIS_JOBS_TRANSPORT") else empty end),
+     (if $e.POLIS_JOBS_TOPIC_REPORT_TEXT == "1" then
+        (if ($e.POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY | blank) then wrong("POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY") else empty end),
+        (if (($e.POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD // "") | test("^[0-9]+$") and (tonumber >= 1 and tonumber <= 50000000))
+         then empty else wrong("POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD") end)
+      else empty end)] | join(" ")'
+  }
+  DELPHI_DERIVED_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile delphi-shadow --profile delphi-derived-worker config --format json | derived_worker_settings_wrong) \
     || DELPHI_DERIVED_WORKER_WRONG="unreadable"
   if [ -n "$DELPHI_DERIVED_WORKER_WRONG" ]; then
     echo "The derived topic map worker's composed settings cannot work ($DELPHI_DERIVED_WORKER_WRONG); not starting it" >&2
