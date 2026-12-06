@@ -1659,10 +1659,9 @@ refuses without it) on its own read-only pool,
 `comments`, `conversations` and vote counts, plus SELECT on
 `delphi_result_jobs`/`delphi_result_publications` and EXECUTE on
 `pd_result_artifact_wire(text,uuid,text)`/`pd_topic_report_atom(text,uuid)`):
-two connections, 50 ms to get one, 1 s a statement. The capture-only
-`polis_topic_report_reader` role does not itself grant the route's report/result
-reads; a dedicated route login needs those read grants too. Queue execution
-privileges are unnecessary. One absolute transport deadline covers the entire
+two connections, 50 ms to get one, 1 s a statement. Migration 000060 grants
+the required reads to `polis_topic_report_page_reader`. Create the dedicated
+route login as a member of this role. One absolute transport deadline covers the entire
 request's database operation.
 
 The participation path shares no connection and no place with it; it shares the
@@ -2729,12 +2728,10 @@ The reader checks published producer, source, atom digest, capture time and
 math tick, plus document schema, finite values, references, array shapes and
 count sums. It performs no numerical selection or fitting. It calls
 `pd_blocs_metadata`, never `pd_blocs_atom`, and never transfers the private
-8 MiB capture. The dedicated login needs the capture reader's column grants,
-SELECT on `reports(report_id,zid)`, `delphi_result_jobs` and
-`delphi_result_publications`, and EXECUTE on `pd_result_artifact_wire`,
-`pd_blocs_metadata` and `pd_run_record`. It needs neither raw input-table access
-nor queue-executor membership. Release migrations through 000058 are required;
-this reader adds no migration or grants.
+8 MiB capture. Create the dedicated login as a member of `polis_blocs_page_reader`
+from migration 000060. It grants the columns used for report lookup, visibility,
+activity counts and published results, plus EXECUTE on `pd_result_artifact_wire`,
+`pd_blocs_metadata` and `pd_run_record`.
 
 Current visibility is reread for every request, including conditional requests.
 A hidden core removes the whole set, its sample classifications and introductory

@@ -96,3 +96,10 @@ manual down leaves input bytes and migration history intact.
 for the next minor release after 2.52.0. Its release version is **UNASSIGNED**
 until publication. The first-deploy report and coordinator schema catalog pin
 the source hash. The manual down script is outside the forward release.
+
+## Report page readers
+
+`000060_add_report_page_readers.sql` follows 000059 as an additive migration
+in the same **UNASSIGNED** minor release. It grants separate read access for
+the published topic report and blocs preview. The release manifest selects
+the forward migration. The manual reversal lives under `down/`.

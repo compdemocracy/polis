@@ -607,8 +607,8 @@ Report jobs use the existing `delphi-derived-worker`. Enable `POLIS_JOBS_DERIVED
 | `POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD` | Lifetime reservation ceiling in millionths of a US dollar. Paid text requires an integer from 1 through 50000000. The default is zero. Set a matching hard limit on the dedicated provider workspace. |
 | `POLIS_TOPIC_REPORT_READ_DATABASE_URL` | Dedicated capture and visibility reader for the derived worker. Grant its login the `polis_topic_report_reader` role. |
 | `POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY` | Provider key for paid text processing on the derived worker. |
-| `POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` | Dedicated read-only login for published results and report identity reads on the main API. |
-| `POLIS_API_DELPHI_BLOCS_DATABASE_URL` | Dedicated read-only login for stored blocs previews on the main API. |
+| `POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` | Dedicated read-only login for published results and report identity reads on the main API. Create this login as a member of `polis_topic_report_page_reader`. |
+| `POLIS_API_DELPHI_BLOCS_DATABASE_URL` | Dedicated read-only login for stored blocs previews on the main API. Create this login as a member of `polis_blocs_page_reader`. |
 
 Put these four credentials in the fetched deployment settings as unquoted, single-line `NAME=value` entries. On each deploy the hook rebuilds private files under `/opt/polis/service-settings` with directory mode `0700` and file mode `0600`. It also writes the shared `.env` with mode `0600`, removing the credentials and worker scope before running Compose or migrations. A replacement host uses the same settings document. If a separate `SERVER_ENV_FILE` exists, web services use a copy with the scoped settings removed. If it is missing, they use the sanitized deployment document.
 
