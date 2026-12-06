@@ -111,6 +111,7 @@ fn app_with(stage: &Stage, rt: &tokio::runtime::Runtime, participation_writes: b
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(connector(), read_limits()),
         background: NotificationPool::new(db::Pool::writer(
@@ -126,6 +127,7 @@ fn app_with(stage: &Stage, rt: &tokio::runtime::Runtime, participation_writes: b
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: Some(FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
+            looks: db::Pool::new(connector(), commit_look_limits()),
             keys: Arc::new(keys(stage)),
             issuer: "fixture".into(),
             audience: "fixture".into(),

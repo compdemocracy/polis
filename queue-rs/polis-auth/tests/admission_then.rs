@@ -291,3 +291,64 @@ fn a_callback_that_swallows_a_statement_error_is_not_reported_as_committed() {
     assert_eq!(result, Err(ThenError::Unavailable));
     f.assert_clean();
 }
+
+#[test]
+fn the_claim_comes_after_the_transaction_id_read() {
+    let _serial = serial();
+    let mut f = Fixture::new();
+    // A callback that leaves the transaction aborted: the transaction id read
+    // that follows it fails, so the claim is never called and nothing commits.
+    let mut claimed = false;
+    let result = admit_then_claimed(
+        &mut f.db,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |tx, _| {
+            let _ = tx.execute("SELECT 1/0", &[]);
+            Ok::<_, &str>(())
+        },
+        |_| {
+            claimed = true;
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(ThenError::Unavailable)), "{result:?}");
+    assert!(!claimed);
+    assert_eq!(count(&mut f, "participants"), 0);
+}
+
+#[test]
+fn a_refused_claim_rolls_everything_back_and_an_accepted_one_commits() {
+    let _serial = serial();
+    let mut f = Fixture::new();
+    with_callback_rows(&mut f);
+    let refused = admit_then_claimed(
+        &mut f.db,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |tx, a| write_row(tx, a).map_err(|_| "write"),
+        |_| Err("abandoned"),
+    );
+    assert_eq!(refused, Err(ThenError::Callback("abandoned")));
+    assert_eq!(count(&mut f, "participants"), 0);
+    assert_eq!(count(&mut f, "callback_rows"), 0);
+
+    let mut seen = None;
+    let accepted = admit_then_claimed(
+        &mut f.db,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |tx, a| write_row(tx, a).map(|()| a.pid.0).map_err(|_| "write"),
+        |pid| {
+            seen = Some(*pid);
+            Ok(())
+        },
+    );
+    let Ok(Then::Created { admitted, value }) = accepted else {
+        panic!("expected a created person, got {accepted:?}");
+    };
+    assert_eq!(seen, Some(value));
+    assert_eq!(value, admitted.pid.0);
+    assert_eq!(count(&mut f, "participants"), 1);
+    assert_eq!(count(&mut f, "callback_rows"), 1);
+}

@@ -2342,3 +2342,6 @@ mod startup_wiring_tests;
 
 #[cfg(all(test, feature = "db-tests"))]
 mod older_database_shape_tests;
+
+#[cfg(test)]
+mod writer_reply_bounds_tests;

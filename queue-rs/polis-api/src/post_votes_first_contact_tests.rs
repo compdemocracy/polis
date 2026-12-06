@@ -83,6 +83,7 @@ fn app_with_lane_lifetime(
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(connector(), read_limits()),
         background: NotificationPool::new(db::Pool::writer(
@@ -102,6 +103,7 @@ fn app_with_lane_lifetime(
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: first_contact.then(|| FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
+            looks: db::Pool::new(connector(), commit_look_limits()),
             keys: Arc::new(keys(stage)),
             issuer: "fixture".into(),
             audience: "fixture".into(),
@@ -1519,6 +1521,9 @@ fn marked_for_node(out: &Outgoing) -> bool {
 /// What a first vote answers.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
+    /// 500, unmarked, Node's `polis_err_vote`: a claimed write never handed
+    /// to Node.
+    Failed,
     /// 502 with the pre-dispatch marker: nginx gives the request to Node.
     HandedBack,
     /// 200, unmarked, with the person's token as its last key and the
@@ -1533,6 +1538,7 @@ fn answer_of(out: &Outgoing, body: &str) -> Answer {
     let marked = marked_for_node(out);
     match out.status {
         502 if marked => Answer::HandedBack,
+        500 if !marked && body.contains(crate::post_votes::FAILED_WRITE) => Answer::Failed,
         200 if !marked && !reply_token(body).is_empty() => {
             let value: Value = serde_json::from_str(body).unwrap();
             if value["followOn"]["nextComment"] == "degraded" {
@@ -1575,6 +1581,7 @@ enum Counted {
     FirstContactHandedBack,
     Confirmed,
     Unresolved,
+    Aborted,
     Degraded,
     Served,
 }
@@ -1588,6 +1595,7 @@ impl Counted {
             Self::FirstContactHandedBack => &FIRST_CONTACT_HANDED_BACK,
             Self::Confirmed => &FIRST_CONTACT_CONFIRMED,
             Self::Unresolved => &FIRST_CONTACT_UNRESOLVED,
+            Self::Aborted => &FIRST_CONTACT_ABORTED,
             Self::Degraded => &DEGRADED,
             Self::Served => &SERVED,
         }
@@ -1673,7 +1681,7 @@ fn every_state_of_a_first_vote_writes_its_person_and_vote_together_or_neither() 
             on(9),
             Answer::HandedBack,
             false,
-            Counted::FirstContactHandedBack,
+            Counted::Aborted,
         ),
         (
             "the worker unwinds after the acknowledged COMMIT",
@@ -2075,7 +2083,8 @@ fn a_first_vote_handed_back_before_its_transaction_begins_never_commits_afterwar
 /// during its second look: the request asks the database itself. Committed,
 /// it answers the degraded 200 with the person's token, counted confirmed;
 /// never a hand-back. When the request's own look cannot tell either, it is
-/// the counted and logged unresolved hand-back.
+/// Node's error for a failed write, counted and logged unresolved; never a
+/// hand-back.
 #[test]
 fn a_first_vote_whose_task_ends_during_its_second_look_is_answered_by_the_request() {
     let stage = stage("first_contact_dropped_look");
@@ -2105,20 +2114,127 @@ fn a_first_vote_whose_task_ends_during_its_second_look_is_answered_by_the_reques
     assert_eq!(person_and_vote(&stage), after(before, true));
 
     // Still stalled when the request looks: its look's bound passes, and the
-    // vote is the counted unresolved hand-back. Both exist.
+    // vote is Node's error, counted unresolved. Both exist.
     let before = person_and_vote(&stage);
     let unresolved = Counted::Unresolved.read();
     let (observation, task) = paused_first_vote(&rt, &app, Fault::StatusReadStalls);
     observation.lock().unwrap().task.as_ref().unwrap().abort();
     let out = rt.block_on(task).unwrap();
     observation.lock().unwrap().worker_released = true;
-    assert_eq!(out.status, 502);
-    assert!(marked_for_node(&out));
+    assert_eq!(out.status, 500);
+    assert!(!marked_for_node(&out));
     assert!(
         Counted::Unresolved.read() > unresolved,
         "counted unresolved"
     );
     assert_eq!(person_and_vote(&stage), after(before, true));
+}
+
+/// A lost acknowledgement whose transaction still reads "in progress" at the
+/// second look's first reads: the look keeps asking, past the three reads
+/// and the 250 ms it once stopped at, inside the reply window, and answers
+/// what the database then says. Committed: the degraded 200 with the
+/// person's token, counted confirmed. Never a hand-back.
+#[test]
+fn a_second_look_keeps_asking_while_the_transaction_is_in_progress() {
+    let stage = stage("first_contact_keeps_asking");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let before = person_and_vote(&stage);
+    let confirmed = Counted::Confirmed.read();
+    let observation = DispatchObservation::default();
+    {
+        let mut state = observation.lock().unwrap();
+        state.fault = Some(Fault::StatusInProgressThenReal);
+        state.look_window = Some(Duration::from_secs(3));
+    }
+    let started = std::time::Instant::now();
+    let out = rt.block_on(async {
+        let mut route = Box::pin(crate::route::handle(app.clone(), first_request()));
+        std::future::poll_fn(|cx| {
+            observing_dispatch(&observation, || {
+                std::future::Future::poll(route.as_mut(), cx)
+            })
+        })
+        .await
+    });
+    let took = started.elapsed();
+    let reply = reply_of(&out);
+    assert_eq!(answer_of(&out, &reply), Answer::Degraded, "{reply}");
+    assert!(!marked_for_node(&out));
+    let reads = observation.lock().unwrap().status_reads;
+    assert!(reads > 5, "the look asked {reads} times");
+    assert!(
+        took > Duration::from_millis(250),
+        "the look kept asking past its old bound: {took:?}"
+    );
+    assert!(Counted::Confirmed.read() > confirmed, "counted confirmed");
+    assert_eq!(person_and_vote(&stage), after(before, true));
+}
+
+/// A first vote whose COMMIT's acknowledgement is lost and whose second
+/// look's read stalls inside a connection of the look pool, as on a database
+/// that has stopped answering, asking for `window`; and the route's task.
+fn stalled_look_first_vote(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    window: Duration,
+) -> (DispatchObservation, tokio::task::JoinHandle<Outgoing>) {
+    let observation = DispatchObservation::default();
+    {
+        let mut state = observation.lock().unwrap();
+        state.fault = Some(Fault::StatusReadStalls);
+        state.look_window = Some(window);
+    }
+    let watched = observation.clone();
+    let held = app.clone();
+    let task = rt.spawn(async move {
+        let mut route = Box::pin(crate::route::handle(held, first_request()));
+        std::future::poll_fn(|cx| {
+            observing_dispatch(&watched, || std::future::Future::poll(route.as_mut(), cx))
+        })
+        .await
+    });
+    assert!(
+        eventually(|| observation.lock().unwrap().worker_paused),
+        "the second look reached its stalled read"
+    );
+    (observation, task)
+}
+
+/// Two lost acknowledgements at once, each second look stalled inside a read
+/// that holds a connection of the look pool (both of its connections): first
+/// votes are still admitted and served by Rust, never handed to Node, because
+/// the look reads on a pool of its own and no admission waits in its queue.
+/// (When the look read on the identity read pool, both of its connections
+/// were the looks', and every first vote shed to Node before dispatch.) Let
+/// go, each look finds its COMMIT and answers with the person's token.
+#[test]
+fn two_lost_acknowledgements_at_once_leave_first_votes_admitted() {
+    let stage = stage("first_contact_two_looks");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let looks: Vec<_> = (0..commit_look_limits().size)
+        .map(|_| stalled_look_first_vote(&rt, &app, Duration::from_secs(5)))
+        .collect();
+    for _ in 0..3 {
+        let before = person_and_vote(&stage);
+        let (out, reply, _) = first_vote_with(&rt, &app, ballot("2plain"), None);
+        assert_eq!(answer_of(&out, &reply), Answer::Served, "{reply}");
+        assert!(!marked_for_node(&out), "admitted while two looks ask");
+        assert_eq!(person_and_vote(&stage), after(before, true));
+    }
+    for (observation, _) in &looks {
+        observation.lock().unwrap().worker_released = true;
+    }
+    for (_, task) in looks {
+        let out = rt.block_on(task).unwrap();
+        let reply = reply_of(&out);
+        assert_eq!(answer_of(&out, &reply), Answer::Degraded, "{reply}");
+        assert!(!marked_for_node(&out));
+        let pid = i32::try_from(claims(&stage, reply_token(&reply)).2).unwrap();
+        assert_eq!(stored_votes(&stage, pid, 7), vec![agree()]);
+    }
 }
 
 /// Whether this caller's first vote has reached `place`.
@@ -2151,7 +2267,10 @@ fn a_first_vote_held_after_its_claim_past_the_wait_is_answered_by_its_commit() {
     let (observation, task) = paused_first_vote(&rt, &app, Fault::PauseBeforeCommit);
     observation.lock().unwrap().hold.push(Hold::AfterClaim);
     // Most of the request's wait passes before the transaction begins.
-    std::thread::sleep(Duration::from_millis(2600).saturating_sub(started.elapsed()));
+    std::thread::sleep(
+        (crate::post_votes::FIRST_CONTACT_WAIT - Duration::from_millis(500))
+            .saturating_sub(started.elapsed()),
+    );
     observation.lock().unwrap().worker_released = true;
     assert!(
         eventually(|| reached(&observation, Hold::AfterClaim)),
@@ -2478,8 +2597,9 @@ fn a_first_vote_through_a_second_code_gets_the_code_node_signs() {
 }
 
 /// The writer's pools' evidence: the members' admission (reads) pool, the
-/// append pool, the first contact's pool and the identity read pool.
-fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 4] {
+/// append pool, the first contact's pool, the identity read pool and the
+/// second look's pool.
+fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 5] {
     let writer = app.post_votes.as_ref().unwrap();
     [
         writer.reads.evidence.snapshot(),
@@ -2492,16 +2612,24 @@ fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 4] {
             .evidence
             .snapshot(),
         writer.identity_reads.as_ref().unwrap().evidence.snapshot(),
+        writer
+            .first_contact
+            .as_ref()
+            .unwrap()
+            .looks
+            .evidence
+            .snapshot(),
     ]
 }
 
 /// A COMMIT whose acknowledgement is lost, with its transaction id, is looked
-/// at again on the identity read pool. Landed: the degraded 200, with a token
-/// that verifies for the one person and vote the transaction wrote, counted
-/// as confirmed and never handed back; the look takes one identity read
-/// connection and none of the members' admission pool, the append pool or the
-/// first contact's pool. Not landed (refused at COMMIT, or the session ended
-/// during it): a marked hand-back with nothing written and no token.
+/// at again on the second look's own pool. Landed: the degraded 200, with a
+/// token that verifies for the one person and vote the transaction wrote,
+/// counted as confirmed and never handed back; the look takes one connection
+/// of its own pool and none of the members' admission pool, the append pool,
+/// the first contact's pool or the identity read pool (admission's only). Not landed (refused at COMMIT, or the session ended
+/// during it): nothing written and no token; handed back, marked, for Node
+/// to store once while Node exists, and counted as aborted.
 #[test]
 fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() {
     let stage = stage("first_contact_second_look");
@@ -2548,35 +2676,56 @@ fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() 
     let after_pools = second_look_pools(&app);
     let acquired = |i: usize| after_pools[i][0] - pools[i][0];
     assert_eq!(
-        [acquired(0), acquired(1), acquired(2), acquired(3)],
-        [0, 0, 1, 2],
-        "members' reads, append, first contact, identity reads (admission and the second look)"
+        [
+            acquired(0),
+            acquired(1),
+            acquired(2),
+            acquired(3),
+            acquired(4)
+        ],
+        [0, 0, 1, 1, 1],
+        "members' reads, append, first contact, identity reads (admission), the second look's pool"
     );
 
+    // A COMMIT refusal, but every status read fails: the writer
+    // cannot confirm the rollback and must not permit replay. The person
+    // sees an error even though neither their identity nor vote was stored.
+    let before = person_and_vote(&stage);
+    let unresolved = Counted::Unresolved.read();
+    let (out, reply, _) = first_vote_with(&rt, &app, on(9), Some(Fault::StatusReadFails));
+    assert_eq!(person_and_vote(&stage), before);
+    assert_eq!(answer_of(&out, &reply), Answer::Failed, "{reply}");
+    assert_eq!(out.status, 500);
+    assert!(!marked_for_node(&out));
+    assert!(!reply.contains("token"));
+    assert!(Counted::Unresolved.read() > unresolved);
+
     // Not landed: refused at COMMIT, and the session ended during COMMIT.
+    // Nothing was stored: handed back, marked, for Node to store once.
     for (state, tid) in [
         ("refused at COMMIT", 9),
         ("the session ended during COMMIT", 10),
     ] {
         let before = person_and_vote(&stage);
-        let handed_back = Counted::FirstContactHandedBack.read();
+        let aborted = Counted::Aborted.read();
         let (out, reply, _) = first_vote_with(&rt, &app, on(tid), None);
         assert_eq!(answer_of(&out, &reply), Answer::HandedBack, "{state}");
+        assert!(marked_for_node(&out), "{state}: marked for Node");
         assert!(!reply.contains("token"), "{state}: no token");
         assert_eq!(person_and_vote(&stage), after(before, false), "{state}");
         assert!(
-            Counted::FirstContactHandedBack.read() > handed_back,
-            "{state}: counted as handed back"
+            Counted::Aborted.read() > aborted,
+            "{state}: counted as aborted"
         );
     }
 }
 
-/// A second look that cannot tell (its read fails, or the transaction is
-/// still in progress after every read) hands the vote back, marked, and
-/// counts it as unresolved: the case in which a person whose COMMIT landed is
-/// counted twice.
+/// A second look that cannot tell in its window (every read fails, or the
+/// transaction is still in progress) answers Node's error for a failed write,
+/// unmarked, and counts it as unresolved. The write had begun, so it is never
+/// handed to Node, which could create the person a second time.
 #[test]
-fn a_second_look_that_cannot_tell_is_handed_back_and_counted_unresolved() {
+fn a_second_look_that_cannot_tell_answers_nodes_error_and_counts_unresolved() {
     let stage = stage("first_contact_unresolved");
     let rt = runtime();
     let app = app(&stage, &rt, true);
@@ -2584,17 +2733,17 @@ fn a_second_look_that_cannot_tell_is_handed_back_and_counted_unresolved() {
         let before = person_and_vote(&stage);
         let unresolved = Counted::Unresolved.read();
         let (out, reply, _) = first_vote_with(&rt, &app, ballot("2plain"), Some(fault));
-        assert_eq!(answer_of(&out, &reply), Answer::HandedBack, "{fault:?}");
+        assert_eq!(answer_of(&out, &reply), Answer::Failed, "{fault:?}");
         assert!(!reply.contains("token"), "{fault:?}: no token");
-        // The COMMIT landed: Node, given the request, creates the person
-        // again. That is what the count and the line are for.
+        // The COMMIT landed; nothing is handed to Node, so nobody is
+        // created twice. The count and the line say it happened.
         assert_eq!(person_and_vote(&stage), after(before, true), "{fault:?}");
         assert!(Counted::Unresolved.read() > unresolved, "{fault:?}");
     }
 }
 
 /// A second look on a database that has stopped answering is cut at its
-/// bound: the first vote is handed back, counted unresolved, well before the
+/// bound: the first vote is answered Node's error, counted unresolved, well before the
 /// look's work ends; and a member's vote during the stall, which reads on the
 /// members' pools, is answered without waiting on it.
 #[test]
@@ -2640,7 +2789,7 @@ fn a_stalled_second_look_keeps_its_bound_and_never_delays_a_members_vote() {
             !observation.lock().unwrap().worker_released,
             "both answered while the second look stalled"
         );
-        assert!(marked_for_node(&out) && out.status == 502);
+        assert!(!marked_for_node(&out) && out.status == 500);
         assert!(
             first_took < Duration::from_secs(1),
             "the first vote waited {first_took:?} on a stalled second look"
@@ -2681,6 +2830,10 @@ enum Heard {
     Degraded,
     /// The request is gone: nobody is told.
     Nothing,
+    /// 500, unmarked, Node's `polis_err_vote`, no token: a claimed write
+    /// whose COMMIT cannot be told, never handed to Node. (One the database
+    /// reports aborted is `Marked`.)
+    Failed,
     /// Anything else: always a failure of the row.
     Other(u16, bool),
 }
@@ -2711,19 +2864,27 @@ struct Case {
     heard: Heard,
     /// What the vote's outcome is counted as, each time, exactly.
     counted: &'static [&'static str],
-    /// The one accepted case: the COMMIT's acknowledgement lost and the
-    /// second look unable to tell, handed back with both written.
+    /// An accepted marked hand-back with both written. None since a write
+    /// that has begun is never handed to Node: every row is false, and a
+    /// marked hand-back with both written fails any row.
     accepted: bool,
 }
 
 /// The first contact's four counters, in `/health` order of this table:
 /// handed back, confirmed, unresolved, unknown.
-const FIRST_CONTACT_COUNTERS: [&str; 4] = ["handed_back", "confirmed", "unresolved", "unknown"];
+const FIRST_CONTACT_COUNTERS: [&str; 5] = [
+    "handed_back",
+    "aborted",
+    "confirmed",
+    "unresolved",
+    "unknown",
+];
 const UNRESOLVED_ONCE: &[&str] = &["unresolved"];
 
-fn first_contact_counters() -> [u64; 4] {
+fn first_contact_counters() -> [u64; 5] {
     [
         &FIRST_CONTACT_HANDED_BACK,
+        &FIRST_CONTACT_ABORTED,
         &FIRST_CONTACT_CONFIRMED,
         &FIRST_CONTACT_UNRESOLVED,
         &FIRST_CONTACT_UNKNOWN,
@@ -2744,6 +2905,7 @@ fn heard_of(out: &Outgoing, body: &str) -> Heard {
     let token = body.contains(r#","auth":{"token":""#);
     match (out.status, marked, token) {
         (502, true, false) => Heard::Marked,
+        (500, false, false) if body.contains(crate::post_votes::FAILED_WRITE) => Heard::Failed,
         (200, false, true) => {
             let value: Value = serde_json::from_str(body).unwrap();
             if value["followOn"]["nextComment"] == "degraded" {
@@ -2913,7 +3075,10 @@ fn held_after_the_claim_past_the_wait(t: &Table) -> Seen {
     let started = std::time::Instant::now();
     let (observation, task) = paused_first_vote(&t.rt, &t.app, Fault::PauseBeforeCommit);
     observation.lock().unwrap().hold.push(Hold::AfterClaim);
-    std::thread::sleep(Duration::from_millis(2600).saturating_sub(started.elapsed()));
+    std::thread::sleep(
+        (crate::post_votes::FIRST_CONTACT_WAIT - Duration::from_millis(500))
+            .saturating_sub(started.elapsed()),
+    );
     observation.lock().unwrap().worker_released = true;
     assert!(
         eventually(|| reached(&observation, Hold::AfterClaim)),
@@ -3150,7 +3315,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             drive: the_transaction_id_read_fails_after_the_claim,
             both: neither,
             heard: Heard::Marked,
-            counted: &["handed_back"],
+            counted: &["aborted"],
             accepted: false,
         },
         Case {
@@ -3182,7 +3347,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             drive: commit_refused_found_aborted,
             both: neither,
             heard: Heard::Marked,
-            counted: &["handed_back"],
+            counted: &["aborted"],
             accepted: false,
         },
         Case {
@@ -3190,32 +3355,32 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             drive: session_ended_during_commit_found_aborted,
             both: neither,
             heard: Heard::Marked,
-            counted: &["handed_back"],
+            counted: &["aborted"],
             accepted: false,
         },
         Case {
             name: "8. the worker claims: acknowledgement lost, the look's read fails",
             drive: lost_acknowledgement_read_fails,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "8b. the worker claims: acknowledgement lost, the look finds it still in progress",
             drive: lost_acknowledgement_still_in_progress,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "8c. the worker claims: acknowledgement lost, the look stalls past its bound",
             drive: lost_acknowledgement_look_past_its_bound,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "9. the worker claims: the task aborted during the look, which finds it committed",
@@ -3229,9 +3394,9 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             name: "10. the worker claims: the task aborted, the look stalls past its bound",
             drive: task_aborted_look_past_its_bound,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "11. the worker claims: the request and the task gone, the look stalls past its bound",
