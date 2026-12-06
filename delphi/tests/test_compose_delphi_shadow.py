@@ -399,10 +399,8 @@ def test_the_derived_worker_is_off_by_default_and_has_its_own_report_credentials
     for key in ("POLIS_JOBS_TOPIC_REPORT_NUMBERS", "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"):
         assert off[key] == "0"
         assert _environment(worker, {key: "1"})[key] == "1"
-    for service, setting in ((WORKER, "POLIS_TOPIC_REPORT_WORKER_ENV_FILE"), ("polis-api", "POLIS_TOPIC_REPORT_API_ENV_FILE")):
-        file = {"path": "${" + setting + ":-/dev/null}", "required": False, "format": "raw"}
-        assert [name for name, other in services.items() if file in other.get("env_file", [])] == [service]
-    assert len(worker["env_file"]) == 1
+    assert "env_file" not in worker
+    assert services["polis-api"]["env_file"] == ["${SERVER_ENV_FILE:-.env}"]
     # Its jobs are in the shadow's env, where the scheduler asks for them.
     scheduler = _environment(services["delphi-shadow-scheduler"], {"DELPHI_SHADOW_ENV": "shadow-twin-1"})
     assert _environment(worker, {"DELPHI_SHADOW_ENV": "shadow-twin-1"})["POLIS_JOBS_ENV"] == scheduler["DELPHI_SHADOW_ENV"]

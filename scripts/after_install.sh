@@ -121,6 +121,7 @@ esac
 
 POLIS_API_IMAGE_AVAILABLE=1
 JWKS_SWITCHES_ON=""
+TOPIC_REPORT_SELECTED=0
 SHADOW_SELECTED=0
 COMMENTS_SHADOW_SELECTED=0
 READS_SHADOW_SELECTED=0
@@ -130,14 +131,14 @@ NEXT_COMMENT_SHADOW_SELECTED=0
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # Resolve the new revision's environment before pulling images. The previous
   # image override is not needed here. Never print config: it contains credentials.
-  RUST_API_ROUTES_SELECTED=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
+  WEB_MODEL=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json)
+  RUST_API_ROUTES_SELECTED=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
   RUST_API_ROUTES_NAMED=$(printf '%s' "$RUST_API_ROUTES_SELECTED" | tr -d ', \t\r\n')
   # votesShadow: nginx copies each vote Node answers to polis-api-shadow.
   # commentsShadow: the same for each comment, to the same service, which
   # runs when either is selected. The list is split on commas and blanks, as
   # nginx's renderer splits it. Each shadow is refused together with the
   # route that writes what it observes.
-  TOPIC_REPORT_SELECTED=0
   VOTES_SHADOW_SELECTED=0
   POST_VOTES_SELECTED=0
   POST_COMMENTS_SELECTED=0
@@ -183,23 +184,12 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     echo "nextCommentShadow and nextComment cannot be selected together; refusing service replacement" >&2
     exit 1
   fi
-  if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
-    # Refuse incomplete route settings before replacing a serving API.
-    topic_report_route_ready() {
-      jq -e '
-      def login: (try capture("^postgres(?:ql)?://(?<user>[^:@/?#]+)(?::[^@/?#]*)?@").user catch null) // null;
-      .services["polis-api"].environment as $e |
-      ($e.POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL | login) as $reader |
-      $e.POLIS_API_DELPHI_TOPIC_REPORT_READS == "1" and
-      (($e.POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV // "") | startswith("shadow-")) and
-      $reader != null and
-      ([$e.DATABASE_URL, $e.POLIS_API_DATABASE_URL, $e.QUEUE_DATABASE_URL] | all(.[]; login != $reader))
-    ' > /dev/null
-    }
-    if ! sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | topic_report_route_ready; then
-      echo "delphiTopicReport requires POLIS_API_DELPHI_TOPIC_REPORT_READS, POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV and a dedicated POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL; refusing service replacement" >&2
-      exit 1
-    fi
+  REPORT_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_TOPIC_REPORT_READS // ""')
+  unset WEB_MODEL
+  if { [ "$TOPIC_REPORT_SELECTED" = 1 ] && [ "$REPORT_READ_SWITCH" != 1 ]; } ||
+     { [ "$TOPIC_REPORT_SELECTED" = 0 ] && [ "$REPORT_READ_SWITCH" = 1 ]; }; then
+    echo "delphiTopicReport and POLIS_API_DELPHI_TOPIC_REPORT_READS=1 must be selected together; refusing service replacement" >&2
+    exit 1
   fi
   POLIS_API_START=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   case "$POLIS_API_START" in
@@ -498,6 +488,30 @@ DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml 
 # only this Compose project below; never remove unrelated containers or prune here.
 "${COMPOSE[@]}" config --quiet
 
+# Keep the selected service's credentials out of the project environment and
+# image override. Preflight and start use the same private snapshot. Other
+# services and future deployments use the ordinary Compose files.
+REPORT_OVERRIDE=""
+report_environment() {
+  REPORT_OVERRIDE=$("${COMPOSE[@]}" --profile rust-api --profile delphi-derived-worker config --format json |
+    sudo python3 scripts/topic-report-environment.py "$1")
+}
+
+report_compose() {
+  if [ -n "$REPORT_OVERRIDE" ]; then
+    printf '%s\n' "$REPORT_OVERRIDE" | "${COMPOSE[@]}" -f - "$@"
+  else
+    "${COMPOSE[@]}" "$@"
+  fi
+}
+
+if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
+  report_environment polis-api
+  # Construct the same report connector as startup, with the pulled image's CA
+  # and the selected environment. This command opens no database connection.
+  report_compose run --rm --no-deps -T polis-api check-topic-report-reader
+fi
+
 # The signing keys: no file is left from an earlier deploy when no switch needs
 # one, and when one does, what starts must be the main polis-api with the file
 # mounted read-only where the path names it (its own settings intact) while
@@ -628,7 +642,7 @@ fi
 # a separate reader for reports and nothing stored on the box. jq names settings
 # that are not so, never a value. Refused, it is not started; the deploy goes
 # on, as it does when its start fails. Never print config.
-if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
+if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
   derived_worker_settings_wrong() {
     jq -r '.services as $s | ($s["delphi-derived-worker"] // {}) as $w | ($w.environment // {}) as $e | (($s["delphi-shadow-scheduler"].environment // {}).DELPHI_SHADOW_ENV // "") as $shadow |
     def blank: (. // "") | test("^[[:space:]]*$");
@@ -662,8 +676,18 @@ if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
          then empty else wrong("POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD") end)
       else empty end)] | join(" ")'
   }
-  DELPHI_DERIVED_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile delphi-shadow --profile delphi-derived-worker config --format json | derived_worker_settings_wrong) \
-    || DELPHI_DERIVED_WORKER_WRONG="unreadable"
+  check_derived_worker() {
+    local model report_jobs
+    local profiles=(--profile delphi-shadow --profile delphi-derived-worker)
+    model=$("${COMPOSE[@]}" "${profiles[@]}" config --format json) || return 1
+    report_jobs=$(printf '%s\n' "$model" | jq -r '.services["delphi-derived-worker"].environment | (.POLIS_JOBS_TOPIC_REPORT_NUMBERS == "1" or .POLIS_JOBS_TOPIC_REPORT_TEXT == "1")') || return 1
+    if [ "$report_jobs" = true ]; then
+      report_environment delphi-derived-worker || return 1
+      model=$(report_compose "${profiles[@]}" config --format json) || return 1
+    fi
+    DELPHI_DERIVED_WORKER_WRONG=$(printf '%s\n' "$model" | derived_worker_settings_wrong)
+  }
+  check_derived_worker || DELPHI_DERIVED_WORKER_WRONG="unreadable"
   if [ -n "$DELPHI_DERIVED_WORKER_WRONG" ]; then
     echo "The derived topic map worker's composed settings cannot work ($DELPHI_DERIVED_WORKER_WRONG); not starting it" >&2
     DELPHI_DERIVED_WORKER_SELECTED=0
@@ -747,7 +771,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   "${COMPOSE[@]}" up -d server nginx-proxy client-participation-alpha --no-build --force-recreate
   if [ "$POLIS_API_IMAGE_AVAILABLE" = 1 ] && { [ "$POLIS_API_START" = 1 ] || [ -n "$RUST_API_ROUTES_NAMED" ]; }; then
     # Only a selected route makes Rust startup a requirement of this deploy.
-    if ! "${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate polis-api; then
+    if ! report_compose up -d --no-deps --no-build --force-recreate polis-api; then
       echo "polis-api start failed" >&2
       if [ -n "$RUST_API_ROUTES_NAMED" ]; then
         exit 1
@@ -996,7 +1020,7 @@ fi
 # before the scheduler, so a map job asked for is one a worker runs.
 if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
   echo "POLIS_JOBS_DERIVED_WORKER=1: starting the derived topic map worker (delphi-derived-worker)"
-  if ! "${COMPOSE[@]}" up -d delphi-derived-worker --no-build --force-recreate; then
+  if ! report_compose up -d delphi-derived-worker --no-build --force-recreate; then
     echo "The derived topic map worker did not start; the deploy continues without it" >&2
     DELPHI_DERIVED_WORKER_SELECTED=0
   fi

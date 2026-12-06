@@ -1241,18 +1241,10 @@ async fn startup() -> Result<Startup> {
     {
         // The topic report reads the same env's results as the topic map's
         // shadow side, on its own pool, and no identity.
-        let dsn = std::env::var("POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL").context(
-            "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL is required for topic report reads",
-        )?;
-        state.delphi_topic_report_env = delphi_topic_report::env_from_setting(
-            std::env::var(delphi_topic_report::ENV).ok().as_deref(),
-        )?;
-        state.delphi_topic_report_db = Some(db::Pool::new(
-            // The dedicated reader URL carries its own credential. The common
-            // pool can use a password file for a different database role.
-            config::connector_for_dsn_with_password(&dsn, "polis-api-delphi-topic-report/1", None)?,
-            delphi_topic_report::pool_limits(),
-        ));
+        let (env, connector) = topic_report_reader()?;
+        state.delphi_topic_report_env = env;
+        state.delphi_topic_report_db =
+            Some(db::Pool::new(connector, delphi_topic_report::pool_limits()));
     }
     if std::env::var("POLIS_API_DELPHI_BLOCS_READS")
         .ok()
@@ -2103,7 +2095,22 @@ async fn startup() -> Result<Startup> {
     })
 }
 
+fn topic_report_reader() -> Result<(String, polis_queue_adapter::jobs::transport::Connector)> {
+    let dsn = std::env::var("POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL")
+        .context("POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL is required for topic report reads")?;
+    let env = delphi_topic_report::env_from_setting(
+        std::env::var(delphi_topic_report::ENV).ok().as_deref(),
+    )?;
+    // The common pool can use a password file for a different login.
+    let connector =
+        config::connector_for_dsn_with_password(&dsn, "polis-api-delphi-topic-report/1", None)?;
+    Ok((env, connector))
+}
+
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("check-topic-report-reader") {
+        return topic_report_reader().map(|_| ());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
