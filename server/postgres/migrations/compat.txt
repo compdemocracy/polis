@@ -53,3 +53,7 @@
 000051_add_computed_jobs.sql additive
 000052_add_narrative_api_role_and_prompt_pack_family.sql additive
 000054_add_narrative_credentials.sql additive
+000055_add_topic_report_family.sql additive
+000056_store_topic_report_inputs.sql additive
+000057_add_topic_report_reader.sql additive
+000058_store_blocs_inputs.sql additive

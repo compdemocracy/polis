@@ -50,7 +50,7 @@ pub(crate) struct Migrated {
     admin: postgres::Config,
     pub(crate) name: String,
     pub(crate) app: String,
-    writer: String,
+    pub(crate) writer: String,
 }
 
 impl Migrated {
@@ -136,7 +136,7 @@ impl Migrated {
         c
     }
 
-    fn url(&self, user: &str) -> String {
+    pub(crate) fn url(&self, user: &str) -> String {
         let host = match &self.admin.get_hosts()[0] {
             postgres::config::Host::Tcp(h) => h.clone(),
             #[allow(unreachable_patterns)]
@@ -160,7 +160,12 @@ impl Migrated {
         self.writer_families(scope, config, &[(contract::FAMILY, wire)])
     }
 
-    fn writer_families(&self, scope: &str, config: Value, families: &[(&str, &str)]) -> String {
+    pub(crate) fn writer_families(
+        &self,
+        scope: &str,
+        config: Value,
+        families: &[(&str, &str)],
+    ) -> String {
         let (job, run_id, owner, attempt) = (
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),

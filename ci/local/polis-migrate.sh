@@ -41,6 +41,8 @@ trap 'exit 143' TERM
   cd "$CHECK_ROOT/."
   docker compose -f queue-rs/polis-migrate/tests/compose.yml up -d --wait
   python3 server/bin/build-migration-report.py --check
+  python3 queue-rs/polis-migrate/tests/blocs.py
+  python3 queue-rs/polis-migrate/tests/topic_report.py
   python3 queue-rs/polis-migrate/tests/prove.py
   python3 queue-rs/polis-migrate/tests/indexes.py
   python3 queue-rs/polis-migrate/tests/adoption.py

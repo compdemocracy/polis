@@ -24,6 +24,12 @@
 # such as when using postgres on your host machine, or a remote server.
 # (by default, the Makefile will include --profile postgres, unless POSTGRES_DOCKER=false in your env)
 
+# The deploy hook resolves these paths from the project environment. It opens
+# only the file for the selected service. Compose never loads either as env_file.
+x-topic-report-files:
+  polis-api: ${POLIS_TOPIC_REPORT_API_ENV_FILE:-}
+  delphi-derived-worker: ${POLIS_TOPIC_REPORT_WORKER_ENV_FILE:-}
+
 services:
   coordinator-idle:
     profiles: [coordinator-idle]
@@ -758,7 +764,7 @@ services:
   # scheduler needs to ask for derived jobs (docker-compose.derived.yml) are
   # the only ones it reads.
   #   Database: the job daemon's own login (QUEUE_DATABASE_URL, the queue
-  #   executor) and nothing else; never DATABASE_URL or a web pool. At most
+  #   executor). Report capture and visibility use a separate reader. At most
   #   three connections: the claim/put/finalize calls, the heartbeat, and the
   #   source read, which is opened per job and closed before the map is made.
   #   Box: it keeps nothing on the box. No volume, a read-only root and a
@@ -784,6 +790,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     environment:
+      - POLIS_JOBS_TOPIC_REPORT_NUMBERS=${POLIS_JOBS_TOPIC_REPORT_NUMBERS:-0}
+      - POLIS_JOBS_TOPIC_REPORT_TEXT=${POLIS_JOBS_TOPIC_REPORT_TEXT:-0}
+      - POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD=${POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD:-0}
       - POLIS_JOBS_DERIVED_WORKER=${POLIS_JOBS_DERIVED_WORKER:-0}
       # The env its jobs are in: the shadow's, where the scheduler asks for
       # them (the deploy hook refuses any other).
@@ -1026,6 +1035,8 @@ services:
     env_file:
       - ${SERVER_ENV_FILE:-.env}
     environment:
+      # Only the selected report service's deployment override supplies its login.
+      - POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL=
       # The routing comparison, and the stored comment scores it draws from,
       # run only in polis-api-shadow: empty here.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=

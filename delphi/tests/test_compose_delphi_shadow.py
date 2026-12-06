@@ -379,7 +379,7 @@ def test_the_schedulers_derived_settings_default_to_the_codes_own_and_reach_only
 
 
 @requires_checkout
-def test_the_derived_worker_is_off_by_default_and_logs_in_only_to_the_job_queue():
+def test_the_derived_worker_is_off_by_default_and_has_its_own_report_credentials():
     services, _ = _services()
     worker = services[WORKER]
     assert worker["profiles"] == [WORKER]
@@ -391,13 +391,16 @@ def test_the_derived_worker_is_off_by_default_and_logs_in_only_to_the_job_queue(
     assert off["POLIS_JOBS_ENV"] == "shadow-delphi-1"
     on = _environment(worker, dict(PRODUCTION_LIKE, POLIS_JOBS_DERIVED_WORKER="1"))
     assert on["POLIS_JOBS_DERIVED_WORKER"] == "1"
-    # The job daemon's own login and transport, and nothing else: never
-    # DATABASE_URL (the input bundle's, and the web's), no provider or AWS key.
     assert set(on) == {"POLIS_JOBS_DERIVED_WORKER", "POLIS_JOBS_ENV", "QUEUE_DATABASE_URL", "POLIS_JOBS_TRANSPORT",
-                       "POLIS_JOBS_CA_FILE", "POLIS_JOBS_HOST_ALLOWLIST"}
+                       "POLIS_JOBS_CA_FILE", "POLIS_JOBS_HOST_ALLOWLIST", "POLIS_JOBS_TOPIC_REPORT_NUMBERS",
+                       "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"}
     assert on["QUEUE_DATABASE_URL"] == PRODUCTION_LIKE["QUEUE_DATABASE_URL"]
     assert on["POLIS_JOBS_TRANSPORT"] == "tls"
+    for key in ("POLIS_JOBS_TOPIC_REPORT_NUMBERS", "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"):
+        assert off[key] == "0"
+        assert _environment(worker, {key: "1"})[key] == "1"
     assert "env_file" not in worker
+    assert services["polis-api"]["env_file"] == ["${SERVER_ENV_FILE:-.env}"]
     # Its jobs are in the shadow's env, where the scheduler asks for them.
     scheduler = _environment(services["delphi-shadow-scheduler"], {"DELPHI_SHADOW_ENV": "shadow-twin-1"})
     assert _environment(worker, {"DELPHI_SHADOW_ENV": "shadow-twin-1"})["POLIS_JOBS_ENV"] == scheduler["DELPHI_SHADOW_ENV"]
@@ -420,10 +423,10 @@ def test_the_derived_worker_keeps_nothing_on_the_box_and_is_bounded():
 
 
 def _worker_program():
-    (line,) = [line for line in (CHECKOUT / "scripts/after_install.sh").read_text().splitlines()
-               if line.lstrip().startswith("DELPHI_DERIVED_WORKER_WRONG=$(")]
-    assert line.count("'") == 2
-    return line.split("'")[1]
+    hook = (CHECKOUT / "scripts/after_install.sh").read_text()
+    function = hook.split("derived_worker_settings_wrong() {", 1)[1]
+    return function.split("jq -r '", 1)[1].split("'\n", 1)[0]
+
 
 
 def _worker_composed(env, worker_changes=None):
@@ -462,6 +465,32 @@ def test_the_deploy_hooks_worker_read_back_passes_this_file_and_names_what_canno
 
 
 @requires_checkout
+@pytest.mark.parametrize("numbers,text,reader,key,cap,wrong", [
+    ("0", "0", "", "", "0", []),
+    ("1", "0", "report", "", "0", []),
+    ("1", "0", "", "", "0", ["POLIS_TOPIC_REPORT_READ_DATABASE_URL"]),
+    ("1", "0", "q", "", "0", ["POLIS_TOPIC_REPORT_READ_DATABASE_URL"]),
+    ("0", "1", "u", "fixture", "1", ["POLIS_TOPIC_REPORT_READ_DATABASE_URL"]),
+    ("0", "1", "report", "fixture", "50000000", []),
+    ("0", "1", "report", " ", "0", ["POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"]),
+    ("0", "1", "report", "fixture", "50000001", ["POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"]),
+    ("0", "1", "report", "fixture", "1.5", ["POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"]),
+])
+def test_report_worker_read_back_names_only_the_invalid_settings(numbers, text, reader, key, cap, wrong):
+    env = dict(PRODUCTION_LIKE, POLIS_JOBS_DERIVED_WORKER="1", POLIS_JOBS_CA_FILE="/c",
+               POLIS_JOBS_TOPIC_REPORT_NUMBERS=numbers, POLIS_JOBS_TOPIC_REPORT_TEXT=text,
+               POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD=cap)
+    document = _worker_composed(env)
+    document["services"]["server"] = {"environment": {"DATABASE_URL": PRODUCTION_LIKE["DATABASE_URL"]}}
+    worker = document["services"][WORKER]["environment"]
+    worker["POLIS_TOPIC_REPORT_READ_DATABASE_URL"] = f"postgres://{reader}@db.internal/polis" if reader else ""
+    worker["POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"] = key
+    proc = subprocess.run(["jq", "-r", _worker_program()], input=json.dumps(document), text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == [f"{WORKER}.{setting}" for setting in wrong]
+
+
+@requires_checkout
 @pytest.mark.skipif(shutil.which("jq") is None, reason="runs the hook's jq program with the real jq")
 def test_the_worker_read_back_refuses_nodes_login_in_the_worker():
     env = dict(PRODUCTION_LIKE, POLIS_JOBS_DERIVED_WORKER="1", POLIS_JOBS_CA_FILE="/c")
@@ -469,6 +498,15 @@ def test_the_worker_read_back_refuses_nodes_login_in_the_worker():
     document["services"][WORKER]["environment"]["DATABASE_URL"] = PRODUCTION_LIKE["DATABASE_URL"]
     proc = subprocess.run(["jq", "-r", _worker_program()], input=json.dumps(document), text=True, capture_output=True)
     assert (proc.returncode, proc.stdout) == (0, f"{WORKER}.DATABASE_URL\n")
+
+
+@requires_checkout
+def test_worker_rejects_unrelated_settings_in_its_report_file():
+    env = dict(PRODUCTION_LIKE, POLIS_JOBS_DERIVED_WORKER="1", POLIS_JOBS_CA_FILE="/c")
+    document = _worker_composed(env)
+    document["services"][WORKER]["environment"]["POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL"] = "generated"
+    proc = subprocess.run(["jq", "-r", _worker_program()], input=json.dumps(document), text=True, capture_output=True)
+    assert (proc.returncode, proc.stdout) == (0, f"{WORKER}.POLIS_TOPIC_REPORT_WORKER_ENV_FILE\n")
 
 
 @requires_checkout

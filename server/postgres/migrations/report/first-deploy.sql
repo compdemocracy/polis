@@ -2,7 +2,7 @@
 -- First deployment only: no existing ledger or queue. Other states refuse.
 -- This is a catalog forecast, not DDL success or deployment-health proof.
 -- sha256 8fa1066d9fc29c1df528b300199c619a2f9edecf1432926ad6a8146ebc650593 adoption/helpers.sql
--- sha256 e0b6d10d988790d3e352a93a24c67dfffc3101bd9406ab62f335866469b1ab7b release.txt
+-- sha256 00b637d1b0990e63414966545235b5350029a81abc6b627dd300e69ab3a75f06 release.txt
 -- sha256 8a8b24fa47a25c613a8329aa79f413ac7461a93b12134045ae1cf2457e2ee3b7 held.txt
 -- sha256 c6b5c71247d129964dd89ba560a4522caef1abbb9379ad1b3445d6ed96be805b adoption/000000_initial.sql
 -- sha256 28ef33976beb9c7c9248ac800f29aab048f4410c2170ad12e3ade71d72e5ecb5 adoption/000001_update_pwreset_table.sql
@@ -68,6 +68,10 @@
 -- sha256 a2dfc9208c10e1799098c8237c4760f606c9bc672937cf3bcca5c28603ec9c48 000051_add_computed_jobs.sql
 -- sha256 d8745268e1af95838039abdcebe74cff2738d1043c8105e7e06d3ae4726943c4 000052_add_narrative_api_role_and_prompt_pack_family.sql
 -- sha256 ccbd530627fca31a898822318a2ac56545a8ab18e7770c14ad3ef2b9e4a50b58 000054_add_narrative_credentials.sql
+-- sha256 dd4305418aae2c86cc84a18bdbe6d9524858f07cbf4a196a7406acfc69b8dd20 000055_add_topic_report_family.sql
+-- sha256 05356085dc76ff15385e44923056d4abc0d52f84ace68475c44edf9ba36cc3eb 000056_store_topic_report_inputs.sql
+-- sha256 1062ebcf752af800d949d4961fbe1ac4bd6b9aedfb5775baf247a6e953bbf049 000057_add_topic_report_reader.sql
+-- sha256 05cd4e263f504a5ba712a97323778250d0000ea5a77980b8d8ee19050cc53c2e 000058_store_blocs_inputs.sql
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path=pg_catalog,public;
 SET LOCAL statement_timeout='30s';
@@ -1409,7 +1413,7 @@ SELECT (SELECT EXISTS(SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('publi
    CASE WHEN NOT can_reconcile THEN 'BLOCKED_RECONCILIATION'
         WHEN NOT reconcile_authority OR NOT can_provision THEN 'REVIEW_MIGRATION_SESSION_AUTHORITY'
         ELSE 'WOULD_APPLY' END
- FROM (VALUES ('000019_create_polis_queue.sql'),('000023_create_delphi_foundation.sql'),('000024_create_polis_queue_large_class.sql'),('000027_create_sealed_job_graphs.sql'),('000028_create_delphi_results.sql'),('000029_extend_delphi_graph_stages.sql'),('000030_create_delphi_writers.sql'),('000031_scope_delphi_result_reads.sql'),('000038_create_delphi_comment_embeddings.sql'),('000039_clear_zinvites_uuid.sql'),('000041_create_delphi_run_record.sql'),('000042_tid_auto_transaction_lock.sql'),('000043_add_conversation_activity_indexes.sql'),('000044_pid_auto_transaction_lock.sql'),('000045_page_ids_width.sql'),('000046_add_granite_embedding_model.sql'),('000047_extend_graph_embedding_and_labels.sql'),('000048_create_delphi_entitlements.sql'),('000049_add_topic_map_document_family.sql'),('000050_add_derived_jobs.sql'),('000051_add_computed_jobs.sql'),('000052_add_narrative_api_role_and_prompt_pack_family.sql'),('000054_add_narrative_credentials.sql')) p(migration) CROSS JOIN readiness
+ FROM (VALUES ('000019_create_polis_queue.sql'),('000023_create_delphi_foundation.sql'),('000024_create_polis_queue_large_class.sql'),('000027_create_sealed_job_graphs.sql'),('000028_create_delphi_results.sql'),('000029_extend_delphi_graph_stages.sql'),('000030_create_delphi_writers.sql'),('000031_scope_delphi_result_reads.sql'),('000038_create_delphi_comment_embeddings.sql'),('000039_clear_zinvites_uuid.sql'),('000041_create_delphi_run_record.sql'),('000042_tid_auto_transaction_lock.sql'),('000043_add_conversation_activity_indexes.sql'),('000044_pid_auto_transaction_lock.sql'),('000045_page_ids_width.sql'),('000046_add_granite_embedding_model.sql'),('000047_extend_graph_embedding_and_labels.sql'),('000048_create_delphi_entitlements.sql'),('000049_add_topic_map_document_family.sql'),('000050_add_derived_jobs.sql'),('000051_add_computed_jobs.sql'),('000052_add_narrative_api_role_and_prompt_pack_family.sql'),('000054_add_narrative_credentials.sql'),('000055_add_topic_report_family.sql'),('000056_store_topic_report_inputs.sql'),('000057_add_topic_report_reader.sql'),('000058_store_blocs_inputs.sql')) p(migration) CROSS JOIN readiness
  UNION ALL
  SELECT migration, NULL::boolean, 'OUTSIDE_RELEASE'
  FROM (VALUES ('000020'),('000021'),('000025'),('000026')) p(migration)

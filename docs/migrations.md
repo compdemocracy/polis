@@ -233,7 +233,7 @@ before. `apply` never runs this release's pending SQL after a tolerated newer
 migration; that order is refused before any change. The rule only helps
 releases that contain it: a release built before it refuses every newer row.
 
-Declarations for 000019–000054 (the older code is the release just before each
+Declarations for 000019–000058 (the older code is the release just before each
 migration, as recorded in `release.txt` history):
 
 | Migration | Declared | Evidence |
@@ -266,8 +266,42 @@ migration, as recorded in `release.txt` history):
 | 000054 narrative credentials | additive | Two new tables and one new role without login, for a conversation owner's own model API key, kept sealed so that Polis can run a narrative report with it. `narrative_credentials`: one row per key; `credential_id` uuid primary key (made by the CLI and also sealed inside the ciphertext); `owner_uid` integer not null, references `users(uid)` on delete cascade; `provider` text, a lowercase name (the allowed providers are checked by the application, not listed here, so adding one needs no migration); `sealed` bytea, the ciphertext only (1 to 8192 bytes), NULL once revoked and required while active (two CHECKs); `sealing_key_ref` text; `hint` text of one to four characters (a CHECK keeps any longer piece of a key out of it); `status` text, a lowercase name, not a list; `monthly_ceiling_cents` integer, US cents, positive; `created_at`, `status_at` timestamptz. `narrative_credential_events`: the append-only history, holding no secret; identity `event_id`; `credential_id` (no foreign key, so the history outlives the key); `uid` references `users(uid)` on delete set null; `event` and `actor` lowercase names; `job_id`; `provider_request_id`; `created_at`. No column holds a plaintext key. Deleting an account deletes its keys and keeps its events with no account named. `polis_narrative_worker` (no login; an operator grants it to the narrative worker's login): `SELECT` on `narrative_credentials`, the ciphertext included, `UPDATE` of `status` and `status_at`, `INSERT` on the events. `polis_narrative_api` (000052) gains `INSERT` on `narrative_credentials`, `UPDATE` of `status`, `status_at` and `sealed` (so revoking sets the ciphertext to NULL), `SELECT` of every column except `sealed`, and `INSERT` on the events. No role may update or delete an event. No existing table, column, index, constraint, function, trigger, rule, view or row changes; the file creates no function, trigger or rule (the foreign keys add PostgreSQL's internal referential triggers). No earlier release names the tables or the role. Locks: the two foreign keys take SHARE ROW EXCLUSIVE on `users` until commit (milliseconds), as in 000048. While the file's transaction is held open after its last statement, vote, comment, participant and conversation writes take their locks `NOWAIT`, a participant is inserted, a conversation row updates and the next-comment reads answer; a write to `users` (a new anonymous participant's account, a first sign-in) waits for the commit (`server/postgres/migrations/test_000054.sh`). The file sets `lock_timeout` to 200 ms, as 000048 and for the same reason: beside an open transaction that wrote `users`, the same test shows the file giving up with nothing changed (no table, no role, no history row), so nobody waits longer than that, and the deploy is run again. The same test applies the chain, the up and the down as a login that is not a superuser and fails on any warning. Reversal: `down/000054_drop_narrative_credentials.sql`, run as the migrating login, refused while either table holds a row; it drops both tables and the role if the up created it (a role that existed before is kept, with the up's grant revoked); dropping the foreign keys takes ACCESS EXCLUSIVE on `users` until commit (milliseconds, 200 ms bound); a database test compares `pg_get_functiondef` of every public function and the whole schema dump with a database migrated to 000052. Number 000053 is reserved for another draft. |
 
 So a rollback to a release with this rule that lists 000027 starts beside
-000028–000031, 000038, 000039, 000041–000052, 000054; a rollback past 000027 (or 000024) refuses, as it must: the
+000028–000031, 000038, 000039, 000041–000052, 000054–000058; a rollback past 000027 (or 000024) refuses, as it must: the
 earlier queue daemon would exit on the newer contract.
+
+## Topic report storage
+
+Migrations 000055–000057 install the topic report result family, input storage
+functions and reader role on the next deployment. The numbers job stays off;
+no deployment setting, scheduler, login or membership is enabled. All three
+are additive: existing family rows and functions are unchanged, the new trigger
+only recognizes the report input prefix, and earlier code never uses the new
+role. Captured comment words remain in PostgreSQL, accessible only through the
+restricted functions and existing input-store privileges.
+
+The runner holds its database advisory lock across the release and commits
+each file with its checksum receipt. Each file sets `lock_timeout = '200ms'`.
+That bounds **each lock acquisition wait**, not total lock holding time. Locks
+last until that file commits or rolls back; there is no scan or backfill in the
+forward changes. The runner's five-minute statement and transaction ceilings
+are the hard upper bounds, not a promise of a 200 ms transaction.
+
+| Migration | Production table locks and participation effect | Manual reversal |
+|---|---|---|
+| 000055 result family | ROW EXCLUSIVE on `delphi_result_catalog` for one INSERT, until commit. No participation table is touched. | `down/000055_remove_topic_report_family.sql`: SHARE on `delphi_result_families` while checking for stored results, then ROW EXCLUSIVE on the catalog and a lock on the deleted row. Refuses if any result uses the family. |
+| 000056 input snapshots | SHARE ROW EXCLUSIVE on `math_job_inputs` for CREATE TRIGGER, until commit: input writers wait, readers continue. Function validation can take ACCESS SHARE on `delphi_jobs` and `math_job_inputs`. No lock on `votes`, `comments`, `participants` or `conversations`. | `down/000056_remove_topic_report_inputs.sql`: SHARE on `delphi_jobs` blocks admission during the reference check; DROP TRIGGER takes ACCESS EXCLUSIVE on `math_job_inputs`. Refuses while a report job refers to an input. Deletes no input or job. |
+| 000057 reader role | GRANT changes system catalog ACLs for `conversations`, `comments`, `votes`, `math_main` and `math_bidtopid`. PostgreSQL 17 holds no public table lock at the end of these statements (measured with the transaction open). Ordinary participation reads and writes continue; no participation row lock is taken. CREATE ROLE changes the shared role catalog. | `down/000057_remove_topic_report_reader.sql`: REVOKE changes the same catalog ACLs. Drops only the migration-owned role; unexpected dependencies, including grants in another database, roll back the reversal. |
+
+The reader is NOLOGIN and has only the specified column SELECT grants. Because
+roles are cluster-wide, the migration reuses a role marked as created by this
+migration in another database, but refuses an unrelated role, elevated role
+attributes or inherited role memberships. It does not provision credentials.
+All down files take the same migration advisory lock, use the 200 ms lock wait
+and five-minute statement/transaction ceilings, and leave runner history alone.
+Keep report admission and workers stopped for manual reversal. Run downs in
+reverse order with the deployment login; remove each successful reversal's receipt in the same maintenance session before reapply.
+A refused down leaves its schema and history intact. Rollback to an older app
+needs no down: these changes are additive and the job remains off.
 
 ## CI and local test stacks
 
@@ -319,3 +353,55 @@ earlier DDL and release its transaction before invoking it. The Python helper
 `server/characterization/migrations.cjs` enforce this boundary; both accept
 `POLIS_MIGRATE_BIN` or build the locked runner with Cargo. Normal installations,
 including database resets, continue to use `apply`/`deploy`.
+
+## Blocs snapshot storage
+
+Migration `000058_store_blocs_inputs.sql` registers `Delphi_Blocs` and installs
+scoped admission, input and metadata reads on the existing `math_job_inputs`
+store. The input ceiling is 8 MiB for this operation only; the topic report's
+512 KiB ceiling is unchanged. Its input prefix is immutable even after job
+removal. Admission links the source and stores the atom in one transaction.
+The functions belong to `polis_queue_owner`, use the restricted search path,
+and grant EXECUTE only to `polis_queue_executor`; PUBLIC has no access. The
+metadata function returns at most 4 KiB and never includes votes or embeddings.
+The existing NOLOGIN topic-report reader supplies capture columns. No login,
+role membership, scheduler, deployment setting or job is enabled.
+
+The forward change is additive. It holds ROW EXCLUSIVE on
+`delphi_result_catalog` for one INSERT and SHARE ROW EXCLUSIVE on
+`math_job_inputs` for CREATE TRIGGER, until commit. Input writers wait, readers
+continue. Function validation may take ACCESS SHARE on `delphi_jobs` and
+`math_job_inputs`. There is no scan, backfill, or lock on `votes`, `comments`,
+`participants` or `conversations`. Each acquisition has a 200 ms lock timeout;
+the runner's five-minute statement and transaction ceilings bound holding time.
+These are bounds, not a claim that the transaction lasts 200 ms.
+
+The manual `down/000058_remove_blocs_inputs.sql` takes the runner advisory
+lock, SHARE on `delphi_jobs` and `delphi_result_families` during reference checks,
+ACCESS EXCLUSIVE on `math_job_inputs` to remove the trigger, and ROW EXCLUSIVE
+on the result catalog for the deleted family row, all until commit. Queue
+admission/result writes and input access can wait; participation tables remain
+untouched. It refuses while a blocs job or result exists and never deletes
+retained inputs. Keep admission and workers stopped during reversal. It leaves
+the receipt unchanged; remove that receipt only after a successful reversal.
+The same lock/statement/transaction bounds apply. Older application releases
+may run beside the additive change without running the down.
+
+The capture uses a separate report reader connection and a read-only
+repeatable-read transaction: ACCESS SHARE on `conversations`, `comments`,
+`votes`, `math_main` and `math_bidtopid`, no row locks, two seconds per statement
+and a 30-second connection deadline. Stored-source reads use the queue executor
+and immutable artifact/embedding functions, with the same bounds. Readers close
+before calculation. Vote values cross the storage boundary through the typed
+vote convention module. No participation request, write, or queue dependency
+is added. Report and blocs operator commands serialize captures with a shared analysis-only
+session advisory lock, released before pure computation. Admission shares the cooperative launch/conversation
+locks and snapshot/hour limits; direct SQL is not a substitute for the operator
+entry points. Deployment still requires resource/load validation. The stored worker
+computes from the immutable capture and preserves bounded refusal categories
+and reasons in the durable job. All activation switches remain off by default.
+
+The initial admission path does not enforce a combined attributed-byte retention
+quota. A broader campaign needs that accounting, including uniquely retained
+source artifacts, before expansion; the atom and codec bounds alone do not
+provide a storage retention policy.
