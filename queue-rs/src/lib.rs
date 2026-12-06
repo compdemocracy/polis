@@ -87,6 +87,10 @@ pub fn signature_v2(name: &str) -> Result<&'static [&'static str]> {
         // the child starts.
         "pd_run_record" => &["text", "uuid"],
         "pq_claim" => &["text", "smallint", "uuid", "uuid", "integer", "text"],
+        "pq_claim_derived_by_operation" => {
+            &["text", "smallint", "uuid", "uuid", "integer", "text[]"]
+        }
+        "pq_reap_derived_by_operation" => &["text", "uuid", "integer", "text[]"],
         "pq_class_depth" => &["text", "text"],
         "pq_heartbeat" => &["text", "uuid", "uuid", "uuid", "bigint", "integer"],
         "pq_end_attempt" => &[

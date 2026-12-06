@@ -14,6 +14,7 @@ WORKER = "delphi-derived-worker"
 API = "polis-api"
 NUMBERS = "POLIS_JOBS_TOPIC_REPORT_NUMBERS"
 TEXT = "POLIS_JOBS_TOPIC_REPORT_TEXT"
+SCOPE = "POLIS_JOBS_DERIVED_REPORT_ONLY"
 CAP = "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD"
 READER = "POLIS_TOPIC_REPORT_READ_DATABASE_URL"
 KEY = "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY"
@@ -46,10 +47,22 @@ class TopicReportCompose(unittest.TestCase):
         services = self.compose()["services"]
         worker = services[WORKER]["environment"]
         self.assertEqual([worker[k] for k in (NUMBERS, TEXT, CAP)], ["0", "0", "0"])
+        self.assertEqual(worker[SCOPE], "0")
         self.assertFalse(services[API]["environment"].get(READS))
         for service in services.values():
             for setting in (READER, KEY, ROUTE_READER):
                 self.assertFalse(service.get("environment", {}).get(setting))
+
+    def test_report_scope_reaches_only_the_derived_worker(self):
+        shared = self.project / ".env"
+        shutil.copy(shared, self.project / "web.env")
+        with shared.open("a") as project:
+            project.write(f"\nSERVER_ENV_FILE=web.env\n{SCOPE}=1\n")
+        model = self.compose()
+        self.assertEqual(model["x-derived-report-only"], "1")
+        self.assertEqual({name: service["environment"][SCOPE]
+                          for name, service in model["services"].items()
+                          if SCOPE in service.get("environment", {})}, {WORKER: "1"})
 
     def projection(self, model, target):
         return subprocess.run([sys.executable, str(ROOT / "scripts/topic-report-environment.py"), target],

@@ -596,6 +596,8 @@ The way back: turn the switches off in the reverse order (admission, then the ba
 
 ### Topic reports
 
+Set `POLIS_JOBS_DERIVED_REPORT_ONLY=1` to confine a derived worker's claims and recovery to topic report numbers and text in its queue environment. Unset or `0` keeps the full derived class. Other values stop startup. A confined worker requires both operation-filtered queue functions from migration 000059. This setting does not admit jobs or enable text. Supply it in the Compose project environment. If using a project `.env`, set `SERVER_ENV_FILE` to the web services' environment file and keep the worker setting out of that file.
+
 Report jobs use the existing `delphi-derived-worker`. Enable `POLIS_JOBS_DERIVED_WORKER=1` on one Delphi worker for the chosen `DELPHI_SHADOW_ENV`. Stop older map-only consumers of that derived queue before admitting a report. The worker processes one job at a time. The two admission switches start off and work requires an explicit command.
 
 | Project setting | Effect |

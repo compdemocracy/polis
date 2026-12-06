@@ -649,7 +649,12 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_DERIVED_WORKER_SELECTED" =
     def login: (try capture("^postgres(?:ql)?://(?<user>[^:@/?#]+)(?::[^@/?#]*)?@").user catch null) // null;
     def wrong($key): "delphi-derived-worker." + $key;
     ($e.POLIS_JOBS_TOPIC_REPORT_NUMBERS == "1" or $e.POLIS_JOBS_TOPIC_REPORT_TEXT == "1") as $report |
-    [(if ($w.command // []) == ["polis-topic-map", "derived-worker"] then empty else "delphi-derived-worker.command" end),
+    .["x-derived-report-only"] as $requested |
+    [(if ($requested == "0" or $requested == "1") and $e.POLIS_JOBS_DERIVED_REPORT_ONLY == $requested
+         and ($s | to_entries | all(.[]; .key == "delphi-derived-worker" or
+             ((.value.environment // {}) | has("POLIS_JOBS_DERIVED_REPORT_ONLY") | not)))
+      then empty else wrong("POLIS_JOBS_DERIVED_REPORT_ONLY") end),
+     (if ($w.command // []) == ["polis-topic-map", "derived-worker"] then empty else "delphi-derived-worker.command" end),
      (if ($e.POLIS_JOBS_DERIVED_WORKER // "") == "1" then empty else "delphi-derived-worker.POLIS_JOBS_DERIVED_WORKER" end),
      (if (($e.QUEUE_DATABASE_URL // "") | test("^[[:space:]]*$")) then "delphi-derived-worker.QUEUE_DATABASE_URL" else empty end),
      (if (($e.POLIS_JOBS_ENV // "") | test("^shadow-[a-z0-9_-]{1,57}$")) and ($e.POLIS_JOBS_ENV == $shadow) then empty else "delphi-derived-worker.POLIS_JOBS_ENV" end),
@@ -657,7 +662,7 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && [ "$DELPHI_DERIVED_WORKER_SELECTED" =
      (if ($e.POLIS_JOBS_TRANSPORT // "tls") == "tls" and (($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) == "") then "delphi-derived-worker.POLIS_JOBS_HOST_ALLOWLIST" else empty end),
      (if ($e | has("DATABASE_URL")) then "delphi-derived-worker.DATABASE_URL" else empty end),
      (if (($w.volumes // []) | length) == 0 then empty else "delphi-derived-worker.volumes" end),
-     (if (($e | keys) - ["POLIS_JOBS_DERIVED_WORKER", "POLIS_JOBS_ENV", "QUEUE_DATABASE_URL",
+     (if (($e | keys) - ["POLIS_JOBS_DERIVED_WORKER", "POLIS_JOBS_DERIVED_REPORT_ONLY", "POLIS_JOBS_ENV", "QUEUE_DATABASE_URL",
            "POLIS_JOBS_TRANSPORT", "POLIS_JOBS_CA_FILE", "POLIS_JOBS_HOST_ALLOWLIST",
            "POLIS_JOBS_TOPIC_REPORT_NUMBERS", "POLIS_JOBS_TOPIC_REPORT_TEXT", "POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD",
            "POLIS_TOPIC_REPORT_READ_DATABASE_URL", "POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY", "DATABASE_URL"] | length) > 0
