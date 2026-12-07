@@ -5050,7 +5050,37 @@ mod blocs_numbers_job {
         report_numbers_job::run_worker_process(&db, "finish");
         let (_, replayed) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
         assert_eq!(replayed, captured);
-        let expected_wire = job::select(&replayed, 1424, id).unwrap();
+        let created =
+            job::source_created_at(&mut db.executor(), ENV, &replayed.report.run.job_id).unwrap();
+        assert!(
+            created.is_some(),
+            "the source run record has a creation time"
+        );
+        let expected_wire = job::select(&replayed, 1424, id, created.as_deref()).unwrap();
+        // The capture row is the reference function's answer for the same
+        // job, field for field, less the one participant's vote time, plus the
+        // source run's creation time as the route read it.
+        let mut reference: Value = admin
+            .query_one("SELECT pd_blocs_metadata($1,$2::text::uuid)", &[&ENV, &id])
+            .unwrap()
+            .get(0);
+        assert!(
+            reference["freshness"]
+                .get("newest_vote_created_ms")
+                .is_some()
+        );
+        reference["freshness"]
+            .as_object_mut()
+            .unwrap()
+            .remove("newest_vote_created_ms");
+        reference["source_created_at"] = admin
+            .query_one(
+                "SELECT to_jsonb(left(pd_run_record($1,$2::text::uuid)->>'created_at',48))",
+                &[&ENV, &replayed.report.run.job_id],
+            )
+            .unwrap()
+            .get::<_, Value>(0);
+        assert_eq!(reference["source_created_at"], json!(created));
         let rows = admin.query("SELECT f.codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2", &[&id,&job::FAMILY]).unwrap();
         assert_eq!(rows.len(), 2);
         for row in rows {
@@ -5061,6 +5091,37 @@ mod blocs_numbers_job {
                 .skip(1)
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|r| r["part"]["S"].clone())
+                    .collect::<Vec<_>>(),
+                json!(["document", "sha256", "capture"])
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            );
+            for r in &parts {
+                assert_eq!(r["job_id"]["S"], id);
+                assert_eq!(r["conversation_id"]["S"], "1424");
+            }
+            let stored = parts.iter().find(|r| r["part"]["S"] == "capture").unwrap()["body"]["S"]
+                .as_str()
+                .unwrap();
+            assert!(stored.len() <= job::capture::MAX_BYTES);
+            assert_eq!(serde_json::from_str::<Value>(stored).unwrap(), reference);
+            let facts = job::capture::BlocsCapture::decode(stored).unwrap();
+            assert_eq!(
+                facts,
+                job::capture_facts(
+                    &captured,
+                    spec["atom"]["sha256"].as_str().unwrap(),
+                    created.as_deref()
+                )
+                .unwrap()
+            );
+            assert!(!stored.contains("newest_vote_created_ms"));
+            assert!(!stored.contains("person"));
             let body = parts.iter().find(|r| r["part"]["S"] == "document").unwrap()["body"]["S"]
                 .as_str()
                 .unwrap();
@@ -5306,8 +5367,8 @@ mod blocs_numbers_job {
             "a new connection reconstructs everything from PostgreSQL"
         );
         assert_eq!(
-            job::select(&replayed, 1424, id).unwrap(),
-            job::select(&captured, 1424, id).unwrap()
+            job::select(&replayed, 1424, id, None).unwrap(),
+            job::select(&captured, 1424, id, None).unwrap()
         );
         assert_eq!(
             job::capture(
@@ -5371,7 +5432,7 @@ mod blocs_numbers_job {
             .get(0);
         assert_eq!(claim["job_id"], id, "{claim}");
         let epoch: i64 = claim["lease_epoch"].as_str().unwrap().parse().unwrap();
-        let wire = job::select(&captured, 1424, id).unwrap();
+        let wire = job::select(&captured, 1424, id, None).unwrap();
         assert!(
             writer
                 .query_one(

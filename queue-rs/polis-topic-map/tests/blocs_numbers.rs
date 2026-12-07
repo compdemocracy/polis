@@ -41,7 +41,7 @@ fn exact_atom_retry_new_capture_and_all_identity_boundaries() {
 fn invalid_source_never_publishes_a_zero() {
     let mut captured = inputs();
     captured.source.map_sha256 = "invalid".into();
-    let refusal = job::select(&captured, 7, "job").unwrap_err();
+    let refusal = job::select(&captured, 7, "job", None).unwrap_err();
     assert_eq!(refusal.reason, "source binding");
     assert_eq!(
         refusal.kind,
@@ -71,6 +71,60 @@ fn atom_limit_is_separate_and_codec_bound_includes_escaping() {
     assert_eq!(rows[0]["family"], "Delphi_Blocs");
     assert_eq!(rows[1]["job_id"]["S"], "job");
     assert_eq!(rows[1]["conversation_id"]["S"], "7");
+}
+
+#[test]
+fn the_published_family_has_a_capture_row_after_the_two_it_had() {
+    let captured = inputs();
+    let spec = job::specification("test", 7, &captured).unwrap();
+    let digest = spec["atom"]["sha256"].as_str().unwrap();
+    let facts =
+        job::capture_facts(&captured, digest, Some("2026-12-01T10:00:00.000000+00:00")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&facts).unwrap(),
+        json!({"schema":"polis-blocs.metadata/1","sha256":digest,"read_at_ms":1,
+            "freshness":{"vote_count":0,"comment_count":0},"math":{"env":"test","tick":1},
+            "source_job_id":"00000000-0000-4000-8000-000000000001",
+            "source_created_at":"2026-12-01T10:00:00.000000+00:00"})
+    );
+    let mut no_freshness = captured.clone();
+    no_freshness.report.freshness = None;
+    assert_eq!(
+        job::capture_facts(&no_freshness, digest, None)
+            .unwrap()
+            .freshness,
+        None
+    );
+    let mut no_math = captured.clone();
+    no_math.report.math = None;
+    assert!(job::capture_facts(&no_math, digest, None).is_err());
+    assert!(job::capture_facts(&captured, "not a digest", None).is_err());
+
+    let document = json!({"schema":"polis-blocs/1","sets":[]});
+    let older = job::encode_document(&document, 7, "job").unwrap();
+    let wire = job::encode_result(&document, &facts, 7, "job").unwrap();
+    let rows: Vec<Value> = wire
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["family"], "Delphi_Blocs");
+    assert_eq!(
+        rows[1..]
+            .iter()
+            .map(|r| r["part"]["S"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("document"), json!("sha256"), json!("capture")]
+    );
+    for r in &rows[1..] {
+        assert_eq!(r["job_id"]["S"], "job");
+        assert_eq!(r["conversation_id"]["S"], "7");
+    }
+    // The document and digest rows are exactly the older form's.
+    assert!(wire.starts_with(&older));
+    let stored = rows[3]["body"]["S"].as_str().unwrap();
+    assert_eq!(stored, facts.encode().unwrap());
+    assert_eq!(job::capture::BlocsCapture::decode(stored).unwrap(), facts);
 }
 
 #[test]

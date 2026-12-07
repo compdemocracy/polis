@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+/// The capture facts stored as the family's `capture` row: the contract file
+/// shared with the readers of the family.
+#[path = "../../polis-contracts/src/blocs_capture.rs"]
+pub mod capture;
+
 pub const SWITCH: &str = "POLIS_JOBS_BLOCS_NUMBERS";
 pub const OPERATION: &str = "blocs_numbers";
 pub const FAMILY: &str = "Delphi_Blocs";
@@ -134,6 +139,7 @@ pub fn code_digest() -> String {
         include_bytes!("blocs_numbers/analysis.rs").as_slice(),
         include_bytes!("blocs_numbers/numerics.rs").as_slice(),
         include_bytes!("../../polis-contracts/src/votes.rs").as_slice(),
+        include_bytes!("../../polis-contracts/src/blocs_capture.rs").as_slice(),
         include_bytes!("../Cargo.toml").as_slice(),
     ] {
         hasher.update((bytes.len() as u64).to_be_bytes());
@@ -355,6 +361,58 @@ pub fn read_job(
     let mut hydrated = spec.clone();
     hydrated["atom"]["wire"] = json!(wire.ok_or("blocs_atom_missing")?);
     Ok(Some((zid, atom(&hydrated, env, zid)?)))
+}
+
+/// The source run's creation time as its run record writes it, cut to 48
+/// characters as the blocs route cut it. Read once by the worker, on the
+/// reader connection `read_job` used, with the call `read_job` already
+/// makes; it reads no input, vote, comment or math row. Null when the record
+/// has no time or there is no record.
+pub fn source_created_at(
+    client: &mut Client,
+    env: &str,
+    source_job: &str,
+) -> Result<Option<String>, String> {
+    client
+        .query_one(
+            "SELECT left(public.pd_run_record($1,$2::text::uuid)->>'created_at',48)",
+            &[&env, &source_job],
+        )
+        .map_err(bad)?
+        .try_get(0)
+        .map_err(bad)
+}
+
+/// The capture row's value, from the stored input alone: its read time,
+/// conversation totals, math result and source run, the input's digest
+/// (`sha256`, as the job's configuration names it) and the source run's
+/// creation time. The vote time (`newest_vote_created_ms`) is left out: it is
+/// one participant's.
+pub fn capture_facts(
+    inputs: &Inputs,
+    sha256: &str,
+    source_created_at: Option<&str>,
+) -> Result<capture::BlocsCapture, String> {
+    let math = inputs.report.math.as_ref().ok_or("blocs_math_missing")?;
+    capture::BlocsCapture::new(
+        sha256,
+        inputs.report.read_at_ms,
+        inputs
+            .report
+            .freshness
+            .as_ref()
+            .map(|f| capture::CaptureFreshness {
+                vote_count: f.vote_count,
+                comment_count: f.comment_count,
+            }),
+        capture::CaptureMath {
+            env: math.env.clone(),
+            tick: math.tick,
+        },
+        &inputs.report.run.job_id,
+        source_created_at,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn pinned_embedding_model(models: &Value) -> Result<String, String> {
@@ -713,7 +771,14 @@ pub fn computation_capture(inputs: &Inputs) -> Result<crate::blocs_numbers::Capt
 
 /// Compute from the immutable capture only. Refusals propagate without
 /// publishing a placeholder or turning missing evidence into measured zero.
-pub fn select(inputs: &Inputs, zid: i32, job: &str) -> Result<String, Refusal> {
+/// The family has three rows: the document, its digest and the capture facts
+/// (`source_created_at` is the worker's one read, [`source_created_at`]).
+pub fn select(
+    inputs: &Inputs,
+    zid: i32,
+    job: &str,
+    source_created_at: Option<&str>,
+) -> Result<String, Refusal> {
     let capture = computation_capture(inputs).map_err(|_| Refusal {
         kind: FailureKind::InvalidInput,
         reason: "stored capture adaptation".into(),
@@ -723,7 +788,14 @@ pub fn select(inputs: &Inputs, zid: i32, job: &str) -> Result<String, Refusal> {
         kind: FailureKind::InvalidInput,
         reason: "document serialization".into(),
     })?;
-    encode_document(&document, zid, job)
+    let facts =
+        capture_facts(inputs, &capture.source.input_sha256, source_created_at).map_err(|_| {
+            Refusal {
+                kind: FailureKind::InvalidInput,
+                reason: "capture facts".into(),
+            }
+        })?;
+    encode_result(&document, &facts, zid, job)
 }
 
 /// Bounded queue code containing the numerical category and reason. Reasons
@@ -749,23 +821,57 @@ pub fn refusal_code(refusal: &Refusal) -> String {
     format!("blocs_{kind}_{reason}")
 }
 
-/// Publication uses the existing fence, seal and finalization path. The codec
-/// row bound includes escaping and metadata, not just the document's raw bytes.
+/// The family as the job publishes it: the document, its digest and the
+/// capture facts, in that order. Publication uses the existing fence, seal and
+/// finalization path.
+pub fn encode_result(
+    document: &Value,
+    facts: &capture::BlocsCapture,
+    zid: i32,
+    job: &str,
+) -> Result<String, Refusal> {
+    let document = document_text(document)?;
+    let facts = facts.encode().map_err(|_| Refusal {
+        kind: FailureKind::InvalidInput,
+        reason: "capture facts".into(),
+    })?;
+    let digest = sha(document.as_bytes());
+    encode_parts(
+        &[
+            ("document", &document),
+            ("sha256", &digest),
+            (capture::PART, &facts),
+        ],
+        zid,
+        job,
+    )
+}
+
+/// The family as results stored before the capture row have it: the document
+/// and its digest only. Readers' tests use it for the older form.
 pub fn encode_document(document: &Value, zid: i32, job: &str) -> Result<String, Refusal> {
-    let document = serde_json::to_string(document).map_err(|_| Refusal {
+    let document = document_text(document)?;
+    let digest = sha(document.as_bytes());
+    encode_parts(&[("document", &document), ("sha256", &digest)], zid, job)
+}
+
+fn document_text(document: &Value) -> Result<String, Refusal> {
+    serde_json::to_string(document).map_err(|_| Refusal {
         kind: FailureKind::InvalidInput,
         reason: "document serialization".into(),
-    })?;
+    })
+}
+
+/// The codec row bound includes escaping and metadata, not just the body's
+/// raw bytes.
+fn encode_parts(parts: &[(&str, &str)], zid: i32, job: &str) -> Result<String, Refusal> {
     let mut wire = format!(
         "{{\"codec\":\"delphi-storage-codec/1\",\"family\":\"{FAMILY}\",\"key\":[\"conversation_id\",\"part\"]}}\n"
     );
-    for (part, body) in [
-        ("document", document.clone()),
-        ("sha256", sha(document.as_bytes())),
-    ] {
+    for &(part, body) in parts {
         let s = |v: &str| format!("{{\"S\":{}}}", stored::canonical_string(v));
         let fields = BTreeMap::from([
-            ("body", s(&body)),
+            ("body", s(body)),
             ("conversation_id", s(&zid.to_string())),
             ("job_id", s(job)),
             ("part", s(part)),
