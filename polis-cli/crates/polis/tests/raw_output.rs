@@ -283,9 +283,10 @@ fn every_implemented_command_has_json_help_and_csv_discovery() {
     let mut count = 0;
     visit(&schema["data"], t.path(), &mut count);
     // Pin the remaining implemented commands after the dormant-operation retirements,
-    // plus the three narrative key commands (delphi key add, list, revoke). The
-    // site administrator's six are not in anyone else's schema (tests/site_admin.rs).
-    assert_eq!(count, 155);
+    // plus the three narrative key commands (delphi key add, list, revoke),
+    // plus the topic report read (topic report). The site administrator's six
+    // are not in anyone else's schema (tests/site_admin.rs).
+    assert_eq!(count, 156);
 }
 
 #[test]
