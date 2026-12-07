@@ -125,6 +125,18 @@ impl Db {
         map: bool,
         embeddings: &[(i32, String)],
     ) -> (RunIdentity, Option<String>) {
+        self.writer_run_with_models(scope, config, run, map, embeddings, support::models())
+    }
+
+    fn writer_run_with_models(
+        &self,
+        scope: &str,
+        config: Value,
+        run: &support::Run,
+        map: bool,
+        embeddings: &[(i32, String)],
+        models: Value,
+    ) -> (RunIdentity, Option<String>) {
         let (job, run_id, owner, attempt) = (
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -154,7 +166,7 @@ impl Db {
             conversation_id: 1424,
             scope: scope.into(),
             selection: config["selection"].as_str().map(str::to_owned),
-            models: support::models(),
+            models,
             execution: support::execution(),
         };
         let mut families = vec![
@@ -194,7 +206,7 @@ impl Db {
         }
         for (tid, text) in embeddings {
             ex.query_one("SELECT pd_embedding_put($1,$2,$3,$4,$5,$6,ARRAY[$7::integer],ARRAY[sha256(convert_to($8,'UTF8'))],array_fill(0.5::real,ARRAY[1,384]))",
-                &[&ENV,&job,&owner,&attempt,&epoch,&support::models()["embed"].as_str().unwrap(),tid,text]).unwrap();
+                &[&ENV,&job,&owner,&attempt,&epoch,&identity.models["embed"].as_str().unwrap(),tid,text]).unwrap();
         }
         if !embeddings.is_empty() {
             ex.query_one(
@@ -205,7 +217,7 @@ impl Db {
                     &owner,
                     &attempt,
                     &epoch,
-                    &support::models()["embed"].as_str().unwrap(),
+                    &identity.models["embed"].as_str().unwrap(),
                 ],
             )
             .unwrap();
@@ -228,7 +240,7 @@ impl Db {
         let manifest = serde_json::to_string(&json!({
             "schema": "polis-jobs.output-manifest/2", "job_id": job.to_string(), "attempt_id": attempt.to_string(),
             "stage": "delphi_full_pipeline", "phase": "run", "outcome": "succeeded",
-            "inputs": {}, "outputs": [], "models": support::models(), "cost": {}, "results": seal,
+            "inputs": {}, "outputs": [], "models": identity.models, "cost": {}, "results": seal,
         }))
         .unwrap();
         self.admin()
@@ -4521,14 +4533,18 @@ mod blocs_numbers_job {
             )
         }
 
-        fn named_run(db: &Db, source: &str, mut copied: support::Run) -> RunIdentity {
+        fn with_topic_names(mut copied: support::Run) -> support::Run {
             copied.names = copied
                 .names
                 .replace(r#""topic_name":{"S":""#, r#""topic_name":{"S":"Named "#);
+            copied
+        }
+
+        fn named_run(db: &Db, source: &str, copied: support::Run) -> RunIdentity {
             db.writer_run(
                 "delphi:names:test",
                 json!({"names_of": source, "selection": names_of::SELECTION, "naming": {"by": "model"}}),
-                &copied, true,
+                &with_topic_names(copied), true,
             ).0
         }
 
@@ -4537,6 +4553,15 @@ mod blocs_numbers_job {
             let db = Db::new();
             let (keyword, copied, comments) = keyword_run(&db);
             let named = named_run(&db, &keyword.job_id, copied);
+            assert_named_capture(&db, &keyword, &named, &comments);
+        }
+
+        fn assert_named_capture(
+            db: &Db,
+            keyword: &RunIdentity,
+            named: &RunIdentity,
+            comments: &[(i32, String)],
+        ) -> job::Inputs {
             let (original, expected) =
                 job::source(&mut db.executor(), ENV, &keyword.job_id, 1424).unwrap();
             let (source, embeddings) =
@@ -4548,7 +4573,7 @@ mod blocs_numbers_job {
             assert_eq!(embeddings, expected);
             assert_eq!(embeddings.len(), comments.len());
 
-            seed_capture(&db, &comments);
+            seed_capture(db, comments);
             let mut admin = db.admin();
             admin
                 .batch_execute("SET ROLE polis_topic_report_reader")
@@ -4563,6 +4588,70 @@ mod blocs_numbers_job {
             let id = reply["job_id"].as_str().unwrap();
             let (_, replayed) = job::read_job(&mut db.executor(), ENV, id).unwrap().unwrap();
             assert_eq!(replayed, captured);
+            replayed
+        }
+
+        fn naming_request(
+            db: &Db,
+            keyword: &RunIdentity,
+        ) -> polis_queue_adapter::shadow::db::Admission {
+            use polis_queue_adapter::shadow::plan;
+            plan::names_admission(
+                1424,
+                &keyword.job_id,
+                &db.record(&keyword.job_id)["config_effective"],
+                &plan::shadow_naming(),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn captures_the_keyword_embeddings_for_the_second_named_run_in_one_scope() {
+            let db = Db::new();
+            let (keyword, copied, comments) = keyword_run(&db);
+            let copied = with_topic_names(copied);
+            let request = naming_request(&db, &keyword);
+            // Distinct writer requests publish twice under the scheduler's same
+            // named scope. Writer admission links the second to the served first.
+            let (first, _) = db.writer_run(&request.scope, request.config.clone(), &copied, true);
+            let (second, _) = db.writer_run(&request.scope, request.config, &copied, true);
+            for (named, generation, served) in [(&first, 1, false), (&second, 2, true)] {
+                let record = db.record(&named.job_id);
+                let map = record["families"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["family"] == stored::FAMILY)
+                    .unwrap();
+                assert_eq!(map["scope"], request.scope);
+                assert_eq!(map["generation"], generation);
+                assert_eq!(map["served"], served);
+            }
+            assert_named_capture(&db, &keyword, &second, &comments);
+        }
+
+        #[test]
+        fn stores_the_source_embedding_model_when_the_named_run_records_another() {
+            let db = Db::new();
+            let (keyword, copied, comments) = keyword_run(&db);
+            let request = naming_request(&db, &keyword);
+            let mut models = support::models();
+            models["embed"] =
+                json!("test/other-embedding@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:384");
+            let (named, _) = db.writer_run_with_models(
+                &request.scope,
+                request.config,
+                &with_topic_names(copied),
+                true,
+                &[],
+                models,
+            );
+            let source_model = &db.record(&keyword.job_id)["manifest"]["models"]["embed"];
+            let named_model = &db.record(&named.job_id)["manifest"]["models"]["embed"];
+            assert_eq!(*named_model, named.models["embed"]);
+            assert_ne!(named_model, source_model);
+            let replayed = assert_named_capture(&db, &keyword, &named, &comments);
+            assert_eq!(replayed.source.embedding_receipt["model"], *source_model);
         }
 
         // Change one field of an actual stored record in memory. In particular,
@@ -4575,7 +4664,7 @@ mod blocs_numbers_job {
                 report::source_map(&mut db.executor(), ENV, &named.job_id, 1424).unwrap();
             let mut record = db.record(&keyword.job_id);
             let resolve = |record: &Value| {
-                job::embedding_artifact(&plan, |id| {
+                job::named_embedding_source(&plan, |id| {
                     assert_eq!(id.to_string(), keyword.job_id);
                     Ok(Some(record.clone()))
                 })
