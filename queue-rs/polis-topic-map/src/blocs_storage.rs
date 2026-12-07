@@ -1,7 +1,8 @@
 //! Immutable, private capture for the bounded blocs analysis. Nothing is
 //! admitted by default. Calculation uses only the persisted atom on retries.
 use crate::blocs_numbers::{FailureKind, Refusal};
-use crate::{report_numbers as report, stored, worker};
+use crate::{from_run, report_numbers as report, stored, worker};
+use polis_queue_adapter::jobs::names_of;
 use postgres::{Client, IsolationLevel};
 use report::contract::Inputs as ReportInputs;
 use report::votes::VoteChoice;
@@ -125,6 +126,8 @@ pub fn code_digest() -> String {
         include_bytes!("blocs_storage.rs").as_slice(),
         include_bytes!("report_numbers.rs").as_slice(),
         include_bytes!("../../src/jobs/reuse.rs").as_slice(),
+        include_bytes!("../../src/jobs/names_of.rs").as_slice(),
+        include_bytes!("from_run.rs").as_slice(),
         include_bytes!("../../polis-contracts/src/topic_report/mod.rs").as_slice(),
         include_bytes!("blocs_numbers/mod.rs").as_slice(),
         include_bytes!("blocs_numbers/contract.rs").as_slice(),
@@ -354,6 +357,52 @@ pub fn read_job(
     Ok(Some((zid, atom(&hydrated, env, zid)?)))
 }
 
+fn pinned_embedding_model(models: &Value) -> Result<String, String> {
+    let model = models["embed"]
+        .as_str()
+        .ok_or("blocs_embedding_model_missing")?;
+    if !polis_queue_adapter::jobs::reuse::pinned(model) {
+        return Err("blocs_embedding_model_unpinned".into());
+    }
+    Ok(model.to_owned())
+}
+
+/// A named run copies its source's positions and assignments into its own batch.
+/// Verify both content digests before using the source's artifact and model.
+pub fn named_embedding_source(
+    map: &from_run::Plan,
+    read_record: impl FnOnce(uuid::Uuid) -> Result<Option<Value>, postgres::Error>,
+) -> Result<(String, String), String> {
+    const INVALID_SOURCE: &str = "blocs_names_of_source";
+    let job = uuid::Uuid::parse_str(map.names_of.as_str().ok_or(INVALID_SOURCE)?)
+        .map_err(|_| INVALID_SOURCE)?;
+    let record = read_record(job)
+        .map_err(|_| INVALID_SOURCE)?
+        .ok_or(INVALID_SOURCE)?;
+    let source = names_of::plan(
+        &job.to_string(),
+        map.run.conversation_id,
+        map.run.selection.as_deref().ok_or(INVALID_SOURCE)?,
+        &record,
+    )
+    .map_err(|_| INVALID_SOURCE)?;
+    let [positions, assignments] = source.families.as_slice() else {
+        return Err(INVALID_SOURCE.into());
+    };
+    let [copied_positions, copied_assignments, ..] = map.inputs.as_slice() else {
+        return Err(INVALID_SOURCE.into());
+    };
+    if positions.sha256 != copied_positions.sha256
+        || assignments.sha256 != copied_assignments.sha256
+    {
+        return Err(INVALID_SOURCE.into());
+    }
+    Ok((
+        positions.artifact_id.clone(),
+        pinned_embedding_model(&record["manifest"]["models"])?,
+    ))
+}
+
 /// Source reads use the artifact recorded by the succeeded run, never a served
 /// pointer. A closed embedding set is checked in full before visible rows are
 /// retained. The snapshot keeps those rows so later pruning cannot break replay.
@@ -368,12 +417,12 @@ pub fn source(
         return Err("blocs_selection_missing".into());
     }
     let artifact = plan.stored.as_ref().ok_or("blocs_source_map_missing")?;
-    let model = plan.run.models["embed"]
-        .as_str()
-        .ok_or("blocs_embedding_model_missing")?;
-    if !polis_queue_adapter::jobs::reuse::pinned(model) {
-        return Err("blocs_embedding_model_unpinned".into());
-    }
+    let own_model = plan
+        .names_of
+        .is_null()
+        .then(|| pinned_embedding_model(&plan.run.models))
+        .transpose()?;
+
     let mut tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -381,10 +430,22 @@ pub fn source(
         .start()
         .map_err(bad)?;
     tx.batch_execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='200ms'; SET LOCAL idle_in_transaction_session_timeout='30s'").map_err(bad)?;
+    let read_record = |source_job: uuid::Uuid| {
+        tx.query_one(
+            "WITH source AS MATERIALIZED (SELECT public.pd_run_record($1,$2) AS record)
+             SELECT CASE WHEN octet_length(record::text) <= $3 THEN record END FROM source",
+            &[&env, &source_job, &(MAX_ATOM_BYTES as i32)],
+        )?
+        .try_get(0)
+    };
+    let (embedding_artifact, model) = match own_model {
+        Some(model) => (artifact.artifact_id.clone(), model),
+        None => named_embedding_source(&plan, read_record)?,
+    };
     let receipt: Option<Value> = tx
         .query_one(
             "SELECT public.pd_embedding_set($1,$2::text::uuid,$3)",
-            &[&env, &artifact.artifact_id, &model],
+            &[&env, &embedding_artifact, &model],
         )
         .map_err(bad)?
         .try_get(0)

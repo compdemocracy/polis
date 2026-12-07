@@ -61,12 +61,24 @@ function betaQuantile(p, a, b) {
 export const interval = (agree, disagree, tail) => [betaQuantile(tail, agree + 1, disagree + 1), betaQuantile(1 - tail, agree + 1, disagree + 1)];
 
 /* The picture of one comment's votes, in three drawings. */
+function agreeShare([agree, disagree]) {
+  const total = agree + disagree;
+  return total ? agree / total : null;
+}
+
 const PICTURES = {
   // One row for each group: agree from the left, disagree from the right, meeting at the share of agree.
   rows(c) {
     const L = lanes(c.g.length, 7);
     const x = scale(1);
-    const o = c.share.map((s, i) => rect("agr" + faint(c, i), x(0), L.y(i), x(s) - x(0), L.h) + rect("dis" + faint(c, i), x(s), L.y(i), x(1) - x(s), L.h));
+    const o = c.g.map((votes, i) => {
+      const share = agreeShare(votes);
+      if (share === null) return "";
+      const split = x(share);
+      const agree = votes[0] ? rect("agr" + faint(c, i), x(0), L.y(i), split - x(0), L.h) : "";
+      const disagree = votes[1] ? rect("dis" + faint(c, i), split, L.y(i), x(1) - split, L.h) : "";
+      return agree + disagree;
+    });
     return svg("rows", [...o, line("half", x(0.5), 0, x(0.5), HEIGHT)]);
   },
   // One lane for each group: a tick at its share of agree, on the band of its interval.
@@ -78,7 +90,10 @@ const PICTURES = {
       const y = L.y(i) + L.h / 2;
       return line("guide", x(0), y, x(1), y) + rect("band", x(lo), L.y(i), Math.max(1, x(hi) - x(lo)), L.h);
     });
-    const ticks = c.share.map((s, i) => rect("ink" + faint(c, i), x(s) - 1.5, L.y(i), 3, L.h));
+    const ticks = c.g.map((votes, i) => {
+      const share = agreeShare(votes);
+      return share === null ? "" : rect("ink" + faint(c, i), x(share) - 1.5, L.y(i), 3, L.h);
+    });
     return svg("lanes", [...under, line("trk", x(0.5), 0, x(0.5), HEIGHT), ...ticks]);
   },
   // One block for each group at its share of agree; groups that stand together stack.
@@ -86,10 +101,13 @@ const PICTURES = {
     const w = 5;
     const x = scale(w / 2 + 0.5);
     const base = HEIGHT - 1.5;
-    const h = Math.min(4, (base - 1) / c.share.length);
+    const h = Math.min(4, (base - 1) / c.g.length);
     const put = [];
-    const blocks = c.share
-      .map((s, i) => [x(s), i])
+    const blocks = c.g
+      .flatMap((votes, i) => {
+        const share = agreeShare(votes);
+        return share === null ? [] : [[x(share), i]];
+      })
       .sort((a, b) => a[0] - b[0])
       .map(([px, i]) => {
         const under = put.filter((q) => Math.abs(q - px) < w + 0.5).length;
