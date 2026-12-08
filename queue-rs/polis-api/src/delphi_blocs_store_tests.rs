@@ -153,7 +153,7 @@ impl Database {
         let sha = format!("{:x}", Sha256::digest(&raw));
         let counts = &inputs["freshness"];
         let facts = Capture::new(
-            &atom_sha,
+            atom_sha,
             if form == Form::Disagreeing {
                 time + 1
             } else {
@@ -180,7 +180,7 @@ impl Database {
         let epoch = claim["lease_epoch"]
             .as_i64()
             .unwrap_or_else(|| claim["lease_epoch"].as_str().unwrap().parse().unwrap());
-        let job_id = uuid::Uuid::parse_str(&job).unwrap();
+        let job_id = uuid::Uuid::parse_str(job).unwrap();
         ex.query_one(
             "SELECT pd_result_put_family($1,$2,$3,$4,$5,$6,$7)",
             &[&ENV, &job_id, &owner, &attempt, &epoch, &FAMILY, &wire],
