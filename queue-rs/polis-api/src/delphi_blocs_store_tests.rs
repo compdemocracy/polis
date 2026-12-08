@@ -775,6 +775,8 @@ enum Damage {
     CaptureTimeString,
     /// A capture row with no readable body.
     CaptureBodyUnreadable,
+    /// A capture row longer than the contract's 8192 bytes.
+    CaptureTooLarge,
     /// An older result whose document line is not JSON.
     DocumentNotJson,
     /// An older result whose `source.capture_ms` is the string "5000".
@@ -785,9 +787,10 @@ enum Damage {
     DigestNotJson,
 }
 impl Damage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::CaptureTimeString,
         Self::CaptureBodyUnreadable,
+        Self::CaptureTooLarge,
         Self::DocumentNotJson,
         Self::DocumentTimeString,
         Self::DocumentTimePastU64,
@@ -795,9 +798,10 @@ impl Damage {
     ];
     fn form(self) -> Form {
         match self {
-            Self::CaptureTimeString | Self::CaptureBodyUnreadable | Self::DigestNotJson => {
-                Form::WithCapture
-            }
+            Self::CaptureTimeString
+            | Self::CaptureBodyUnreadable
+            | Self::CaptureTooLarge
+            | Self::DigestNotJson => Form::WithCapture,
             _ => Form::Older,
         }
     }
@@ -855,6 +859,15 @@ impl Damage {
             Self::CaptureBodyUnreadable => (
                 row_of("capture", &|mut row| {
                     row["body"] = json!({});
+                    row.to_string()
+                }),
+                digest.to_owned(),
+            ),
+            Self::CaptureTooLarge => (
+                row_of("capture", &|mut row| {
+                    let text = row["body"]["S"].as_str().unwrap().to_owned();
+                    let padded = format!("{text}{}", " ".repeat(storage::capture::MAX_BYTES));
+                    row["body"]["S"] = json!(padded);
                     row.to_string()
                 }),
                 digest.to_owned(),
