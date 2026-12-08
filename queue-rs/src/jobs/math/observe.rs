@@ -18,8 +18,7 @@
 //! next-comment request uses) and it ends before anything is compared. It
 //! writes nothing to the database and keeps nothing: what a chain did before
 //! is read each time from the facts its results carry ([`carried`], written
-//! with each result by the finish), or from the chain's rows for a result
-//! stored before those. The comparison is of stored results the jobs
+//! with each result by the finish). The comparison is of stored results the jobs
 //! themselves just read or wrote, with no votes, so it is less work than any
 //! of the three steps.
 //!
@@ -52,13 +51,11 @@
 //! how many results the chain has, and a new PCA chain's admission manifest
 //! (`pca_start`). Each PCA and k-means result carries these for its own chain
 //! in its facts ([`carried`]), so they are taken from the two rows the
-//! comparison reads anyway; for a row stored before that, they are rebuilt
-//! from the chain's rows, walked down through the results each run record
-//! names, so that a result removed from the middle of a chain is never
-//! counted as an update passed over. A chain whose history is incomplete
-//! (cut, unreadable, or carried as such) is read as inside its window
+//! comparison reads anyway, and no older row is read. A row whose history
+//! is not whole (absent, as on a result stored before histories were carried;
+//! present but unreadable; or carrying a mark) is read as inside its window
 //! (`history_incomplete`), and the line's two counts since the seed are then
-//! null.
+//! null: unknown, never counted from the rows.
 //!
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
@@ -98,7 +95,6 @@ use crate::math::compare::{
 use polis_pca_kmeans::kmeans::IN_CONV_GREEDY_N;
 use polis_pca_kmeans::smoother::GROUP_K_BUFFER;
 use polis_pca_kmeans::state::{read_kmeans, read_pca, read_repness};
-use postgres::error::SqlState;
 use postgres::{Client, IsolationLevel, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -340,33 +336,12 @@ struct Reading<'a, 'b> {
     env: &'a str,
     zid: i32,
     began: Instant,
-    /// The optional read at a finish ([`finishing`]): when its allowance
-    /// ends. Then no statement starts after it, each statement may wait only
-    /// for what is left of it, and a walk reads one page; past it the read
-    /// ends as `ReadTooSlow`. None for the comparison's own read.
-    until: Option<Instant>,
 }
 
 impl Reading<'_, '_> {
-    /// Before each statement: within the read's limit, and at a finish
-    /// within its allowance, the statement's own waits (its run and its
-    /// locks) bounded by what is left of it (one `SET LOCAL` round trip).
-    fn in_time(&mut self) -> Result<(), NotCompared> {
+    fn in_time(&self) -> Result<(), NotCompared> {
         if self.began.elapsed() > READ_LIMIT {
             return Err(NotCompared::ReadTooSlow);
-        }
-        if let Some(until) = self.until {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(NotCompared::ReadTooSlow);
-            }
-            // Whole milliseconds, never 0 (which would mean no limit).
-            let ms = left.as_millis().max(1);
-            self.tx
-                .batch_execute(&format!(
-                    "SET LOCAL statement_timeout={ms}; SET LOCAL lock_timeout={ms}"
-                ))
-                .map_err(|e| failed(self.until, &e))?;
         }
         Ok(())
     }
@@ -389,8 +364,7 @@ impl Reading<'_, '_> {
 
     fn input(&mut self, digest: &str) -> Result<Option<Vec<u8>>, NotCompared> {
         self.in_time()?;
-        let until = self.until;
-        store::input(self.tx, self.env, self.zid, digest).map_err(|e| failed_any(until, &e))
+        store::input(self.tx, self.env, self.zid, digest).map_err(|_| NotCompared::ReadFailed)
     }
 
     fn run_record(&mut self, input_digest: Option<&str>) -> Result<RunRecord, NotCompared> {
@@ -417,8 +391,8 @@ impl Reading<'_, '_> {
     /// and never with other chains), its first result's facts and its root's
     /// tick. It cannot tell a result removed from the middle of a chain from
     /// an update the chain passed over, so it is no longer what the
-    /// comparison reads ([`Self::reconstructed`] is); it is kept as the
-    /// reference the tests hold the carried and reconstructed histories to.
+    /// comparison reads (each row's carried history is); it is kept as the
+    /// reference the tests hold the carried histories to, on whole chains.
     fn counted(&mut self, key: &ChainKey, root: Uuid, tick: i64) -> Result<Counted, NotCompared> {
         self.in_time()?;
         let limit = i64::try_from(WINDOW + 1).unwrap_or(i64::MAX);
@@ -478,237 +452,24 @@ impl Reading<'_, '_> {
         }
         Ok(Counted { past, root_tick })
     }
-
-    /// The whole history of a chain up to its result `start` (at `tick`),
-    /// rebuilt only from what proves it continuous: each result's run record
-    /// names the result it continued from (`RunRecord::previous`, written by
-    /// the step that read it and never changed), so the chain's rows are
-    /// walked from `start` down, newest first, each one required to be the
-    /// result the one above it names, until the chain's first result or a
-    /// result that carries a whole history. An update the chain passed over is
-    /// no gap (the result after it names the one before it); a result removed
-    /// from the middle is one (the result after it names a row that is not
-    /// there), and so is a missing first result. Then this is `ResultMissing`
-    /// or `ResultMismatch`, never a history counted over the gap. Bounded by
-    /// the read's limits: [`WALK_ROWS`] rows a statement, each statement
-    /// under the transaction's own timeouts, and none started after
-    /// [`READ_LIMIT`]. At a finish ([`finishing`]) it reads one page only:
-    /// a walk that reaches neither a whole history nor the first result
-    /// within [`WALK_ROWS`] rows, or within [`FINISH_READ_TIME`], ends as
-    /// `ReadTooSlow`.
-    fn reconstructed(
-        &mut self,
-        key: &ChainKey,
-        root: Uuid,
-        start: Uuid,
-        tick: i64,
-    ) -> Result<carried::Carried, NotCompared> {
-        let batch = i64::try_from(WALK_ROWS).unwrap_or(i64::MAX);
-        // The entries walked past, newest first, and what the next row must be.
-        let mut walked: Vec<PastUpdate> = Vec::new();
-        let mut next: (Uuid, Option<String>) = (start, None);
-        let mut below = (tick, true);
-        loop {
-            self.in_time()?;
-            let until = self.until;
-            let rows = self
-                .tx
-                .query(
-                    "SELECT r.job_id,r.order_key,r.output_sha256,r.facts,i.body \
-                 FROM public.math_job_results r LEFT JOIN public.math_job_inputs i \
-                 ON i.env=r.env AND i.zid=r.zid AND i.digest=r.input_digest \
-                 WHERE r.env=$1 AND r.chain_key=$2 AND r.root_job_id=$3 \
-                 AND (r.order_key<$4 OR ($5 AND r.order_key=$4)) \
-                 ORDER BY r.order_key DESC,r.job_id LIMIT $6",
-                    &[&self.env, &key.as_str(), &root, &below.0, &below.1, &batch],
-                )
-                .map_err(|e| failed(until, &e))?;
-            if rows.is_empty() {
-                // The result named last is not there.
-                return Err(NotCompared::ResultMissing);
-            }
-            for row in &rows {
-                let (job, order_key, sha256, facts, body): (
-                    Uuid,
-                    i64,
-                    String,
-                    Value,
-                    Option<Vec<u8>>,
-                ) = (
-                    row.try_get(0)?,
-                    row.try_get(1)?,
-                    row.try_get(2)?,
-                    row.try_get(3)?,
-                    row.try_get(4)?,
-                );
-                if job != next.0 || next.1.as_ref().is_some_and(|s| *s != sha256) {
-                    // The next row of the chain is not the result named: that
-                    // one is gone.
-                    return Err(NotCompared::ResultMismatch);
-                }
-                let update = PastUpdate::of_facts(job == root, &facts);
-                if let carried::Stored::Present(c) = carried::Stored::of(&facts)
-                    && c.incomplete.is_none()
-                {
-                    return Ok(walked.into_iter().rev().fold(c, |c, u| c.then(u)));
-                }
-                if job == root {
-                    walked.push(update);
-                    return self.down_to_root(root, walked, &facts, body.as_deref());
-                }
-                let previous = body
-                    .as_deref()
-                    .and_then(RunRecord::parse)
-                    .and_then(|r| r.previous)
-                    .ok_or(NotCompared::RunRecordUnreadable)?;
-                next = (
-                    Uuid::parse_str(&previous.job_id)
-                        .map_err(|_| NotCompared::RunRecordUnreadable)?,
-                    Some(previous.output_sha256),
-                );
-                walked.push(update);
-                below = (order_key, false);
-            }
-            if self.until.is_some() {
-                // A finish reads one page. A short page held every row left
-                // below, so the result named last is not there; a full one
-                // leaves the walk over its allowance.
-                return Err(if rows.len() < WALK_ROWS {
-                    NotCompared::ResultMissing
-                } else {
-                    NotCompared::ReadTooSlow
-                });
-            }
-        }
-    }
-
-    /// A history walked down to the chain's first result: `walked` every entry
-    /// from the start down to the first result's own, newest first; `facts`
-    /// and `record` the first result's.
-    fn down_to_root(
-        &mut self,
-        root: Uuid,
-        walked: Vec<PastUpdate>,
-        facts: &Value,
-        record: Option<&[u8]>,
-    ) -> Result<carried::Carried, NotCompared> {
-        self.in_time()?;
-        let until = self.until;
-        let root_tick = store::admission(self.tx, self.env, root)
-            .map_err(|e| failed_any(until, &e))?
-            .and_then(|a| due::tick_of(&a.source_id))
-            .ok_or(NotCompared::ResultMismatch)?;
-        let started = match walked.last().and_then(|u| u.reseed) {
-            None => false,
-            Some(_) => {
-                let record = record
-                    .and_then(RunRecord::parse)
-                    .ok_or(NotCompared::RunRecordUnreadable)?;
-                self.input(&record.manifest_sha256)?
-                    .and_then(|b| Manifest::parse(&b).ok())
-                    .ok_or(NotCompared::ManifestUnreadable)?
-                    .pca_start
-                    .is_some_and(|start| start.math_tick < root_tick - 1)
-            }
-        };
-        let updates_since_seed = i64::try_from(walked.len()).unwrap_or(i64::MAX) - 1;
-        Ok(carried::Carried {
-            incomplete: None,
-            updates_since_seed,
-            root_tick: Some(root_tick),
-            recent: walked.into_iter().take(WINDOW + 1).collect(),
-            comments_at_root: facts["comments"].as_i64(),
-            in_conv_at_root: facts["in_conv"].as_i64(),
-            root_started_from_an_older_update: started,
-        })
-    }
-
-    /// The previous result of the job `ctx` names (`job`): its tick and what
-    /// its facts hold. One statement by its key. A row that is not there is a
-    /// cut history; one of another chain, or not older, does not parse here.
-    fn previous(
-        &mut self,
-        ctx: &JobContext,
-        job: Uuid,
-    ) -> Result<(i64, carried::Stored), NotCompared> {
-        self.in_time()?;
-        let until = self.until;
-        let row = self
-            .tx
-            .query_opt(
-                "SELECT root_job_id,order_key,facts FROM public.math_job_results \
-                 WHERE env=$1 AND job_id=$2",
-                &[&ctx.env, &job],
-            )
-            .map_err(|e| failed(until, &e))?
-            .ok_or(NotCompared::ResultMissing)?;
-        let columns = || -> Result<(Uuid, i64, Value), postgres::Error> {
-            Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
-        };
-        let (root, tick, facts) = columns().map_err(|_| NotCompared::ResultUnreadable)?;
-        if root != ctx.root_job_id || tick >= ctx.order_key {
-            return Err(NotCompared::ResultUnreadable);
-        }
-        Ok((tick, carried::Stored::of(&facts)))
-    }
-
-    /// The history the comparison reads for one of the two results it reads:
-    /// the one the row carries; for a row that carries none (stored before
-    /// histories were carried), the one rebuilt from the chain's rows
-    /// ([`Self::reconstructed`]). A carried history that does not parse, or a
-    /// rebuilt one with a gap or an unreadable record in it, is read as
-    /// incomplete, never counted over; a read that fails is the line's
-    /// `not_compared`, as before.
-    fn chain_past(&mut self, row: &ResultRow, tick: i64) -> Result<ChainPast, NotCompared> {
-        let own = || PastUpdate::of_facts(row.job_id == row.root_job_id, &row.facts);
-        let incomplete = |why| carried::Carried::incomplete(why, None, own()).past(tick);
-        match carried::Stored::of(&row.facts) {
-            carried::Stored::Present(c) => Ok(c.past(tick)),
-            carried::Stored::Unreadable => Ok(incomplete(carried::Incomplete::Unreadable)),
-            carried::Stored::Absent => {
-                match self.reconstructed(&row.chain_key, row.root_job_id, row.job_id, tick) {
-                    Ok(c) => Ok(c.past(tick)),
-                    Err(e) => match carried::Incomplete::of(e) {
-                        carried::Incomplete::ReadFailed => Err(e),
-                        why => Ok(incomplete(why)),
-                    },
-                }
-            }
-        }
-    }
 }
 
-/// How many of a chain's rows one statement of [`Reading::reconstructed`]
-/// reads at most, and so how many older rows the optional read at a finish
-/// walks at most: it reads one such page. A chosen bound, not a measurement.
-pub const WALK_ROWS: usize = 128;
-
-/// How long the optional read at a finish ([`finishing`]) may take in all,
-/// from its first statement (the previous result's lookup) to its last (a
-/// walk's page, the first result's admission, its manifest); each statement
-/// may wait only for what is left of it. A chosen bound, not a measurement.
-pub const FINISH_READ_TIME: Duration = Duration::from_millis(250);
-
-/// What a failed statement means for the read: at a finish, a statement
-/// cancelled by the allowance's own timeouts (the statement's or its lock's)
-/// is the allowance spent, `ReadTooSlow`; anything else, and everything in
-/// the comparison's own read, is a failed read, as before.
-fn failed(until: Option<Instant>, e: &postgres::Error) -> NotCompared {
-    let timed_out = matches!(
-        e.code(),
-        Some(c) if *c == SqlState::QUERY_CANCELED || *c == SqlState::LOCK_NOT_AVAILABLE
-    );
-    if until.is_some() && timed_out {
-        NotCompared::ReadTooSlow
-    } else {
-        NotCompared::ReadFailed
+/// The history the comparison reads for one of the two results it reads: the
+/// one the row carries, from the row alone. A row that carries none (stored
+/// before histories were carried) or one that does not parse is a history not
+/// known: read as incomplete, never counted from older rows.
+fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
+    match carried::Stored::of(&row.facts) {
+        carried::Stored::Present(c) => c.past(tick),
+        stored => {
+            let why = match stored {
+                carried::Stored::Absent => carried::Incomplete::NotCarried,
+                _ => carried::Incomplete::Unreadable,
+            };
+            let own = PastUpdate::of_facts(row.job_id == row.root_job_id, &row.facts);
+            carried::Carried::incomplete(why, None, own).past(tick)
+        }
     }
-}
-
-/// [`failed`], for a statement run by the store's own functions.
-fn failed_any(until: Option<Instant>, e: &anyhow::Error) -> NotCompared {
-    e.downcast_ref::<postgres::Error>()
-        .map_or(NotCompared::ReadFailed, |e| failed(until, e))
 }
 
 /// What the rows of a chain say of it up to one update, and its root's tick.
@@ -737,7 +498,6 @@ fn reading<T>(
         env,
         zid,
         began: Instant::now(),
-        until: None,
     })?;
     tx.commit()?;
     Ok(got)
@@ -745,7 +505,7 @@ fn reading<T>(
 
 /// A chain's history up to `tick` as the comparison read it before
 /// histories were carried (`Reading::counted`): the reference the tests hold
-/// the carried and rebuilt histories to. Nothing in the worker reads it.
+/// the carried histories to. Nothing in the worker reads it.
 pub fn counted(
     db: &mut Client,
     env: &str,
@@ -755,55 +515,6 @@ pub fn counted(
     tick: i64,
 ) -> Result<Counted, NotCompared> {
     reading(db, env, zid, |r| r.counted(key, root, tick))
-}
-
-/// The optional read at a finish, around `f`: one read-only transaction with
-/// the comparison's bounds, its statements within [`FINISH_READ_TIME`] of
-/// `began` (see [`Reading::in_time`]) and a walk one page long. A read that
-/// runs out of either is `ReadTooSlow`. Errors of `f` are its own to keep:
-/// the transaction is then rolled back as it is dropped.
-fn finishing<T, E>(
-    db: &mut Client,
-    env: &str,
-    zid: i32,
-    began: Instant,
-    f: impl FnOnce(&mut Reading) -> Result<T, E>,
-) -> Result<Result<T, E>, NotCompared> {
-    let until = Some(began + FINISH_READ_TIME);
-    let mut tx = db
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .read_only(true)
-        .start()
-        .map_err(|e| failed(until, &e))?;
-    tx.batch_execute(BOUNDS).map_err(|e| failed(until, &e))?;
-    let got = f(&mut Reading {
-        tx: &mut tx,
-        env,
-        zid,
-        began,
-        until,
-    });
-    if got.is_ok() {
-        tx.commit().map_err(|e| failed(until, &e))?;
-    }
-    Ok(got)
-}
-
-/// The whole history of a chain up to its result `start` at `tick`, rebuilt
-/// from rows proved continuous (`Reading::reconstructed`), in its own bounded
-/// read-only transaction, with no allowance but the comparison's own read
-/// limits: the reference the tests hold the rebuild to.
-pub fn reconstructed(
-    db: &mut Client,
-    env: &str,
-    zid: i32,
-    key: &ChainKey,
-    root: Uuid,
-    start: Uuid,
-    tick: i64,
-) -> Result<carried::Carried, NotCompared> {
-    reading(db, env, zid, |r| r.reconstructed(key, root, start, tick))
 }
 
 /// Reads what a succeeded representativeness job's update and its chains are,
@@ -835,7 +546,6 @@ pub fn read(
         env: &ctx.env,
         zid: ctx.zid,
         began: Instant::now(),
-        until: None,
     };
     *first_chain = reading.first_chain(&manifest.math_env)?;
     let repness = reading.result(ctx.job_id, None, tick)?;
@@ -856,10 +566,9 @@ pub fn read(
     let capture = reading
         .input(&manifest.capture.sha256)?
         .ok_or(NotCompared::CaptureMissing)?;
-    // Each chain's history as its row carries it; a row stored before the
-    // history was carried is rebuilt from the chain's rows.
-    let pca_past = reading.chain_past(&pca, tick)?;
-    let kmeans_past = reading.chain_past(&kmeans, tick)?;
+    // Each chain's history as its row carries it, and nothing older.
+    let pca_past = chain_past(&pca, tick);
+    let kmeans_past = chain_past(&kmeans, tick);
     tx.commit()?;
     Ok(Material {
         capture,

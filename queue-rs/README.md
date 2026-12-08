@@ -243,13 +243,10 @@ nothing and keeps nothing; whatever goes wrong in it becomes a line and never
 reaches the job, its chain or the loop. What each chain did before the update
 (its seed, the updates since, the ones passed over, its last five updates'
 facts) is carried in each PCA and k-means result's `facts` under `chain_past`,
-written by the finish from the job's previous result, so the comparison reads
-it from the two rows it reads anyway and from no older row. For a result stored
-before that, the history is rebuilt from the chain's rows: walked down from the
-result through the result each run record names as the one it continued from,
-to the chain's first result or to a result that carries a whole history, so
-that an update the chain passed over is told from a result removed from the
-middle (which leaves the history incomplete, never shorter). `verdict` is one
+built in memory when the result is stored from the history of the result the
+job continued from, exactly as its step read and checked it, so the finish reads
+nothing for it and the comparison reads it from the two rows it reads anyway
+and from no older row. Nothing is ever rebuilt from older rows. `verdict` is one
 of:
 
 - `agrees`: the chosen k, the groups and base clusters (as sets of
@@ -271,24 +268,29 @@ of:
 - `differs`: a difference no reason explains; `unexplained` names the fields;
 - `not_compared`: `reason` says why.
 
-When a result's carried history could not be built whole (a read failed, a
-result the chain continued from is gone, a stored form does not parse, or the
-read for it reached its bound), the result is still stored, the worker logs one
-line saying so once the result is stored and the mark is new (or when the
-previous result could not be read to tell, so consecutive failed lookups can
-log the same mark more than once), and the comparison reads that chain as
-inside its window: `window_reasons` includes `history_incomplete`, the update
-is not judged, and `updates_since_seed` and `skipped_since_seed` are null.
-The stored marks are `read_failed`, `history_cut`, `unreadable` and
-`over_budget`. After a failed read the chain's next result rebuilds it from the
-rows again; a cut, unreadable or over-budget history stays incomplete until the
-chain is seeded again. The read at a finish is bounded: one read-only
-transaction of at most one page of 128 older rows and 250 ms in all (the
-previous result's lookup included), each statement waiting only for what is
-left; a read that reaches either bound stores `over_budget`, and no later
-result of that chain walks its rows again. Both numbers are chosen bounds, not
-measurements. Building the history never fails the job: a connection lost while
-reading it is checked and replaced before the finish writes the result.
+A carried history is whole when it has no mark and a known root tick. When the
+result a job continued from carries none (it was stored by a release before
+histories were carried: mark `not_carried`), or one that does not parse
+(`unreadable`), or one with a mark (carried on: `not_carried`, `unreadable`,
+and `read_failed`, `history_cut` and `over_budget`, which an earlier build of
+this wrote), the result is still stored, with the mark. The worker logs one line
+saying so once the result is stored and only where the mark is new, and the
+comparison reads that chain as inside its window: `window_reasons` includes
+`history_incomplete`, the update is not judged, and `updates_since_seed` and
+`skipped_since_seed` are null. The same holds when the comparison reads a
+result with no carried history at all. Building the history never fails the
+job and adds no statement to its finish.
+
+**A chain is continued only from a whole history.** When a PCA or k-means
+chain's newest result does not carry a whole history and a newer update is due,
+the due rule supersedes the chain and admits a root for that update, by the path
+it takes when Python's tick goes down (a new PCA root is a new k-means key, so
+the k-means and representativeness chains are replaced at their next update; a
+k-means chain re-seeded alone keeps its key). So in the release that carries
+this, each listed conversation's chains are seeded again at their first update;
+that update and the four after it hold `seeded` in their window and are not
+judged. A job admitted before the release, finishing after it, stores a
+`not_carried` result, and its chain is seeded again at the next update.
 
 **What `agrees` does not say.** The line covers 15 fields, not Python's whole
 document. The comment priorities, the group votes, the group-aware consensus,

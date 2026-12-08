@@ -446,16 +446,6 @@ impl Worker {
         Ok(&mut self.db)
     }
 
-    /// The worker's own connection after an optional read on it that did not
-    /// fail: replaced only if it has closed, with no round trip. After a read
-    /// that failed, [`Self::db`] checks it by a round trip instead.
-    fn db_unless_closed(&mut self) -> Result<&mut postgres::Client> {
-        if self.db.is_closed() {
-            self.db = connect_math(&self.connector)?;
-        }
-        Ok(&mut self.db)
-    }
-
     /// One claim over the priority lanes with the seven-argument `pq_claim`
     /// (class `math_compute`, the configured kinds). An uncertain claim is
     /// never reissued: its exact token is renewed, and if that fails it is
@@ -654,10 +644,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
         );
         let max = self.cfg.math_step_max(ctx.kind);
+        // The result this job continued from, as its step bound it: the
+        // history the finish carries on for the comparison.
+        let mut previous = None;
         let ran = match self.steps.get(ctx.kind) {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
-                Ok(read) => {
+                Ok((read, bound)) => {
+                    previous = bound;
                     let _phase = phase::enter(phase::Phase::Step);
                     let started = Instant::now();
                     let ran = run_step(step, &ctx, read, max);
@@ -699,34 +693,15 @@ impl Worker {
         let became;
         let outcome = match ran {
             Ok(out) => {
-                // The comparison's history first, on its own reads; a read
-                // that failed there may have cost the session, so the write
-                // takes the connection only after it has been checked again
-                // (and replaced if it is gone). Building the history never
-                // fails the job.
-                let carried = if store::carries(ctx.kind) {
-                    store::carried_facts(self.db().ok(), &ctx, out.facts)
-                } else {
-                    store::CarriedFacts {
-                        facts: out.facts,
-                        new_mark: None,
-                        read_failed: false,
-                    }
-                };
+                // The comparison's history, in memory, from the predecessor
+                // the step bound: no statement, and never a failure.
+                let carried = store::carried_facts(&ctx, previous.as_ref(), out.facts);
                 became = carried.new_mark;
                 let out = Output {
                     facts: carried.facts,
                     ..out
                 };
-                // A kind that carries no history, or a read that failed: the
-                // round trip of before; after reads that succeeded on a
-                // connection checked just before them, none is added.
-                let db = if carried.read_failed || !store::carries(ctx.kind) {
-                    self.db()?
-                } else {
-                    self.db_unless_closed()?
-                };
-                let finished = store::finish(db, lease, &ctx, &out);
+                let finished = store::finish(self.db()?, lease, &ctx, &out);
                 heartbeat.stop();
                 match finished {
                     Ok(Finish::Succeeded { .. }) => self.succeeded(lease),
@@ -832,11 +807,18 @@ impl Worker {
 
     /// A step's reads on the worker's connection; a connection that cannot
     /// be had, or a read that panics, is a failed attempt to retry.
+    ///
+    /// What the step read, and for a PCA or k-means job that continues its
+    /// chain the facts of the result it continued from, exactly as the step
+    /// read and checked it (`store::keeping_the_bound`): kept only when the
+    /// step bound its inputs, and only when that result is of the job's own
+    /// chain, at an earlier tick, and the one its admission names. Nothing is
+    /// read for it.
     fn read_for(
         &mut self,
         step: &Arc<dyn Step>,
         ctx: &JobContext,
-    ) -> std::result::Result<Read, StepFailure> {
+    ) -> std::result::Result<(Read, Option<Value>), StepFailure> {
         let db = self.db().map_err(|e| {
             line(&format!(
                 "job {} reads: no connection: {}",
@@ -845,8 +827,19 @@ impl Worker {
             ));
             StepFailure::retry("math_reads_failed")
         })?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
-            .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        let wanted = ctx.previous_job_id.filter(|_| store::carries(ctx.kind));
+        let (read, kept) = store::keeping_the_bound(wanted, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
+                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        });
+        let previous = kept
+            .filter(|k| {
+                Some(k.job_id) == ctx.previous_job_id
+                    && k.root_job_id == ctx.root_job_id
+                    && k.order_key < ctx.order_key
+            })
+            .map(|k| k.facts);
+        Ok((read?, previous))
     }
 
     /// One admission pass (`admission::pass`: the due query, then each due

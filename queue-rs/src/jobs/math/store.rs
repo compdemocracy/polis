@@ -864,6 +864,11 @@ pub fn result(c: &mut impl GenericClient, env: &str, job: Uuid) -> Result<Option
         })
     })
     .transpose()
+    .inspect(|row| {
+        if let Some(row) = row {
+            keep(row);
+        }
+    })
 }
 
 /// The newest result of a chain key (the index `math_job_results_newest`).
@@ -1064,7 +1069,7 @@ pub fn output_uri(lease: &Lease) -> String {
 ///
 /// The facts are stored as given: for a PCA or k-means result the worker has
 /// already added the chain's history for the comparison ([`carried_facts`]),
-/// before this, on a connection it checked again afterwards.
+/// in memory, with no statement.
 pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) -> Result<Finish> {
     check_code_digest(&out.code_digest)?;
     ensure!(out.facts.is_object(), "math_facts_not_an_object");
@@ -1158,34 +1163,24 @@ pub fn carries(kind: MathKind) -> bool {
 
 /// A PCA or k-means step's facts with the chain's history for the comparison
 /// with Python added under its key (`observe::carried`), and the mark it
-/// carries when that mark is new; any other kind's as they are. `db` is the
-/// worker's connection, or none when there was none to be had. Before the
-/// finish, outside its transaction, in one read-only transaction of its own
-/// bounded to one page of older rows and `observe::FINISH_READ_TIME` in all:
-/// one read of the job's previous result by its key, and only for a chain
-/// whose previous result holds no history (or one a failed read left), the
-/// rebuild from the chain's rows. Never fails and never writes: what cannot be
-/// read, or not within those bounds, is an incomplete history. The steps' facts themselves are
-/// kept as they were given.
-pub fn carried_facts(db: Option<&mut Client>, ctx: &JobContext, facts: Value) -> CarriedFacts {
+/// carries when that mark is new; any other kind's as they are. `previous` is
+/// the facts of the result the job continued from, as its step bound them
+/// ([`keeping_the_bound`]); none for a chain's first job. In memory: no
+/// statement, never a failure. The steps' facts themselves are kept as they
+/// were given.
+pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -> CarriedFacts {
     if !carries(ctx.kind) || !facts.is_object() {
         return CarriedFacts {
             facts,
             new_mark: None,
-            read_failed: false,
         };
     }
-    let (history, new_mark) = carried::build(db, ctx, &facts);
-    let read_failed = history.incomplete == Some(carried::Incomplete::ReadFailed);
+    let (history, new_mark) = carried::build(ctx, previous, &facts);
     let mut facts = facts;
     if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
         object.insert(carried::KEY.to_owned(), value);
     }
-    CarriedFacts {
-        facts,
-        new_mark,
-        read_failed,
-    }
+    CarriedFacts { facts, new_mark }
 }
 
 /// A step's facts as they are stored ([`carried_facts`]).
@@ -1195,9 +1190,65 @@ pub struct CarriedFacts {
     /// The mark the chain's history newly carries here: what the worker
     /// reports once the result is stored.
     pub new_mark: Option<carried::Incomplete>,
-    /// A read for the history failed here: the connection is checked again
-    /// by a round trip before the finish uses it.
-    pub read_failed: bool,
+}
+
+/// A result a step read, as [`result`] returned it: what the finish needs of
+/// the one a job continued from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    pub job_id: Uuid,
+    pub root_job_id: Uuid,
+    pub order_key: i64,
+    pub facts: Value,
+}
+
+thread_local! {
+    /// While a step binds its inputs on this thread ([`keeping_the_bound`]):
+    /// the job whose result [`result`] keeps, and that result once read.
+    static KEEPING: std::cell::RefCell<Option<(Uuid, Option<Kept>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `bind` (a step reading what its admission bound, on this thread)
+/// while every result [`result`] returns for the job `wanted` is kept, and
+/// hands back what `bind` returned with that result. Nothing is read for
+/// it: it is the row the step itself read. The caller keeps it only when the
+/// bind succeeded, so only after the step checked it (the job its manifest
+/// names, its output's digest as stored and as computed again). With no
+/// `wanted`, nothing is kept.
+pub fn keeping_the_bound<T>(wanted: Option<Uuid>, bind: impl FnOnce() -> T) -> (T, Option<Kept>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KEEPING.with(|k| k.borrow_mut().take());
+        }
+    }
+    let Some(job) = wanted else {
+        return (bind(), None);
+    };
+    KEEPING.with(|k| *k.borrow_mut() = Some((job, None)));
+    let reset = Reset;
+    let got = bind();
+    let kept = KEEPING
+        .with(|k| k.borrow_mut().take())
+        .and_then(|(_, kept)| kept);
+    drop(reset);
+    (got, kept)
+}
+
+fn keep(row: &ResultRow) {
+    KEEPING.with(|k| {
+        if let Some((job, kept)) = k.borrow_mut().as_mut()
+            && *job == row.job_id
+        {
+            *kept = Some(Kept {
+                job_id: row.job_id,
+                root_job_id: row.root_job_id,
+                order_key: row.order_key,
+                facts: row.facts.clone(),
+            });
+        }
+    });
 }
 
 /// The manifest line `pd_finalize` (000051) reads for a job with no writer

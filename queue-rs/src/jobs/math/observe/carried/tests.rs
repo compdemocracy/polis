@@ -202,32 +202,113 @@ fn an_incomplete_history_is_read_as_inside_its_window_until_the_next_seed() {
     assert_eq!(root.incomplete, None);
 }
 
-#[test]
-fn only_a_missing_history_or_one_a_failed_read_left_is_rebuilt() {
-    let whole = Carried::at_root(&ctx(ROOT, 1, vec![]), &json!({})).unwrap();
-    let left = |why| Stored::Present(Carried::incomplete(why, None, entry(0)));
-    assert!(rebuilds(&Stored::Absent));
-    assert!(!rebuilds(&Stored::Present(whole)));
-    assert!(rebuilds(&left(Incomplete::ReadFailed)));
-    assert!(!rebuilds(&left(Incomplete::HistoryCut)));
-    assert!(!rebuilds(&left(Incomplete::Unreadable)));
-    // A read that ran out of its allowance is never walked again.
-    assert!(!rebuilds(&left(Incomplete::OverBudget)));
-    // There but not a history: never rebuilt in its place.
-    assert!(!rebuilds(&Stored::Unreadable));
+/// The facts of a predecessor whose carried history is `c`.
+fn holding(c: &Carried) -> Value {
+    json!({"comments": 3, KEY: serde_json::to_value(c).unwrap()})
 }
 
 #[test]
-fn with_no_connection_a_first_result_is_whole_and_a_later_one_is_marked_read_failed() {
-    let facts = json!({"comments": 4, "in_conv": 20});
-    let (root, mark) = build(None, &ctx(ROOT, 3, vec![]), &facts);
+fn a_continuation_extends_the_whole_history_its_step_bound_by_one() {
+    let root_facts = json!({"comments": 4, "in_conv": 20});
+    let (root, mark) = build(&ctx(ROOT, 3, vec![]), None, &root_facts);
     assert_eq!((root.incomplete, mark), (None, None));
     assert_eq!(root.root_tick, Some(3));
-    let (later, mark) = build(None, &ctx(JOB, 4, vec![]), &facts);
-    assert_eq!(later.incomplete, Some(Incomplete::ReadFailed));
-    // New here, so it is the mark to report once the result is stored.
-    assert_eq!(mark, Some(Incomplete::ReadFailed));
-    assert_eq!(later.recent, vec![PastUpdate::of_facts(false, &facts)]);
+    // A root is built from its own facts whatever it is given.
+    let (again, _) = build(&ctx(ROOT, 3, vec![]), Some(&json!({KEY: "x"})), &root_facts);
+    assert_eq!(again, root);
+    let facts = json!({"skipped_updates": 0, "in_conv": 21});
+    let (next, mark) = build(&ctx(JOB, 4, vec![]), Some(&holding(&root)), &facts);
+    assert_eq!(mark, None);
+    assert_eq!(next, root.then(PastUpdate::of_facts(false, &facts)));
+    assert!(next.is_whole());
+    assert_eq!(next.past(4).updates_since_seed, 1);
+}
+
+#[test]
+fn each_kind_of_predecessor_gives_its_history_and_whether_its_mark_is_new() {
+    let facts = json!({"skipped_updates": 1});
+    let own = PastUpdate::of_facts(false, &facts);
+    let after = |previous: Option<&Value>| build(&ctx(JOB, 9, vec![]), previous, &facts);
+    // Stored before histories were carried: unknown, newly so.
+    let (c, mark) = after(Some(&json!({"comments": 3})));
+    assert_eq!(
+        c,
+        Carried::incomplete(Incomplete::NotCarried, None, own.clone())
+    );
+    assert_eq!(mark, Some(Incomplete::NotCarried));
+    assert!(c.past(9).history_incomplete);
+    // There but not a history: unreadable, newly so.
+    for odd in [json!("x"), json!(null), json!({"updates_since_seed": 1})] {
+        let (c, mark) = after(Some(&json!({KEY: odd})));
+        assert_eq!(c.incomplete, Some(Incomplete::Unreadable), "{odd}");
+        assert_eq!(mark, Some(Incomplete::Unreadable), "{odd}");
+    }
+    // An object that parses, with no mark and a null root tick: not whole.
+    let mut no_root = Carried::at_root(&ctx(ROOT, 1, vec![]), &json!({})).unwrap();
+    no_root.root_tick = None;
+    assert!(!no_root.is_whole());
+    let (c, mark) = after(Some(&holding(&no_root)));
+    assert_eq!(
+        (c.incomplete, mark),
+        (Some(Incomplete::Unreadable), Some(Incomplete::Unreadable))
+    );
+    // No predecessor bound for a job that is not its chain's first.
+    let (c, mark) = after(None);
+    assert_eq!(
+        (c.incomplete, mark),
+        (Some(Incomplete::Unreadable), Some(Incomplete::Unreadable))
+    );
+    // Every existing mark is carried on, counting on, and is not new here.
+    for why in [
+        Incomplete::ReadFailed,
+        Incomplete::HistoryCut,
+        Incomplete::Unreadable,
+        Incomplete::OverBudget,
+        Incomplete::NotCarried,
+    ] {
+        let marked = Carried::incomplete(why, None, entry(0)).then(entry(0));
+        let (c, mark) = after(Some(&holding(&marked)));
+        assert_eq!(c.incomplete, Some(why), "{why:?}");
+        assert_eq!(mark, None, "{why:?}");
+        assert_eq!(c.updates_since_seed, marked.updates_since_seed + 1);
+        assert_eq!(c.recent.first(), Some(&own));
+        assert!(c.past(9).history_incomplete);
+    }
+}
+
+#[test]
+fn a_mark_is_carried_through_consecutive_results_until_the_next_seed() {
+    for why in [Incomplete::OverBudget, Incomplete::NotCarried] {
+        let mut c = Carried::incomplete(why, None, entry(0));
+        for (n, tick) in (2..=9).enumerate() {
+            let (next, mark) = build(&ctx(JOB, tick, vec![]), Some(&holding(&c)), &json!({}));
+            assert_eq!((next.incomplete, mark), (Some(why), None), "{tick}");
+            assert_eq!(next.updates_since_seed, n as i64 + 2);
+            assert!(next.recent.len() <= WINDOW + 1);
+            c = next;
+        }
+        // A new root is whole, whatever the chain before it carried.
+        let (seed, mark) = build(&ctx(ROOT, 10, vec![]), Some(&holding(&c)), &json!({}));
+        assert_eq!((seed.incomplete, mark), (None, None));
+        assert!(seed.is_whole());
+    }
+}
+
+/// What the due rule reads is the value under the key, not the facts: the
+/// statement projects `facts->'chain_past'`.
+#[test]
+fn the_value_under_the_key_is_read_as_itself() {
+    let whole = Carried::at_root(&ctx(ROOT, 1, vec![]), &json!({})).unwrap();
+    let inner = serde_json::to_value(&whole).unwrap();
+    assert!(Stored::of_value(Some(&inner)).is_whole());
+    assert_eq!(Stored::of_value(Some(&inner)), Stored::of(&holding(&whole)));
+    // Read as whole facts, the inner value has no key: absent, never whole.
+    assert_eq!(Stored::of(&inner), Stored::Absent);
+    assert_eq!(Stored::of_value(None), Stored::Absent);
+    assert!(!Stored::of_value(None).is_whole());
+    assert_eq!(Stored::of_value(Some(&json!(null))), Stored::Unreadable);
+    let marked = Carried::incomplete(Incomplete::OverBudget, None, entry(0));
+    assert!(!Stored::of_value(Some(&serde_json::to_value(&marked).unwrap())).is_whole());
 }
 
 #[test]
@@ -241,7 +322,8 @@ fn the_carried_form_is_read_back_exactly_and_nothing_else_is() {
     .then(entry(1));
     let cut = Carried::incomplete(Incomplete::HistoryCut, None, entry(0));
     let over = Carried::incomplete(Incomplete::OverBudget, None, entry(0));
-    for c in [whole, cut, over] {
+    let not_carried = Carried::incomplete(Incomplete::NotCarried, None, entry(0));
+    for c in [whole, cut, over, not_carried] {
         let facts = json!({"comments": 3, KEY: serde_json::to_value(&c).unwrap()});
         assert_eq!(Stored::of(&facts), Stored::Present(c.clone()));
         // Whole ones carry no `incomplete` key at all.
@@ -273,6 +355,7 @@ fn the_carried_form_is_read_back_exactly_and_nothing_else_is() {
 #[test]
 fn an_over_budget_history_is_carried_on_until_the_next_seed() {
     assert_eq!(Incomplete::OverBudget.name(), "over_budget");
+    assert_eq!(Incomplete::NotCarried.name(), "not_carried");
     let over = Carried::incomplete(Incomplete::OverBudget, None, entry(0));
     assert_eq!(
         serde_json::to_value(&over).unwrap()["incomplete"],

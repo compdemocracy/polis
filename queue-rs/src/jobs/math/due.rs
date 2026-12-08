@@ -34,7 +34,12 @@
 //! - an active chain whose newest job has not succeeded: not due (one job in
 //!   flight per chain, so a surge skips the updates in between);
 //! - an active chain: due when the source tick is above the newest tick it
-//!   admitted or refused; the job continues from the newest one;
+//!   admitted or refused; the job continues from the newest one, except that
+//!   a PCA or k-means chain whose newest result does not carry a whole
+//!   history for the comparison with Python (`observe::carried`: absent, as on
+//!   a result stored before histories were carried; unreadable; or marked) is
+//!   superseded instead, and a new root is due from that update, so that no
+//!   job continues from a history that is not whole;
 //! - a chain that ended: a new root is due when the source tick differs from
 //!   the newest tick it admitted or refused; a transient capture timeout is
 //!   retried at the same tick after its database-recorded backoff.
@@ -52,13 +57,14 @@
 //! nothing is kept on a box, and a process keeps only which conversations it
 //! leaves alone for a few minutes because they failed (`Pace::set_aside`).
 use super::MathKind;
+use super::observe::carried;
 use super::pace::Pace;
 use super::store::{ChainKey, ChainState};
 use crate::math::canonical::canonical_json;
 use crate::math::{described, of_the_database, of_the_server};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use postgres::{Client, IsolationLevel, Row, Transaction};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Instant;
 use uuid::Uuid;
@@ -162,9 +168,11 @@ pub fn chain_key(
 }
 
 /// The columns of a chain's newest job, for a chain row aliased `c`.
+/// `tail_chain_past` is the value under the key `chain_past` in its result's
+/// facts (SQL null when the key is not there), not the facts themselves.
 const TAIL_COLUMNS: &str = "t.job_id AS tail_job_id, t.source_id AS tail_source_id, \
        q.state AS tail_state, tr.output_sha256 AS tail_output_sha256, \
-       tn.job_id AS tail_next_job_id";
+       tr.facts->'chain_past' AS tail_chain_past, tn.job_id AS tail_next_job_id";
 
 /// A chain's newest job, for a chain row aliased `c` (its `root_job_id` and
 /// `chain_key`), found by index lookups only, never by a scan of the chain's
@@ -312,6 +320,9 @@ pub struct Tail {
     pub state: Option<String>,
     /// Its result's output digest: present exactly when it succeeded.
     pub output_sha256: Option<String>,
+    /// Its result carries a whole history for the comparison with Python
+    /// (`carried::Stored::is_whole`); false without a result.
+    pub whole_history: bool,
 }
 
 impl Tail {
@@ -557,6 +568,10 @@ fn chain_read(row: &Row) -> Result<Option<ChainRead>> {
                     .is_some_and(|(_, rest)| rest == "unread:57014"),
                 state: row.try_get("tail_state")?,
                 output_sha256: row.try_get("tail_output_sha256")?,
+                whole_history: carried::Stored::of_value(
+                    row.try_get::<_, Option<Value>>("tail_chain_past")?.as_ref(),
+                )
+                .is_whole(),
             })
         }
     };
@@ -956,6 +971,19 @@ fn decide_own(view: &View) -> std::result::Result<Act, NotDue> {
         });
     };
     if tick > base {
+        if matches!(view.kind, MathKind::Pca | MathKind::Kmeans) && !tail.whole_history {
+            // Continue only from a whole history: seeded again instead, by
+            // the path a source tick that went down takes.
+            let end = End::Supersede {
+                root_job_id: root,
+                tail_job_id: tail.job_id,
+                reason: format!(
+                    "job {} result carries no whole history for the comparison",
+                    tail.job_id
+                ),
+            };
+            return Ok((vec![end], Some(Start::Root)));
+        }
         return Ok((
             vec![],
             Some(Start::After(Previous {
@@ -1024,6 +1052,7 @@ mod tests {
                 capture_timeout_placeholder: false,
                 state: s.map(str::to_owned),
                 output_sha256: (s == Some("succeeded")).then(|| "ab".repeat(32)),
+                whole_history: s == Some("succeeded"),
             }),
         }
     }
@@ -1286,5 +1315,116 @@ mod tests {
         assert_eq!(label_of_capture_head(&bytes[..40]), None);
         assert_eq!(label_of_capture_head(b"{\"math_env\":\"prod\"}"), None);
         assert_eq!(label_of_capture_head(b""), None);
+    }
+
+    /// A succeeded tail whose result carries this under `chain_past`.
+    fn carrying(kind: MathKind, history: Option<&Value>, tick: i64, source: i64) -> Decision {
+        let mut c = chain(ChainState::Active, Some((tick, Some("succeeded"))), None);
+        if let Some(t) = c.tail.as_mut() {
+            t.whole_history = carried::Stored::of_value(history).is_whole();
+        }
+        let mut v = view(kind, Some(source), Some(c));
+        if kind != MathKind::Pca {
+            v.upstream_root = Some(Uuid::from_u128(9));
+            v.upstream = Some(Upstream {
+                root_job_id: Uuid::from_u128(9),
+                job_id: Uuid::from_u128(10),
+                order_key: source,
+                output_sha256: "cd".repeat(32),
+                source_id: format!("tick:{source};capture:{}", "e".repeat(64)),
+                between: 0,
+            });
+        }
+        decide(&v)
+    }
+
+    #[test]
+    fn a_chain_whose_newest_result_carries_no_whole_history_is_seeded_again() {
+        use carried::{Carried, Incomplete};
+        let entry = || crate::jobs::math::observe::PastUpdate::default();
+        let whole = Carried {
+            incomplete: None,
+            updates_since_seed: 3,
+            root_tick: Some(1),
+            recent: vec![entry()],
+            comments_at_root: None,
+            in_conv_at_root: None,
+            root_started_from_an_older_update: false,
+        };
+        let marked = |why| serde_json::to_value(Carried::incomplete(why, None, entry())).unwrap();
+        let mut null_root = serde_json::to_value(&whole).unwrap();
+        null_root["root_tick"] = Value::Null;
+        let not_whole: Vec<(&str, Option<Value>)> = vec![
+            ("absent", None),
+            ("null", Some(Value::Null)),
+            ("not an object", Some(json!("x"))),
+            ("an unknown field", Some(json!({"updates_since_seed": 1}))),
+            ("a null root tick", Some(null_root)),
+            ("read_failed", Some(marked(Incomplete::ReadFailed))),
+            ("history_cut", Some(marked(Incomplete::HistoryCut))),
+            ("unreadable", Some(marked(Incomplete::Unreadable))),
+            ("over_budget", Some(marked(Incomplete::OverBudget))),
+            ("not_carried", Some(marked(Incomplete::NotCarried))),
+        ];
+        let whole = serde_json::to_value(&whole).unwrap();
+        for kind in [MathKind::Pca, MathKind::Kmeans] {
+            for (what, history) in &not_whole {
+                // A newer update is due: superseded, and a root from it.
+                let d = carrying(kind, history.as_ref(), 4, 5);
+                assert_eq!(start(&d), Some(&Start::Root), "{kind:?} {what}");
+                assert!(
+                    matches!(ends(&d), [End::Supersede { root_job_id, tail_job_id, .. }]
+                        if *root_job_id == Uuid::from_u128(1) && *tail_job_id == Uuid::from_u128(2)),
+                    "{kind:?} {what}: {d:?}"
+                );
+                // None is due: nothing happens.
+                assert_eq!(
+                    carrying(kind, history.as_ref(), 4, 4),
+                    Decision::NotDue(NotDue::Waiting),
+                    "{kind:?} {what}"
+                );
+            }
+            // A whole history continues as before.
+            let d = carrying(kind, Some(&whole), 4, 5);
+            assert!(ends(&d).is_empty(), "{kind:?}");
+            assert!(
+                matches!(start(&d), Some(Start::After(p)) if p.tick == 4),
+                "{kind:?}"
+            );
+        }
+        // Representativeness carries no history and is never seeded again
+        // for it.
+        let d = carrying(MathKind::Repness, None, 4, 5);
+        assert!(ends(&d).is_empty());
+        assert!(matches!(start(&d), Some(Start::After(_))));
+        // The other decisions are the rule's as before: in flight, the tick
+        // gone down, a dead job, an ended chain.
+        let mut c = chain(ChainState::Active, Some((4, Some("running"))), None);
+        c.tail.as_mut().unwrap().whole_history = false;
+        assert_eq!(
+            decide(&view(MathKind::Pca, Some(5), Some(c))),
+            Decision::NotDue(NotDue::InFlight {
+                job_id: Uuid::from_u128(2)
+            })
+        );
+        let d = carrying(MathKind::Pca, None, 4, 3);
+        assert!(
+            matches!(ends(&d), [End::Supersede { reason, .. }] if reason.contains("went down")),
+            "{d:?}"
+        );
+        let mut c = chain(ChainState::Active, Some((4, Some("dead"))), None);
+        c.tail.as_mut().unwrap().whole_history = false;
+        let d = decide(&view(MathKind::Pca, Some(5), Some(c)));
+        assert!(matches!(ends(&d), [End::Stop { .. }]), "{d:?}");
+        let mut c = chain(ChainState::Superseded, Some((4, Some("succeeded"))), None);
+        c.tail.as_mut().unwrap().whole_history = false;
+        assert_eq!(
+            start(&decide(&view(MathKind::Pca, Some(5), Some(c)))),
+            Some(&Start::Root)
+        );
+        assert_eq!(
+            carrying(MathKind::Pca, None, 4, -1),
+            Decision::NotDue(NotDue::Uncommitted)
+        );
     }
 }
