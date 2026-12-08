@@ -658,6 +658,115 @@ fn an_older_result_cannot_supply_its_own_source_creation_time() {
     drop(app);
 }
 
+/// `original`, a stored family, with its document row's line replaced by
+/// `line(stored line)` and, when `digest` is given, its digest row's body by
+/// that digest: a damaged result, written in place.
+fn with_document(original: &str, line: impl Fn(&str) -> String, digest: Option<&str>) -> String {
+    let rows: Vec<String> = original
+        .lines()
+        .enumerate()
+        .map(|(n, l)| match serde_json::from_str::<Value>(l) {
+            Ok(row) if n > 0 && row["part"]["S"] == "document" => line(l),
+            Ok(mut row) if n > 0 && row["part"]["S"] == "sha256" && digest.is_some() => {
+                row["body"]["S"] = json!(digest);
+                row.to_string()
+            }
+            _ => l.to_owned(),
+        })
+        .collect();
+    format!("{}\n", rows.join("\n"))
+}
+
+/// An older two-row result whose document is not JSON (its stored line, or
+/// the document text in it) does not fail the answer for the readable
+/// results beside it: it is left out of the default choice and of the list
+/// of versions, and a readable result asked for by its digest is served.
+/// Asked for by its own digest it is unreadable (500), as before.
+#[test]
+fn an_older_result_whose_document_is_not_json_is_left_out_beside_readable_ones() {
+    let db = Database::new();
+    let app = db.app();
+    let (_, first) = db.publish(1000);
+    let (_, second) = db.publish(2000);
+    let (job, broken) = db.publish_as(3000, Form::Older, json!({}), positive());
+    let mut admin = db.db.connect("postgres");
+    let original = family_of(&mut admin, &job);
+    let line_not_json = with_document(
+        &original,
+        |l| {
+            let mut l = l.to_owned();
+            l.insert(1, 'x');
+            l
+        },
+        None,
+    );
+    let text_not_json = with_document(
+        &original,
+        |l| {
+            let mut row: Value = serde_json::from_str(l).unwrap();
+            row["body"]["S"] = json!("{\"source\":");
+            row.to_string()
+        },
+        None,
+    );
+    for wire in [line_not_json, text_not_json] {
+        set_family(&mut admin, &job, &wire);
+        let latest = body(&ask(app.clone(), None, None));
+        assert_eq!(latest["version"], second);
+        assert_eq!(listed(&latest), vec![json!(2000), json!(1000)]);
+        let asked = body(&ask(app.clone(), Some(&first), None));
+        assert_eq!(asked["version"], first);
+        assert_eq!(listed(&asked), vec![json!(2000), json!(1000)]);
+        assert_eq!(ask(app.clone(), Some(&broken), None).status, 500);
+    }
+    set_family(&mut admin, &job, &original);
+    assert_eq!(body(&ask(app.clone(), None, None))["version"], broken);
+    drop(app);
+}
+
+/// An older two-row result whose document's capture time is not a number
+/// (a word, or digits written as a string) does not fail the answer for the
+/// readable results beside it, and asked for by its own digest is
+/// unreadable (500), as before. Its digest row is the changed document's,
+/// so the time is the only damage.
+#[test]
+fn an_older_result_whose_capture_time_is_not_a_number_is_left_out_beside_readable_ones() {
+    let db = Database::new();
+    let app = db.app();
+    let (_, first) = db.publish(1000);
+    let (_, second) = db.publish(2000);
+    let (job, _) = db.publish_as(3000, Form::Older, json!({}), positive());
+    let mut admin = db.db.connect("postgres");
+    let original = family_of(&mut admin, &job);
+    let stored = original
+        .lines()
+        .skip(1)
+        .find(|l| l.ends_with(r#","part":{"S":"document"}}"#))
+        .unwrap();
+    for time in [json!("soon"), json!("3000")] {
+        let mut row: Value = serde_json::from_str(stored).unwrap();
+        let mut doc: Value = serde_json::from_str(row["body"]["S"].as_str().unwrap()).unwrap();
+        doc["source"]["capture_ms"] = time.clone();
+        let text = serde_json::to_string(&doc).unwrap();
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        row["body"]["S"] = json!(text);
+        set_family(
+            &mut admin,
+            &job,
+            &with_document(&original, |_| row.to_string(), Some(&digest)),
+        );
+        let latest = body(&ask(app.clone(), None, None));
+        assert_eq!(latest["version"], second, "{time}");
+        assert_eq!(listed(&latest), vec![json!(2000), json!(1000)]);
+        assert_eq!(
+            body(&ask(app.clone(), Some(&first), None))["version"],
+            first
+        );
+        assert_eq!(ask(app.clone(), Some(&digest), None).status, 500, "{time}");
+    }
+    drop(app);
+}
+
 /// Generated fields in the shape of a stored blocs input, at the size of a
 /// real conversation of 569 comments and 438 people: one 384-number f32
 /// embedding per comment, 25,000 sparse votes and the people list. About 6 MB.

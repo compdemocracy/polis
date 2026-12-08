@@ -38,6 +38,16 @@ pub(super) enum Read {
 /// the parse into every reference to the row. A `capture` row that is there
 /// must have a body (`bound`): one without is an error for its result, never
 /// a result without the row.
+///
+/// Ranking never fails the statement on one damaged result: a row is parsed
+/// only when it reads as JSON (`pg_input_is_valid`), and a capture time is a
+/// number only when it is a JSON number of digits. A result whose small rows
+/// do not read as JSON (`whole`), or whose capture time cannot be read from
+/// its capture row or its document, is left out of the choice and so of the
+/// list of versions, unless its digest is the one asked for (then it is
+/// parsed whole in `lines` and is unreadable, as it always was) or no result
+/// is readable (then the answer is what it always was). A family too large
+/// to read keeps its place, last, as before.
 const SELECT: &str = r#"
 WITH published AS MATERIALIZED (
  SELECT p.artifact_id, j.job_id, j.job_config#>>'{derived,source,job_id}' AS source,
@@ -59,32 +69,47 @@ WITH published AS MATERIALIZED (
        FROM published p OFFSET 0) w
  WHERE w.family IS NOT NULL
 ), keys AS MATERIALIZED (
- SELECT b.slot, b.job_id, x.sha, CASE WHEN octet_length(x.cap)<=8192 THEN x.cap END AS capture
+ SELECT b.slot, b.job_id, b.too_large, x.sha, coalesce(x.whole,true) AS whole,
+        CASE WHEN octet_length(x.cap)<=8192 THEN x.cap END AS capture
  FROM bounded b
  LEFT JOIN LATERAL (
    SELECT max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='sha256') AS sha,
-          max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='capture') AS cap
-   FROM (SELECT line::jsonb AS r FROM unnest(string_to_array(b.safe_family,E'\n'))
+          max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='capture') AS cap,
+          bool_and(r IS NOT NULL) AS whole
+   FROM (SELECT CASE WHEN pg_input_is_valid(line,'jsonb') THEN line::jsonb END AS r
+         FROM unnest(string_to_array(b.safe_family,E'\n'))
          WITH ORDINALITY AS lines(line,n)
          WHERE n>1 AND line<>''
            AND substring(convert_to(line,'UTF8') FROM octet_length(line)-24)
                <>convert_to(',"part":{"S":"document"}}','UTF8') OFFSET 0) rows
  ) x ON true
 ), ranked AS MATERIALIZED (
- SELECT k.slot, k.job_id, k.sha, coalesce(k.captured, d.captured) AS captured
- FROM (SELECT k.*, k.capture::jsonb#>>'{read_at_ms}' AS captured FROM keys k OFFSET 0) k
+ SELECT k.slot, k.job_id, k.sha, k.whole, k.too_large, coalesce(k.captured, d.captured) AS captured
+ FROM (SELECT k.*, CASE WHEN jsonb_typeof(t.v)='number' AND t.v#>>'{}' ~ '^[0-9]{1,20}$'
+                        THEN (t.v#>>'{}')::numeric END AS captured
+       FROM keys k
+       CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(k.capture,'jsonb')
+                                       THEN k.capture::jsonb#>'{read_at_ms}' END AS v) t
+       OFFSET 0) k
  LEFT JOIN LATERAL (
-   SELECT (max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='document'))::jsonb
-            #>>'{source,capture_ms}' AS captured
-   FROM (SELECT line::jsonb AS r
-         FROM bounded b CROSS JOIN LATERAL unnest(string_to_array(b.safe_family,E'\n'))
-              WITH ORDINALITY AS lines(line,n)
-         WHERE k.captured IS NULL AND b.slot=k.slot AND n>1 AND line<>'' OFFSET 0) rows
+   SELECT CASE WHEN jsonb_typeof(t.v)='number' AND t.v#>>'{}' ~ '^[0-9]{1,20}$'
+               THEN (t.v#>>'{}')::numeric END AS captured
+   FROM (SELECT CASE WHEN pg_input_is_valid(s.doc,'jsonb')
+                     THEN s.doc::jsonb#>'{source,capture_ms}' END AS v
+         FROM (SELECT max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='document') AS doc
+               FROM (SELECT CASE WHEN pg_input_is_valid(line,'jsonb') THEN line::jsonb END AS r
+                     FROM bounded b CROSS JOIN LATERAL unnest(string_to_array(b.safe_family,E'\n'))
+                          WITH ORDINALITY AS lines(line,n)
+                     WHERE k.captured IS NULL AND b.slot=k.slot AND n>1 AND line<>'' OFFSET 0) rows
+               OFFSET 0) s
+         OFFSET 0) t
  ) d ON true
 ), picked AS MATERIALIZED (
  SELECT r.slot, row_number() OVER (
-          ORDER BY (r.sha=$5) DESC NULLS LAST, r.captured::numeric DESC NULLS LAST, r.job_id) AS place
+          ORDER BY (r.sha=$5) DESC NULLS LAST, r.captured DESC NULLS LAST, r.job_id) AS place
  FROM ranked r
+ WHERE r.sha=$5 OR (r.whole AND (r.captured IS NOT NULL OR r.too_large))
+    OR NOT EXISTS (SELECT FROM ranked x WHERE x.whole AND (x.captured IS NOT NULL OR x.too_large))
  ORDER BY place
  LIMIT $6
 ), lines AS MATERIALIZED (
