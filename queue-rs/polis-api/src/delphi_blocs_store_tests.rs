@@ -767,6 +767,343 @@ fn an_older_result_whose_capture_time_is_not_a_number_is_left_out_beside_readabl
     drop(app);
 }
 
+/// The ways a stored result can be damaged that the rule names: what the
+/// choice reads of it is not well formed.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    /// A capture row whose `read_at_ms` is the string "5000".
+    CaptureTimeString,
+    /// A capture row with no readable body.
+    CaptureBodyUnreadable,
+    /// An older result whose document line is not JSON.
+    DocumentNotJson,
+    /// An older result whose `source.capture_ms` is the string "5000".
+    DocumentTimeString,
+    /// An older result whose `source.capture_ms` is 2^64, one past `u64`.
+    DocumentTimePastU64,
+    /// A result whose digest row is not JSON.
+    DigestNotJson,
+}
+impl Damage {
+    const ALL: [Self; 6] = [
+        Self::CaptureTimeString,
+        Self::CaptureBodyUnreadable,
+        Self::DocumentNotJson,
+        Self::DocumentTimeString,
+        Self::DocumentTimePastU64,
+        Self::DigestNotJson,
+    ];
+    fn form(self) -> Form {
+        match self {
+            Self::CaptureTimeString | Self::CaptureBodyUnreadable | Self::DigestNotJson => {
+                Form::WithCapture
+            }
+            _ => Form::Older,
+        }
+    }
+    /// What asking for the damaged result by its digest answers: 500 when
+    /// its digest row can be read, 404 when no readable result has it.
+    fn asked(self) -> u16 {
+        match self {
+            Self::DigestNotJson => 404,
+            _ => 500,
+        }
+    }
+    /// `original`, the stored family, with this damage, and the digest to
+    /// ask for it by: its digest row's (the changed document's, so the time
+    /// is the only damage), or `digest` when that row cannot be read.
+    fn apply(self, original: &str, digest: &str) -> (String, String) {
+        let row_of = |part: &str, f: &dyn Fn(Value) -> String| -> String {
+            let rows: Vec<String> = original
+                .lines()
+                .enumerate()
+                .map(|(n, l)| match serde_json::from_str::<Value>(l) {
+                    Ok(row) if n > 0 && row["part"]["S"] == part => f(row),
+                    _ => l.to_owned(),
+                })
+                .collect();
+            let wire = format!("{}\n", rows.join("\n"));
+            assert_ne!(wire, original, "{self:?}");
+            wire
+        };
+        let with_time = |time: &dyn Fn(&str) -> String| {
+            let stored = original
+                .lines()
+                .skip(1)
+                .find(|l| l.ends_with(r#","part":{"S":"document"}}"#))
+                .unwrap();
+            let mut row: Value = serde_json::from_str(stored).unwrap();
+            let text = time(row["body"]["S"].as_str().unwrap());
+            let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+            row["body"]["S"] = json!(text);
+            (
+                with_document(original, |_| row.to_string(), Some(&digest)),
+                digest,
+            )
+        };
+        match self {
+            Self::CaptureTimeString => (
+                row_of("capture", &|mut row| {
+                    let mut cap: Value =
+                        serde_json::from_str(row["body"]["S"].as_str().unwrap()).unwrap();
+                    cap["read_at_ms"] = json!(cap["read_at_ms"].to_string());
+                    row["body"]["S"] = json!(cap.to_string());
+                    row.to_string()
+                }),
+                digest.to_owned(),
+            ),
+            Self::CaptureBodyUnreadable => (
+                row_of("capture", &|mut row| {
+                    row["body"] = json!({});
+                    row.to_string()
+                }),
+                digest.to_owned(),
+            ),
+            Self::DocumentNotJson => (
+                with_document(
+                    original,
+                    |l| {
+                        let mut l = l.to_owned();
+                        l.insert(1, 'x');
+                        l
+                    },
+                    None,
+                ),
+                digest.to_owned(),
+            ),
+            Self::DocumentTimeString => with_time(&|text| {
+                let mut doc: Value = serde_json::from_str(text).unwrap();
+                doc["source"]["capture_ms"] = json!(doc["source"]["capture_ms"].to_string());
+                serde_json::to_string(&doc).unwrap()
+            }),
+            Self::DocumentTimePastU64 => with_time(&|text| {
+                let from = r#""capture_ms":5000"#;
+                assert_eq!(text.matches(from).count(), 1);
+                text.replace(from, r#""capture_ms":18446744073709551616"#)
+            }),
+            Self::DigestNotJson => (
+                row_of("sha256", &|row| {
+                    let mut l = row.to_string();
+                    l.insert(1, 'x');
+                    l
+                }),
+                digest.to_owned(),
+            ),
+        }
+    }
+}
+
+/// Four healthy results captured at times 1 to 4 and a fifth at 5, damaged
+/// in each way the rule names. The damaged one is left out: the default
+/// serves the four healthy ones, a healthy one asked for by its digest is
+/// served beside them, and the damaged one asked for by its digest answers
+/// 500 (its digest row reads) or 404 (it does not). Undamaged, the fifth is
+/// served by default, so the damage is what leaves it out.
+#[test]
+fn a_damaged_fifth_result_never_fails_the_answer_for_four_healthy_ones() {
+    for damage in Damage::ALL {
+        let db = Database::new();
+        let app = db.app();
+        let healthy: Vec<String> = [1000, 2000, 3000, 4000]
+            .into_iter()
+            .map(|time| db.publish(time).1)
+            .collect();
+        let (job, fifth) = db.publish_as(5000, damage.form(), json!({}), positive());
+        assert_eq!(body(&ask(app.clone(), None, None))["version"], fifth);
+        let mut admin = db.db.connect("postgres");
+        let (wire, asked) = damage.apply(&family_of(&mut admin, &job), &fifth);
+        set_family(&mut admin, &job, &wire);
+        let four = vec![json!(4000), json!(3000), json!(2000), json!(1000)];
+        let latest = body(&ask(app.clone(), None, None));
+        assert_eq!(latest["version"], healthy[3], "{damage:?}");
+        assert_eq!(listed(&latest), four, "{damage:?}");
+        let second = body(&ask(app.clone(), Some(&healthy[1]), None));
+        assert_eq!(second["version"], healthy[1], "{damage:?}");
+        assert_eq!(listed(&second), four, "{damage:?}");
+        let out = ask(app.clone(), Some(&asked), None);
+        assert_eq!(out.status, damage.asked(), "{damage:?} {}", map::text(&out));
+        drop(app);
+    }
+}
+
+/// A conversation whose one stored result is damaged has a result stored
+/// and none usable: the default answers 500, not "no blocs yet", and the
+/// result asked for by its digest answers as beside healthy ones.
+#[test]
+fn one_damaged_result_alone_is_unreadable_never_nothing_stored() {
+    for damage in Damage::ALL {
+        let db = Database::new();
+        let app = db.app();
+        let (job, sha) = db.publish_as(5000, damage.form(), json!({}), positive());
+        assert_eq!(body(&ask(app.clone(), None, None))["version"], sha);
+        let mut admin = db.db.connect("postgres");
+        let (wire, asked) = damage.apply(&family_of(&mut admin, &job), &sha);
+        set_family(&mut admin, &job, &wire);
+        let out = ask(app.clone(), None, None);
+        assert_eq!(out.status, 500, "{damage:?} {}", map::text(&out));
+        let out = ask(app.clone(), Some(&asked), None);
+        assert_eq!(out.status, damage.asked(), "{damage:?} {}", map::text(&out));
+        drop(app);
+    }
+}
+
+/// The statement's capture rule is the contract's decoder: every capture
+/// text it gives a time for, the contract reads with that time, and every
+/// text the contract refuses, it gives none for. (It is stricter in a few
+/// places the job never writes: a struct written as an array, a NUL escape
+/// that `jsonb` refuses.)
+#[test]
+fn the_capture_rule_is_the_contracts() {
+    let db = Database::new();
+    let mut c = db.db.connect("postgres");
+    let base = Capture::new(
+        &"0123456789abcdef".repeat(4),
+        5000,
+        Some(CaptureFreshness {
+            vote_count: 3,
+            comment_count: 4,
+        }),
+        CaptureMath {
+            env: "prod".into(),
+            tick: 7,
+        },
+        "00000000-0000-4000-8000-000000000001",
+        Some(SOURCE_CREATED_AT),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let swap = |from: &str, to: &str| {
+        assert_eq!(base.matches(from).count(), 1, "{from}");
+        base.replace(from, to)
+    };
+    let env = |n: usize| swap(r#""env":"prod""#, &format!(r#""env":"{}""#, "e".repeat(n)));
+    let cases: Vec<(String, bool)> = vec![
+        (base.clone(), true),
+        (
+            swap(r#""read_at_ms":5000"#, r#""read_at_ms":"5000""#),
+            false,
+        ),
+        (swap(r#""read_at_ms":5000"#, r#""read_at_ms":5e3"#), false),
+        (
+            swap(r#""read_at_ms":5000"#, r#""read_at_ms":5000.0"#),
+            false,
+        ),
+        (swap(r#""read_at_ms":5000"#, r#""read_at_ms":-5000"#), false),
+        (
+            swap(
+                r#""read_at_ms":5000"#,
+                r#""read_at_ms":18446744073709551615"#,
+            ),
+            true,
+        ),
+        (
+            swap(
+                r#""read_at_ms":5000"#,
+                r#""read_at_ms":18446744073709551616"#,
+            ),
+            false,
+        ),
+        (
+            swap(
+                r#""read_at_ms":5000"#,
+                r#""read_at_ms":5000,"read_at_ms":5000"#,
+            ),
+            false,
+        ),
+        (
+            swap(r#""read_at_ms":5000"#, r#""read_at_ms":5000,"extra":1"#),
+            false,
+        ),
+        (swap(r#""read_at_ms":5000,"#, ""), false),
+        (
+            swap("polis-blocs.metadata/1", "polis-blocs.metadata/2"),
+            false,
+        ),
+        (swap(r#""sha256":"0"#, r#""sha256":"A"#), false),
+        (env(0), false),
+        (env(storage::capture::MAX_ENV_CHARS), true),
+        (env(storage::capture::MAX_ENV_CHARS + 1), false),
+        (swap(r#""tick":7"#, r#""tick":"7""#), false),
+        (swap(r#""tick":7"#, r#""tick":7,"tick":7"#), false),
+        (swap(r#""tick":7"#, r#""tick":7,"more":1"#), false),
+        (
+            swap(r#""math":{"env":"prod","tick":7}"#, r#""math":null"#),
+            false,
+        ),
+        (swap(r#"{"vote_count":3,"comment_count":4}"#, "null"), true),
+        (
+            swap(r#""freshness":{"vote_count":3,"comment_count":4},"#, ""),
+            true,
+        ),
+        (swap(r#""vote_count":3"#, r#""vote_count":"3""#), false),
+        (
+            swap(r#""vote_count":3"#, r#""vote_count":3,"vote_count":3"#),
+            false,
+        ),
+        (
+            swap(r#""comment_count":4"#, r#""comment_count":4,"more":1"#),
+            false,
+        ),
+        (
+            swap(r#"{"vote_count":3,"comment_count":4}"#, "[3,4]"),
+            false,
+        ),
+        (
+            swap(r#""00000000-0000-4000-8000-000000000001""#, r#""""#),
+            false,
+        ),
+        (
+            swap(
+                r#""00000000-0000-4000-8000-000000000001""#,
+                &format!(r#""{}""#, "j".repeat(65)),
+            ),
+            false,
+        ),
+        (swap(&format!(r#""{SOURCE_CREATED_AT}""#), "null"), true),
+        (
+            swap(
+                &format!(r#","source_created_at":"{SOURCE_CREATED_AT}""#),
+                "",
+            ),
+            true,
+        ),
+        (
+            swap(
+                &format!(r#""{SOURCE_CREATED_AT}""#),
+                &format!(r#""{}""#, "t".repeat(49)),
+            ),
+            false,
+        ),
+        (swap(&format!(r#""{SOURCE_CREATED_AT}""#), "5"), false),
+        (format!("[{base}]"), false),
+        ("5000".to_owned(), false),
+        (base[..base.len() - 1].to_owned(), false),
+    ];
+    // The text goes through a subquery so that the planner cannot fold the
+    // parameter into the casts the rule reaches only after its checks (a
+    // column is never folded).
+    let query = concat!(
+        "SELECT (",
+        capture_time_sql!(),
+        ")::text FROM (SELECT $1::text AS t OFFSET 0) i
+         CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(i.t,'jsonb') THEN i.t::jsonb END AS j,
+                CASE WHEN pg_input_is_valid(i.t,'jsonb') THEN i.t::json END AS w) v"
+    );
+    // The one place the statement is stricter here: serde also reads a
+    // struct written as an array, which the job never writes.
+    let array_form = swap(r#"{"vote_count":3,"comment_count":4}"#, "[3,4]");
+    for (text, usable) in cases {
+        let time: Option<String> = c.query_one(query, &[&text]).unwrap().get(0);
+        let decoded = Capture::decode(&text);
+        assert_eq!(time.is_some(), usable, "{text}");
+        assert_eq!(decoded.is_ok(), usable || text == array_form, "{text}");
+        if let (Some(time), Ok(decoded)) = (time, decoded) {
+            assert_eq!(time, decoded.read_at_ms.to_string(), "{text}");
+        }
+    }
+}
+
 /// Generated fields in the shape of a stored blocs input, at the size of a
 /// real conversation of 569 comments and 438 people: one 384-number f32
 /// embedding per comment, 25,000 sparse votes and the people list. About 6 MB.
