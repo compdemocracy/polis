@@ -17,8 +17,8 @@
 //!
 //! **A result stored before the history was carried.** When the previous
 //! result has none, the history is rebuilt once from the chain's rows
-//! (`super::reconstructed`, in its own bounded read-only transaction) and
-//! carried from then on. The rows are walked from the previous result down,
+//! (`Reading::reconstructed`, in the finish's bounded read) and carried from
+//! then on. The rows are walked from the previous result down,
 //! each required to be the result the one above it names in its run record,
 //! to the chain's first result or to a result that carries a whole history:
 //! so an update the chain passed over is told from a result removed from the
@@ -39,7 +39,22 @@
 //! chain as inside its window (`history_incomplete`) for as long as it stays
 //! so. One line says so once the result is stored (the worker writes it after
 //! the finish has committed), and only where the mark is new: not again for
-//! each later result that carries the same mark along.
+//! each later result that carries the same mark along. Where the previous
+//! result itself could not be read (its lookup failed, or there was no
+//! connection), whether its mark was the same is not known, and the line is
+//! written: consecutive results whose lookups fail each log their mark, so
+//! the same mark can be logged more than once.
+//!
+//! **What the read at a finish may cost.** Everything this reads at a finish
+//! (the previous result's lookup, and for a rebuild the walk, the first
+//! result's admission and its manifest) is one read-only transaction bounded
+//! together: at most one page of [`super::WALK_ROWS`] older rows and
+//! [`super::FINISH_READ_TIME`] in all, whichever comes first, each statement
+//! waiting only for what is left (`super::finishing`). A read that runs out of
+//! either stores the result marked [`Incomplete::OverBudget`], which is
+//! carried on and never rebuilt: no later result of that chain walks it again,
+//! and the chain's next seed starts whole. Both bounds are chosen, not
+//! measured.
 //!
 //! **How long it stays incomplete.** After a read that failed
 //! ([`Incomplete::ReadFailed`]), the chain's next result rebuilds it
@@ -47,8 +62,11 @@
 //! update later. A cut history or an unreadable stored form does not mend
 //! itself: what the chain did at its seed is gone, so every later result of
 //! that chain stays incomplete, and the chain's next seed starts whole (a
-//! chain's first result needs nothing older).
-use super::{ChainPast, NotCompared, PastUpdate, WINDOW, reconstructed};
+//! chain's first result needs nothing older). Nor does an over-budget one.
+//! The short recovery after a failed read stays within the bounds: the next
+//! result's walk stops at the nearest result with a whole history, one row
+//! below the failed read when that one is whole.
+use super::{ChainPast, NotCompared, PastUpdate, WINDOW, finishing};
 use crate::jobs::math::admission::Manifest;
 use crate::jobs::math::due;
 use crate::jobs::math::store::JobContext;
@@ -56,7 +74,7 @@ use postgres::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use uuid::Uuid;
+use std::time::Instant;
 
 /// The key of the carried history in a result's facts.
 pub const KEY: &str = "chain_past";
@@ -73,6 +91,9 @@ pub enum Incomplete {
     /// A stored form did not parse: a run record, a manifest, a source id, a
     /// row's columns.
     Unreadable,
+    /// The read at a finish reached its bound (one page of older rows, or
+    /// its time) before the history was whole. Carried on, never rebuilt.
+    OverBudget,
 }
 
 impl Incomplete {
@@ -81,11 +102,13 @@ impl Incomplete {
             Self::ReadFailed => "read_failed",
             Self::HistoryCut => "history_cut",
             Self::Unreadable => "unreadable",
+            Self::OverBudget => "over_budget",
         }
     }
 
     /// What the comparison's reading of the rows said, as a reason the
-    /// history is not whole.
+    /// history is not whole. (At a finish, `ReadTooSlow` is the allowance
+    /// spent, [`Self::OverBudget`]: see `at_finish`.)
     pub fn of(reason: NotCompared) -> Self {
         match reason {
             NotCompared::NoConnection | NotCompared::ReadFailed | NotCompared::ReadTooSlow => {
@@ -231,8 +254,9 @@ impl Carried {
 
 /// Whether the history after `previous` (what the previous result holds)
 /// is rebuilt from the chain's rows: when it holds none, or one that a read
-/// that failed left incomplete. A whole history is carried on; a cut or
-/// unreadable one, or one that does not parse, stays incomplete.
+/// that failed left incomplete. A whole history is carried on; a cut,
+/// unreadable or over-budget one, or one that does not parse, stays
+/// incomplete.
 pub fn rebuilds(previous: &Stored) -> bool {
     match previous {
         Stored::Absent => true,
@@ -243,14 +267,15 @@ pub fn rebuilds(previous: &Stored) -> bool {
 
 /// The carried history of the result a PCA or k-means job is about to store,
 /// with `facts` its step's facts, and the mark it carries when that mark is
-/// new here (the previous result held no mark, or another one): what the
-/// worker reports once the result is stored. `db` is the worker's
-/// connection, or none when there was none to be had. Before the finish's
-/// transaction: one read of the previous result by its key, and only when
-/// that holds no history (or one a failed read left), the rebuild from the
-/// chain's rows in a bounded read-only transaction of its own. A chain's
-/// first result reads nothing. Never an error, never a panic; a read that
-/// fails here leaves the connection for the worker to check before it
+/// new here (the previous result held no mark or another one, or could not be
+/// read to tell: see the module's notes): what the worker reports once the
+/// result is stored. `db` is the worker's connection, or none when there was
+/// none to be had. Before the finish's transaction, in one bounded read-only
+/// transaction of its own (`super::finishing`): one read of the previous
+/// result by its key, and only when that holds no history (or one a failed
+/// read left), the rebuild from at most one page of the chain's rows. A
+/// chain's first result reads nothing. Never an error, never a panic; a read
+/// that fails here leaves the connection for the worker to check before it
 /// writes.
 pub fn build(
     db: Option<&mut Client>,
@@ -271,7 +296,10 @@ fn built(
     facts: &Value,
     own: PastUpdate,
 ) -> (Carried, Option<Incomplete>) {
-    // Not whole: the mark is reported only where it is new.
+    // The allowance starts before the first statement.
+    let began = Instant::now();
+    // Not whole: the mark is reported only where it is new, or where the
+    // previous result could not be read to tell.
     let failed = |why: Incomplete, before: Option<&Carried>| {
         let new = before.and_then(|b| b.incomplete) != Some(why);
         (
@@ -288,54 +316,38 @@ fn built(
     let Some(db) = db else {
         return failed(Incomplete::ReadFailed, None);
     };
-    let (tick, before) = match previous(db, ctx) {
-        Ok(p) => p,
-        Err(why) => return failed(why, None),
-    };
-    if !rebuilds(&before) {
-        return match before {
-            Stored::Present(b) => (b.then(own.clone()), None),
-            _ => failed(Incomplete::Unreadable, None),
-        };
-    }
-    let before = before.present();
     let Some(start) = ctx.previous_job_id else {
-        return failed(Incomplete::Unreadable, before.as_ref());
+        return failed(Incomplete::Unreadable, None);
     };
-    match reconstructed(
-        db,
-        &ctx.env,
-        ctx.zid,
-        &ctx.chain_key,
-        ctx.root_job_id,
-        start,
-        tick,
-    ) {
-        Ok(c) => (c.then(own.clone()), None),
-        Err(reason) => failed(Incomplete::of(reason), before.as_ref()),
+    match finishing(db, &ctx.env, ctx.zid, began, |r| {
+        // What the previous result held when the history after it could not
+        // be built: `before`, so that an incomplete history counts on from it.
+        let (tick, before) = r.previous(ctx, start).map_err(|e| (e, None))?;
+        if !rebuilds(&before) {
+            return match before {
+                Stored::Present(b) => Ok(b),
+                _ => Err((NotCompared::ResultUnreadable, None)),
+            };
+        }
+        let before = before.present();
+        r.reconstructed(&ctx.chain_key, ctx.root_job_id, start, tick)
+            .map_err(|e| (e, before))
+    }) {
+        Ok(Ok(c)) => (c.then(own.clone()), None),
+        Ok(Err((reason, before))) => failed(at_finish(reason), before.as_ref()),
+        Err(reason) => failed(at_finish(reason), None),
     }
 }
 
-/// The previous result's tick and what its facts hold: one statement by its
-/// key, outside any transaction (the session's own bounds hold it).
-fn previous(db: &mut Client, ctx: &JobContext) -> Result<(i64, Stored), Incomplete> {
-    let job = ctx.previous_job_id.ok_or(Incomplete::Unreadable)?;
-    let row = db
-        .query_opt(
-            "SELECT root_job_id,order_key,facts FROM public.math_job_results \
-             WHERE env=$1 AND job_id=$2",
-            &[&ctx.env, &job],
-        )
-        .map_err(|_| Incomplete::ReadFailed)?
-        .ok_or(Incomplete::HistoryCut)?;
-    let columns = || -> Result<(Uuid, i64, Value), postgres::Error> {
-        Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
-    };
-    let (root, tick, facts) = columns().map_err(|_| Incomplete::Unreadable)?;
-    if root != ctx.root_job_id || tick >= ctx.order_key {
-        return Err(Incomplete::Unreadable);
+/// Why the read at a finish left the history incomplete: as the comparison
+/// reads it ([`Incomplete::of`]), but for the allowance spent
+/// (`ReadTooSlow` there means its page or its time ran out), which is
+/// [`Incomplete::OverBudget`].
+fn at_finish(reason: NotCompared) -> Incomplete {
+    match reason {
+        NotCompared::ReadTooSlow => Incomplete::OverBudget,
+        other => Incomplete::of(other),
     }
-    Ok((tick, Stored::of(&facts)))
 }
 
 #[cfg(test)]

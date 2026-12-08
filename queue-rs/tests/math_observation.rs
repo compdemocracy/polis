@@ -29,12 +29,13 @@ use polis_queue_adapter::{
         math::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
             due::{self, MathSettings},
+            observe::PastUpdate,
             observe::{
                 self, MAX_LINE_BYTES, WINDOW,
                 carried::{Carried, Incomplete, Stored},
             },
-            steps::MathStep,
-            store::{self, JobContext, Output},
+            steps::{MathStep, RUN_SCHEMA, ResultRef, RunRecord, VotesRef},
+            store::{self, ChainKey, JobContext, Output},
         },
     },
     math::votes::ReadLimits,
@@ -50,7 +51,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -210,6 +211,11 @@ impl Db {
 
     fn login(&self) -> Client {
         Client::connect(&url_for(&self.name, LOGIN), NoTls).unwrap()
+    }
+
+    /// Another administrator's session on this database.
+    fn login_as_postgres(&self) -> Client {
+        Client::connect(&url_for(&self.name, "postgres"), NoTls).unwrap()
     }
 
     fn worker_with(&self, kinds: &str, steps: Steps) -> math::Worker {
@@ -1858,27 +1864,32 @@ fn a_rebuilt_kmeans_root_at_the_floor_is_carried_and_selected_as_the_rows_give_i
 
 /// Stands between the worker and the database, passing everything on. Once
 /// armed, the next statement that reads a previous result's carried history
-/// is not passed on: both ends of that connection are closed.
+/// is not passed on: both ends of that connection are closed. It counts the
+/// statements of a rebuild's walk it passes on.
 struct LosesARead {
     armed: Arc<AtomicBool>,
     lost: Arc<AtomicUsize>,
+    walks: Arc<AtomicUsize>,
     at: String,
 }
 
 impl LosesARead {
     const READ: &[u8] = b"SELECT root_job_id,order_key,facts FROM public.math_job_results";
+    /// A statement of the walk down a chain's rows (`Reading::reconstructed`).
+    const WALK: &[u8] = b"LEFT JOIN public.math_job_inputs i";
 
     fn before(server: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap().to_string();
         let (armed, lost) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
-        let of = (Arc::clone(&armed), Arc::clone(&lost));
+        let walks = Arc::<AtomicUsize>::default();
+        let of = (Arc::clone(&armed), Arc::clone(&lost), Arc::clone(&walks));
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let Ok(upstream) = TcpStream::connect(&server) else {
                     continue;
                 };
-                let (armed, lost) = of.clone();
+                let (armed, lost, walks) = of.clone();
                 let both = || (client.try_clone().unwrap(), upstream.try_clone().unwrap());
                 let (mut from, mut to) = both();
                 let (c, u) = both();
@@ -1886,6 +1897,9 @@ impl LosesARead {
                     let mut buffer = vec![0; 1 << 16];
                     while let Ok(n @ 1..) = from.read(&mut buffer) {
                         let sent = &buffer[..n];
+                        if sent.windows(Self::WALK.len()).any(|w| w == Self::WALK) {
+                            walks.fetch_add(1, Ordering::SeqCst);
+                        }
                         if sent.windows(Self::READ.len()).any(|w| w == Self::READ)
                             && armed.swap(false, Ordering::SeqCst)
                         {
@@ -1911,7 +1925,12 @@ impl LosesARead {
                 });
             }
         });
-        Self { armed, lost, at }
+        Self {
+            armed,
+            lost,
+            walks,
+            at,
+        }
     }
 }
 
@@ -1993,4 +2012,331 @@ fn a_connection_lost_in_the_read_for_the_history_costs_the_job_nothing() {
         .unwrap();
     assert_eq!(c.incomplete, None);
     assert_eq!(r.carried_equals_counted(), (5, 1, 0));
+}
+
+// ------------------------------------------------ the bound on the finish's read
+
+/// The ids of a chain written by [`written_chain`]: its result at `tick`.
+fn written(tick: i64) -> Uuid {
+    Uuid::from_u128(0x7000_0000 + u128::try_from(tick).unwrap())
+}
+
+/// A whole carried history of a written chain at `tick` (its root at 1).
+fn whole_at(tick: i64) -> Carried {
+    Carried {
+        incomplete: None,
+        updates_since_seed: tick - 1,
+        root_tick: Some(1),
+        recent: (0..=WINDOW as i64)
+            .map(|i| tick - i)
+            .filter(|u| *u >= 1)
+            .map(|u| PastUpdate::of_facts(u == 1, &json!({})))
+            .collect(),
+        comments_at_root: None,
+        in_conv_at_root: None,
+        root_started_from_an_older_update: false,
+    }
+}
+
+/// A PCA chain of `n` results at ticks 1 to `n`, written straight into the
+/// tables as an administrator (the foreign keys not checked, in this test
+/// only): each run record names the result before it, as a step writes it,
+/// and no result carries a history but the one at `whole`, which carries a
+/// whole one. Its first job's admission is there. Returns the chain's key.
+fn written_chain(db: &mut Db, n: i64, whole: Option<i64>) -> ChainKey {
+    let key = ChainKey::of(b"a written chain");
+    let root = written(1);
+    db.su
+        .batch_execute("SET session_replication_role=replica")
+        .unwrap();
+    db.su
+        .execute(
+            "INSERT INTO math_job_admissions(env,job_id,zid,root_job_id,source_id,previous_job_id)
+             VALUES($1,$2,$3,$2,$4,NULL)",
+            &[
+                &ENV,
+                &root,
+                &ZID,
+                &format!("tick:1;capture:{}", "e".repeat(64)),
+            ],
+        )
+        .unwrap();
+    let mut previous: Option<ResultRef> = None;
+    for t in 1..=n {
+        let record = RunRecord {
+            schema: RUN_SCHEMA.into(),
+            kind: MathKind::Pca.name().into(),
+            manifest_sha256: "d".repeat(64),
+            code_digest: "a".repeat(64),
+            votes: VotesRef {
+                schema: "votes".into(),
+                t: 0,
+                storage_agree: StorageConvention::CURRENT.agree,
+                rows: 0,
+                exact_duplicates: 0,
+                sha256: "b".repeat(64),
+            },
+            previous: previous.clone(),
+            seed_sha256: (t == 1).then(|| "c".repeat(64)),
+            upstream: None,
+            folded_in: None,
+        };
+        let digest = store::put_input(&mut db.su, ENV, ZID, &record.bytes()).unwrap();
+        let facts = match whole {
+            Some(w) if w == t => json!({"chain_past": serde_json::to_value(whole_at(t)).unwrap()}),
+            _ => json!({}),
+        };
+        let output = format!("written {t}").into_bytes();
+        let sha: String = db
+            .su
+            .query_one(
+                "INSERT INTO math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,
+                   code_digest,input_digest,output,output_sha256,facts)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,encode(sha256($9),'hex'),$10)
+                 RETURNING output_sha256",
+                &[
+                    &ENV,
+                    &written(t),
+                    &ZID,
+                    &root,
+                    &key.as_str(),
+                    &t,
+                    &"a".repeat(64),
+                    &digest,
+                    &output,
+                    &facts,
+                ],
+            )
+            .unwrap()
+            .get(0);
+        previous = Some(ResultRef {
+            job_id: written(t).to_string(),
+            output_sha256: sha,
+        });
+    }
+    db.su
+        .batch_execute("SET session_replication_role=origin")
+        .unwrap();
+    key
+}
+
+/// The job after the newest of a written chain of `n`, about to store its
+/// result.
+fn after_written(key: &ChainKey, n: i64) -> JobContext {
+    JobContext {
+        env: ENV.into(),
+        job_id: Uuid::from_u128(0x7fff_ffff),
+        zid: ZID,
+        kind: MathKind::Pca,
+        root_job_id: written(1),
+        chain_key: key.clone(),
+        source_id: format!("tick:{};capture:{}", n + 1, "e".repeat(64)),
+        order_key: n + 1,
+        previous_job_id: Some(written(n)),
+        manifest: vec![],
+    }
+}
+
+/// The finish's optional read for the job after a written chain of `n`, on
+/// the worker's login: the history it stores, its new mark and whether a
+/// read failed, and how long it took.
+fn finish_read(
+    login: &mut Client,
+    key: &ChainKey,
+    n: i64,
+) -> (Carried, Option<Incomplete>, bool, Duration) {
+    let began = Instant::now();
+    let got = store::carried_facts(Some(login), &after_written(key, n), json!({}));
+    let took = began.elapsed();
+    let c = Stored::of(&got.facts).present().unwrap();
+    (c, got.new_mark, got.read_failed, took)
+}
+
+/// The rows a finish walks are counted from its previous result (row 1)
+/// down. A whole history on row 128 is reached in the one page a finish
+/// reads, and the history stored is the one the comparison's unbounded
+/// rebuild gives; on row 129 it is not, and the result is stored marked
+/// over budget, with null lifetime counts. The same for the chain's first
+/// result on row 128 and on row 129.
+#[test]
+fn the_finish_reads_one_page_of_128_rows_and_marks_a_longer_walk_over_budget() {
+    let n = 200;
+    for (whole, reached) in [(Some(n - 127), true), (Some(n - 128), false)] {
+        let mut db = Db::new();
+        let key = written_chain(&mut db, n, whole);
+        let mut login = db.login();
+        let (c, mark, read_failed, _) = finish_read(&mut login, &key, n);
+        assert!(!read_failed);
+        if reached {
+            assert_eq!((c.incomplete, mark), (None, None));
+            assert_eq!(c.updates_since_seed, n);
+            let rebuilt =
+                observe::reconstructed(&mut login, ENV, ZID, &key, written(1), written(n), n)
+                    .unwrap();
+            assert_eq!(c, rebuilt.then(PastUpdate::of_facts(false, &json!({}))));
+        } else {
+            assert_eq!(c.incomplete, Some(Incomplete::OverBudget));
+            assert_eq!(mark, Some(Incomplete::OverBudget));
+            let past = c.past(n + 1);
+            assert!(past.history_incomplete);
+            assert_eq!((past.comments_at_root, past.skipped_since_seed), (None, 0));
+            // The comparison's own rebuild, with no allowance, would reach it.
+            assert!(
+                observe::reconstructed(&mut login, ENV, ZID, &key, written(1), written(n), n)
+                    .is_ok()
+            );
+        }
+    }
+    for (n, reached) in [(128, true), (129, false)] {
+        let mut db = Db::new();
+        let key = written_chain(&mut db, n, None);
+        let mut login = db.login();
+        let (c, mark, _, _) = finish_read(&mut login, &key, n);
+        if reached {
+            assert_eq!((c.incomplete, mark), (None, None), "{n}");
+            assert_eq!((c.updates_since_seed, c.root_tick), (n, Some(1)));
+        } else {
+            assert_eq!(c.incomplete, Some(Incomplete::OverBudget), "{n}");
+        }
+    }
+}
+
+/// A read that waits (here on a lock another session holds on the run
+/// records) is cancelled when the finish's allowance is spent: the result is
+/// stored marked over budget, not as a failed read, and the read took about
+/// the allowance, not the statement's ordinary bounds.
+#[test]
+fn a_slow_read_at_a_finish_ends_with_its_allowance_and_is_marked_over_budget() {
+    let mut db = Db::new();
+    let key = written_chain(&mut db, 3, None);
+    let mut login = db.login();
+    let mut holder = db.login_as_postgres();
+    let mut held = holder.transaction().unwrap();
+    held.batch_execute("LOCK TABLE math_job_inputs IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let (c, mark, read_failed, took) = finish_read(&mut login, &key, 3);
+    held.rollback().unwrap();
+    assert_eq!(c.incomplete, Some(Incomplete::OverBudget));
+    assert_eq!(mark, Some(Incomplete::OverBudget));
+    assert!(!read_failed, "the connection is not in doubt");
+    assert!(
+        took >= observe::FINISH_READ_TIME / 2 && took < Duration::from_millis(900),
+        "{took:?}"
+    );
+    // Unblocked, the same read is whole.
+    let (c, mark, _, _) = finish_read(&mut login, &key, 3);
+    assert_eq!((c.incomplete, mark), (None, None));
+}
+
+/// The PCA step, which at one update holds a lock on the run records for a
+/// while once it has computed, so that its finish's read for the history
+/// waits on it (the finish's own write then waits too, within its bounds).
+struct ThenALock {
+    inner: MathStep,
+    url: String,
+    at: i64,
+    held: Duration,
+}
+
+impl Step for ThenALock {
+    fn kind(&self) -> MathKind {
+        MathKind::Pca
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<Read, StepFailure> {
+        self.inner.read(db, job)
+    }
+
+    fn run(&self, job: &JobContext, read: Read) -> Result<Output, StepFailure> {
+        let out = self.inner.run(job, read);
+        if job.order_key == self.at {
+            let (locked, is_locked) = std::sync::mpsc::channel();
+            let (url, held) = (self.url.clone(), self.held);
+            std::thread::spawn(move || {
+                let mut su = Client::connect(&url, NoTls).unwrap();
+                let mut tx = su.transaction().unwrap();
+                tx.batch_execute("LOCK TABLE math_job_inputs IN ACCESS EXCLUSIVE MODE")
+                    .unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(held);
+                tx.commit().unwrap();
+            });
+            is_locked.recv().unwrap();
+        }
+        out
+    }
+}
+
+/// A PCA chain whose previous result holds no history, and whose finish's
+/// read is slow: the job succeeds on its first attempt with its history
+/// marked over budget. On the following finish, and the one after, the
+/// chain carries the mark on: the jobs succeed on their first attempts and
+/// not one statement of a walk is sent, while the k-means chain beside it,
+/// rebuilt whole at the same update, carries a whole history.
+#[test]
+fn an_over_budget_chain_never_walks_again_and_its_jobs_succeed_first_time() {
+    let server = url_for("", "postgres");
+    let server = server.split('@').nth(1).unwrap().trim_end_matches('/');
+    let proxy = LosesARead::before(server.to_owned());
+    let limits = ReadLimits::default;
+    let mut r = Replay::with(KSWITCH, |db| {
+        db.through = Some(proxy.at.clone());
+        Steps::new()
+            .with(Box::new(ThenALock {
+                inner: MathStep::new(MathKind::Pca, limits()),
+                url: url_for(&db.name, "postgres"),
+                at: 3,
+                held: Duration::from_millis(800),
+            }))
+            .with(Box::new(MathStep::new(MathKind::Kmeans, limits())))
+            .with(Box::new(MathStep::new(MathKind::Repness, limits())))
+    });
+    r.run(1, 2);
+    r.cut = true;
+    // Update 2's PCA and k-means results as a release before the carried
+    // history stored them: update 3's finishes rebuild.
+    assert_eq!(strip_carried(&mut r.db, "order_key=2"), 2);
+    let attempts = |r: &mut Replay, job: Uuid| -> i64 {
+        r.db.su
+            .query_one(
+                "SELECT count(*) FROM polis_queue_attempts WHERE env=$1 AND job_id=$2",
+                &[&ENV, &job],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let before = proxy.walks.load(Ordering::SeqCst);
+    let line = r.update(3, |_| {});
+    // The k-means rebuild walked; the PCA's was cut short by its allowance.
+    assert_eq!(proxy.walks.load(Ordering::SeqCst) - before, 2);
+    let pca = r.db.result(MathKind::Pca, 3);
+    assert_eq!(attempts(&mut r, pca.job_id), 1);
+    let c = Stored::of(&pca.facts).present().unwrap();
+    assert_eq!(c.incomplete, Some(Incomplete::OverBudget));
+    let kmeans = Stored::of(&r.db.result(MathKind::Kmeans, 3).facts)
+        .present()
+        .unwrap();
+    assert_eq!(kmeans.incomplete, None);
+    assert!(
+        names(&line, "window_reasons").contains(&"history_incomplete".to_owned()),
+        "{line}"
+    );
+    for tick in [4, 5] {
+        let before = proxy.walks.load(Ordering::SeqCst);
+        let line = r.update(tick, |_| {});
+        assert_eq!(
+            proxy.walks.load(Ordering::SeqCst) - before,
+            0,
+            "update {tick}: no walk"
+        );
+        let pca = r.db.result(MathKind::Pca, tick as i64);
+        assert_eq!(attempts(&mut r, pca.job_id), 1, "update {tick}");
+        let c = Stored::of(&pca.facts).present().unwrap();
+        assert_eq!(c.incomplete, Some(Incomplete::OverBudget), "update {tick}");
+        assert!(
+            names(&line, "window_reasons").contains(&"history_incomplete".to_owned()),
+            "{line}"
+        );
+        assert!(line["updates_since_seed"].is_null(), "{line}");
+    }
 }

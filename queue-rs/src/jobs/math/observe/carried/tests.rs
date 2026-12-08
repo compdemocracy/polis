@@ -6,6 +6,7 @@ use crate::jobs::math::store::ChainKey;
 use crate::math::compare::Reason;
 use polis_pca_kmeans::votes::StorageConvention;
 use serde_json::json;
+use uuid::Uuid;
 
 const ROOT: Uuid = Uuid::from_u128(0x10);
 const JOB: Uuid = Uuid::from_u128(0x20);
@@ -210,6 +211,8 @@ fn only_a_missing_history_or_one_a_failed_read_left_is_rebuilt() {
     assert!(rebuilds(&left(Incomplete::ReadFailed)));
     assert!(!rebuilds(&left(Incomplete::HistoryCut)));
     assert!(!rebuilds(&left(Incomplete::Unreadable)));
+    // A read that ran out of its allowance is never walked again.
+    assert!(!rebuilds(&left(Incomplete::OverBudget)));
     // There but not a history: never rebuilt in its place.
     assert!(!rebuilds(&Stored::Unreadable));
 }
@@ -237,7 +240,8 @@ fn the_carried_form_is_read_back_exactly_and_nothing_else_is() {
     .unwrap()
     .then(entry(1));
     let cut = Carried::incomplete(Incomplete::HistoryCut, None, entry(0));
-    for c in [whole, cut] {
+    let over = Carried::incomplete(Incomplete::OverBudget, None, entry(0));
+    for c in [whole, cut, over] {
         let facts = json!({"comments": 3, KEY: serde_json::to_value(&c).unwrap()});
         assert_eq!(Stored::of(&facts), Stored::Present(c.clone()));
         // Whole ones carry no `incomplete` key at all.
@@ -262,6 +266,33 @@ fn the_carried_form_is_read_back_exactly_and_nothing_else_is() {
         serde_json::to_value(Carried::incomplete(Incomplete::HistoryCut, None, entry(0))).unwrap();
     unknown_mark["incomplete"] = json!("another_reason");
     assert_eq!(Stored::of(&json!({KEY: unknown_mark})), Stored::Unreadable);
+}
+
+/// The over-budget mark is its own stored name, carried on by every later
+/// result with null lifetime counts, and gone at the chain's next seed.
+#[test]
+fn an_over_budget_history_is_carried_on_until_the_next_seed() {
+    assert_eq!(Incomplete::OverBudget.name(), "over_budget");
+    let over = Carried::incomplete(Incomplete::OverBudget, None, entry(0));
+    assert_eq!(
+        serde_json::to_value(&over).unwrap()["incomplete"],
+        json!("over_budget")
+    );
+    let later = over.then(entry(0)).then(entry(0));
+    assert_eq!(later.incomplete, Some(Incomplete::OverBudget));
+    let past = later.past(9);
+    assert!(past.history_incomplete);
+    assert_eq!(
+        (
+            past.comments_at_root,
+            past.in_conv_at_root,
+            past.skipped_since_seed
+        ),
+        (None, None, 0)
+    );
+    assert!(reasons(&past, &past).contains_key(&Reason::HistoryIncomplete));
+    let seed = Carried::at_root(&ctx(ROOT, 9, vec![]), &json!({})).unwrap();
+    assert_eq!(seed.incomplete, None);
 }
 
 #[test]

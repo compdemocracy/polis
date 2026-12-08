@@ -775,7 +775,8 @@ impl Worker {
             && let Some(why) = became
         {
             // Said once the result is known to be stored, and only where the
-            // mark is new.
+            // mark is new, or where the previous result could not be read to
+            // tell: then consecutive results may each log the same mark.
             line(&format!(
                 "job {} {} result stored with its history for the comparison incomplete: {}",
                 lease.job_id,

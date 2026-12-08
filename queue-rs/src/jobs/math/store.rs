@@ -1160,11 +1160,12 @@ pub fn carries(kind: MathKind) -> bool {
 /// with Python added under its key (`observe::carried`), and the mark it
 /// carries when that mark is new; any other kind's as they are. `db` is the
 /// worker's connection, or none when there was none to be had. Before the
-/// finish, outside its transaction: one read of the job's previous result by
-/// its key, and only for a chain whose previous result holds no history (or
-/// one a failed read left), the rebuild from the chain's rows once, in its
-/// own bounded read-only transaction. Never fails and never writes: what
-/// cannot be read is an incomplete history. The steps' facts themselves are
+/// finish, outside its transaction, in one read-only transaction of its own
+/// bounded to one page of older rows and `observe::FINISH_READ_TIME` in all:
+/// one read of the job's previous result by its key, and only for a chain
+/// whose previous result holds no history (or one a failed read left), the
+/// rebuild from the chain's rows. Never fails and never writes: what cannot be
+/// read, or not within those bounds, is an incomplete history. The steps' facts themselves are
 /// kept as they were given.
 pub fn carried_facts(db: Option<&mut Client>, ctx: &JobContext, facts: Value) -> CarriedFacts {
     if !carries(ctx.kind) || !facts.is_object() {

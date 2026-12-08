@@ -98,6 +98,7 @@ use crate::math::compare::{
 use polis_pca_kmeans::kmeans::IN_CONV_GREEDY_N;
 use polis_pca_kmeans::smoother::GROUP_K_BUFFER;
 use polis_pca_kmeans::state::{read_kmeans, read_pca, read_repness};
+use postgres::error::SqlState;
 use postgres::{Client, IsolationLevel, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -339,12 +340,33 @@ struct Reading<'a, 'b> {
     env: &'a str,
     zid: i32,
     began: Instant,
+    /// The optional read at a finish ([`finishing`]): when its allowance
+    /// ends. Then no statement starts after it, each statement may wait only
+    /// for what is left of it, and a walk reads one page; past it the read
+    /// ends as `ReadTooSlow`. None for the comparison's own read.
+    until: Option<Instant>,
 }
 
 impl Reading<'_, '_> {
-    fn in_time(&self) -> Result<(), NotCompared> {
+    /// Before each statement: within the read's limit, and at a finish
+    /// within its allowance, the statement's own waits (its run and its
+    /// locks) bounded by what is left of it (one `SET LOCAL` round trip).
+    fn in_time(&mut self) -> Result<(), NotCompared> {
         if self.began.elapsed() > READ_LIMIT {
             return Err(NotCompared::ReadTooSlow);
+        }
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(NotCompared::ReadTooSlow);
+            }
+            // Whole milliseconds, never 0 (which would mean no limit).
+            let ms = left.as_millis().max(1);
+            self.tx
+                .batch_execute(&format!(
+                    "SET LOCAL statement_timeout={ms}; SET LOCAL lock_timeout={ms}"
+                ))
+                .map_err(|e| failed(self.until, &e))?;
         }
         Ok(())
     }
@@ -367,7 +389,8 @@ impl Reading<'_, '_> {
 
     fn input(&mut self, digest: &str) -> Result<Option<Vec<u8>>, NotCompared> {
         self.in_time()?;
-        store::input(self.tx, self.env, self.zid, digest).map_err(|_| NotCompared::ReadFailed)
+        let until = self.until;
+        store::input(self.tx, self.env, self.zid, digest).map_err(|e| failed_any(until, &e))
     }
 
     fn run_record(&mut self, input_digest: Option<&str>) -> Result<RunRecord, NotCompared> {
@@ -469,7 +492,10 @@ impl Reading<'_, '_> {
     /// or `ResultMismatch`, never a history counted over the gap. Bounded by
     /// the read's limits: [`WALK_ROWS`] rows a statement, each statement
     /// under the transaction's own timeouts, and none started after
-    /// [`READ_LIMIT`].
+    /// [`READ_LIMIT`]. At a finish ([`finishing`]) it reads one page only:
+    /// a walk that reaches neither a whole history nor the first result
+    /// within [`WALK_ROWS`] rows, or within [`FINISH_READ_TIME`], ends as
+    /// `ReadTooSlow`.
     fn reconstructed(
         &mut self,
         key: &ChainKey,
@@ -484,15 +510,19 @@ impl Reading<'_, '_> {
         let mut below = (tick, true);
         loop {
             self.in_time()?;
-            let rows = self.tx.query(
-                "SELECT r.job_id,r.order_key,r.output_sha256,r.facts,i.body \
+            let until = self.until;
+            let rows = self
+                .tx
+                .query(
+                    "SELECT r.job_id,r.order_key,r.output_sha256,r.facts,i.body \
                  FROM public.math_job_results r LEFT JOIN public.math_job_inputs i \
                  ON i.env=r.env AND i.zid=r.zid AND i.digest=r.input_digest \
                  WHERE r.env=$1 AND r.chain_key=$2 AND r.root_job_id=$3 \
                  AND (r.order_key<$4 OR ($5 AND r.order_key=$4)) \
                  ORDER BY r.order_key DESC,r.job_id LIMIT $6",
-                &[&self.env, &key.as_str(), &root, &below.0, &below.1, &batch],
-            )?;
+                    &[&self.env, &key.as_str(), &root, &below.0, &below.1, &batch],
+                )
+                .map_err(|e| failed(until, &e))?;
             if rows.is_empty() {
                 // The result named last is not there.
                 return Err(NotCompared::ResultMissing);
@@ -539,6 +569,16 @@ impl Reading<'_, '_> {
                 walked.push(update);
                 below = (order_key, false);
             }
+            if self.until.is_some() {
+                // A finish reads one page. A short page held every row left
+                // below, so the result named last is not there; a full one
+                // leaves the walk over its allowance.
+                return Err(if rows.len() < WALK_ROWS {
+                    NotCompared::ResultMissing
+                } else {
+                    NotCompared::ReadTooSlow
+                });
+            }
         }
     }
 
@@ -553,8 +593,9 @@ impl Reading<'_, '_> {
         record: Option<&[u8]>,
     ) -> Result<carried::Carried, NotCompared> {
         self.in_time()?;
+        let until = self.until;
         let root_tick = store::admission(self.tx, self.env, root)
-            .map_err(|_| NotCompared::ReadFailed)?
+            .map_err(|e| failed_any(until, &e))?
             .and_then(|a| due::tick_of(&a.source_id))
             .ok_or(NotCompared::ResultMismatch)?;
         let started = match walked.last().and_then(|u| u.reseed) {
@@ -580,6 +621,35 @@ impl Reading<'_, '_> {
             in_conv_at_root: facts["in_conv"].as_i64(),
             root_started_from_an_older_update: started,
         })
+    }
+
+    /// The previous result of the job `ctx` names (`job`): its tick and what
+    /// its facts hold. One statement by its key. A row that is not there is a
+    /// cut history; one of another chain, or not older, does not parse here.
+    fn previous(
+        &mut self,
+        ctx: &JobContext,
+        job: Uuid,
+    ) -> Result<(i64, carried::Stored), NotCompared> {
+        self.in_time()?;
+        let until = self.until;
+        let row = self
+            .tx
+            .query_opt(
+                "SELECT root_job_id,order_key,facts FROM public.math_job_results \
+                 WHERE env=$1 AND job_id=$2",
+                &[&ctx.env, &job],
+            )
+            .map_err(|e| failed(until, &e))?
+            .ok_or(NotCompared::ResultMissing)?;
+        let columns = || -> Result<(Uuid, i64, Value), postgres::Error> {
+            Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+        };
+        let (root, tick, facts) = columns().map_err(|_| NotCompared::ResultUnreadable)?;
+        if root != ctx.root_job_id || tick >= ctx.order_key {
+            return Err(NotCompared::ResultUnreadable);
+        }
+        Ok((tick, carried::Stored::of(&facts)))
     }
 
     /// The history the comparison reads for one of the two results it reads:
@@ -609,8 +679,37 @@ impl Reading<'_, '_> {
 }
 
 /// How many of a chain's rows one statement of [`Reading::reconstructed`]
-/// reads at most.
+/// reads at most, and so how many older rows the optional read at a finish
+/// walks at most: it reads one such page. A chosen bound, not a measurement.
 pub const WALK_ROWS: usize = 128;
+
+/// How long the optional read at a finish ([`finishing`]) may take in all,
+/// from its first statement (the previous result's lookup) to its last (a
+/// walk's page, the first result's admission, its manifest); each statement
+/// may wait only for what is left of it. A chosen bound, not a measurement.
+pub const FINISH_READ_TIME: Duration = Duration::from_millis(250);
+
+/// What a failed statement means for the read: at a finish, a statement
+/// cancelled by the allowance's own timeouts (the statement's or its lock's)
+/// is the allowance spent, `ReadTooSlow`; anything else, and everything in
+/// the comparison's own read, is a failed read, as before.
+fn failed(until: Option<Instant>, e: &postgres::Error) -> NotCompared {
+    let timed_out = matches!(
+        e.code(),
+        Some(c) if *c == SqlState::QUERY_CANCELED || *c == SqlState::LOCK_NOT_AVAILABLE
+    );
+    if until.is_some() && timed_out {
+        NotCompared::ReadTooSlow
+    } else {
+        NotCompared::ReadFailed
+    }
+}
+
+/// [`failed`], for a statement run by the store's own functions.
+fn failed_any(until: Option<Instant>, e: &anyhow::Error) -> NotCompared {
+    e.downcast_ref::<postgres::Error>()
+        .map_or(NotCompared::ReadFailed, |e| failed(until, e))
+}
 
 /// What the rows of a chain say of it up to one update, and its root's tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,6 +737,7 @@ fn reading<T>(
         env,
         zid,
         began: Instant::now(),
+        until: None,
     })?;
     tx.commit()?;
     Ok(got)
@@ -657,10 +757,43 @@ pub fn counted(
     reading(db, env, zid, |r| r.counted(key, root, tick))
 }
 
+/// The optional read at a finish, around `f`: one read-only transaction with
+/// the comparison's bounds, its statements within [`FINISH_READ_TIME`] of
+/// `began` (see [`Reading::in_time`]) and a walk one page long. A read that
+/// runs out of either is `ReadTooSlow`. Errors of `f` are its own to keep:
+/// the transaction is then rolled back as it is dropped.
+fn finishing<T, E>(
+    db: &mut Client,
+    env: &str,
+    zid: i32,
+    began: Instant,
+    f: impl FnOnce(&mut Reading) -> Result<T, E>,
+) -> Result<Result<T, E>, NotCompared> {
+    let until = Some(began + FINISH_READ_TIME);
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(|e| failed(until, &e))?;
+    tx.batch_execute(BOUNDS).map_err(|e| failed(until, &e))?;
+    let got = f(&mut Reading {
+        tx: &mut tx,
+        env,
+        zid,
+        began,
+        until,
+    });
+    if got.is_ok() {
+        tx.commit().map_err(|e| failed(until, &e))?;
+    }
+    Ok(got)
+}
+
 /// The whole history of a chain up to its result `start` at `tick`, rebuilt
 /// from rows proved continuous (`Reading::reconstructed`), in its own bounded
-/// read-only transaction: the carried history's first build for a chain whose
-/// previous result carries none.
+/// read-only transaction, with no allowance but the comparison's own read
+/// limits: the reference the tests hold the rebuild to.
 pub fn reconstructed(
     db: &mut Client,
     env: &str,
@@ -702,6 +835,7 @@ pub fn read(
         env: &ctx.env,
         zid: ctx.zid,
         began: Instant::now(),
+        until: None,
     };
     *first_chain = reading.first_chain(&manifest.math_env)?;
     let repness = reading.result(ctx.job_id, None, tick)?;

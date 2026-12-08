@@ -272,15 +272,23 @@ of:
 - `not_compared`: `reason` says why.
 
 When a result's carried history could not be built whole (a read failed, a
-result the chain continued from is gone, or a stored history does not parse),
-the result is still stored, the worker logs one line saying so once the result
-is stored and the mark is new, and the comparison reads that chain as inside
-its window: `window_reasons` includes `history_incomplete`, the update is not
-judged, and `updates_since_seed` and `skipped_since_seed` are null. After a
-failed read the chain's next result rebuilds it from the rows again; a cut or
-unreadable history stays incomplete until the chain is seeded again. Building
-the history never fails the job: a connection lost while reading it is checked
-and replaced before the finish writes the result.
+result the chain continued from is gone, a stored form does not parse, or the
+read for it reached its bound), the result is still stored, the worker logs one
+line saying so once the result is stored and the mark is new (or when the
+previous result could not be read to tell, so consecutive failed lookups can
+log the same mark more than once), and the comparison reads that chain as
+inside its window: `window_reasons` includes `history_incomplete`, the update
+is not judged, and `updates_since_seed` and `skipped_since_seed` are null.
+The stored marks are `read_failed`, `history_cut`, `unreadable` and
+`over_budget`. After a failed read the chain's next result rebuilds it from the
+rows again; a cut, unreadable or over-budget history stays incomplete until the
+chain is seeded again. The read at a finish is bounded: one read-only
+transaction of at most one page of 128 older rows and 250 ms in all (the
+previous result's lookup included), each statement waiting only for what is
+left; a read that reaches either bound stores `over_budget`, and no later
+result of that chain walks its rows again. Both numbers are chosen bounds, not
+measurements. Building the history never fails the job: a connection lost while
+reading it is checked and replaced before the finish writes the result.
 
 **What `agrees` does not say.** The line covers 15 fields, not Python's whole
 document. The comment priorities, the group votes, the group-aware consensus,

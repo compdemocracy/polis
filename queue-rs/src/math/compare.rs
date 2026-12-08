@@ -64,7 +64,7 @@
 //! | `skipped_since_seed` | the chain passed over an update at any time since its seed, and a field it covers still differs | column order; the in-conversation set while it can move | the in-conversation set while it can move |
 //! | `restart_small_conversation` | seeded again as rebuilt in the window, and the new k-means chain's first in-conversation set had at most 15 participants | nothing | the in-conversation set, base clusters |
 //! | `consensus_tie` | the consensus lists hold the same comments with the same counts, in another order among entries of exactly equal rank | consensus, by the comparison itself | |
-//! | `history_incomplete` | the chain's carried history could not be built whole (a read failed, or its history was cut), so its seed, its updates passed over and its first update's facts are not known | everything the reasons above cover by the PCA chain, the in-conversation set included | everything the reasons above cover by the k-means chain, the in-conversation set included |
+//! | `history_incomplete` | the chain's carried history could not be built whole (a read failed, its history was cut, a stored form did not parse, or the read for it at a finish reached its bound of one page of older rows or its time), so its seed, its updates passed over and its first update's facts are not known | everything the reasons above cover by the PCA chain, the in-conversation set included | everything the reasons above cover by the k-means chain, the in-conversation set included |
 //!
 //! **While it can move** ([`in_conv_can_move`]): the chain's first update had
 //! fewer than 7 comments, or fewer than 15 participants in conversation. A
