@@ -240,7 +240,12 @@ on stderr, `"event":"math_shadow_observation"`. It runs whenever the math worker
 runs; there is no switch of its own. It reads only the job tables, in one
 bounded read-only transaction that ends before anything is compared, writes
 nothing and keeps nothing; whatever goes wrong in it becomes a line and never
-reaches the job, its chain or the loop. `verdict` is one of:
+reaches the job, its chain or the loop. What each chain did before the update
+(its seed, the updates since, the ones passed over, its last five updates'
+facts) is carried in each PCA and k-means result's `facts` under `chain_past`,
+written by the finish from the job's previous result, so the comparison reads
+it from the two rows it reads anyway and from no older row; a result stored
+before that is read from the chain's rows, as before. `verdict` is one of:
 
 - `agrees`: the chosen k, the groups and base clusters (as sets of
   participants), the in-conversation set, the row and column orders, and the
@@ -260,6 +265,14 @@ reaches the job, its chain or the loop. `verdict` is one of:
   table of reasons and the fields each explains is in `src/math/compare.rs`;
 - `differs`: a difference no reason explains; `unexplained` names the fields;
 - `not_compared`: `reason` says why.
+
+When a result's carried history could not be built whole (a read failed, or
+the chain's older rows are gone), the result is still stored, the worker logs
+one line saying so, and the comparison reads that chain as inside its window:
+`window_reasons` includes `history_incomplete`, the update is not judged, and
+`updates_since_seed` and `skipped_since_seed` are null. After a failed read
+the chain's next result counts its rows again; a cut history stays incomplete
+until the chain is seeded again.
 
 **What `agrees` does not say.** The line covers 15 fields, not Python's whole
 document. The comment priorities, the group votes, the group-aware consensus,

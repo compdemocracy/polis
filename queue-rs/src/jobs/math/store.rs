@@ -15,6 +15,7 @@
 //! the finish begins only after it returns. These tables are read by no
 //! vote, comment or next-comment request.
 use super::MathKind;
+use super::observe::carried;
 use crate::jobs::sha256_hex;
 use anyhow::{Result, anyhow, bail, ensure};
 use postgres::{Client, GenericClient, IsolationLevel, error::SqlState};
@@ -1060,6 +1061,14 @@ pub fn output_uri(lease: &Lease) -> String {
 /// other answer it rolls back, so an attempt that lost its lease writes no
 /// row. An uncertain COMMIT is `Uncertain`: the caller reads
 /// `math_job_results` for the job to learn which way it went.
+///
+/// Before that transaction begins, a PCA or k-means result's facts gain the
+/// chain's history for the comparison with Python (`observe::carried`):
+/// one read of the job's previous result by its key, and, only for a chain
+/// whose previous result carries none, the comparison's count of the chain's
+/// rows once, in its own bounded read-only transaction. That never fails the
+/// finish: what cannot be read is stored as an incomplete history, with one
+/// line. The steps' facts themselves are stored as they were given.
 pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) -> Result<Finish> {
     check_code_digest(&out.code_digest)?;
     ensure!(out.facts.is_object(), "math_facts_not_an_object");
@@ -1069,6 +1078,7 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
     );
     let env = ctx.env.as_str();
     let output_sha256 = sha256_hex(&out.output);
+    let facts = with_carried(db, ctx, &out.facts);
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
@@ -1092,7 +1102,7 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
             &input_digest,
             &out.output,
             &output_sha256,
-            &out.facts,
+            &facts,
         ],
     )?;
     let manifest = output_manifest(
@@ -1144,6 +1154,28 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
             Ok(Finish::Refused(outcome))
         }
     }
+}
+
+/// A step's facts, with the chain's carried history added under its key for a
+/// PCA or k-means result; any other kind's as they are. Never fails.
+fn with_carried(db: &mut Client, ctx: &JobContext, facts: &Value) -> Value {
+    if !matches!(ctx.kind, MathKind::Pca | MathKind::Kmeans) {
+        return facts.clone();
+    }
+    let (history, became) = carried::build(db, ctx, facts);
+    if let Some(why) = became {
+        super::line(&format!(
+            "job {} {} result stored with its history for the comparison incomplete: {}",
+            ctx.job_id,
+            ctx.kind.name(),
+            why.name()
+        ));
+    }
+    let mut facts = facts.clone();
+    if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
+        object.insert(carried::KEY.to_owned(), value);
+    }
+    facts
 }
 
 /// The manifest line `pd_finalize` (000051) reads for a job with no writer
