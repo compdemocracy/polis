@@ -401,6 +401,51 @@ fn a_result_stored_without_its_capture_row_is_served_with_freshness_unknown() {
     drop(app);
 }
 
+/// The choice reads each family's digest and capture rows alone: a document
+/// that is not served is never parsed. Here the oldest of five captures has a
+/// document row that is not JSON. The four newest are served as before; the
+/// broken one, asked for by its digest, is parsed and is unreadable.
+#[test]
+fn only_the_documents_served_are_parsed() {
+    let db = Database::new();
+    let app = db.app();
+    let (job, oldest) = db.publish(1000);
+    let mut newest = String::new();
+    for time in [2000, 3000, 4000, 5000] {
+        newest = db.publish(time).1;
+    }
+    let mut admin = db.db.connect("postgres");
+    let original: String = admin.query_one("SELECT codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2",&[&job,&FAMILY]).unwrap().get(0);
+    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
+    assert!(
+        lines[1].ends_with(r#","part":{"S":"document"}}"#),
+        "{}",
+        &lines[1][..80]
+    );
+    lines[1].insert(1, 'x');
+    let broken = format!("{}\n", lines.join("\n"));
+    let mut tx = admin.transaction().unwrap();
+    tx.batch_execute("SET LOCAL session_replication_role=replica")
+        .unwrap();
+    tx.execute("UPDATE delphi_result_families f SET codec_wire=$3,content_sha=encode(sha256(convert_to($3,'UTF8')),'hex') FROM delphi_result_batches b WHERE b.env=f.env AND b.batch_id=f.batch_id AND b.job_id=$1::text::uuid AND f.family=$2",&[&job,&FAMILY,&broken]).unwrap();
+    tx.commit().unwrap();
+
+    let latest = body(&ask(app.clone(), None, None));
+    assert_eq!(latest["version"], newest);
+    let listed: Vec<_> = latest["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["read_at_ms"].clone())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![json!(5000), json!(4000), json!(3000), json!(2000)]
+    );
+    assert_eq!(ask(app.clone(), Some(&oldest), None).status, 500);
+    drop(app);
+}
+
 /// Generated fields in the shape of a stored blocs input, at the size of a
 /// real conversation of 569 comments and 438 people: one 384-number f32
 /// embedding per comment, 25,000 sparse votes and the people list. About 6 MB.
@@ -611,19 +656,39 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
         ];
         assert_eq!(reader.query(SELECT, &params).unwrap().len(), MAX_DOCUMENTS);
     });
-    let through_lines = format!(
-        "{}) SELECT count(*) FROM lines WHERE doc IS NOT NULL",
-        &SELECT[..SELECT.find("), parts AS MATERIALIZED").unwrap()]
-    );
-    let parsed = timed(|| {
+    // The statement up to one of its parts, counted: `keys` and `picked`
+    // parse only the small rows; `lines` parses the chosen families whole.
+    let through = |part: &str, next: &str, filter: &str| {
+        format!(
+            "{}) SELECT count(*) FROM {part} WHERE {filter}",
+            &SELECT[..SELECT.find(&format!("), {next} AS MATERIALIZED")).unwrap()]
+        )
+    };
+    let small_rows = through("keys", "ranked", "capture IS NOT NULL");
+    let choice = timed(|| {
         let n: i64 = reader
-            .query_one(
-                &through_lines,
-                &[&ENV, &map::ZID, &FAMILY, &MAX_FAMILY_BYTES],
-            )
+            .query_one(&small_rows, &[&ENV, &map::ZID, &FAMILY, &MAX_FAMILY_BYTES])
             .unwrap()
             .get(0);
         assert_eq!(n, CAPTURES as i64);
+    });
+    let chosen_lines = through("lines", "chosen", "doc IS NOT NULL");
+    let parsed = timed(|| {
+        let n: i64 = reader
+            .query_one(
+                &chosen_lines,
+                &[
+                    &ENV,
+                    &map::ZID,
+                    &FAMILY,
+                    &MAX_FAMILY_BYTES,
+                    &latest,
+                    &documents,
+                ],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(n, MAX_DOCUMENTS as i64);
     });
     let store = timed(|| {
         assert!(matches!(
@@ -636,7 +701,9 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
         "blocs read of {CAPTURES} captures (inputs of {}+ bytes, documents of {document_bytes} bytes): \
          first request HTTP {} in {first:.1} ms; fastest/slowest of five: request {:.1}/{:.1} ms, \
          store read with checks {:.1}/{:.1} ms, statement {:.1}/{:.1} ms, \
-         every line parsed and nothing sent {:.1}/{:.1} ms, stored text alone {:.1}/{:.1} ms",
+         through the chosen documents parsed and nothing sent {:.1}/{:.1} ms, \
+         through every small row parsed and no document {:.1}/{:.1} ms, \
+         stored text alone {:.1}/{:.1} ms",
         inputs.0,
         out.status,
         request.0,
@@ -647,6 +714,8 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
         statement.1,
         parsed.0,
         parsed.1,
+        choice.0,
+        choice.1,
         text_only.0,
         text_only.1,
     );

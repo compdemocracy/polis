@@ -22,6 +22,15 @@ pub(super) enum Read {
 /// have one and is served with its freshness unknown. Materialized size
 /// limits keep oversized values off the connection and out of JSON decoding.
 /// The final sum bounds all transferred bodies.
+///
+/// The choice reads only each family's small rows (`keys`): its digest and
+/// its capture facts. A row whose last 25 bytes are `,"part":{"S":"document"}}`
+/// is a document row (in a JSON object that ends so, the last `part` key is
+/// the document's, and the last of duplicate keys is the one that counts), so
+/// it is skipped there and its text is not parsed. The bytes are compared
+/// because counting the characters of a long row costs time. Only the chosen
+/// families are parsed whole (`lines`), each row once: `OFFSET 0` keeps the
+/// planner from copying the parse into every reference to the row.
 const SELECT: &str = r#"
 WITH published AS MATERIALIZED (
  SELECT p.artifact_id, j.job_id, j.job_config#>>'{derived,source,job_id}' AS source,
@@ -35,16 +44,37 @@ WITH published AS MATERIALIZED (
    AND j.job_config#>>'{derived,env}'=$1
    AND j.job_config#>>'{derived,source,conversation_id}'=$2::text
    AND p.scope_key='derived:' || (j.job_config#>>'{derived,key}')
-), wire AS MATERIALIZED (
- SELECT p.*, public.pd_result_artifact_wire($1,p.artifact_id,$3)->>'wire' AS family
- FROM published p
 ), bounded AS MATERIALIZED (
- SELECT *, octet_length(family)>$4::bigint AS too_large,
-        CASE WHEN octet_length(family)<=$4::bigint THEN family END AS safe_family
- FROM wire WHERE family IS NOT NULL
-), lines AS MATERIALIZED (
- SELECT b.job_id,b.source,b.atom_sha,b.too_large,x.doc,x.sha,x.cap,x.ours,x.documents,x.digests,x.captures
+ SELECT w.slot, w.job_id, w.source, w.atom_sha, octet_length(w.family)>$4::bigint AS too_large,
+        CASE WHEN octet_length(w.family)<=$4::bigint THEN w.family END AS safe_family
+ FROM (SELECT p.*, row_number() OVER () AS slot,
+              public.pd_result_artifact_wire($1,p.artifact_id,$3)->>'wire' AS family
+       FROM published p OFFSET 0) w
+ WHERE w.family IS NOT NULL
+), keys AS MATERIALIZED (
+ SELECT b.slot, b.job_id, x.sha, CASE WHEN octet_length(x.cap)<=4096 THEN x.cap END AS capture
  FROM bounded b
+ LEFT JOIN LATERAL (
+   SELECT max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='sha256') AS sha,
+          max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='capture') AS cap
+   FROM (SELECT line::jsonb AS r FROM unnest(string_to_array(b.safe_family,E'\n'))
+         WITH ORDINALITY AS lines(line,n)
+         WHERE n>1 AND line<>''
+           AND substring(convert_to(line,'UTF8') FROM octet_length(line)-24)
+               <>convert_to(',"part":{"S":"document"}}','UTF8') OFFSET 0) rows
+ ) x ON true
+), ranked AS MATERIALIZED (
+ SELECT k.*, k.capture::jsonb#>>'{read_at_ms}' AS captured FROM keys k
+), picked AS MATERIALIZED (
+ SELECT r.slot, row_number() OVER (
+          ORDER BY (r.sha=$5) DESC NULLS LAST, r.captured::numeric DESC NULLS LAST, r.job_id) AS place
+ FROM ranked r
+ ORDER BY place
+ LIMIT $6
+), lines AS MATERIALIZED (
+ SELECT k.place,b.job_id,b.source,b.atom_sha,b.too_large,x.doc,x.sha,x.cap,x.ours,x.documents,x.digests,x.captures
+ FROM bounded b
+ CROSS JOIN LATERAL (SELECT p.place FROM picked p WHERE p.slot=b.slot OFFSET 0) k
  LEFT JOIN LATERAL (
    SELECT max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='document') AS doc,
           max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='sha256') AS sha,
@@ -54,19 +84,13 @@ WITH published AS MATERIALIZED (
           count(*) FILTER (WHERE r->'part'->>'S'='sha256') AS digests,
           count(*) FILTER (WHERE r->'part'->>'S'='capture') AS captures
    FROM (SELECT line::jsonb AS r FROM unnest(string_to_array(b.safe_family,E'\n'))
-         WITH ORDINALITY AS lines(line,n) WHERE n>1 AND line<>'') rows
+         WITH ORDINALITY AS lines(line,n) WHERE n>1 AND line<>'' OFFSET 0) rows
  ) x ON true
-), parts AS MATERIALIZED (
+), chosen AS MATERIALIZED (
  SELECT l.*, l.too_large OR coalesce(octet_length(l.cap)>4096,false) AS oversized,
         CASE WHEN octet_length(l.cap)<=4096 THEN l.cap END AS capture
  FROM lines l
-), ranked AS MATERIALIZED (
- SELECT p.*, p.capture::jsonb#>>'{read_at_ms}' AS captured FROM parts p
-), chosen AS MATERIALIZED (
- SELECT * FROM ranked
- ORDER BY (sha=$5) DESC NULLS LAST, captured::numeric DESC NULLS LAST, job_id
- LIMIT $6
-), budget AS (
+), budget AS MATERIALIZED (
  SELECT coalesce(bool_or(oversized),false)
      OR coalesce(sum(coalesce(octet_length(doc),0)+coalesce(octet_length(capture),0)+64),0)>$7::bigint AS exceeded FROM chosen
 )
@@ -78,6 +102,7 @@ SELECT budget.exceeded, c.job_id,
        CASE WHEN NOT budget.exceeded THEN convert_to(c.doc,'UTF8') END,
        CASE WHEN NOT budget.exceeded THEN convert_to(c.capture,'UTF8') END
 FROM chosen c CROSS JOIN budget
+ORDER BY c.place
 "#;
 
 pub(super) fn read(
