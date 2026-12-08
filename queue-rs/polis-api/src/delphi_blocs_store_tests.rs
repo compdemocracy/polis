@@ -25,6 +25,12 @@ enum Form {
     Disagreeing,
     CountDisagreeing,
 }
+/// A blocs job admitted with its stored input, not yet run.
+struct Admitted {
+    job: String,
+    atom_sha: String,
+    inputs: Value,
+}
 struct Database {
     db: Migrated,
     reader: String,
@@ -78,7 +84,12 @@ impl Database {
     }
     /// `bulk`'s fields join the captured inputs, beside the four the route
     /// reads; `doc` is the numbers document before its source is bound.
-    fn publish_as(&self, time: u64, form: Form, bulk: Value, mut doc: Value) -> (String, String) {
+    fn publish_as(&self, time: u64, form: Form, bulk: Value, doc: Value) -> (String, String) {
+        let admitted = self.admit(time, bulk);
+        self.complete(&[admitted], |_| time, form, doc)
+    }
+    /// Admits a blocs job whose stored input was read at `time`.
+    fn admit(&self, time: u64, bulk: Value) -> Admitted {
         // A synthetic capture and document exercise storage, not numerical discovery.
         let mut inputs = json!({"run":{"job_id":self.source},"read_at_ms":time,"freshness":{"vote_count":0,"comment_count":4},"math":{"tick":7}});
         if let (Some(inputs), Value::Object(bulk)) = (inputs.as_object_mut(), bulk) {
@@ -104,7 +115,36 @@ impl Database {
             .unwrap()
             .get(0);
         assert_eq!(reply["outcome"], "enqueued", "{reply}");
-        let job = reply["job_id"].as_str().unwrap().to_owned();
+        Admitted {
+            job: reply["job_id"].as_str().unwrap().to_owned(),
+            atom_sha,
+            inputs,
+        }
+    }
+    /// Claims the next queued job, which must be one of `admitted`, and
+    /// publishes its result in `form`, its document captured at `time(job)`.
+    fn complete(
+        &self,
+        admitted: &[Admitted],
+        time: impl Fn(&Admitted) -> u64,
+        form: Form,
+        mut doc: Value,
+    ) -> (String, String) {
+        let mut ex = self.db.connect(&self.db.writer);
+        let (owner, attempt) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let claim: Value = ex
+            .query_one(
+                "SELECT pq_claim($1,1::smallint,$2,$3,60,'derived')",
+                &[&ENV, &owner, &attempt],
+            )
+            .unwrap()
+            .get(0);
+        let admitted = admitted
+            .iter()
+            .find(|a| claim["job_id"] == a.job)
+            .unwrap_or_else(|| panic!("claimed a job not admitted here: {claim}"));
+        let (job, atom_sha, inputs) = (&admitted.job, &admitted.atom_sha, &admitted.inputs);
+        let time = time(admitted);
         doc["source"]["run"] = json!(self.source);
         doc["source"]["capture_ms"] = json!(time);
         doc["source"]["input_sha256"] = json!(atom_sha);
@@ -133,19 +173,10 @@ impl Database {
         )
         .unwrap();
         let wire = match form {
-            Form::Older => storage::encode_document(&doc, map::ZID, &job),
-            _ => storage::encode_result(&doc, &facts, map::ZID, &job),
+            Form::Older => storage::encode_document(&doc, map::ZID, job),
+            _ => storage::encode_result(&doc, &facts, map::ZID, job),
         }
         .unwrap();
-        let (owner, attempt) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let claim: Value = ex
-            .query_one(
-                "SELECT pq_claim($1,1::smallint,$2,$3,60,'derived')",
-                &[&ENV, &owner, &attempt],
-            )
-            .unwrap()
-            .get(0);
-        assert_eq!(claim["job_id"], job);
         let epoch = claim["lease_epoch"]
             .as_i64()
             .unwrap_or_else(|| claim["lease_epoch"].as_str().unwrap().parse().unwrap());
@@ -184,7 +215,7 @@ impl Database {
             .unwrap()
             .get(0);
         assert_eq!(done["outcome"], "succeeded", "{done}");
-        (job, sha)
+        (job.clone(), sha)
     }
 }
 impl Drop for Database {
@@ -461,6 +492,14 @@ fn set_family(c: &mut postgres::Client, job: &str, wire: &str) {
     tx.execute("UPDATE delphi_result_families f SET codec_wire=$3,content_sha=encode(sha256(convert_to($3,'UTF8')),'hex') FROM delphi_result_batches b WHERE b.env=f.env AND b.batch_id=f.batch_id AND b.job_id=$1::text::uuid AND f.family=$2",&[&job,&FAMILY,&wire]).unwrap();
     tx.commit().unwrap();
 }
+fn listed(value: &Value) -> Vec<Value> {
+    value["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["read_at_ms"].clone())
+        .collect()
+}
 
 /// A capture row that is there must be readable. A row keyed as the job's
 /// `capture` part whose body has no string is an error for its result, not a
@@ -503,6 +542,58 @@ fn a_capture_row_whose_comment_count_disagrees_with_its_document_is_unreadable()
     let app = db.app();
     assert_eq!(ask(app.clone(), None, None).status, 500);
     assert_eq!(ask(app.clone(), Some(&sha), None).status, 500);
+    drop(app);
+}
+
+/// One order across both forms. Four results with the capture row, captured
+/// at times 1 to 4, and an older two-row result captured at time 5: the older
+/// one is the newest, so it is served by default and listed first.
+#[test]
+fn an_older_result_captured_last_is_served_before_four_with_the_row() {
+    let db = Database::new();
+    let app = db.app();
+    for time in [1000, 2000, 3000, 4000] {
+        db.publish(time);
+    }
+    let (_, older) = db.publish_as(5000, Form::Older, json!({}), positive());
+    let latest = body(&ask(app.clone(), None, None));
+    assert_eq!(latest["version"], older);
+    assert_eq!(
+        latest["freshness"]["reason"],
+        "capture_boundary_unavailable"
+    );
+    assert_eq!(
+        listed(&latest),
+        vec![json!(5000), json!(4000), json!(3000), json!(2000)]
+    );
+    drop(app);
+}
+
+/// Five older two-row results are ranked by their documents' capture times,
+/// not by job id. The job with the greatest id is given the newest time, so a
+/// choice of four by job id would leave it out.
+#[test]
+fn five_older_results_are_chosen_by_capture_time_not_job_id() {
+    let db = Database::new();
+    let app = db.app();
+    let admitted: Vec<Admitted> = (0..5).map(|i| db.admit(100 + i, json!({}))).collect();
+    let mut ids: Vec<&str> = admitted.iter().map(|a| a.job.as_str()).collect();
+    ids.sort_unstable();
+    let time = |a: &Admitted| 1000 * (1 + ids.iter().position(|id| *id == a.job).unwrap() as u64);
+    let mut by_time = std::collections::BTreeMap::new();
+    for _ in 0..admitted.len() {
+        let (job, sha) = db.complete(&admitted, time, Form::Older, positive());
+        let a = admitted.iter().find(|a| a.job == job).unwrap();
+        by_time.insert(time(a), sha);
+    }
+    let latest = body(&ask(app.clone(), None, None));
+    assert_eq!(latest["version"], by_time[&5000]);
+    assert_eq!(
+        listed(&latest),
+        vec![json!(5000), json!(4000), json!(3000), json!(2000)]
+    );
+    let oldest = body(&ask(app.clone(), Some(&by_time[&1000]), None));
+    assert_eq!(oldest["source"]["capture_ms"], 1000);
     drop(app);
 }
 
@@ -618,7 +709,20 @@ fn timed(mut f: impl FnMut()) -> (f64, f64) {
 /// answers from the stored capture rows. The log line gives the times.
 #[test]
 fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
+    ten_conversation_sized(Form::WithCapture);
+}
+
+/// The same ten, stored as older two-row results: each is ranked by reading
+/// its document's capture time, the one case where the choice parses a
+/// document it may not serve. The log line gives the times of that path.
+#[test]
+fn ten_conversation_sized_older_results_are_ranked_by_their_documents() {
+    ten_conversation_sized(Form::Older);
+}
+
+fn ten_conversation_sized(form: Form) {
     const CAPTURES: u64 = 10;
+    let with_row = form == Form::WithCapture;
     let db = Database::new();
     let mut admin = db.db.connect("postgres");
     for tid in 4..SIZED_COMMENTS {
@@ -636,7 +740,7 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
     for i in 0..CAPTURES {
         published.push(db.publish_as(
             1000 + i * 1000,
-            Form::WithCapture,
+            form,
             conversation_sized(i + 1),
             document.clone(),
         ));
@@ -681,11 +785,16 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
     assert_eq!(value["versions"].as_array().unwrap().len(), MAX_DOCUMENTS);
     assert_eq!(value["source"]["capture_ms"], 1000 + 1000 * (CAPTURES - 1));
     assert_eq!(
-        value["freshness"]["status"], "fresh",
+        value["freshness"]["status"],
+        if with_row { "fresh" } else { "unknown" },
         "{}",
         value["freshness"]
     );
-    assert_eq!(value["source_created_at"], SOURCE_CREATED_AT);
+    if with_row {
+        assert_eq!(value["source_created_at"], SOURCE_CREATED_AT);
+    } else {
+        assert!(value.get("source_created_at").is_none());
+    }
 
     // What one request is made of, each on the page's login with the
     // route's statement limit: the stored text alone; the route's whole
@@ -730,6 +839,16 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
             .query_one(&small_rows, &[&ENV, &map::ZID, &FAMILY, &MAX_FAMILY_BYTES])
             .unwrap()
             .get(0);
+        assert_eq!(n, if with_row { CAPTURES as i64 } else { 0 });
+    });
+    // Every result given its capture time: from the small rows, or for a
+    // result without the capture row, from its document.
+    let ranked_rows = through("ranked", "picked", "captured IS NOT NULL");
+    let ranked = timed(|| {
+        let n: i64 = reader
+            .query_one(&ranked_rows, &[&ENV, &map::ZID, &FAMILY, &MAX_FAMILY_BYTES])
+            .unwrap()
+            .get(0);
         assert_eq!(n, CAPTURES as i64);
     });
     let chosen_lines = through("lines", "chosen", "doc IS NOT NULL");
@@ -758,12 +877,18 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
     });
     let request = timed(|| assert_eq!(ask(app.clone(), None, None).status, 200));
     eprintln!(
-        "blocs read of {CAPTURES} captures (inputs of {}+ bytes, documents of {document_bytes} bytes): \
+        "blocs read of {CAPTURES} {} (inputs of {}+ bytes, documents of {document_bytes} bytes): \
          first request HTTP {} in {first:.1} ms; fastest/slowest of five: request {:.1}/{:.1} ms, \
          store read with checks {:.1}/{:.1} ms, statement {:.1}/{:.1} ms, \
          through the chosen documents parsed and nothing sent {:.1}/{:.1} ms, \
+         through every result ranked {:.1}/{:.1} ms, \
          through every small row parsed and no document {:.1}/{:.1} ms, \
          stored text alone {:.1}/{:.1} ms",
+        if with_row {
+            "captures with the capture row"
+        } else {
+            "older two-row results"
+        },
         inputs.0,
         out.status,
         request.0,
@@ -774,6 +899,8 @@ fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
         statement.1,
         parsed.0,
         parsed.1,
+        ranked.0,
+        ranked.1,
         choice.0,
         choice.1,
         text_only.0,

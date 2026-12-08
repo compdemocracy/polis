@@ -14,25 +14,30 @@ pub(super) enum Read {
     Unreadable,
 }
 
-/// Select by capture time, not completion time. A requested digest takes one
-/// of the bounded document places even when it predates the recent list.
-/// The capture facts are the family's own `capture` row, written by the job
-/// that published it: no function reads the job's input at request time. A
-/// result stored before that row existed has none; it sorts after those that
-/// have one and is served with its freshness unknown. Materialized size
-/// limits keep oversized values off the connection and out of JSON decoding.
-/// The final sum bounds all transferred bodies.
+/// Select by capture time, not completion time, in one order for every
+/// stored form: a requested digest first, then the newest capture, then the
+/// lowest job id. A requested digest takes one of the bounded document places
+/// even when it predates the recent list. The capture facts are the family's
+/// own `capture` row, written by the job that published it: no function reads
+/// the job's input at request time. A result stored before that row existed
+/// has none; its capture time is its document's (`source.capture_ms`), so it
+/// is ranked among the others by that time and served with its freshness
+/// unknown. Materialized size limits keep oversized values off the connection
+/// and out of JSON decoding. The final sum bounds all transferred bodies.
 ///
-/// The choice reads only each family's small rows (`keys`): its digest and
-/// its capture facts. A row whose last 25 bytes are `,"part":{"S":"document"}}`
+/// The choice reads each family's small rows (`keys`): its digest and its
+/// capture facts. A row whose last 25 bytes are `,"part":{"S":"document"}}`
 /// is a document row (in a JSON object that ends so, the last `part` key is
 /// the document's, and the last of duplicate keys is the one that counts), so
 /// it is skipped there and its text is not parsed. The bytes are compared
-/// because counting the characters of a long row costs time. Only the chosen
-/// families are parsed whole (`lines`), each row once: `OFFSET 0` keeps the
-/// planner from copying the parse into every reference to the row.
-/// A `capture` row that is there must have a body (`bound`): one without is
-/// an error for its result, never a result without the row.
+/// because counting the characters of a long row costs time. Only a result
+/// whose small rows give no capture time (an older two-row result, or a
+/// damaged capture row) has its document parsed to rank it (`ranked`); no
+/// result is left out before the choice. Only the chosen families are parsed
+/// whole (`lines`), each row once: `OFFSET 0` keeps the planner from copying
+/// the parse into every reference to the row. A `capture` row that is there
+/// must have a body (`bound`): one without is an error for its result, never
+/// a result without the row.
 const SELECT: &str = r#"
 WITH published AS MATERIALIZED (
  SELECT p.artifact_id, j.job_id, j.job_config#>>'{derived,source,job_id}' AS source,
@@ -66,7 +71,16 @@ WITH published AS MATERIALIZED (
                <>convert_to(',"part":{"S":"document"}}','UTF8') OFFSET 0) rows
  ) x ON true
 ), ranked AS MATERIALIZED (
- SELECT k.*, k.capture::jsonb#>>'{read_at_ms}' AS captured FROM keys k
+ SELECT k.slot, k.job_id, k.sha, coalesce(k.captured, d.captured) AS captured
+ FROM (SELECT k.*, k.capture::jsonb#>>'{read_at_ms}' AS captured FROM keys k OFFSET 0) k
+ LEFT JOIN LATERAL (
+   SELECT (max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='document'))::jsonb
+            #>>'{source,capture_ms}' AS captured
+   FROM (SELECT line::jsonb AS r
+         FROM bounded b CROSS JOIN LATERAL unnest(string_to_array(b.safe_family,E'\n'))
+              WITH ORDINALITY AS lines(line,n)
+         WHERE k.captured IS NULL AND b.slot=k.slot AND n>1 AND line<>'' OFFSET 0) rows
+ ) d ON true
 ), picked AS MATERIALIZED (
  SELECT r.slot, row_number() OVER (
           ORDER BY (r.sha=$5) DESC NULLS LAST, r.captured::numeric DESC NULLS LAST, r.job_id) AS place
