@@ -4880,6 +4880,53 @@ mod blocs_numbers_job {
         );
     }
 
+    /// The capture row holds a math environment of 1 to 999 characters (the
+    /// contract's rule), so admission refuses any other before anything is
+    /// queued or stored: no admitted job fails at its capture row after
+    /// computing. Characters, not bytes: 999 two-byte characters are admitted.
+    #[test]
+    fn admission_refuses_a_math_environment_the_capture_row_cannot_hold() {
+        let db = Db::new();
+        let captured = capture_fixture(&db);
+        let spec_with = |env: String| {
+            let mut inputs = captured.clone();
+            inputs.report.math.as_mut().unwrap().env = env;
+            job::specification(ENV, 1424, &inputs).unwrap()
+        };
+        let held = |db: &Db| -> (i64, i64) {
+            let row = db
+                .admin()
+                .query_one(
+                    "SELECT (SELECT count(*) FROM delphi_result_jobs WHERE job_config#>>'{derived,operation}'='blocs_numbers'),
+                            (SELECT count(*) FROM math_job_inputs)",
+                    &[],
+                )
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        for env in [String::new(), "e".repeat(1000), "\u{e9}".repeat(1000)] {
+            let reply = job::admit(
+                &mut db.executor(),
+                true,
+                &spec_with(env),
+                &job::code_digest(),
+            )
+            .unwrap();
+            assert_eq!(reply["outcome"], "refused", "{reply}");
+            assert_eq!(reply["reason"], job::MATH_ENV_REFUSED, "{reply}");
+        }
+        assert_eq!(held(&db), (0, 0));
+        let reply = job::admit(
+            &mut db.executor(),
+            true,
+            &spec_with("\u{e9}".repeat(999)),
+            &job::code_digest(),
+        )
+        .unwrap();
+        assert_eq!(reply["outcome"], "enqueued", "{reply}");
+        assert_eq!(held(&db), (1, 1));
+    }
+
     #[test]
     fn public_fixture_capture_compute_store_and_worker_retry() {
         use polis_topic_map::blocs_numbers;

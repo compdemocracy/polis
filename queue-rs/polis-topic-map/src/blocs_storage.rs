@@ -22,6 +22,9 @@ pub const OPERATION: &str = "blocs_numbers";
 pub const FAMILY: &str = "Delphi_Blocs";
 pub const ATOM_SCHEMA: &str = "polis-blocs.inputs/1";
 pub const MAX_ATOM_BYTES: usize = 8 * 1024 * 1024;
+/// Admission's refusal of a math environment the capture row cannot hold
+/// ([`capture::env_fits`]).
+pub const MATH_ENV_REFUSED: &str = "The math environment must have 1 to 999 characters.";
 const LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -196,6 +199,8 @@ fn specification_unchecked(env: &str, zid: i32, inputs: &Inputs) -> Result<Value
 /// source run and atom in one transaction. Launch limits are cooperative: all
 /// callers of this entry point serialize on report-only transaction locks.
 /// Direct SQL admission is not covered. No publication or worker is enabled.
+/// A math environment the capture row cannot hold is refused before the
+/// transaction ([`MATH_ENV_REFUSED`]).
 pub fn admit(
     client: &mut Client,
     enabled: bool,
@@ -213,6 +218,17 @@ pub fn admit(
     )
     .map_err(bad)?;
     let inputs = atom(spec, env, zid)?;
+    // The capture row holds the math environment, so one it cannot hold is
+    // refused here, before anything is queued or stored, never by the job
+    // after it has computed. The contract's own rule.
+    if !inputs
+        .report
+        .math
+        .as_ref()
+        .is_some_and(|math| capture::env_fits(&math.env))
+    {
+        return Ok(json!({"outcome": "refused", "reason": MATH_ENV_REFUSED}));
+    }
     let key = spec["key"].as_str().ok_or("blocs_key")?;
     let mut stored_spec = spec.clone();
     let atom_wire = stored_spec["atom"]

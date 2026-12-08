@@ -28,6 +28,12 @@ pub const MAX_BYTES: usize = 8192;
 /// `VARCHAR(999)`, so every environment the system admits fits, and no job
 /// computes only to be refused here.
 pub const MAX_ENV_CHARS: usize = 999;
+/// Whether `env` is a math environment the capture row holds: not empty,
+/// and at most [`MAX_ENV_CHARS`] characters. Admission checks it before a
+/// job is queued, so no job computes only to be refused at this row.
+pub fn env_fits(env: &str) -> bool {
+    !env.is_empty() && env.chars().count() <= MAX_ENV_CHARS
+}
 /// Bounds on the other string fields, in bytes.
 pub const MAX_JOB_ID_BYTES: usize = 64;
 pub const MAX_CREATED_AT_BYTES: usize = 48;
@@ -141,7 +147,7 @@ impl BlocsCapture {
         {
             return Err(Invalid::Sha256);
         }
-        if self.math.env.is_empty() || self.math.env.chars().count() > MAX_ENV_CHARS {
+        if !env_fits(&self.math.env) {
             return Err(Invalid::Env);
         }
         if self.source_job_id.is_empty() || self.source_job_id.len() > MAX_JOB_ID_BYTES {
