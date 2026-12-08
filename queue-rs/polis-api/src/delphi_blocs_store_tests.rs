@@ -597,6 +597,22 @@ fn five_older_results_are_chosen_by_capture_time_not_job_id() {
     drop(app);
 }
 
+/// A result without the capture row has no source creation time, even when
+/// its stored document carries one of its own: the time is only ever the
+/// capture row's.
+#[test]
+fn an_older_result_cannot_supply_its_own_source_creation_time() {
+    let db = Database::new();
+    let mut doc = positive();
+    doc["source_created_at"] = json!("1999-01-01T00:00:00.000000+00:00");
+    let (_, older) = db.publish_as(1000, Form::Older, json!({}), doc);
+    let app = db.app();
+    let value = body(&ask(app.clone(), None, None));
+    assert_eq!(value["version"], older);
+    assert!(value.get("source_created_at").is_none(), "{value}");
+    drop(app);
+}
+
 /// Generated fields in the shape of a stored blocs input, at the size of a
 /// real conversation of 569 comments and 438 people: one 384-number f32
 /// embedding per comment, 25,000 sparse votes and the people list. About 6 MB.
