@@ -1828,7 +1828,7 @@ echo "polis-ci bootstrap ready at $(date -u --iso-8601=seconds) sha=$(cat /var/l
     "DatabaseB269D8BB": {
       "DeletionPolicy": "Snapshot",
       "Properties": {
-        "AllocatedStorage": "20",
+        "AllocatedStorage": "40",
         "CopyTagsToSnapshot": true,
         "DBInstanceClass": "db.t3.large",
         "DBName": "polisdb",
