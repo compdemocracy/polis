@@ -15,13 +15,15 @@ const ENV: &str = "test";
 const REPORT: &str = "r2blocsfixture";
 const SOURCE_CREATED_AT: &str = "2026-12-01T10:00:00.000000+00:00";
 /// The stored family's forms: with the job's capture row (as published now),
-/// without it (as stored before the row existed), and with a row that does
-/// not agree with its document.
+/// without it (as stored before the row existed), with a row that does not
+/// agree with its document's read time, and with a row whose comment count
+/// does not agree with the document's count of submitted comments.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
     WithCapture,
     Older,
     Disagreeing,
+    CountDisagreeing,
 }
 struct Database {
     db: Migrated,
@@ -119,7 +121,8 @@ impl Database {
             },
             Some(CaptureFreshness {
                 vote_count: counts["vote_count"].as_u64().unwrap(),
-                comment_count: counts["comment_count"].as_u64().unwrap(),
+                comment_count: counts["comment_count"].as_u64().unwrap()
+                    + u64::from(form == Form::CountDisagreeing),
             }),
             CaptureMath {
                 env: "generated".into(),
@@ -487,6 +490,19 @@ fn a_capture_row_without_a_readable_body_is_unreadable() {
     }
     set_family(&mut admin, &job, &original);
     assert_eq!(ask(app.clone(), None, None).status, 200);
+    drop(app);
+}
+
+/// The capture row's comment count is the document's count of submitted
+/// comments (the job writes both from one count). A row that says otherwise
+/// is refused as the other disagreements are.
+#[test]
+fn a_capture_row_whose_comment_count_disagrees_with_its_document_is_unreadable() {
+    let db = Database::new();
+    let (_, sha) = db.publish_as(1000, Form::CountDisagreeing, json!({}), positive());
+    let app = db.app();
+    assert_eq!(ask(app.clone(), None, None).status, 500);
+    assert_eq!(ask(app.clone(), Some(&sha), None).status, 500);
     drop(app);
 }
 

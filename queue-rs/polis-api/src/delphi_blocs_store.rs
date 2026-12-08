@@ -169,7 +169,11 @@ fn decode(rows: Vec<postgres::Row>) -> anyhow::Result<Read> {
                 facts.sha256 == atom_sha
                     && facts.source_job_id == source
                     && facts.read_at_ms == report.source.capture_ms
-                    && facts.math.tick == report.source.math_tick,
+                    && facts.math.tick == report.source.math_tick
+                    && facts.freshness.as_ref().is_none_or(|f| {
+                        u64::try_from(report.counts.submitted_statements)
+                            .is_ok_and(|submitted| f.comment_count == submitted)
+                    }),
                 "blocs capture binding"
             );
         }
