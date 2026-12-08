@@ -427,11 +427,16 @@ fn make(read: &Read, stored: [u8; 32]) -> Form {
         .iter()
         .map(|bytes| {
             let mut doc = document::decode(bytes)?;
-            if let Some(metadata) = read.stored.captures.get(&doc.digest) {
-                doc.source_created_at = decode_capture(metadata)
-                    .map_err(|_| Refused::Unreadable)?
-                    .source_created_at;
-            }
+            // The source run's creation time is only ever the capture row's:
+            // a result without the row has none, whatever its document says.
+            doc.source_created_at = match read.stored.captures.get(&doc.digest) {
+                Some(metadata) => {
+                    decode_capture(metadata)
+                        .map_err(|_| Refused::Unreadable)?
+                        .source_created_at
+                }
+                None => None,
+            };
             Ok(doc)
         })
         .collect();

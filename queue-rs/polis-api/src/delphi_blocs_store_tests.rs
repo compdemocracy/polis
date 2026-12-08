@@ -446,6 +446,50 @@ fn only_the_documents_served_are_parsed() {
     drop(app);
 }
 
+/// The family text one job published, and a way to replace it in place, as
+/// a damaged or hand-written result would be stored.
+fn family_of(c: &mut postgres::Client, job: &str) -> String {
+    c.query_one("SELECT codec_wire FROM delphi_result_families f JOIN delphi_result_batches b USING(env,batch_id) WHERE b.job_id=$1::text::uuid AND f.family=$2",&[&job,&FAMILY]).unwrap().get(0)
+}
+fn set_family(c: &mut postgres::Client, job: &str, wire: &str) {
+    let mut tx = c.transaction().unwrap();
+    tx.batch_execute("SET LOCAL session_replication_role=replica")
+        .unwrap();
+    tx.execute("UPDATE delphi_result_families f SET codec_wire=$3,content_sha=encode(sha256(convert_to($3,'UTF8')),'hex') FROM delphi_result_batches b WHERE b.env=f.env AND b.batch_id=f.batch_id AND b.job_id=$1::text::uuid AND f.family=$2",&[&job,&FAMILY,&wire]).unwrap();
+    tx.commit().unwrap();
+}
+
+/// A capture row that is there must be readable. A row keyed as the job's
+/// `capture` part whose body has no string is an error for its result, not a
+/// result stored without the row.
+#[test]
+fn a_capture_row_without_a_readable_body_is_unreadable() {
+    let db = Database::new();
+    let (job, _) = db.publish(1000);
+    let app = db.app();
+    let mut admin = db.db.connect("postgres");
+    let original = family_of(&mut admin, &job);
+    for body in [json!({}), json!({"S": null})] {
+        let wire: Vec<String> = original
+            .lines()
+            .enumerate()
+            .map(|(n, line)| match serde_json::from_str::<Value>(line) {
+                Ok(mut row) if n > 0 && row["part"]["S"] == "capture" => {
+                    row["body"] = body.clone();
+                    row.to_string()
+                }
+                _ => line.to_owned(),
+            })
+            .collect();
+        assert_ne!(wire.join("\n"), original.trim_end());
+        set_family(&mut admin, &job, &format!("{}\n", wire.join("\n")));
+        assert_eq!(ask(app.clone(), None, None).status, 500, "{body}");
+    }
+    set_family(&mut admin, &job, &original);
+    assert_eq!(ask(app.clone(), None, None).status, 200);
+    drop(app);
+}
+
 /// Generated fields in the shape of a stored blocs input, at the size of a
 /// real conversation of 569 comments and 438 people: one 384-number f32
 /// embedding per comment, 25,000 sparse votes and the people list. About 6 MB.

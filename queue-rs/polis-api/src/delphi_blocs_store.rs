@@ -31,6 +31,8 @@ pub(super) enum Read {
 /// because counting the characters of a long row costs time. Only the chosen
 /// families are parsed whole (`lines`), each row once: `OFFSET 0` keeps the
 /// planner from copying the parse into every reference to the row.
+/// A `capture` row that is there must have a body (`bound`): one without is
+/// an error for its result, never a result without the row.
 const SELECT: &str = r#"
 WITH published AS MATERIALIZED (
  SELECT p.artifact_id, j.job_id, j.job_config#>>'{derived,source,job_id}' AS source,
@@ -98,7 +100,8 @@ SELECT budget.exceeded, c.job_id,
        CASE WHEN octet_length(c.source)<=36 THEN c.source END,
        CASE WHEN octet_length(c.atom_sha)=64 THEN c.atom_sha END,
        CASE WHEN octet_length(c.sha)=64 THEN c.sha END,
-       c.ours AND c.documents=1 AND c.digests=1 AND c.captures<=1 AS bound,
+       c.ours AND c.documents=1 AND c.digests=1
+         AND (c.captures=0 OR (c.captures=1 AND c.cap IS NOT NULL)) AS bound,
        CASE WHEN NOT budget.exceeded THEN convert_to(c.doc,'UTF8') END,
        CASE WHEN NOT budget.exceeded THEN convert_to(c.capture,'UTF8') END
 FROM chosen c CROSS JOIN budget
