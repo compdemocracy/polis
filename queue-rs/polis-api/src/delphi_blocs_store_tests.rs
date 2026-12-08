@@ -5,10 +5,24 @@ use crate::delphi_topic_map::tests::{
     self as map, database_tests, migrated_database_tests::Migrated,
 };
 use polis_queue_adapter::jobs::transport::Connector;
+use polis_topic_map::blocs_storage::{
+    self as storage,
+    capture::{BlocsCapture as Capture, CaptureFreshness, CaptureMath},
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 const ENV: &str = "test";
 const REPORT: &str = "r2blocsfixture";
+const SOURCE_CREATED_AT: &str = "2026-12-01T10:00:00.000000+00:00";
+/// The stored family's forms: with the job's capture row (as published now),
+/// without it (as stored before the row existed), and with a row that does
+/// not agree with its document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    WithCapture,
+    Older,
+    Disagreeing,
+}
 struct Database {
     db: Migrated,
     reader: String,
@@ -25,7 +39,9 @@ impl Database {
                  INSERT INTO users(uid,hname) VALUES(1,'generated');
                  INSERT INTO conversations(zid,owner,topic) VALUES({zid},1,'generated blocs');
                  INSERT INTO reports(report_id,zid) VALUES('{REPORT}',{zid});
-                 INSERT INTO participants(zid,pid,uid) VALUES({zid},0,1);",
+                 INSERT INTO participants(zid,pid,uid) VALUES({zid},0,1);
+                 REVOKE EXECUTE ON FUNCTION public.pd_blocs_metadata(text,uuid),
+                   public.pd_run_record(text,uuid) FROM polis_blocs_page_reader;",
                 zid = map::ZID,
             ))
             .unwrap();
@@ -56,11 +72,17 @@ impl Database {
         Arc::new(app)
     }
     fn publish(&self, time: u64) -> (String, String) {
+        self.publish_as(time, Form::WithCapture, json!({}), positive())
+    }
+    /// `bulk`'s fields join the captured inputs, beside the four the route
+    /// reads; `doc` is the numbers document before its source is bound.
+    fn publish_as(&self, time: u64, form: Form, bulk: Value, mut doc: Value) -> (String, String) {
         // A synthetic capture and document exercise storage, not numerical discovery.
-        let atom = format!(
-            "{{\"schema\":\"polis-blocs.inputs/1\",\"inputs\":{}}}",
-            json!({"run":{"job_id":self.source},"read_at_ms":time,"freshness":{"vote_count":0,"comment_count":4},"math":{"tick":7}})
-        );
+        let mut inputs = json!({"run":{"job_id":self.source},"read_at_ms":time,"freshness":{"vote_count":0,"comment_count":4},"math":{"tick":7}});
+        if let (Some(inputs), Value::Object(bulk)) = (inputs.as_object_mut(), bulk) {
+            inputs.extend(bulk);
+        }
+        let atom = format!("{{\"schema\":\"polis-blocs.inputs/1\",\"inputs\":{inputs}}}");
         let atom_sha = format!("{:x}", Sha256::digest(atom.as_bytes()));
         let spec = json!({"schema":"polis-derived/1","operation":"blocs_numbers","version":1,"env":ENV,"key":atom_sha,"source":{"job_id":self.source,"conversation_id":map::ZID},"atom":{"schema":"polis-blocs.inputs/1","sha256":atom_sha}});
         let mut ex = self.db.connect(&self.db.writer);
@@ -81,14 +103,37 @@ impl Database {
             .get(0);
         assert_eq!(reply["outcome"], "enqueued", "{reply}");
         let job = reply["job_id"].as_str().unwrap().to_owned();
-        let mut doc = positive();
         doc["source"]["run"] = json!(self.source);
         doc["source"]["capture_ms"] = json!(time);
         doc["source"]["input_sha256"] = json!(atom_sha);
         doc["sets"][0]["selector"]["source_run"] = json!(self.source);
         let raw = serde_json::to_vec(&doc).unwrap();
         let sha = format!("{:x}", Sha256::digest(&raw));
-        let wire = polis_topic_map::blocs_storage::encode_document(&doc, map::ZID, &job).unwrap();
+        let counts = &inputs["freshness"];
+        let facts = Capture::new(
+            &atom_sha,
+            if form == Form::Disagreeing {
+                time + 1
+            } else {
+                time
+            },
+            Some(CaptureFreshness {
+                vote_count: counts["vote_count"].as_u64().unwrap(),
+                comment_count: counts["comment_count"].as_u64().unwrap(),
+            }),
+            CaptureMath {
+                env: "generated".into(),
+                tick: 7,
+            },
+            &self.source,
+            Some(SOURCE_CREATED_AT),
+        )
+        .unwrap();
+        let wire = match form {
+            Form::Older => storage::encode_document(&doc, map::ZID, &job),
+            _ => storage::encode_result(&doc, &facts, map::ZID, &job),
+        }
+        .unwrap();
         let (owner, attempt) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let claim: Value = ex
             .query_one(
@@ -184,7 +229,7 @@ fn published_captures_versions_moderation_and_optional_count_timeout() {
     assert_eq!(value["version"], first);
     assert_eq!(value["sets"].as_array().unwrap().len(), 1);
     assert_eq!(value["freshness"]["status"], "fresh");
-    assert!(value["source_created_at"].is_string());
+    assert_eq!(value["source_created_at"], SOURCE_CREATED_AT);
     let tag = map::header(&initial, "etag");
     let conditional = ask(app.clone(), None, tag);
     assert!([200, 304].contains(&conditional.status));
@@ -290,9 +335,320 @@ fn corrupt_digest_producer_binding_and_oversize_are_distinct() {
         &original.replace(&job, "00000000-0000-4000-8000-000000000099"),
     );
     assert_eq!(ask(app.clone(), None, None).status, 500);
+    // A second capture row: the family is not the job's one result.
+    let capture_line = original.lines().last().unwrap();
+    assert!(capture_line.contains(r#""part":{"S":"capture"}"#));
+    corrupt(
+        &mut admin,
+        &format!("{}\n{capture_line}\n", original.trim_end()),
+    );
+    assert_eq!(ask(app.clone(), None, None).status, 500);
     corrupt(&mut admin, &"x".repeat(2 * 1024 * 1024 + 1));
     assert_eq!(ask(app.clone(), None, None).status, 422);
     corrupt(&mut admin, &original);
     assert_eq!(ask(app.clone(), None, None).status, 200);
+    drop(app);
+}
+
+/// A capture row that does not agree with its document (here its read time)
+/// is not served as that document's facts: the answer is unreadable.
+#[test]
+fn a_capture_row_that_disagrees_with_its_document_is_unreadable() {
+    let db = Database::new();
+    db.publish_as(1000, Form::Disagreeing, json!({}), positive());
+    assert_eq!(ask(db.app(), None, None).status, 500);
+}
+
+/// A result stored before the job wrote its capture row is still served: its
+/// numbers, listed among the versions by the document's own capture time,
+/// with freshness unknown because the capture boundary is not stored, and no
+/// source creation time. Nothing is guessed and nothing is counted for it.
+#[test]
+fn a_result_stored_without_its_capture_row_is_served_with_freshness_unknown() {
+    let db = Database::new();
+    let app = db.app();
+    let (_, older) = db.publish_as(1000, Form::Older, json!({}), positive());
+    let alone = body(&ask(app.clone(), None, None));
+    assert_eq!(alone["version"], older);
+    assert_eq!(alone["source"]["capture_ms"], 1000);
+    assert_eq!(alone["freshness"]["status"], "unknown");
+    assert_eq!(
+        alone["freshness"]["reason"], "capture_boundary_unavailable",
+        "{alone}"
+    );
+    assert!(alone["freshness"].get("new_votes").is_none());
+    assert!(alone.get("source_created_at").is_none());
+
+    let (_, newer) = db.publish(2000);
+    let latest = body(&ask(app.clone(), None, None));
+    assert_eq!(latest["version"], newer);
+    assert_eq!(latest["freshness"]["status"], "fresh");
+    assert_eq!(latest["source_created_at"], SOURCE_CREATED_AT);
+    let versions: Vec<_> = latest["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["numbers_sha256"].clone(), v["read_at_ms"].clone()))
+        .collect();
+    assert_eq!(
+        versions,
+        vec![(json!(newer), json!(2000)), (json!(older), json!(1000))]
+    );
+    let asked = body(&ask(app.clone(), Some(&older), None));
+    assert_eq!(asked["version"], older);
+    assert_eq!(asked["freshness"]["reason"], "capture_boundary_unavailable");
+    assert!(asked.get("source_created_at").is_none());
+    drop(app);
+}
+
+/// Generated fields in the shape of a stored blocs input, at the size of a
+/// real conversation of 569 comments and 438 people: one 384-number f32
+/// embedding per comment, 25,000 sparse votes and the people list. About 6 MB.
+/// Vote choices are words, as the input stores them; no stored value is written.
+fn conversation_sized(seed: u64) -> Value {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let embeddings: Vec<Value> = (0..SIZED_COMMENTS)
+        .map(|id| {
+            let vector: Vec<f32> = (0..384)
+                .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.2)
+                .collect();
+            json!({"id": id, "text_sha256": format!("{:064x}", next()), "vector": vector})
+        })
+        .collect();
+    let votes: Vec<Value> = (0..25_000usize)
+        .map(|v| {
+            let choice = ["agree", "disagree", "pass"][v % 3];
+            json!({"person": v % 438, "statement": (v * 7) % SIZED_COMMENTS as usize, "choice": choice})
+        })
+        .collect();
+    json!({
+        "embeddings": embeddings,
+        "votes": votes,
+        "people": (0..438).collect::<Vec<i32>>(),
+        "freshness": {"vote_count": 0, "comment_count": SIZED_COMMENTS},
+    })
+}
+const SIZED_COMMENTS: i32 = 569;
+/// The largest numbers document the job can store, to within five drawing
+/// columns: its row in the family, escaped, is at most 1 MiB.
+fn sized_document() -> Value {
+    (0..=60)
+        .map(|step| sized_document_of(300 - step * 5))
+        .find(|doc| {
+            storage::encode_document(doc, map::ZID, "00000000-0000-4000-8000-000000000000").is_ok()
+        })
+        .unwrap()
+}
+
+/// A numbers document of the fixture's one set over every one of 569
+/// comments, and 300 drawn people with a vote cell for each of `columns`.
+/// Every count agrees with itself as the document reader requires; nothing
+/// here is computed.
+fn sized_document_of(columns: usize) -> Value {
+    let mut doc = positive();
+    let template = doc["statements"][0].clone();
+    let statements = doc["statements"].as_array_mut().unwrap();
+    for id in statements.len() as i32..SIZED_COMMENTS {
+        let mut s = template.clone();
+        s["id"] = json!(id);
+        s["text"] = json!(format!("Generated comment {id}"));
+        s["position"] = json!([f64::from(id) / 600.0, -f64::from(id) / 700.0]);
+        statements.push(s);
+    }
+    let columns: Vec<i32> = (0..columns as i32).collect();
+    let people = doc["counts"]["analysis_people"].as_u64().unwrap() as usize;
+    let template = doc["drawing"][0].clone();
+    let drawing: Vec<Value> = (0..people)
+        .map(|index| {
+            let mut p = template.clone();
+            p["index"] = json!(index);
+            p["position"] = json!([index as f64 / 300.0, -(index as f64) / 310.0]);
+            p["votes"] = json!(
+                columns
+                    .iter()
+                    .map(|c| ["agree", "disagree", "pass"][(index + *c as usize) % 3])
+                    .collect::<Vec<_>>()
+            );
+            p
+        })
+        .collect();
+    doc["drawing_statements"] = json!(columns);
+    doc["drawing"] = json!(drawing);
+    for field in [
+        "submitted_statements",
+        "visible_statements",
+        "analysis_statements",
+    ] {
+        doc["counts"][field] = json!(SIZED_COMMENTS);
+    }
+    doc["counts"]["drawn_people"] = json!(people);
+    doc
+}
+
+/// The fastest and slowest of five runs of `f`, in ms.
+fn timed(mut f: impl FnMut()) -> (f64, f64) {
+    let runs: Vec<f64> = (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            f();
+            started.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    (
+        runs.iter().copied().fold(f64::MAX, f64::min),
+        runs.iter().copied().fold(0.0, f64::max),
+    )
+}
+
+/// The most captures a conversation keeps (ten), each of a real
+/// conversation's size, read through the route's own pool and its
+/// one-second statement limit, as the page's login, with that login's
+/// EXECUTE on the two functions the route used to call revoked: the read
+/// answers from the stored capture rows. The log line gives the times.
+#[test]
+fn ten_conversation_sized_captures_answer_without_the_metadata_functions() {
+    const CAPTURES: u64 = 10;
+    let db = Database::new();
+    let mut admin = db.db.connect("postgres");
+    for tid in 4..SIZED_COMMENTS {
+        admin
+            .execute(
+                "INSERT INTO comments(zid,tid,uid,pid,txt,mod) VALUES($1,$2,1,0,$3,1)",
+                &[&map::ZID, &tid, &format!("Generated comment {tid}")],
+            )
+            .unwrap();
+    }
+    let document = sized_document();
+    let document_bytes = serde_json::to_vec(&document).unwrap().len();
+    assert!(document_bytes > 700_000, "{document_bytes}");
+    let mut published = Vec::new();
+    for i in 0..CAPTURES {
+        published.push(db.publish_as(
+            1000 + i * 1000,
+            Form::WithCapture,
+            conversation_sized(i + 1),
+            document.clone(),
+        ));
+    }
+    let (_, newest) = published.last().unwrap().clone();
+    let inputs: (i64, i64) = {
+        let row = admin
+            .query_one(
+                "SELECT min(octet_length(i.body))::bigint, count(*) FROM delphi_jobs j
+                 JOIN math_job_inputs i ON i.env=j.env AND i.zid=j.zid AND i.digest=j.config_effective#>>'{derived,atom,sha256}'
+                 WHERE j.config_effective#>>'{derived,operation}'='blocs_numbers'",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert!(
+        inputs.0 > 3_500_000 && inputs.1 == CAPTURES as i64,
+        "{inputs:?}"
+    );
+
+    // The page's login may call neither function.
+    let mut reader = db.db.connect(&db.reader);
+    for call in [
+        "SELECT public.pd_blocs_metadata($1,$2::text::uuid)",
+        "SELECT public.pd_run_record($1,$2::text::uuid)",
+    ] {
+        let err = reader.query(call, &[&ENV, &db.source]).unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{call}: {err}"
+        );
+    }
+
+    let app = db.app();
+    let started = std::time::Instant::now();
+    let out = ask(app.clone(), None, None);
+    let first = started.elapsed().as_secs_f64() * 1000.0;
+    let value = body(&out);
+    assert_eq!(value["version"], newest);
+    assert_eq!(value["versions"].as_array().unwrap().len(), MAX_DOCUMENTS);
+    assert_eq!(value["source"]["capture_ms"], 1000 + 1000 * (CAPTURES - 1));
+    assert_eq!(
+        value["freshness"]["status"], "fresh",
+        "{}",
+        value["freshness"]
+    );
+    assert_eq!(value["source_created_at"], SOURCE_CREATED_AT);
+
+    // What one request is made of, each on the page's login with the
+    // route's statement limit: the stored text alone; the route's whole
+    // statement; the statement and the checks of what it returned.
+    reader
+        .batch_execute("SET statement_timeout = '1000ms'")
+        .unwrap();
+    let text_only = timed(|| {
+        reader
+            .query_one(
+                "SELECT sum(octet_length(public.pd_result_artifact_wire($1,p.artifact_id,$2)->>'wire'))::bigint
+                 FROM public.delphi_result_publications p WHERE p.env=$1 AND p.zid=$3",
+                &[&ENV, &FAMILY, &map::ZID],
+            )
+            .unwrap();
+    });
+    let latest: Option<&str> = None;
+    let (documents, bytes) = (MAX_DOCUMENTS as i64, MAX_STORED_BYTES as i64);
+    let statement = timed(|| {
+        let params: [&(dyn postgres::types::ToSql + Sync); 7] = [
+            &ENV,
+            &map::ZID,
+            &FAMILY,
+            &MAX_FAMILY_BYTES,
+            &latest,
+            &documents,
+            &bytes,
+        ];
+        assert_eq!(reader.query(SELECT, &params).unwrap().len(), MAX_DOCUMENTS);
+    });
+    let through_lines = format!(
+        "{}) SELECT count(*) FROM lines WHERE doc IS NOT NULL",
+        &SELECT[..SELECT.find("), parts AS MATERIALIZED").unwrap()]
+    );
+    let parsed = timed(|| {
+        let n: i64 = reader
+            .query_one(
+                &through_lines,
+                &[&ENV, &map::ZID, &FAMILY, &MAX_FAMILY_BYTES],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(n, CAPTURES as i64);
+    });
+    let store = timed(|| {
+        assert!(matches!(
+            read(&mut reader, ENV, map::ZID, None).unwrap(),
+            Read::Stored(_)
+        ));
+    });
+    let request = timed(|| assert_eq!(ask(app.clone(), None, None).status, 200));
+    eprintln!(
+        "blocs read of {CAPTURES} captures (inputs of {}+ bytes, documents of {document_bytes} bytes): \
+         first request HTTP {} in {first:.1} ms; fastest/slowest of five: request {:.1}/{:.1} ms, \
+         store read with checks {:.1}/{:.1} ms, statement {:.1}/{:.1} ms, \
+         every line parsed and nothing sent {:.1}/{:.1} ms, stored text alone {:.1}/{:.1} ms",
+        inputs.0,
+        out.status,
+        request.0,
+        request.1,
+        store.0,
+        store.1,
+        statement.0,
+        statement.1,
+        parsed.0,
+        parsed.1,
+        text_only.0,
+        text_only.1,
+    );
     drop(app);
 }
