@@ -20,12 +20,15 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA: &str = "polis-blocs.metadata/1";
 /// The family part the job writes these facts under.
 pub const PART: &str = "capture";
-/// The most bytes the encoded value may have.
-pub const MAX_BYTES: usize = 4096;
-/// Bounds on the string fields, in bytes. The worst-case encoding of a value
-/// at these bounds stays under [`MAX_BYTES`] even with every character
+/// The most bytes the encoded value may have. The worst-case encoding of a
+/// value at the bounds below stays under it even with every character
 /// escaped (`blocs_capture_largest_value_fits` in the tests).
-pub const MAX_ENV_BYTES: usize = 256;
+pub const MAX_BYTES: usize = 8192;
+/// The math environment's bound, in characters: `math_main.math_env` is
+/// `VARCHAR(999)`, so every environment the system admits fits, and no job
+/// computes only to be refused here.
+pub const MAX_ENV_CHARS: usize = 999;
+/// Bounds on the other string fields, in bytes.
 pub const MAX_JOB_ID_BYTES: usize = 64;
 pub const MAX_CREATED_AT_BYTES: usize = 48;
 
@@ -138,7 +141,7 @@ impl BlocsCapture {
         {
             return Err(Invalid::Sha256);
         }
-        if self.math.env.is_empty() || self.math.env.len() > MAX_ENV_BYTES {
+        if self.math.env.is_empty() || self.math.env.chars().count() > MAX_ENV_CHARS {
             return Err(Invalid::Env);
         }
         if self.source_job_id.is_empty() || self.source_job_id.len() > MAX_JOB_ID_BYTES {
@@ -252,7 +255,7 @@ mod blocs_capture_tests {
                 comment_count: u64::MAX,
             }),
             CaptureMath {
-                env: ctl(MAX_ENV_BYTES),
+                env: ctl(MAX_ENV_CHARS),
                 tick: u64::MAX,
             },
             &ctl(MAX_JOB_ID_BYTES),
@@ -262,6 +265,35 @@ mod blocs_capture_tests {
         let text = value.encode().unwrap();
         assert!(text.len() <= MAX_BYTES, "{}", text.len());
         assert_eq!(BlocsCapture::decode(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn blocs_capture_holds_any_environment_the_column_holds() {
+        // `math_main.math_env` holds 999 characters, of any width: four
+        // bytes each, or one byte that JSON writes as six.
+        for env in [
+            "\u{1D11E}".repeat(MAX_ENV_CHARS),
+            "\u{1}".repeat(MAX_ENV_CHARS),
+            "e".repeat(MAX_ENV_CHARS),
+        ] {
+            let mut value = example();
+            value.math.env = env.clone();
+            let text = value.encode().unwrap();
+            assert!(text.len() <= MAX_BYTES, "{}", text.len());
+            assert_eq!(BlocsCapture::decode(&text).unwrap().math.env, env);
+        }
+        // One character more is refused, however narrow.
+        for env in [
+            "\u{1D11E}".repeat(MAX_ENV_CHARS + 1),
+            "\u{1}".repeat(MAX_ENV_CHARS + 1),
+            "e".repeat(MAX_ENV_CHARS + 1),
+        ] {
+            let mut value = example();
+            value.math.env = env;
+            assert_eq!(value.encode(), Err(Invalid::Env));
+            let text = serde_json::to_string(&value).unwrap();
+            assert_eq!(BlocsCapture::decode(&text), Err(Invalid::Env));
+        }
     }
 
     #[test]
@@ -317,7 +349,7 @@ mod blocs_capture_tests {
             (
                 BlocsCapture {
                     math: CaptureMath {
-                        env: "e".repeat(MAX_ENV_BYTES + 1),
+                        env: "e".repeat(MAX_ENV_CHARS + 1),
                         tick: 1,
                     },
                     ..base.clone()

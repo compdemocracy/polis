@@ -59,7 +59,7 @@ WITH published AS MATERIALIZED (
        FROM published p OFFSET 0) w
  WHERE w.family IS NOT NULL
 ), keys AS MATERIALIZED (
- SELECT b.slot, b.job_id, x.sha, CASE WHEN octet_length(x.cap)<=4096 THEN x.cap END AS capture
+ SELECT b.slot, b.job_id, x.sha, CASE WHEN octet_length(x.cap)<=8192 THEN x.cap END AS capture
  FROM bounded b
  LEFT JOIN LATERAL (
    SELECT max(r->'body'->>'S') FILTER (WHERE r->'part'->>'S'='sha256') AS sha,
@@ -103,8 +103,8 @@ WITH published AS MATERIALIZED (
          WITH ORDINALITY AS lines(line,n) WHERE n>1 AND line<>'' OFFSET 0) rows
  ) x ON true
 ), chosen AS MATERIALIZED (
- SELECT l.*, l.too_large OR coalesce(octet_length(l.cap)>4096,false) AS oversized,
-        CASE WHEN octet_length(l.cap)<=4096 THEN l.cap END AS capture
+ SELECT l.*, l.too_large OR coalesce(octet_length(l.cap)>8192,false) AS oversized,
+        CASE WHEN octet_length(l.cap)<=8192 THEN l.cap END AS capture
  FROM lines l
 ), budget AS MATERIALIZED (
  SELECT coalesce(bool_or(oversized),false)

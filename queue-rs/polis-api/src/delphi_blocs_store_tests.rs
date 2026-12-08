@@ -165,7 +165,7 @@ impl Database {
                     + u64::from(form == Form::CountDisagreeing),
             }),
             CaptureMath {
-                env: "generated".into(),
+                env: inputs["math"]["env"].as_str().unwrap_or("generated").into(),
                 tick: 7,
             },
             &self.source,
@@ -382,6 +382,51 @@ fn corrupt_digest_producer_binding_and_oversize_are_distinct() {
     corrupt(&mut admin, &original);
     assert_eq!(ask(app.clone(), None, None).status, 200);
     drop(app);
+}
+
+/// Every math environment `math_main.math_env` (`VARCHAR(999)`) can hold is
+/// written, published and read back: 999 characters of four bytes each, and
+/// 999 that JSON escapes as six bytes each, the largest capture row there is.
+#[test]
+fn an_environment_of_any_length_the_column_holds_is_published_and_read_back() {
+    let db = Database::new();
+    let app = db.app();
+    let mut published = Vec::new();
+    for (i, env) in [
+        "\u{1D11E}".repeat(storage::capture::MAX_ENV_CHARS),
+        "\u{1}".repeat(storage::capture::MAX_ENV_CHARS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let time = 1000 * (i as u64 + 1);
+        let bulk = json!({"math": {"tick": 7, "env": env}});
+        let (_, sha) = db.publish_as(time, Form::WithCapture, bulk, positive());
+        published.push((sha, time));
+    }
+    for (sha, time) in &published {
+        let value = body(&ask(app.clone(), Some(sha), None));
+        assert_eq!(&value["version"], sha);
+        assert_eq!(value["source"]["capture_ms"], *time);
+        assert_eq!(value["freshness"]["status"], "fresh", "{value}");
+        assert_eq!(value["source_created_at"], SOURCE_CREATED_AT);
+    }
+    let latest = body(&ask(app.clone(), None, None));
+    assert_eq!(latest["version"], published[1].0);
+    assert_eq!(latest["versions"].as_array().unwrap().len(), 2);
+    drop(app);
+}
+
+/// The statement's capture-row limit is the contract's.
+#[test]
+fn the_statement_limits_the_capture_row_as_the_contract_does() {
+    let max = storage::capture::MAX_BYTES;
+    for limit in ["x.cap)<=", "l.cap)>", "l.cap)<="] {
+        let at = format!("octet_length({limit}{max}");
+        assert_eq!(SELECT.matches(&at).count(), 1, "{at}");
+    }
+    assert_eq!(SELECT.matches("octet_length(x.cap)").count(), 1);
+    assert_eq!(SELECT.matches("octet_length(l.cap)").count(), 2);
 }
 
 /// A capture row that does not agree with its document (here its read time)
