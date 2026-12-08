@@ -244,8 +244,13 @@ reaches the job, its chain or the loop. What each chain did before the update
 (its seed, the updates since, the ones passed over, its last five updates'
 facts) is carried in each PCA and k-means result's `facts` under `chain_past`,
 written by the finish from the job's previous result, so the comparison reads
-it from the two rows it reads anyway and from no older row; a result stored
-before that is read from the chain's rows, as before. `verdict` is one of:
+it from the two rows it reads anyway and from no older row. For a result stored
+before that, the history is rebuilt from the chain's rows: walked down from the
+result through the result each run record names as the one it continued from,
+to the chain's first result or to a result that carries a whole history, so
+that an update the chain passed over is told from a result removed from the
+middle (which leaves the history incomplete, never shorter). `verdict` is one
+of:
 
 - `agrees`: the chosen k, the groups and base clusters (as sets of
   participants), the in-conversation set, the row and column orders, and the
@@ -266,13 +271,16 @@ before that is read from the chain's rows, as before. `verdict` is one of:
 - `differs`: a difference no reason explains; `unexplained` names the fields;
 - `not_compared`: `reason` says why.
 
-When a result's carried history could not be built whole (a read failed, or
-the chain's older rows are gone), the result is still stored, the worker logs
-one line saying so, and the comparison reads that chain as inside its window:
-`window_reasons` includes `history_incomplete`, the update is not judged, and
-`updates_since_seed` and `skipped_since_seed` are null. After a failed read
-the chain's next result counts its rows again; a cut history stays incomplete
-until the chain is seeded again.
+When a result's carried history could not be built whole (a read failed, a
+result the chain continued from is gone, or a stored history does not parse),
+the result is still stored, the worker logs one line saying so once the result
+is stored and the mark is new, and the comparison reads that chain as inside
+its window: `window_reasons` includes `history_incomplete`, the update is not
+judged, and `updates_since_seed` and `skipped_since_seed` are null. After a
+failed read the chain's next result rebuilds it from the rows again; a cut or
+unreadable history stays incomplete until the chain is seeded again. Building
+the history never fails the job: a connection lost while reading it is checked
+and replaced before the finish writes the result.
 
 **What `agrees` does not say.** The line covers 15 fields, not Python's whole
 document. The comment priorities, the group votes, the group-aware consensus,

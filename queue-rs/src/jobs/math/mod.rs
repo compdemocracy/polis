@@ -446,6 +446,16 @@ impl Worker {
         Ok(&mut self.db)
     }
 
+    /// The worker's own connection after an optional read on it that did not
+    /// fail: replaced only if it has closed, with no round trip. After a read
+    /// that failed, [`Self::db`] checks it by a round trip instead.
+    fn db_unless_closed(&mut self) -> Result<&mut postgres::Client> {
+        if self.db.is_closed() {
+            self.db = connect_math(&self.connector)?;
+        }
+        Ok(&mut self.db)
+    }
+
     /// One claim over the priority lanes with the seven-argument `pq_claim`
     /// (class `math_compute`, the configured kinds). An uncertain claim is
     /// never reissued: its exact token is renewed, and if that fails it is
@@ -685,9 +695,38 @@ impl Worker {
             self.transition(lease, "running", "fenced", Some("lease_lost".into()));
             return Ok(Outcome::Fenced);
         }
+        // A mark newly carried by this result's history for the comparison.
+        let became;
         let outcome = match ran {
             Ok(out) => {
-                let finished = store::finish(self.db()?, lease, &ctx, &out);
+                // The comparison's history first, on its own reads; a read
+                // that failed there may have cost the session, so the write
+                // takes the connection only after it has been checked again
+                // (and replaced if it is gone). Building the history never
+                // fails the job.
+                let carried = if store::carries(ctx.kind) {
+                    store::carried_facts(self.db().ok(), &ctx, out.facts)
+                } else {
+                    store::CarriedFacts {
+                        facts: out.facts,
+                        new_mark: None,
+                        read_failed: false,
+                    }
+                };
+                became = carried.new_mark;
+                let out = Output {
+                    facts: carried.facts,
+                    ..out
+                };
+                // A kind that carries no history, or a read that failed: the
+                // round trip of before; after reads that succeeded on a
+                // connection checked just before them, none is added.
+                let db = if carried.read_failed || !store::carries(ctx.kind) {
+                    self.db()?
+                } else {
+                    self.db_unless_closed()?
+                };
+                let finished = store::finish(db, lease, &ctx, &out);
                 heartbeat.stop();
                 match finished {
                     Ok(Finish::Succeeded { .. }) => self.succeeded(lease),
@@ -732,6 +771,18 @@ impl Worker {
         };
         drop(write_phase);
         let _phase = phase::enter(phase::Phase::Idle);
+        if outcome == Outcome::Succeeded
+            && let Some(why) = became
+        {
+            // Said once the result is known to be stored, and only where the
+            // mark is new.
+            line(&format!(
+                "job {} {} result stored with its history for the comparison incomplete: {}",
+                lease.job_id,
+                ctx.kind.name(),
+                why.name()
+            ));
+        }
         if outcome == Outcome::Succeeded {
             if due::KINDS.contains(&ctx.kind) {
                 line(&format!(

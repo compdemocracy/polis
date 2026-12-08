@@ -29,7 +29,10 @@ use polis_queue_adapter::{
         math::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
             due::{self, MathSettings},
-            observe::{self, MAX_LINE_BYTES, WINDOW, carried::Carried},
+            observe::{
+                self, MAX_LINE_BYTES, WINDOW,
+                carried::{Carried, Incomplete, Stored},
+            },
             steps::MathStep,
             store::{self, JobContext, Output},
         },
@@ -402,9 +405,13 @@ impl Replay {
             let r = store::result(&mut self.db.su, ENV, row.get(0))
                 .unwrap()
                 .unwrap();
-            let Some(carried) = Carried::of_facts(&r.facts) else {
-                without += 1;
-                continue;
+            let carried = match Stored::of(&r.facts) {
+                Stored::Present(c) => c,
+                Stored::Absent => {
+                    without += 1;
+                    continue;
+                }
+                Stored::Unreadable => panic!("unreadable: {}", r.facts),
             };
             if carried.incomplete.is_some() {
                 assert!(self.cut, "incomplete with nothing cut: {}", r.facts);
@@ -418,7 +425,6 @@ impl Replay {
                 &r.chain_key,
                 r.root_job_id,
                 r.order_key,
-                false,
             )
             .unwrap();
             assert_eq!(
@@ -461,8 +467,109 @@ impl Replay {
         drop(lines);
         if !self.cut {
             self.carried_equals_counted();
+            self.selection_holds(&line);
         }
         line
+    }
+
+    /// Test 0, on what the worker's line was made from: for the
+    /// representativeness job of `line`, the two histories the comparison
+    /// selected (`observe::read`, the read the worker's line comes from) are
+    /// the parent reader's (`observe::counted`) for the PCA and k-means
+    /// results that job is bound to, found here from its admission manifest
+    /// and its k-means result's run record, each compared on its own; both
+    /// results carry a history; and the same job observed again with those two
+    /// results' histories taken out (as a release before them stored them)
+    /// selects the same two and gives the same line, ids included, but for
+    /// its times.
+    fn selection_holds(&mut self, line: &Value) {
+        let tick = line["math_tick"].as_i64().unwrap();
+        let ctx = repness_ctx(
+            &mut self.db,
+            line["job_id"].as_str().unwrap().parse().unwrap(),
+        );
+        assert_eq!(ctx.order_key, tick);
+        if let Err(e) = observe::read(&mut self.db.login(), &ctx, &mut None) {
+            // Nothing was selected: the read stops where the line says.
+            assert_eq!(line["reason"], e.name(), "{line}");
+            return;
+        }
+        let bound = bound_results(&mut self.db, &ctx);
+        let mut login = self.db.login();
+        let parent: Vec<observe::ChainPast> = bound
+            .iter()
+            .map(|r| {
+                observe::counted(&mut login, ENV, ZID, &r.chain_key, r.root_job_id, tick)
+                    .unwrap()
+                    .past
+            })
+            .collect();
+        let selected = |login: &mut Client| {
+            let material = observe::read(login, &ctx, &mut None)
+                .unwrap_or_else(|e| panic!("tick {tick}: {e:?}"));
+            for ((row, past), (want_row, want)) in
+                material.chains().into_iter().zip(bound.iter().zip(&parent))
+            {
+                assert_eq!(row.job_id, want_row.job_id, "tick {tick}: the bound result");
+                assert_eq!(past, want, "tick {tick}: {}", row.facts);
+            }
+        };
+        selected(&mut login);
+        for r in &bound {
+            assert!(
+                matches!(Stored::of(&r.facts), Stored::Present(_)),
+                "tick {tick}: {}",
+                r.facts
+            );
+        }
+        let ids: Vec<Uuid> = bound.iter().map(|r| r.job_id).collect();
+        self.db
+            .su
+            .batch_execute("SET session_replication_role=replica")
+            .unwrap();
+        let stripped = self
+            .db
+            .su
+            .execute(
+                "UPDATE math_job_results SET facts = facts - 'chain_past'
+                 WHERE env=$1 AND job_id = ANY($2)",
+                &[&ENV, &ids],
+            )
+            .unwrap();
+        assert_eq!(stripped, 2);
+        selected(&mut login);
+        let again: Value =
+            serde_json::from_str(&observe::observation(Some(&mut login), &ctx)).unwrap();
+        for r in &bound {
+            self.db
+                .su
+                .execute(
+                    "UPDATE math_job_results SET facts=$3 WHERE env=$1 AND job_id=$2",
+                    &[&ENV, &r.job_id, &r.facts],
+                )
+                .unwrap();
+        }
+        self.db
+            .su
+            .batch_execute("SET session_replication_role=origin")
+            .unwrap();
+        for r in &bound {
+            assert_eq!(
+                store::result(&mut self.db.su, ENV, r.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .facts,
+                r.facts
+            );
+        }
+        let without_times = |line: &Value| {
+            let mut line = line.clone();
+            line.as_object_mut()
+                .unwrap()
+                .retain(|k, _| !k.ends_with("_ms"));
+            line
+        };
+        assert_eq!(without_times(&again), without_times(line), "tick {tick}");
     }
 
     /// Updates `from` to `to` with Python's documents as recorded.
@@ -1161,6 +1268,52 @@ fn the_comparison_writes_nothing() {
     assert!(!db.is_closed());
 }
 
+/// The context of a finished representativeness job, as the worker had it
+/// (what the comparison reads of it: its ids, tick and admission manifest).
+fn repness_ctx(db: &mut Db, job: Uuid) -> JobContext {
+    let repness = store::result(&mut db.su, ENV, job).unwrap().unwrap();
+    JobContext {
+        env: ENV.into(),
+        job_id: repness.job_id,
+        zid: ZID,
+        kind: MathKind::Repness,
+        root_job_id: repness.root_job_id,
+        chain_key: repness.chain_key.clone(),
+        source_id: String::new(),
+        order_key: repness.order_key,
+        previous_job_id: None,
+        manifest: manifest(db, &repness),
+    }
+}
+
+/// The PCA and k-means results a representativeness job is bound to, found
+/// without the comparison's code: the k-means its manifest names upstream,
+/// and the PCA that k-means result's run record names as folded in.
+fn bound_results(db: &mut Db, ctx: &JobContext) -> [store::ResultRow; 2] {
+    let manifest: Value = serde_json::from_slice(&ctx.manifest).unwrap();
+    let id = |v: &Value| -> Uuid { v["job_id"].as_str().unwrap().parse().unwrap() };
+    let kmeans = store::result(&mut db.su, ENV, id(&manifest["upstream"]))
+        .unwrap()
+        .unwrap();
+    let record = store::input(
+        &mut db.su,
+        ENV,
+        ZID,
+        kmeans.input_digest.as_deref().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    let pca = store::result(&mut db.su, ENV, id(&record["folded_in"]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (pca.order_key, kmeans.order_key),
+        (ctx.order_key, ctx.order_key)
+    );
+    [pca, kmeans]
+}
+
 /// The admission manifest of a finished job, through its run record.
 fn manifest(db: &mut Db, result: &store::ResultRow) -> Vec<u8> {
     let record = store::input(
@@ -1269,6 +1422,11 @@ fn carried_chain_past_equals_the_counted_one_with_pca_ahead_of_representativenes
         .collect();
     assert_eq!(lines[0]["math_tick"], 3, "{lines:?}");
     lines.iter().for_each(unequal_is_expected);
+    // Update 3's line read update 3's PCA result and its history, not the
+    // younger ones of updates 4 and 5 under the same key.
+    for line in &lines {
+        r.selection_holds(line);
+    }
     let (whole, incomplete, without) = r.carried_equals_counted();
     assert_eq!((incomplete, without), (0, 0));
     assert!(whole >= 9, "{whole}");
@@ -1294,10 +1452,10 @@ fn a_history_stored_before_it_was_carried_is_counted_once_and_the_lines_are_the_
     same_lines(&lines, &expected);
 }
 
-/// The chains' first results are gone and the newest result carries no
-/// history (a release that does not carry it ran after a removal): the next
-/// results are stored with the history incomplete, never counted from the cut
-/// rows; their lines are inside the window with the counts since the seed
+/// The chains' first results are gone and no result carries a history (a
+/// release that does not carry it stored them and ran after a removal), so
+/// nothing whole is left to rebuild from: the next results are stored with the
+/// history incomplete, never counted from the cut rows; their lines are inside the window with the counts since the seed
 /// null, and the verdicts are the ones the whole history gives. The chains'
 /// next seed (Python's restart before update 6) starts whole, and from it on
 /// every line is the same as with nothing cut.
@@ -1307,7 +1465,7 @@ fn a_history_cut_at_its_root_is_stored_incomplete_and_read_in_the_window_until_t
     let mut r = Replay::new(RESTART);
     let mut lines = r.run(1, 3);
     r.cut = true;
-    assert_eq!(strip_carried(&mut r.db, "order_key=3"), 2);
+    assert_eq!(strip_carried(&mut r.db, "true"), 6);
     r.db.su
         .batch_execute("SET session_replication_role=replica")
         .unwrap();
@@ -1343,10 +1501,12 @@ fn a_history_cut_at_its_root_is_stored_incomplete_and_read_in_the_window_until_t
     }
     for kind in [MathKind::Pca, MathKind::Kmeans] {
         for tick in 4..=5 {
-            let c = Carried::of_facts(&r.db.result(kind, tick).facts).unwrap();
+            let c = Stored::of(&r.db.result(kind, tick).facts)
+                .present()
+                .unwrap();
             assert_eq!(
                 c.incomplete,
-                Some(observe::carried::Incomplete::HistoryCut),
+                Some(Incomplete::HistoryCut),
                 "{kind:?} {tick}"
             );
         }
@@ -1355,4 +1515,482 @@ fn a_history_cut_at_its_root_is_stored_incomplete_and_read_in_the_window_until_t
     assert_eq!(r.carried_equals_counted_from(6), (10, 0, 0));
     same_lines(&lines[..3], &expected[..3]);
     same_lines(&lines[5..], &expected[5..]);
+}
+
+/// A finished job's result and its records removed the existing way, with the
+/// worker's own grants: the result, then `math_job_delete`, which splices the
+/// admission after it to the one before.
+fn remove(login: &mut Client, job: Uuid) {
+    let mut tx = login.transaction().unwrap();
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM math_job_results WHERE env=$1 AND job_id=$2",
+            &[&ENV, &job]
+        )
+        .unwrap(),
+        1
+    );
+    let removed: String = tx
+        .query_one("SELECT math_job_delete($1,$2)", &[&ENV, &job])
+        .unwrap()
+        .get(0);
+    assert_eq!(removed, "deleted");
+    tx.commit().unwrap();
+}
+
+/// Update 2's results, every kind, removed from the middle of their chains.
+fn remove_update_2(r: &mut Replay) {
+    let mut login = r.db.login();
+    for kind in [MathKind::Repness, MathKind::Kmeans, MathKind::Pca] {
+        let job = r.db.result(kind, 2).job_id;
+        remove(&mut login, job);
+    }
+    // The admission after each removed job names the one before it.
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let (first, third) = (r.db.result(kind, 1).job_id, r.db.result(kind, 3).job_id);
+        let previous: Uuid =
+            r.db.su
+                .query_one(
+                    "SELECT previous_job_id FROM math_job_admissions WHERE env=$1 AND job_id=$2",
+                    &[&ENV, &third],
+                )
+                .unwrap()
+                .get(0);
+        assert_eq!(previous, first, "{kind:?}");
+    }
+}
+
+fn the_line(r: &Replay, tick: i64) -> Value {
+    r.lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|l| l["math_tick"] == tick)
+        .unwrap()
+}
+
+/// A result removed from the middle of a chain, under a newest result stored
+/// without a carried history (a release before them ran after the removal).
+/// Counting the rows takes the gap for an update passed over; the run records
+/// name the removed result, so the history is incomplete instead: the update
+/// read again, and the next update stored and read, are inside the window with
+/// the counts since the seed null, never counted over the gap.
+#[test]
+fn a_result_removed_from_the_middle_is_a_gap_and_never_an_update_passed_over() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 3);
+    let mut login = r.db.login();
+    let line_3 = the_line(&r, 3);
+    // Before the removal: two updates since the seed, none passed over.
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let row = r.db.result(kind, 3);
+        let past = observe::counted(&mut login, ENV, ZID, &row.chain_key, row.root_job_id, 3)
+            .unwrap()
+            .past;
+        assert_eq!((past.updates_since_seed, past.skipped_since_seed), (2, 0));
+    }
+    assert_eq!(
+        (&line_3["updates_since_seed"], &line_3["skipped_since_seed"]),
+        (&json!(2), &json!(0))
+    );
+    r.cut = true;
+    assert_eq!(strip_carried(&mut r.db, "order_key=3"), 2);
+    remove_update_2(&mut r);
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let row = r.db.result(kind, 3);
+        // Counting the rows: one update since the seed and one passed over.
+        let counted = observe::counted(&mut login, ENV, ZID, &row.chain_key, row.root_job_id, 3)
+            .unwrap()
+            .past;
+        assert_eq!(
+            (counted.updates_since_seed, counted.skipped_since_seed),
+            (1, 1)
+        );
+        // Rebuilding: the result update 3 continued from is not there.
+        assert_eq!(
+            observe::reconstructed(
+                &mut login,
+                ENV,
+                ZID,
+                &row.chain_key,
+                row.root_job_id,
+                row.job_id,
+                3
+            ),
+            Err(observe::NotCompared::ResultMismatch)
+        );
+    }
+    // Update 3 read again: inside the window, not counted.
+    let repness = r.db.result(MathKind::Repness, 3).job_id;
+    let ctx = repness_ctx(&mut r.db, repness);
+    let again: Value = serde_json::from_str(&observe::observation(Some(&mut login), &ctx)).unwrap();
+    let incomplete = |line: &Value| {
+        assert!(
+            names(line, "window_reasons").contains(&"history_incomplete".to_owned()),
+            "{line}"
+        );
+        assert!(line["updates_since_seed"].is_null(), "{line}");
+        assert!(line["skipped_since_seed"].is_null(), "{line}");
+        assert!(
+            !names(line, "window_reasons").contains(&"skipped_since_seed".to_owned()),
+            "{line}"
+        );
+        assert_eq!(line["judged"], 0, "{line}");
+    };
+    incomplete(&again);
+    for key in ["differing", "skipped_updates", "verdict"] {
+        assert_eq!(again[key], line_3[key], "{key}: {again} {line_3}");
+    }
+    // The next update: stored with its history cut, read inside the window.
+    let line_4 = r.update(4, |_| {});
+    incomplete(&line_4);
+    unequal_is_expected(&line_4);
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let c = Stored::of(&r.db.result(kind, 4).facts).present().unwrap();
+        assert_eq!(c.incomplete, Some(Incomplete::HistoryCut), "{kind:?}");
+        assert_eq!(c.root_tick, None);
+    }
+}
+
+/// The same removal under results that carry their history (as newest-only
+/// retention will leave them): the next updates' histories are carried on from
+/// the newest result, equal to those of the run with nothing removed, and so
+/// are their lines.
+#[test]
+fn a_result_removed_from_under_carried_histories_changes_no_history_and_no_line() {
+    let mut whole = Replay::new(KSWITCH);
+    let want = whole.run(1, 5);
+    let mut r = Replay::new(KSWITCH);
+    let mut lines = r.run(1, 3);
+    remove_update_2(&mut r);
+    // The rows are cut, so counting them is no reference here.
+    r.cut = true;
+    lines.extend(r.run(4, 5));
+    same_lines(&lines, &want);
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        for tick in 4..=5 {
+            let got = Stored::of(&r.db.result(kind, tick).facts);
+            assert_eq!(
+                got,
+                Stored::of(&whole.db.result(kind, tick).facts),
+                "{kind:?} {tick}"
+            );
+            assert!(matches!(&got, Stored::Present(c) if c.incomplete.is_none()));
+        }
+    }
+}
+
+/// An update the chains passed over is no gap: the result after it names the
+/// one before it. Every result, stored without a carried history around the
+/// update passed over, is rebuilt from the rows to exactly the history it
+/// carried before that was taken out, and the next update carries on from
+/// them with the line of a run that carried throughout.
+#[test]
+fn an_update_passed_over_under_results_without_a_carried_history_is_rebuilt_whole() {
+    let skipping = |r: &mut Replay, to: usize| {
+        let mut lines = r.run(1, 2);
+        r.python_writes(3, |_| {});
+        lines.push(r.update(4, |_| {}));
+        lines.extend(r.run(5, to));
+        lines
+    };
+    let want = skipping(&mut Replay::new(KSWITCH), 7);
+    let mut r = Replay::new(KSWITCH);
+    let mut lines = skipping(&mut r, 6);
+    assert_eq!(lines[2]["skipped_since_seed"], 1);
+    let rows: Vec<store::ResultRow> =
+        r.db.su
+            .query(
+                "SELECT r.job_id FROM math_job_results r JOIN math_job_chains c
+             ON c.env=r.env AND c.root_job_id=r.root_job_id
+             WHERE r.env=$1 AND c.kind IN ('math_pca','math_kmeans') ORDER BY r.order_key",
+                &[&ENV],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| {
+                store::result(&mut r.db.su, ENV, row.get(0))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+    let kept: Vec<(store::ResultRow, Carried)> = rows
+        .into_iter()
+        .map(|row| {
+            let c = Stored::of(&row.facts).present().unwrap();
+            assert_eq!(c.incomplete, None);
+            (row, c)
+        })
+        .collect();
+    assert_eq!(kept.len(), 10);
+    assert_eq!(strip_carried(&mut r.db, "true"), 10);
+    let mut login = r.db.login();
+    for (row, carried) in &kept {
+        let rebuilt = observe::reconstructed(
+            &mut login,
+            ENV,
+            ZID,
+            &row.chain_key,
+            row.root_job_id,
+            row.job_id,
+            row.order_key,
+        );
+        assert_eq!(rebuilt.as_ref(), Ok(carried), "tick {}", row.order_key);
+    }
+    lines.push(r.update(7, |_| {}));
+    same_lines(&lines, &want);
+}
+
+/// A representativeness job whose PCA result belongs to a chain replaced
+/// since: update 5's PCA and k-means run and its representativeness waits;
+/// Python restarts and writes update 6, and a worker of the PCA alone seeds a
+/// new PCA chain there. Update 5's line reads update 5's PCA result, of the
+/// chain no longer active, and the history it carries: the parent reader's
+/// for that chain (test 0).
+#[test]
+fn a_representativeness_job_reading_a_pca_result_of_a_replaced_chain_selects_that_chains_history() {
+    let mut r = Replay::new(RESTART);
+    r.run(1, 4);
+    let s = settings(&[ZID]);
+    r.python_writes(5, |_| {});
+    for _ in 0..2 {
+        r.w.admit(&s).unwrap();
+        assert!(matches!(
+            r.w.pass().unwrap(),
+            Pass::Ran {
+                outcome: Outcome::Succeeded,
+                ..
+            }
+        ));
+    }
+    r.w.admit(&s).unwrap();
+    let old_pca = r.db.result(MathKind::Pca, 5).root_job_id;
+    r.python_writes(6, |_| {});
+    let mut pca = r.db.worker_with("math_pca", Steps::built());
+    pca.admit(&s).unwrap();
+    assert!(matches!(
+        pca.pass().unwrap(),
+        Pass::Ran {
+            outcome: Outcome::Succeeded,
+            ..
+        }
+    ));
+    assert_ne!(r.db.result(MathKind::Pca, 6).root_job_id, old_pca);
+    let active: i64 = r.db.count(&format!(
+        "SELECT count(*) FROM math_job_chains WHERE root_job_id='{old_pca}' AND state='active'"
+    ));
+    assert_eq!(active, 0, "the PCA chain of update 5 was replaced");
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &s);
+    let lines: Vec<Value> = r.lines.lock().unwrap()[before..]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["math_tick"], 5, "{lines:?}");
+    assert_eq!(lines[0]["chain"], json!(old_pca.to_string()));
+    for line in &lines {
+        r.selection_holds(line);
+    }
+    r.carried_equals_counted();
+    unequal_is_expected(&r.update(7, |_| {}));
+}
+
+/// The k-means step, its first result after a restart given an
+/// in-conversation set at or under the greedy floor (as in a conversation of
+/// fifteen people or fewer): what the finish stores and the comparison reads
+/// of such a root, through the database.
+struct SmallAtRestart {
+    inner: MathStep,
+    at: i64,
+}
+
+impl Step for SmallAtRestart {
+    fn kind(&self) -> MathKind {
+        MathKind::Kmeans
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<Read, StepFailure> {
+        self.inner.read(db, job)
+    }
+
+    fn run(&self, job: &JobContext, read: Read) -> Result<Output, StepFailure> {
+        let mut out = self.inner.run(job, read)?;
+        if job.order_key == self.at {
+            assert_eq!(job.job_id, job.root_job_id, "a root");
+            out.facts["in_conv"] = json!(12);
+        }
+        Ok(out)
+    }
+}
+
+/// A rebuilt k-means root at the floor: the history its result carries, and
+/// the comparison's selection of it, are the parent reader's at every update
+/// (test 0), and the lines name the small conversation's restart while the
+/// root is in the window.
+#[test]
+fn a_rebuilt_kmeans_root_at_the_floor_is_carried_and_selected_as_the_rows_give_it() {
+    let limits = ReadLimits::default;
+    let mut r = Replay::with(RESTART, |_| {
+        Steps::new()
+            .with(Box::new(MathStep::new(MathKind::Pca, limits())))
+            .with(Box::new(SmallAtRestart {
+                inner: MathStep::new(MathKind::Kmeans, limits()),
+                at: 6,
+            }))
+            .with(Box::new(MathStep::new(MathKind::Repness, limits())))
+    });
+    let lines = r.run(1, 10);
+    for (i, line) in lines.iter().enumerate() {
+        let tick = i as i64 + 1;
+        let small =
+            names(line, "window_reasons").contains(&"restart_small_conversation".to_owned());
+        assert_eq!(small, (6..=6 + WINDOW as i64).contains(&tick), "{line}");
+    }
+    let root = Stored::of(&r.db.result(MathKind::Kmeans, 6).facts)
+        .present()
+        .unwrap();
+    assert_eq!(
+        (root.in_conv_at_root, root.updates_since_seed),
+        (Some(12), 0)
+    );
+}
+
+/// Stands between the worker and the database, passing everything on. Once
+/// armed, the next statement that reads a previous result's carried history
+/// is not passed on: both ends of that connection are closed.
+struct LosesARead {
+    armed: Arc<AtomicBool>,
+    lost: Arc<AtomicUsize>,
+    at: String,
+}
+
+impl LosesARead {
+    const READ: &[u8] = b"SELECT root_job_id,order_key,facts FROM public.math_job_results";
+
+    fn before(server: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let (armed, lost) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
+        let of = (Arc::clone(&armed), Arc::clone(&lost));
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(upstream) = TcpStream::connect(&server) else {
+                    continue;
+                };
+                let (armed, lost) = of.clone();
+                let both = || (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                let (mut from, mut to) = both();
+                let (c, u) = both();
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        let sent = &buffer[..n];
+                        if sent.windows(Self::READ.len()).any(|w| w == Self::READ)
+                            && armed.swap(false, Ordering::SeqCst)
+                        {
+                            lost.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        if to.write_all(sent).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = c.shutdown(Shutdown::Both);
+                    let _ = u.shutdown(Shutdown::Both);
+                });
+                let (mut to, mut from) = both();
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        if to.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        Self { armed, lost, at }
+    }
+}
+
+/// The PCA step, which arms the lost read in the computation of one update:
+/// the next statement reading a previous result's history is its finish's.
+struct ThenTheRead {
+    inner: MathStep,
+    armed: Arc<AtomicBool>,
+    at: i64,
+}
+
+impl Step for ThenTheRead {
+    fn kind(&self) -> MathKind {
+        MathKind::Pca
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<Read, StepFailure> {
+        self.inner.read(db, job)
+    }
+
+    fn run(&self, job: &JobContext, read: Read) -> Result<Output, StepFailure> {
+        if job.order_key == self.at {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        self.inner.run(job, read)
+    }
+}
+
+/// The connection is lost in the middle of the read for update 2's PCA
+/// history, after the step has computed. The finish does not use that lost
+/// session: the connection is checked and replaced before the write, and the
+/// job succeeds on the same attempt, its result stored with the history
+/// marked as a failed read. The next update rebuilds it whole.
+#[test]
+fn a_connection_lost_in_the_read_for_the_history_costs_the_job_nothing() {
+    let server = url_for("", "postgres");
+    let server = server.split('@').nth(1).unwrap().trim_end_matches('/');
+    let proxy = LosesARead::before(server.to_owned());
+    let limits = ReadLimits::default;
+    let mut r = Replay::with(KSWITCH, |db| {
+        db.through = Some(proxy.at.clone());
+        Steps::new()
+            .with(Box::new(ThenTheRead {
+                inner: MathStep::new(MathKind::Pca, limits()),
+                armed: proxy.armed.clone(),
+                at: 2,
+            }))
+            .with(Box::new(MathStep::new(MathKind::Kmeans, limits())))
+            .with(Box::new(MathStep::new(MathKind::Repness, limits())))
+    });
+    r.run(1, 1);
+    r.cut = true;
+    // `update` holds every job of it to having succeeded, and to one line.
+    let line = r.update(2, |_| {});
+    assert_eq!(proxy.lost.load(Ordering::SeqCst), 1, "the read was lost");
+    let pca = r.db.result(MathKind::Pca, 2);
+    let attempts: i64 =
+        r.db.su
+            .query_one(
+                "SELECT count(*) FROM polis_queue_attempts WHERE env=$1 AND job_id=$2",
+                &[&ENV, &pca.job_id],
+            )
+            .unwrap()
+            .get(0);
+    assert_eq!(attempts, 1, "the same attempt");
+    let c = Stored::of(&pca.facts).present().unwrap();
+    assert_eq!(c.incomplete, Some(Incomplete::ReadFailed));
+    assert!(
+        names(&line, "window_reasons").contains(&"history_incomplete".to_owned()),
+        "{line}"
+    );
+    unequal_is_expected(&line);
+    // The next update rebuilds the history past the failed read, whole.
+    let line = r.update(3, |_| {});
+    assert_eq!(line["updates_since_seed"], 2, "{line}");
+    assert!(!names(&line, "window_reasons").contains(&"history_incomplete".to_owned()));
+    let c = Stored::of(&r.db.result(MathKind::Pca, 3).facts)
+        .present()
+        .unwrap();
+    assert_eq!(c.incomplete, None);
+    assert_eq!(r.carried_equals_counted(), (5, 1, 0));
 }

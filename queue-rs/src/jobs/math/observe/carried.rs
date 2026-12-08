@@ -16,10 +16,16 @@
 //! chain's rows ([`super::counted`]), which a test holds update by update.
 //!
 //! **A result stored before the history was carried.** When the previous
-//! result has none, the history is built once by counting the chain's rows up
-//! to the previous result (the comparison's own statements, in their own
-//! bounded read-only transaction), and carried from then on. A row with none is
-//! still read by counting, as before, when the comparison reads it.
+//! result has none, the history is rebuilt once from the chain's rows
+//! (`super::reconstructed`, in its own bounded read-only transaction) and
+//! carried from then on. The rows are walked from the previous result down,
+//! each required to be the result the one above it names in its run record,
+//! to the chain's first result or to a result that carries a whole history:
+//! so an update the chain passed over is told from a result removed from the
+//! middle, which leaves the history incomplete rather than short. A row with
+//! none is rebuilt the same way when the comparison reads it; a row whose
+//! carried history is there but does not parse is read as incomplete, never
+//! rebuilt in its place.
 //!
 //! **It is an observation and nothing more.** Building the carried history
 //! never fails a math job, never changes its outcome, and is never a reason to
@@ -27,19 +33,22 @@
 //! record and no code identity, so nothing the steps decide moves. When it
 //! cannot be built whole (the previous result or the chain's rows cannot be
 //! read, a statement fails or times out, a stored form does not parse) or the
-//! history it would be counted from is cut (the root's result or admission is
-//! gone), the result is stored with its history marked incomplete
-//! ([`Incomplete`]), one line is written, and the comparison reads that chain
-//! as inside its window (`history_incomplete`) for as long as it stays so.
+//! history it would be rebuilt from is cut (a result the chain continued from,
+//! its first result or its admission is gone), the result is stored with its
+//! history marked incomplete ([`Incomplete`]), and the comparison reads that
+//! chain as inside its window (`history_incomplete`) for as long as it stays
+//! so. One line says so once the result is stored (the worker writes it after
+//! the finish has committed), and only where the mark is new: not again for
+//! each later result that carries the same mark along.
 //!
 //! **How long it stays incomplete.** After a read that failed
-//! ([`Incomplete::ReadFailed`]), the chain's next result counts the rows
+//! ([`Incomplete::ReadFailed`]), the chain's next result rebuilds it
 //! again: on a whole history the next result carries a whole history, one
 //! update later. A cut history or an unreadable stored form does not mend
 //! itself: what the chain did at its seed is gone, so every later result of
 //! that chain stays incomplete, and the chain's next seed starts whole (a
 //! chain's first result needs nothing older).
-use super::{ChainPast, Counted, NotCompared, PastUpdate, WINDOW, counted};
+use super::{ChainPast, NotCompared, PastUpdate, WINDOW, reconstructed};
 use crate::jobs::math::admission::Manifest;
 use crate::jobs::math::due;
 use crate::jobs::math::store::JobContext;
@@ -77,7 +86,7 @@ impl Incomplete {
 
     /// What the comparison's reading of the rows said, as a reason the
     /// history is not whole.
-    fn of(reason: NotCompared) -> Self {
+    pub fn of(reason: NotCompared) -> Self {
         match reason {
             NotCompared::NoConnection | NotCompared::ReadFailed | NotCompared::ReadTooSlow => {
                 Self::ReadFailed
@@ -113,15 +122,36 @@ pub struct Carried {
     pub root_started_from_an_older_update: bool,
 }
 
-impl Carried {
-    /// The history a result's facts carry, or none (stored before the history
-    /// was carried, or not of this form).
-    pub fn of_facts(facts: &Value) -> Option<Self> {
-        facts
-            .get(KEY)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+/// What a result's facts hold under [`KEY`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// Nothing: stored before histories were carried (or a kind that carries
+    /// none).
+    Absent,
+    /// Something that is not a carried history (an unknown field, a value of
+    /// another type): neither trusted nor rebuilt in its place.
+    Unreadable,
+    Present(Carried),
+}
+
+impl Stored {
+    pub fn of(facts: &Value) -> Self {
+        match facts.get(KEY) {
+            None => Self::Absent,
+            Some(v) => serde_json::from_value(v.clone()).map_or(Self::Unreadable, Self::Present),
+        }
     }
 
+    /// The carried history, when there is one that parses.
+    pub fn present(self) -> Option<Carried> {
+        match self {
+            Self::Present(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+impl Carried {
     /// What the comparison reads of it at the result's own tick.
     pub fn past(&self, tick: i64) -> ChainPast {
         match (self.incomplete, self.root_tick) {
@@ -178,20 +208,6 @@ impl Carried {
         }
     }
 
-    /// The history counted from a chain's rows up to one result.
-    pub fn of_counted(counted: Counted) -> Self {
-        let past = counted.past;
-        Self {
-            incomplete: None,
-            updates_since_seed: past.updates_since_seed,
-            root_tick: Some(counted.root_tick),
-            recent: past.recent,
-            comments_at_root: past.comments_at_root,
-            in_conv_at_root: past.in_conv_at_root,
-            root_started_from_an_older_update: past.started_from_an_older_update,
-        }
-    }
-
     /// Not whole, for the result whose own entry is `own`: after `before`
     /// when that was not whole either, else as the first known update.
     pub fn incomplete(why: Incomplete, before: Option<&Self>, own: PastUpdate) -> Self {
@@ -213,24 +229,34 @@ impl Carried {
     }
 }
 
-/// Whether the history after `previous` (what the previous result carries)
-/// is counted from the chain's rows: when it carries none, or one that a read
+/// Whether the history after `previous` (what the previous result holds)
+/// is rebuilt from the chain's rows: when it holds none, or one that a read
 /// that failed left incomplete. A whole history is carried on; a cut or
-/// unreadable one stays incomplete.
-pub fn counts_again(previous: Option<&Carried>) -> bool {
+/// unreadable one, or one that does not parse, stays incomplete.
+pub fn rebuilds(previous: &Stored) -> bool {
     match previous {
-        None => true,
-        Some(c) => c.incomplete == Some(Incomplete::ReadFailed),
+        Stored::Absent => true,
+        Stored::Present(c) => c.incomplete == Some(Incomplete::ReadFailed),
+        Stored::Unreadable => false,
     }
 }
 
 /// The carried history of the result a PCA or k-means job is about to store,
-/// with `facts` its step's facts, and, when it became incomplete here, why.
-/// On the worker's connection, before the finish's transaction: one read of
-/// the previous result by its key, and only when that carries no history (or
-/// one a failed read left), the comparison's count of the chain's rows in a
-/// bounded read-only transaction of its own. Never an error, never a panic.
-pub fn build(db: &mut Client, ctx: &JobContext, facts: &Value) -> (Carried, Option<Incomplete>) {
+/// with `facts` its step's facts, and the mark it carries when that mark is
+/// new here (the previous result held no mark, or another one): what the
+/// worker reports once the result is stored. `db` is the worker's
+/// connection, or none when there was none to be had. Before the finish's
+/// transaction: one read of the previous result by its key, and only when
+/// that holds no history (or one a failed read left), the rebuild from the
+/// chain's rows in a bounded read-only transaction of its own. A chain's
+/// first result reads nothing. Never an error, never a panic; a read that
+/// fails here leaves the connection for the worker to check before it
+/// writes.
+pub fn build(
+    db: Option<&mut Client>,
+    ctx: &JobContext,
+    facts: &Value,
+) -> (Carried, Option<Incomplete>) {
     let own = PastUpdate::of_facts(ctx.job_id == ctx.root_job_id, facts);
     let after = own.clone();
     catch_unwind(AssertUnwindSafe(|| built(db, ctx, facts, own))).unwrap_or_else(|_| {
@@ -240,46 +266,59 @@ pub fn build(db: &mut Client, ctx: &JobContext, facts: &Value) -> (Carried, Opti
 }
 
 fn built(
-    db: &mut Client,
+    db: Option<&mut Client>,
     ctx: &JobContext,
     facts: &Value,
     own: PastUpdate,
 ) -> (Carried, Option<Incomplete>) {
-    let failed = |why: Incomplete, before: Option<&Carried>, own: PastUpdate| {
-        (Carried::incomplete(why, before, own), Some(why))
+    // Not whole: the mark is reported only where it is new.
+    let failed = |why: Incomplete, before: Option<&Carried>| {
+        let new = before.and_then(|b| b.incomplete) != Some(why);
+        (
+            Carried::incomplete(why, before, own.clone()),
+            new.then_some(why),
+        )
     };
     if own.root {
         return match Carried::at_root(ctx, facts) {
             Ok(c) => (c, None),
-            Err(why) => failed(why, None, own),
+            Err(why) => failed(why, None),
         };
     }
+    let Some(db) = db else {
+        return failed(Incomplete::ReadFailed, None);
+    };
     let (tick, before) = match previous(db, ctx) {
         Ok(p) => p,
-        Err(why) => return failed(why, None, own),
+        Err(why) => return failed(why, None),
     };
-    if let Some(b) = before.as_ref()
-        && !counts_again(Some(b))
-    {
-        return (b.then(own), None);
+    if !rebuilds(&before) {
+        return match before {
+            Stored::Present(b) => (b.then(own.clone()), None),
+            _ => failed(Incomplete::Unreadable, None),
+        };
     }
-    match counted(
+    let before = before.present();
+    let Some(start) = ctx.previous_job_id else {
+        return failed(Incomplete::Unreadable, before.as_ref());
+    };
+    match reconstructed(
         db,
         &ctx.env,
         ctx.zid,
         &ctx.chain_key,
         ctx.root_job_id,
+        start,
         tick,
-        true,
     ) {
-        Ok(c) => (Carried::of_counted(c).then(own), None),
-        Err(reason) => failed(Incomplete::of(reason), before.as_ref(), own),
+        Ok(c) => (c.then(own.clone()), None),
+        Err(reason) => failed(Incomplete::of(reason), before.as_ref()),
     }
 }
 
-/// The previous result's tick and carried history: one statement by its key,
-/// outside any transaction (the session's own bounds hold it).
-fn previous(db: &mut Client, ctx: &JobContext) -> Result<(i64, Option<Carried>), Incomplete> {
+/// The previous result's tick and what its facts hold: one statement by its
+/// key, outside any transaction (the session's own bounds hold it).
+fn previous(db: &mut Client, ctx: &JobContext) -> Result<(i64, Stored), Incomplete> {
     let job = ctx.previous_job_id.ok_or(Incomplete::Unreadable)?;
     let row = db
         .query_opt(
@@ -296,7 +335,7 @@ fn previous(db: &mut Client, ctx: &JobContext) -> Result<(i64, Option<Carried>),
     if root != ctx.root_job_id || tick >= ctx.order_key {
         return Err(Incomplete::Unreadable);
     }
-    Ok((tick, Carried::of_facts(&facts)))
+    Ok((tick, Stored::of(&facts)))
 }
 
 #[cfg(test)]

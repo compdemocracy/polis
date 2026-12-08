@@ -52,10 +52,13 @@
 //! how many results the chain has, and a new PCA chain's admission manifest
 //! (`pca_start`). Each PCA and k-means result carries these for its own chain
 //! in its facts ([`carried`]), so they are taken from the two rows the
-//! comparison reads anyway; a row stored before that is read from the chain's
-//! rows, as before. A chain whose carried history is incomplete is read as
-//! inside its window (`history_incomplete`), and the line's two counts since
-//! the seed are then null.
+//! comparison reads anyway; for a row stored before that, they are rebuilt
+//! from the chain's rows, walked down through the results each run record
+//! names, so that a result removed from the middle of a chain is never
+//! counted as an update passed over. A chain whose history is incomplete
+//! (cut, unreadable, or carried as such) is read as inside its window
+//! (`history_incomplete`), and the line's two counts since the seed are then
+//! null.
 //!
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
@@ -385,26 +388,15 @@ impl Reading<'_, '_> {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
-    /// A chain up to `tick`: its last results' facts (an index range), the
-    /// count of its results (the chain's own, so it grows with the updates
-    /// since its seed and never with other chains), its first result's facts
-    /// and its root's tick.
-    fn past(&mut self, key: &ChainKey, root: Uuid, tick: i64) -> Result<ChainPast, NotCompared> {
-        self.counted(key, root, tick, false).map(|c| c.past)
-    }
-
-    /// [`Self::past`], with the root's tick. `whole`: the root's own result
-    /// must be there, or the history is cut and this is `ResultMissing` (the
-    /// carried history's first build, which must never carry a cut history);
-    /// without it a missing root result reads as no facts at the root, as the
-    /// comparison has always read it.
-    fn counted(
-        &mut self,
-        key: &ChainKey,
-        root: Uuid,
-        tick: i64,
-        whole: bool,
-    ) -> Result<Counted, NotCompared> {
+    /// A chain up to `tick` as the comparison read it before histories were
+    /// carried: its last results' facts (an index range), the count of its
+    /// results (the chain's own, so it grows with the updates since its seed
+    /// and never with other chains), its first result's facts and its root's
+    /// tick. It cannot tell a result removed from the middle of a chain from
+    /// an update the chain passed over, so it is no longer what the
+    /// comparison reads ([`Self::reconstructed`] is); it is kept as the
+    /// reference the tests hold the carried and reconstructed histories to.
+    fn counted(&mut self, key: &ChainKey, root: Uuid, tick: i64) -> Result<Counted, NotCompared> {
         self.in_time()?;
         let limit = i64::try_from(WINDOW + 1).unwrap_or(i64::MAX);
         let rows = self.tx.query(
@@ -436,9 +428,6 @@ impl Reading<'_, '_> {
             )?
             .map(|r| r.try_get(0))
             .transpose()?;
-        if whole && first.is_none() {
-            return Err(NotCompared::ResultMissing);
-        }
         let at_root = |name: &str| first.as_ref().and_then(|facts| facts[name].as_i64());
         let updates_since_seed = (results - 1).max(0);
         let mut past = ChainPast {
@@ -466,7 +455,162 @@ impl Reading<'_, '_> {
         }
         Ok(Counted { past, root_tick })
     }
+
+    /// The whole history of a chain up to its result `start` (at `tick`),
+    /// rebuilt only from what proves it continuous: each result's run record
+    /// names the result it continued from (`RunRecord::previous`, written by
+    /// the step that read it and never changed), so the chain's rows are
+    /// walked from `start` down, newest first, each one required to be the
+    /// result the one above it names, until the chain's first result or a
+    /// result that carries a whole history. An update the chain passed over is
+    /// no gap (the result after it names the one before it); a result removed
+    /// from the middle is one (the result after it names a row that is not
+    /// there), and so is a missing first result. Then this is `ResultMissing`
+    /// or `ResultMismatch`, never a history counted over the gap. Bounded by
+    /// the read's limits: [`WALK_ROWS`] rows a statement, each statement
+    /// under the transaction's own timeouts, and none started after
+    /// [`READ_LIMIT`].
+    fn reconstructed(
+        &mut self,
+        key: &ChainKey,
+        root: Uuid,
+        start: Uuid,
+        tick: i64,
+    ) -> Result<carried::Carried, NotCompared> {
+        let batch = i64::try_from(WALK_ROWS).unwrap_or(i64::MAX);
+        // The entries walked past, newest first, and what the next row must be.
+        let mut walked: Vec<PastUpdate> = Vec::new();
+        let mut next: (Uuid, Option<String>) = (start, None);
+        let mut below = (tick, true);
+        loop {
+            self.in_time()?;
+            let rows = self.tx.query(
+                "SELECT r.job_id,r.order_key,r.output_sha256,r.facts,i.body \
+                 FROM public.math_job_results r LEFT JOIN public.math_job_inputs i \
+                 ON i.env=r.env AND i.zid=r.zid AND i.digest=r.input_digest \
+                 WHERE r.env=$1 AND r.chain_key=$2 AND r.root_job_id=$3 \
+                 AND (r.order_key<$4 OR ($5 AND r.order_key=$4)) \
+                 ORDER BY r.order_key DESC,r.job_id LIMIT $6",
+                &[&self.env, &key.as_str(), &root, &below.0, &below.1, &batch],
+            )?;
+            if rows.is_empty() {
+                // The result named last is not there.
+                return Err(NotCompared::ResultMissing);
+            }
+            for row in &rows {
+                let (job, order_key, sha256, facts, body): (
+                    Uuid,
+                    i64,
+                    String,
+                    Value,
+                    Option<Vec<u8>>,
+                ) = (
+                    row.try_get(0)?,
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                    row.try_get(3)?,
+                    row.try_get(4)?,
+                );
+                if job != next.0 || next.1.as_ref().is_some_and(|s| *s != sha256) {
+                    // The next row of the chain is not the result named: that
+                    // one is gone.
+                    return Err(NotCompared::ResultMismatch);
+                }
+                let update = PastUpdate::of_facts(job == root, &facts);
+                if let carried::Stored::Present(c) = carried::Stored::of(&facts)
+                    && c.incomplete.is_none()
+                {
+                    return Ok(walked.into_iter().rev().fold(c, |c, u| c.then(u)));
+                }
+                if job == root {
+                    walked.push(update);
+                    return self.down_to_root(root, walked, &facts, body.as_deref());
+                }
+                let previous = body
+                    .as_deref()
+                    .and_then(RunRecord::parse)
+                    .and_then(|r| r.previous)
+                    .ok_or(NotCompared::RunRecordUnreadable)?;
+                next = (
+                    Uuid::parse_str(&previous.job_id)
+                        .map_err(|_| NotCompared::RunRecordUnreadable)?,
+                    Some(previous.output_sha256),
+                );
+                walked.push(update);
+                below = (order_key, false);
+            }
+        }
+    }
+
+    /// A history walked down to the chain's first result: `walked` every entry
+    /// from the start down to the first result's own, newest first; `facts`
+    /// and `record` the first result's.
+    fn down_to_root(
+        &mut self,
+        root: Uuid,
+        walked: Vec<PastUpdate>,
+        facts: &Value,
+        record: Option<&[u8]>,
+    ) -> Result<carried::Carried, NotCompared> {
+        self.in_time()?;
+        let root_tick = store::admission(self.tx, self.env, root)
+            .map_err(|_| NotCompared::ReadFailed)?
+            .and_then(|a| due::tick_of(&a.source_id))
+            .ok_or(NotCompared::ResultMismatch)?;
+        let started = match walked.last().and_then(|u| u.reseed) {
+            None => false,
+            Some(_) => {
+                let record = record
+                    .and_then(RunRecord::parse)
+                    .ok_or(NotCompared::RunRecordUnreadable)?;
+                self.input(&record.manifest_sha256)?
+                    .and_then(|b| Manifest::parse(&b).ok())
+                    .ok_or(NotCompared::ManifestUnreadable)?
+                    .pca_start
+                    .is_some_and(|start| start.math_tick < root_tick - 1)
+            }
+        };
+        let updates_since_seed = i64::try_from(walked.len()).unwrap_or(i64::MAX) - 1;
+        Ok(carried::Carried {
+            incomplete: None,
+            updates_since_seed,
+            root_tick: Some(root_tick),
+            recent: walked.into_iter().take(WINDOW + 1).collect(),
+            comments_at_root: facts["comments"].as_i64(),
+            in_conv_at_root: facts["in_conv"].as_i64(),
+            root_started_from_an_older_update: started,
+        })
+    }
+
+    /// The history the comparison reads for one of the two results it reads:
+    /// the one the row carries; for a row that carries none (stored before
+    /// histories were carried), the one rebuilt from the chain's rows
+    /// ([`Self::reconstructed`]). A carried history that does not parse, or a
+    /// rebuilt one with a gap or an unreadable record in it, is read as
+    /// incomplete, never counted over; a read that fails is the line's
+    /// `not_compared`, as before.
+    fn chain_past(&mut self, row: &ResultRow, tick: i64) -> Result<ChainPast, NotCompared> {
+        let own = || PastUpdate::of_facts(row.job_id == row.root_job_id, &row.facts);
+        let incomplete = |why| carried::Carried::incomplete(why, None, own()).past(tick);
+        match carried::Stored::of(&row.facts) {
+            carried::Stored::Present(c) => Ok(c.past(tick)),
+            carried::Stored::Unreadable => Ok(incomplete(carried::Incomplete::Unreadable)),
+            carried::Stored::Absent => {
+                match self.reconstructed(&row.chain_key, row.root_job_id, row.job_id, tick) {
+                    Ok(c) => Ok(c.past(tick)),
+                    Err(e) => match carried::Incomplete::of(e) {
+                        carried::Incomplete::ReadFailed => Err(e),
+                        why => Ok(incomplete(why)),
+                    },
+                }
+            }
+        }
+    }
 }
+
+/// How many of a chain's rows one statement of [`Reading::reconstructed`]
+/// reads at most.
+pub const WALK_ROWS: usize = 128;
 
 /// What the rows of a chain say of it up to one update, and its root's tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,12 +619,33 @@ pub struct Counted {
     pub root_tick: i64,
 }
 
-/// A chain's history up to `tick` as the comparison read it before the
-/// history was carried: from the chain's rows, in one bounded read-only
-/// transaction of its own (the same bounds as [`read`]). The fallback for a
-/// result stored without carried facts, the carried history's first build,
-/// and what a test holds the carried history to. `whole` as in
-/// `Reading::counted`.
+/// One bounded read-only transaction of the comparison's own (the same
+/// bounds as [`read`]) around `f`.
+fn reading<T>(
+    db: &mut Client,
+    env: &str,
+    zid: i32,
+    f: impl FnOnce(&mut Reading) -> Result<T, NotCompared>,
+) -> Result<T, NotCompared> {
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()?;
+    tx.batch_execute(BOUNDS)?;
+    let got = f(&mut Reading {
+        tx: &mut tx,
+        env,
+        zid,
+        began: Instant::now(),
+    })?;
+    tx.commit()?;
+    Ok(got)
+}
+
+/// A chain's history up to `tick` as the comparison read it before
+/// histories were carried (`Reading::counted`): the reference the tests hold
+/// the carried and rebuilt histories to. Nothing in the worker reads it.
 pub fn counted(
     db: &mut Client,
     env: &str,
@@ -488,23 +653,24 @@ pub fn counted(
     key: &ChainKey,
     root: Uuid,
     tick: i64,
-    whole: bool,
 ) -> Result<Counted, NotCompared> {
-    let mut tx = db
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .read_only(true)
-        .start()?;
-    tx.batch_execute(BOUNDS)?;
-    let mut reading = Reading {
-        tx: &mut tx,
-        env,
-        zid,
-        began: Instant::now(),
-    };
-    let counted = reading.counted(key, root, tick, whole)?;
-    tx.commit()?;
-    Ok(counted)
+    reading(db, env, zid, |r| r.counted(key, root, tick))
+}
+
+/// The whole history of a chain up to its result `start` at `tick`, rebuilt
+/// from rows proved continuous (`Reading::reconstructed`), in its own bounded
+/// read-only transaction: the carried history's first build for a chain whose
+/// previous result carries none.
+pub fn reconstructed(
+    db: &mut Client,
+    env: &str,
+    zid: i32,
+    key: &ChainKey,
+    root: Uuid,
+    start: Uuid,
+    tick: i64,
+) -> Result<carried::Carried, NotCompared> {
+    reading(db, env, zid, |r| r.reconstructed(key, root, start, tick))
 }
 
 /// Reads what a succeeded representativeness job's update and its chains are,
@@ -557,15 +723,9 @@ pub fn read(
         .input(&manifest.capture.sha256)?
         .ok_or(NotCompared::CaptureMissing)?;
     // Each chain's history as its row carries it; a row stored before the
-    // history was carried is read from the chain's rows, as before.
-    let pca_past = match carried::Carried::of_facts(&pca.facts) {
-        Some(c) => c.past(tick),
-        None => reading.past(&pca.chain_key, pca.root_job_id, tick)?,
-    };
-    let kmeans_past = match carried::Carried::of_facts(&kmeans.facts) {
-        Some(c) => c.past(tick),
-        None => reading.past(&kmeans.chain_key, kmeans.root_job_id, tick)?,
-    };
+    // history was carried is rebuilt from the chain's rows.
+    let pca_past = reading.chain_past(&pca, tick)?;
+    let kmeans_past = reading.chain_past(&kmeans, tick)?;
     tx.commit()?;
     Ok(Material {
         capture,
@@ -577,6 +737,18 @@ pub fn read(
         pca_past,
         kmeans_past,
     })
+}
+
+impl Material {
+    /// The PCA and k-means results the update was compared with, each with
+    /// the history its chain was read to have: what the comparison selected,
+    /// for the tests that hold that selection to the rows.
+    pub fn chains(&self) -> [(&ResultRow, &ChainPast); 2] {
+        [
+            (&self.pca, &self.pca_past),
+            (&self.kmeans, &self.kmeans_past),
+        ]
+    }
 }
 
 /// One update judged.

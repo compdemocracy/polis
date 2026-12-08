@@ -1062,13 +1062,9 @@ pub fn output_uri(lease: &Lease) -> String {
 /// row. An uncertain COMMIT is `Uncertain`: the caller reads
 /// `math_job_results` for the job to learn which way it went.
 ///
-/// Before that transaction begins, a PCA or k-means result's facts gain the
-/// chain's history for the comparison with Python (`observe::carried`):
-/// one read of the job's previous result by its key, and, only for a chain
-/// whose previous result carries none, the comparison's count of the chain's
-/// rows once, in its own bounded read-only transaction. That never fails the
-/// finish: what cannot be read is stored as an incomplete history, with one
-/// line. The steps' facts themselves are stored as they were given.
+/// The facts are stored as given: for a PCA or k-means result the worker has
+/// already added the chain's history for the comparison ([`carried_facts`]),
+/// before this, on a connection it checked again afterwards.
 pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) -> Result<Finish> {
     check_code_digest(&out.code_digest)?;
     ensure!(out.facts.is_object(), "math_facts_not_an_object");
@@ -1078,7 +1074,6 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
     );
     let env = ctx.env.as_str();
     let output_sha256 = sha256_hex(&out.output);
-    let facts = with_carried(db, ctx, &out.facts);
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
@@ -1102,7 +1097,7 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
             &input_digest,
             &out.output,
             &output_sha256,
-            &facts,
+            &out.facts,
         ],
     )?;
     let manifest = output_manifest(
@@ -1156,26 +1151,52 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
     }
 }
 
-/// A step's facts, with the chain's carried history added under its key for a
-/// PCA or k-means result; any other kind's as they are. Never fails.
-fn with_carried(db: &mut Client, ctx: &JobContext, facts: &Value) -> Value {
-    if !matches!(ctx.kind, MathKind::Pca | MathKind::Kmeans) {
-        return facts.clone();
+/// Whether a kind's results carry their chain's history for the comparison.
+pub fn carries(kind: MathKind) -> bool {
+    matches!(kind, MathKind::Pca | MathKind::Kmeans)
+}
+
+/// A PCA or k-means step's facts with the chain's history for the comparison
+/// with Python added under its key (`observe::carried`), and the mark it
+/// carries when that mark is new; any other kind's as they are. `db` is the
+/// worker's connection, or none when there was none to be had. Before the
+/// finish, outside its transaction: one read of the job's previous result by
+/// its key, and only for a chain whose previous result holds no history (or
+/// one a failed read left), the rebuild from the chain's rows once, in its
+/// own bounded read-only transaction. Never fails and never writes: what
+/// cannot be read is an incomplete history. The steps' facts themselves are
+/// kept as they were given.
+pub fn carried_facts(db: Option<&mut Client>, ctx: &JobContext, facts: Value) -> CarriedFacts {
+    if !carries(ctx.kind) || !facts.is_object() {
+        return CarriedFacts {
+            facts,
+            new_mark: None,
+            read_failed: false,
+        };
     }
-    let (history, became) = carried::build(db, ctx, facts);
-    if let Some(why) = became {
-        super::line(&format!(
-            "job {} {} result stored with its history for the comparison incomplete: {}",
-            ctx.job_id,
-            ctx.kind.name(),
-            why.name()
-        ));
-    }
-    let mut facts = facts.clone();
+    let (history, new_mark) = carried::build(db, ctx, &facts);
+    let read_failed = history.incomplete == Some(carried::Incomplete::ReadFailed);
+    let mut facts = facts;
     if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
         object.insert(carried::KEY.to_owned(), value);
     }
-    facts
+    CarriedFacts {
+        facts,
+        new_mark,
+        read_failed,
+    }
+}
+
+/// A step's facts as they are stored ([`carried_facts`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedFacts {
+    pub facts: Value,
+    /// The mark the chain's history newly carries here: what the worker
+    /// reports once the result is stored.
+    pub new_mark: Option<carried::Incomplete>,
+    /// A read for the history failed here: the connection is checked again
+    /// by a round trip before the finish uses it.
+    pub read_failed: bool,
 }
 
 /// The manifest line `pd_finalize` (000051) reads for a job with no writer

@@ -202,14 +202,29 @@ fn an_incomplete_history_is_read_as_inside_its_window_until_the_next_seed() {
 }
 
 #[test]
-fn only_a_missing_history_or_one_a_failed_read_left_is_counted_again() {
+fn only_a_missing_history_or_one_a_failed_read_left_is_rebuilt() {
     let whole = Carried::at_root(&ctx(ROOT, 1, vec![]), &json!({})).unwrap();
-    let left = |why| Carried::incomplete(why, None, entry(0));
-    assert!(counts_again(None));
-    assert!(!counts_again(Some(&whole)));
-    assert!(counts_again(Some(&left(Incomplete::ReadFailed))));
-    assert!(!counts_again(Some(&left(Incomplete::HistoryCut))));
-    assert!(!counts_again(Some(&left(Incomplete::Unreadable))));
+    let left = |why| Stored::Present(Carried::incomplete(why, None, entry(0)));
+    assert!(rebuilds(&Stored::Absent));
+    assert!(!rebuilds(&Stored::Present(whole)));
+    assert!(rebuilds(&left(Incomplete::ReadFailed)));
+    assert!(!rebuilds(&left(Incomplete::HistoryCut)));
+    assert!(!rebuilds(&left(Incomplete::Unreadable)));
+    // There but not a history: never rebuilt in its place.
+    assert!(!rebuilds(&Stored::Unreadable));
+}
+
+#[test]
+fn with_no_connection_a_first_result_is_whole_and_a_later_one_is_marked_read_failed() {
+    let facts = json!({"comments": 4, "in_conv": 20});
+    let (root, mark) = build(None, &ctx(ROOT, 3, vec![]), &facts);
+    assert_eq!((root.incomplete, mark), (None, None));
+    assert_eq!(root.root_tick, Some(3));
+    let (later, mark) = build(None, &ctx(JOB, 4, vec![]), &facts);
+    assert_eq!(later.incomplete, Some(Incomplete::ReadFailed));
+    // New here, so it is the mark to report once the result is stored.
+    assert_eq!(mark, Some(Incomplete::ReadFailed));
+    assert_eq!(later.recent, vec![PastUpdate::of_facts(false, &facts)]);
 }
 
 #[test]
@@ -224,23 +239,29 @@ fn the_carried_form_is_read_back_exactly_and_nothing_else_is() {
     let cut = Carried::incomplete(Incomplete::HistoryCut, None, entry(0));
     for c in [whole, cut] {
         let facts = json!({"comments": 3, KEY: serde_json::to_value(&c).unwrap()});
-        assert_eq!(Carried::of_facts(&facts), Some(c.clone()));
+        assert_eq!(Stored::of(&facts), Stored::Present(c.clone()));
         // Whole ones carry no `incomplete` key at all.
         assert_eq!(
             facts[KEY].get("incomplete").is_some(),
             c.incomplete.is_some()
         );
     }
-    assert_eq!(Carried::of_facts(&json!({"comments": 3})), None);
+    // Absent, and there but unreadable, are told apart.
+    assert_eq!(Stored::of(&json!({"comments": 3})), Stored::Absent);
     assert_eq!(
-        Carried::of_facts(&json!({KEY: {"updates_since_seed": 1}})),
-        None
+        Stored::of(&json!({KEY: {"updates_since_seed": 1}})),
+        Stored::Unreadable
     );
-    assert_eq!(Carried::of_facts(&json!({KEY: "x"})), None);
+    assert_eq!(Stored::of(&json!({KEY: "x"})), Stored::Unreadable);
+    assert_eq!(Stored::of(&json!({KEY: null})), Stored::Unreadable);
     let mut extra =
         serde_json::to_value(Carried::incomplete(Incomplete::Unreadable, None, entry(0))).unwrap();
     extra["more"] = json!(1);
-    assert_eq!(Carried::of_facts(&json!({KEY: extra})), None);
+    assert_eq!(Stored::of(&json!({KEY: extra})), Stored::Unreadable);
+    let mut unknown_mark =
+        serde_json::to_value(Carried::incomplete(Incomplete::HistoryCut, None, entry(0))).unwrap();
+    unknown_mark["incomplete"] = json!("another_reason");
+    assert_eq!(Stored::of(&json!({KEY: unknown_mark})), Stored::Unreadable);
 }
 
 #[test]
