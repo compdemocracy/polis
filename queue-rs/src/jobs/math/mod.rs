@@ -51,6 +51,7 @@ pub mod due;
 pub mod observe;
 pub mod pace;
 pub mod phase;
+pub mod retention;
 pub mod steps;
 pub mod store;
 
