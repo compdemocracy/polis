@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { howPage } from "../src/how.js";
 import { bars, evidence } from "../src/marks.js";
-import { everyComment, overviewPage, topicBody } from "../src/overview.js";
+import { everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { statementPage } from "../src/statement.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
@@ -24,11 +24,79 @@ for (const [name, doc] of documents) {
   });
 }
 
-test("how the groups differ stands first, then the statements, then every topic", () => {
+test("the contents stand first, then how to read it, how the groups differ, the statements, every topic, and how it was generated", () => {
   const html = overviewPage(readDocument(fixture("three-groups.report")), links);
-  const at = ['id="differ"', 'id="statements"', "data-scatter", 'id="table"', 'id="read"', 'id="made"'].map((s) => html.indexOf(s));
+  const at = ['id="contents"', 'id="read"', 'id="differ"', 'id="statements"', "data-scatter", 'id="table"', 'id="made"'].map((s) => html.indexOf(s));
   assert.ok(at.every((v) => v > 0), String(at));
   assert.deepEqual(at.slice().sort((a, b) => a - b), at);
+});
+
+test("how to read it no longer says how people were put into groups", () => {
+  for (const name of NAMES) absent(textOf(overviewPage(readDocument(fixture(name)), links)), /People were put into groups|by nothing else|Each group counts the same here/);
+});
+
+test("what sets the groups apart stands in how the groups differ, after the comments most representative of the groups; nothing about the groups is left at the bottom", () => {
+  let seen = 0;
+  for (const [name, doc] of documents) {
+    const html = overviewPage(readDocument(doc), links);
+    absent(html, /id="groups"|<h2>The groups<\/h2>/, name);
+    absent(textOf(html.slice(html.indexOf('id="table"'))), /sets the groups apart|How the groups differ/, name);
+    const apart = html.indexOf('id="apart"');
+    if (apart < 0) continue;
+    seen++;
+    const differ = html.indexOf('id="differ"');
+    assert.ok(differ > 0 && html.indexOf("The comments most representative of the groups") < apart, name);
+    assert.ok(html.lastIndexOf('<section id="differ">', apart) === differ - 9 && !html.slice(differ, apart).includes("</section>"), `${name}: inside how the groups differ`);
+    assert.match(textOf(html.slice(html.indexOf(">", apart) + 1)), /^ ?What sets the groups apart: the (comment|[a-z0-9]+ comments) they voted on most differently/);
+  }
+  assert.ok(seen > 0);
+});
+
+test("every topic in the table is open from the start, its collective statement before its narrative report", () => {
+  let both = 0;
+  for (const name of NAMES) {
+    const report = readDocument(fixture(name));
+    const page = overviewPage(report, links);
+    for (const t of report.topics) {
+      const at = page.indexOf(`id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">`);
+      assert.ok(at > 0, t.id);
+      assert.match(page.slice(page.lastIndexOf('<section class="sr', at), at), /^<section class="sr( full)? open" $/, t.id);
+      assert.ok(page.includes(`<div class="sr-b">${topicBody(report, links, t)}</div></section>`), `${t.id}: its body is there, not hidden`);
+    }
+    for (const t of report.topics.filter((t) => t.statement && t.narrative)) {
+      const body = topicBody(report, links, t);
+      both++;
+      assert.ok(body.indexOf('<section class="statement">') >= 0 && body.indexOf('<section class="statement">') < body.indexOf('<h4 class="kind">Narrative report</h4>'), t.id);
+      assert.ok(body.startsWith('<div class="in"><section class="statement">'), `${t.id}: the statement comes first`);
+    }
+  }
+  assert.ok(both > 0);
+});
+
+test("the contents: bold, at the top, each entry going to a part that is on the page", () => {
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = overviewPage(report, links);
+    const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
+    assert.ok(nav.length > 6 && html.indexOf(nav) < html.indexOf('id="read"'), name);
+    for (const [, id] of nav.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), `${name}: #${id}`);
+    const top = [...nav.replace(/<ul class="sub">[\s\S]*?<\/ul>/g, "").matchAll(/<li><a href="[^"]*">([^<]*)/g)].map((m) => m[1].trim());
+    const want = ["Overview", html.includes('id="read"') && "How to read it", html.includes('id="differ"') && "How the groups differed", report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
+    assert.deepEqual(top, want, name);
+    assert.equal(nav.includes('href="#apart"'), html.includes('id="apart"'), name);
+    for (const t of report.topics) assert.ok(nav.includes(`<a href="#t-${t.id}">`), `${name}: every topic is listed`);
+  }
+});
+
+test("the phone bar: back to the top, back to the part being read, and the table's own orders", () => {
+  for (const name of NAMES) {
+    const report = readDocument(fixture(name));
+    const html = overviewPage(report, links);
+    const bar = html.slice(html.indexOf('<div class="pbar" hidden>'));
+    assert.ok(html.indexOf('<div class="pbar" hidden>') > html.indexOf("</main>"));
+    assert.match(bar, /<button type="button" data-to="top">↑ Top<\/button><button type="button" data-to="section">↑ Section<\/button><label><span>Sort<\/span><select data-sort-select>/);
+    assert.deepEqual([...bar.matchAll(/<option value="([a-z]+)">/g)].map((m) => m[1]), topicOrders(report).map(([key]) => key));
+  }
 });
 
 test("a topic with no text has its numbers alone", () => {
@@ -166,7 +234,7 @@ test("a row of the comments most representative of the groups opens to its bars 
 test("the topics table: each row has the topic's mini chart; no above or below the line", () => {
   const report = readDocument(fixture("biodiversity.report"));
   const page = overviewPage(report, links);
-  const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="read"'));
+  const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"')).replace(/<div class="sr-b">[\s\S]*?<\/div><\/section>(?=<section class="sr|<\/div>)/g, "");
   absent(html, /class="strip"|Above the line|Below:|on the same side|opposite sides/);
   for (const t of report.topics) assert.match(html, new RegExp(`<span class="swarm mini" data-swarm="${t.id}" data-mini></span>`));
   assert.match(textOf(html), /Each dot is a comment\. Dashed: the inclusion threshold/);

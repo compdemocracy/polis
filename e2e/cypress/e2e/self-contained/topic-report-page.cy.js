@@ -62,7 +62,7 @@ describe('Topic report page', () => {
   }
   const drawn = () => cy.get('#report[data-state="report"]', { timeout: 20000 })
 
-  it('shows how the groups differ, the statements and every topic; a sentence opens its comment, a topic its numbers', () => {
+  it('shows the contents, how to read it, how the groups differ, the statements and every topic open; a sentence opens its comment, a topic closes and opens', () => {
     withFixture('three-groups.report')
     // Where the comments sit on the run's own map, for the small map beside a narrative report.
     cy.intercept('GET', '**/api/v3/delphi/topicMap*', (req) => {
@@ -72,7 +72,16 @@ describe('Topic report page', () => {
     cy.visit(PAGE)
     drawn()
     cy.get('body').should('have.css', 'background-color', 'rgb(255, 255, 255)')
-    cy.get('main h2').first().should('have.text', 'How the groups differ')
+    // A bold table of contents first, then how to read it, then how the groups differ.
+    cy.get('header.top + #contents').should('exist')
+    cy.get('#contents > ol > li > a').first().should('have.text', 'Overview')
+    cy.get('main h2').first().should('have.text', 'How to read it')
+    cy.get('main h2').eq(1).should('have.text', 'How the groups differ')
+    cy.get('#read').should('not.contain.text', 'People were put into groups')
+    cy.get('#groups').should('not.exist')
+    cy.contains('#contents a', 'How to read it').click()
+    cy.location('hash').should('equal', '#read')
+    cy.get('.pbar').should('not.be.visible')
     cy.get('#differ .intro').should('not.exist')
     cy.get('#differ .gc').should('have.length', 3)
     cy.get('#statements .unit').should('have.length', 1)
@@ -112,11 +121,16 @@ describe('Topic report page', () => {
     // A topic with no narrative report and no collective statement says, in words alone, that it can be generated.
     cy.get('#t-0_1 .sr-h .c-l').should('have.text', 'Generate this with your Anthropic key').find('a, button, input').should('not.exist')
 
-    cy.get('#t-1_1 .sr-h').click()
+    // Every topic is open from the start, its collective statement before its narrative report; a reader can close one and open it again.
+    cy.get('.trs .sr-h[aria-expanded="true"]').should('have.length', 4)
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
+    cy.get('#t-1_1 .sr-b .in > :first-child').should('have.class', 'statement')
     cy.get('#t-1_1 .loc circle.in').should('have.length', 5)
     cy.then(() => expect(mapAsked).to.deep.equal([`?report_id=${REPORT_ID}&job_id=00000000-0000-4000-8000-000000000001`]))
-    cy.get('#t-0_1 .sr-h').click()
+    cy.get('#t-1_1 .sr-h').click()
+    cy.get('#t-1_1 .sr-b').should('not.be.visible')
+    cy.get('#t-1_1 .sr-h').should('have.attr', 'aria-expanded', 'false').click()
+    cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
     cy.get('#t-0_1 .sr-b').should('be.visible').and('not.contain.text', 'Narrative report').find('.cr').should('have.length', 3)
 
     cy.contains('[data-sort]', 'Most comments').click()
@@ -149,8 +163,21 @@ describe('Topic report page', () => {
     drawn()
     cy.get('.trs .sr').should('have.length', 13)
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
-    cy.get('.sr-h').first().click()
-    cy.get('.sr-b .swarm circle').should('have.length.greaterThan', 10)
+    cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
+    // Once the contents have scrolled away, a bar is locked to the top: Top, Section and Sort.
+    cy.get('.pbar').should('not.be.visible')
+    cy.get('#table').scrollIntoView()
+    cy.get('.pbar').should('be.visible').and('have.css', 'position', 'fixed')
+    cy.get('.pbar select').select('Most comments')
+    cy.get('[data-sort="comments"]').should('have.attr', 'aria-pressed', 'true')
+    cy.window().should((win) => expect(win.document.getElementById('table').getBoundingClientRect().top).to.be.within(0, 80))
+    cy.get('.trs .sr').eq(1).scrollIntoView()
+    cy.window().then((win) => win.scrollBy(0, 20))
+    cy.get('.pbar [data-to="section"]').click()
+    cy.window().should((win) => expect(win.document.querySelectorAll('.trs .sr')[1].getBoundingClientRect().top).to.be.within(40, 80))
+    cy.get('.pbar [data-to="top"]').click()
+    cy.window().its('scrollY').should('equal', 0)
+    cy.get('.pbar').should('not.be.visible')
     expectQuiet()
   })
 

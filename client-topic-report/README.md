@@ -16,8 +16,9 @@ document, `polis-topic-report/1`, from `GET /api/v3/delphi/topicReport`; what is
 in it is in `queue-rs/polis-contracts/README.md`. While that route is off, or
 nothing is stored, the page says so in one line.
 
-When a narrative report is first opened it also asks for the stored topic map of
-the report's own run, only for where its comments sit. Without it that small map
+When the page is drawn, with every topic open, it also asks for the stored topic
+map of the report's own run, only for where the comments of a narrative report
+sit. Without it that small map
 is left out.
 
 ## What it holds to

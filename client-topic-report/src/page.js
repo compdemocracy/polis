@@ -191,7 +191,30 @@ function sort(b) {
       places.set(t.id, i + 1);
     });
   press(all("[data-sort]"), b);
+  all("[data-sort-select]").forEach((s) => (s.value = b.dataset.sort));
   all("[data-scatter]").forEach((el) => drawScatter(el, true));
+}
+
+/* ---- the bar at the top of a phone ---- */
+function toTop() {
+  window.scrollTo({ top: 0 });
+  history.replaceState(null, "", location.pathname + location.search);
+  const h1 = document.querySelector("h1");
+  h1.setAttribute("tabindex", "-1");
+  h1.focus({ preventScroll: true });
+}
+/* The part being read: the last part, or opened topic, whose start is above the bar's lower edge. */
+function sectionNow() {
+  const bar = document.querySelector(".pbar");
+  const line = (bar ? bar.getBoundingClientRect().bottom : 0) + 1;
+  const parts = all("#top, #contents, #read, #differ, #statements, #reject, #table, #made, .sr");
+  return parts.filter((el) => el.getBoundingClientRect().top <= line).pop() || parts[0];
+}
+function sortFromBar(select) {
+  const b = document.querySelector(`[data-sort="${select.value}"]`);
+  if (!b) return;
+  sort(b);
+  document.getElementById("table").scrollIntoView();
 }
 
 /* ---- every comment of a topic, when it is opened ---- */
@@ -241,6 +264,7 @@ const ACTIONS = [
   ["[data-go]", (el) => go("t-" + el.dataset.go)],
   [".sr-h", (el) => openRow(el.closest(".sr"))],
   ["[data-sort]", sort],
+  ["[data-to]", (el) => (el.dataset.to === "top" ? toTop() : sectionNow().scrollIntoView())],
   ["[data-comments]", (el) => fillComments(el.closest(".every"), el.dataset.comments)],
   [
     "[data-colours]",
@@ -276,6 +300,9 @@ function listen() {
     }
   });
   window.addEventListener("popstate", () => goToHash("instant"));
+  document.addEventListener("change", (event) => {
+    if (event.target.matches("[data-sort-select]")) sortFromBar(event.target);
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeComment();
   });
@@ -288,15 +315,16 @@ function listen() {
     true,
   );
   const top = document.querySelector(".totop");
-  const showTop = () => (top.hidden = window.scrollY < window.innerHeight);
+  const bar = document.querySelector(".pbar");
+  const toc = document.getElementById("contents");
+  const showTop = () => {
+    top.hidden = window.scrollY < window.innerHeight;
+    if (bar && toc) bar.hidden = toc.getBoundingClientRect().bottom > 0;
+  };
   window.addEventListener("scroll", showTop, { passive: true });
   top.addEventListener("click", (event) => {
     event.preventDefault();
-    window.scrollTo({ top: 0 });
-    history.replaceState(null, "", location.pathname + location.search);
-    const h1 = document.querySelector("h1");
-    h1.setAttribute("tabindex", "-1");
-    h1.focus({ preventScroll: true });
+    toTop();
   });
 }
 
@@ -315,6 +343,7 @@ function draw() {
   root.innerHTML = html + '<a class="totop" href="#top" hidden>↑ Back to top</a>';
   listen();
   watch(root);
+  fillPlaces(root);
   if (address.view === "report") goToHash("instant");
   root.dataset.state = "report";
 }

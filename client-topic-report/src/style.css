@@ -1710,7 +1710,8 @@ p + .tw {
 #statements,
 #table,
 #read,
-#groups,
+#apart,
+#contents,
 #made {
   scroll-margin-top: 16px;
 }
@@ -1998,4 +1999,135 @@ h1:focus {
   padding: 16px;
   border: 1px solid currentColor;
   line-height: 1.5;
+}
+
+/* ---- the contents, at the top ---- */
+.toc {
+  margin-top: 44px;
+  border-top: 3px solid var(--ink);
+  padding-top: 12px;
+}
+.toc > .label {
+  font-weight: 600;
+  color: var(--ink);
+}
+.toc > ol {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px 40px;
+  margin-top: 12px;
+}
+.toc > ol > li > a {
+  font-size: 25px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  text-decoration: none;
+}
+.toc > ol > li > a:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+.toc small {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink2);
+  margin-left: 4px;
+}
+.toc .sub {
+  margin-top: 6px;
+}
+.toc .sub li {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.35;
+  padding: 3px 0;
+}
+
+/* ---- an opened topic: its collective statement first, as wide as the narrative report beside it ---- */
+.sr.full .in > .statement {
+  max-width: var(--measure);
+}
+.sr-b .statement + .kind {
+  margin-top: 36px !important;
+}
+
+/* ---- on a phone, the bar locked to the top once the contents have scrolled away ---- */
+.pbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #fff;
+  border-bottom: 1px solid var(--ink);
+}
+.pbar[hidden] {
+  display: none;
+}
+.pbar button {
+  appearance: none;
+  background: #fff;
+  color: var(--ink);
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  font-size: 15px;
+  line-height: 1;
+  padding: 10px 11px;
+  min-height: 40px;
+  white-space: nowrap;
+}
+.pbar label {
+  margin-left: auto;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink2);
+  min-width: 0;
+}
+.pbar label span {
+  white-space: nowrap;
+}
+.pbar select {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 15px;
+  color: var(--ink);
+  min-height: 40px;
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  background: #fff;
+  padding: 0 6px;
+}
+@media (min-width: 721px) {
+  .pbar {
+    display: none !important;
+  }
+}
+@media (max-width: 1000px) {
+  .toc > ol {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .toc > ol {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .toc > ol > li > a {
+    font-size: 23px;
+  }
+  .totop {
+    display: none !important;
+  }
+  #report [id] {
+    scroll-margin-top: 64px;
+  }
 }
