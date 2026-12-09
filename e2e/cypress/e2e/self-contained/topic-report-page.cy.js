@@ -139,6 +139,14 @@ describe('Topic report page', () => {
     cy.get('#t-1_1 .sr-h .swarm.mini svg').should('have.attr', 'height', '44')
     // A topic with no narrative report and no collective statement says, in words alone, that it can be generated.
     cy.get('#t-0_1 .sr-h .c-l').should('have.text', 'Generate this with your Anthropic key').find('a, button, input').should('not.exist')
+    // No number before a topic: its name leads the row, larger, and each topic is in a box of its own.
+    cy.get('.trs .rk').should('not.exist')
+    cy.get('#t-1_1 .sr-h > :first-child').should('have.class', 'nm').and('have.css', 'font-size', '22px')
+    cy.get('#t-1_1').should('have.css', 'border-top-style', 'solid').and('have.css', 'border-left-style', 'solid')
+    // The legend, the importance key with it, stands across from "Topics", above the orders and the column names.
+    cy.get('#table .bar2 .tl h2 + .lg.ls').should('contain.text', 'Each dot is a comment.').and('contain.text', 'share of votes that said important')
+    cy.get('#table .bar2 .tl + .sorts').should('exist')
+    cy.get('#table > .key, #table > .lg').should('not.exist')
 
     // Every topic is open from the start, its collective statement before its narrative report; a reader can close one and open it again.
     cy.get('.trs .sr-h[aria-expanded="true"]').should('have.length', 4)
@@ -188,6 +196,11 @@ describe('Topic report page', () => {
     cy.get('#contents a[href^="#t-"]').should('not.exist')
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
     cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
+    // No number before a topic; its name leads, and the boxes stay inside the page.
+    cy.get('.trs .rk').should('not.exist')
+    cy.get('.trs .sr .sr-h > :first-child').first().should('have.class', 'nm').and('have.css', 'font-size', '20px')
+    cy.get('#table .bar2 .tl .lg.ls').should('contain.text', 'share of votes that said important')
+    cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     // Once the contents have scrolled away, a bar is locked to the top: Top, Section and Sort.
     cy.get('.pbar').should('not.be.visible')
     cy.get('#table').scrollIntoView()

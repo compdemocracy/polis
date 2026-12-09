@@ -123,7 +123,7 @@ function row(report, links, t) {
   const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b><span class="swarm mini" data-swarm="${t.id}" data-mini></span><em>${t.consensus.toFixed(2)}</em></span>`;
   const texts = t.narrative || t.statement ? (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "") : "<span>Generate this with your Anthropic key</span>";
   return (
-    `<section class="sr${t.narrative ? " full" : ""} open" id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true"><span class="rk">${t.place}</span>` +
+    `<section class="sr${t.narrative ? " full" : ""} open" id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">` +
     `<span class="nm">${esc(t.name)}${t.inside ? `<small>in ${esc(t.inside.name)}</small>` : ""}</span>` +
     `<span class="c-n">${plural(t.comments.length, "comment")}<small>${plural(t.votes, "vote")}</small><small>average ${num(Math.round(t.votes / t.comments.length))} per comment</small></span>` +
     `${important}${consensus}<span class="c-l">${texts}</span></button></h3><div class="sr-b">${topicBody(report, links, t)}</div></section>`
@@ -144,34 +144,35 @@ export function topicOrders(report) {
   return orders;
 }
 
-function stripLegend(report) {
+/* The table's legend, at the top across from its heading: the dots of the mini charts, then the importance bar. */
+function tableLegend(report) {
   const has = (kind) => report.topics.flatMap((t) => t.comments).filter((c) => c.kind === kind);
   const li = (mark, text) => `<li>${mark}${text}</li>`;
   const yes = has("yes");
   const no = has("no");
   const agreeing = yes.every((c) => c.sameSide || report.groups.length === 1) ? `: ${report.say.agree}` : "";
-  return (
-    `<ul class="lg ls"><li>Each dot is a comment.</li><li><b>Dashed:</b>&nbsp;the inclusion threshold</li>` +
-    (report.statements.length ? li(dotMark("yes", true), "in the collective statement") : "") +
-    (yes.length ? li(dotMark("yes"), "enough consensus to include" + agreeing) : "") +
-    (no.length ? li(dotMark("no"), rejectedWords(report, no) === report.say.disagree ? `enough to include: ${report.say.disagree}` : "enough to include, on disagreeing") : "") +
-    (has("not").length ? li(dotMark("not"), "not enough consensus to include") : "") +
-    (has("few").length ? li(dotMark("few"), "too few votes") : "") +
-    "</ul>"
-  );
+  const dots = !report.groups.length
+    ? ""
+    : "<li>Each dot is a comment.</li><li><b>Dashed:</b>&nbsp;the inclusion threshold</li>" +
+      (report.statements.length ? li(dotMark("yes", true), "in the collective statement") : "") +
+      (yes.length ? li(dotMark("yes"), "enough consensus to include" + agreeing) : "") +
+      (no.length ? li(dotMark("no"), rejectedWords(report, no) === report.say.disagree ? `enough to include: ${report.say.disagree}` : "enough to include, on disagreeing") : "") +
+      (has("not").length ? li(dotMark("not"), "not enough consensus to include") : "") +
+      (has("few").length ? li(dotMark("few"), "too few votes") : "");
+  const important = report.byImportance ? li('<i class="sw imp-sw"></i>', `share of votes that said important; the line is the whole conversation, ${pct(report.importance)}`) : "";
+  return dots || important ? `<ul class="lg ls">${dots}${important}</ul>` : "";
 }
 
 function table(report, links) {
   if (!report.topics.length) return "";
   const sorts = topicOrders(report).map(([key, name], i) => `<button type="button" data-sort="${key}" ${pressed(i === 0)}>${name}</button>`).join("");
   const head =
-    '<div class="th" aria-hidden="true"><span></span><span>Topic</span><span>Comments and votes</span>' +
+    '<div class="th" aria-hidden="true"><span>Topic</span><span>Comments and votes</span>' +
     (report.byImportance ? '<span class="imp">Important: share of votes</span>' : "") +
     (report.groups.length ? `<span class="cg-h">Group-informed consensus<i><u>← ${report.say.disagree}</u><u>${report.say.agree} →</u></i></span>` : "") +
     "<span></span></div>";
-  const key = report.byImportance ? `<p class="key"><span><i class="sw imp-sw"></i>share of votes that said important; the line is the whole conversation, ${pct(report.importance)}</span></p>` : "";
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
-  return `<section class="table${without}" id="table"><div class="bar2"><h2>Topics</h2><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}${report.groups.length ? stripLegend(report) : ""}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div>${key}</section>`;
+  return `<section class="table${without}" id="table"><div class="bar2"><div class="tl"><h2>Topics</h2>${tableLegend(report)}</div><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
 }
 
 /* ---- how to read it ---- */

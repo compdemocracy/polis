@@ -188,7 +188,6 @@ function sort(b) {
     .forEach((t, i) => {
       const row = document.getElementById("t-" + t.id);
       list.append(row);
-      row.querySelector(".rk").textContent = i + 1;
       places.set(t.id, i + 1);
     });
   press(all("[data-sort]"), b);

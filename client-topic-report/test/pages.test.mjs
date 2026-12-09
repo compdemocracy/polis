@@ -5,6 +5,7 @@ import { bars, commentRows, evidence, meta } from "../src/marks.js";
 import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { statementPage } from "../src/statement.js";
+import { esc, pct } from "../src/words.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
 
 const NAMES = ["three-groups.report", "three-groups.reader", "biodiversity.report"];
@@ -296,6 +297,34 @@ test("the topics table: each row has the topic's mini chart; no above or below t
   absent(html, /class="strip"|Above the line|Below:|on the same side|opposite sides/);
   for (const t of report.topics) assert.match(html, new RegExp(`<span class="swarm mini" data-swarm="${t.id}" data-mini></span>`));
   assert.match(textOf(html), /Each dot is a comment\. Dashed: the inclusion threshold/);
+});
+
+test("the topics table: each topic's name leads its row, with no number; the legend, the importance key with it, stands across from the heading, above the orders and the column names", () => {
+  let withImportance = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const page = overviewPage(report, links);
+    const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
+    absent(html, /class="rk"|<p class="key">/, name);
+    for (const t of report.topics) assert.ok(html.includes(`id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true"><span class="nm">${esc(t.name)}`), `${name}: topic ${t.id} starts with its name`);
+    assert.ok(html.includes('<div class="th" aria-hidden="true"><span>Topic</span>'), `${name}: the column names start with Topic`);
+    const legend = html.indexOf('<ul class="lg ls">');
+    if (!report.groups.length && !report.byImportance) {
+      assert.equal(legend, -1, name);
+      continue;
+    }
+    assert.ok(html.indexOf('<div class="tl"><h2>Topics</h2><ul class="lg ls">') >= 0, `${name}: the legend is across from the heading`);
+    const end = html.indexOf("</ul>", legend);
+    assert.ok(end < html.indexOf('class="seg sorts"') && end < html.indexOf('class="th"'), `${name}: the legend is above the orders and the column names`);
+    const words = textOf(html.slice(legend, end));
+    assert.equal(/Each dot is a comment./.test(words), report.groups.length > 0, name);
+    if (report.byImportance) {
+      withImportance++;
+      assert.ok(words.includes(`share of votes that said important; the line is the whole conversation, ${pct(report.importance)}`), `${name}: the importance key is in the legend`);
+      assert.equal(html.split("share of votes that said important").length, 2, `${name}: and nowhere else in the table`);
+    }
+  }
+  assert.ok(withImportance > 0);
 });
 
 test("the topics table: a topic with no narrative report and no collective statement says, in words alone, that it can be generated", () => {
