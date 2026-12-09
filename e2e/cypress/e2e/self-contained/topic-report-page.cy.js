@@ -62,7 +62,7 @@ describe('Topic report page', () => {
   }
   const drawn = () => cy.get('#report[data-state="report"]', { timeout: 20000 })
 
-  it('shows the contents, how to read it, how the groups differ, the statements and every topic open; a sentence opens its comment, a topic closes and opens', () => {
+  it('shows the contents, how the groups differ, how to read it, the statements and every topic open; a sentence opens its comment, a topic closes and opens', () => {
     withFixture('three-groups.report')
     // Where the comments sit on the run's own map, for the small map beside a narrative report.
     cy.intercept('GET', '**/api/v3/delphi/topicMap*', (req) => {
@@ -72,11 +72,15 @@ describe('Topic report page', () => {
     cy.visit(PAGE)
     drawn()
     cy.get('body').should('have.css', 'background-color', 'rgb(255, 255, 255)')
-    // A bold table of contents first, then how to read it, then how the groups differ.
+    // A bold table of contents first, then how the groups differ, then how to read it; what sets the groups apart is gone.
     cy.get('header.top + #contents').should('exist')
     cy.get('#contents > ol > li > a').first().should('have.text', 'Overview')
-    cy.get('main h2').first().should('have.text', 'How to read it')
-    cy.get('main h2').eq(1).should('have.text', 'How the groups differ')
+    cy.get('#contents > ol > li > a').eq(1).should('have.text', 'How the groups differed')
+    cy.get('#contents > ol > li > a').eq(2).should('have.text', 'How to read it')
+    cy.get('main h2').first().should('have.text', 'How the groups differ')
+    cy.get('main h2').eq(1).should('have.text', 'How to read it')
+    cy.get('#apart, #contents a[href="#apart"]').should('not.exist')
+    cy.get('main').should('not.contain.text', 'sets the groups apart')
     cy.get('#read').should('not.contain.text', 'People were put into groups')
     // The example comment shown open in how to read it has no status line and no number.
     cy.get('#read .ev.is-open .ev-t').should('have.length', 1)
@@ -100,6 +104,14 @@ describe('Topic report page', () => {
     cy.get('.ev[data-open]').should('not.exist')
     cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
     cy.get('.ev[data-open="1"]').should('contain.text', 'It is in the collective statement.')
+    // A comment opened from a sentence in a group card has its text and votes, and no status line.
+    cy.get('#differ .gc .ev-b').first().click()
+    cy.get('#differ .gc .ev[data-open]').should('have.length', 1).find('.ev-t').should('have.length', 1)
+    cy.get('#differ .gc .ev[data-open] .bars').should('have.length', 1)
+    cy.get('#differ .gc .ev[data-open] .km-t').should('not.exist')
+    cy.get('#differ .gc .ev[data-open]').should('not.contain.text', 'consensus to include').and('not.contain.text', 'comment ')
+    cy.get('body').type('{esc}')
+    cy.get('.ev[data-open]').should('not.exist')
     // A row of the comments most representative of the groups opens to its bars, in place of its mini graphic, and closes back to it.
     cy.get('#differ .lr .lb').first().click()
     cy.get('#differ .lr .ev').should('not.exist')
@@ -112,13 +124,14 @@ describe('Topic report page', () => {
     cy.get('#differ .lr .lb').first().click()
     cy.get('#differ .lr .lb').first().click()
     cy.get('#differ .lr .pic .bars').should('not.exist')
-    // The group voting mini graphic chooser stands after how the groups differ, and still redraws every mini graphic.
+    // The group voting mini graphic chooser stands after how to read it, and still redraws every mini graphic.
     cy.get('header.top [data-drawing]').should('not.exist')
-    cy.get('#differ + .mgc [data-drawing]').should('have.length', 3)
-    cy.get('#differ + .mgc [data-drawing="pile"]').click()
+    cy.get('#differ + .col + .mgc [data-drawing]').should('have.length', 3)
+    cy.get('#differ + .col #read').should('exist')
+    cy.get('#differ + .col + .mgc [data-drawing="pile"]').click()
     cy.get('#differ .lr .pic svg.mg-pile').should('have.length.greaterThan', 0)
     cy.get('#differ .lr .pic svg.mg-rows').should('not.exist')
-    cy.get('#differ + .mgc [data-drawing="rows"]').click()
+    cy.get('#differ + .col + .mgc [data-drawing="rows"]').click()
     // Each topic row has the topic's chart in small: its dots, and nothing to click on them.
     cy.get('#t-1_1 .sr-h .swarm.mini svg circle.pt2').should('have.length', 5)
     cy.get('.sr-h .swarm.mini [data-dot]').should('not.exist')
@@ -138,6 +151,8 @@ describe('Topic report page', () => {
     cy.get('#t-1_1 .sr-h').should('have.attr', 'aria-expanded', 'false').click()
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
     cy.get('#t-0_1 .sr-b').should('be.visible').and('not.contain.text', 'Narrative report').find('.cr').should('have.length', 3)
+    // No comment in a list shows its number.
+    cy.get('.cr').should('not.contain.text', 'comment ')
 
     cy.contains('[data-sort]', 'Most comments').click()
     cy.get('.trs .sr').first().should('have.id', 't-1_1')

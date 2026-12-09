@@ -176,17 +176,17 @@ export function bars(report, c, tag = "div") {
   return `<${tag} class="bars${groups.length > 3 ? " many" : ""}" style="--cols:${groups.length}">${groups.join("")}</${tag}>`;
 }
 
-/* Where a comment stands, how many said important, and, in a list, its id.
-   Opened in place a comment shows no id; `withStatus: false` leaves out where it stands too. */
-export function meta(report, c, { withStatus = true, withId = true } = {}) {
+/* Where a comment stands and how many said important; never its id.
+   `withStatus: false` leaves out where it stands. */
+export function meta(report, c, { withStatus = true } = {}) {
   const important = !report.byImportance ? "" : c.important ? `<span class="imp">important to ${num(c.important)} of ${plural(c.voters, "voter")}</span>` : '<span class="dim">important to nobody who voted</span>';
   const where = withStatus && report.groups.length ? `<span class="km-t">${dotMark(c.kind)}${status(report, c)}</span>` : "";
-  const parts = where + important + (withId ? `<span class="dim">comment ${c.id}</span>` : "");
+  const parts = where + important;
   return parts ? `<p class="meta">${parts}</p>` : "";
 }
 
 /* A comment opened in place: its text, where it stands (unless `withStatus` is false) and its votes. */
-export const evidence = (report, c, withStatus = true) => `<p class="ev-t">${esc(c.text)}</p>${meta(report, c, { withStatus, withId: false })}${bars(report, c)}`;
+export const evidence = (report, c, withStatus = true) => `<p class="ev-t">${esc(c.text)}</p>${meta(report, c, { withStatus })}${bars(report, c)}`;
 /* A comment as a row of a list, with its place on the chart above it, if it has one. */
 export const commentRow = (report, c, label = "") => `<li class="cr"><span class="cn">${label}</span><div class="cb"><p class="ct">${esc(c.text)}</p>${meta(report, c)}</div>${bars(report, c)}</li>`;
 export const commentRows = (report, list, numbered) => `<ol class="crs">${list.map((c, i) => commentRow(report, c, numbered ? String(i + 1) : "")).join("")}</ol>`;

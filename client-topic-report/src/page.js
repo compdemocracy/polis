@@ -72,11 +72,12 @@ function closeComment() {
   all('[data-comment][aria-expanded="true"]').forEach((b) => b.setAttribute("aria-expanded", "false"));
   all(".pt2.on").forEach((d) => d.classList.remove("on"));
 }
-function box(id) {
+/* `withStatus` is false for a comment opened from a sentence in a group card of how the groups differ: there it has no status line. */
+function box(id, withStatus = true) {
   const el = document.createElement("div");
   el.className = "ev";
   el.dataset.open = id;
-  el.innerHTML = evidence(report, report.byId.get(id));
+  el.innerHTML = evidence(report, report.byId.get(id), withStatus);
   return el;
 }
 /* What was chosen stays where it is on the screen. */
@@ -100,7 +101,7 @@ function openFromButton(b) {
       pic.innerHTML = bars(report, report.byId.get(id), "span");
       return;
     }
-    const el = box(id);
+    const el = box(id, !b.closest("#differ .gc"));
     const item = b.closest(".every li");
     if (item) item.append(el);
     else b.closest("p").after(el);

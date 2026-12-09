@@ -1,7 +1,7 @@
 /* How the groups differ: what each group's votes say, in words where they are
    written, then the comments the math chose as most representative, with where
-   each group stands on each, and beside them what sets the groups apart (`apart`).
-   With fewer than two groups, or with none of these, there is no such section. */
+   each group stands on each. With fewer than two groups, or with neither of
+   these, there is no such section. */
 import { picture } from "./marks.js";
 import { status } from "./report.js";
 import { votesLegend, words } from "./parts.js";
@@ -48,13 +48,13 @@ function ladder(report, comments) {
 
 const SPACE = String.fromCharCode(160); // one that does not break, so "Group A" stays on one line
 
-export function groupsSection(report, apart = "") {
+export function groupsSection(report) {
   if (report.groups.length < 2) return "";
   const lists = report.groups.map((g) => g.representative.filter((id) => report.byId.has(id)));
   const chosen = [...new Set(lists.flat())].map((id) => report.byId.get(id)).sort((a, b) => b.distance - a.distance);
   const text = new Map((report.difference ? report.difference.groups : []).map((g) => [g.group, g.sentences]));
   const written = [...text.values()].some((s) => s.length);
-  if (!written && !chosen.length && !apart) return "";
+  if (!written && !chosen.length) return "";
 
   const cited = (s) => ({ clauses: s.clauses.map((c) => ({ text: c.text.replace(/\bGroup ([A-Z])\b/g, "Group" + SPACE + "$1"), citations: c.claims.map((claim) => claim.comment) })) });
   const groupCard = (g) => {
@@ -71,7 +71,6 @@ export function groupsSection(report, apart = "") {
     (chosen.length
       ? `<figure class="plate fig"><figcaption>The comments most representative of the groups</figcaption><p class="sub">Polis’s math chooses them: for each group, the comments it voted on most unlike everyone else.${onAll}</p>${ladder(report, chosen)}</figure>`
       : "") +
-    apart +
     "</section>"
   );
 }

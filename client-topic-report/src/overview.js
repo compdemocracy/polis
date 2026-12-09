@@ -1,5 +1,5 @@
-/* /report_polis2_beta/<report id>: a table of contents, how to read it, how the
-   groups differ, the collective statements, and the topics by importance and
+/* /report_polis2_beta/<report id>: a table of contents, how the groups differ,
+   how to read it, the collective statements, and the topics by importance and
    consensus, every one open. A topic with no narrative report and no statement
    has its numbers, and in the table, where those would be, the words that it can
    be generated with an Anthropic key. */
@@ -16,7 +16,7 @@ const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
 /* The comment important to the most people; where nobody could say, the one most people voted on. */
 const example = (report) => report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
 
-/* The choice of drawing for every group voting mini graphic on the page; it stands after how the groups differ. */
+/* The choice of drawing for every group voting mini graphic on the page; it stands after how to read it. */
 function drawingChooser(report) {
   if (!report.groups.length) return "";
   const c = example(report);
@@ -189,20 +189,6 @@ function reading(report) {
   );
 }
 
-/* The comments the groups voted on most differently, of those enough people voted on; it stands in how the groups differ. */
-function apart(report) {
-  if (report.groups.length < 2) return "";
-  const least = Math.min(100, report.people / 4);
-  const chosen = report.comments
-    .filter((c) => c.stand === "opposed" && c.voters >= least)
-    .sort((a, b) => b.distance - a.distance)
-    .slice(0, 6)
-    .sort((a, b) => b.share[0] - a.share[0]);
-  if (!chosen.length) return "";
-  const which = chosen.length === 1 ? "the comment" : `the ${chosen.length} comments`;
-  return `<figure class="plate fig" id="apart"><figcaption>What sets the groups apart: ${which} they voted on most differently</figcaption>${commentRows(report, chosen, false)}</figure>`;
-}
-
 /* The statements, most important topic first; then those that rest on a comment
    all groups disagree with, which is consensus too, under a heading of their own. */
 function statements(report, links) {
@@ -231,8 +217,8 @@ function contents(report, links, has) {
   return (
     '<nav class="toc" id="contents" aria-label="Contents"><p class="label">Contents</p><ol>' +
     item("#top", "Overview") +
+    (has.differ ? item("#differ", "How the groups differed") : "") +
     (has.read ? item("#read", "How to read it") : "") +
-    (has.differ ? item("#differ", "How the groups differed", has.apart ? '<ul class="sub"><li><a href="#apart">What sets the groups apart</a></li></ul>' : "") : "") +
     (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
     (report.statements.length ? item("#statements", "Collective statements" + count(report.statements.length), list(report.statements, "s-")) : "") +
     (report.topics.length ? item("#table", "Every topic" + count(report.topics.length), list(report.topics, "t-")) : "") +
@@ -253,11 +239,10 @@ function phoneBar(report) {
 
 export function overviewPage(report, links) {
   const read = reading(report);
-  const apartFigure = apart(report);
-  const differ = groupsSection(report, apartFigure);
-  const has = { read: !!read, differ: !!differ, apart: !!apartFigure };
+  const differ = groupsSection(report);
+  const has = { read: !!read, differ: !!differ };
   return (
-    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}<div class="col">${read}</div>${differ}${drawingChooser(report)}` +
+    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}<div class="col">${read}</div>${drawingChooser(report)}` +
     `${statements(report, links)}${plot(report)}${table(report, links)}` +
     `<div class="col"><section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>${phoneBar(report)}`
   );
