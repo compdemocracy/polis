@@ -232,7 +232,7 @@ function phoneBar(report) {
 
 export function overviewPage(report, links) {
   const read = reading(report);
-  const differ = groupsSection(report);
+  const differ = groupsSection(report, example(report));
   const has = { read: !!read, differ: !!differ };
   return (
     `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}<div class="col">${read}</div>${drawingChooser(report)}` +

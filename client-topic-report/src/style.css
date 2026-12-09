@@ -1783,6 +1783,41 @@ p + .tw {
   margin-top: auto;
   padding-top: 18px;
 }
+/* The key before the group cards, and each group card's own row. */
+.key1 {
+  margin: 18px 0 4px;
+}
+.key1 figcaption {
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink2);
+  margin-top: 6px;
+  max-width: 420px;
+}
+.callout {
+  display: block;
+  overflow: visible;
+}
+.callout text {
+  font: 600 14px var(--sans);
+  fill: var(--ink);
+}
+.callout .ldr {
+  fill: none;
+  stroke: var(--ink3);
+  stroke-width: 1;
+}
+.own-at {
+  display: inline-block;
+  margin-left: 8px;
+  vertical-align: 1px;
+}
+.own-mark .own {
+  fill: var(--ink);
+}
+.own-mark .oth {
+  fill: var(--rule);
+}
 .sub {
   font-size: 15px;
   color: var(--ink2);

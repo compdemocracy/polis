@@ -10,12 +10,11 @@ import { esc, num } from "./words.js";
 /* ---- a topic's comments: up, more votes; every comment's dot the same size ---- */
 
 /* The mini version: the same dots, threshold lines and votes scale, with no words
-   or numbers around them, and its dots do not open a comment. Its height grows with
-   the topic's comments: 32 px for one, 16 px more for each tenfold (48 at ten), and
-   64 px from a hundred on. It is the least height at which, measured on both
-   fixtures from 150 to 700 px wide, no topic's dots are pushed off their own place
-   more than at 64 px (by more than half a pixel on average or a pixel at most). */
-export const miniHeight = (n) => Math.min(64, Math.ceil(32 + 16 * Math.log10(Math.max(1, n))));
+   or numbers around them and no line along its bottom, and its dots do not open a
+   comment. Every topic's is the full height of its row: the height of the row's cell
+   of comments, votes and average per comment (63.2 px at laptop width, measured on
+   both fixtures). */
+export const MINI_HEIGHT = 63;
 
 export function swarm(report, topic, W, { cites = null, numbered = false, mini = false } = {}) {
   const line = report.rule.consensus;
@@ -25,7 +24,7 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
   const left = mini ? 2 : 40;
   const right = mini ? 2 : 8;
   const top = mini ? 4 : 22;
-  const height = mini ? miniHeight(n) - 5 : n > 100 ? 250 : n > 20 ? 168 : 118;
+  const height = mini ? MINI_HEIGHT - 5 : n > 100 ? 250 : n > 20 ? 168 : 118;
   const narrow = W < 470;
   const H = top + height + (mini ? 1 : narrow ? 40 : 24);
   const bottom = top + height;
@@ -96,7 +95,7 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
   let s = "";
   for (const v of ticks) s += `<line class="tk" x1="${left}" x2="${W}" y1="${f1(y(v))}" y2="${f1(y(v))}"/>` + (mini ? "" : `<text text-anchor="end" x="${left - 6}" y="${f1(y(v) + 4)}">${v < 10000 ? v : v / 1000 + "k"}</text>`);
   for (const v of [xl, xr]) s += `<line class="th2" x1="${f1(v)}" x2="${f1(v)}" y1="${top - 4}" y2="${bottom}"/>`;
-  s += `<line class="ax" x1="${left}" x2="${W}" y1="${bottom}" y2="${bottom}"/>`;
+  if (!mini) s += `<line class="ax" x1="${left}" x2="${W}" y1="${bottom}" y2="${bottom}"/>`;
   if (!mini) s += `<text x="0" y="12">votes</text><text text-anchor="middle" x="${f1(mid)}" y="12">inclusion threshold</text>` + arrow(mid - 60, xl + 3) + arrow(mid + 60, xr - 3);
   for (const o of dots) {
     const X = +f1(o.x);

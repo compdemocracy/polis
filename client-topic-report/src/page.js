@@ -2,7 +2,7 @@
    reads the report once, draws the page the address names, and answers what is
    chosen on it. */
 import { locator, scatter, swarm } from "./charts.js";
-import { lane } from "./groups.js";
+import { callout, lane, ownMark } from "./groups.js";
 import { bars, evidence, picture, pictureButton } from "./marks.js";
 import { howPage } from "./how.js";
 import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
@@ -230,6 +230,8 @@ function redraw(inside = document) {
   if (drawing === "rows" && inside !== document) return;
   all(".ev-b", inside).forEach((b) => (b.innerHTML = picture(report, report.byId.get(Number(b.dataset.comment)), drawing)));
   all("[data-picture]:not([data-open])", inside).forEach((s) => (s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing)));
+  all("[data-key]", inside).forEach((k) => (k.innerHTML = callout(report, report.byId.get(Number(k.dataset.key)), drawing)));
+  all("[data-own]", inside).forEach((s) => (s.innerHTML = ownMark(report, Number(s.dataset.own), drawing)));
 }
 
 /* Share: the address of the statement's own page, through the phone's own share or onto the clipboard. */

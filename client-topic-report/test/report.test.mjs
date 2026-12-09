@@ -4,7 +4,7 @@ import { lane, lettersAt } from "../src/groups.js";
 import { interval } from "../src/marks.js";
 import { finding, method, notUsed, readDocument, status, votesAxis } from "../src/report.js";
 import { days, modelName, smart } from "../src/words.js";
-import { miniHeight, scatter, swarm } from "../src/charts.js";
+import { MINI_HEIGHT, scatter, swarm } from "../src/charts.js";
 import { fixture, withGroups } from "./fixtures.mjs";
 
 const town = readDocument(fixture("three-groups.report"));
@@ -122,7 +122,7 @@ test("every comment of a topic is one dot on its chart and one in the table, on 
   }
 });
 
-test("the mini version in the table is the topic's own chart, small: its dots, threshold and scale, and no words", () => {
+test("the mini version in the table is the topic's own chart, small: its dots, threshold and scale, and no words and no line along its bottom", () => {
   for (const report of [town, nature]) {
     for (const t of report.topics) {
       const full = swarm(report, t, 250, { cites: t.cites });
@@ -131,16 +131,19 @@ test("the mini version in the table is the topic's own chart, small: its dots, t
       assert.equal(mini.split('class="th2"').length, 3, "both inclusion threshold lines");
       assert.equal(mini.split('class="tk"').length, full.split('class="tk"').length, "the same votes scale");
       assert.doesNotMatch(mini, /<text|data-dot|class="ar"/, "no words, no arrows, and its dots open nothing");
-      const h = miniHeight(t.comments.length);
-      assert.match(mini, new RegExp(`^<svg viewBox="0 0 250 ${h}" height="${h}"`));
+      assert.doesNotMatch(mini, /class="ax"/, "no line along its bottom");
+      assert.match(full, /class="ax"/, "the full chart keeps its line");
+      assert.match(mini, new RegExp(`^<svg viewBox="0 0 250 ${MINI_HEIGHT}" height="${MINI_HEIGHT}"`));
       assert.match(full, /data-dot=/);
     }
   }
 });
 
-test("the mini version is as tall as its topic's comments need: 32 px for one, 48 for ten, 64 from a hundred", () => {
-  assert.deepEqual([1, 3, 5, 10, 13, 30, 99, 100, 1000].map(miniHeight), [32, 40, 44, 48, 50, 56, 64, 64, 64]);
-  for (let n = 1; n < 300; n++) assert.ok(miniHeight(n + 1) >= miniHeight(n), String(n));
+test("the mini version has the full height of its row for every topic, few comments or many: 63 px, the row's cell of comments and votes", () => {
+  assert.equal(MINI_HEIGHT, 63);
+  const heights = new Set();
+  for (const report of [town, nature]) for (const t of report.topics) heights.add(+/height="(\d+)"/.exec(swarm(report, t, 250, { cites: t.cites, mini: true }))[1]);
+  assert.deepEqual([...heights], [63]);
 });
 
 test("the plot has every topic once, and its names do not lie on one another", () => {

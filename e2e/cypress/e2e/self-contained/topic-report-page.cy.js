@@ -94,6 +94,14 @@ describe('Topic report page', () => {
     cy.get('.pbar').should('not.be.visible')
     cy.get('#differ .intro').should('not.exist')
     cy.get('#differ .gc').should('have.length', 3)
+    // The key at the start: one comment's mini graphic, each group's letter joined to its row; each card's name marks its own row.
+    cy.get('#differ > h2 + figure.key1 .call svg.callout text').should('have.length', 3).then((t) => expect([...t].map((x) => x.textContent)).to.deep.equal(['A', 'B', 'C']))
+    cy.get('#differ figure.key1 svg.callout svg.mg-rows').should('have.length', 1)
+    cy.get('#differ .gc h3 .own-at svg.own-mark').should('have.length', 3)
+    cy.get('#differ .gc').each((card, i) => cy.wrap(card).find('h3 .own-mark rect').eq(i).should('have.class', 'own'))
+    // A statement card on the report has only how it was made under it.
+    cy.get('#s-1_1 footer p').should('have.length', 1).find('a.by').should('have.length', 1)
+    cy.get('#s-1_1 footer').should('not.contain.text', 'run on').and('not.contain.text', 'people,')
     cy.get('#statements .unit').should('have.length', 1)
     cy.get('.trs .sr').should('have.length', 4)
     cy.get('[data-scatter] circle').should('have.length', 4)
@@ -140,12 +148,20 @@ describe('Topic report page', () => {
     cy.get('#differ + .col + .mgc [data-drawing="pile"]').click()
     cy.get('#differ .lr .pic svg.mg-pile').should('have.length.greaterThan', 0)
     cy.get('#differ .lr .pic svg.mg-rows').should('not.exist')
+    // The key follows the drawing chosen; with Pile a card's name has no row to mark.
+    cy.get('#differ figure.key1 svg.callout svg.mg-pile').should('have.length', 1)
+    cy.get('#differ .gc h3 .own-at svg').should('not.exist')
+    cy.get('#differ + .col + .mgc [data-drawing="lanes"]').click()
+    cy.get('#differ figure.key1 svg.callout svg.mg-lanes').should('have.length', 1)
+    cy.get('#differ .gc h3 .own-at svg.own-mark').should('have.length', 3)
     cy.get('#differ + .col + .mgc [data-drawing="rows"]').click()
+    cy.get('#differ figure.key1 svg.callout svg.mg-rows').should('have.length', 1)
     // Each topic row has the topic's chart in small: its dots, and nothing to click on them.
     cy.get('#t-1_1 .sr-h .swarm.mini svg circle.pt2').should('have.length', 5)
     cy.get('.sr-h .swarm.mini [data-dot]').should('not.exist')
-    // Its height grows with the topic's comments: 44 px for five.
-    cy.get('#t-1_1 .sr-h .swarm.mini svg').should('have.attr', 'height', '44')
+    // Every topic's has the full height of its row, few comments or many, and no line along its bottom.
+    cy.get('.sr-h .swarm.mini svg').should('have.length', 4).each((svg) => expect(svg).to.have.attr('height', '63'))
+    cy.get('.sr-h .swarm.mini svg .ax').should('not.exist')
     // A topic with no narrative report and no collective statement says, in words alone, that it can be generated.
     cy.get('#t-0_1 .sr-h .c-l').should('have.text', 'Generate this with your Anthropic key').find('a, button, input').should('not.exist')
     // No number before a topic: its name leads the row, larger, and each topic is in a box of its own.
@@ -189,6 +205,9 @@ describe('Topic report page', () => {
     cy.get('.trace .tr').should('have.length', 3)
     // The same card as on the report: under the statement, closed at first.
     cy.get('.one .card .from > details.fold').should('not.have.attr', 'open').find('> summary').should('have.text', 'The comments on this topic')
+    // Its own page is shared, so its card keeps its whole footer.
+    cy.get('.one .card footer p').should('have.length', 3)
+    cy.get('.one .card footer').should('contain.text', 'run on').and('contain.text', 'people,').find('a.by').should('have.length', 1)
     cy.contains('a', 'How was this generated?').click()
     cy.location('pathname').should('equal', `${PAGE}/how`)
     drawn()

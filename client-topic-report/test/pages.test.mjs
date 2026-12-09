@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { callout, ownMark } from "../src/groups.js";
 import { howPage } from "../src/how.js";
 import { bars, commentRows, evidence, meta } from "../src/marks.js";
 import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
@@ -456,6 +457,61 @@ test("a statement card, on the report and on its own page: the line, the chart a
     }
   }
   assert.ok(cards > 2, String(cards));
+});
+
+test("a statement card's footer: on the report only how it was made; on the statement's own page, the whole footer", () => {
+  let checked = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const footers = (html) => [...html.matchAll(/<footer>([\s\S]*?)<\/footer>/g)].map((m) => m[1]);
+    for (const f of footers(overviewPage(report, links))) {
+      checked++;
+      assert.match(f, /^<p class="cv end"><a class="by" href="[^"]+">[^<]+<\/a><\/p>$/, name);
+      absent(f, /run on|polis\.example|people,/, name);
+      assert.ok(!textOf(f).includes(esc(report.title)), `${name}: no title`);
+    }
+    for (const t of report.statements) {
+      const [f] = footers(statementPage(report, links, t));
+      assert.ok(f.startsWith('<p class="cv"><b>Polis</b> run on polis.example</p>'), name);
+      assert.ok(f.includes(`<p class="cv">${esc(report.title)}</p>`), name);
+      assert.match(f, /<p class="cv end"><span>[\d,]+ people[^<]*<\/span><a class="by" href="[^"]+">[^<]+<\/a><\/p>$/, name);
+    }
+  }
+  assert.ok(checked >= 2, String(checked));
+});
+
+test("how the groups differ starts with the key, and each group card's name marks its own row", () => {
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = overviewPage(report, links);
+    if (report.groups.length < 2) {
+      absent(html, /class="key1"|class="own-at"/, name);
+      continue;
+    }
+    const n = report.groups.length;
+    const c = report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
+    const differ = html.slice(html.indexOf('id="differ"'), html.indexOf("</section>", html.indexOf('id="differ"')));
+    // The key: right after the heading, the example comment of how to read it, its mini graphic with each group's letter joined to its row.
+    assert.ok(differ.startsWith(`id="differ"><h2>How the groups differ</h2><figure class="key1"><div class="call" data-key="${c.id}">`), name);
+    const key = differ.slice(differ.indexOf('<figure class="key1">'), differ.indexOf("</figure>") + 9);
+    assert.equal(key, `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div><figcaption>${esc(c.text)}</figcaption></figure>`, name);
+    assert.equal(key.split("<text ").length - 1, n, `${name}: each letter once`);
+    assert.equal(key.split('class="ldr"').length - 1, c.g.filter((v) => v[0] + v[1]).length, `${name}: a line to each row drawn`);
+    assert.ok(key.includes('<svg x="70" y="') && key.includes('class="mg mg-rows"'), name);
+    assert.equal(textOf(key).trim(), esc(c.text), `${name}: no words but the comment's own`);
+    // Each card's name: the mini graphic's outline, its own row dark.
+    const heads = [...differ.matchAll(/<article class="card gc"><header><h3>([\s\S]*?)<\/h3>/g)].map((m) => m[1]);
+    if (report.difference && report.difference.groups.some((g) => g.sentences.length)) assert.equal(heads.length, n, name);
+    heads.forEach((h, i) => {
+      assert.equal(h, `Group ${esc(report.groups[i].label)} <span class="own-at" data-own="${i}">${ownMark(report, i, "rows")}</span>`, name);
+      assert.equal(h.split('class="own"').length - 1, 1, name);
+      assert.equal(h.split('class="oth"').length - 1, n - 1, name);
+    });
+    // Both follow the drawing chosen; Pile has no row of its own for a group.
+    for (const kind of ["rows", "lanes", "pile"]) assert.ok(callout(report, c, kind).includes(`class="mg mg-${kind}"`), `${name} ${kind}`);
+    assert.equal(ownMark(report, 0, "pile"), "");
+    assert.match(ownMark(report, 0, "lanes"), /^<svg class="mg own-mark" width="34" height="14"/);
+  }
 });
 
 test("the dots' legend says nothing of importance or size; the table's legend uses a statement card's words and marks, and its chart's", () => {

@@ -65,7 +65,9 @@ export const methodLink = (report, links) => `<a class="by" href="${links.how}">
 const long = (t) => t.statement.sentences.reduce((n, s) => n + s.clauses.reduce((m, c) => m + c.text.length, 0), 0) > 620;
 
 /* One statement, whole: what it is about, what it says with the votes under every
-   clause, and, closed at first, the comments it comes out of with their legend. */
+   clause, and, closed at first, the comments it comes out of with their legend. Its
+   footer on the report is how it was made; on its own page (`alone`), which is shared,
+   also where Polis ran, the conversation, and its people and dates. */
 export function card(report, links, t, { alone = false, order = 0 } = {}) {
   const title = alone ? `<h1>${esc(t.name)}</h1>` : `<h3><a href="${links.statement(t.id)}">${esc(t.name)}</a></h3>`;
   const people = `${num(report.people)} people${report.dates ? ", " + report.dates : ""}`;
@@ -74,7 +76,7 @@ export function card(report, links, t, { alone = false, order = 0 } = {}) {
     `<header><button type="button" class="share" data-share="${t.id}">Share</button>${statementKind("p")}${title}</header>` +
     `<div class="say">${words(report, t.statement.sentences)}${votesLegend()}</div>` +
     `<div class="from"><details class="fold"><summary>${FOLD}</summary><p class="f">${finding(report, t)}.</p>${swarmBox(report, t)}</details></div>` +
-    `<footer><p class="cv"><b>Polis</b> run on ${esc(links.host)}</p><p class="cv">${esc(report.title)}</p><p class="cv end"><span>${people}</span>${methodLink(report, links)}</p></footer>` +
+    `<footer>${alone ? `<p class="cv"><b>Polis</b> run on ${esc(links.host)}</p><p class="cv">${esc(report.title)}</p><p class="cv end"><span>${people}</span>${methodLink(report, links)}</p>` : `<p class="cv end">${methodLink(report, links)}</p>`}</footer>` +
     "</div></article>"
   );
 }
