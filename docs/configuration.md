@@ -509,23 +509,35 @@ database and:
 - takes up a named run of its env that has not ended, and watches it, so at
   most one named run is in flight, whatever the scheduler's own state file
   holds;
-- passes over a conversation whose newest finished keyword run under
-  `participant_visible/1` is already named by the same namer for the same
-  comments (the same selection and comment-set digests) with the model's
-  names or by a run admitted today, or already has a named run of its own
-  that is not a keyword fallback admitted on an earlier UTC day;
+- skips the newest finished keyword run under `participant_visible/1` if the
+  same namer already named those comments (matching selection and comment-set
+  digests), or an earlier ask still holds that source or those comments;
 - admits a named run only when today's spend plus this run's bound, once for
   each of the queue's three attempts, is at most the daily limit.
 
-A named run that ended on keyword names (its manifest records the topic
-model as `keywords`: the request was refused, timed out or its answer was
-rejected) does not count as named. Its conversation is asked again on a later
-UTC day, under a key of its own, counted against that day's limit; never
-again on the day that run was admitted, by any keyword run of the same
-comments. Nothing else bounds the asking: a conversation whose naming keeps
-falling back is asked once on each later UTC day while its comments are
-unchanged, each ask counted against that day's limit. A named run that failed
-or was cancelled is not asked again for the same keyword run.
+The scheduler checks the finalized output manifest to see which names were
+stored. Model names are kept. If the manifest is missing, the scheduler
+counts the run as named and does not ask again. For a manifest that records
+`models.topic` as `keywords`, the scheduler reads the same attempt's structured
+`delphi_step/1` record for `topic_names_call`.
+
+- A completed call with outcome `too_large` holds the same comments for the
+  same namer across UTC days. The hierarchy or prompt exceeds the namer's
+  fixed size limit. Adding a comment that changes the source digests, or
+  changing the namer word (for example, its prompt version), allows a first
+  ask for the new combination. For the same comments, raising `MAX_TOPICS`
+  or `MAX_COUNTED_INPUT`, or changing the pipeline to produce a smaller
+  hierarchy, leaves the hold in place unless the namer word changes.
+- Every other keyword fallback becomes eligible on the next UTC day, with a
+  new request key and the usual daily budget check. This includes a namer
+  timeout (`namer_failed`), a provider quota error (`http_400`), a rejected
+  reply, a price or per-run cap that can change, and a missing or unreadable
+  call outcome. A newer keyword run with the same digests also waits until
+  the next UTC day. If the fallback persists, the scheduler can ask once per
+  UTC day, and each ask stores a whole result set.
+
+A named run that failed or was cancelled is not asked again for the same
+keyword run.
 
 Today's spend is read from the run records at every decision, never from
 the box: every attempt of a named run of the env started since the start of
@@ -629,7 +641,7 @@ The math worker (`math-worker`, the job daemon `polis-jobs` as worker class `mat
 It is off by default. The settings; only `math-worker` reads the ones named for it, except on the queue worker boxes, whose daemon refuses two of them (see "Not together with the queue worker boxes" below):
 
 - **`POLIS_JOBS_MATH_WORKER`** (default `0`) `1` is on, anything else off. The deploy hook starts the service on the Delphi box only, on the exact line `POLIS_JOBS_MATH_WORKER=1`. With `make`, the same value in the env file starts the service with the others.
-- **`POLIS_JOBS_MATH_CONVERSATIONS`** (default empty) the conversations, as numeric conversation ids (`zid`), comma-separated, at most 1000, none twice. Not conversation codes. Empty is none, never all.
+- **`POLIS_JOBS_MATH_CONVERSATIONS`** (default empty) the conversations, as numeric conversation ids (`zid`), comma-separated, at most 1000, none twice. Not conversation codes. Empty is none, never all. This list also limits computation of previously queued math jobs. An unlisted job is parked before its inputs are read, without consuming its attempt budget or ending its chain. It becomes eligible again after 15 minutes; if listed then, the original job runs even when Python has written no newer update. Parking still adds an attempt-history row each cycle. Each continuously unlisted job can add up to four attempt-history rows per hour, so 46 such jobs can add up to 184 per hour (4,416 per day). Unfinished jobs retain that history. After parking a job, the worker claims again at the same priority. It yields after 64 parks or when it reaches the pass time limit after a park. At either bound it observes the normal database pace and skips the idle poll. In one priority lane it can therefore park 46 older jobs and reach a listed job in the same pass if time permits.
 - **`POLIS_MATH_QUEUE_DATABASE_URL`** (no default; a secret) the worker's own database login. See "Its login" below.
 - **`POLIS_MATH_QUEUE_ENV`** (default `math-1`) the queue env its jobs and results are kept under, 1-64 characters of `[a-z0-9_-]`. Give it a name no other service uses, and never one that begins with `shadow-`: the Delphi shadow's storage budget counts the jobs of every `shadow-` env. Every other read of the job tables by the other daemons and by the report routes (claims, lease sweeps, depth, the job lists) names its own env, so under a name of its own none of them sees these rows. Changing it starts every conversation's jobs again from `math-python`'s stored update.
 - **`POLIS_JOBS_MATH_STEP_MAX_SECONDS`** (default empty) the longest a step may run, `kind=seconds` pairs of `math_pca`, `math_kmeans`, `math_repness`; a kind not named, or an empty setting, is 900 seconds. A step that runs past it ends its attempt and the process exits 4 and is restarted.
@@ -653,9 +665,9 @@ Use only letters and digits in its password. Compose reads the env document on e
 
 **The deploy.** The hook reads the composed settings back before it starts the worker. It does not start it, names the settings that are wrong (never a value) and goes on with the deploy when the command, switch, class or kinds are not the math worker's; the conversation list is empty or is not numeric ids; the label is not both the one `math-python` writes and the one the readers serve (`MATH_ENV`); the queue env is another service's or begins with `shadow-`; the database URL is missing or its login is another service's (the comment scores worker's is the same one, and may be); the transport is not `tls` with a CA file and a host list; or the service has `DATABASE_URL` or a volume. The names are the container's: `math-worker.QUEUE_DATABASE_URL` is `POLIS_MATH_QUEUE_DATABASE_URL` in the env document, `math-worker.QUEUE_ENV` is `POLIS_MATH_QUEUE_ENV`, and `math-worker.POLIS_JOBS_MATH_ENV` is `MATH_PYTHON_ENV`. Ten seconds after the start the deploy log says whether the worker is up and logged in to its database; if it is not up, its last exit code (2, a setting or the login is refused; 3, the database lacks migration 000051); and if it is running but not logged in (a wrong password or host, which it keeps retrying), that. The worker's own log line has the reason. The worker never fails a deploy.
 
-**Resources.** One CPU, a 2 GiB memory ceiling, the lowest CPU weight and the highest OOM score. Measured on a conversation of 1.03 million votes, the largest step (PCA) peaked at about 0.95 GiB, and one update's three steps took about 8 seconds. Its database work is the part that matters to the votes, and it waits between its pieces (`POLIS_JOBS_DATABASE_PACE`). Measured with the database in a container of two CPUs, the document column `json` and 51 conversations listed, the largest of 1.03 million votes with a document of 7.3 MB: the first pass over all of them took 2 minutes, and the worker took 0.04 of one CPU of the database on average and 0.14 in its busiest 10 seconds. With nothing due it asks every 30 seconds. A document the database cannot read in 2 seconds is a refused update, logged once (`refused math_pca for conversation ...: capture_unreadable: SQLSTATE 57014`) and stored on its chain, and is tried again only when `math-python` writes the conversation's next update (below). A pass ends at the first statement that runs out of its time, and when the database itself fails (a lost connection, a shutdown, too many connections): the worker says so once and waits longer each time, up to 5 minutes. When the query for what is due fails for one unreadable row, the conversations are read one at a time with the wait after each. One pass begins nothing more after 30 seconds of database time, however long the list. A conversation that fails is set aside, for one minute and then longer each time up to 15, and the others go on. It holds one connection for its queue calls, one for its reads and results, and one for the lease of a running job, never from a web service's pool, and keeps nothing on the box: no volume, a read-only root. Its log lines (`polis_jobs math ...`) go where every container's on that host go; on the deployed boxes that is the Delphi role's log stream, beside `math-python`'s. It comes back after a restart of the box or of Docker (`restart: unless-stopped`). A refused setting or login, or a missing table, is tried again about once a minute, and the worker says so in its log each time.
+**Resources.** One CPU, a 2 GiB memory ceiling, the lowest CPU weight and the highest OOM score. Measured on a conversation of 1.03 million votes, the largest step (PCA) peaked at about 0.95 GiB, and one update's three steps took about 8 seconds. Its database work is the part that matters to the votes, and it waits between its pieces (`POLIS_JOBS_DATABASE_PACE`). Measured with the database in a container of two CPUs, the document column `json` and 51 conversations listed, the largest of 1.03 million votes with a document of 7.3 MB: the first pass over all of them took 2 minutes, and the worker took 0.04 of one CPU of the database on average and 0.14 in its busiest 10 seconds. With nothing due it asks every 30 seconds. A document the database cannot read in 2 seconds is deferred (`deferred math_pca for conversation ...: capture_retry: SQLSTATE 57014; attempt:N`). Its retry count and timestamp are stored in Postgres on the chain: the retry eligibility delay is 60, 120, 240, 480, then capped at 900 seconds. Normal polling, pacing and other queued work can delay the actual try further. Restarting or changing the list preserves that wait; a healthy database can produce the result at the same source update. Older `capture_unreadable: SQLSTATE 57014` refusals recover through this path too. A pass ends at the first statement that runs out of its time, and when the database itself fails (a lost connection, a shutdown, too many connections): the worker says so once and waits longer each time, up to 5 minutes. When the query for what is due fails for one unreadable row, the conversations are read one at a time with the wait after each. One pass begins nothing more after 30 seconds of database time, however long the list. A conversation that fails is set aside, for one minute and then longer each time up to 15, and the others go on. It holds one connection for its queue calls, one for its reads and results, and one for the lease of a running job, never from a web service's pool, and keeps nothing on the box: no volume, a read-only root. Its log lines (`polis_jobs math ...`) go where every container's on that host go; on the deployed boxes that is the Delphi role's log stream, beside `math-python`'s. It comes back after a restart of the box or of Docker (`restart: unless-stopped`). A refused setting or login, or a missing table, is tried again about once a minute, and the worker says so in its log each time.
 
-**A refused update.** A conversation whose newest update was refused has no result for it, and nothing retries that update: not a restart, a new release of the math worker, or taking the conversation off the list and listing it again. The next update `math-python` writes for it (the next vote in the conversation, for one) is tried. A conversation nobody votes in any more keeps waiting, also when the reason was a database that was slow for a moment. The comment scores worker does the same, except that a new build of it starts again every listed chain that already has a result. This finds them, for both workers:
+**A refused or deferred update.** A capture that is too large or malformed remains refused until Python writes a new update. A math capture timeout (including the admission's row-order read) is retried after the durable delay above, with no operator reset or new vote required. The existing `refused_*` columns hold this temporary marker as `capture_retry`, and the due rule treats it as pending work, not a permanent rejection. A marker before the first successful capture uses a stopped placeholder chain whose job never computes; a successful retry starts the real chain. A real admission at or beyond the deferred update consumes the marker logically, even if that job later fails permanently. Such a failed chain cannot restart at the same update. Historical marker fields remain available for inspection. No schema change is required. The comment scores worker's refusal behavior is unchanged. This query finds both permanent refusals and pending retries; distinguish them by `refused_reason`:
 
 ```sql
 -- updates refused, with no newer one since; 'python' is the label the workers follow (MATH_PYTHON_ENV)
@@ -663,6 +675,8 @@ SELECT c.env, c.kind, c.zid, c.refused_order_key, c.refused_reason, c.updated_at
 FROM math_job_chains c
 JOIN math_main m ON m.zid = c.zid AND m.math_env = 'python' AND m.math_tick = c.refused_order_key
 WHERE c.refused_reason IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM math_job_results r
+    WHERE r.env=c.env AND r.chain_key=c.chain_key AND r.order_key=c.refused_order_key)
 ORDER BY c.zid, c.kind;
 ```
 

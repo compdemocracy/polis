@@ -1382,86 +1382,709 @@ fn refusal(db: &mut Db, root: Uuid) -> (Option<i64>, Option<String>, Option<Stri
     (row.get(0), row.get(1), row.get(2))
 }
 
+/// Advance only the retry clock on the disposable database. The source
+/// update stays unchanged; production waits for the database clock instead.
+fn age_retry(db: &mut Db, root: Uuid, seconds: i32) {
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET updated_at=clock_timestamp()-make_interval(secs=>$2::int) \
+         WHERE root_job_id=$1",
+            &[&root, &seconds],
+        )
+        .unwrap();
+}
+
+fn deferred(r: &PassReport) -> &admission::Refused {
+    assert!(
+        r.refused().is_empty(),
+        "a timeout is not a permanent refusal: {r:?}"
+    );
+    let records: Vec<_> = r
+        .acted
+        .iter()
+        .filter_map(|a| match &a.outcome {
+            Outcome::Deferred(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{r:?}");
+    assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"));
+    records[0]
+}
+
 #[test]
-fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until_the_next() {
+fn a_capture_timeout_recovers_at_the_same_update_with_and_without_a_chain() {
+    for existing in [false, true] {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        let previous = if existing {
+            db.tick(1, 1);
+            let first = the_one(&pass(&db, &s), MathKind::Pca);
+            finish(&db, &[]);
+            Some(first.job_id)
+        } else {
+            None
+        };
+        db.slow_tick(1, 2, 30.0);
+        let r = pass(&db, &s);
+        let root = deferred(&r).root_job_id;
+        assert_eq!(
+            refusal(&mut db, root).2.as_deref(),
+            Some("capture_retry: SQLSTATE 57014; attempt:1")
+        );
+        // A healthy database, a fresh connection and a changed list cannot
+        // bypass the recorded wait. No Python update is needed to recover.
+        db.tick(1, 2);
+        pass(&db, &settings(&[]));
+        age_retry(&mut db, root, 59);
+        assert!(admitted(&pass(&db, &s), MathKind::Pca).is_empty());
+        age_retry(&mut db, root, 61);
+        let a = the_one(&pass(&db, &s), MathKind::Pca);
+        assert_eq!((a.math_tick, a.previous_job_id), (2, previous));
+        finish(&db, &[]);
+        assert!(
+            store::result(&mut db.login(), ENV, a.job_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(admitted(&pass(&db, &s), MathKind::Pca).is_empty());
+        db.assert_no_orphan();
+    }
+}
+
+#[test]
+fn a_capture_retry_cannot_restart_a_permanent_failure_at_the_same_update() {
+    for recovered_result in [false, true] {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        db.tick(1, 1);
+        let first = the_one(&pass(&db, &s), MathKind::Pca);
+        finish(&db, &[]);
+        db.slow_tick(1, 2, 30.0);
+        let root = deferred(&pass(&db, &s)).root_job_id;
+        assert_eq!(root, first.root_job_id);
+        db.tick(1, 2);
+        age_retry(&mut db, root, 61);
+        let recovered = the_one(&pass(&db, &s), MathKind::Pca);
+        assert_eq!(recovered.root_job_id, root);
+        if recovered_result {
+            finish(&db, &[]);
+            db.tick(1, 3);
+            assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        }
+        finish(&db, &[MathKind::Pca]);
+        assert_eq!(db.chain(root).state, ChainState::Stopped);
+        age_retry(&mut db, root, 901);
+        for _ in 0..2 {
+            // Fresh connection and pacing state simulate a restart.
+            let again = pass(&db, &s);
+            assert!(admitted(&again, MathKind::Pca).is_empty(), "{again:?}");
+        }
+        db.tick(1, if recovered_result { 4 } else { 3 });
+        assert_ne!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+    }
+}
+
+#[test]
+fn a_lower_tick_after_a_consumed_capture_retry_keeps_growing_backoff() {
     let mut db = Db::new();
     db.slow_documents();
-    let s = settings(&[1, 2]);
-    // Conversation 2 has a chain; conversation 1 has none.
-    db.tick(2, 1);
-    let two = the_one(&pass(&db, &s), MathKind::Pca);
+    let s = settings(&[1]);
+    // 1. Active chain succeeds at tick 2, times out at tick 3 (attempt:1),
+    //    recovers and admits tick 3 on the same chain, then tick 3 dies.
+    db.tick(1, 2);
+    let first = the_one(&pass(&db, &s), MathKind::Pca);
     finish(&db, &[]);
-    db.slow_tick(1, 5, 30.0);
-    db.slow_tick(2, 2, 30.0);
-    // One a pass: the pass ends at a document that ran out of its time, and
-    // the loop waits longer before the next, so a database that is slow for a
-    // minute does not have the whole list refused in that minute.
-    let passes = [pass(&db, &s), pass(&db, &s)];
-    for r in &passes {
-        assert_eq!(r.refused().len(), 1, "{r:?}");
-        assert_eq!(r.database.as_deref(), Some("SQLSTATE 57014"), "{r:?}");
-    }
-    let refused: Vec<(i32, i64, &str, Uuid)> = passes
-        .iter()
-        .flat_map(PassReport::refused)
-        .map(|(_, x)| (x.zid, x.math_tick, x.reason.as_str(), x.root_job_id))
-        .collect();
-    let why = "capture_unreadable: SQLSTATE 57014";
-    let of = |zid| *refused.iter().find(|x| x.0 == zid).unwrap();
-    let one = of(1).3;
-    assert_eq!(of(1), (1, 5, why, one));
-    assert_eq!(of(2), (2, 2, why, two.root_job_id));
-    for (root, tick) in [(one, 5), (two.root_job_id, 2)] {
-        assert_eq!(
-            refusal(&mut db, root),
-            (
-                Some(tick),
-                Some(format!("tick:{tick};unread:57014")),
-                Some(why.into())
-            )
-        );
-    }
-    assert_eq!(db.chain(one).state, ChainState::Stopped);
-    assert_eq!(db.chain(two.root_job_id).state, ChainState::Active);
-    // The query docs/configuration.md gives finds both.
-    assert_eq!(db.waiting_on_a_refusal(), [(1, 5), (2, 2)]);
-    // Taking a conversation off the list and listing it again changes nothing.
-    pass(&db, &settings(&[2]));
-    assert!(pass(&db, &s).acted.iter().all(|a| a.zid == 2));
-    // Neither document is read again, by this process or another.
-    let started = Instant::now();
-    for _ in 0..5 {
-        let r = pass(&db, &s);
+    db.slow_tick(1, 3, 30.0);
+    let root = deferred(&pass(&db, &s)).root_job_id;
+    assert_eq!(root, first.root_job_id);
+    db.tick(1, 3);
+    age_retry(&mut db, root, 61);
+    let recovered = the_one(&pass(&db, &s), MathKind::Pca);
+    assert_eq!(recovered.root_job_id, root);
+    finish(&db, &[MathKind::Pca]);
+    assert_eq!(db.chain(root).state, ChainState::Stopped);
+    assert_eq!(
+        refusal(&mut db, root),
+        (
+            Some(3),
+            Some("tick:3;unread:57014".into()),
+            Some("capture_retry: SQLSTATE 57014; attempt:1".into()),
+        )
+    );
+    // 2. After the old retry window elapses, math_tick drops below tail.tick
+    //    and times out. Must open a new placeholder chain instead of
+    //    overwriting root.refused_order_key with a lower tick.
+    age_retry(&mut db, root, 61);
+    db.slow_tick(1, 1, 30.0);
+    let r = pass(&db, &s);
+    let first_retry = deferred(&r);
+    let retry_root = first_retry.root_job_id;
+    assert_ne!(retry_root, root, "must not overwrite stopped chain {root}");
+    assert_eq!(first_retry.math_tick, 1);
+    assert_eq!(
+        first_retry.reason,
+        "capture_retry: SQLSTATE 57014; attempt:1"
+    );
+    assert_eq!(
+        db.refused(root),
+        Some(3),
+        "stopped chain's consumed refusal must stay untouched"
+    );
+    // 3. Immediate retries must wait without touching math_main, and repeated
+    //    timeouts must back off 1 -> 2 -> 4 -> 8 -> 15 -> 15 min on retry_root,
+    //    reporting SQLSTATE 57014 each time.
+    for (attempt, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
+        let before = Instant::now();
+        for _ in 0..3 {
+            let idle = pass(&db, &s);
+            assert!(
+                idle.acted.iter().all(|a| a.kind != MathKind::Pca),
+                "immediate pass must wait during backoff (attempt {attempt}): {idle:?}"
+            );
+            assert_eq!(idle.database, None);
+        }
         assert!(
-            r.acted.iter().all(|a| a.kind != MathKind::Pca),
-            "not tried again: {r:?}"
+            before.elapsed() < Duration::from_secs(1),
+            "waiting passes must not hit the 2s capture timeout"
+        );
+        age_retry(&mut db, retry_root, wait - 1);
+        let before = Instant::now();
+        assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, retry_root, wait + 1);
+        let r = pass(&db, &s);
+        let next = deferred(&r);
+        assert_eq!(next.root_job_id, retry_root);
+        assert_eq!(next.math_tick, 1);
+        assert_eq!(
+            next.reason,
+            format!("capture_retry: SQLSTATE 57014; attempt:{}", attempt + 1)
         );
     }
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(
         db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
         2
     );
-    // The next update is tried: 1 is refused again on the same record, 2 goes
-    // on from its newest job, past the update refused.
-    db.slow_tick(1, 6, 30.0);
-    db.tick(2, 3);
-    let r = pass(&db, &s);
-    assert_eq!(r.refused().len(), 1, "{r:?}");
-    assert_eq!(
-        (r.refused()[0].1.math_tick, r.refused()[0].1.root_job_id),
-        (6, one)
+    // 4. Built::admit surfaces the timeout as a database error (triggering Trouble).
+    age_retry(&mut db, retry_root, 901);
+    let mut worker = db.worker(fixed_steps());
+    let mut program = Built::with(fixed_steps, Some(s.clone()));
+    let mut pace = Pace::none();
+    let err = program.admit(&mut worker, &mut pace).unwrap_err();
+    assert!(
+        err.to_string().contains("SQLSTATE 57014"),
+        "Built::admit must report the database timeout: {err:#}"
     );
-    let a = the_one(&r, MathKind::Pca);
-    assert_eq!(
-        (a.zid, a.math_tick, a.previous_job_id, a.skipped_updates),
-        (2, 3, Some(two.job_id), 1)
-    );
-    // And once it can be read, 1 has its chain.
-    db.tick(1, 7);
+    // 5. Once healthy and past the backoff, tick 1 recovers cleanly.
+    db.tick(1, 1);
+    age_retry(&mut db, retry_root, 901);
     let a = the_one(&pass(&db, &s), MathKind::Pca);
-    assert_eq!((a.zid, a.math_tick, a.previous_job_id), (1, 7, None));
+    assert_eq!(a.math_tick, 1);
+    assert_ne!(a.root_job_id, root);
+    assert_ne!(a.root_job_id, retry_root);
+    finish(&db, &[]);
+    assert!(
+        store::result(&mut db.login(), ENV, a.job_id)
+            .unwrap()
+            .is_some()
+    );
     db.assert_no_orphan();
+}
+
+#[test]
+fn a_lower_tick_matching_a_prior_timeout_still_backs_off_and_recovers() {
+    // Case A: consumed retry at tick 2, chain dies at tick 3, then tick drops
+    // back to 2 (matching the stopped chain's own refused_order_key/source_id)
+    // and times out.
+    {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        db.tick(1, 1);
+        let first = the_one(&pass(&db, &s), MathKind::Pca);
+        finish(&db, &[]);
+        db.slow_tick(1, 2, 30.0);
+        let root = deferred(&pass(&db, &s)).root_job_id;
+        assert_eq!(root, first.root_job_id);
+        db.tick(1, 2);
+        age_retry(&mut db, root, 61);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        finish(&db, &[]);
+        db.tick(1, 3);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        finish(&db, &[MathKind::Pca]);
+        assert_eq!(db.chain(root).state, ChainState::Stopped);
+        age_retry(&mut db, root, 61);
+        db.slow_tick(1, 2, 30.0);
+        let r = pass(&db, &s);
+        let retry = deferred(&r);
+        let retry_root = retry.root_job_id;
+        assert_ne!(retry_root, root);
+        assert_eq!(retry.reason, "capture_retry: SQLSTATE 57014; attempt:1");
+        let before = Instant::now();
+        assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, retry_root, 61);
+        let r2 = pass(&db, &s);
+        let retry2 = deferred(&r2);
+        assert_eq!(retry2.root_job_id, retry_root);
+        assert_eq!(retry2.reason, "capture_retry: SQLSTATE 57014; attempt:2");
+        db.tick(1, 2);
+        age_retry(&mut db, retry_root, 121);
+        let a = the_one(&pass(&db, &s), MathKind::Pca);
+        assert_eq!(a.math_tick, 2);
+        finish(&db, &[]);
+        db.assert_no_orphan();
+    }
+
+    // Case B: earlier placeholder at tick 1 recovered to active chain C2 at
+    // tick 1 -> tick 2, then tick drops back to 1 (superseding C2) and times
+    // out. The old placeholder must not make the new timeout return Skipped.
+    {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        db.slow_tick(1, 1, 30.0);
+        let old_placeholder = deferred(&pass(&db, &s)).root_job_id;
+        db.tick(1, 1);
+        age_retry(&mut db, old_placeholder, 61);
+        let c2 = the_one(&pass(&db, &s), MathKind::Pca).root_job_id;
+        finish(&db, &[]);
+        db.tick(1, 2);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, c2);
+        finish(&db, &[]);
+        db.slow_tick(1, 1, 30.0);
+        let r = pass(&db, &s);
+        let retry = deferred(&r);
+        let retry_root = retry.root_job_id;
+        assert_ne!(retry_root, old_placeholder);
+        assert_ne!(retry_root, c2);
+        assert_eq!(retry.reason, "capture_retry: SQLSTATE 57014; attempt:1");
+        let before = Instant::now();
+        assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, retry_root, 61);
+        let r2 = pass(&db, &s);
+        let retry2 = deferred(&r2);
+        assert_eq!(retry2.root_job_id, retry_root);
+        assert_eq!(retry2.reason, "capture_retry: SQLSTATE 57014; attempt:2");
+        db.assert_no_orphan();
+    }
+
+    // Case C: permanent refusal (capture_too_large) at a lower tick on a
+    // stopped chain with a consumed retry marker, including concurrent
+    // admitters, records one new stopped chain and never loops.
+    {
+        let mut db = Db::new();
+        db.slow_documents();
+        let mut s = settings(&[1]);
+        db.tick(1, 2);
+        let first = the_one(&pass(&db, &s), MathKind::Pca);
+        finish(&db, &[]);
+        db.slow_tick(1, 3, 30.0);
+        let root = deferred(&pass(&db, &s)).root_job_id;
+        assert_eq!(root, first.root_job_id);
+        db.tick(1, 3);
+        age_retry(&mut db, root, 61);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        finish(&db, &[MathKind::Pca]);
+        assert_eq!(db.chain(root).state, ChainState::Stopped);
+        age_retry(&mut db, root, 61);
+        db.tick(1, 1);
+        s.max_capture_bytes = 16;
+        let reports = race(&db, &s, 4);
+        assert!(reports.iter().all(|r| r.failed.is_empty()), "{reports:?}");
+        let refusals: Vec<_> = reports
+            .iter()
+            .flat_map(|r| r.acted.iter())
+            .filter_map(|a| match &a.outcome {
+                Outcome::Refused(x) if x.math_tick == 1 => Some(x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refusals.len(), 1, "{reports:?}");
+        assert_ne!(refusals[0].root_job_id, root);
+        assert_eq!(
+            db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
+            2
+        );
+        assert!(
+            pass(&db, &s).acted.is_empty(),
+            "permanent refusal at lower tick must not be retried"
+        );
+        db.assert_no_orphan();
+    }
+}
+
+#[test]
+fn repeated_capture_timeouts_back_off_durably_and_stop_growing_at_fifteen_minutes() {
+    let mut db = Db::new();
+    db.slow_documents();
+    db.slow_tick(1, 1, 30.0);
+    let s = settings(&[1]);
+    let r = pass(&db, &s);
+    let root = deferred(&r).root_job_id;
+    for (attempt, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
+        age_retry(&mut db, root, wait - 1);
+        let before = Instant::now();
+        for _ in 0..3 {
+            // Each pass opens a new connection and has no in-memory backoff.
+            assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        }
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, root, wait + 1);
+        let r = pass(&db, &s);
+        let retry = deferred(&r);
+        assert_eq!(retry.root_job_id, root);
+        assert_eq!(
+            retry.reason,
+            format!("capture_retry: SQLSTATE 57014; attempt:{}", attempt + 1)
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
+        1
+    );
+    // A new tick during the outage does not reset the outstanding delay.
+    db.tick(1, 2);
+    assert!(admitted(&pass(&db, &s), MathKind::Pca).is_empty());
+    age_retry(&mut db, root, 901);
+    let a = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    assert!(
+        store::result(&mut db.login(), ENV, a.job_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_old_timeout_refusal_recovers_without_a_new_source_update() {
+    let mut db = Db::new();
+    db.slow_documents();
+    db.slow_tick(1, 1, 30.0);
+    let s = settings(&[1]);
+    let root = deferred(&pass(&db, &s)).root_job_id;
+    db.su.execute("UPDATE math_job_chains SET refused_reason='capture_unreadable: SQLSTATE 57014' WHERE root_job_id=$1", &[&root]).unwrap();
+    assert_eq!(db.waiting_on_a_refusal(), [(1, 1)]);
+    db.tick(1, 1);
+    age_retry(&mut db, root, 61);
+    let a = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    assert!(
+        store::result(&mut db.login(), ENV, a.job_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_narrow_list_completes_while_forty_six_old_jobs_remain_parked() {
+    let mut db = Db::new();
+    db.conversations(49);
+    for zid in 1..=49 {
+        db.tick(zid, 1);
+    }
+    let old: Vec<i32> = (4..=49).collect();
+    let old_jobs = admitted(&pass(&db, &settings(&old)), MathKind::Pca);
+    assert_eq!(old_jobs.len(), 46);
+    let seen: Seen = Arc::default();
+    let steps = due::KINDS.into_iter().fold(Steps::new(), |steps, kind| {
+        steps.with(Box::new(Fixed {
+            kind,
+            fail: None,
+            seen: seen.clone(),
+        }))
+    });
+    let mut worker = db.worker(steps);
+    let listed = settings(&[1, 2, 3]);
+    for _ in 0..70 {
+        worker.admit(&listed).unwrap();
+        worker.pass().unwrap();
+    }
+    assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 9);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|job| (1..=3).contains(&job.zid))
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'"),
+        46
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state='active'"),
+        55
+    );
+    for job in old_jobs {
+        let row = db
+            .su
+            .query_one(
+                "SELECT attempt_count, parked_attempt_count FROM polis_queue_jobs WHERE job_id=$1",
+                &[&job.job_id],
+            )
+            .unwrap();
+        assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 1));
+    }
+}
+
+#[test]
+fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_resume() {
+    let mut db = Db::new();
+    db.tick(2, 1);
+    let other = the_one(&pass(&db, &settings(&[2])), MathKind::Pca);
+    let seen: Seen = Arc::default();
+    let steps = || {
+        due::KINDS.into_iter().fold(Steps::new(), |steps, kind| {
+            steps.with(Box::new(Fixed {
+                kind,
+                fail: None,
+                seen: seen.clone(),
+            }))
+        })
+    };
+    // More parks than the attempt budget, including a restarted worker and
+    // an empty list: the queue must never turn this job dead or cancel it.
+    for _ in 0..4 {
+        let before_park: f64 = db
+            .su
+            .query_one("SELECT extract(epoch FROM clock_timestamp())::float8", &[])
+            .unwrap()
+            .get(0);
+        let mut w = db.worker(steps());
+        w.admit(&settings(&[])).unwrap();
+        assert_eq!(w.pass().unwrap(), Pass::Idle);
+        let state: (String, i32) = {
+            let row = db.su.query_one("SELECT state,attempt_count-parked_attempt_count FROM polis_queue_jobs WHERE job_id=$1", &[&other.job_id]).unwrap();
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(state, ("parked".into(), 0));
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(db.chain(other.root_job_id).state, ChainState::Active);
+        let attempts_before: i32 = db
+            .su
+            .query_one(
+                "SELECT attempt_count FROM polis_queue_jobs WHERE job_id=$1",
+                &[&other.job_id],
+            )
+            .unwrap()
+            .get(0);
+        let delayed: bool = db.su.query_one(
+            "SELECT extract(epoch FROM eligible_at)::float8 >= $2::float8 + 900 FROM polis_queue_jobs WHERE job_id=$1",
+            &[&other.job_id, &before_park],
+        ).unwrap().get(0);
+        assert!(delayed, "parking must retain the full fifteen-minute delay");
+        db.su
+            .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &other.job_id])
+            .unwrap();
+        let mut restarted = db.worker(steps());
+        restarted.admit(&settings(&[])).unwrap();
+        assert_eq!(restarted.pass().unwrap(), Pass::Idle);
+        let row = db
+            .su
+            .query_one(
+                "SELECT state, attempt_count FROM polis_queue_jobs WHERE job_id=$1",
+                &[&other.job_id],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "parked");
+        assert_eq!(row.get::<_, i32>(1), attempts_before);
+        // Production waits for eligible_at; only this test moves its clock.
+        db.su
+            .execute(
+                "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() WHERE job_id=$1",
+                &[&other.job_id],
+            )
+            .unwrap();
+        db.su
+            .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &other.job_id])
+            .unwrap();
+    }
+    db.tick(1, 1);
+    let listed = the_one(&pass(&db, &settings(&[1])), MathKind::Pca);
+    let mut w = db.worker(steps());
+    w.admit(&settings(&[1])).unwrap();
+    for _ in 0..3 {
+        w.pass().unwrap();
+    }
+    assert!(seen.lock().unwrap().iter().all(|c| c.zid == 1));
+    // Let the original jobs become eligible, then widen without advancing
+    // either source update.
+    for job in [listed.job_id, other.job_id] {
+        db.su
+            .execute(
+                "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() WHERE job_id=$1",
+                &[&job],
+            )
+            .unwrap();
+        db.su
+            .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &job])
+            .unwrap();
+    }
+    w.admit(&settings(&[1])).unwrap();
+    for _ in 0..3 {
+        w.pass().unwrap();
+    }
+    assert!(
+        store::result(&mut db.login(), ENV, listed.job_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store::result(&mut db.login(), ENV, other.job_id)
+            .unwrap()
+            .is_none()
+    );
+    db.su
+        .execute(
+            "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() WHERE job_id=$1",
+            &[&other.job_id],
+        )
+        .unwrap();
+    db.su
+        .query_one("SELECT public.pq_reap_one($1,$2)", &[&ENV, &other.job_id])
+        .unwrap();
+    w.admit(&settings(&[1, 2])).unwrap();
+    while let Pass::Ran { .. } = w.pass().unwrap() {}
+    assert!(
+        store::result(&mut db.login(), ENV, other.job_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(db.chain(other.root_job_id).state, ChainState::Active);
+    db.assert_no_orphan();
+}
+
+#[test]
+fn unlisted_backlog_drains_without_poll_starvation_for_listed_work() {
+    // 46 unlisted jobs queued ahead of 3 listed conversations under the
+    // production 30-second poll: without draining past unlisted claims in a
+    // pass, the worker sleeps 30 s per park and forms a standing wave whenever
+    // unlisted > 900 / 30 = 30.
+    let mut db = Db::new();
+    db.conversations(49);
+    let old: Vec<i32> = (4..=49).collect();
+    assert_eq!(
+        admitted(&pass(&db, &settings(&old)), MathKind::Pca).len(),
+        46
+    );
+    let cfg = db.config(&[("POLIS_JOBS_POLL_SECONDS", "30")]);
+    let listed = settings(&[1, 2, 3]);
+    let mut program = Built::with(fixed_steps, Some(listed.clone()));
+    let su = Mutex::new(db_admin(&db));
+    drive(&cfg, &mut program, Duration::from_secs(20), move || {
+        let n: i64 = su
+            .lock()
+            .unwrap()
+            .query_one("SELECT count(*) FROM math_job_results", &[])
+            .unwrap()
+            .get(0);
+        n >= 9
+    });
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid BETWEEN 1 AND 3"),
+        9,
+        "listed conversations starved behind 46 unlisted jobs (parked={})",
+        db.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'")
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid > 3"),
+        0
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM polis_queue_jobs q              JOIN math_job_admissions a USING(env, job_id)              WHERE a.zid BETWEEN 4 AND 49 AND q.state='parked'                AND q.attempt_count=1 AND q.parked_attempt_count=1"
+        ),
+        46
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state='active'"),
+        55
+    );
+
+    // Re-queue all 46 unlisted jobs with eligible_at in the past (the
+    // steady-state standing wave) ahead of a new update for listed zid 1.
+    db.su
+        .execute(
+            "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() - interval '1 second'              WHERE env=$1 AND state='parked'",
+            &[&ENV],
+        )
+        .unwrap();
+    db.su
+        .query_one(
+            "SELECT public.pq_reap($1, NULL, 100, 'math_compute')",
+            &[&ENV],
+        )
+        .unwrap();
+    db.tick(1, 2);
+    let mut program = Built::with(fixed_steps, Some(listed));
+    let su = Mutex::new(db_admin(&db));
+    drive(&cfg, &mut program, Duration::from_secs(20), move || {
+        let n: i64 = su
+            .lock()
+            .unwrap()
+            .query_one("SELECT count(*) FROM math_job_results", &[])
+            .unwrap()
+            .get(0);
+        n >= 12
+    });
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid BETWEEN 1 AND 3"),
+        12
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid > 3"),
+        0
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM polis_queue_jobs q JOIN math_job_admissions a USING(env, job_id) \
+             WHERE a.zid BETWEEN 4 AND 49 AND q.state='parked' \
+               AND q.attempt_count=2 AND q.parked_attempt_count=2"
+        ),
+        46
+    );
+
+    // A backlog larger than one pass's park budget (80 > 64) still drains
+    // across paced batches without sleeping the 30-second idle poll between
+    // them.
+    let mut wide = Db::new();
+    wide.conversations(81);
+    let old_wide: Vec<i32> = (2..=81).collect();
+    assert_eq!(
+        admitted(&pass(&wide, &settings(&old_wide)), MathKind::Pca).len(),
+        80
+    );
+    let cfg = wide.config(&[("POLIS_JOBS_POLL_SECONDS", "30")]);
+    let mut program = Built::with(fixed_steps, Some(settings(&[1])));
+    let su = Mutex::new(db_admin(&wide));
+    drive(&cfg, &mut program, Duration::from_secs(20), move || {
+        let n: i64 = su
+            .lock()
+            .unwrap()
+            .query_one("SELECT count(*) FROM math_job_results", &[])
+            .unwrap()
+            .get(0);
+        n >= 3
+    });
+    assert_eq!(
+        wide.count("SELECT count(*) FROM math_job_results WHERE zid = 1"),
+        3,
+        "listed conversation starved behind 80 unlisted jobs (parked={})",
+        wide.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'")
+    );
+    assert_eq!(
+        wide.count("SELECT count(*) FROM math_job_results WHERE zid > 1"),
+        0
+    );
+    assert_eq!(
+        wide.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'"),
+        80
+    );
 }
 
 #[test]
@@ -1788,27 +2411,55 @@ fn the_loop_waits_after_the_reaper_and_its_sweeps() {
     assert!(took >= Duration::from_secs(4), "{took:?}");
 }
 
-/// When the worker's login was asleep in a statement of this database, in
-/// seconds since the first look, until `stop`: (from, to) of each. A look in
-/// which it was not seen asleep for less than 0.2 s ends no statement.
+/// Identify a statement by its backend and query start, not by the time
+/// between observer samples. Scheduling a sample late cannot split one
+/// statement into two and invent a pacing violation (or merge two queries).
+fn record_sleep(spans: &mut Vec<(f64, f64)>, last: &mut Option<String>, key: String, now: f64) {
+    if last.as_ref() == Some(&key) {
+        spans.last_mut().unwrap().1 = now;
+    } else {
+        spans.push((now, now));
+        *last = Some(key);
+    }
+}
+
+#[test]
+fn sleep_observations_follow_statement_identity_across_delayed_samples() {
+    let mut spans = vec![];
+    let mut last = None;
+    record_sleep(&mut spans, &mut last, "first".into(), 0.0);
+    record_sleep(&mut spans, &mut last, "first".into(), 0.5);
+    assert_eq!(spans, [(0.0, 0.5)]);
+    record_sleep(&mut spans, &mut last, "second".into(), 0.6);
+    assert_eq!(spans, [(0.0, 0.5), (0.6, 0.6)]);
+}
+
+/// Observed spans of each statement sleeping in this database.
 fn asleep(url: String, stop: Arc<AtomicBool>) -> Vec<(f64, f64)> {
     let mut su = Client::connect(&url, NoTls).unwrap();
     let started = Instant::now();
-    let mut spans: Vec<(f64, f64)> = vec![];
+    let mut spans = vec![];
+    let mut last = None;
     while !stop.load(Ordering::Relaxed) {
-        let n: i64 = su
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-                 AND usename=$1 AND state='active' AND wait_event='PgSleep'",
+        let rows = su
+            .query(
+                "SELECT pid::text || ':' || query_start::text FROM pg_stat_activity
+             WHERE datname=current_database() AND usename=$1
+               AND state='active' AND wait_event='PgSleep' ORDER BY query_start, pid",
                 &[&LOGIN],
             )
-            .unwrap()
-            .get(0);
-        let now = started.elapsed().as_secs_f64();
-        match spans.last_mut() {
-            _ if n == 0 => {}
-            Some(last) if now - last.1 < 0.2 => last.1 = now,
-            _ => spans.push((now, now)),
+            .unwrap();
+        assert!(
+            rows.len() <= 1,
+            "more than one worker statement is sleeping"
+        );
+        if let Some(row) = rows.first() {
+            record_sleep(
+                &mut spans,
+                &mut last,
+                row.get(0),
+                started.elapsed().as_secs_f64(),
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }

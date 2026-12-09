@@ -332,6 +332,8 @@ pub enum Outcome {
     Ended,
     Admitted(Admitted),
     Refused(Refused),
+    /// A transient timeout, retried after the durable chain delay.
+    Deferred(Refused),
     /// Nothing written: the stored state moved since the due query; the
     /// next due query reads it again.
     Skipped(String),
@@ -398,6 +400,7 @@ pub fn pass(db: &mut Client, settings: &MathSettings) -> Result<PassReport> {
 /// the next due query. What fails is set aside for a while, so that the next
 /// passes get past it.
 pub fn pass_paced(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> Result<PassReport> {
+    let _phase = super::phase::enter(super::phase::Phase::Capture);
     pace.begin_pass();
     let read = due::due_paced(db, settings, pace)?;
     let mut report = PassReport {
@@ -416,11 +419,11 @@ pub fn pass_paced(db: &mut Client, settings: &MathSettings, pace: &mut Pace) -> 
         match acted {
             Ok(acted) => {
                 pace.is_well(&about);
-                let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
+                let slow = matches!(&acted.outcome, Outcome::Deferred(_));
                 report.acted.push(acted);
                 if slow {
-                    // Refused as any other, and not tried again; but the next
-                    // document would most likely run out of its time too.
+                    // The next document would most likely time out too. The
+                    // chain records when this one may be tried again.
                     report.database = Some(format!("SQLSTATE {TIMED_OUT}"));
                     break;
                 }
@@ -923,6 +926,21 @@ fn refuse_unread(
         bail!("math_refusal_without_tick: {reason}");
     };
     let code = sql_state(e).unwrap_or("none");
+    let reason = if code == TIMED_OUT {
+        let previous = due
+            .view
+            .chain
+            .as_ref()
+            .filter(|c| c.pending_capture_retry())
+            .and_then(|c| due::retry_attempt(c.refused_reason.as_deref()))
+            .unwrap_or(0);
+        format!(
+            "capture_retry: SQLSTATE {code}; attempt:{}",
+            previous.saturating_add(1)
+        )
+    } else {
+        format!("{reason}: SQLSTATE {code}")
+    };
     refuse(
         db,
         settings,
@@ -930,7 +948,7 @@ fn refuse_unread(
         start,
         tick,
         &format!("tick:{tick};unread:{code}"),
-        &format!("{reason}: SQLSTATE {code}"),
+        &reason,
         OnActive::Record,
     )
 }
@@ -1134,14 +1152,25 @@ fn refuse(
     let view = &due.view;
     let source_id: String = source_id.chars().take(256).collect();
     let reason: String = reason.chars().take(256).collect();
+    let old_reason = view
+        .chain
+        .as_ref()
+        .filter(|c| c.pending_capture_retry())
+        .and_then(|c| c.refused_reason.as_deref());
+    let retry_wait = due::retry_attempt(old_reason).map(due::retry_seconds);
     let refused = |root_job_id| {
-        Outcome::Refused(Refused {
+        let record = Refused {
             zid: view.zid,
             math_tick: tick,
             source_id: source_id.clone(),
             reason: reason.clone(),
             root_job_id,
-        })
+        };
+        if due::retry_attempt(Some(&reason)).is_some() {
+            Outcome::Deferred(record)
+        } else {
+            Outcome::Refused(record)
+        }
     };
     if let Start::After(p) = start {
         let stop = match on_active {
@@ -1153,7 +1182,9 @@ fn refuse(
                 "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
                  refused_reason = $5, updated_at = clock_timestamp(){stop} \
                  WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
-                 AND (refused_order_key IS NULL OR refused_order_key < $3) \
+                 AND (refused_order_key IS NULL OR refused_order_key < $3 OR \
+                   (refused_reason = $7 AND $8::int IS NOT NULL \
+                    AND updated_at <= clock_timestamp() - make_interval(secs => $8::int))) \
                  AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
                    WHERE b.env = $1 AND b.root_job_id = $2 AND b.previous_job_id = $6)"
             ),
@@ -1164,6 +1195,8 @@ fn refuse(
                 &source_id,
                 &reason,
                 &p.job_id,
+                &old_reason,
+                &retry_wait,
             ],
         )?;
         return Ok(if n == 1 {
@@ -1177,7 +1210,9 @@ fn refuse(
             "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
              refused_reason = $5, updated_at = clock_timestamp() \
              WHERE env = $1 AND root_job_id = $2 AND state = $6 \
-             AND (refused_order_key IS NULL OR refused_order_key < $3) \
+             AND (refused_order_key IS NULL OR refused_order_key < $3 OR \
+               (refused_reason = $10 AND $11::int IS NOT NULL \
+                AND updated_at <= clock_timestamp() - make_interval(secs => $11::int))) \
              AND NOT EXISTS (SELECT 1 FROM public.math_job_chains a \
                WHERE a.env = $1 AND a.zid = $7 AND a.kind = $8 \
                AND a.chain_key = $9 AND a.state = 'active')",
@@ -1191,6 +1226,8 @@ fn refuse(
                 &view.zid,
                 &view.kind.name(),
                 &view.chain_key.as_str(),
+                &old_reason,
+                &retry_wait,
             ],
         )?;
         return Ok(if n == 1 {
@@ -1237,24 +1274,37 @@ fn refuse(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
             &[&lock],
         )?;
-        // Under the lock, an admitter that refused this same update first has
-        // committed: its chain is read here, and this one records nothing.
-        let taken: bool = tx
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM public.math_job_chains WHERE env = $1 AND zid = $2 \
-                 AND kind = $3 AND chain_key = $4 AND (state = 'active' \
-                 OR (refused_order_key = $5 AND refused_source_id = $6)))",
-                &[
-                    &settings.env,
-                    &view.zid,
-                    &view.kind.name(),
-                    &view.chain_key.as_str(),
-                    &tick,
-                    &source_id,
-                ],
-            )?
-            .try_get(0)?;
-        if taken {
+        // Under the lock, compare against the newest chain (same ordering as
+        // `due::ended_sql`), so an older chain's historical refusal for the
+        // same tick cannot block a new refusal while a concurrent admitter's
+        // newly committed chain or updated refusal still deduplicates.
+        let expected = (
+            view.chain.as_ref().map(|c| c.root_job_id),
+            view.chain.as_ref().and_then(|c| c.refused_order_key),
+            view.chain.as_ref().and_then(|c| c.refused_reason.clone()),
+        );
+        let row = tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM public.math_job_chains WHERE env = $1 AND zid = $2 \
+               AND kind = $3 AND chain_key = $4 AND state = 'active'), \
+               n.root_job_id, n.refused_order_key, n.refused_reason \
+             FROM (SELECT 1) _ \
+             LEFT JOIN LATERAL ( \
+               SELECT root_job_id, refused_order_key, refused_reason \
+               FROM public.math_job_chains \
+               WHERE env = $1 AND zid = $2 AND kind = $3 AND chain_key = $4 \
+               ORDER BY created_at DESC, root_job_id DESC LIMIT 1 \
+             ) n ON true",
+            &[
+                &settings.env,
+                &view.zid,
+                &view.kind.name(),
+                &view.chain_key.as_str(),
+            ],
+        )?;
+        let active: bool = row.try_get(0)?;
+        let newest: (Option<Uuid>, Option<i64>, Option<String>) =
+            (row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
+        if active || newest != expected {
             tx.rollback()?;
             return Ok(Outcome::Skipped(
                 "another admitter recorded this update first".into(),
