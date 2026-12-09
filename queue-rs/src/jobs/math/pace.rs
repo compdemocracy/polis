@@ -157,6 +157,7 @@ impl Pace {
 
     /// Waits `wait`. False: stop.
     pub fn wait(&mut self, wait: Duration) -> bool {
+        let _phase = super::phase::enter(super::phase::Phase::Idle);
         wait.is_zero() || (self.sleep)(wait)
     }
 }

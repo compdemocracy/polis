@@ -193,9 +193,13 @@ output.
   silhouettes (none).
 - **The chosen k.** The document records no k, and the engine drops a group
   that ends an update with no members, so a grouping can hold fewer groups
-  than its k. Ids start at 0 and are kept warm, so the seed takes k as the
-  larger of the number of groups and the highest group id plus one (groups
-  [0, 2] seed k = 3). A dropped highest id cannot be seen: the chosen k and
+  than its k. Group ids are lineage ids that climb as `max(ids) + 1`
+  whenever a vanished or merged group is replaced, so an id does not bound
+  k: the seed takes k as the count of distinct groups in `group-clusters`
+  (groups [1, 2], [0, 2] and [5, 6] each seed k = 2). A group that emptied
+  at the update the document was written cannot be seen, so such a document
+  seeds a k smaller than the Python engine's (groups [0, 2] left from a k
+  of 3 seed k = 2; a single group seeds k = 1). The chosen k and
   the chosen groups are not certifiable for 4 updates (`GROUP_K_BUFFER`)
   after a seed, nor after the Python engine restarts (its `from_dict`
   restores no smoother, no groupings and no in-conversation set). With no

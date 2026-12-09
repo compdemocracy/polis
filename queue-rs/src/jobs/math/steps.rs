@@ -76,7 +76,7 @@ use polis_pca_kmeans::{
 use postgres::{Client, IsolationLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 /// The schema of a step's run record (its stored input).
@@ -322,6 +322,37 @@ fn permanent(code: &str) -> StepFailure {
     StepFailure::permanent(code)
 }
 
+/// Aligns a superseded PCA result's components from `from.order.cols` to
+/// `target_cols`, padding new comments with `1.0` to match `pca`'s warm-start
+/// padding. Leaves all-zero components empty so `pca` still takes its
+/// cold-start draw instead of warming from padded `1.0`s.
+fn align_pca_start(from: &PcaOutput, target_cols: &[Tid]) -> Vec<Vec<f64>> {
+    let at: BTreeMap<Tid, usize> = from
+        .order
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, &tid)| (tid, i))
+        .collect();
+    from.pca
+        .comps
+        .iter()
+        .map(|comp| {
+            if !comp.iter().any(|x| *x != 0.0) {
+                return Vec::new();
+            }
+            target_cols
+                .iter()
+                .map(|tid| {
+                    at.get(tid)
+                        .and_then(|&i| comp.get(i).copied())
+                        .unwrap_or(1.0)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 impl MathStep {
     pub fn new(kind: MathKind, limits: ReadLimits) -> Self {
         assert!(
@@ -561,12 +592,14 @@ impl MathStep {
                 };
                 let matrix = fold(&previous.order, votes, &b.moderated_out);
                 // After a re-seed the iteration starts where Python's did:
-                // from the components the superseded chain last stored.
+                // from the components the superseded chain last stored,
+                // aligned from that chain's column order to this matrix's.
                 let this = match &b.pca_start {
                     Some(bytes) => {
                         let from =
                             read_pca(bytes).map_err(|_| permanent("math_pca_start_unreadable"))?;
-                        pca(&matrix, &from.pca.comps)
+                        let start = align_pca_start(&from, matrix.cols());
+                        pca(&matrix, &start)
                     }
                     None => pca(&matrix, &previous.pca.comps),
                 };
@@ -677,6 +710,7 @@ impl Step for MathStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polis_pca_kmeans::{Order, Pca, Vote, VoteChoice};
 
     #[test]
     fn the_code_digest_is_a_sha256_and_covers_this_file() {
@@ -769,5 +803,309 @@ mod tests {
         let mut spaced = b" ".to_vec();
         spaced.extend_from_slice(&bytes);
         assert_eq!(RunRecord::parse(&spaced), None);
+    }
+
+    fn test_votes_read(votes: Vec<Vote>) -> VotesRead {
+        VotesRead {
+            identity: VotesIdentity {
+                t: 1_000,
+                storage_agree: polis_pca_kmeans::votes::StorageConvention::CURRENT.agree,
+                rows: votes.len() as u64,
+                exact_duplicates: 0,
+                sha256: "0".repeat(64),
+            },
+            votes,
+        }
+    }
+
+    fn matrix_votes(include_t4: bool) -> Vec<Vote> {
+        use VoteChoice::{Agree, Disagree, Pass};
+        let rows: [[VoteChoice; 5]; 6] = [
+            [Agree, Agree, Agree, Agree, Agree],
+            [Agree, Agree, Agree, Agree, Pass],
+            [Disagree, Disagree, Disagree, Disagree, Disagree],
+            [Disagree, Disagree, Disagree, Disagree, Pass],
+            [Agree, Agree, Disagree, Disagree, Agree],
+            [Disagree, Disagree, Agree, Agree, Disagree],
+        ];
+        let cols = if include_t4 { 5 } else { 4 };
+        let mut out = Vec::new();
+        let mut created = 100;
+        for col in 0..cols {
+            for (row, choices) in rows.iter().enumerate() {
+                created += 1;
+                out.push(Vote {
+                    pid: Pid(row as i32),
+                    tid: Tid(col as i32),
+                    choice: choices[col],
+                    created,
+                });
+            }
+        }
+        out
+    }
+
+    fn reseed_pca_step(
+        seed_cols: &[i32],
+        votes: Vec<Vote>,
+        pca_start: Vec<u8>,
+    ) -> Result<PcaOutput, StepFailure> {
+        let seed_doc = json!({
+            "tids": seed_cols,
+            "pca": {
+                "center": vec![0.0; seed_cols.len()],
+                "comps": [vec![1.0; seed_cols.len()], vec![1.0; seed_cols.len()]],
+            },
+            "in-conv": [0, 1, 2, 3, 4, 5],
+        });
+        let Ok(seed) = seed_from_document(&seed_doc) else {
+            panic!("the test seed document must parse");
+        };
+        let bound = Bound {
+            manifest_sha256: "a".repeat(64),
+            skipped_updates: 0,
+            moderated_out: BTreeSet::new(),
+            python_in_conv: (0..6).map(Pid).collect(),
+            reseed: Some(Reseed::Rebuilt),
+            pca_start: Some(pca_start),
+            votes: test_votes_read(votes),
+            start: Start::Seed("b".repeat(64), Box::new(seed)),
+            upstream: None,
+            folded_in: None,
+        };
+        let step = MathStep::new(MathKind::Pca, ReadLimits::default());
+        let out = step.compute(bound)?;
+        match read_pca(&out.output) {
+            Ok(parsed) => Ok(parsed),
+            Err(e) => panic!("step output must parse as PcaOutput: {e}"),
+        }
+    }
+
+    fn comp_bits(comps: &[Vec<f64>]) -> Vec<Vec<u64>> {
+        comps
+            .iter()
+            .map(|c| c.iter().map(|x| x.to_bits()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn reseed_aligns_pca_start_to_matrix_column_order_and_pads_new_comments() {
+        let base_votes = matrix_votes(false);
+        let from_order = Order {
+            rows: (0..6).map(Pid).collect(),
+            cols: vec![Tid(0), Tid(1), Tid(2), Tid(3)],
+        };
+        let from_matrix = fold(&from_order, &base_votes, &BTreeSet::new());
+        let from_pca = pca(
+            &from_matrix,
+            &[vec![0.5, 0.5, 0.5, 0.5], vec![0.5, 0.5, -0.5, -0.5]],
+        );
+        let from = PcaOutput {
+            pca: from_pca,
+            order: from_matrix.into_order(),
+        };
+        let Ok(from_bytes) = write_pca(&from) else {
+            panic!("from PcaOutput must serialize");
+        };
+
+        // Re-seed with the two halves of the columns swapped and a new comment (Tid 4).
+        let reseed_votes = matrix_votes(true);
+        let Ok(got) = reseed_pca_step(&[2, 3, 0, 1], reseed_votes.clone(), from_bytes) else {
+            panic!("re-seeded PCA step must succeed");
+        };
+        assert_eq!(got.order.cols, vec![Tid(2), Tid(3), Tid(0), Tid(1), Tid(4)]);
+
+        let target_order = Order {
+            rows: (0..6).map(Pid).collect(),
+            cols: vec![Tid(2), Tid(3), Tid(0), Tid(1)],
+        };
+        let expected_matrix = fold(&target_order, &reseed_votes, &BTreeSet::new());
+        let aligned_starts: Vec<Vec<f64>> = from
+            .pca
+            .comps
+            .iter()
+            .map(|c| vec![c[2], c[3], c[0], c[1], 1.0])
+            .collect();
+        let expected = pca(&expected_matrix, &aligned_starts);
+
+        let pc2_dot: f64 = got.pca.comps[1]
+            .iter()
+            .zip(&expected.comps[1])
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(
+            pc2_dot > 0.99,
+            "PC2 sign flipped or diverged on re-seed: dot={pc2_dot}, got={:?}, expected={:?}",
+            got.pca.comps[1],
+            expected.comps[1]
+        );
+        assert_eq!(comp_bits(&got.pca.comps), comp_bits(&expected.comps));
+    }
+
+    #[test]
+    fn reseed_pca_start_handles_omitted_columns_cold_starts_rank_one_and_malformed_bytes() {
+        let reseed_votes = matrix_votes(true);
+        let target_order = Order {
+            rows: (0..6).map(Pid).collect(),
+            cols: vec![Tid(2), Tid(3), Tid(0), Tid(1)],
+        };
+        let expected_matrix = fold(&target_order, &reseed_votes, &BTreeSet::new());
+
+        // 1. Column in `from.order.cols` (Tid 99) absent from `matrix.cols()` is omitted;
+        //    remaining columns align by Tid and new comment Tid 4 pads with 1.0.
+        let with_extra = PcaOutput {
+            pca: Pca {
+                center: vec![0.0; 5],
+                comps: vec![
+                    vec![0.9, 0.5, 0.5, 0.5, 0.5],
+                    vec![-0.9, 0.5, 0.5, -0.5, -0.5],
+                ],
+            },
+            order: Order {
+                rows: (0..6).map(Pid).collect(),
+                cols: vec![Tid(99), Tid(0), Tid(1), Tid(2), Tid(3)],
+            },
+        };
+        let Ok(extra_bytes) = write_pca(&with_extra) else {
+            panic!("with_extra must serialize");
+        };
+        let Ok(got_extra) = reseed_pca_step(&[2, 3, 0, 1], reseed_votes.clone(), extra_bytes)
+        else {
+            panic!("omitted-column re-seed must succeed");
+        };
+        let expected_extra = pca(
+            &expected_matrix,
+            &[
+                vec![0.5, 0.5, 0.5, 0.5, 1.0],
+                vec![-0.5, -0.5, 0.5, 0.5, 1.0],
+            ],
+        );
+        assert_eq!(
+            comp_bits(&got_extra.pca.comps),
+            comp_bits(&expected_extra.comps)
+        );
+
+        // 2. All-zero `pca_start` (empty matrix and zero-variance 1-column) stays cold,
+        //    never promoted into a 1.0-padded warm start.
+        let expected_cold = pca(&expected_matrix, &[]);
+        for zero_from in [
+            PcaOutput {
+                pca: Pca {
+                    center: vec![0.0],
+                    comps: vec![vec![0.0], vec![0.0]],
+                },
+                order: Order::default(),
+            },
+            PcaOutput {
+                pca: Pca {
+                    center: vec![1.0],
+                    comps: vec![vec![0.0]],
+                },
+                order: Order {
+                    rows: vec![Pid(0)],
+                    cols: vec![Tid(0)],
+                },
+            },
+        ] {
+            let Ok(zero_bytes) = write_pca(&zero_from) else {
+                panic!("zero_from must serialize");
+            };
+            let Ok(got_cold) = reseed_pca_step(&[2, 3, 0, 1], reseed_votes.clone(), zero_bytes)
+            else {
+                panic!("all-zero pca_start re-seed must succeed");
+            };
+            assert_eq!(
+                comp_bits(&got_cold.pca.comps),
+                comp_bits(&expected_cold.comps)
+            );
+        }
+
+        // 3. Single-component (rank-1) `from` aligns PC1 and leaves PC2 cold.
+        let rank_one = PcaOutput {
+            pca: Pca {
+                center: vec![0.0; 4],
+                comps: vec![vec![0.1, 0.2, 0.6, 0.8]],
+            },
+            order: Order {
+                rows: vec![Pid(0)],
+                cols: vec![Tid(0), Tid(1), Tid(2), Tid(3)],
+            },
+        };
+        let Ok(rank_one_bytes) = write_pca(&rank_one) else {
+            panic!("rank_one must serialize");
+        };
+        let Ok(got_rank_one) = reseed_pca_step(&[2, 3, 0, 1], reseed_votes.clone(), rank_one_bytes)
+        else {
+            panic!("rank-1 pca_start re-seed must succeed");
+        };
+        let expected_rank_one = pca(&expected_matrix, &[vec![0.6, 0.8, 0.1, 0.2, 1.0]]);
+        assert_eq!(
+            comp_bits(&got_rank_one.pca.comps),
+            comp_bits(&expected_rank_one.comps)
+        );
+
+        // 4. Mixed all-zero PC1 and non-zero permuted PC2 preserves component slot indices.
+        let mixed = PcaOutput {
+            pca: Pca {
+                center: vec![0.0; 4],
+                comps: vec![vec![0.0; 4], vec![0.5, 0.5, -0.5, -0.5]],
+            },
+            order: Order {
+                rows: (0..6).map(Pid).collect(),
+                cols: vec![Tid(0), Tid(1), Tid(2), Tid(3)],
+            },
+        };
+        let Ok(mixed_bytes) = write_pca(&mixed) else {
+            panic!("mixed must serialize");
+        };
+        let Ok(got_mixed) = reseed_pca_step(&[2, 3, 0, 1], reseed_votes.clone(), mixed_bytes)
+        else {
+            panic!("mixed cold/warm pca_start re-seed must succeed");
+        };
+        let expected_mixed = pca(&expected_matrix, &[vec![], vec![-0.5, -0.5, 0.5, 0.5, 1.0]]);
+        assert_eq!(
+            comp_bits(&got_mixed.pca.comps),
+            comp_bits(&expected_mixed.comps)
+        );
+
+        // 5. Already-aligned prefix order matches unaligned `pca(&matrix, &from.pca.comps)` to the bit.
+        let prefix_from = PcaOutput {
+            pca: Pca {
+                center: vec![0.0; 4],
+                comps: vec![vec![0.5, 0.5, 0.5, 0.5], vec![0.5, 0.5, -0.5, -0.5]],
+            },
+            order: Order {
+                rows: (0..6).map(Pid).collect(),
+                cols: vec![Tid(0), Tid(1), Tid(2), Tid(3)],
+            },
+        };
+        let Ok(prefix_bytes) = write_pca(&prefix_from) else {
+            panic!("prefix_from must serialize");
+        };
+        let Ok(got_prefix) = reseed_pca_step(&[0, 1, 2, 3], reseed_votes.clone(), prefix_bytes)
+        else {
+            panic!("prefix-order re-seed must succeed");
+        };
+        let prefix_matrix = fold(&prefix_from.order, &reseed_votes, &BTreeSet::new());
+        let expected_prefix = pca(&prefix_matrix, &prefix_from.pca.comps);
+        assert_eq!(
+            comp_bits(&got_prefix.pca.comps),
+            comp_bits(&expected_prefix.comps)
+        );
+
+        // 6. Short/corrupt `pca_start` vector (comp length != cols length) is rejected.
+        let bad_bytes = serde_json::to_vec(&json!({
+            "schema": "polis-math-state/1",
+            "step": "pca",
+            "rows": [0],
+            "cols": [0, 1],
+            "center": [0u64, 0u64],
+            "comps": [[0x3ff0_0000_0000_0000u64]],
+        }))
+        .unwrap_or_default();
+        assert_eq!(
+            reseed_pca_step(&[2, 3, 0, 1], reseed_votes, bad_bytes),
+            Err(permanent("math_pca_start_unreadable"))
+        );
     }
 }

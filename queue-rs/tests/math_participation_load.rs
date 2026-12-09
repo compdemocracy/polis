@@ -124,6 +124,7 @@ use polis_queue_adapter::{
         math::{
             self, Built, MathKind, Outcome, Pass, Program, Steps, Stop, admission,
             due::{self, MathSettings},
+            phase::{self, Monitor, Phase},
         },
     },
     math::{
@@ -144,7 +145,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -1203,6 +1204,173 @@ enum Kind {
     Next,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EventKind {
+    Overrun,
+    DeadlineMiss,
+}
+
+#[derive(Clone, Debug)]
+struct Event {
+    event: EventKind,
+    /// Since this participation window started, before connections opened.
+    at: Duration,
+    connection: usize,
+    kind: Kind,
+    phase: Phase,
+    /// The following request for an overrun; the missed request otherwise.
+    latency: Duration,
+    lag: Duration,
+}
+
+type EventCounts = BTreeMap<(EventKind, Phase), usize>;
+type EventBuckets = BTreeMap<u64, EventCounts>;
+
+fn event_counts(events: &[Event]) -> (EventCounts, EventBuckets) {
+    let (mut phases, mut buckets) = (BTreeMap::new(), BTreeMap::new());
+    for event in events {
+        let key = (event.event, event.phase);
+        *phases.entry(key).or_default() += 1;
+        let bucket: &mut EventCounts = buckets.entry(event.at.as_secs() / 60).or_default();
+        *bucket.entry(key).or_default() += 1;
+    }
+    (phases, buckets)
+}
+
+fn report_events(window: &str, events: &mut [Event]) {
+    events.sort_by_key(|event| (event.at, event.connection));
+    for e in events.iter() {
+        report(format!(
+            "{window} event={:?}; at_s={:.6}; connection={}; kind={:?}; latency_ms={:.3}; worker_phase={}; schedule_lag_ms={:.3}",
+            e.event,
+            e.at.as_secs_f64(),
+            e.connection,
+            e.kind,
+            ms(e.latency),
+            e.phase.name(),
+            ms(e.lag)
+        ));
+    }
+    let counts = |phases: &EventCounts| {
+        [Phase::Idle, Phase::Capture, Phase::Step, Phase::Write]
+            .map(|phase| {
+                format!(
+                    "{}={}/{}",
+                    phase.name(),
+                    phases
+                        .get(&(EventKind::Overrun, phase))
+                        .copied()
+                        .unwrap_or(0),
+                    phases
+                        .get(&(EventKind::DeadlineMiss, phase))
+                        .copied()
+                        .unwrap_or(0)
+                )
+            })
+            .join(" ")
+    };
+    let (phases, buckets) = event_counts(events);
+    report(format!(
+        "{window} events (overruns/deadline_misses): {}; empty 60 s buckets omitted",
+        counts(&phases)
+    ));
+    for (bucket, phases) in buckets {
+        report(format!(
+            "{window} events [{}..{}) s: {}",
+            bucket * 60,
+            (bucket + 1) * 60,
+            counts(&phases)
+        ));
+    }
+}
+
+#[test]
+fn diagnostic_events_keep_their_phase_and_bucket_boundaries() {
+    let monitor = Monitor::default();
+    let _observing = monitor.install();
+    let mut events = vec![];
+    for (at, event, worker_phase, kind) in [
+        (59_999, EventKind::Overrun, Phase::Capture, Kind::Vote),
+        (60_000, EventKind::DeadlineMiss, Phase::Step, Kind::Next),
+        (60_001, EventKind::Overrun, Phase::Write, Kind::Next),
+        (120_000, EventKind::DeadlineMiss, Phase::Idle, Kind::Next),
+    ] {
+        let _phase = phase::enter(worker_phase);
+        events.push(Event {
+            event,
+            at: Duration::from_millis(at),
+            connection: 2,
+            kind,
+            phase: monitor.sample(),
+            latency: Duration::from_millis(80),
+            lag: if event == EventKind::Overrun {
+                Duration::from_millis(55)
+            } else {
+                Duration::ZERO
+            },
+        });
+    }
+    assert_eq!(monitor.sample(), Phase::Idle);
+    let (phases, buckets) = event_counts(&events);
+    assert_eq!(phases.values().sum::<usize>(), 4);
+    assert_eq!(buckets.len(), 3);
+    assert_eq!(
+        buckets[&0],
+        BTreeMap::from([((EventKind::Overrun, Phase::Capture), 1)])
+    );
+    assert_eq!(
+        buckets[&1],
+        BTreeMap::from([
+            ((EventKind::DeadlineMiss, Phase::Step), 1),
+            ((EventKind::Overrun, Phase::Write), 1),
+        ])
+    );
+    assert_eq!(
+        buckets[&2],
+        BTreeMap::from([((EventKind::DeadlineMiss, Phase::Idle), 1)])
+    );
+    assert_eq!(event_counts(&[]), (BTreeMap::new(), BTreeMap::new()));
+    events.reverse();
+    report_events("diagnostic test", &mut events);
+    assert!(events.windows(2).all(|pair| pair[0].at <= pair[1].at));
+}
+
+#[test]
+fn diagnostic_phase_returns_to_idle_during_pacing_and_after_errors() {
+    let monitor = Monitor::default();
+    let _observing = monitor.install();
+    let sampled = monitor.clone();
+    let mut pace = math::pace::Pace::new(
+        1,
+        Box::new(move |_| {
+            assert_eq!(sampled.sample(), Phase::Idle);
+            true
+        }),
+    );
+    let mut failed = || -> Result<(), ()> {
+        let _capture = phase::enter(Phase::Capture);
+        assert_eq!(monitor.sample(), Phase::Capture);
+        assert!(pace.after(Duration::from_millis(1)));
+        assert_eq!(monitor.sample(), Phase::Capture);
+        let _write = phase::enter(Phase::Write);
+        assert_eq!(monitor.sample(), Phase::Write);
+        Err(())
+    };
+    assert_eq!(failed(), Err(()));
+    assert_eq!(monitor.sample(), Phase::Idle);
+    let _step = phase::enter(Phase::Step);
+    thread::spawn(|| {
+        let _capture = phase::enter(Phase::Capture);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        monitor.sample(),
+        Phase::Step,
+        "other threads cannot change this worker's phase"
+    );
+}
+
 #[derive(Clone, Debug)]
 struct Sample {
     kind: Kind,
@@ -1293,20 +1461,38 @@ fn next(
     Ok(())
 }
 
-type Thread = thread::JoinHandle<(Vec<Sample>, Vec<Committed>, usize)>;
+type Thread = thread::JoinHandle<(Vec<Sample>, Vec<Committed>, usize, Vec<Event>)>;
 
 struct Participation {
     stop: Arc<AtomicBool>,
     threads: Vec<Thread>,
+    name: String,
 }
 
-fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Participation {
+fn start_participation(
+    db: &Db,
+    loaded: &Loaded,
+    shape: Shape,
+    seed: u64,
+    window: &str,
+    phase: Monitor,
+) -> Participation {
+    let origin = Instant::now();
+    let name = format!("{} {window}", shape.name);
+    report(format!(
+        "{name} event clock: unix_s={:.6}; at_s=0; overrun time/phase sampled before the following request; deadline time/phase sampled at completion; capture includes admission and input reads; idle includes queue bookkeeping and waits",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     let pids = Arc::new(loaded.pids.clone());
     let tids = Arc::new(loaded.tids.clone());
     let connections = shape.voters + shape.readers;
     let mut threads = vec![];
     for i in 0..connections {
+        let phase = phase.clone();
         let (stop, pids, tids, url) =
             (stop.clone(), pids.clone(), tids.clone(), db.url("postgres"));
         let kind = if i < shape.voters {
@@ -1326,14 +1512,19 @@ fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Par
             let tids_sql = NEXT_TIDS.replace("{REJECTED_COMMENT_MOD}", &rejected_comment_mod());
             let mut rng = Rng(seed ^ ((i as u64 + 1) << 32));
             let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
+            // Sparse, thread-local diagnostics: no shared lock or output while
+            // requests are measured. Capacity covers ordinary rare events.
+            let mut events = Vec::with_capacity(64);
             let mut due = Instant::now() + PERIOD.mul_f64((i as f64) / (connections as f64));
             while !stop.load(Ordering::Relaxed) {
+                let mut overrun = None;
                 if shape.paced {
                     let now = Instant::now();
                     if due > now {
                         thread::sleep(due - now);
                     } else if now - due > PERIOD {
                         overruns += 1;
+                        overrun = Some((now - origin, now - due, phase.sample()));
                     }
                     due += PERIOD;
                 }
@@ -1357,28 +1548,58 @@ fn start_participation(db: &Db, loaded: &Loaded, shape: Shape, seed: u64) -> Par
                         Err(e) => Some(format!("error: {e}")),
                     },
                 };
+                let elapsed = started.elapsed();
+                if miss.as_deref() == Some("deadline") {
+                    events.push(Event {
+                        event: EventKind::DeadlineMiss,
+                        at: started + elapsed - origin,
+                        connection: i,
+                        kind,
+                        phase: phase.sample(),
+                        latency: elapsed,
+                        lag: Duration::ZERO,
+                    });
+                }
+                if let Some((at, lag, phase)) = overrun {
+                    events.push(Event {
+                        event: EventKind::Overrun,
+                        at,
+                        connection: i,
+                        kind,
+                        phase,
+                        latency: elapsed,
+                        lag,
+                    });
+                }
                 samples.push(Sample {
                     kind,
-                    elapsed: started.elapsed(),
+                    elapsed,
                     miss,
                 });
             }
-            (samples, committed, overruns)
+            (samples, committed, overruns, events)
         }));
     }
-    Participation { stop, threads }
+    Participation {
+        stop,
+        threads,
+        name,
+    }
 }
 
 impl Participation {
     fn finish(self) -> (Vec<Sample>, Vec<Committed>, usize) {
         self.stop.store(true, Ordering::Relaxed);
         let (mut samples, mut committed, mut overruns) = (vec![], vec![], 0);
+        let mut events = vec![];
         for t in self.threads {
-            let (s, c, o) = t.join().unwrap();
+            let (s, c, o, e) = t.join().unwrap();
             samples.extend(s);
             committed.extend(c);
             overruns += o;
+            events.extend(e);
         }
+        report_events(&self.name, &mut events);
         (samples, committed, overruns)
     }
 }
@@ -1393,7 +1614,7 @@ struct Window {
 
 /// A warm-up, not measured: new connections, cold plans and caches.
 fn warm_up(db: &Db, loaded: &Loaded, shape: Shape) {
-    let load = start_participation(db, loaded, shape, 0x3a3a);
+    let load = start_participation(db, loaded, shape, 0x3a3a, "warm-up", Monitor::default());
     thread::sleep(Duration::from_secs(5));
     let (warm, _, _) = load.finish();
     report(format!(
@@ -1410,7 +1631,7 @@ fn control_window(db: &Db, loaded: &Loaded, shape: Shape, seed: u64, window: Dur
         shape.name,
         load_average()
     ));
-    let load = start_participation(db, loaded, shape, seed);
+    let load = start_participation(db, loaded, shape, seed, "control", Monitor::default());
     let started = Instant::now();
     thread::sleep(window);
     let elapsed = started.elapsed();
@@ -1472,7 +1693,9 @@ fn loaded_window(
             ticks
         })
     };
-    let load = start_participation(db, loaded, shape, seed);
+    let phase = Monitor::default();
+    let _observing = phase.install();
+    let load = start_participation(db, loaded, shape, seed, "loaded", phase);
     let started = Instant::now();
     let mut steps = vec![];
     let mut idle_passes = 0;
@@ -1906,9 +2129,30 @@ fn stored_results(su: &mut Client) -> BTreeMap<String, i64> {
     .collect()
 }
 
+// Cumulative WAL belongs to this disposable database container; no other
+// workload is allowed in it. Relation bytes include indexes and free space.
+fn queue_metadata(su: &mut Client) -> (i64, i64, i64) {
+    let row = su.query_one(
+        "SELECT (SELECT count(*) FROM polis_queue_attempts),
+         (SELECT sum(pg_total_relation_size(t::regclass))::bigint FROM unnest(ARRAY['polis_queue_jobs','polis_queue_attempts']) t),
+         (SELECT wal_bytes::bigint FROM pg_stat_wal)", &[]
+    ).unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
 #[test]
 #[ignore = "production's shape: needs POLIS_MATH_LOAD_EXPORT (the pinned public export), PostgreSQL on disk in a container of two CPUs and a quiet box; run by hand with --ignored (see the header)"]
 fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
+    small_database(false);
+}
+
+#[test]
+#[ignore = "needs the pinned export, disk-backed two-CPU PostgreSQL and a quiet box; includes recurring parking at the default delay"]
+fn participation_is_answered_with_an_unlisted_math_backlog() {
+    small_database(true);
+}
+
+fn small_database(backlog: bool) {
     let export_dir = std::env::var("POLIS_MATH_LOAD_EXPORT").expect("POLIS_MATH_LOAD_EXPORT");
     let window = Duration::from_secs(
         std::env::var("POLIS_MATH_LOAD_SECONDS")
@@ -1988,12 +2232,36 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         &bytes[..LARGE_COMMENTS.len()],
         bytes.iter().min().unwrap()
     ));
+    let listed = if backlog { 3 } else { LISTED };
     let settings = MathSettings {
         env: ENV.into(),
         math_env: LABEL.into(),
-        conversations: (ZID..=LISTED).collect(),
+        conversations: (ZID..=listed).collect(),
         max_capture_bytes: DEFAULT_PROJECTION_LIMIT,
     };
+
+    if backlog {
+        // Old PCA jobs were admitted under a wider list, before this start.
+        // Retain 46 real captures, chains and queued jobs outside the new list.
+        let old = MathSettings {
+            conversations: (4..=49).collect(),
+            ..settings.clone()
+        };
+        let seeded = admission::pass(&mut db.login(), &old).unwrap();
+        assert!(
+            seeded.failed.is_empty() && seeded.refused().is_empty(),
+            "{seeded:?}"
+        );
+        let queued: i64 = db.su.query_one(
+            "SELECT count(*) FROM math_job_admissions a JOIN polis_queue_jobs q USING(env,job_id)
+             WHERE a.env=$1 AND a.zid BETWEEN 4 AND 49 AND q.state='queued'", &[&ENV]
+        ).unwrap().get(0);
+        assert_eq!(queued, 46);
+        assert!(stored_results(&mut db.su).is_empty());
+        report(
+            "narrowed list: listed=3; old_unlisted_queued_jobs=46; default polling and fifteen-minute parking",
+        );
+    }
 
     // What each read costs here, alone.
     first_fetch(&db, loaded.t);
@@ -2011,7 +2279,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         assert!(read.is_ok(), "{read:?}");
     }
 
-    // Participation alone, then while the worker starts on the whole list.
+    // Participation alone with the backlog present, then with the worker running.
     let shape = Shape {
         name: "small database",
         known_tick: 1,
@@ -2022,11 +2290,15 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
     let control = control_window(&db, &loaded, shape, 0x5eed, window);
     let control_cpu = (cpu_seconds(&mut db.su) - before) / control.elapsed.as_secs_f64();
 
+    let metadata_before = queue_metadata(&mut db.su);
     let cfg = db.config(None);
     let ending = Arc::new(AtomicBool::new(false));
+    let phase = Monitor::default();
     let worker = {
+        let phase = phase.clone();
         let (cfg, settings, ending) = (cfg.clone(), settings.clone(), ending.clone());
         thread::spawn(move || {
+            let _observing = phase.install();
             let mut program = Built::with(Steps::built, Some(settings));
             let mut w = math::start(&cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
             let stop: Stop = Arc::new(move || ending.load(Ordering::Relaxed));
@@ -2040,13 +2312,36 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         cfg.math_pace,
         cfg.poll.as_secs()
     ));
-    let load = start_participation(&db, &loaded, shape, 0xb05e);
+    let load = start_participation(&db, &loaded, shape, 0xb05e, "loaded", phase);
     let started = Instant::now();
     let first = cpu_seconds(&mut db.su);
     let (mut last, mut at, mut steepest, mut admitted_s) = (first, Instant::now(), 0.0f64, None);
-    let all = 3 * i64::from(LISTED);
+    let all = 3 * i64::from(listed);
+    let minimum = if backlog {
+        Duration::from_secs(1_800)
+    } else {
+        Duration::ZERO
+    };
+    let deadline = if backlog {
+        Duration::from_secs(3_600)
+    } else {
+        Duration::from_secs(1_800)
+    };
     let mut stored = BTreeMap::new();
-    while stored.values().sum::<i64>() < all && started.elapsed() < Duration::from_secs(1_800) {
+    while (stored.values().sum::<i64>() < all || started.elapsed() < minimum)
+        && started.elapsed() < deadline
+    {
+        if backlog {
+            let unlisted: i64 = db
+                .su
+                .query_one(
+                    "SELECT count(*) FROM math_job_results WHERE env=$1 AND zid > $2",
+                    &[&ENV, &listed],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(unlisted, 0, "an old unlisted job computed");
+        }
         thread::sleep(Duration::from_secs(10));
         let now = cpu_seconds(&mut db.su);
         let share = (now - last) / at.elapsed().as_secs_f64() - control_cpu;
@@ -2061,13 +2356,42 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
             )
             .unwrap()
             .get(0);
-        if pca >= i64::from(LISTED) && admitted_s.is_none() {
+        if pca >= i64::from(listed + if backlog { 46 } else { 0 }) && admitted_s.is_none() {
             admitted_s = Some(started.elapsed().as_secs());
         }
         report(format!(
             "{} at {} s: worker_share={share:.3}; pca_chains={pca}; results={stored:?}",
             shape.name,
             started.elapsed().as_secs()
+        ));
+    }
+    let metadata_after = queue_metadata(&mut db.su);
+    report(format!(
+        "queue metadata: before={metadata_before:?}; after={metadata_after:?}; tuple=(attempt_rows, queue_relation_bytes, database_wal_bytes)"
+    ));
+    if backlog {
+        let row = db.su.query_one(
+            "SELECT count(*), min(q.parked_attempt_count), max(q.parked_attempt_count), sum(q.parked_attempt_count),
+                    count(*) FILTER (WHERE q.attempt_count <> q.parked_attempt_count OR c.state <> 'active')
+             FROM math_job_admissions a JOIN polis_queue_jobs q USING(env,job_id)
+             JOIN math_job_chains c ON c.env=a.env AND c.root_job_id=a.root_job_id
+             WHERE a.env=$1 AND a.zid BETWEEN 4 AND 49", &[&ENV]
+        ).unwrap();
+        assert_eq!(row.get::<_, i64>(0), 46);
+        assert!(row.get::<_, Option<i32>>(1).unwrap() >= 1);
+        assert!(
+            row.get::<_, Option<i32>>(2).unwrap() >= 2,
+            "must measure recurring parking"
+        );
+        assert_eq!(
+            row.get::<_, i64>(4),
+            0,
+            "unlisted chains and attempt budgets must survive"
+        );
+        report(format!(
+            "old backlog retained: jobs=46; parking_attempts={}; max_per_job={}",
+            row.get::<_, Option<i64>>(3).unwrap(),
+            row.get::<_, Option<i32>>(2).unwrap()
         ));
     }
     let elapsed = started.elapsed();
@@ -2086,7 +2410,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         elapsed.as_secs_f64()
     ));
 
-    // Nothing due: the worker running, participation gone.
+    // Listed work is done; unlisted jobs continue parking while participation is gone.
     thread::sleep(Duration::from_secs(35));
     let idle = Instant::now();
     let idle_before = cpu_seconds(&mut db.su);
@@ -2094,6 +2418,18 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
     let with_worker = (cpu_seconds(&mut db.su) - idle_before) / idle.elapsed().as_secs_f64();
     ending.store(true, Ordering::Relaxed);
     assert_eq!(worker.join().unwrap(), 0);
+    stored = stored_results(&mut db.su);
+    if backlog {
+        let unlisted: i64 = db
+            .su
+            .query_one(
+                "SELECT count(*) FROM math_job_results WHERE env=$1 AND zid > $2",
+                &[&ENV, &listed],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(unlisted, 0, "unlisted computation during the idle window");
+    }
     let idle = Instant::now();
     let idle_before = cpu_seconds(&mut db.su);
     thread::sleep(Duration::from_secs(30));
@@ -2107,7 +2443,7 @@ fn participation_is_answered_while_the_worker_starts_on_a_small_database() {
         assert!(due::due(&mut c, &settings).unwrap().due.is_empty());
     }
     report(format!(
-        "{} idle: worker={:.4} of one CPU (at most {MAX_IDLE_SHARE}); one due query over {LISTED} with stored chains: ms={:.2}; database_cpu_ms={:.2}",
+        "{} idle: worker={:.4} of one CPU (at most {MAX_IDLE_SHARE}); one due query over {listed} with stored chains: ms={:.2}; database_cpu_ms={:.2}",
         shape.name,
         with_worker - without,
         started.elapsed().as_secs_f64() * 10.0,
