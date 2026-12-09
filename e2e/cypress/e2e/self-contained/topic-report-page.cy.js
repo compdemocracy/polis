@@ -102,6 +102,15 @@ describe('Topic report page', () => {
     cy.get('#s-1_1 .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree').and('not.contain.text', 'comment ')
     cy.get('body').type('{esc}')
     cy.get('.ev[data-open]').should('not.exist')
+    // Under the statement, its line, chart and legend are closed at first; one control opens them.
+    cy.get('#s-1_1 .from > details.fold').should('not.have.attr', 'open')
+    cy.get('#s-1_1 .fold .f, #s-1_1 .fold .swarm, #s-1_1 .fold .lg').should('not.be.visible')
+    cy.get('#s-1_1 .fold > summary').should('have.length', 1).and('have.text', 'The comments on this topic').click()
+    cy.get('#s-1_1 .fold').should('have.attr', 'open')
+    cy.get('#s-1_1 .fold .swarm svg circle.pt2').should('have.length', 5)
+    cy.get('#s-1_1 .fold .lg').should('be.visible').and('contain.text', 'in the collective statement').and('not.contain.text', 'important to more')
+    // Every comment's dot is one size.
+    cy.get('#s-1_1 .fold .swarm svg circle.pt2:not(.few)').then((dots) => expect(new Set([...dots].map((d) => d.getAttribute('r'))).size).to.equal(1))
     cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
     cy.get('.ev[data-open="1"]').should('contain.text', 'It is in the collective statement.')
     // A comment opened from a sentence in a group card has its text and votes, and no status line.
@@ -144,7 +153,8 @@ describe('Topic report page', () => {
     cy.get('#t-1_1 .sr-h > :first-child').should('have.class', 'nm').and('have.css', 'font-size', '22px')
     cy.get('#t-1_1').should('have.css', 'border-top-style', 'solid').and('have.css', 'border-left-style', 'solid')
     // The legend, the importance key with it, stands across from "Topics", above the orders and the column names.
-    cy.get('#table .bar2 .tl h2 + .lg.ls').should('contain.text', 'Each dot is a comment.').and('contain.text', 'share of votes that said important')
+    // It speaks of the mini charts in a statement card's words: the chart's threshold and ends, and its legend's kinds of dot.
+    cy.get('#table .bar2 .tl h2 + .lg.ls').should('contain.text', 'inclusion threshold').and('contain.text', '← all groups disagree').and('contain.text', 'all groups agree →').and('contain.text', 'in the collective statement').and('contain.text', 'share of votes that said important').and('not.contain.text', 'Each dot is a comment.')
     cy.get('#table .bar2 .tl + .sorts').should('exist')
     cy.get('#table > .key, #table > .lg').should('not.exist')
 
@@ -177,6 +187,8 @@ describe('Topic report page', () => {
     drawn()
     cy.get('h1').should('have.text', 'The river and its banks')
     cy.get('.trace .tr').should('have.length', 3)
+    // The same card as on the report: under the statement, closed at first.
+    cy.get('.one .card .from > details.fold').should('not.have.attr', 'open').find('> summary').should('have.text', 'The comments on this topic')
     cy.contains('a', 'How was this generated?').click()
     cy.location('pathname').should('equal', `${PAGE}/how`)
     drawn()
@@ -231,6 +243,9 @@ describe('Topic report page', () => {
       cy.get('#s-1_1 .ev').should('have.length', 1)
       cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     })
+    cy.get('#s-1_1 .fold > summary').click()
+    cy.get('#s-1_1 .fold .swarm svg').should('exist')
+    cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     cy.get('[data-scatter] circle[data-go="0_0"]').click({ force: true })
     cy.location('hash').should('equal', '#t-0_0')
     cy.get('#t-0_0 .sr-b').should('be.visible')

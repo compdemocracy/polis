@@ -7,10 +7,8 @@
 import { dot } from "./marks.js";
 import { esc, num } from "./words.js";
 
-/* ---- a topic's comments: up, more votes; larger, important to more of its voters ---- */
+/* ---- a topic's comments: up, more votes; every comment's dot the same size ---- */
 
-/* The share of a comment's voters who said important at which its dot is full size. */
-const FULL_SIZE = 0.22;
 /* The mini version: the same dots, threshold lines and votes scale, with no words
    or numbers around them, and its dots do not open a comment. Its height grows with
    the topic's comments: 32 px for one, 16 px more for each tenfold (48 at ten), and
@@ -34,11 +32,8 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
   const [small, large] = mini ? (n > 100 ? [1.2, 3] : [1.6, 4]) : n > 100 ? [1.9, 5.2] : narrow ? [2.6, 7] : [3, 8.4];
   const pad = mini ? 3 : 6;
   const inset = mini ? 4 : 10;
-  const radius = (c) => {
-    if (c.kind === "few") return mini ? (n > 100 ? 1.8 : 2.4) : n > 100 ? 3 : 4.4;
-    if (c.importance === null) return (small + large) / 2;
-    return small + (large - small) * Math.sqrt(Math.min(1, c.importance / FULL_SIZE));
-  };
+  // Importance does not set a dot's size: every comment has the size a dot had when its importance was not known.
+  const radius = (c) => (c.kind === "few" ? (mini ? (n > 100 ? 1.8 : 2.4) : n > 100 ? 3 : 4.4) : (small + large) / 2);
   const x = (v) => left + pad + 2 + v * (W - left - right - 2 * pad - 4);
   const { lo, hi, ticks } = report.axis;
   const y = (v) => bottom - inset - ((Math.log(Math.max(lo, v)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * (height - 2 * inset);
@@ -112,8 +107,7 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
     if (number.has(o.c.id)) s += `<text class="no2" text-anchor="middle" x="${f1(o.x)}" y="${f1(o.y - o.R - 4 < 12 ? o.y + o.R + 12 : o.y - o.R - 4)}">${number.get(o.c.id)}</text>`;
   }
   if (!mini) s += `<text x="${left}" y="${bottom + 18}">← ${report.say.disagree}</text><text text-anchor="end" x="${W}" y="${bottom + 18}">${report.say.agree} →</text><text text-anchor="middle" x="${f1(x(0.5))}" y="${bottom + (narrow ? 34 : 18)}">${report.say.split}</text>`;
-  const larger = report.byImportance ? "; larger, important to more of its voters" : "";
-  return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="The comments of this topic: left to right, from ${report.say.disagree} to ${report.say.agree}; up, more votes${larger}">${s}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="The comments of this topic: left to right, from ${report.say.disagree} to ${report.say.agree}; up, more votes">${s}</svg>`;
 }
 
 /* ---- the topics by importance and group-informed consensus ----

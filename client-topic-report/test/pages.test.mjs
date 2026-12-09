@@ -4,6 +4,7 @@ import { howPage } from "../src/how.js";
 import { bars, commentRows, evidence, meta } from "../src/marks.js";
 import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
+import { dotKinds, dotsLegend, FOLD } from "../src/parts.js";
 import { statementPage } from "../src/statement.js";
 import { esc, pct } from "../src/words.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
@@ -296,7 +297,7 @@ test("the topics table: each row has the topic's mini chart; no above or below t
   const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"')).replace(/<div class="sr-b">[\s\S]*?<\/div><\/section>(?=<section class="sr|<\/div>)/g, "");
   absent(html, /class="strip"|Above the line|Below:|on the same side|opposite sides/);
   for (const t of report.topics) assert.match(html, new RegExp(`<span class="swarm mini" data-swarm="${t.id}" data-mini></span>`));
-  assert.match(textOf(html), /Each dot is a comment\. Dashed: the inclusion threshold/);
+  assert.match(textOf(html), /inclusion threshold ← all groups disagree all groups agree →/);
 });
 
 test("the topics table: each topic's name leads its row, with no number; the legend, the importance key with it, stands across from the heading, above the orders and the column names", () => {
@@ -317,7 +318,7 @@ test("the topics table: each topic's name leads its row, with no number; the leg
     const end = html.indexOf("</ul>", legend);
     assert.ok(end < html.indexOf('class="seg sorts"') && end < html.indexOf('class="th"'), `${name}: the legend is above the orders and the column names`);
     const words = textOf(html.slice(legend, end));
-    assert.equal(/Each dot is a comment./.test(words), report.groups.length > 0, name);
+    assert.equal(/inclusion threshold/.test(words), report.groups.length > 0, name);
     if (report.byImportance) {
       withImportance++;
       assert.ok(words.includes(`share of votes that said important; the line is the whole conversation, ${pct(report.importance)}`), `${name}: the importance key is in the legend`);
@@ -421,3 +422,44 @@ test("people's and a model's words are text, never markup", () => {
   assert.doesNotMatch(html, /="[^"]*"alert/);
 });
 
+test("a statement card, on the report and on its own page: the line, the chart and its legend under the statement are closed at first, under one control", () => {
+  let cards = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const pages = [overviewPage(report, links), ...report.statements.map((t) => statementPage(report, links, t))];
+    for (const html of pages) {
+      for (const [, card] of html.matchAll(/<div class="card">([\s\S]*?)<footer>/g)) {
+        cards++;
+        const from = card.slice(card.indexOf('<div class="from">'));
+        assert.ok(from.startsWith(`<div class="from"><details class="fold"><summary>${FOLD}</summary><p class="f">`), `${name}: closed, its control first`);
+        absent(from, /<details class="fold" open/, name);
+        assert.equal(from.split("<summary>").length, 2, `${name}: one control`);
+        const inside = from.slice(0, from.lastIndexOf("</details>"));
+        if (report.groups.length) assert.ok(inside.includes('<div class="swarm" data-swarm=') && inside.includes('<ul class="lg">'), `${name}: the chart and its legend are inside`);
+        absent(card.slice(0, card.indexOf('<div class="from">')), /class="swarm"|class="f"/, name);
+      }
+    }
+  }
+  assert.ok(cards > 2, String(cards));
+});
+
+test("the dots' legend says nothing of importance or size; the table's legend uses a statement card's words and marks, and its chart's", () => {
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = allPages(report);
+    absent(html, /important to more of its voters|larger, important|class="sz"/, name);
+    if (!report.groups.length) continue;
+    const page = overviewPage(report, links);
+    const table = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
+    const legend = table.slice(table.indexOf('<ul class="lg ls">'), table.indexOf("</ul>", table.indexOf('<ul class="lg ls">')));
+    assert.ok(legend.includes(dotKinds(report, report.topics)), `${name}: the kinds of dot, by a card's legend's own code`);
+    const words = textOf(legend);
+    for (const w of ["inclusion threshold", `← ${report.say.disagree}`, `${report.say.agree} →`]) assert.ok(words.includes(w), `${name}: ${w}`);
+    absent(words, /Each dot|Dashed|enough to include|not enough consensus to include|enough consensus to include:/, name);
+    assert.ok(legend.includes('class="th2"'), `${name}: the threshold drawn as on the chart`);
+    for (const t of report.statements) {
+      const card = dotsLegend(report, t);
+      for (const [, item] of card.matchAll(/<li>(?:<svg[\s\S]*?<\/svg>)?([^<]+)<\/li>/g)) assert.ok(words.includes(item), `${name}: the card's "${item}" is in the table's legend`);
+    }
+  }
+});

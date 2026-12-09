@@ -1120,6 +1120,22 @@ main {
   border-top: 1px solid var(--rule);
   padding-top: 14px;
 }
+/* Under a statement, its line, chart and legend are closed at first; the control carries the rule the line had. */
+.from .fold > summary {
+  border-top: 1px solid var(--rule);
+  padding-top: 14px;
+  font-size: 15px;
+  cursor: pointer;
+}
+.from .fold .f {
+  border: 0;
+  padding-top: 0;
+  margin-top: 10px;
+}
+.big .from .fold > summary {
+  border: 0;
+  padding-top: 0;
+}
 .card footer {
   border-top: 1px solid var(--rule);
   margin-top: 14px;
@@ -1278,18 +1294,14 @@ main {
   stroke: var(--ink);
   stroke-width: 1.8;
 }
-.pm .sz {
-  fill: none;
-  stroke: var(--ink2);
-  stroke-width: 1.3;
-}
 .swarm .tk {
   stroke: #e3e7ec;
 }
 .plate .swarm .tk {
   stroke: #dde1e7;
 }
-.swarm .th2 {
+.swarm .th2,
+.pm .th2 {
   stroke: var(--ink);
   stroke-dasharray: 3 3;
 }

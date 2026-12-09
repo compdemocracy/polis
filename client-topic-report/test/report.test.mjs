@@ -161,3 +161,20 @@ test("words", () => {
   assert.equal(days(Date.UTC(2025, 11, 30), Date.UTC(2026, 0, 2)), "30 December 2025 to 2 January 2026");
   assert.equal(days(null, null), "");
 });
+
+test("every comment's dot on a chart, full or mini, is one size: importance sets no dot's size, and the chart does not speak of it", () => {
+  let checked = 0;
+  for (const report of [town, nature]) {
+    for (const t of report.topics) {
+      for (const [W, mini] of [[250, true], [320, false], [900, false]]) {
+        const svg = swarm(report, t, W, { cites: t.cites, mini });
+        const sizes = new Set([...svg.matchAll(/<circle class="pt2 (?:yes|no|not)" cx="[^"]+" cy="[^"]+" r="([0-9.]+)"/g)].map((m) => m[1]));
+        assert.ok(sizes.size <= 1, `${t.id} at ${W}: ${[...sizes]}`);
+        checked += sizes.size;
+        assert.doesNotMatch(svg, /larger|important/);
+      }
+    }
+  }
+  assert.ok(checked > 10);
+  assert.ok([town, nature].some((r) => r.byImportance && r.comments.some((c) => c.importance > 0)), "a fixture where importance is known");
+});

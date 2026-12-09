@@ -5,10 +5,10 @@
    be generated with an Anthropic key. */
 import { freshnessNotice } from "./freshness.js";
 import { hasScatter } from "./charts.js";
-import { DRAWINGS, commentRows, dotMark, evidence, picture } from "./marks.js";
+import { DRAWINGS, commentRows, evidence, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
 import { finding } from "./report.js";
-import { cards, methodLink, rejectedWords, sentence, statementKind, swarmBox, votesLegend } from "./parts.js";
+import { cards, dotKinds, methodLink, sentence, statementKind, swarmBox, votesLegend } from "./parts.js";
 import { esc, list, num, pct, plural, spelled } from "./words.js";
 
 const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
@@ -144,21 +144,13 @@ export function topicOrders(report) {
   return orders;
 }
 
-/* The table's legend, at the top across from its heading: the dots of the mini charts, then the importance bar. */
+/* The table's legend, at the top across from its heading: the mini charts in the
+   words of a statement card's chart (its threshold and its two ends) and of its
+   legend (the kinds of dot, over every topic), then the importance bar. */
+const THRESHOLD = '<svg class="pm" width="9" height="17" viewBox="0 0 9 17" aria-hidden="true"><line class="th2" x1="4.5" x2="4.5" y1="1" y2="16"/></svg>';
 function tableLegend(report) {
-  const has = (kind) => report.topics.flatMap((t) => t.comments).filter((c) => c.kind === kind);
   const li = (mark, text) => `<li>${mark}${text}</li>`;
-  const yes = has("yes");
-  const no = has("no");
-  const agreeing = yes.every((c) => c.sameSide || report.groups.length === 1) ? `: ${report.say.agree}` : "";
-  const dots = !report.groups.length
-    ? ""
-    : "<li>Each dot is a comment.</li><li><b>Dashed:</b>&nbsp;the inclusion threshold</li>" +
-      (report.statements.length ? li(dotMark("yes", true), "in the collective statement") : "") +
-      (yes.length ? li(dotMark("yes"), "enough consensus to include" + agreeing) : "") +
-      (no.length ? li(dotMark("no"), rejectedWords(report, no) === report.say.disagree ? `enough to include: ${report.say.disagree}` : "enough to include, on disagreeing") : "") +
-      (has("not").length ? li(dotMark("not"), "not enough consensus to include") : "") +
-      (has("few").length ? li(dotMark("few"), "too few votes") : "");
+  const dots = !report.groups.length ? "" : li(THRESHOLD, "inclusion threshold") + li("", `← ${report.say.disagree}`) + li("", `${report.say.agree} →`) + dotKinds(report, report.topics);
   const important = report.byImportance ? li('<i class="sw imp-sw"></i>', `share of votes that said important; the line is the whole conversation, ${pct(report.importance)}`) : "";
   return dots || important ? `<ul class="lg ls">${dots}${important}</ul>` : "";
 }
