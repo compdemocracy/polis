@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { howPage } from "../src/how.js";
 import { bars, evidence } from "../src/marks.js";
-import { everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
+import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { statementPage } from "../src/statement.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
@@ -84,8 +84,29 @@ test("the contents: bold, at the top, each entry going to a part that is on the 
     const want = ["Overview", html.includes('id="read"') && "How to read it", html.includes('id="differ"') && "How the groups differed", report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
     assert.deepEqual(top, want, name);
     assert.equal(nav.includes('href="#apart"'), html.includes('id="apart"'), name);
-    for (const t of report.topics) assert.ok(nav.includes(`<a href="#t-${t.id}">`), `${name}: every topic is listed`);
+    assert.match(nav, new RegExp(`Every topic <small>${report.topics.length}</small>`), name);
+    const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
+    for (const t of report.topics) assert.equal(nav.includes(`<a href="#t-${t.id}">`), small, `${name}: topic ${t.id} listed only in a small report`);
+    for (const s of report.statements) assert.equal(nav.includes(`<a href="#s-${s.id}">`), small, `${name}: statement ${s.id} listed only in a small report`);
   }
+});
+
+test("the contents list the topics by name only up to ten topics; above that each entry shows its count and no list", () => {
+  assert.equal(CONTENTS_LISTS_TOPICS_UP_TO, 10);
+  const big = readDocument(fixture("biodiversity.report"));
+  assert.ok(big.topics.length > CONTENTS_LISTS_TOPICS_UP_TO);
+  const nav = (report) => {
+    const html = overviewPage(report, links);
+    return html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
+  };
+  const bigNav = nav(big);
+  assert.match(bigNav, new RegExp(`<a href="#table">Every topic <small>${big.topics.length}</small></a></li>`));
+  absent(bigNav.replace('<ul class="sub"><li><a href="#apart">What sets the groups apart</a></li></ul>', ""), /class="sub"/);
+  const small = readDocument(fixture("three-groups.report"));
+  assert.ok(small.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO);
+  const smallNav = nav(small);
+  assert.match(smallNav, new RegExp(`Every topic <small>${small.topics.length}</small></a><ul class="sub">`));
+  for (const t of small.topics) assert.ok(smallNav.includes(`<a href="#t-${t.id}">`), t.name);
 });
 
 test("the phone bar: back to the top, back to the part being read, and the table's own orders", () => {
@@ -219,7 +240,7 @@ test("how the groups differ: no group order, no legend, one kind of line, the mi
   assert.match(differ, /<span class="im">said important<\/span>/, "the column head is unchanged");
 });
 
-test("a row of the comments most representative of the groups opens to its bars alone; elsewhere an opened comment keeps its text, status and number", () => {
+test("a row of the comments most representative of the groups opens to its bars alone; elsewhere an opened comment keeps its text and status, and has no number", () => {
   const report = readDocument(fixture("three-groups.report"));
   for (const c of report.comments) {
     const row = textOf(bars(report, c, "span"));
@@ -227,7 +248,30 @@ test("a row of the comments most representative of the groups opens to its bars 
     assert.ok(!row.includes(c.text), "no repeated comment text");
     const opened = textOf(evidence(report, c));
     assert.match(opened, /consensus to include|too few votes/);
-    assert.match(opened, new RegExp(`comment ${c.id}`));
+    absent(opened, /comment \d/);
+    absent(evidence(report, c), /class="dim">comment/);
+  }
+});
+
+test("no opened comment on the page shows its number; a comment in a list still does", () => {
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = overviewPage(report, links);
+    for (const [, ev] of html.matchAll(/<div class="ev is-open">([\s\S]*?)<\/div><p class="note">/g)) absent(textOf(ev), /comment \d/, name);
+    for (const c of report.comments) absent(textOf(evidence(report, c)), /comment \d/, name);
+  }
+});
+
+test("in how to read it, the example comment shown open has no status line; elsewhere an opened comment keeps it", () => {
+  for (const name of NAMES) {
+    const report = readDocument(fixture(name));
+    if (!report.groups.length) continue;
+    const html = overviewPage(report, links);
+    const read = html.slice(html.indexOf('id="read"'), html.indexOf("</section>", html.indexOf('id="read"')));
+    const ev = read.slice(read.indexOf('<div class="ev is-open">'), read.indexOf('<p class="note">'));
+    assert.ok(ev.includes('class="ev-t"'), `${name}: the example is there`);
+    absent(ev, /class="km-t"|consensus to include|too few votes/, name);
+    for (const c of report.comments) assert.match(evidence(report, c), /class="km-t"/, `${name}: comment ${c.id} opened elsewhere keeps its status`);
   }
 });
 

@@ -183,7 +183,7 @@ function reading(report) {
   const which = report.byImportance ? '<p><span class="imp">Violet is importance</span>: the people who ticked “important” as they voted. This is the comment important to the most people:</p>' : "<p>This is the comment the most people voted on:</p>";
   const sw = (cls, text) => `<span><i class="sw ${cls}"></i>${text}</span>`;
   return (
-    `<section class="text" id="read"><h2>How to read it</h2>${pictures}${which}<div class="ev is-open">${evidence(report, c)}</div>` +
+    `<section class="text" id="read"><h2>How to read it</h2>${pictures}${which}<div class="ev is-open">${evidence(report, c, false)}</div>` +
     '<p class="note">Each bar is drawn twice. Above, the whole group, with those who never saw the comment left empty. Below, the votes of those who did.</p>' +
     `<p class="key votes">${sw("a", "Agree")}${sw("d", "Disagree")}${sw("p", "Pass")}${sw("u", "Did not see it")}</p></section>`
   );
@@ -219,9 +219,13 @@ function statements(report, links) {
 }
 
 /* ---- the contents, at the top: each part of the page that is there ---- */
+/* The contents list the topics by name under their entries only in a report with at most this many topics; above it an entry shows its count alone. */
+export const CONTENTS_LISTS_TOPICS_UP_TO = 10;
+
 function contents(report, links, has) {
   const item = (href, words, sub = "") => `<li><a href="${href}">${words}</a>${sub}</li>`;
-  const list = (topics, prefix) => (topics.length ? `<ul class="sub">${topics.map((t) => `<li><a href="#${prefix}${t.id}">${esc(t.name)}</a></li>`).join("")}</ul>` : "");
+  const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
+  const list = (topics, prefix) => (small && topics.length ? `<ul class="sub">${topics.map((t) => `<li><a href="#${prefix}${t.id}">${esc(t.name)}</a></li>`).join("")}</ul>` : "");
   const count = (n) => ` <small>${n}</small>`;
   const narratives = report.topics.filter((t) => t.narrative);
   return (

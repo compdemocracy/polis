@@ -78,6 +78,12 @@ describe('Topic report page', () => {
     cy.get('main h2').first().should('have.text', 'How to read it')
     cy.get('main h2').eq(1).should('have.text', 'How the groups differ')
     cy.get('#read').should('not.contain.text', 'People were put into groups')
+    // The example comment shown open in how to read it has no status line and no number.
+    cy.get('#read .ev.is-open .ev-t').should('have.length', 1)
+    cy.get('#read .ev.is-open .km-t').should('not.exist')
+    cy.get('#read .ev.is-open').should('not.contain.text', 'consensus to include').and('not.contain.text', 'comment ')
+    // A small report lists its topics by name under the contents' entries.
+    cy.get('#contents > ol > li').contains('a', 'Every topic').parent().find('.sub a').should('have.length', 4)
     cy.get('#groups').should('not.exist')
     cy.contains('#contents a', 'How to read it').click()
     cy.location('hash').should('equal', '#read')
@@ -89,7 +95,7 @@ describe('Topic report page', () => {
     cy.get('[data-scatter] circle').should('have.length', 4)
 
     cy.get('#s-1_1 .ev-b').first().click()
-    cy.get('#s-1_1 .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree')
+    cy.get('#s-1_1 .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree').and('not.contain.text', 'comment ')
     cy.get('body').type('{esc}')
     cy.get('.ev[data-open]').should('not.exist')
     cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
@@ -162,6 +168,9 @@ describe('Topic report page', () => {
     cy.visit(PAGE)
     drawn()
     cy.get('.trs .sr').should('have.length', 13)
+    // Above ten topics the contents show each entry's count and list no topics.
+    cy.get('#contents').contains('a', 'Every topic').find('small').should('have.text', '13')
+    cy.get('#contents a[href^="#t-"]').should('not.exist')
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
     cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
     // Once the contents have scrolled away, a bar is locked to the top: Top, Section and Sort.
