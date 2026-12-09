@@ -195,7 +195,7 @@ function contents(report, links, has) {
   return (
     '<nav class="toc" id="contents" aria-label="Contents"><p class="label">Contents</p><ol>' +
     item("#top", "Overview") +
-    (has.differ ? item("#differ", "How the groups differed") : "") +
+    (has.differ ? item("#differ", `How the ${spelled(report.groups.length)} groups differed`) : "") +
     (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
     (report.statements.length ? item("#statements", "Collective statements" + count(report.statements.length), list(report.statements, "s-")) : "") +
     (report.topics.length ? item("#table", "Every topic" + count(report.topics.length), list(report.topics, "t-")) : "") +

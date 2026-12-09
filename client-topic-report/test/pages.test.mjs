@@ -8,7 +8,7 @@ import { readDocument } from "../src/report.js";
 import { dotKinds, dotsLegend, FOLD, SIZES } from "../src/parts.js";
 import { hasScatter } from "../src/charts.js";
 import { statementPage } from "../src/statement.js";
-import { esc, pct } from "../src/words.js";
+import { esc, pct, spelled } from "../src/words.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
 
 const NAMES = ["three-groups.report", "three-groups.reader", "biodiversity.report"];
@@ -18,7 +18,8 @@ for (const [name, doc] of documents) {
   test(`${name}: every page is whole, and speaks of all groups, never of both`, () => {
     const html = allPages(readDocument(doc));
     absent(html, /undefined|NaN|Infinity|\[object/);
-    const text = textOf(allPages(readDocument(ownWords(doc))));
+    // The heading of how the groups differ, and its contents entry, say how many groups there are, two included.
+    const text = textOf(allPages(readDocument(ownWords(doc))).replace(/How the two groups differ(ed)?/g, ""));
     absent(text, /\bnull\b|\bboth\b|the two groups/i);
     absent(text, /\b1 (comments|votes|people|seconds)\b/);
     absent(html, /\b(?:src|href)="(?!\/report_polis2_beta\/2fixture|#)/, "every link is to this page");
@@ -48,7 +49,7 @@ test("what sets the groups apart is gone, and its contents entry with it; nothin
   for (const [name, doc] of documents) {
     const html = overviewPage(readDocument(doc), links);
     absent(html, /id="groups"|<h2>The groups<\/h2>/, name);
-    absent(textOf(html.slice(html.indexOf('id="table"'))), /sets the groups apart|How the groups differ/, name);
+    absent(textOf(html.slice(html.indexOf('id="table"'))), /sets the groups apart|How the ([a-z0-9]+ )?groups differ/, name);
     absent(html, /id="apart"|href="#apart"/, name);
     absent(textOf(html), /sets the groups apart|voted on most differently/, name);
     if (html.includes('id="differ"')) differ++;
@@ -85,7 +86,7 @@ test("the contents: bold, at the top, each entry going to a part that is on the 
     assert.ok(nav.length > 6 && html.indexOf(nav) < html.indexOf('id="made"'), name);
     for (const [, id] of nav.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), `${name}: #${id}`);
     const top = [...nav.replace(/<ul class="sub">[\s\S]*?<\/ul>/g, "").matchAll(/<li><a href="[^"]*">([^<]*)/g)].map((m) => m[1].trim());
-    const want = ["Overview", html.includes('id="differ"') && "How the groups differed", report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
+    const want = ["Overview", html.includes('id="differ"') && `How the ${spelled(report.groups.length)} groups differed`, report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
     assert.deepEqual(top, want, name);
     absent(nav, /href="#apart"|sets the groups apart/, name);
     assert.match(nav, new RegExp(`Every topic <small>${report.topics.length}</small>`), name);
@@ -146,8 +147,39 @@ test("a topic with no text beside topics that have one", () => {
 test("with fewer than two groups nothing is said about how they differ", () => {
   for (const n of [0, 1]) {
     const text = textOf(allPages(readDocument(ownWords(withGroups(fixture("biodiversity.report"), n)))));
-    absent(text, /all groups|How the groups differ|sets the groups apart|opposite sides/i);
+    absent(text, /all groups|How the ([a-z0-9]+ )?groups differ|sets the groups apart|opposite sides/i);
   }
+});
+
+test("how the groups differ says how many groups there are, spelled, in its heading and in its contents entry", () => {
+  const seen = new Set();
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = overviewPage(report, links);
+    if (!html.includes('id="differ"')) continue;
+    const n = report.groups.length;
+    seen.add(n);
+    assert.ok(html.includes(`<section id="differ"><h2>How the ${spelled(n)} groups differ</h2>`), name);
+    assert.ok(html.includes(`<a href="#differ">How the ${spelled(n)} groups differed</a>`), name);
+    absent(html, /How the groups differ/, name);
+  }
+  assert.deepEqual([...seen].sort(), [2, 3]);
+  assert.equal(spelled(2), "two");
+  assert.equal(spelled(3), "three");
+});
+
+test("inside an open topic every comment is closed at first, under its one control", () => {
+  let checked = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    for (const t of report.topics.filter((t) => t.chart)) {
+      const body = topicBody(report, links, t);
+      assert.ok(body.includes(`<details class="every" data-every="${t.id}"><summary>Every comment in this topic (${t.comments.length})</summary><div></div></details>`), `${name}: ${t.id}`);
+      absent(body, /<details[^>]* open/, `${name}: ${t.id}`);
+      checked++;
+    }
+  }
+  assert.ok(checked > 0);
 });
 
 test("a statement's own page: each part with its comment, what is not used, how it was generated", () => {
@@ -482,7 +514,7 @@ test("how the groups differ starts with the key, and each group card's name mark
     const c = report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
     const differ = html.slice(html.indexOf('id="differ"'), html.indexOf("</section>", html.indexOf('id="differ"')));
     // The key: right after the heading, the comment important to the most people, its mini graphic with each group's letter joined to its row.
-    assert.ok(differ.startsWith(`id="differ"><h2>How the groups differ</h2><figure class="key1"><div class="call" data-key="${c.id}">`), name);
+    assert.ok(differ.startsWith(`id="differ"><h2>How the ${spelled(n)} groups differ</h2><figure class="key1"><div class="call" data-key="${c.id}">`), name);
     const key = differ.slice(differ.indexOf('<figure class="key1">'), differ.indexOf("</figure>") + 9);
     assert.equal(key, `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div><figcaption>${esc(c.text)}</figcaption></figure>`, name);
     assert.equal(key.split("<text ").length - 1, n, `${name}: each letter once`);

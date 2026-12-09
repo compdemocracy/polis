@@ -140,7 +140,8 @@ function fillPlaces(inside) {
     if (!drawn) return;
     const among = report.comments.filter((c) => on.has(c.id)).length;
     const own = t.comments.filter((c) => on.has(c.id)).length;
-    el.innerHTML = `${drawn}<figcaption>Its ${plural(own, "comment")}, among all ${num(among)} placed by their wording</figcaption>`;
+    // Closed at first, its caption the control that opens it: the narrative report is what shows.
+    el.innerHTML = `<details><summary>Its ${plural(own, "comment")}, among all ${num(among)} placed by their wording</summary>${drawn}</details>`;
     el.hidden = false;
   });
 }

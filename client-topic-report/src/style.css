@@ -389,8 +389,9 @@ main {
 .prose p {
   text-wrap: pretty;
 }
+/* A collective statement in a topic is bounded on every side by the heavy rule; the topic's own box, at 1.5 px, is fainter. */
 .statement {
-  border: 1px solid var(--ink);
+  border: 3px solid var(--ink);
   border-radius: 3px;
   padding: 22px 26px 18px;
   margin-top: 36px;
@@ -421,9 +422,17 @@ main {
 .loc .in {
   fill: var(--ink);
 }
-.loc figcaption {
+.loc figcaption,
+.loc summary {
   font-size: 13px;
   line-height: 1.4;
+  margin-top: 6px;
+}
+/* The small map beside a narrative report is closed at first; its caption opens it. */
+.loc summary {
+  cursor: pointer;
+}
+.loc summary + svg {
   margin-top: 6px;
 }
 .every {

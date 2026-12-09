@@ -75,8 +75,9 @@ describe('Topic report page', () => {
     // A bold table of contents first, then how the groups differ; what sets the groups apart and how to read it are gone.
     cy.get('header.top + #contents').should('exist')
     cy.get('#contents > ol > li > a').first().should('have.text', 'Overview')
-    cy.get('#contents > ol > li > a').eq(1).should('have.text', 'How the groups differed')
-    cy.get('main h2').first().should('have.text', 'How the groups differ')
+    // The heading says how many groups there are, spelled, and so does its contents entry.
+    cy.get('#contents > ol > li > a').eq(1).should('have.text', 'How the three groups differed')
+    cy.get('main h2').first().should('have.text', 'How the three groups differ')
     cy.get('#apart, #contents a[href="#apart"]').should('not.exist')
     cy.get('main').should('not.contain.text', 'sets the groups apart')
     cy.get('#read, #contents a[href="#read"], .ev.is-open').should('not.exist')
@@ -84,7 +85,7 @@ describe('Topic report page', () => {
     // A small report lists its topics by name under the contents' entries.
     cy.get('#contents > ol > li').contains('a', 'Every topic').parent().find('.sub a').should('have.length', 4)
     cy.get('#groups').should('not.exist')
-    cy.contains('#contents a', 'How the groups differed').click()
+    cy.contains('#contents a', 'How the three groups differed').click()
     cy.location('hash').should('equal', '#differ')
     cy.get('.pbar').should('not.be.visible')
     cy.get('#differ .intro').should('not.exist')
@@ -177,6 +178,14 @@ describe('Topic report page', () => {
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
     cy.get('#t-1_1 .sr-b .in > :first-child').should('have.class', 'statement')
     cy.get('#t-1_1 .loc circle.in').should('have.length', 5)
+    // A collective statement in a topic is bounded on every side by the heavy rule.
+    cy.get('#t-1_1 .statement').should('have.css', 'border-top-width', '3px').and('have.css', 'border-bottom-width', '3px').and('have.css', 'border-left-width', '3px').and('have.css', 'border-right-width', '3px')
+    // The small map beside the narrative report is closed at first; its caption opens it.
+    cy.get('#t-1_1 .loc > details').should('not.have.attr', 'open')
+    cy.get('#t-1_1 .loc svg').should('not.be.visible')
+    cy.get('#t-1_1 .loc > details > summary').should('have.length', 1).and('contain.text', 'placed by their wording').click()
+    cy.get('#t-1_1 .loc > details').should('have.attr', 'open')
+    cy.get('#t-1_1 .loc svg').should('be.visible')
     cy.then(() => expect(mapAsked).to.deep.equal([`?report_id=${REPORT_ID}&job_id=00000000-0000-4000-8000-000000000001`]))
     cy.get('#t-1_1 .sr-h').click()
     cy.get('#t-1_1 .sr-b').should('not.be.visible')
@@ -228,6 +237,10 @@ describe('Topic report page', () => {
     cy.get('#contents a[href^="#t-"]').should('not.exist')
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
     cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
+    // Every comment in an open topic is closed at first, under its one control.
+    cy.get('.sr-b details.every').should('have.length', 11).and('not.have.attr', 'open')
+    cy.get('.sr-b details.every').first().find('> summary').should('contain.text', 'Every comment in this topic').click()
+    cy.get('.sr-b details.every').first().should('have.attr', 'open').find('ol li').should('have.length.greaterThan', 0)
     // No number before a topic; its name leads, and the boxes stay inside the page.
     cy.get('.trs .rk').should('not.exist')
     cy.get('.trs .sr .sr-h > :first-child').first().should('have.class', 'nm').and('have.css', 'font-size', '20px')

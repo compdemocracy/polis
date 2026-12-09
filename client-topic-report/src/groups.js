@@ -170,7 +170,7 @@ export function groupsSection(report, example) {
   const shared = chosen.filter((c) => lists.every((l) => l.includes(c.id)));
   const onAll = !shared.length ? "" : ` ${capital(spelled(shared.length))} ${shared.length === 1 ? "is" : "are"} on every group’s list${shared.every((c) => c.stand === "opposed") ? `, because the groups stand on opposite sides of ${shared.length === 1 ? "it" : "them"}` : ""}.`;
   return (
-    '<section id="differ"><h2>How the groups differ</h2>' +
+    `<section id="differ"><h2>How the ${spelled(report.groups.length)} groups differ</h2>` +
     keyBlock(report, example) +
     (written ? `<div class="gs">${report.groups.map(groupCard).join("")}</div>` : "") +
     (chosen.length
