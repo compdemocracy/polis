@@ -35,6 +35,8 @@ export const words = (report, sentences) => `<div class="words">${sentences.map(
 /* ---- legends: each shows the marks themselves, and only those that are there ---- */
 export const votesLegend = (after = "") => `<ul class="lg vt"><li><i class="sw a"></i>% agree</li><li><i class="sw d"></i>% disagree</li>${after}</ul>`;
 
+/* Three circles of different sizes: the key to the size of the topics plot's circles. */
+export const SIZES = '<svg class="pm" width="38" height="17" viewBox="0 0 38 17" aria-hidden="true"><circle class="sz" cx="4" cy="8.5" r="2.6"/><circle class="sz" cx="14" cy="8.5" r="4.6"/><circle class="sz" cx="29" cy="8.5" r="7.6"/></svg>';
 export const rejectedWords = (report, comments) => (comments.every((c) => c.sameSide || report.groups.length === 1) ? report.say.disagree : "enough consensus on disagreeing");
 /* The kinds of dot on the charts of some topics, each with its mark: one topic's
    (a statement card's chart, a topic's own chart), or every topic's (the table's

@@ -5,7 +5,8 @@ import { howPage } from "../src/how.js";
 import { bars, commentRows, evidence, meta } from "../src/marks.js";
 import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
-import { dotKinds, dotsLegend, FOLD } from "../src/parts.js";
+import { dotKinds, dotsLegend, FOLD, SIZES } from "../src/parts.js";
+import { hasScatter } from "../src/charts.js";
 import { statementPage } from "../src/statement.js";
 import { esc, pct } from "../src/words.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
@@ -27,9 +28,9 @@ for (const [name, doc] of documents) {
   });
 }
 
-test("the contents stand first, then how the groups differ, the statements, every topic, and how it was generated", () => {
+test("the contents stand first, then how the groups differ, the statements, every topic with the plot of them in it, and how it was generated", () => {
   const html = overviewPage(readDocument(fixture("three-groups.report")), links);
-  const at = ['id="contents"', 'id="differ"', 'id="statements"', "data-scatter", 'id="table"', 'id="made"'].map((s) => html.indexOf(s));
+  const at = ['id="contents"', 'id="differ"', 'id="statements"', 'id="table"', "data-scatter", 'id="made"'].map((s) => html.indexOf(s));
   assert.ok(at.every((v) => v > 0), String(at));
   assert.deepEqual(at.slice().sort((a, b) => a - b), at);
 });
@@ -310,7 +311,7 @@ test("the topics table: each topic's name leads its row, with no number; the leg
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
     const page = overviewPage(report, links);
-    const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
+    const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"')).replace(/<figure class="plate fig wide">[\s\S]*?<\/figure>/, "");
     absent(html, /class="rk"|<p class="key">/, name);
     for (const t of report.topics) assert.ok(html.includes(`id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true"><span class="nm">${esc(t.name)}`), `${name}: topic ${t.id} starts with its name`);
     assert.ok(html.includes('<div class="th" aria-hidden="true"><span>Topic</span>'), `${name}: the column names start with Topic`);
@@ -507,7 +508,8 @@ test("the dots' legend says nothing of importance or size; the table's legend us
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
     const html = allPages(report);
-    absent(html, /important to more of its voters|larger, important|class="sz"/, name);
+    absent(html, /important to more of its voters|larger, important/, name);
+    absent(html.replace(/<p class="key">[\s\S]*?<\/p>/g, ""), /class="sz"/, `${name}: the size circles are in the plot's key only`);
     if (!report.groups.length) continue;
     const page = overviewPage(report, links);
     const table = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
@@ -522,4 +524,29 @@ test("the dots' legend says nothing of importance or size; the table's legend us
       for (const [, item] of card.matchAll(/<li>(?:<svg[\s\S]*?<\/svg>)?([^<]+)<\/li>/g)) assert.ok(words.includes(item), `${name}: the card's "${item}" is in the table's legend`);
     }
   }
+});
+
+test("the plot of the topics stands under the Topics heading, after its legend and orders and before the column names; its key has three circles of different sizes and no words on size or on the dotted lines", () => {
+  let plots = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const page = overviewPage(report, links);
+    if (!hasScatter(report)) {
+      absent(page, /data-scatter/, name);
+      continue;
+    }
+    plots++;
+    assert.equal(page.split("data-scatter").length, 2, `${name}: one plot`);
+    const table = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
+    const fig = table.indexOf('<figure class="plate fig wide">');
+    assert.ok(table.indexOf('<div class="tl"><h2>Topics</h2>') < fig, `${name}: under the heading`);
+    assert.ok(table.includes('</div></div><figure class="plate fig wide">'), `${name}: right after the heading, its legend and its orders`);
+    assert.ok(table.indexOf("</figure>", fig) < table.indexOf('<div class="th"'), `${name}: before the column names`);
+    const key = table.slice(table.indexOf('<p class="key">', fig), table.indexOf("</p>", table.indexOf('<p class="key">', fig)));
+    assert.ok(key.includes(SIZES), `${name}: the three circles`);
+    assert.equal(key.split('class="sz"').length - 1, 3, name);
+    absent(textOf(key), /larger circle|more comments|dotted lines|whole conversation/, name);
+    assert.equal(textOf(key).includes("Bold: has a narrative report."), report.narratives.length > 0, name);
+  }
+  assert.ok(plots > 0);
 });

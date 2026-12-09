@@ -1,6 +1,6 @@
 /* /report_polis2_beta/<report id>: a table of contents, how the groups differ,
-   the collective statements, and the topics by importance and
-   consensus, every one open. A topic with no narrative report and no statement
+   the collective statements, and the topics, with the plot of them by importance
+   and consensus, every one open. A topic with no narrative report and no statement
    has its numbers, and in the table, where those would be, the words that it can
    be generated with an Anthropic key. */
 import { freshnessNotice } from "./freshness.js";
@@ -8,7 +8,7 @@ import { hasScatter } from "./charts.js";
 import { DRAWINGS, commentRows, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
 import { finding } from "./report.js";
-import { cards, dotKinds, methodLink, sentence, statementKind, swarmBox } from "./parts.js";
+import { SIZES, cards, dotKinds, methodLink, sentence, statementKind, swarmBox } from "./parts.js";
 import { esc, list, num, pct, plural, spelled } from "./words.js";
 
 const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
@@ -43,7 +43,7 @@ function header(report) {
   return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${options}</div></div><ul class="facts six">${facts}</ul></header>`;
 }
 
-/* ---- the plot ---- */
+/* ---- the plot, in the topics part under its heading, its legend and its orders ---- */
 function plot(report) {
   if (!hasScatter(report)) return "";
   const any = (f) => report.topics.some(f);
@@ -53,7 +53,7 @@ function plot(report) {
     (any((t) => t.statement) ? key("s-agree", "a collective statement") : "") +
     (any((t) => !t.statement && t.included.length) ? key("s-some", `comments with enough consensus to include${any((t) => t.statement) ? ", no statement" : ""}`) : "") +
     (any((t) => !t.included.length) ? key("s-hollow", "no comment with enough") : "") +
-    `<span>${report.narratives.length ? "<b>Bold:</b> has a narrative report. " : ""}A larger circle has more comments. The dotted lines are the whole conversation.</span><span class="only-s">The numbers are the topics’ places in the list below.</span></p></figure>`
+    `<span>${report.narratives.length ? "<b>Bold:</b> has a narrative report. " : ""}${SIZES}</span><span class="only-s">The numbers are the topics’ places in the list below.</span></p></figure>`
   );
 }
 
@@ -164,7 +164,7 @@ function table(report, links) {
     (report.groups.length ? `<span class="cg-h">Group-informed consensus<i><u>← ${report.say.disagree}</u><u>${report.say.agree} →</u></i></span>` : "") +
     "<span></span></div>";
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
-  return `<section class="table${without}" id="table"><div class="bar2"><div class="tl"><h2>Topics</h2>${tableLegend(report)}</div><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
+  return `<section class="table${without}" id="table"><div class="bar2"><div class="tl"><h2>Topics</h2>${tableLegend(report)}</div><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${plot(report)}${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
 }
 
 /* The statements, most important topic first; then those that rest on a comment
@@ -219,7 +219,7 @@ export function overviewPage(report, links) {
   const has = { differ: !!differ };
   return (
     `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}${drawingChooser(report)}` +
-    `${statements(report, links)}${plot(report)}${table(report, links)}` +
+    `${statements(report, links)}${table(report, links)}` +
     `<div class="col"><section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>${phoneBar(report)}`
   );
 }

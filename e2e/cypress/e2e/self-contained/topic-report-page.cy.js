@@ -167,6 +167,10 @@ describe('Topic report page', () => {
     cy.get('#table .bar2 .tl h2 + .lg.ls').should('contain.text', 'inclusion threshold').and('contain.text', '← all groups disagree').and('contain.text', 'all groups agree →').and('contain.text', 'in the collective statement').and('contain.text', 'share of votes that said important').and('not.contain.text', 'Each dot is a comment.')
     cy.get('#table .bar2 .tl + .sorts').should('exist')
     cy.get('#table > .key, #table > .lg').should('not.exist')
+    // The plot of the topics stands under "Topics", after its legend and orders; its key has three circles of different sizes and no words on size or on the dotted lines.
+    cy.get('#table > .bar2 + figure.plate.fig.wide [data-scatter]').should('exist')
+    cy.get('#table > figure.wide .key svg.pm circle.sz').should('have.length', 3)
+    cy.get('#table > figure.wide .key').should('not.contain.text', 'A larger circle').and('not.contain.text', 'dotted lines')
 
     // Every topic is open from the start, its collective statement before its narrative report; a reader can close one and open it again.
     cy.get('.trs .sr-h[aria-expanded="true"]').should('have.length', 4)
