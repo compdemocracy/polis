@@ -211,18 +211,3 @@ export function scatter(report, W, places, measure) {
   }
   return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Topics by importance and group-informed consensus">${s}</svg>`;
 }
-
-/* ---- where a topic's comments sit among all of them, placed by their wording ---- */
-export function locator(report, topic, places) {
-  const all = report.comments.filter((c) => places.has(c.id)).map((c) => [c, ...places.get(c.id)]);
-  if (!all.length || !topic.comments.some((c) => places.has(c.id))) return "";
-  const xs = all.map((p) => p[1]);
-  const ys = all.map((p) => p[2]);
-  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
-  const W = 200;
-  const k = (W - 8) / Math.max(x1 - x0, (y1 - y0) / 2, 1e-9);
-  const H = Math.ceil((y1 - y0) * k + 8);
-  const own = new Set(topic.comments);
-  const at = (p, cls, r) => `<circle class="${cls}" cx="${(4 + (p[1] - x0) * k).toFixed(1)}" cy="${(4 + (y1 - p[2]) * k).toFixed(1)}" r="${r}"/>`;
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Where the comments of this topic sit on the map of all comments">${all.map((p) => at(p, "all", 1.5)).join("")}${all.filter((p) => own.has(p[0])).map((p) => at(p, "in", 2.4)).join("")}</svg>`;
-}

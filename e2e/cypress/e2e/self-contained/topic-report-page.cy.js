@@ -80,10 +80,10 @@ describe('Topic report page', () => {
 
   it('shows the contents, how the groups differ and every topic open, each statement inside its topic; a sentence opens its comment, a topic closes and opens', () => {
     withFixture('three-groups.report')
-    // Where the comments sit on the run's own map, for the small map beside a narrative report.
+    // The topic map is not asked for: there is no small map beside a narrative report.
     cy.intercept('GET', '**/api/v3/delphi/topicMap*', (req) => {
       mapAsked.push(new URL(req.url).search)
-      req.reply({ statusCode: 200, body: { schema: 'polis-topic-map/1', points: { id: [0, 1, 2, 3, 4, 5, 6, 7, 8], x: [0, 1, 2, 3, 4, 5, 6, 7, 8], y: [3, 1, 4, 1, 5, 9, 2, 6, 5] } } })
+      req.reply({ statusCode: 404, body: '' })
     })
     cy.visit(PAGE)
     drawn()
@@ -92,7 +92,9 @@ describe('Topic report page', () => {
     cy.get('header.top + #contents').should('exist')
     cy.get('#contents > ol > li > a').first().should('have.text', 'Overview')
     // The heading says how many groups there are, spelled, and so does its contents entry.
-    cy.get('#contents > ol > li > a').eq(1).should('have.text', 'How the three groups differed')
+    // Then how it was generated, how the groups differed, every topic, and what remains.
+    cy.get('#contents > ol > li > a').then((a) => expect([...a].map((x) => x.textContent.replace(/\s+\d+$/, ''))).to.deep.equal(['Overview', 'How was this generated?', 'How the three groups differed', 'Every topic', 'Narrative reports', 'Collective statements']))
+    cy.get('#contents > ol > li > a').eq(2).should('have.text', 'How the three groups differed')
     cy.get('main h2').first().should('have.text', 'How the three groups differ')
     cy.get('#apart, #contents a[href="#apart"]').should('not.exist')
     cy.get('main').should('not.contain.text', 'sets the groups apart')
@@ -100,6 +102,7 @@ describe('Topic report page', () => {
     cy.get('main').should('not.contain.text', 'How to read it').and('not.contain.text', 'People were put into groups')
     // A small report lists its topics by name under the contents' entries.
     cy.get('#contents > ol > li').contains('a', 'Every topic').parent().find('.sub a').should('have.length', 4)
+    cy.get('#contents .toc-more').should('not.exist')
     cy.get('#groups').should('not.exist')
     cy.contains('#contents a', 'How the three groups differed').click()
     cy.location('hash').should('equal', '#differ')
@@ -199,16 +202,13 @@ describe('Topic report page', () => {
     cy.get('.trs .sr-h[aria-expanded="true"]').should('have.length', 4)
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
     cy.get('#t-1_1 .sr-b .in > :first-child').should('have.class', 'statement')
-    cy.get('#t-1_1 .loc circle.in').should('have.length', 5)
     // A collective statement in a topic is bounded on every side by the heavy rule.
     cy.get('#t-1_1 .statement').should('have.css', 'border-top-width', '3px').and('have.css', 'border-bottom-width', '3px').and('have.css', 'border-left-width', '3px').and('have.css', 'border-right-width', '3px')
-    // The small map beside the narrative report is closed at first; its caption opens it.
-    cy.get('#t-1_1 .loc > details').should('not.have.attr', 'open')
-    cy.get('#t-1_1 .loc svg').should('not.be.visible')
-    cy.get('#t-1_1 .loc > details > summary').should('have.length', 1).and('contain.text', 'placed by their wording').click()
-    cy.get('#t-1_1 .loc > details').should('have.attr', 'open')
-    cy.get('#t-1_1 .loc svg').should('be.visible')
-    cy.then(() => expect(mapAsked).to.deep.equal([`?report_id=${REPORT_ID}&job_id=00000000-0000-4000-8000-000000000001`]))
+    // No small map beside the narrative report, and the topic map is never asked for.
+    cy.get('#t-1_1 .prose').should('be.visible')
+    cy.get('.loc, [data-places]').should('not.exist')
+    cy.get('main').should('not.contain.text', 'placed by their wording')
+    cy.then(() => expect(mapAsked).to.deep.equal([]))
     cy.get('#t-1_1 .sr-h').click()
     cy.get('#t-1_1 .sr-b').should('not.be.visible')
     cy.get('#t-1_1 .sr-h').should('have.attr', 'aria-expanded', 'false').click()
@@ -290,9 +290,14 @@ describe('Topic report page', () => {
     cy.visit(PAGE)
     drawn()
     cy.get('.trs .sr').should('have.length', 13)
-    // Above ten topics the contents show each entry's count and list no topics.
+    // Above ten topics the contents list the first ten under "Every topic", then "Show 10 more" and "Show all".
     cy.get('#contents').contains('a', 'Every topic').find('small').should('have.text', '13')
-    cy.get('#contents a[href^="#t-"]').should('not.exist')
+    cy.get('#contents .sub a:visible').should('have.length', 10)
+    cy.get('#contents .toc-more button').then((b) => expect([...b].map((x) => x.textContent)).to.deep.equal(['Show 10 more', 'Show all']))
+    cy.get('#contents .toc-more').then((el) => expect(el[0].scrollWidth).to.be.at.most(el[0].clientWidth))
+    cy.contains('#contents .toc-more button', 'Show 10 more').click()
+    cy.get('#contents .sub a:visible').should('have.length', 13)
+    cy.get('#contents .toc-more').should('not.be.visible')
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
     cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
     // Every comment in an open topic is closed at first, under its one control.
@@ -362,7 +367,14 @@ describe('Topic report page', () => {
     cy.get('.trs > .sr:visible .sr-b .in').should('have.length', 10)
     cy.get('.trs > .sr[hidden] .sr-b .in').should('not.exist')
     cy.get('.trs > .sr:visible .sr-h .swarm.mini svg').should('have.length', 10)
-    cy.get('#contents a[href^="#t-"]').should('not.exist')
+    // The contents: ten names at first, ten more at "Show 10 more", every one at "Show all".
+    cy.get('#contents .sub a:visible').should('have.length', 10)
+    cy.contains('#contents .toc-more button', 'Show 10 more').click()
+    cy.get('#contents .sub a:visible').should('have.length', 20)
+    cy.get('.trs > .sr:visible').should('have.length', 10)
+    cy.contains('#contents .toc-more button', 'Show all').click()
+    cy.get('#contents .sub a:visible').should('have.length', 500)
+    cy.get('#contents .toc-more').should('not.be.visible')
     cy.get('#table > .trs + .topics-next button').should('have.length', 1).and('have.text', 'Next 10').click()
     cy.get('.trs > .sr:visible').should('have.length', 20)
     cy.get('.trs > .sr:visible .sr-b .in').should('have.length', 20)

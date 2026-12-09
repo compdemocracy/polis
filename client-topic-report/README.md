@@ -19,11 +19,6 @@ document, `polis-topic-report/1`, from `GET /api/v3/delphi/topicReport`; what is
 in it is in `queue-rs/polis-contracts/README.md`. While that route is off, or
 nothing is stored, the page says so in one line.
 
-When the page is drawn, with every topic open, it also asks for the stored topic
-map of the report's own run, only for where the comments of a narrative report
-sit. Without it that small map
-is left out.
-
 ## What it holds to
 
 - **Numbers without text.** A topic with no narrative report or statement shows
@@ -44,7 +39,7 @@ is left out.
 
 | File | What it is |
 | --- | --- |
-| `src/load.js` | the addresses, the two requests, what each answer means |
+| `src/load.js` | the addresses, the request, what each answer means |
 | `src/report.js` | the document as the page reads it, and where a comment stands in words |
 | `src/marks.js`, `src/charts.js` | the votes and the charts, as functions from counts to markup |
 | `src/parts.js`, `src/groups.js`, `src/overview.js`, `src/statement.js`, `src/statements.js`, `src/how.js` | the pages, as functions from a report to markup |

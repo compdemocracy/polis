@@ -1,16 +1,15 @@
 /* The script of /report_polis2_beta/<report id>, the two addresses under it and
    /collective_statements_polis2_beta/<report id>: reads the report once, draws the
    page the address names, and answers what is chosen on it. */
-import { locator, scatter, swarm } from "./charts.js";
+import { scatter, swarm } from "./charts.js";
 import { callout, lane, ownMark } from "./groups.js";
 import { bars, evidence, picture, pictureButton, voteMark } from "./marks.js";
 import { howPage } from "./how.js";
-import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
-import { commentOrders, everyComment, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
+import { addresses, fromAddress, readReport, TEXT } from "./load.js";
+import { commentOrders, CONTENTS_TOPICS_AT_A_TIME, everyComment, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
 import { citations, readDocument } from "./report.js";
 import { statementPage } from "./statement.js";
 import { statementsPage } from "./statements.js";
-import { num, plural } from "./words.js";
 
 const root = document.getElementById("report");
 const all = (selector, inside = document) => [...inside.querySelectorAll(selector)];
@@ -131,21 +130,6 @@ function openFromDot(d) {
 }
 
 /* ---- the rows of the table ---- */
-let onMap = null;
-function fillPlaces(inside) {
-  all("[data-places]", inside).forEach(async (el) => {
-    onMap = onMap || readPlaces(window.fetch.bind(window), address.reportId, report.run.job_id);
-    const on = await onMap;
-    const t = report.topicById.get(el.dataset.places);
-    const drawn = on ? locator(report, t, on) : "";
-    if (!drawn) return;
-    const among = report.comments.filter((c) => on.has(c.id)).length;
-    const own = t.comments.filter((c) => on.has(c.id)).length;
-    // Closed at first, its caption the control that opens it: the narrative report is what shows.
-    el.innerHTML = `<details><summary>Its ${plural(own, "comment")}, among all ${num(among)} placed by their wording</summary>${drawn}</details>`;
-    el.hidden = false;
-  });
-}
 function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expanded") !== "true") {
   const body = row.querySelector(".sr-b");
   if (open && !body.firstChild) {
@@ -155,10 +139,7 @@ function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expan
   row.querySelector(".sr-h").setAttribute("aria-expanded", open ? "true" : "false");
   row.classList.toggle("open", open);
   body.hidden = !open;
-  if (open) {
-    watch(body);
-    fillPlaces(body);
-  }
+  if (open) watch(body);
 }
 
 /* ---- the topics shown: the first in the order chosen, and more at each "Next" ---- */
@@ -173,6 +154,15 @@ function moreLeft() {
 function next() {
   all(".trs > .sr[hidden]").slice(0, TOPICS_AT_A_TIME).forEach(show);
   moreLeft();
+}
+
+/* The topics listed under "Every topic" in the contents: the next ones, or all. */
+function listMore(b, n) {
+  const entry = b.closest("li");
+  all(".sub > li[hidden]", entry)
+    .slice(0, n)
+    .forEach((li) => (li.hidden = false));
+  b.closest(".toc-more").hidden = !entry.querySelector(".sub > li[hidden]");
 }
 
 /* What a # of the report named before its collective statements were inside their
@@ -300,6 +290,8 @@ const ACTIONS = [
   [".sr-h", (el) => openRow(el.closest(".sr"))],
   ["[data-sort]", sort],
   ["[data-more]", next],
+  ["[data-toc-more]", (el) => listMore(el, CONTENTS_TOPICS_AT_A_TIME)],
+  ["[data-toc-all]", (el) => listMore(el, Infinity)],
   ["[data-to]", (el) => (el.dataset.to === "top" ? toTop() : sectionNow().scrollIntoView())],
   ["[data-comments]", (el) => fillComments(el.closest(".every"), el.dataset.comments)],
   [
@@ -379,7 +371,6 @@ function draw() {
   root.innerHTML = html + '<a class="totop" href="#top" hidden>↑ Back to top</a>';
   listen();
   watch(root);
-  fillPlaces(root);
   if (address.view === "report" || address.view === "statements") goToHash("instant");
   root.dataset.state = "report";
 }

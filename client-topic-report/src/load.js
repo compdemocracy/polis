@@ -1,20 +1,15 @@
 /*
- * The page's addresses, its two requests, and what each answer means. No DOM,
+ * The page's addresses, its request, and what each answer means. No DOM,
  * so the tests run in Node. Nothing is sent with a credential: a report is
  * public to whoever has its id.
  *
- * 1. The report, once (again only while the route is too busy to answer):
+ * The report, once (again only while the route is too busy to answer):
  *      GET /api/v3/delphi/topicReport?report_id=<id>
- * 2. The stored topic map of the run the report names, once, when a narrative
- *    report is first opened: only for where its comments sit. Without it the
- *    small map beside the narrative is left out and nothing else changes.
- *      GET /api/v3/delphi/topicMap?report_id=<id>&job_id=<run>
  */
 export const PAGE = "report_polis2_beta";
 /* The page of the report's collective statements, as cards, all together. */
 export const STATEMENTS_PAGE = "collective_statements_polis2_beta";
 export const REPORT_PATH = "/api/v3/delphi/topicReport";
-export const MAP_PATH = "/api/v3/delphi/topicMap";
 export const SCHEMA = "polis-topic-report/1";
 
 export const TEXT = {
@@ -94,17 +89,4 @@ export async function readReport(fetchFn, reportId, wait = pause) {
     answer = await getJson(fetchFn, url);
   }
   return answer ? answerToState(answer.status, answer.body) : { text: TEXT.failed };
-}
-
-/* Where each comment sits on the run's map: a Map of comment id to [x, y], or
-   null when the route does not answer with the map of that run. */
-export async function readPlaces(fetchFn, reportId, jobId) {
-  const answer = await getJson(fetchFn, `${MAP_PATH}?${new URLSearchParams({ report_id: reportId, job_id: jobId })}`);
-  const points = answer && answer.status === 200 && answer.body && answer.body.points;
-  if (!points || !Array.isArray(points.id) || !Array.isArray(points.x) || !Array.isArray(points.y)) return null;
-  const places = new Map();
-  points.id.forEach((id, i) => {
-    if (Number.isInteger(id) && Number.isFinite(points.x[i]) && Number.isFinite(points.y[i])) places.set(id, [points.x[i], points.y[i]]);
-  });
-  return places.size ? places : null;
 }

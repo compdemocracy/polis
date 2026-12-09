@@ -409,32 +409,6 @@ main {
 .statement .note {
   margin-top: 14px;
 }
-.loc {
-  color: var(--ink2);
-}
-.loc svg {
-  display: block;
-  width: 100%;
-}
-.loc .all {
-  fill: #c9ced6;
-}
-.loc .in {
-  fill: var(--ink);
-}
-.loc figcaption,
-.loc summary {
-  font-size: 13px;
-  line-height: 1.4;
-  margin-top: 6px;
-}
-/* The small map beside a narrative report is closed at first; its caption opens it. */
-.loc summary {
-  cursor: pointer;
-}
-.loc summary + svg {
-  margin-top: 6px;
-}
 .every {
   border-top: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
@@ -670,13 +644,8 @@ main {
 .sr-b .lead {
   max-width: 800px;
 }
-.two {
-  display: grid;
-  grid-template-columns: minmax(0, var(--measure)) 200px;
-  gap: 0 60px;
-}
-.two .loc {
-  margin-top: 34px;
+.sr-b .prose {
+  max-width: var(--measure);
 }
 .stats .col {
   max-width: 926px;
@@ -839,12 +808,6 @@ main {
   }
   .sr-b .in {
     padding-left: 12px;
-  }
-  .two {
-    display: block;
-  }
-  .two .loc {
-    max-width: 200px;
   }
   .sr {
     scroll-margin-top: 8px;
@@ -2133,6 +2096,13 @@ h1:focus {
 }
 .toc .sub {
   margin-top: 6px;
+}
+/* "Show 10 more" and "Show all", under the topics listed under "Every topic". */
+.toc .toc-more {
+  margin-top: 8px;
+}
+.toc .toc-more[hidden] {
+  display: none;
 }
 .toc .sub li {
   font-size: 16px;

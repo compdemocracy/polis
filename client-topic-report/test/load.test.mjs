@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addresses, answerToState, fromAddress, readPlaces, readReport, TEXT } from "../src/load.js";
+import { addresses, answerToState, fromAddress, readReport, TEXT } from "../src/load.js";
 import { fixture } from "./fixtures.mjs";
 
 const answer = (status, body) => async () => ({ status, json: async () => body });
@@ -87,20 +87,4 @@ test("with the route switched off (Node's own 404, not JSON) there is no report 
     },
   });
   assert.deepEqual(await readReport(node404, "r2abc"), { text: TEXT.none });
-});
-
-test("the places on the map are those of the report's own run; without them there are none", async () => {
-  const asked = [];
-  const places = await readPlaces(
-    async (url) => {
-      asked.push(url);
-      return { status: 200, json: async () => ({ points: { id: [3, null, 5], x: [1, 2, 3], y: [4, 5, 6] } }) };
-    },
-    "r2abc",
-    "job-1",
-  );
-  assert.deepEqual(asked, ["/api/v3/delphi/topicMap?report_id=r2abc&job_id=job-1"]);
-  assert.deepEqual([...places], [[3, [1, 4]], [5, [3, 6]]]); // a comment held back has no id
-  assert.equal(await readPlaces(answer(404, null), "r2abc", "job-1"), null);
-  assert.equal(await readPlaces(answer(200, { reason: "not_stored" }), "r2abc", "job-1"), null);
 });

@@ -84,8 +84,7 @@ function figure(report, t) {
 /* What a row of the table opens to: the collective statement first, then the narrative report. */
 export function topicBody(report, links, t) {
   const statement = t.statement ? `<section class="statement">${statementKind("h4")}<div>${t.statement.sentences.map((s) => `<p>${sentence(report, s)}</p>`).join("")}</div><p class="note">${methodLink(report, links)}</p></section>` : "";
-  const places = `<figure class="loc" data-places="${t.id}" hidden></figure>`;
-  const narrative = t.narrative ? `<h4 class="kind">Narrative report</h4>${lead(report, t)}${place(t)}<div class="two"><div>${prose(report, t)}</div>${places}</div>` : place(t);
+  const narrative = t.narrative ? `<h4 class="kind">Narrative report</h4>${lead(report, t)}${place(t)}${prose(report, t)}` : place(t);
   return `<div class="in">${statement}${narrative}${figure(report, t)}${t.chart ? every(t, "in this topic ") : ""}</div>`;
 }
 
@@ -212,13 +211,15 @@ export function statementCards(report, links) {
 /* ---- the contents, at the top: each part of the page that is there ---- */
 /* Beside an entry that opens in a new tab: a small arrow out. */
 const OUT = '<svg class="out" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 10.5 10 4M5 3.5h5.5V9"/></svg>';
-/* The contents list the topics by name under their entries only in a report with at most this many topics; above it an entry shows its count alone. */
-export const CONTENTS_LISTS_TOPICS_UP_TO = 10;
+/* Under "Every topic" the contents list this many topics by name at first, in the order the topics stand in at first, and this many more at each "Show 10 more"; "Show all" lists the rest. */
+export const CONTENTS_TOPICS_AT_A_TIME = 10;
 
 function contents(report, links, has) {
   const item = (href, words, sub = "") => `<li><a href="${href}">${words}</a>${sub}</li>`;
-  const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
-  const list = (topics, prefix) => (small && topics.length ? `<ul class="sub">${topics.map((t) => `<li><a href="#${prefix}${t.id}">${esc(t.name)}</a></li>`).join("")}</ul>` : "");
+  const list = (topics, prefix, atFirst = topics.length) =>
+    topics.length ? `<ul class="sub">${topics.map((t, i) => `<li${i < atFirst ? "" : " hidden"}><a href="#${prefix}${t.id}">${esc(t.name)}</a></li>`).join("")}</ul>` : "";
+  const N = CONTENTS_TOPICS_AT_A_TIME;
+  const more = (topics) => (topics.length > N ? `<div class="seg toc-more"><button type="button" data-toc-more>Show ${N} more</button><button type="button" data-toc-all>Show all</button></div>` : "");
   const count = (n) => ` <small>${n}</small>`;
   // In the order the topics stand in; a statement is inside its topic.
   const topics = firstOrdered(report);
@@ -227,11 +228,11 @@ function contents(report, links, has) {
   return (
     '<nav class="toc" id="contents" aria-label="Contents"><p class="label">Contents</p><ol>' +
     item("#top", "Overview") +
+    `<li><a href="${links.how}" target="_blank" rel="noopener">How was this generated?${OUT}</a></li>` +
     (has.differ ? item("#differ", `How the ${spelled(report.groups.length)} groups differed`) : "") +
+    (topics.length ? item("#table", "Every topic" + count(topics.length), list(topics, "t-", N) + more(topics)) : "") +
     (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
     (statements.length ? item(`#t-${statements[0].id}`, "Collective statements" + count(statements.length), list(statements, "t-")) : "") +
-    (topics.length ? item("#table", "Every topic" + count(topics.length), list(topics, "t-")) : "") +
-    `<li><a href="${links.how}" target="_blank" rel="noopener">How was this generated?${OUT}</a></li>` +
     "</ol></nav>"
   );
 }

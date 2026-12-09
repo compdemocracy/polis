@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { callout, ownMark } from "../src/groups.js";
 import { howPage } from "../src/how.js";
 import { bars, commentRows, evidence, meta, voteMark } from "../src/marks.js";
-import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, firstOrder, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "../src/overview.js";
+import { CONTENTS_TOPICS_AT_A_TIME, everyComment, firstOrder, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { dotKinds, dotsLegend, FOLD, SIZES } from "../src/parts.js";
 import { hasScatter, scatter } from "../src/charts.js";
@@ -100,33 +100,38 @@ test("the contents: bold, at the top, each entry going to a part that is on the 
     assert.ok(nav.length > 6 && html.indexOf(nav) < html.indexOf('id="made"'), name);
     for (const [, id] of nav.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), `${name}: #${id}`);
     const top = [...nav.replace(/<ul class="sub">[\s\S]*?<\/ul>/g, "").matchAll(/<li><a href="[^"]*"(?: target="_blank" rel="noopener")?>([^<]*)/g)].map((m) => m[1].trim());
-    const want = ["Overview", html.includes('id="differ"') && `How the ${spelled(report.groups.length)} groups differed`, report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
+    const want = ["Overview", "How was this generated?", html.includes('id="differ"') && `How the ${spelled(report.groups.length)} groups differed`, "Every topic", report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements"].filter(Boolean);
     assert.deepEqual(top, want, name);
     absent(nav, /href="#apart"|sets the groups apart/, name);
     assert.match(nav, new RegExp(`Every topic <small>${report.topics.length}</small>`), name);
-    const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
-    for (const t of report.topics) assert.equal(nav.includes(`<a href="#t-${t.id}">`), small, `${name}: topic ${t.id} listed only in a small report`);
+    for (const t of report.topics) assert.ok(nav.includes(`<a href="#t-${t.id}">`), `${name}: topic ${t.id} listed`);
     absent(nav, /href="#s-|href="#statements"/, `${name}: no entry goes to a part of statements`);
     if (report.statements.length) assert.match(nav, new RegExp(`<a href="#t-${firstOrdered(report).find((t) => t.statement).id}">Collective statements <small>${report.statements.length}</small>`), name);
   }
 });
 
-test("the contents list the topics by name only up to ten topics; above that each entry shows its count and no list", () => {
-  assert.equal(CONTENTS_LISTS_TOPICS_UP_TO, 10);
-  const big = readDocument(fixture("biodiversity.report"));
-  assert.ok(big.topics.length > CONTENTS_LISTS_TOPICS_UP_TO);
-  const nav = (report) => {
+test('the contents list every topic by name under "Every topic": ten at first, then "Show 10 more" and "Show all" where there are more', () => {
+  assert.equal(CONTENTS_TOPICS_AT_A_TIME, 10);
+  const MORE = '<div class="seg toc-more"><button type="button" data-toc-more>Show 10 more</button><button type="button" data-toc-all>Show all</button></div>';
+  const every = (report) => {
     const html = overviewPage(report, links);
-    return html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
+    const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
+    const at = nav.indexOf('<a href="#table">');
+    return nav.slice(at, nav.indexOf("</li></ul>", at) + 10 + MORE.length);
   };
-  const bigNav = nav(big);
-  assert.match(bigNav, new RegExp(`<a href="#table">Every topic <small>${big.topics.length}</small></a></li>`));
-  absent(bigNav, /class="sub"/);
+  const big = readDocument(fixture("biodiversity.report"));
+  assert.ok(big.topics.length > CONTENTS_TOPICS_AT_A_TIME);
+  const bigEvery = every(big);
+  assert.match(bigEvery, new RegExp(`^<a href="#table">Every topic <small>${big.topics.length}</small></a><ul class="sub">`));
+  const items = [...bigEvery.matchAll(/<li( hidden)?><a href="#t-([^"]+)">/g)];
+  assert.deepEqual(items.map((m) => m[2]), firstOrdered(big).map((t) => t.id), "every topic, in the order they stand in at first");
+  assert.deepEqual(items.map((m) => !!m[1]), firstOrdered(big).map((t, i) => i >= 10), "the first ten shown");
+  assert.ok(bigEvery.endsWith("</ul>" + MORE), "the two controls under the list");
   const small = readDocument(fixture("three-groups.report"));
-  assert.ok(small.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO);
-  const smallNav = nav(small);
-  assert.match(smallNav, new RegExp(`Every topic <small>${small.topics.length}</small></a><ul class="sub">`));
-  for (const t of small.topics) assert.ok(smallNav.includes(`<a href="#t-${t.id}">`), t.name);
+  assert.ok(small.topics.length <= CONTENTS_TOPICS_AT_A_TIME);
+  const smallEvery = every(small);
+  for (const t of small.topics) assert.ok(smallEvery.includes(`<li><a href="#t-${t.id}">`), t.name);
+  absent(overviewPage(small, links), /data-toc-more|data-toc-all|<li hidden>/, "four topics: every one shown, no control");
 });
 
 test("the phone bar: back to the top, back to the part being read, and the table's own orders", () => {
@@ -620,7 +625,6 @@ test("the contents list the topics in the order the table stands in at first", (
   let checked = 0;
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
-    if (report.topics.length > CONTENTS_LISTS_TOPICS_UP_TO) continue;
     const html = overviewPage(report, links);
     const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
     const [, first] = topicOrders(report)[0];
@@ -630,7 +634,8 @@ test("the contents list the topics in the order the table stands in at first", (
     const sorted = (topics) => topics.slice().sort(order).map((t) => t.id);
     const narr = nav.indexOf("Narrative reports");
     if (narr >= 0) assert.deepEqual([...nav.slice(narr, nav.indexOf("</ul>", narr)).matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.narratives), `${name}: narrative reports`);
-    const every = nav.slice(nav.indexOf('<a href="#table">'));
+    const at = nav.indexOf('<a href="#table">');
+    const every = nav.slice(at, nav.indexOf("</ul>", at));
     assert.deepEqual([...every.matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.topics), `${name}: every topic`);
     const st = nav.indexOf("Collective statements");
     if (st >= 0) assert.deepEqual([...nav.slice(st, nav.indexOf("</ul>", st)).matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.statements), `${name}: collective statements`);
@@ -680,7 +685,7 @@ test('the topics part shows ten topics at first and, under them, one "Next 10" w
   absent(small, /data-more|class="seg topics-next"/, "four topics: no control");
 });
 
-test("a report of 500 topics: ten drawn, the rest hidden with no body, one control, no topic listed in the contents", (t) => {
+test("a report of 500 topics: ten drawn, the rest hidden with no body, one control; the contents list every topic, ten shown", (t) => {
   const report = readDocument(repeated(fixture("biodiversity.report"), 500));
   assert.equal(report.topics.length, 500);
   const start = performance.now();
@@ -692,7 +697,9 @@ test("a report of 500 topics: ten drawn, the rest hidden with no body, one contr
   assert.equal(page.split('<div class="sr-b"></div></section>').length - 1, 490);
   assert.equal(page.split("data-more>Next 10</button>").length, 2);
   const nav = page.slice(page.indexOf('<nav class="toc"'), page.indexOf("</nav>"));
-  absent(nav, /href="#t-/, "no topic listed");
+  assert.equal(nav.split('<a href="#t-').length - 1, 500, "every topic listed");
+  assert.equal(nav.split('<li hidden><a href="#t-').length - 1, 490, "ten shown");
+  assert.equal(nav.split("data-toc-more>Show 10 more</button><button type=\"button\" data-toc-all>Show all</button>").length, 2);
 });
 
 test("the plot of 500 topics has every topic, each going to its row", (t) => {

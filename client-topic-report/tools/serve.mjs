@@ -1,11 +1,9 @@
 // The built page with a document from a file, to look at it without a server:
 //
-//   npm run build && node tools/serve.mjs [<document.json>] [<map.json>] [--port 4790]
+//   npm run build && node tools/serve.mjs [<document.json>] [--port 4790]
 //
 // http://127.0.0.1:4790/report_polis2_beta/2fixture and the addresses under it.
-// map.json is a stored topic map (polis-topic-map/1) for the small map beside a
-// narrative report; without it there is none. A file that is not given answers
-// 404, as when its route is off.
+// Without a document the route answers 404, as when it is off.
 import { createServer } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
@@ -15,8 +13,8 @@ const dist = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
 const args = process.argv.slice(2);
 const at = args.indexOf("--port");
 const port = at < 0 ? 4790 : Number(args.splice(at, 2)[1]);
-const [report, map] = args;
-const API = { "/api/v3/delphi/topicReport": report, "/api/v3/delphi/topicMap": map };
+const [report] = args;
+const API = { "/api/v3/delphi/topicReport": report };
 
 createServer((request, response) => {
   const { pathname } = new URL(request.url, "http://localhost");
