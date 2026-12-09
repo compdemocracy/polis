@@ -1,14 +1,15 @@
-/* The script of /report_polis2_beta/<report id> and the two addresses under it:
-   reads the report once, draws the page the address names, and answers what is
-   chosen on it. */
+/* The script of /report_polis2_beta/<report id>, the two addresses under it and
+   /collective_statements_polis2_beta/<report id>: reads the report once, draws the
+   page the address names, and answers what is chosen on it. */
 import { locator, scatter, swarm } from "./charts.js";
 import { callout, lane, ownMark } from "./groups.js";
 import { bars, evidence, picture, pictureButton, voteMark } from "./marks.js";
 import { howPage } from "./how.js";
 import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
-import { commentOrders, everyComment, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
+import { commentOrders, everyComment, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
 import { citations, readDocument } from "./report.js";
 import { statementPage } from "./statement.js";
+import { statementsPage } from "./statements.js";
 import { num, plural } from "./words.js";
 
 const root = document.getElementById("report");
@@ -174,9 +175,18 @@ function next() {
   moreLeft();
 }
 
+/* What a # of the report named before its collective statements were inside their
+   topics: a statement, now its topic; the part of them, the first topic with one. */
+function moved(id) {
+  if (address.view !== "report" || document.getElementById(id)) return id;
+  const statement = /^s-([0-9]+_[0-9]+)$/.exec(id);
+  if (statement) return "t-" + statement[1];
+  const first = (id === "statements" || id === "reject") && firstOrdered(report).find((t) => t.statement);
+  return first ? "t-" + first.id : id;
+}
 /* Goes to what the address's # names: a topic, opened, or a section. */
 function goToHash(behavior) {
-  const id = location.hash.slice(1);
+  const id = moved(location.hash.slice(1));
   const el = /^[a-z]+(-[0-9]+_[0-9]+)?$/.test(id) ? document.getElementById(id) : null;
   if (!el || !root.contains(el)) return;
   el.scrollIntoView({ behavior });
@@ -229,7 +239,7 @@ function toTop() {
 function sectionNow() {
   const bar = document.querySelector(".pbar");
   const line = (bar ? bar.getBoundingClientRect().bottom : 0) + 1;
-  const parts = all("#top, #contents, #differ, #statements, #reject, #table, #made, .sr:not([hidden])");
+  const parts = all("#top, #contents, #differ, #table, #made, .sr:not([hidden])");
   return parts.filter((el) => el.getBoundingClientRect().top <= line).pop() || parts[0];
 }
 function sortFromBar(select) {
@@ -356,21 +366,21 @@ function listen() {
 
 function draw() {
   const t = address.topic && report.topicById.get(address.topic);
-  if (address.view === "statement" && !(t && t.statement)) {
+  if ((address.view === "statement" && !(t && t.statement)) || (address.view === "statements" && !report.statements.length)) {
     message(TEXT.noStatement);
     const p = document.createElement("p");
     p.innerHTML = `<a href="${links.report}">The report</a>`;
     root.querySelector("main").append(p);
     return;
   }
-  document.title = { report: report.title, how: `How was this generated? ${report.title}`, statement: t && `${t.name}: collective statement` }[address.view];
-  report.topics.forEach((topic) => places.set(topic.id, topic.place));
-  const html = { report: () => overviewPage(report, links), how: () => howPage(report, links), statement: () => statementPage(report, links, t) }[address.view]();
+  document.title = { report: report.title, how: `How was this generated? ${report.title}`, statement: t && `${t.name}: collective statement`, statements: `Collective statements: ${report.title}` }[address.view];
+  firstOrdered(report).forEach((topic, i) => places.set(topic.id, i + 1));
+  const html = { report: () => overviewPage(report, links), how: () => howPage(report, links), statement: () => statementPage(report, links, t), statements: () => statementsPage(report, links) }[address.view]();
   root.innerHTML = html + '<a class="totop" href="#top" hidden>↑ Back to top</a>';
   listen();
   watch(root);
   fillPlaces(root);
-  if (address.view === "report") goToHash("instant");
+  if (address.view === "report" || address.view === "statements") goToHash("instant");
   root.dataset.state = "report";
 }
 

@@ -11,6 +11,8 @@
  *      GET /api/v3/delphi/topicMap?report_id=<id>&job_id=<run>
  */
 export const PAGE = "report_polis2_beta";
+/* The page of the report's collective statements, as cards, all together. */
+export const STATEMENTS_PAGE = "collective_statements_polis2_beta";
 export const REPORT_PATH = "/api/v3/delphi/topicReport";
 export const MAP_PATH = "/api/v3/delphi/topicMap";
 export const SCHEMA = "polis-topic-report/1";
@@ -28,8 +30,11 @@ export const TEXT = {
 
 /* /report_polis2_beta/<report id>                        everything
    /report_polis2_beta/<report id>/statement/<topic id>   one collective statement
-   /report_polis2_beta/<report id>/how                    how this was generated */
+   /report_polis2_beta/<report id>/how                    how this was generated
+   /collective_statements_polis2_beta/<report id>         every collective statement */
 export function fromAddress(pathname) {
+  const all = new RegExp(`^/${STATEMENTS_PAGE}/(r?[0-9][0-9A-Za-z]+)/*$`).exec(pathname || "");
+  if (all) return { reportId: all[1], view: "statements", topic: null };
   const m = new RegExp(`^/${PAGE}/(r?[0-9][0-9A-Za-z]+)(?:/(.*))?$`).exec(pathname || "");
   if (!m) return { reportId: null, view: "report", topic: null };
   const rest = (m[2] || "").replace(/\/+$/, "");
@@ -41,7 +46,7 @@ export function fromAddress(pathname) {
 
 export function addresses(reportId) {
   const report = `/${PAGE}/${reportId}`;
-  return { report, how: `${report}/how`, statement: (topicId) => `${report}/statement/${topicId}` };
+  return { report, how: `${report}/how`, statement: (topicId) => `${report}/statement/${topicId}`, statements: `/${STATEMENTS_PAGE}/${reportId}` };
 }
 
 export async function getJson(fetchFn, url) {

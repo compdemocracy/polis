@@ -10,6 +10,8 @@ const FIXTURES = '../queue-rs/polis-contracts/tests/fixtures/topic-report'
 const ROUTE = '**/api/v3/delphi/topicReport*'
 const REPORT_ID = 'r2topicreportfixture'
 const PAGE = `/report_polis2_beta/${REPORT_ID}`
+// Every collective statement of the report, as cards (the page's own address in the client; nginx routes it to the same page).
+const STATEMENTS = `/collective_statements_polis2_beta/${REPORT_ID}`
 
 const LOCAL_HOST = String.raw`(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?`
 const NON_LOCAL_URL = new RegExp(String.raw`^(?!https?://${LOCAL_HOST}/)[a-z][a-z0-9+.-]*://`, 'i')
@@ -76,7 +78,7 @@ describe('Topic report page', () => {
     return { ...doc, topics }
   }
 
-  it('shows the contents, how the groups differ, the statements and every topic open; a sentence opens its comment, a topic closes and opens', () => {
+  it('shows the contents, how the groups differ and every topic open, each statement inside its topic; a sentence opens its comment, a topic closes and opens', () => {
     withFixture('three-groups.report')
     // Where the comments sit on the run's own map, for the small map beside a narrative report.
     cy.intercept('GET', '**/api/v3/delphi/topicMap*', (req) => {
@@ -115,28 +117,19 @@ describe('Topic report page', () => {
     cy.get('#contents').contains('a', 'How was this generated?').should('have.attr', 'target', '_blank').find('svg.out').should('have.length', 1)
     cy.get('#differ .gc h3 .own-at svg.own-mark').should('have.length', 3)
     cy.get('#differ .gc').each((card, i) => cy.wrap(card).find('h3 .own-mark rect').eq(i).should('have.class', 'own'))
-    // A statement card on the report has only how it was made under it.
-    cy.get('#s-1_1 footer p').should('have.length', 1).find('a.by').should('have.length', 1)
-    cy.get('#s-1_1 footer').should('not.contain.text', 'run on').and('not.contain.text', 'people,')
-    cy.get('#statements .unit').should('have.length', 1)
+    // No part of statements on the report: each is inside its topic, and the contents' entry goes to the first of them.
+    cy.get('#statements, #reject, .unit').should('not.exist')
+    cy.get('#contents').contains('a', 'Collective statements').should('have.attr', 'href', '#t-1_1')
     cy.get('.trs .sr').should('have.length', 4)
+    // At first the topic with a collective statement stands first, and no order is pressed.
+    cy.get('.trs .sr').first().should('have.id', 't-1_1')
+    cy.get('[data-sort][aria-pressed="true"]').should('not.exist')
     cy.get('[data-scatter] circle').should('have.length', 4)
 
-    cy.get('#s-1_1 .ev-b').first().click()
-    cy.get('#s-1_1 .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree').and('not.contain.text', 'comment ')
+    cy.get('#t-1_1 .statement .ev-b').first().click()
+    cy.get('#t-1_1 .statement .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree').and('not.contain.text', 'comment ')
     cy.get('body').type('{esc}')
     cy.get('.ev[data-open]').should('not.exist')
-    // Under the statement, its line, chart and legend are closed at first; one control opens them.
-    cy.get('#s-1_1 .from > details.fold').should('not.have.attr', 'open')
-    cy.get('#s-1_1 .fold .f, #s-1_1 .fold .swarm, #s-1_1 .fold .lg').should('not.be.visible')
-    cy.get('#s-1_1 .fold > summary').should('have.length', 1).and('have.text', 'The comments on this topic').click()
-    cy.get('#s-1_1 .fold').should('have.attr', 'open')
-    cy.get('#s-1_1 .fold .swarm svg circle.pt2').should('have.length', 5)
-    cy.get('#s-1_1 .fold .lg').should('be.visible').and('contain.text', 'in the collective statement').and('not.contain.text', 'important to more')
-    // Every comment's dot is one size.
-    cy.get('#s-1_1 .fold .swarm svg circle.pt2:not(.few)').then((dots) => expect(new Set([...dots].map((d) => d.getAttribute('r'))).size).to.equal(1))
-    cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
-    cy.get('.ev[data-open="1"]').should('contain.text', 'It is in the collective statement.')
     // A comment opened from a sentence in a group card has its text and votes, and no status line.
     cy.get('#differ .gc .ev-b').first().click()
     cy.get('#differ .gc .ev[data-open]').should('have.length', 1).find('.ev-t').should('have.length', 1)
@@ -230,9 +223,45 @@ describe('Topic report page', () => {
     expectQuiet()
   })
 
+  it('has a page of every collective statement, as cards, linked to the report; an old address of a statement on the report goes to its topic', () => {
+    withFixture('three-groups.report')
+    cy.visit(STATEMENTS)
+    drawn()
+    cy.get('h1').should('have.text', 'Collective statements')
+    cy.get('.wall .crumb a').should('have.text', 'The report').and('have.attr', 'href', PAGE)
+    cy.get('#statements .unit').should('have.length', 1)
+    // A statement card has only how it was made under it.
+    cy.get('#s-1_1 footer p').should('have.length', 1).find('a.by').should('have.length', 1)
+    cy.get('#s-1_1 footer').should('not.contain.text', 'run on').and('not.contain.text', 'people,')
+    cy.get('#s-1_1 .ev-b').first().click()
+    cy.get('#s-1_1 .ev').should('have.length', 1).and('contain.text', 'We need to test the water every week.').and('contain.text', 'enough consensus to include: all groups agree').and('not.contain.text', 'comment ')
+    cy.get('body').type('{esc}')
+    cy.get('.ev[data-open]').should('not.exist')
+    // Under the statement, its line, chart and legend are closed at first; one control opens them.
+    cy.get('#s-1_1 .from > details.fold').should('not.have.attr', 'open')
+    cy.get('#s-1_1 .fold .f, #s-1_1 .fold .swarm, #s-1_1 .fold .lg').should('not.be.visible')
+    cy.get('#s-1_1 .fold > summary').should('have.length', 1).and('have.text', 'The comments on this topic').click()
+    cy.get('#s-1_1 .fold').should('have.attr', 'open')
+    cy.get('#s-1_1 .fold .swarm svg circle.pt2').should('have.length', 5)
+    cy.get('#s-1_1 .fold .lg').should('be.visible').and('contain.text', 'in the collective statement').and('not.contain.text', 'important to more')
+    // Every comment's dot is one size.
+    cy.get('#s-1_1 .fold .swarm svg circle.pt2:not(.few)').then((dots) => expect(new Set([...dots].map((d) => d.getAttribute('r'))).size).to.equal(1))
+    cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
+    cy.get('.ev[data-open="1"]').should('contain.text', 'It is in the collective statement.')
+    cy.viewport(390, 844)
+    cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
+    expectQuiet()
+    cy.contains('.crumb a', 'The report').click()
+    cy.location('pathname').should('equal', PAGE)
+    drawn()
+    cy.visit(`${PAGE}#s-1_1`)
+    drawn()
+    cy.focused().should('have.class', 'sr-h').closest('.sr').should('have.id', 't-1_1')
+  })
+
   it('has a page for each statement and one on how it was generated', () => {
     withFixture('three-groups.report')
-    cy.visit(PAGE)
+    cy.visit(STATEMENTS)
     drawn()
     cy.get('#s-1_1 h3 a').click()
     cy.location('pathname').should('equal', `${PAGE}/statement/1_1`)
@@ -252,7 +281,7 @@ describe('Topic report page', () => {
     cy.get('.steps2 > li h2').should('have.length', 7)
     cy.get('.how .top .desc').should('have.length', 1)
     cy.contains('a', 'All collective statements').click()
-    cy.location('pathname').should('equal', PAGE)
+    cy.location('pathname').should('equal', STATEMENTS)
   })
 
   it('with numbers only, at the width of a phone: the topics and their numbers, and no text', () => {
@@ -309,13 +338,11 @@ describe('Topic report page', () => {
     })
     cy.visit(PAGE)
     drawn()
-    cy.get('#s-1_1 .ev-b').each((button) => {
+    cy.get('#t-1_1 .statement .ev-b').each((button) => {
       cy.wrap(button).click()
-      cy.get('#s-1_1 .ev').should('have.length', 1)
+      cy.get('#t-1_1 .statement .ev').should('have.length', 1)
       cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     })
-    cy.get('#s-1_1 .fold > summary').click()
-    cy.get('#s-1_1 .fold .swarm svg').should('exist')
     cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     cy.get('[data-scatter] circle[data-go="0_0"]').click({ force: true })
     cy.location('hash').should('equal', '#t-0_0')
@@ -352,8 +379,13 @@ describe('Topic report page', () => {
   it('a topic beyond those shown is shown when the contents or the plot go to it', () => {
     cy.readFile(`${FIXTURES}/three-groups.report.json`).then((doc) => {
       const d = repeated(doc, 16)
-      // The topics with a narrative report last, beyond the first ten.
+      // The topics with a narrative report last, beyond the first ten: in the document's order, and, with no
+      // collective statement and no share said important, in the order the page puts them in at first.
       d.topics.sort((a, b) => Boolean(a.narrative) - Boolean(b.narrative))
+      d.topics.filter((t) => t.narrative).forEach((t) => {
+        t.statement = null
+        t.importance = null
+      })
       answerWith({ statusCode: 200, body: d })
     })
     cy.visit(PAGE)

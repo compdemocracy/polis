@@ -8,6 +8,7 @@ import { addresses } from "../src/load.js";
 import { everyComment, overviewPage, topicBody } from "../src/overview.js";
 import { pictureButton } from "../src/marks.js";
 import { statementPage } from "../src/statement.js";
+import { statementsPage } from "../src/statements.js";
 
 const dir = join(dirname(fileURLToPath(import.meta.url)), "../../queue-rs/polis-contracts/tests/fixtures/topic-report");
 export const fixture = (name) => JSON.parse(readFileSync(join(dir, name + ".json"), "utf8"));
@@ -20,6 +21,7 @@ export const allPages = (report) =>
     ...report.topics.map((t) => topicBody(report, links, t)),
     ...report.topics.map((t) => everyComment(report, t, "agreed", (c) => pictureButton(report, c))),
     ...report.statements.map((t) => statementPage(report, links, t)),
+    ...(report.statements.length ? [statementsPage(report, links)] : []),
     howPage(report, links),
   ].join("\n");
 

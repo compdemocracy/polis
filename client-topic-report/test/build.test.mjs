@@ -24,8 +24,9 @@ test("one page, one script and one sheet, each with its headers", () => {
   assert.doesNotMatch(read("index.html"), /\{\{/);
 });
 
-test("nothing is loaded from another host, and no host is named", () => {
-  for (const f of [script, sheet]) assert.ok(!/https?:/.test(read(f)), f);
+test("nothing is loaded from another host, and no host is named but the repository the texts' instructions are linked in", () => {
+  // The how page links each model-written step to the file of github.com/compdemocracy/polis that wrote it: a link, never a load.
+  for (const f of [script, sheet]) assert.ok(!/https?:/.test(read(f).split("https://github.com/compdemocracy/polis/blob").join("")), f);
   assert.ok(!/@import|url\((?!#)/i.test(read(sheet)));
   assert.doesNotMatch(read("index.html").replace(/<script>[\s\S]*?<\/script>/, ""), /https?:/);
   assert.ok(!/pol\.is/.test(read(script)));

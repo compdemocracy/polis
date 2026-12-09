@@ -1,8 +1,9 @@
 /* /report_polis2_beta/<report id>: a table of contents, how the groups differ,
-   the collective statements, and the topics, with the plot of them by importance
-   and consensus, every one open. A topic with no narrative report and no statement
-   has its numbers, and in the table, where those would be, the words that it can
-   be generated with an Anthropic key. */
+   and the topics, with the plot of them by importance and consensus, every one
+   open, each with its collective statement inside it. A topic with no narrative
+   report and no statement has its numbers, and in the table, where those would
+   be, the words that it can be generated with an Anthropic key. The collective
+   statements as cards, all together, are a page of their own (statements.js). */
 import { freshnessNotice } from "./freshness.js";
 import { hasScatter } from "./charts.js";
 import { DRAWINGS, commentRows, picture } from "./marks.js";
@@ -134,6 +135,24 @@ function row(report, links, t, shown = true) {
   );
 }
 
+/* The order the topics stand in, in the table and in the contents, until a reader
+   chooses one of the orders below (none is pressed until then): a topic with a
+   collective statement first; then the larger share of votes said important (a
+   topic with none known last); then the more divided, as "Most divided" counts it
+   (the share of its comments the groups are opposed on); then the document's own
+   order. Where nobody could say important that step is left out, and with fewer
+   than two groups the division step. */
+export function firstOrder(report) {
+  const important = (t) => (t.importance === null ? -1 : t.importance);
+  const divided = (t) => t.divided / t.comments.length;
+  return (a, b) =>
+    Number(!!b.statement) - Number(!!a.statement) ||
+    (report.byImportance ? important(b) - important(a) : 0) ||
+    (report.groups.length > 1 ? divided(b) - divided(a) : 0) ||
+    a.place - b.place;
+}
+export const firstOrdered = (report) => report.topics.slice().sort(firstOrder(report));
+
 /* The orders of the table. The first is the document's own: by importance or,
    where nobody could say important, by consensus for or against (by votes, where
    there is no group). */
@@ -161,7 +180,7 @@ function tableLegend(report) {
 
 function table(report, links) {
   if (!report.topics.length) return "";
-  const sorts = topicOrders(report).map(([key, name], i) => `<button type="button" data-sort="${key}" ${pressed(i === 0)}>${name}</button>`).join("");
+  const sorts = topicOrders(report).map(([key, name]) => `<button type="button" data-sort="${key}" ${pressed(false)}>${name}</button>`).join("");
   const head =
     '<div class="th" aria-hidden="true"><span>Topic</span><span>Comments and votes</span>' +
     (report.byImportance ? '<span class="imp">Important: share of votes</span>' : "") +
@@ -170,18 +189,20 @@ function table(report, links) {
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
   const legend = tableLegend(report);
   const more = report.topics.length > TOPICS_AT_A_TIME ? `<div class="seg topics-next"><button type="button" data-more>Next ${TOPICS_AT_A_TIME}</button></div>` : "";
-  return `<section class="table${without}" id="table"><h2>Topics</h2>${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t, i) => row(report, links, t, i < TOPICS_AT_A_TIME)).join("")}</div>${more}</section>`;
+  return `<section class="table${without}" id="table"><h2>Topics</h2>${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${firstOrdered(report).map((t, i) => row(report, links, t, i < TOPICS_AT_A_TIME)).join("")}</div>${more}</section>`;
 }
 
-/* The statements, most important topic first; then those that rest on a comment
-   all groups disagree with, which is consensus too, under a heading of their own. */
-function statements(report, links) {
+/* The statements as cards, most important topic first; then those that rest on a
+   comment all groups disagree with, which is consensus too, under a heading of
+   their own. On the page of the collective statements (statements.js), whose own
+   heading names them, the first part has no heading. */
+export function statementCards(report, links) {
   if (!report.statements.length) return "";
   const rejects = (t) => t.cites.some((id) => report.byId.get(id).kind === "no" && report.byId.get(id).sameSide);
   const second = report.statements.every(rejects) ? [] : report.statements.filter(rejects);
   const first = report.statements.filter((t) => !second.includes(t));
   return (
-    `<section id="statements"><h2>Collective statements</h2><div class="units">${cards(report, links, first)}</div></section>` +
+    `<section id="statements"><div class="units">${cards(report, links, first)}</div></section>` +
     (second.length
       ? `<section id="reject"><h2>When all groups disagree</h2><p>When all groups disagree with a comment, that is consensus too, and it can be in a statement. This conversation has ${spelled(second.length)}.</p><div class="units${second.length === 1 ? " single" : ""}">${cards(report, links, second)}</div></section>`
       : "")
@@ -199,23 +220,26 @@ function contents(report, links, has) {
   const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
   const list = (topics, prefix) => (small && topics.length ? `<ul class="sub">${topics.map((t) => `<li><a href="#${prefix}${t.id}">${esc(t.name)}</a></li>`).join("")}</ul>` : "");
   const count = (n) => ` <small>${n}</small>`;
-  const narratives = report.topics.filter((t) => t.narrative);
+  // In the order the topics stand in; a statement is inside its topic.
+  const topics = firstOrdered(report);
+  const narratives = topics.filter((t) => t.narrative);
+  const statements = topics.filter((t) => t.statement);
   return (
     '<nav class="toc" id="contents" aria-label="Contents"><p class="label">Contents</p><ol>' +
     item("#top", "Overview") +
     (has.differ ? item("#differ", `How the ${spelled(report.groups.length)} groups differed`) : "") +
     (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
-    (report.statements.length ? item("#statements", "Collective statements" + count(report.statements.length), list(report.statements, "s-")) : "") +
-    (report.topics.length ? item("#table", "Every topic" + count(report.topics.length), list(report.topics, "t-")) : "") +
+    (statements.length ? item(`#t-${statements[0].id}`, "Collective statements" + count(statements.length), list(statements, "t-")) : "") +
+    (topics.length ? item("#table", "Every topic" + count(topics.length), list(topics, "t-")) : "") +
     `<li><a href="${links.how}" target="_blank" rel="noopener">How was this generated?${OUT}</a></li>` +
     "</ol></nav>"
   );
 }
 
-/* On a phone, once the contents have scrolled away: back to the top, back to the start of the part being read, and the order of the topics. */
+/* On a phone, once the contents have scrolled away: back to the top, back to the start of the part being read, and the order of the topics (empty until one is chosen). */
 function phoneBar(report) {
   const sort = report.topics.length
-    ? `<label><span>Sort</span><select data-sort-select>${topicOrders(report)
+    ? `<label><span>Sort</span><select data-sort-select><option value="" selected disabled hidden></option>${topicOrders(report)
         .map(([key, name]) => `<option value="${key}">${name}</option>`)
         .join("")}</select></label>`
     : "";
@@ -227,7 +251,7 @@ export function overviewPage(report, links) {
   const has = { differ: !!differ };
   return (
     `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}${drawingChooser(report)}` +
-    `${statements(report, links)}${table(report, links)}` +
+    `${table(report, links)}` +
     `<div class="col"><section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>${phoneBar(report)}`
   );
 }

@@ -65,7 +65,8 @@ export const FOLD = "The comments on this topic";
 export const statementKind = (tag) => `<${tag} class="kind"><i class="sw round s-agree"></i>Collective statement</${tag}>`;
 export const methodLink = (report, links) => `<a class="by" href="${links.how}">${esc(method(report))}</a>`;
 
-const long = (t) => t.statement.sentences.reduce((n, s) => n + s.clauses.reduce((m, c) => m + c.text.length, 0), 0) > 620;
+const chars = (t) => t.statement.sentences.reduce((n, s) => n + s.clauses.reduce((m, c) => m + c.text.length, 0), 0);
+const long = (t) => chars(t) > 620;
 
 /* One statement, whole: what it is about, what it says with the votes under every
    clause, and, closed at first, the comments it comes out of with their legend. Its
@@ -84,15 +85,28 @@ export function card(report, links, t, { alone = false, order = 0 } = {}) {
   );
 }
 
-/* Cards in two columns that fill on their own; one with a long statement across both. */
+/* Cards in two columns that fill on their own, a wall: each card in turn goes to the
+   column that is shorter so far (by the length of its statement, and what every card
+   has besides), the left one when they are even; one with a long statement across
+   both. On a phone the columns are one, in the order given. */
+const BESIDES = 300;
 export function cards(report, links, topics) {
   const runs = [];
   topics.forEach((t, order) => {
     const html = card(report, links, t, { order });
     if (long(t)) runs.push(html);
-    else if (Array.isArray(runs[runs.length - 1])) runs[runs.length - 1].push(html);
-    else runs.push([html]);
+    else if (Array.isArray(runs[runs.length - 1])) runs[runs.length - 1].push([html, t]);
+    else runs.push([[html, t]]);
   });
-  const column = (run, side) => `<div>${run.filter((_, i) => i % 2 === side).join("")}</div>`;
-  return runs.map((run) => (Array.isArray(run) ? `<div class="cols">${column(run, 0)}${column(run, 1)}</div>` : run)).join("");
+  const wall = (run) => {
+    const sides = [[], []];
+    const heights = [0, 0];
+    run.forEach(([html, t]) => {
+      const side = heights[1] < heights[0] ? 1 : 0;
+      sides[side].push(html);
+      heights[side] += BESIDES + chars(t);
+    });
+    return sides.map((side) => `<div>${side.join("")}</div>`).join("");
+  };
+  return runs.map((run) => (Array.isArray(run) ? `<div class="cols">${wall(run)}</div>` : run)).join("");
 }

@@ -1652,7 +1652,8 @@ code {
 .how {
   max-width: 800px;
 }
-.how .top {
+.how .top,
+.wall .top {
   padding-top: 26px;
 }
 .steps2 {

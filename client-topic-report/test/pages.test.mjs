@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import { callout, ownMark } from "../src/groups.js";
 import { howPage } from "../src/how.js";
 import { bars, commentRows, evidence, meta, voteMark } from "../src/marks.js";
-import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "../src/overview.js";
+import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, firstOrder, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { dotKinds, dotsLegend, FOLD, SIZES } from "../src/parts.js";
 import { hasScatter, scatter } from "../src/charts.js";
 import { statementPage } from "../src/statement.js";
+import { statementsPage } from "../src/statements.js";
+import { fromAddress } from "../src/load.js";
+import { PROMPT_FILES, promptLinks } from "../src/how.js";
 import { esc, pct, spelled } from "../src/words.js";
 import { absent, allPages, fixture, links, ownWords, repeated, textOf, withGroups } from "./fixtures.mjs";
 
@@ -22,16 +25,20 @@ for (const [name, doc] of documents) {
     const text = textOf(allPages(readDocument(ownWords(doc))).replace(/How the two groups differ(ed)?/g, ""));
     absent(text, /\bnull\b|\bboth\b|the two groups/i);
     absent(text, /\b1 (comments|votes|people|seconds)\b/);
-    absent(html, /\b(?:src|href)="(?!\/report_polis2_beta\/2fixture|#)/, "every link is to this page");
+    absent(html, /\b(?:src|href)="(?!\/report_polis2_beta\/2fixture|\/collective_statements_polis2_beta\/2fixture"|https:\/\/github\.com\/compdemocracy\/polis\/blob\/|#)/, "every link is to this page, but those to the files that wrote its texts");
     for (const tag of ["div", "section", "p", "ul", "ol", "li", "span", "button", "figure", "article", "details"]) {
       assert.equal(html.split(new RegExp(`<${tag}[ >]`)).length, html.split(`</${tag}>`).length, `every ${tag} is closed`);
     }
   });
 }
 
-test("the contents stand first, then how the groups differ, the statements, every topic with the plot of them in it, and how it was generated", () => {
-  const html = overviewPage(readDocument(fixture("three-groups.report")), links);
-  const at = ['id="contents"', 'id="differ"', 'id="statements"', 'id="table"', "data-scatter", 'id="made"'].map((s) => html.indexOf(s));
+test("the contents stand first, then how the groups differ, every topic with the plot of them in it, and how it was generated; the statements are inside their topics, not a part of their own", () => {
+  const report = readDocument(fixture("three-groups.report"));
+  const html = overviewPage(report, links);
+  assert.ok(report.statements.length > 0);
+  absent(html, /id="statements"|id="reject"|class="unit|id="s-/);
+  for (const t of report.statements) assert.ok(topicBody(report, links, t).includes('<section class="statement">'), t.id);
+  const at = ['id="contents"', 'id="differ"', 'id="table"', "data-scatter", 'id="made"'].map((s) => html.indexOf(s));
   assert.ok(at.every((v) => v > 0), String(at));
   assert.deepEqual(at.slice().sort((a, b) => a - b), at);
 });
@@ -63,7 +70,7 @@ test("every topic in the table is open from the start, its collective statement 
   for (const name of NAMES) {
     const report = readDocument(fixture(name));
     const page = overviewPage(report, links);
-    report.topics.forEach((t, i) => {
+    firstOrdered(report).forEach((t, i) => {
       const shown = i < TOPICS_AT_A_TIME;
       const at = page.indexOf(`id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">`);
       assert.ok(at > 0, t.id);
@@ -99,7 +106,8 @@ test("the contents: bold, at the top, each entry going to a part that is on the 
     assert.match(nav, new RegExp(`Every topic <small>${report.topics.length}</small>`), name);
     const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
     for (const t of report.topics) assert.equal(nav.includes(`<a href="#t-${t.id}">`), small, `${name}: topic ${t.id} listed only in a small report`);
-    for (const s of report.statements) assert.equal(nav.includes(`<a href="#s-${s.id}">`), small, `${name}: statement ${s.id} listed only in a small report`);
+    absent(nav, /href="#s-|href="#statements"/, `${name}: no entry goes to a part of statements`);
+    if (report.statements.length) assert.match(nav, new RegExp(`<a href="#t-${firstOrdered(report).find((t) => t.statement).id}">Collective statements <small>${report.statements.length}</small>`), name);
   }
 });
 
@@ -204,12 +212,13 @@ test("a statement's own page: each part with its comment, what is not used, how 
 
 test("statements that rest on a comment all groups disagree with have their own heading, beside others", () => {
   const doc = fixture("three-groups.report");
-  const alone = overviewPage(readDocument(doc), links);
+  const alone = statementsPage(readDocument(doc), links);
   assert.doesNotMatch(alone, /id="reject"/, "the only statement is under the first heading");
   const two = structuredClone(doc);
   const first = two.topics.find((t) => t.id === "0_1");
   first.statement = { ...two.topics.find((t) => t.statement).statement, topic: "0_1", sentences: [{ clauses: [{ text: "We want the water tested.", citations: [2] }] }], offered: [2, 4, 5] };
-  const html = overviewPage(readDocument(two), links);
+  const html = statementsPage(readDocument(two), links);
+  absent(overviewPage(readDocument(two), links), /id="reject"/);
   assert.ok(html.indexOf('id="s-0_1"') < html.indexOf('id="reject"') && html.indexOf('id="reject"') < html.indexOf('id="s-1_1"'));
   assert.match(html, /This conversation has one\./);
 });
@@ -268,7 +277,7 @@ test("the top of the page: no order to choose; the group voting mini graphic cho
   const differEnds = html.indexOf("</section>", html.indexOf('id="differ"'));
   assert.ok(differEnds > html.indexOf("The comments most representative of the groups"));
   assert.equal(html.slice(differEnds, chooser), "</section>", "just after how the groups differ");
-  assert.ok(chooser < html.indexOf('id="statements"'));
+  assert.ok(chooser < html.indexOf('id="table"'));
 });
 
 test("one arrangement of the page: no topic by topic", () => {
@@ -471,7 +480,7 @@ test("a statement card, on the report and on its own page: the line, the chart a
   let cards = 0;
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
-    const pages = [overviewPage(report, links), ...report.statements.map((t) => statementPage(report, links, t))];
+    const pages = [...(report.statements.length ? [statementsPage(report, links)] : []), ...report.statements.map((t) => statementPage(report, links, t))];
     for (const html of pages) {
       for (const [, card] of html.matchAll(/<div class="card">([\s\S]*?)<footer>/g)) {
         cards++;
@@ -488,12 +497,12 @@ test("a statement card, on the report and on its own page: the line, the chart a
   assert.ok(cards > 2, String(cards));
 });
 
-test("a statement card's footer: on the report only how it was made; on the statement's own page, the whole footer", () => {
+test("a statement card's footer: on the page of the statements only how it was made; on the statement's own page, the whole footer", () => {
   let checked = 0;
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
     const footers = (html) => [...html.matchAll(/<footer>([\s\S]*?)<\/footer>/g)].map((m) => m[1]);
-    for (const f of footers(overviewPage(report, links))) {
+    for (const f of report.statements.length ? footers(statementsPage(report, links)) : []) {
       checked++;
       assert.match(f, /^<p class="cv end"><a class="by" href="[^"]+">[^<]+<\/a><\/p>$/, name);
       absent(f, /run on|polis\.example|people,/, name);
@@ -607,14 +616,15 @@ test("the contents: How was this generated? alone opens in a new tab, with a dra
   }
 });
 
-test("the contents list the topics in the order of the table's first order: most important first where the report has importance", () => {
+test("the contents list the topics in the order the table stands in at first", () => {
   let checked = 0;
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
     if (report.topics.length > CONTENTS_LISTS_TOPICS_UP_TO) continue;
     const html = overviewPage(report, links);
     const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
-    const [, first, order] = topicOrders(report)[0];
+    const [, first] = topicOrders(report)[0];
+    const order = firstOrder(report);
     if (report.byImportance) assert.equal(first, "Most important", name);
     const listed = (prefix) => [...nav.matchAll(new RegExp(`<a href="#${prefix}([^"]+)">`, "g"))].map((m) => m[1]);
     const sorted = (topics) => topics.slice().sort(order).map((t) => t.id);
@@ -622,7 +632,9 @@ test("the contents list the topics in the order of the table's first order: most
     if (narr >= 0) assert.deepEqual([...nav.slice(narr, nav.indexOf("</ul>", narr)).matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.narratives), `${name}: narrative reports`);
     const every = nav.slice(nav.indexOf('<a href="#table">'));
     assert.deepEqual([...every.matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.topics), `${name}: every topic`);
-    assert.deepEqual(listed("s-"), sorted(report.statements), `${name}: collective statements`);
+    const st = nav.indexOf("Collective statements");
+    if (st >= 0) assert.deepEqual([...nav.slice(st, nav.indexOf("</ul>", st)).matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.statements), `${name}: collective statements`);
+    assert.deepEqual(listed("s-"), [], name);
     checked += report.byImportance ? 1 : 0;
   }
   assert.ok(checked >= 1, String(checked));
@@ -695,4 +707,93 @@ test("the plot of 500 topics has every topic, each going to its row", (t) => {
     assert.equal(svg.split("<circle data-go=").length - 1, 500);
     for (const x of report.topics) assert.ok(svg.includes(`<circle data-go="${x.id}"`), x.id);
   }
+});
+
+test("the page of the collective statements: its own address, every statement as a card, the report linked; the report keeps each statement inside its topic", () => {
+  assert.deepEqual(fromAddress("/collective_statements_polis2_beta/2fixture"), { reportId: "2fixture", view: "statements", topic: null });
+  assert.deepEqual(fromAddress("/collective_statements_polis2_beta/r2fixture/"), { reportId: "r2fixture", view: "statements", topic: null });
+  assert.equal(links.statements, "/collective_statements_polis2_beta/2fixture");
+  let checked = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    if (!report.statements.length) continue;
+    const html = statementsPage(report, links);
+    assert.ok(html.includes(`<nav class="crumb"><a href="${links.report}">The report</a></nav>`), name);
+    assert.ok(html.includes("<h1>Collective statements</h1>"), name);
+    for (const t of report.statements) assert.ok(html.includes(`id="s-${t.id}"`) && html.includes(`<a href="${links.statement(t.id)}">`), `${name}: ${t.id}`);
+    assert.equal(html.split('<article class="unit').length - 1, report.statements.length, name);
+    // Its crumb on a statement's own page and on how it was generated goes to this page.
+    assert.ok(statementPage(report, links, report.statements[0]).includes(`<a href="${links.statements}">All collective statements</a>`), name);
+    assert.ok(howPage(report, links).includes(`<a href="${links.statements}">All collective statements</a>`), name);
+    checked++;
+  }
+  assert.ok(checked >= 1);
+});
+
+test("the topics stand at first with a collective statement first, then by share of votes said important, then by division; no order is pressed", () => {
+  let checked = 0;
+  for (const [name, doc] of [...documents, ["three groups, statements added", (() => {
+    const two = fixture("three-groups.report");
+    const s = two.topics.find((t) => t.statement).statement;
+    for (const t of two.topics) if (!t.statement) t.statement = { ...s, topic: t.id };
+    return two;
+  })()]]) {
+    const report = readDocument(doc);
+    const topics = firstOrdered(report);
+    const important = (t) => (t.importance === null ? -1 : t.importance);
+    const divided = (t) => t.divided / t.comments.length;
+    for (let i = 1; i < topics.length; i++) {
+      const [a, b] = [topics[i - 1], topics[i]];
+      const key = (t) => [Number(!!t.statement), report.byImportance ? important(t) : 0, report.groups.length > 1 ? divided(t) : 0, -t.place];
+      const [ka, kb] = [key(a), key(b)];
+      const at = ka.findIndex((v, j) => v !== kb[j]);
+      assert.ok(at >= 0 && ka[at] > kb[at], `${name}: ${a.id} before ${b.id}`);
+    }
+    const html = overviewPage(report, links);
+    if (report.topics.length) {
+      absent(html, /data-sort="[a-z]+" aria-pressed="true"/, `${name}: no order pressed`);
+      assert.match(html, /<select data-sort-select><option value="" selected disabled hidden><\/option>/, name);
+      const rows = [...html.matchAll(/<section class="sr[^"]*"(?: hidden)? id="t-([^"]+)"/g)].map((m) => m[1]);
+      assert.deepEqual(rows, topics.map((t) => t.id), `${name}: the rows in that order`);
+    }
+    if (report.statements.length && report.statements.length < report.topics.length) assert.ok(topics[0].statement, name);
+    checked++;
+  }
+  assert.ok(checked >= 4);
+});
+
+test("how it was generated: each step a model wrote links to the file that wrote it, by the path alone, when its instructions are known", () => {
+  const [sha, file] = Object.entries(PROMPT_FILES)[0];
+  assert.match(file.commit, /^[0-9a-f]{40}$/);
+  const made = (s) => ({ made: { instructions: { version: "v", sha256: s } } });
+  const link = promptLinks([made(sha), made(sha)]);
+  assert.equal(link, `<a href="https://github.com/compdemocracy/polis/blob/${file.commit}/${file.path}#${file.lines}">${file.path}</a>`);
+  assert.equal(promptLinks([made(sha), made("0".repeat(64))]), "", "a step with a text not traced links nothing");
+  assert.equal(promptLinks([]), "");
+  // A report whose texts carry those instructions: the three steps the model wrote each have the link.
+  const doc = fixture("three-groups.report");
+  const known = JSON.parse(JSON.stringify(doc).replace(/"sha256":"[0-9a-f]{64}"(?=\})/g, `"sha256":"${sha}"`));
+  const report = readDocument(known);
+  const how = howPage(report, links);
+  const linked = how.split(`>${file.path}</a>`).length - 1;
+  assert.equal(linked, [report.difference, report.narratives.length, report.statements.length].filter(Boolean).length, how.slice(0, 200));
+  absent(howPage(readDocument(doc), links), /github\.com/, "made-up instructions are linked to nothing");
+});
+
+test("the wall of statements: each card goes to the column shorter so far, the left when even; in order on a phone", () => {
+  const doc = fixture("three-groups.report");
+  const s = doc.topics.find((t) => t.statement).statement;
+  const words = (n) => [{ clauses: [{ text: "w".repeat(n), citations: s.sentences[0].clauses[0].citations }] }];
+  const ids = doc.topics.slice(0, 3).map((t) => t.id);
+  doc.topics.slice(0, 3).forEach((t, i) => (t.statement = { ...s, topic: t.id, sentences: words([500, 50, 50][i]) }));
+  const report = readDocument(doc);
+  const html = statementsPage(report, links);
+  const cols = html.slice(html.indexOf('<div class="cols">'));
+  const right = cols.indexOf("</div></article></div><div>") ;
+  assert.ok(right > 0);
+  const inLeft = (id) => cols.indexOf(`id="s-${id}"`) < right;
+  const order = report.statements.map((t) => t.id);
+  assert.deepEqual(order.map(inLeft), [true, false, false], order.join(","));
+  report.statements.forEach((t, i) => assert.ok(html.includes(`id="s-${t.id}" style="order:${i}"`), t.id));
+  assert.ok(ids.length === 3);
 });
