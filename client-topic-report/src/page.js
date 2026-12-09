@@ -3,10 +3,10 @@
    chosen on it. */
 import { locator, scatter, swarm } from "./charts.js";
 import { lane } from "./groups.js";
-import { evidence, picture, pictureButton } from "./marks.js";
+import { bars, evidence, picture, pictureButton } from "./marks.js";
 import { howPage } from "./how.js";
 import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
-import { commentOrders, everyComment, overviewPage, topicBody, topicByTopic, topicOrders } from "./overview.js";
+import { commentOrders, everyComment, overviewPage, topicBody, topicOrders } from "./overview.js";
 import { citations, readDocument } from "./report.js";
 import { statementPage } from "./statement.js";
 import { num, plural } from "./words.js";
@@ -65,14 +65,18 @@ function watch(inside) {
 /* ---- one comment at a time, opened beside what was chosen ---- */
 function closeComment() {
   all(".ev[data-open]").forEach((x) => x.remove());
+  all("[data-picture][data-open]").forEach((s) => {
+    delete s.dataset.open;
+    s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing);
+  });
   all('[data-comment][aria-expanded="true"]').forEach((b) => b.setAttribute("aria-expanded", "false"));
   all(".pt2.on").forEach((d) => d.classList.remove("on"));
 }
-function box(id, fromRow = false) {
+function box(id) {
   const el = document.createElement("div");
   el.className = "ev";
   el.dataset.open = id;
-  el.innerHTML = evidence(report, report.byId.get(id), fromRow);
+  el.innerHTML = evidence(report, report.byId.get(id));
   return el;
 }
 /* What was chosen stays where it is on the screen. */
@@ -87,11 +91,19 @@ function openFromButton(b) {
   keepStill(b, () => {
     closeComment();
     if (open) return;
-    const el = box(Number(b.dataset.comment), b.matches(".lb"));
-    const item = b.closest(".every li, .lr");
+    const id = Number(b.dataset.comment);
+    const pic = b.querySelector("[data-picture]");
+    b.setAttribute("aria-expanded", "true");
+    // A row of the comments most representative of the groups: its bars in place of its mini graphic.
+    if (pic) {
+      pic.dataset.open = id;
+      pic.innerHTML = bars(report, report.byId.get(id), "span");
+      return;
+    }
+    const el = box(id);
+    const item = b.closest(".every li");
     if (item) item.append(el);
     else b.closest("p").after(el);
-    b.setAttribute("aria-expanded", "true");
   });
 }
 function openFromDot(d) {
@@ -145,14 +157,12 @@ function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expan
     fillPlaces(body);
   }
 }
-const orderInAddress = () => (new URLSearchParams(location.search).get("order") === "topic" && report.statements.length ? "topic" : "first");
 
 /* Goes to what the address's # names: a topic, opened, or a section. */
 function goToHash(behavior) {
   const id = location.hash.slice(1);
   const el = /^[a-z]+(-[0-9]+_[0-9]+)?$/.test(id) ? document.getElementById(id) : null;
   if (!el || !root.contains(el)) return;
-  if (el.closest('[data-view="first"]')) showView("first");
   el.scrollIntoView({ behavior });
   if (!el.matches(".sr")) {
     el.setAttribute("tabindex", "-1"); // the keyboard goes on from here
@@ -196,18 +206,7 @@ function fillComments(details, order) {
 function redraw(inside = document) {
   if (drawing === "rows" && inside !== document) return;
   all(".ev-b", inside).forEach((b) => (b.innerHTML = picture(report, report.byId.get(Number(b.dataset.comment)), drawing)));
-  all("[data-picture]", inside).forEach((s) => (s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing)));
-}
-function showView(view) {
-  const second = document.querySelector('[data-view="topic"]');
-  if (!second) return;
-  if (view === "topic" && !second.firstChild) {
-    second.innerHTML = topicByTopic(report);
-    redraw(second);
-  }
-  all("[data-view]").forEach((v) => (v.hidden = v.dataset.view !== view));
-  if (view === "topic") watch(second);
-  press(all("[data-order]"), document.querySelector(`[data-order="${view}"]`)); // none when there is no statement
+  all("[data-picture]:not([data-open])", inside).forEach((s) => (s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing)));
 }
 
 /* Share: the address of the statement's own page, through the phone's own share or onto the clipboard. */
@@ -244,17 +243,6 @@ const ACTIONS = [
   ["[data-sort]", sort],
   ["[data-comments]", (el) => fillComments(el.closest(".every"), el.dataset.comments)],
   [
-    "[data-order]",
-    (el) => {
-      showView(el.dataset.order);
-      const url = new URL(location.href);
-      url.hash = "";
-      if (el.dataset.order === "topic") url.searchParams.set("order", "topic");
-      else url.searchParams.delete("order");
-      history.replaceState(null, "", url);
-    },
-  ],
-  [
     "[data-colours]",
     (el) => {
       document.documentElement.toggleAttribute("data-cvd", el.dataset.colours === "cvd");
@@ -287,10 +275,7 @@ function listen() {
       }
     }
   });
-  window.addEventListener("popstate", () => {
-    showView(orderInAddress());
-    goToHash("instant");
-  });
+  window.addEventListener("popstate", () => goToHash("instant"));
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeComment();
   });
@@ -330,10 +315,7 @@ function draw() {
   root.innerHTML = html + '<a class="totop" href="#top" hidden>↑ Back to top</a>';
   listen();
   watch(root);
-  if (address.view === "report") {
-    showView(orderInAddress());
-    goToHash("instant");
-  }
+  if (address.view === "report") goToHash("instant");
   root.dataset.state = "report";
 }
 

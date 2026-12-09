@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { howPage } from "../src/how.js";
-import { evidence } from "../src/marks.js";
-import { everyComment, overviewPage, topicBody, topicByTopic } from "../src/overview.js";
+import { bars, evidence } from "../src/marks.js";
+import { everyComment, overviewPage, topicBody } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { statementPage } from "../src/statement.js";
 import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
@@ -107,20 +107,37 @@ test("how many comments all groups agree on is not said, nor that the statements
   }
 });
 
-test("the top of the page: no order to choose, and the drawing chooser is the group voting mini graphic", () => {
+test("the top of the page: no order to choose; the group voting mini graphic chooser stands after how the groups differ", () => {
   const html = overviewPage(readDocument(fixture("three-groups.report")), links);
   absent(html, /data-order|class="order"|Order of the page/);
   absent(textOf(html), /Statements first|Topic by topic|Votes after a sentence/);
   assert.match(html, /<p class="label">Group voting mini graphic<\/p><div class="seg mgs">/);
   assert.match(html, /data-colours="cvd"/, "the colours stay");
   assert.equal(html.split("data-drawing=").length - 1, 3, "rows, lanes and pile stay");
+  const header = html.slice(html.indexOf('<header class="top"'), html.indexOf("</header>"));
+  assert.match(header, /data-colours="cvd"/, "the colours stay at the top");
+  absent(header, /data-drawing|mini graphic/, "the chooser has left the top");
+  const chooser = html.indexOf('<div class="mgc"');
+  const differEnds = html.indexOf("</section>", html.indexOf('id="differ"'));
+  assert.ok(differEnds > html.indexOf("The comments most representative of the groups"));
+  assert.ok(chooser > differEnds && chooser < html.indexOf('id="statements"'), "just after how the groups differ");
 });
 
-test("how the groups differ: no group order, a black line, no 'clearly' in the legend, the mini graphic in each row", () => {
+test("one arrangement of the page: no topic by topic", () => {
+  for (const name of NAMES) {
+    const html = overviewPage(readDocument(fixture(name)), links);
+    absent(html, /data-view|class="tps"|class="tp"|Topics, most (important|consensus) first/);
+  }
+});
+
+test("how the groups differ: no group order, no legend, one kind of line, the mini graphic in each row, split over the middle", () => {
   const report = readDocument(fixture("three-groups.report"));
   const html = overviewPage(report, links);
   const differ = html.slice(html.indexOf('id="differ"'), html.indexOf("</section>", html.indexOf('id="differ"')));
-  absent(textOf(differ), /above Group|clearly on opposite sides|not clearly/);
+  absent(textOf(differ), /above Group|clearly on opposite sides|not clearly|where each group stands|too few votes to say|said important: of/);
+  absent(differ, /class="lg ll"|class="lk/);
+  assert.match(differ, /<span class="ax3"><i>← disagree<\/i><i class="mid">split<\/i><i>agree →<\/i><\/span>/);
+  assert.equal(differ.split('<span class="lane" data-lane=').length - 1, differ.split('class="lane').length - 1, "every barbell line is the same");
   assert.match(textOf(differ), /% agree.*% disagree/);
   const rows = [...differ.matchAll(/<li class="lr big">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
   assert.ok(rows.length > 0);
@@ -133,13 +150,15 @@ test("how the groups differ: no group order, a black line, no 'clearly' in the l
   assert.match(differ, /<span class="im">said important<\/span>/, "the column head is unchanged");
 });
 
-test("a row of the comments most representative of the groups opens without its status or importance; elsewhere they stay", () => {
+test("a row of the comments most representative of the groups opens to its bars alone; elsewhere an opened comment keeps its text, status and number", () => {
   const report = readDocument(fixture("three-groups.report"));
   for (const c of report.comments) {
-    const row = textOf(evidence(report, c, true));
-    absent(row, /consensus to include|too few votes|important to/);
-    assert.match(row, new RegExp(`comment ${c.id}`));
-    assert.match(textOf(evidence(report, c)), /consensus to include|too few votes/);
+    const row = textOf(bars(report, c, "span"));
+    absent(row, /consensus to include|too few votes|important to|comment \d/);
+    assert.ok(!row.includes(c.text), "no repeated comment text");
+    const opened = textOf(evidence(report, c));
+    assert.match(opened, /consensus to include|too few votes/);
+    assert.match(opened, new RegExp(`comment ${c.id}`));
   }
 });
 
@@ -213,10 +232,3 @@ test("people's and a model's words are text, never markup", () => {
   assert.doesNotMatch(html, /="[^"]*"alert/);
 });
 
-test("topic by topic has every topic, with its statement and narrative report where it has them", () => {
-  const report = readDocument(fixture("three-groups.report"));
-  const html = topicByTopic(report);
-  assert.equal(html.split('<article class="tp"').length - 1, 4);
-  assert.equal(html.split('<section class="st">').length - 1, 1);
-  assert.equal(html.split('<details class="rep">').length - 1, 1);
-});

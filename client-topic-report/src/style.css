@@ -179,15 +179,6 @@ main {
 .h-l {
   fill: var(--disagree);
 }
-.mg .agr.few {
-  fill: color-mix(in srgb, var(--agree) 45%, #fff);
-}
-.mg .dis.few {
-  fill: color-mix(in srgb, var(--disagree) 32%, #fff);
-}
-.mg .ink.few {
-  fill: #a0a5ae;
-}
 .mg .guide {
   stroke: var(--rule);
   stroke-width: 1;
@@ -199,7 +190,7 @@ main {
 .mg .band {
   fill: #d5d8dd;
 }
-.mg .ink:not(.few) {
+.mg .ink {
   fill: var(--ink);
 }
 .ev-b {
@@ -710,9 +701,11 @@ main {
 .opts .label {
   margin-bottom: 5px;
 }
-.opts .mgs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+.mgc {
+  margin-top: 28px;
+}
+.mgc .label {
+  margin-bottom: 5px;
 }
 .opts .seg button {
   background: var(--ground);
@@ -982,15 +975,6 @@ main {
   .opts .label {
     font-size: 13px;
   }
-  .opts .mgs {
-    display: flex;
-  }
-  .opts .mgs button {
-    padding: 10px 7px;
-  }
-  .opts .mgs button span {
-    display: none;
-  }
   .opts [data-colours] {
     min-height: 38px;
   }
@@ -1053,8 +1037,7 @@ main {
   gap: 14px;
   align-content: start;
 }
-#statements,
-.tps {
+#statements {
   margin-top: 56px;
 }
 .units {
@@ -1082,8 +1065,7 @@ main {
   border-radius: 3px;
   padding: 26px 30px 20px;
 }
-.card .kind,
-.st .kind {
+.card .kind {
   font-size: 15px !important;
   margin: 0 !important;
 }
@@ -1185,69 +1167,6 @@ main {
   stroke-width: 1.8;
   pointer-events: none;
 }
-.tp {
-  display: grid;
-  grid-template-columns: 270px minmax(0, 1fr);
-  gap: 0 56px;
-  border-top: 1px solid var(--ink);
-  padding: 18px 0 44px;
-  scroll-margin-top: 16px;
-}
-.tp h3 {
-  font-size: 24px;
-  line-height: 1.18;
-  letter-spacing: -0.015em;
-  margin: 2px 0 10px;
-}
-.tp .label {
-  margin: 0;
-}
-.ishare {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 12px 0 2px;
-}
-.ishare em {
-  font-style: normal;
-  font-size: 15px;
-  color: var(--imp);
-}
-.tp .label.imp {
-  color: var(--imp);
-}
-.st {
-  border: 1.5px solid var(--ink);
-  border-radius: 3px;
-  padding: 18px 24px 20px;
-  margin: 18px 0 0;
-}
-.st .kind {
-  margin-bottom: 8px !important;
-}
-.rep,
-.tp .every {
-  border-top: 1px solid var(--rule);
-  margin-top: 18px;
-}
-.rep + .every {
-  margin-top: 0;
-}
-.tp .every {
-  border-bottom: 1px solid var(--rule);
-}
-.rep > summary {
-  padding: 11px 0;
-  font-size: 16px;
-  cursor: pointer;
-}
-.rep > div {
-  padding: 6px 0 22px;
-  max-width: 720px;
-}
-.rep .prose h5 {
-  margin-top: 24px;
-}
 @media (max-width: 1000px) {
   .vals .hd {
     grid-template-columns: 1fr;
@@ -1273,11 +1192,6 @@ main {
   .big .from {
     padding-top: 24px;
   }
-  .tp {
-    grid-template-columns: 1fr;
-    gap: 14px;
-    padding-bottom: 32px;
-  }
   .ibar {
     max-width: 320px;
   }
@@ -1295,9 +1209,6 @@ main {
   }
   .words p {
     font-size: 18px;
-  }
-  .st {
-    padding: 16px 16px 18px;
   }
 }
 
@@ -1395,8 +1306,7 @@ main {
 .plate .lg {
   font-size: 14px;
 }
-.card .vt,
-.st .vt {
+.card .vt {
   margin-top: 14px;
 }
 .units {
@@ -1415,8 +1325,7 @@ main {
   margin-top: 20px;
   padding-top: 0;
 }
-.card .f,
-.tp .f {
+.card .f {
   font-weight: 400;
   font-size: 15px;
 }
@@ -1865,6 +1774,15 @@ p + .tw {
 .ax3 i {
   font-style: normal;
 }
+.ax3 {
+  position: relative;
+}
+.ax3 .mid {
+  position: absolute;
+  bottom: 0;
+  left: calc(50% + 4.5px);
+  transform: translateX(-50%);
+}
 .im {
   color: var(--imp);
   font-size: 13px;
@@ -1938,16 +1856,6 @@ p + .tw {
   height: 2px;
   background: var(--ink);
 }
-.lane.op .ln {
-  top: 7.5px;
-  height: 5px;
-  background: var(--ink);
-}
-.lane.few .ln {
-  background: none;
-  border-top: 2px dotted #59606b;
-  height: 0;
-}
 .ab {
   position: absolute;
   margin-left: -9px;
@@ -1963,55 +1871,12 @@ p + .tw {
   border: 1.4px solid var(--ink);
   color: var(--ink);
 }
-.lane.op .ab {
-  background: var(--ink);
-  color: #fff;
-}
-.lane.few .ab {
-  border: 1.4px dotted #59606b;
-  color: var(--ink2);
-}
-.ll .ab {
-  margin-left: 0;
-  position: static;
-  display: inline-block;
-  margin-right: 3px;
-  flex: none;
-}
-.ll .ab + .ab {
-  margin-right: 7px;
-}
-.lk {
-  position: relative;
-  width: 26px;
-  height: 10px;
-  margin-right: 7px;
-  flex: none;
-}
-.lk .ln {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 4px;
-  height: 2px;
-  background: #9aa1ac;
-}
-.lk.few .ln {
-  background: none;
-  border-top: 2px dotted #59606b;
-  height: 0;
-}
-.ll {
-  margin-top: 10px;
-}
-.lg li.imp {
-  color: var(--imp);
-}
 .plate .ladder {
   margin-top: 14px;
 }
-.lr .ev {
-  margin: 4px 0 12px;
+.pic .bars {
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  margin-top: 0;
 }
 .plate .ev {
   background: #fff;
@@ -2065,6 +1930,13 @@ p + .tw {
     letter-spacing: -0.02em;
     margin: 0;
   }
+  .ax3 {
+    padding-top: 17px;
+  }
+  .ax3 .mid {
+    left: 50%;
+    bottom: 17px;
+  }
 }
 /* nobody could say important: the ladder and the table without that column */
 .ladder.noimp .lh,
@@ -2106,7 +1978,6 @@ p + .tw {
 .card,
 .card > *,
 .cols > *,
-.tp > *,
 .bars > * {
   min-width: 0;
 }

@@ -6,7 +6,7 @@ import { hasScatter } from "./charts.js";
 import { DRAWINGS, commentRows, dotMark, evidence, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
 import { finding } from "./report.js";
-import { cards, methodLink, rejectedWords, sentence, statementKind, swarmBox, votesLegend, words } from "./parts.js";
+import { cards, methodLink, rejectedWords, sentence, statementKind, swarmBox, votesLegend } from "./parts.js";
 import { esc, list, num, pct, plural, spelled } from "./words.js";
 
 const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
@@ -14,13 +14,18 @@ const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
 /* The comment important to the most people; where nobody could say, the one most people voted on. */
 const example = (report) => report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
 
-function header(report) {
+/* The choice of drawing for every group voting mini graphic on the page; it stands after how the groups differ. */
+function drawingChooser(report) {
+  if (!report.groups.length) return "";
   const c = example(report);
   const drawings = DRAWINGS.map(([key, name]) => `<button type="button" data-drawing="${key}" ${pressed(key === "rows")} aria-label="${name}">${c ? picture(report, c, key) : ""}<span>${name}</span></button>`).join("");
+  return `<div class="mgc" role="group" aria-label="Group voting mini graphic"><p class="label">Group voting mini graphic</p><div class="seg mgs">${drawings}</div></div>`;
+}
+
+function header(report) {
   const options =
-    '<div class="opts" role="group" aria-label="Colours and drawing"><div><p class="label">Colours</p><div class="seg">' +
+    '<div class="opts" role="group" aria-label="Colours"><div><p class="label">Colours</p><div class="seg">' +
     `<button type="button" data-colours="standard" ${pressed(true)}>Standard</button><button type="button" data-colours="cvd" ${pressed(false)}>Colour-blind</button></div></div>` +
-    (report.groups.length ? `<div><p class="label">Group voting mini graphic</p><div class="seg mgs">${drawings}</div></div>` : "") +
     "</div>";
   const fact = (value, words, cls = "") => `<li><b${cls}>${value}</b><span>${words}</span></li>`;
   const counted = (n, word) => fact(num(n), word + (n === 1 ? "" : "s"));
@@ -166,18 +171,6 @@ function table(report) {
   return `<section class="table${without}" id="table"><div class="bar2"><h2>Topics</h2><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}${report.groups.length ? stripLegend(report) : ""}<div class="trs">${report.topics.map((t) => row(report, t)).join("")}</div>${key}</section>`;
 }
 
-/* ---- topic by topic: how the groups divide and come together, then the statement, then the report ---- */
-export function topicByTopic(report) {
-  const one = (t) =>
-    `<article class="tp" id="u-${t.id}"><header><p class="label">${t.place}</p><h3>${esc(t.name)}</h3><p class="label">${plural(t.comments.length, "comment")}, ${plural(t.votes, "vote")}</p>` +
-    (report.byImportance && t.importance !== null ? `<p class="ishare">${shareBar(report, t)}<em>${pct(t.importance)}</em></p><p class="label imp">of votes said important</p>` : "") +
-    `</header><div><p class="f">${finding(report, t)}.</p>${swarmBox(report, t)}` +
-    (t.statement ? `<section class="st">${statementKind("p")}${words(report, t.statement.sentences)}${votesLegend()}</section>` : "") +
-    (t.narrative ? `<details class="rep"><summary>Narrative report</summary><div>${lead(report, t)}${prose(report, t)}</div></details>` : "") +
-    `${every(t, "")}</div></article>`;
-  return `<section class="tps"><h2>Topics, ${report.byImportance ? "most important" : "most consensus"} first</h2>${report.topics.map(one).join("")}</section>`;
-}
-
 /* ---- how to read it ---- */
 function reading(report) {
   const c = example(report);
@@ -225,8 +218,8 @@ function statements(report, links) {
 
 export function overviewPage(report, links) {
   return (
-    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${groupsSection(report)}` +
-    `<div data-view="first">${statements(report, links)}${plot(report)}${table(report)}</div><div data-view="topic" hidden></div>` +
+    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${groupsSection(report)}${drawingChooser(report)}` +
+    `${statements(report, links)}${plot(report)}${table(report)}` +
     `<div class="col">${reading(report)}${apart(report)}<section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>`
   );
 }

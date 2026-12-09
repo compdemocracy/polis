@@ -7,9 +7,6 @@ import { status } from "./report.js";
 import { votesLegend, words } from "./parts.js";
 import { capital, esc, num, spelled } from "./words.js";
 
-const apart = (c) => (c.stand === "opposed" ? "op" : c.stand === "few" ? "few" : "near");
-const NEAR = { few: "too few votes to say" };
-
 /* Where each group's letter stands on a lane W wide: at its share of agree, and
    beside one another where they would lie on one another, never past an end. */
 const LETTER = 18;
@@ -40,18 +37,13 @@ function rung(report, c) {
   const each = c.g.map((v, i) => [esc(report.groups[i].label), v]);
   const said = `${esc(c.text)} ${each.map(([l, v]) => `Group ${l}: ${v[0]} agree, ${v[1]} disagree, ${v[2]} pass.`).join(" ")} ${report.byImportance ? `${c.important} of ${c.voters} voters said important. ` : ""}${capital(status(report, c))}. Show the votes.`;
   const important = report.byImportance ? `<span class="im"><b>${num(c.important)}</b> of ${num(c.voters)}</span>` : "";
-  return `<li class="lr big"><button type="button" class="lb" data-comment="${c.id}" aria-expanded="false" aria-label="${said}"><span class="tx">${esc(c.text)}</span><span class="pic" data-picture="${c.id}">${picture(report, c, "rows")}</span><span class="lane ${apart(c)}" data-lane="${c.id}"></span>${important}</button></li>`;
+  return `<li class="lr big"><button type="button" class="lb" data-comment="${c.id}" aria-expanded="false" aria-label="${said}"><span class="tx">${esc(c.text)}</span><span class="pic" data-picture="${c.id}">${picture(report, c, "rows")}</span><span class="lane" data-lane="${c.id}"></span>${important}</button></li>`;
 }
 
 function ladder(report, comments) {
   const important = report.byImportance ? '<span class="im">said important</span>' : "";
-  const head = `<div class="lh" aria-hidden="true"><span></span><span class="ax3"><i>← disagree</i><i>agree →</i></span>${important}</div>`;
-  const dash = (k) => (comments.some((c) => apart(c) === k) ? `<li><span class="lk ${k}"><i class="ln"></i></span>${NEAR[k]}</li>` : "");
-  const letters = report.groups.map((g) => `<b class="ab">${esc(g.label)}</b>`).join("");
-  return (
-    `<div class="ladder${report.byImportance ? "" : " noimp"}">${head}<ol>${comments.map((c) => rung(report, c)).join("")}</ol></div>` +
-    `<ul class="lg ll"><li>${letters}where each group stands: its agrees, as a share of its agrees and disagrees</li>${dash("few")}${report.byImportance ? '<li class="imp">said important: of the people who voted on it</li>' : ""}</ul>`
-  );
+  const head = `<div class="lh" aria-hidden="true"><span></span><span class="ax3"><i>← disagree</i><i class="mid">split</i><i>agree →</i></span>${important}</div>`;
+  return `<div class="ladder${report.byImportance ? "" : " noimp"}">${head}<ol>${comments.map((c) => rung(report, c)).join("")}</ol></div>`;
 }
 
 const SPACE = String.fromCharCode(160); // one that does not break, so "Group A" stays on one line

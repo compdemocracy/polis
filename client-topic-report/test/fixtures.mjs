@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { howPage } from "../src/how.js";
 import { addresses } from "../src/load.js";
-import { everyComment, overviewPage, topicBody, topicByTopic } from "../src/overview.js";
+import { everyComment, overviewPage, topicBody } from "../src/overview.js";
 import { pictureButton } from "../src/marks.js";
 import { statementPage } from "../src/statement.js";
 
@@ -17,7 +17,6 @@ export const links = { ...addresses("2fixture"), host: "polis.example" };
 export const allPages = (report) =>
   [
     overviewPage(report, links),
-    topicByTopic(report),
     ...report.topics.map((t) => topicBody(report, links, t)),
     ...report.topics.map((t) => everyComment(report, t, "agreed", (c) => pictureButton(report, c))),
     ...report.statements.map((t) => statementPage(report, links, t)),
