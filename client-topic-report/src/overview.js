@@ -1,9 +1,10 @@
 /* /report_polis2_beta/<report id>: a table of contents, how the groups differ,
    and the topics, with the plot of them by importance and consensus, every one
-   open, each with its collective statement inside it. A topic with no narrative
-   report and no statement has its numbers, and in the table, where those would
-   be, the words that it can be generated with an Anthropic key. The collective
-   statements as cards, all together, are a page of their own (statements.js). */
+   open, each with its collective statement inside it. Beside a topic's row, not
+   part of what opens and closes it, a button for each text it can have generated
+   with the tokens it would take (tokens.js); against the heading, the buttons for
+   all of them. The collective statements as cards, all together, are a page of
+   their own (statements.js). */
 import { freshnessNotice } from "./freshness.js";
 import { hasScatter } from "./charts.js";
 import { DRAWINGS, commentRows, picture } from "./marks.js";
@@ -120,17 +121,26 @@ const shareBar = (report, t) => {
 /* The topics part shows this many topics at first, in the order chosen, and this many more at each "Next". */
 export const TOPICS_AT_A_TIME = 10;
 
+/* A button that generates a text, with the tokens it would read and write. Pressing it does nothing yet. */
+const tokens = (e) => `<span class="tk"><span>${num(e.in)} tokens in</span><span>${num(e.out)} tokens out</span></span>`;
+const generate = (kind, words, e) => `<button type="button" class="gen" data-generate="${kind}">${words}${tokens(e)}</button>`;
+/* Beside the row: the texts the topic has and, for each it has not, its button where it can be generated. */
+function texts(t) {
+  const narrative = t.narrative ? "<b>Narrative report</b>" : t.gen.narrative ? generate("narrative", "Generate narrative report", t.gen.narrative) : "";
+  const statement = t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : t.gen.statement ? generate("statement", "Generate collective statement", t.gen.statement) : "";
+  return `<div class="c-l">${narrative}${statement}</div>`;
+}
+
 /* Every row is open from the start; a reader can close it. A row not shown yet is
    hidden, and its body is drawn when it is shown. */
 function row(report, links, t, shown = true) {
   const important = !report.byImportance ? "" : `<span class="c-i"><b class="ml">Important</b>${shareBar(report, t)}<em>${t.importance === null ? "" : pct(t.importance)}</em></span>`;
   const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b><span class="swarm mini" data-swarm="${t.id}" data-mini></span><em>${t.consensus.toFixed(2)}</em></span>`;
-  const texts = t.narrative || t.statement ? (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "") : "<span>Generate this with your Anthropic key</span>";
   return (
     `<section class="sr${t.narrative ? " full" : ""} open"${shown ? "" : " hidden"} id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">` +
     `<span class="nm">${esc(t.name)}${t.inside ? `<small>in ${esc(t.inside.name)}</small>` : ""}</span>` +
     `<span class="c-n">${plural(t.comments.length, "comment")}<small>${plural(t.votes, "vote")}</small><small>average ${num(Math.round(t.votes / t.comments.length))} per comment</small></span>` +
-    `${important}${consensus}<span class="c-l">${texts}</span></button></h3><div class="sr-b">${shown ? topicBody(report, links, t) : ""}</div></section>`
+    `${important}${consensus}</button></h3>${texts(t)}<div class="sr-b">${shown ? topicBody(report, links, t) : ""}</div></section>`
   );
 }
 
@@ -188,7 +198,12 @@ function table(report, links) {
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
   const legend = tableLegend(report);
   const more = report.topics.length > TOPICS_AT_A_TIME ? `<div class="seg topics-next"><button type="button" data-more>Next ${TOPICS_AT_A_TIME}</button></div>` : "";
-  return `<section class="table${without}" id="table"><h2>Topics</h2>${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${firstOrdered(report).map((t, i) => row(report, links, t, i < TOPICS_AT_A_TIME)).join("")}</div>${more}</section>`;
+  const all = [
+    report.generate.narrative && generate("narratives", "Generate all narrative reports", report.generate.narrative),
+    report.generate.statement && generate("statements", "Generate all collective statements", report.generate.statement),
+  ].filter(Boolean);
+  const heading = `<div class="tt"><h2>Topics</h2>${all.length ? `<div class="gen-all">${all.join("")}</div>` : ""}</div>`;
+  return `<section class="table${without}" id="table">${heading}${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${firstOrdered(report).map((t, i) => row(report, links, t, i < TOPICS_AT_A_TIME)).join("")}</div>${more}</section>`;
 }
 
 /* The statements as cards, most important topic first; then those that rest on a

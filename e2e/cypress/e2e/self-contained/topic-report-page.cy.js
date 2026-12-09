@@ -179,8 +179,18 @@ describe('Topic report page', () => {
     // Every topic's has the full height of its row, few comments or many, and no line along its bottom.
     cy.get('.sr-h .swarm.mini svg').should('have.length', 4).each((svg) => expect(svg).to.have.attr('height', '63'))
     cy.get('.sr-h .swarm.mini svg .ax').should('not.exist')
-    // A topic with no narrative report and no collective statement says, in words alone, that it can be generated.
-    cy.get('#t-0_1 .sr-h .c-l').should('have.text', 'Generate this with your Anthropic key').find('a, button, input').should('not.exist')
+    // Beside a topic's row, not part of its button, a solid button for each text it can have generated, with the tokens it would read and write.
+    cy.get('#t-0_1 > .c-l > .gen').then((b) => expect([...b].map((x) => x.firstChild.textContent)).to.deep.equal(['Generate narrative report', 'Generate collective statement']))
+    cy.get('#t-0_1 > .c-l > .gen .tk').each((tk) => expect(tk.text()).to.match(/^[0-9,]+ tokens in[0-9,]+ tokens out$/))
+    cy.get('#t-0_1 > .c-l > .gen').first().should('have.css', 'background-color', 'rgb(21, 24, 29)').and('have.css', 'color', 'rgb(255, 255, 255)')
+    cy.get('.sr-h .gen, .sr-h .c-l').should('not.exist')
+    cy.get('#t-0_0 > .c-l > .gen').should('have.length', 1).and('contain.text', 'Generate narrative report')
+    cy.get('#t-1_1 > .c-l').should('contain.text', 'Narrative report').and('contain.text', 'Collective statement').find('button').should('not.exist')
+    cy.get('.gen').should('have.length', 6)
+    // Pressing one does not open or close the topic.
+    cy.get('#t-0_1 > .c-l > .gen').first().click()
+    cy.get('#t-0_1 .sr-h').should('have.attr', 'aria-expanded', 'true')
+    cy.get('#t-0_1 .sr-b').should('be.visible')
     // No number before a topic: its name leads the row, larger, and no line goes around a topic.
     cy.get('.trs .rk').should('not.exist')
     cy.get('#t-1_1 .sr-h > :first-child').should('have.class', 'nm').and('have.css', 'font-size', '22px')
@@ -192,8 +202,10 @@ describe('Topic report page', () => {
     cy.get('#table > .key, #table > .lg').should('not.exist')
     cy.get('#table > .bar2 + .th').should('exist')
     // The plot of the topics stands right under "Topics", before its legend and orders; its key has three circles of different sizes and no words on size or on the dotted lines.
-    cy.get('#table > h2 + figure.plate.fig.wide [data-scatter]').should('exist')
-    cy.get('#table > h2').should('have.text', 'Topics')
+    cy.get('#table > .tt + figure.plate.fig.wide [data-scatter]').should('exist')
+    cy.get('#table > .tt > h2').should('have.text', 'Topics')
+    // Against it, a button for every narrative report and one for every collective statement, with their totals.
+    cy.get('#table > .tt > .gen-all > .gen').then((b) => expect([...b].map((x) => x.firstChild.textContent)).to.deep.equal(['Generate all narrative reports', 'Generate all collective statements']))
     cy.get('#table > figure.wide > figcaption').should('have.text', 'Topics by importance and group-informed consensus')
     cy.get('#table > figure.wide .key svg.pm circle.sz').should('have.length', 3)
     cy.get('#table > figure.wide .key').should('not.contain.text', 'A larger circle').and('not.contain.text', 'dotted lines')
@@ -314,6 +326,10 @@ describe('Topic report page', () => {
     cy.get('.trs .rk').should('not.exist')
     cy.get('.trs .sr .sr-h > :first-child').first().should('have.class', 'nm').and('have.css', 'font-size', '20px')
     cy.get('#table .bar2 .tl .lg.ls').should('contain.text', 'share of votes that said important')
+    // Against "Topics" the buttons for every text, and beside the first topic its two; all of them inside the page.
+    cy.get('#table > .tt > .gen-all > .gen').should('have.length', 2).each((b) => expect(b.find('.tk').text()).to.match(/^[0-9,]+ tokens in[0-9,]+ tokens out$/))
+    cy.get('.trs .sr').first().find('> .c-l > .gen').should('have.length', 2)
+    cy.get('.gen').each((b) => expect(b[0].getBoundingClientRect().right).to.be.at.most(390))
     cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     // Once the contents have scrolled away, a bar is locked to the top: Top, Section and Sort.
     cy.get('.pbar').should('not.be.visible')

@@ -148,7 +148,8 @@ test("the phone bar: back to the top, back to the part being read, and the table
 test("a topic with no text has its numbers alone", () => {
   const report = readDocument(ownWords(fixture("biodiversity.report")));
   const html = allPages(report);
-  const text = textOf(html);
+  // But for the buttons that generate them, with their tokens.
+  const text = textOf(html.replace(/<button type="button" class="gen"[^>]*>[\s\S]*?<\/button>/g, ""));
   assert.equal(report.statements.length + report.narratives.length, 0);
   absent(text, /narrative report|collective statement|model|Most important/i);
   absent(html, /data-share|data-order|data-scatter/);
@@ -387,24 +388,53 @@ test("the topics table: each topic's name leads its row, with no number; the leg
   assert.ok(withImportance > 0);
 });
 
-test("the topics table: a topic with no narrative report and no collective statement says, in words alone, that it can be generated", () => {
-  let without = 0;
-  for (const name of NAMES) {
-    const report = readDocument(fixture(name));
+test("the topics table: beside each row, not inside the button that opens and closes it, the texts the topic has and a solid button for each it can have generated, with its tokens", () => {
+  const counts = { narrative: 0, statement: 0, label: 0 };
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
     const page = overviewPage(report, links);
+    absent(textOf(overviewPage(readDocument(ownWords(doc)), links)), /Anthropic|\bcost/i, name);
     for (const t of report.topics) {
       const at = page.indexOf(`id="t-${t.id}"`);
-      const cell = page.slice(page.indexOf('<span class="c-l">', at), page.indexOf("</button>", at));
-      if (t.narrative || t.statement) {
-        absent(cell, /Anthropic/);
-        assert.match(cell, /Narrative report|Collective statement/);
-      } else {
-        assert.equal(cell, '<span class="c-l"><span>Generate this with your Anthropic key</span></span>', "plain words: no link, no button, no key box");
-        without++;
-      }
+      const toggle = page.slice(page.indexOf('<button type="button" class="sr-h"', at), page.indexOf("</button></h3>", at));
+      absent(toggle, /class="c-l"|class="gen"|Generate/, `${name} ${t.id}: nothing of it in the row's button`);
+      const start = page.indexOf("</button></h3>", at) + "</button></h3>".length;
+      const cell = page.slice(start, page.indexOf('<div class="sr-b">', at));
+      const button = (kind, words, e) => `<button type="button" class="gen" data-generate="${kind}">${words}<span class="tk"><span>${e.in.toLocaleString("en-US")} tokens in</span><span>${e.out.toLocaleString("en-US")} tokens out</span></span></button>`;
+      const narrative = t.narrative ? "<b>Narrative report</b>" : button("narrative", "Generate narrative report", t.gen.narrative);
+      const statement = t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : t.included.length >= report.rule.statement_least ? button("statement", "Generate collective statement", t.gen.statement) : "";
+      assert.equal(cell, `<div class="c-l">${narrative}${statement}</div>`, `${name} ${t.id}`);
+      if (!t.narrative) counts.narrative++;
+      if (!t.statement && t.gen.statement) counts.statement++;
+      if (t.narrative || t.statement) counts.label++;
     }
   }
-  assert.ok(without > 0);
+  assert.ok(counts.narrative > 0 && counts.statement > 0 && counts.label > 0);
+});
+
+test("against the Topics heading: a button to generate every narrative report, and one for every collective statement, each where at least one topic would get one, with the totals of their tokens; no other solid button on any page", () => {
+  let both = 0;
+  let one = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const page = overviewPage(report, links);
+    const table = page.slice(page.indexOf('id="table"'));
+    const all = (kind, words, e) => (e ? `<button type="button" class="gen" data-generate="${kind}">${words}<span class="tk"><span>${e.in.toLocaleString("en-US")} tokens in</span><span>${e.out.toLocaleString("en-US")} tokens out</span></span></button>` : "");
+    const buttons = all("narratives", "Generate all narrative reports", report.generate.narrative) + all("statements", "Generate all collective statements", report.generate.statement);
+    assert.ok(table.startsWith(`id="table"><div class="tt"><h2>Topics</h2>${buttons ? `<div class="gen-all">${buttons}</div>` : ""}</div>`), name);
+    const sum = (kind) => report.topics.reduce((a, t) => a + (t.gen[kind] ? t.gen[kind].in : 0), 0);
+    if (report.generate.narrative) assert.equal(report.generate.narrative.in, sum("narrative"), name);
+    if (report.generate.statement) assert.equal(report.generate.statement.in, sum("statement"), name);
+    assert.equal(!!report.generate.narrative, report.topics.some((t) => !t.narrative), name);
+    assert.equal(!!report.generate.statement, report.topics.some((t) => t.gen.statement), name);
+    if (report.generate.narrative && report.generate.statement) both++;
+    else if (report.generate.narrative || report.generate.statement) one++;
+    // The solid buttons are these and those of the topics, and nothing else on any page.
+    const gens = allPages(report).split('class="gen"').length - 1;
+    const rows = report.topics.reduce((a, t) => a + (t.gen.narrative ? 1 : 0) + (t.gen.statement ? 1 : 0), 0);
+    assert.equal(gens, rows + buttons.split('class="gen"').length - 1, name);
+  }
+  assert.ok(both > 0 && one > 0);
 });
 
 test("the statement's own page calls its sources citations; the how page says collective statements", () => {
@@ -593,7 +623,7 @@ test("the plot of the topics stands right under the Topics heading, before its l
     assert.equal(page.split("data-scatter").length, 2, `${name}: one plot`);
     const table = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
     const fig = table.indexOf('<figure class="plate fig wide">');
-    assert.ok(table.startsWith('id="table"><h2>Topics</h2><figure class="plate fig wide"><figcaption>Topics by importance and group-informed consensus</figcaption>'), `${name}: right after the heading, with its title`);
+    assert.ok(table.replace(/^id="table"><div class="tt"><h2>Topics<\/h2>(<div class="gen-all">.*?<\/button><\/div>)?<\/div>/, 'id="table"><h2>Topics</h2>').startsWith('id="table"><h2>Topics</h2><figure class="plate fig wide"><figcaption>Topics by importance and group-informed consensus</figcaption>'), `${name}: right after the heading, with its title`);
     absent(page, /Importance and group-informed consensus, by topic/, name);
     const bar = table.indexOf('<div class="bar2">');
     assert.ok(table.indexOf("</figure>", fig) < bar, `${name}: before the legend and the orders`);

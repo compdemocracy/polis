@@ -521,9 +521,17 @@ main {
 .stats .wide {
   margin-top: 56px;
 }
-.table > h2 {
-  font-size: 32px;
+/* The heading of the topics part, and against it the buttons that generate every text. */
+.table > .tt {
   margin-top: 64px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+}
+.table > .tt > h2 {
+  font-size: 32px;
 }
 .bar2 {
   display: flex;
@@ -993,7 +1001,7 @@ main {
   .bar2 {
     display: block;
   }
-  .table > h2 {
+  .table > .tt > h2 {
     font-size: 28px;
   }
   .totop {
@@ -2196,5 +2204,107 @@ h1:focus {
   }
   #report [id] {
     scroll-margin-top: 64px;
+  }
+}
+
+/* ---- the buttons that generate a text, with its tokens: the page's only solid buttons ---- */
+/* A topic: its row, which opens and closes it; beside it (under it on a narrow
+   screen) the texts it has and the buttons for those it can have generated, not
+   part of the row's button; then the topic opened. */
+.sr {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 186px;
+  align-items: center;
+}
+.sr[hidden] {
+  display: none;
+}
+.sr > .sr-b {
+  grid-column: 1 / -1;
+}
+.sr > .c-l {
+  padding: 9px 12px 9px 16px;
+}
+.sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px 136px 298px;
+}
+.table.noimp .sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px 298px;
+}
+.table.nogroups .sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px 136px;
+}
+.table.noimp.nogroups .sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px;
+}
+/* The line under an opened topic's row runs under all of it. */
+.sr.open .sr-h {
+  border-bottom: 0;
+}
+.sr.open > .sr-b {
+  border-top: 1px solid var(--rule);
+}
+.gen {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 3px;
+  background: var(--ink);
+  color: var(--ground);
+  text-align: left;
+  padding: 7px 10px 8px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.gen .tk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  margin-top: 3px;
+  font-size: 13px;
+  font-weight: 400;
+  color: inherit;
+}
+.gen .tk span {
+  display: inline;
+  font-weight: 400;
+  color: inherit;
+}
+.gen-all {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gen-all .gen {
+  width: auto;
+}
+@media (min-width: 1001px) {
+  .sr-h {
+    padding-right: 0;
+  }
+  .c-l > * + .gen {
+    margin-top: 8px;
+  }
+}
+@media (max-width: 1000px) {
+  .sr {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sr > .c-l {
+    padding: 0 12px 14px;
+    margin-top: -6px;
+  }
+  .c-l:has(.gen) {
+    row-gap: 8px;
+  }
+  .c-l .gen {
+    width: auto;
+  }
+}
+@media (max-width: 720px) {
+  .sr > .c-l {
+    padding-left: 10px;
+    padding-right: 10px;
   }
 }
