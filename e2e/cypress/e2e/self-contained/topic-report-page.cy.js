@@ -1,6 +1,6 @@
 // The topic report page, /report_polis2_beta/<report id> and the addresses under
-// it, in a real browser with every non-local host blocked. The topic report
-// route is answered with the report document's own fixtures, written by its
+// it, and /collective_statements_polis2_beta/<report id>, in a real browser with
+// every non-local host blocked. The topic report route is answered with the report document's own fixtures, written by its
 // contract (queue-rs/polis-contracts/tests/fixtures/topic-report): a made-up
 // conversation with three groups and every kind of text, and a public one
 // (biodiversity) with numbers only. Without that answer the route is switched
@@ -89,7 +89,8 @@ describe('Topic report page', () => {
     drawn()
     cy.get('body').should('have.css', 'background-color', 'rgb(255, 255, 255)')
     // A bold table of contents first, then how the groups differ; what sets the groups apart and how to read it are gone.
-    cy.get('header.top + #contents').should('exist')
+    // Under the header only the line on how fresh the numbers are, then the contents.
+    cy.get('header.top + p.freshness + #contents').should('exist')
     cy.get('#contents > ol > li > a').first().should('have.text', 'Overview')
     // The heading says how many groups there are, spelled, and so does its contents entry.
     // Then how it was generated, how the groups differed, every topic, and what remains.
@@ -251,7 +252,8 @@ describe('Topic report page', () => {
     cy.get('.ev[data-open]').should('not.exist')
     // Under the statement, its line, chart and legend are closed at first; one control opens them.
     cy.get('#s-1_1 .from > details.fold').should('not.have.attr', 'open')
-    cy.get('#s-1_1 .fold .f, #s-1_1 .fold .swarm, #s-1_1 .fold .lg').should('not.be.visible')
+    // Cypress counts what is inside a closed details element as visible: the closed one is only as tall as its control.
+    cy.get('#s-1_1 .from > details.fold').should(([d]) => expect(d.getBoundingClientRect().height).to.be.closeTo(d.querySelector('summary').getBoundingClientRect().height, 1))
     cy.get('#s-1_1 .fold > summary').should('have.length', 1).and('have.text', 'The comments on this topic').click()
     cy.get('#s-1_1 .fold').should('have.attr', 'open')
     cy.get('#s-1_1 .fold .swarm svg circle.pt2').should('have.length', 5)
@@ -281,7 +283,8 @@ describe('Topic report page', () => {
     cy.get('h1').should('have.text', 'The river and its banks')
     cy.get('.trace .tr').should('have.length', 3)
     // The same card as on the report: under the statement, closed at first.
-    cy.get('.one .card .from > details.fold').should('not.have.attr', 'open').find('> summary').should('have.text', 'The comments on this topic')
+    cy.get('.one .card .from > details.fold').should('not.have.attr', 'open')
+    cy.get('.one .card .from > details.fold > summary').should('have.text', 'The comments on this topic')
     // Its own page is shared, so its card keeps its whole footer.
     cy.get('.one .card footer p').should('have.length', 3)
     cy.get('.one .card footer').should('contain.text', 'run on').and('contain.text', 'people,').find('a.by').should('have.length', 1)
@@ -313,9 +316,11 @@ describe('Topic report page', () => {
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
     cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
     // Every comment in an open topic is closed at first, under its one control.
-    cy.get('.sr-b details.every').should('have.length', 10).and('not.have.attr', 'open')
+    // Two of the first ten topics have too few comments for a chart, and so no list of every comment.
+    cy.get('.sr-b details.every').should('have.length', 8).and('not.have.attr', 'open')
     cy.get('.sr-b details.every').first().find('> summary').should('contain.text', 'Every comment in this topic').click()
-    cy.get('.sr-b details.every').first().should('have.attr', 'open').find('ol li').should('have.length.greaterThan', 0)
+    cy.get('.sr-b details.every').first().should('have.attr', 'open')
+    cy.get('.sr-b details.every').first().find('ol li').should('have.length.greaterThan', 0)
     // Ten topics are shown at first; "Next 10" under them shows the rest, and then is gone.
     cy.get('.trs .sr:visible').should('have.length', 10)
     cy.get('#table > .trs + .topics-next button').should('have.length', 1).and('have.text', 'Next 10').click()
@@ -325,13 +330,16 @@ describe('Topic report page', () => {
     // No number before a topic; its name leads, and the boxes stay inside the page.
     cy.get('.trs .rk').should('not.exist')
     cy.get('.trs .sr .sr-h > :first-child').first().should('have.class', 'nm').and('have.css', 'font-size', '20px')
-    cy.get('#table .bar2 .tl .lg.ls').should('contain.text', 'share of votes that said important')
+    // Nobody could say important in this conversation: the legend has the mini charts' marks and no importance bar.
+    cy.get('#table .bar2 .tl .lg.ls').should('contain.text', 'inclusion threshold').and('not.contain.text', 'share of votes that said important')
     // Against "Topics" the buttons for every text, and beside the first topic its two; all of them inside the page.
     cy.get('#table > .tt > .gen-all > .gen').should('have.length', 2).each((b) => expect(b.find('.tk').text()).to.match(/^[0-9,]+ tokens in[0-9,]+ tokens out$/))
     cy.get('.trs .sr').first().find('> .c-l > .gen').should('have.length', 2)
     cy.get('.gen').each((b) => expect(b[0].getBoundingClientRect().right).to.be.at.most(390))
     cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     // Once the contents have scrolled away, a bar is locked to the top: Top, Section and Sort.
+    // The clicks above scrolled down to "Next 10"; at the top of the page there is no bar.
+    cy.scrollTo('top')
     cy.get('.pbar').should('not.be.visible')
     cy.get('#table').scrollIntoView()
     cy.get('.pbar').should('be.visible').and('have.css', 'position', 'fixed')
@@ -408,11 +416,12 @@ describe('Topic report page', () => {
     cy.readFile(`${FIXTURES}/three-groups.report.json`).then((doc) => {
       const d = repeated(doc, 16)
       // The topics with a narrative report last, beyond the first ten: in the document's order, and, with no
-      // collective statement and no share said important, in the order the page puts them in at first.
+      // collective statement and the least share said important, in the order the page puts them in at first.
+      // Their share stays a number, so that the plot draws them.
       d.topics.sort((a, b) => Boolean(a.narrative) - Boolean(b.narrative))
       d.topics.filter((t) => t.narrative).forEach((t) => {
         t.statement = null
-        t.importance = null
+        t.importance = 0
       })
       answerWith({ statusCode: 200, body: d })
     })
