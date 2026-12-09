@@ -509,23 +509,35 @@ database and:
 - takes up a named run of its env that has not ended, and watches it, so at
   most one named run is in flight, whatever the scheduler's own state file
   holds;
-- passes over a conversation whose newest finished keyword run under
-  `participant_visible/1` is already named by the same namer for the same
-  comments (the same selection and comment-set digests) with the model's
-  names or by a run admitted today, or already has a named run of its own
-  that is not a keyword fallback admitted on an earlier UTC day;
+- skips the newest finished keyword run under `participant_visible/1` if the
+  same namer already named those comments (matching selection and comment-set
+  digests), or an earlier ask still holds that source or those comments;
 - admits a named run only when today's spend plus this run's bound, once for
   each of the queue's three attempts, is at most the daily limit.
 
-A named run that ended on keyword names (its manifest records the topic
-model as `keywords`: the request was refused, timed out or its answer was
-rejected) does not count as named. Its conversation is asked again on a later
-UTC day, under a key of its own, counted against that day's limit; never
-again on the day that run was admitted, by any keyword run of the same
-comments. Nothing else bounds the asking: a conversation whose naming keeps
-falling back is asked once on each later UTC day while its comments are
-unchanged, each ask counted against that day's limit. A named run that failed
-or was cancelled is not asked again for the same keyword run.
+The scheduler checks the finalized output manifest to see which names were
+stored. Model names are kept. If the manifest is missing, the scheduler
+counts the run as named and does not ask again. For a manifest that records
+`models.topic` as `keywords`, the scheduler reads the same attempt's structured
+`delphi_step/1` record for `topic_names_call`.
+
+- A completed call with outcome `too_large` holds the same comments for the
+  same namer across UTC days. The hierarchy or prompt exceeds the namer's
+  fixed size limit. Adding a comment that changes the source digests, or
+  changing the namer word (for example, its prompt version), allows a first
+  ask for the new combination. For the same comments, raising `MAX_TOPICS`
+  or `MAX_COUNTED_INPUT`, or changing the pipeline to produce a smaller
+  hierarchy, leaves the hold in place unless the namer word changes.
+- Every other keyword fallback becomes eligible on the next UTC day, with a
+  new request key and the usual daily budget check. This includes a namer
+  timeout (`namer_failed`), a provider quota error (`http_400`), a rejected
+  reply, a price or per-run cap that can change, and a missing or unreadable
+  call outcome. A newer keyword run with the same digests also waits until
+  the next UTC day. If the fallback persists, the scheduler can ask once per
+  UTC day, and each ask stores a whole result set.
+
+A named run that failed or was cancelled is not asked again for the same
+keyword run.
 
 Today's spend is read from the run records at every decision, never from
 the box: every attempt of a named run of the env started since the start of
