@@ -153,32 +153,82 @@ fn a_document_that_cannot_seed_is_refused_never_guessed() {
 }
 
 #[test]
-fn a_grouping_that_lost_a_group_seeds_the_k_its_ids_show() {
-    // The engine dropped group 1 of a k = 3 grouping: ids [0, 2].
+fn non_contiguous_lineage_group_ids_seed_the_distinct_group_count() {
+    // Group lineage ids climb as max(id) + 1 whenever a group vanishes and a
+    // replacement splits out, so ids [1, 2], [0, 2], and [5, 6] each have two
+    // distinct groups (k = 2), never max(id) + 1.
+    for ids in [[1_i64, 2], [0, 2], [5, 6]] {
+        let mut doc = document();
+        doc["group-clusters"][0]["id"] = json!(ids[0]);
+        doc["group-clusters"][1]["id"] = json!(ids[1]);
+        let seed = seed_from_document(&doc).unwrap();
+        assert_eq!(seed.kmeans.chosen_k, Some(2), "ids={ids:?}");
+        let s = &seed.kmeans.state;
+        assert_eq!(
+            s.group_clusterings.keys().copied().collect::<Vec<_>>(),
+            vec![2],
+            "ids={ids:?}"
+        );
+        assert_eq!(
+            s.group_clusterings[&2]
+                .iter()
+                .map(|g| g.id)
+                .collect::<Vec<_>>(),
+            ids.to_vec(),
+            "ids={ids:?}"
+        );
+        assert_eq!(seed.kmeans.group_clusters, s.group_clusterings[&2]);
+        assert_eq!(
+            s.smoother,
+            SmootherState {
+                last_k: Some(2),
+                last_k_count: 1,
+                smoothed_k: Some(2)
+            },
+            "ids={ids:?}"
+        );
+    }
+    // Duplicate group ids are still refused by seed_from_document.
+    assert!(
+        refused(|d| {
+            d["group-clusters"][0]["id"] = json!(1);
+            d["group-clusters"][1]["id"] = json!(1);
+        })
+        .contains("ascending")
+    );
+}
+
+#[test]
+fn a_single_high_lineage_group_id_seeds_k_one_and_clamps_on_update() {
+    // A single surviving group with lineage id 5 has 1 distinct group (k = 1),
+    // not 6 (> MAX_GROUP_K = 5); the next kmeans_update clamps smoothly into 2..=5.
     let mut doc = document();
-    doc["group-clusters"][1]["id"] = json!(2);
+    doc["group-clusters"] = json!([
+        {"id": 5, "members": [0], "center": [emit_axis(1.5), emit_axis(0.5)]},
+    ]);
     let seed = seed_from_document(&doc).unwrap();
-    assert_eq!(seed.kmeans.chosen_k, Some(3));
+    assert_eq!(seed.kmeans.chosen_k, Some(1));
     let s = &seed.kmeans.state;
     assert_eq!(
         s.group_clusterings.keys().copied().collect::<Vec<_>>(),
-        vec![3]
+        vec![1]
     );
-    assert_eq!(
-        s.group_clusterings[&3]
-            .iter()
-            .map(|g| g.id)
-            .collect::<Vec<_>>(),
-        vec![0, 2]
-    );
-    assert_eq!(seed.kmeans.group_clusters, s.group_clusterings[&3]);
     assert_eq!(
         s.smoother,
         SmootherState {
-            last_k: Some(3),
+            last_k: Some(1),
             last_k_count: 1,
-            smoothed_k: Some(3)
+            smoothed_k: Some(1),
         }
+    );
+    let (_, next_km_bytes) = next_update(&seed);
+    let next_km = read_kmeans(&next_km_bytes).unwrap();
+    assert!(
+        next_km
+            .chosen_k
+            .is_some_and(|k| (2..=crate::kmeans::MAX_GROUP_K).contains(&k)),
+        "chosen_k={:?}",
+        next_km.chosen_k
     );
 }
 

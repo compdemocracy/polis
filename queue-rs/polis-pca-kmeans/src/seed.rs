@@ -95,10 +95,14 @@
 //! **The chosen k.** The document records no k: it holds the chosen
 //! grouping's groups, and the engine drops a group that ends an update with
 //! no members (`kmeans.rs`, `cluster_step`, as the Python engine does), so
-//! a grouping can hold fewer groups than its k. Group ids start at 0 on a
-//! cold start and are kept by the warm start, so the seed takes k as the
-//! larger of the number of groups and the highest group id plus one: groups
-//! [0, 2] seed k = 3. A dropped highest id cannot be seen. So the chosen k,
+//! a grouping can hold fewer groups than its k. Group ids are lineage ids
+//! that climb as `max(ids) + 1` whenever a vanished or merged group is
+//! replaced (`kmeans.rs`, `clean_start_clusters` and
+//! `safe_recenter_clusters`), so an id does not bound k; the seed takes k as
+//! the count of distinct groups in `group-clusters`. A dropped empty group
+//! cannot be seen from the document. A document written at the update in
+//! which a group emptied therefore seeds a k smaller than the Python
+//! engine's (groups 0 and 2 left from a k of 3 seed k = 2). So the chosen k,
 //! and with it the chosen groups, is not certifiable for
 //! [`crate::smoother::GROUP_K_BUFFER`] (4) updates after a seed; the same
 //! holds after the Python engine restarts (its `from_dict` restores no
@@ -314,13 +318,7 @@ pub fn seed_from_document(doc: &Value) -> Seeded<Seed> {
         smoother: SmootherState::default(),
     };
     if !groups.is_empty() {
-        // A grouping can have lost a group (see the module's notes): an id
-        // past the number of groups shows the larger k.
-        let k = groups
-            .iter()
-            .filter_map(|g| usize::try_from(g.id).ok())
-            .map(|id| id + 1)
-            .fold(groups.len(), usize::max);
+        let k = groups.iter().map(|g| g.id).collect::<BTreeSet<_>>().len();
         kmeans.state.group_clusterings.insert(k, groups.clone());
         kmeans.state.smoother = SmootherState {
             last_k: Some(k),

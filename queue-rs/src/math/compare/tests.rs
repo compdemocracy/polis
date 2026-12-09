@@ -719,3 +719,43 @@ fn a_difference_is_explained_through_the_fields_it_is_computed_from() {
     ];
     assert_eq!(left(&Field::ALL, &all, true), never);
 }
+
+#[test]
+fn document_k_counts_distinct_groups_not_max_id_plus_one() {
+    let group = |id: i64| GroupCluster {
+        id,
+        members: vec![0],
+        center: [0.0, 0.0],
+    };
+    assert_eq!(document_k(&[]), None);
+    assert_eq!(document_k(&[group(0), group(1)]), Some(2));
+    assert_eq!(document_k(&[group(1), group(2)]), Some(2));
+    assert_eq!(document_k(&[group(5)]), Some(1));
+    assert_eq!(document_k(&[group(5), group(6)]), Some(2));
+    assert_eq!(document_k(&[group(1), group(1), group(2)]), Some(2));
+}
+
+#[test]
+fn lineage_group_ids_in_python_document_do_not_cause_a_k_difference() {
+    let base = document();
+    let n = base["group-clusters"].as_array().unwrap().len();
+    assert!(n >= 2);
+    for shift in [1_i64, 5] {
+        let mut d = base.clone();
+        let mut shifted_repness = Map::new();
+        let old_repness = d["repness"].as_object().unwrap().clone();
+        for g in d["group-clusters"].as_array_mut().unwrap() {
+            let old_id = g["id"].as_i64().unwrap();
+            let new_id = old_id + shift;
+            g["id"] = json!(new_id);
+            if let Some(entries) = old_repness.get(&old_id.to_string()) {
+                shifted_repness.insert(new_id.to_string(), entries.clone());
+            }
+        }
+        d["repness"] = Value::Object(shifted_repness);
+        let c = compared(&d);
+        assert_eq!(c.k_rust, Some(n), "shift={shift}");
+        assert_eq!(c.k_python, Some(n), "shift={shift}");
+        assert_eq!(differing(&d), Vec::<&str>::new(), "shift={shift}");
+    }
+}
