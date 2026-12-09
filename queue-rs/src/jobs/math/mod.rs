@@ -322,6 +322,10 @@ pub enum Outcome {
 /// can only be a hint to read what is stored.
 pub type AfterCommit = Box<dyn FnMut(&mut postgres::Client, &JobContext) + Send>;
 
+/// Unlisted jobs parked in one claim pass before yielding to the loop's pace
+/// and shutdown check.
+const UNLISTED_PARK_PASS_LIMIT: usize = 64;
+
 /// A running math worker: its configuration, its two connections (the queue
 /// calls through `Rpc`, the math tables on `db`), its owner id and steps.
 pub struct Worker {
@@ -332,6 +336,7 @@ pub struct Worker {
     owner: Uuid,
     kinds: Vec<MathKind>,
     conversations: Option<Vec<i32>>,
+    more_to_park: bool,
     steps: Steps,
     counters: Counters,
     reaper: Reaper,
@@ -401,6 +406,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         owner: Uuid::new_v4(),
         kinds: cfg.math_kinds.iter().copied().collect(),
         conversations: None,
+        more_to_park: false,
         steps,
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
@@ -465,62 +471,80 @@ impl Worker {
     /// never reissued: its exact token is renewed, and if that fails it is
     /// left for its lease to end.
     pub fn claim(&mut self) -> Result<Option<Lease>> {
+        self.more_to_park = false;
         let kinds: Vec<&str> = self.kinds.iter().map(|k| k.name()).collect();
+        let conversations = self.conversations.clone();
+        let started = Instant::now();
+        let mut parked = 0usize;
         for priority in 0..=2i16 {
-            let attempt = Uuid::new_v4();
-            let args = [
-                json!(self.cfg.env),
-                json!(priority),
-                json!(self.owner.to_string()),
-                json!(attempt.to_string()),
-                json!(self.cfg.lease_seconds),
-                json!(WorkerClass::MathCompute.name()),
-                json!(kinds),
-            ];
-            let claimed = if let Some(conversations) = self.conversations.clone() {
-                self.claim_listed(priority, attempt, &conversations)?
-            } else {
-                self.rpc
-                    .call_typed("pq_claim", &crate::PQ_CLAIM_KINDS, &args)?
-            };
-            let reply = match claimed {
-                Completion::Committed(r) => r,
-                Completion::Unknown(r) => {
-                    if r["outcome"] != "owned" {
-                        continue;
-                    }
-                    let hb = self.rpc.call(
-                        "pq_heartbeat",
-                        &[
-                            json!(self.cfg.env),
-                            r["job_id"].clone(),
-                            json!(self.owner.to_string()),
-                            json!(attempt.to_string()),
-                            r["lease_epoch"].clone(),
-                            json!(self.cfg.lease_seconds),
-                        ],
-                    );
-                    match hb {
-                        Ok(Completion::Committed(h)) if h["outcome"] == "owned" => r,
-                        _ => {
-                            line(&format!(
-                                "uncertain claim of job {} not renewed; its lease will end it",
-                                r["job_id"].as_str().unwrap_or("?")
-                            ));
-                            continue;
+            loop {
+                let attempt = Uuid::new_v4();
+                let claimed = if let Some(conversations) = conversations.as_deref() {
+                    self.claim_listed(priority, attempt, conversations)?
+                } else {
+                    let args = [
+                        json!(self.cfg.env),
+                        json!(priority),
+                        json!(self.owner.to_string()),
+                        json!(attempt.to_string()),
+                        json!(self.cfg.lease_seconds),
+                        json!(WorkerClass::MathCompute.name()),
+                        json!(kinds),
+                    ];
+                    self.rpc
+                        .call_typed("pq_claim", &crate::PQ_CLAIM_KINDS, &args)?
+                };
+                let reply = match claimed {
+                    Completion::Committed(r) => r,
+                    Completion::Unknown(r) => {
+                        if r["outcome"] != "owned" {
+                            break;
+                        }
+                        let hb = self.rpc.call(
+                            "pq_heartbeat",
+                            &[
+                                json!(self.cfg.env),
+                                r["job_id"].clone(),
+                                json!(self.owner.to_string()),
+                                json!(attempt.to_string()),
+                                r["lease_epoch"].clone(),
+                                json!(self.cfg.lease_seconds),
+                            ],
+                        );
+                        match hb {
+                            Ok(Completion::Committed(h)) if h["outcome"] == "owned" => r,
+                            _ => {
+                                line(&format!(
+                                    "uncertain claim of job {} not renewed; its lease will end it",
+                                    r["job_id"].as_str().unwrap_or("?")
+                                ));
+                                break;
+                            }
                         }
                     }
+                };
+                match reply["outcome"].as_str() {
+                    Some("owned") => {
+                        let lease = Lease::of_claim(&reply, self.owner)?;
+                        anyhow::ensure!(
+                            lease.attempt_id == attempt,
+                            "claim reply attempt mismatch"
+                        );
+                        Counters::bump(&self.counters.claimed);
+                        return Ok(Some(lease));
+                    }
+                    Some("none") => break,
+                    Some("parked") => {
+                        parked += 1;
+                        if parked >= UNLISTED_PARK_PASS_LIMIT
+                            || started.elapsed() >= pace::PASS_LIMIT
+                        {
+                            self.more_to_park = true;
+                            return Ok(None);
+                        }
+                    }
+                    other => anyhow::bail!("unexpected claim outcome {other:?}"),
                 }
-            };
-            match reply["outcome"].as_str() {
-                Some("owned") => {
-                    let lease = Lease::of_claim(&reply, self.owner)?;
-                    anyhow::ensure!(lease.attempt_id == attempt, "claim reply attempt mismatch");
-                    Counters::bump(&self.counters.claimed);
-                    return Ok(Some(lease));
-                }
-                Some("none" | "parked") => continue,
-                other => anyhow::bail!("unexpected claim outcome {other:?}"),
             }
         }
         Ok(None)
@@ -1364,6 +1388,7 @@ pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop:
         let mut wait = pace.wait_for(spent);
         match passed {
             Ok(Pass::Ran { .. }) => {}
+            Ok(Pass::Idle) if worker.more_to_park => {}
             Ok(Pass::Idle) => wait = wait.max(cfg.poll),
             Err(e) => errors.push(format!("pass failed: {}", described(&e))),
         }

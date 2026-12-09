@@ -1960,6 +1960,134 @@ fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_res
 }
 
 #[test]
+fn unlisted_backlog_drains_without_poll_starvation_for_listed_work() {
+    // 46 unlisted jobs queued ahead of 3 listed conversations under the
+    // production 30-second poll: without draining past unlisted claims in a
+    // pass, the worker sleeps 30 s per park and forms a standing wave whenever
+    // unlisted > 900 / 30 = 30.
+    let mut db = Db::new();
+    db.conversations(49);
+    let old: Vec<i32> = (4..=49).collect();
+    assert_eq!(
+        admitted(&pass(&db, &settings(&old)), MathKind::Pca).len(),
+        46
+    );
+    let cfg = db.config(&[("POLIS_JOBS_POLL_SECONDS", "30")]);
+    let listed = settings(&[1, 2, 3]);
+    let mut program = Built::with(fixed_steps, Some(listed.clone()));
+    let su = Mutex::new(db_admin(&db));
+    drive(&cfg, &mut program, Duration::from_secs(20), move || {
+        let n: i64 = su
+            .lock()
+            .unwrap()
+            .query_one("SELECT count(*) FROM math_job_results", &[])
+            .unwrap()
+            .get(0);
+        n >= 9
+    });
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid BETWEEN 1 AND 3"),
+        9,
+        "listed conversations starved behind 46 unlisted jobs (parked={})",
+        db.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'")
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid > 3"),
+        0
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM polis_queue_jobs q              JOIN math_job_admissions a USING(env, job_id)              WHERE a.zid BETWEEN 4 AND 49 AND q.state='parked'                AND q.attempt_count=1 AND q.parked_attempt_count=1"
+        ),
+        46
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE state='active'"),
+        55
+    );
+
+    // Re-queue all 46 unlisted jobs with eligible_at in the past (the
+    // steady-state standing wave) ahead of a new update for listed zid 1.
+    db.su
+        .execute(
+            "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp() - interval '1 second'              WHERE env=$1 AND state='parked'",
+            &[&ENV],
+        )
+        .unwrap();
+    db.su
+        .query_one(
+            "SELECT public.pq_reap($1, NULL, 100, 'math_compute')",
+            &[&ENV],
+        )
+        .unwrap();
+    db.tick(1, 2);
+    let mut program = Built::with(fixed_steps, Some(listed));
+    let su = Mutex::new(db_admin(&db));
+    drive(&cfg, &mut program, Duration::from_secs(20), move || {
+        let n: i64 = su
+            .lock()
+            .unwrap()
+            .query_one("SELECT count(*) FROM math_job_results", &[])
+            .unwrap()
+            .get(0);
+        n >= 12
+    });
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid BETWEEN 1 AND 3"),
+        12
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_results WHERE zid > 3"),
+        0
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM polis_queue_jobs q JOIN math_job_admissions a USING(env, job_id) \
+             WHERE a.zid BETWEEN 4 AND 49 AND q.state='parked' \
+               AND q.attempt_count=2 AND q.parked_attempt_count=2"
+        ),
+        46
+    );
+
+    // A backlog larger than one pass's park budget (80 > 64) still drains
+    // across paced batches without sleeping the 30-second idle poll between
+    // them.
+    let mut wide = Db::new();
+    wide.conversations(81);
+    let old_wide: Vec<i32> = (2..=81).collect();
+    assert_eq!(
+        admitted(&pass(&wide, &settings(&old_wide)), MathKind::Pca).len(),
+        80
+    );
+    let cfg = wide.config(&[("POLIS_JOBS_POLL_SECONDS", "30")]);
+    let mut program = Built::with(fixed_steps, Some(settings(&[1])));
+    let su = Mutex::new(db_admin(&wide));
+    drive(&cfg, &mut program, Duration::from_secs(20), move || {
+        let n: i64 = su
+            .lock()
+            .unwrap()
+            .query_one("SELECT count(*) FROM math_job_results", &[])
+            .unwrap()
+            .get(0);
+        n >= 3
+    });
+    assert_eq!(
+        wide.count("SELECT count(*) FROM math_job_results WHERE zid = 1"),
+        3,
+        "listed conversation starved behind 80 unlisted jobs (parked={})",
+        wide.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'")
+    );
+    assert_eq!(
+        wide.count("SELECT count(*) FROM math_job_results WHERE zid > 1"),
+        0
+    );
+    assert_eq!(
+        wide.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'"),
+        80
+    );
+}
+
+#[test]
 fn a_lost_connection_is_not_a_refusal() {
     let mut db = Db::new();
     db.slow_documents();
