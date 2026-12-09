@@ -27,12 +27,12 @@ export function howPage(report, links) {
   }
   const layers = new Set(report.topics.map((t) => t.level)).size;
   step(
-    "A pipeline found the topics",
+    "Topic identification",
     `Each comment’s words became numbers (an embedding), and comments that say similar things were clustered${layers > 1 ? " at several levels of detail, so a topic can sit inside another" : ""}. Two clusters with exactly the same comments are one topic here, which leaves ${plural(report.topicsMade, "topic")}.`,
     `Job id ${code(report.run.job_id)}${report.run.created_at ? `, ${day(Date.parse(report.run.created_at))}` : ""}.${report.run.topic_model && report.run.topic_model !== "none" ? ` The topics were named by ${esc(modelName(report.run.topic_model))}.` : ""}`,
   );
   step(
-    "A program counted",
+    "Topic statistics",
     report.byImportance
       ? "<b>Important:</b> the share of votes on a topic’s comments where the voter also said important. The topics are in that order."
       : `Nobody said a comment was important to them, so the topics are in the order of their ${report.groups.length ? "consensus, for or against" : "votes"}.`,
@@ -43,20 +43,23 @@ export function howPage(report, links) {
   if (report.difference) {
     const { made, offered } = report.difference;
     step(
-      `${esc(modelName(made.model))} generated how the groups differ`,
+      "Narrative generation: group differences",
+      `Model: ${esc(modelName(made.model))}`,
       `One call for all groups together, from ${report.heldBack ? "the comments of two kinds" : plural(offered.length, "comment")}: those the math chose as most representative of each group, and those the groups are furthest apart on. ${at(made.started_at_ms)}, ${seconds(made)}, ${num(made.output_tokens)} tokens generated. Job id ${code(made.job_id)}.`,
     );
   }
   if (report.narratives.length) {
     step(
-      `${models(report.narratives.map((t) => t.narrative))} generated the narrative reports`,
+      "Narrative generation: narrative reports",
+      `Model: ${models(report.narratives.map((t) => t.narrative))}`,
       "One call for each topic, from that topic’s comments.",
       table(["Topic", "Comments", "Time", "Tokens generated"], report.narratives.map((t) => [esc(t.name), num(t.comments.length), `${num(took(t.narrative.made))} s`, num(t.narrative.made.output_tokens)])),
     );
   }
   if (report.statements.length) {
     step(
-      `${models(report.statements.map((t) => t.statement))} generated the collective statements`,
+      "Narrative generation: collective statements",
+      `Model: ${models(report.statements.map((t) => t.statement))}`,
       `One call for each statement, from the comments that could go in. Each statement’s own page says ${report.heldBack ? "more. The counts are of the comments still in this report" : "what was used"}.`,
       table(["Statement", "Enough consensus to include", "Could go in", "In it"], report.statements.map((t) => [`<a href="${links.statement(t.id)}">${esc(t.name)}</a>`, num(t.included.length), num(t.statement.offered.length), num(t.cites.length)])),
     );

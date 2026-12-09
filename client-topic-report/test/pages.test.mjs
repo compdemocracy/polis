@@ -198,9 +198,22 @@ test("the statement's own page calls its sources citations; the how page says co
   assert.match(page, /<h2>Citations<\/h2><ol class="trace">/);
   absent(textOf(page), /Each part and the comment it comes from/);
   const how = textOf(howPage(report, links));
-  assert.match(how, /generated the collective statements/);
+  assert.match(how, /Narrative generation: collective statements/);
   absent(how, /generated the statements/);
-  assert.match(how, /generated the narrative reports/);
+  assert.match(how, /Narrative generation: narrative reports/);
+});
+
+test("the how page's step titles name what ran, never a model; the model is in the step", () => {
+  const report = readDocument(fixture("three-groups.report"));
+  const page = howPage(report, links);
+  const titles = [...page.matchAll(/<h2>(.*?)<\/h2>/g)].map((m) => m[1]);
+  for (const t of ["Topic identification", "Topic statistics", "Narrative generation: group differences", "Narrative generation: narrative reports", "Narrative generation: collective statements"]) assert.ok(titles.includes(t), t);
+  for (const t of titles) absent(t, /Opus|Sonnet|Haiku|claude|generated/i);
+  absent(textOf(page), /A pipeline found the topics|A program counted/);
+  for (const t of titles.filter((t) => t.startsWith("Narrative generation: "))) {
+    const body = page.slice(page.indexOf(`<h2>${t}</h2>`) + t.length + 9);
+    assert.match(body, /^<p>Model: [^<]+<\/p>/, t);
+  }
 });
 
 test("the orders offered are those that mean something", () => {
