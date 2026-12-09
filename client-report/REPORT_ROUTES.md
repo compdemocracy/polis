@@ -54,6 +54,7 @@ This document provides a comprehensive overview of all available report routes i
 - Every sentence carries the votes of the comments it rests on
 - `/report_polis2_beta/{report_id}/statement/{topic}`: one collective statement, the comment behind each part, and how it was generated
 - `/report_polis2_beta/{report_id}/how`: how the report was generated
+- `/collective_statements_polis2_beta/{report_id}`: every collective statement of the report, served by the same page
 - A topic with no narrative report or statement shows its numbers alone
 
 ### 6. `/exportReport/{report_id}`
