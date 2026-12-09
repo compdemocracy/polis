@@ -51,6 +51,7 @@ pub mod due;
 pub mod observe;
 pub mod pace;
 pub mod phase;
+pub mod retention;
 pub mod steps;
 pub mod store;
 
@@ -644,10 +645,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
         );
         let max = self.cfg.math_step_max(ctx.kind);
+        // The result this job continued from, as its step bound it: the
+        // history the finish carries on for the comparison.
+        let mut previous = None;
         let ran = match self.steps.get(ctx.kind) {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
-                Ok(read) => {
+                Ok((read, bound)) => {
+                    previous = bound;
                     let _phase = phase::enter(phase::Phase::Step);
                     let started = Instant::now();
                     let ran = run_step(step, &ctx, read, max);
@@ -685,8 +690,18 @@ impl Worker {
             self.transition(lease, "running", "fenced", Some("lease_lost".into()));
             return Ok(Outcome::Fenced);
         }
+        // A mark newly carried by this result's history for the comparison.
+        let became;
         let outcome = match ran {
             Ok(out) => {
+                // The comparison's history, in memory, from the predecessor
+                // the step bound: no statement, and never a failure.
+                let carried = store::carried_facts(&ctx, previous.as_ref(), out.facts);
+                became = carried.new_mark;
+                let out = Output {
+                    facts: carried.facts,
+                    ..out
+                };
                 let finished = store::finish(self.db()?, lease, &ctx, &out);
                 heartbeat.stop();
                 match finished {
@@ -732,6 +747,19 @@ impl Worker {
         };
         drop(write_phase);
         let _phase = phase::enter(phase::Phase::Idle);
+        if outcome == Outcome::Succeeded
+            && let Some(why) = became
+        {
+            // Said once the result is known to be stored, and only where the
+            // mark is new, or where the previous result could not be read to
+            // tell: then consecutive results may each log the same mark.
+            line(&format!(
+                "job {} {} result stored with its history for the comparison incomplete: {}",
+                lease.job_id,
+                ctx.kind.name(),
+                why.name()
+            ));
+        }
         if outcome == Outcome::Succeeded {
             if due::KINDS.contains(&ctx.kind) {
                 line(&format!(
@@ -780,11 +808,18 @@ impl Worker {
 
     /// A step's reads on the worker's connection; a connection that cannot
     /// be had, or a read that panics, is a failed attempt to retry.
+    ///
+    /// What the step read, and for a PCA or k-means job that continues its
+    /// chain the facts of the result it continued from, exactly as the step
+    /// read and checked it (`store::keeping_the_bound`): kept only when the
+    /// step bound its inputs, and only when that result is of the job's own
+    /// chain, at an earlier tick, and the one its admission names. Nothing is
+    /// read for it.
     fn read_for(
         &mut self,
         step: &Arc<dyn Step>,
         ctx: &JobContext,
-    ) -> std::result::Result<Read, StepFailure> {
+    ) -> std::result::Result<(Read, Option<Value>), StepFailure> {
         let db = self.db().map_err(|e| {
             line(&format!(
                 "job {} reads: no connection: {}",
@@ -793,8 +828,19 @@ impl Worker {
             ));
             StepFailure::retry("math_reads_failed")
         })?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
-            .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        let wanted = ctx.previous_job_id.filter(|_| store::carries(ctx.kind));
+        let (read, kept) = store::keeping_the_bound(wanted, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
+                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        });
+        let previous = kept
+            .filter(|k| {
+                Some(k.job_id) == ctx.previous_job_id
+                    && k.root_job_id == ctx.root_job_id
+                    && k.order_key < ctx.order_key
+            })
+            .map(|k| k.facts);
+        Ok((read?, previous))
     }
 
     /// One admission pass (`admission::pass`: the due query, then each due

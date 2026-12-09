@@ -64,6 +64,7 @@
 //! | `skipped_since_seed` | the chain passed over an update at any time since its seed, and a field it covers still differs | column order; the in-conversation set while it can move | the in-conversation set while it can move |
 //! | `restart_small_conversation` | seeded again as rebuilt in the window, and the new k-means chain's first in-conversation set had at most 15 participants | nothing | the in-conversation set, base clusters |
 //! | `consensus_tie` | the consensus lists hold the same comments with the same counts, in another order among entries of exactly equal rank | consensus, by the comparison itself | |
+//! | `history_incomplete` | the chain's carried history is not whole (the result it was carried from was stored before histories were carried, or its history did not parse or carried a mark), so its seed, its updates passed over and its first update's facts are not known | everything the reasons above cover by the PCA chain, the in-conversation set included | everything the reasons above cover by the k-means chain, the in-conversation set included |
 //!
 //! **While it can move** ([`in_conv_can_move`]): the chain's first update had
 //! fewer than 7 comments, or fewer than 15 participants in conversation. A
@@ -288,10 +289,11 @@ pub enum Reason {
     SkippedSinceSeed,
     RestartSmallConversation,
     ConsensusTie,
+    HistoryIncomplete,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 8] = [
+    pub const ALL: [Reason; 9] = [
         Self::Seeded,
         Self::ReseededRebuilt,
         Self::ReseededParted,
@@ -300,6 +302,7 @@ impl Reason {
         Self::SkippedSinceSeed,
         Self::RestartSmallConversation,
         Self::ConsensusTie,
+        Self::HistoryIncomplete,
     ];
 
     pub fn name(self) -> &'static str {
@@ -312,6 +315,7 @@ impl Reason {
             Self::SkippedSinceSeed => "skipped_since_seed",
             Self::RestartSmallConversation => "restart_small_conversation",
             Self::ConsensusTie => "consensus_tie",
+            Self::HistoryIncomplete => "history_incomplete",
         }
     }
 
@@ -362,6 +366,19 @@ impl Reason {
             // Seen by the comparison, not in a chain's facts.
             Self::ConsensusTie => {
                 fields.insert(Field::Consensus);
+            }
+            // What the chain did before is not known: whatever any reason
+            // given by its facts could cover, as if the set could move.
+            Self::HistoryIncomplete => {
+                for reason in [
+                    Self::Seeded,
+                    Self::RowOrder,
+                    Self::SkippedUpdates,
+                    Self::SkippedSinceSeed,
+                    Self::RestartSmallConversation,
+                ] {
+                    fields.extend(reason.covers(chain, true));
+                }
             }
         }
         fields

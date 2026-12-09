@@ -34,6 +34,7 @@ use polis_queue_adapter::{
             self, MathKind, Outcome, Pass, Read, Step, StepFailure, Steps,
             admission::RESEED,
             due::MathSettings,
+            observe::carried::{self, Carried},
             steps::{MathStep, RunRecord, code_digest},
             store::{self, JobContext, Lease, Output},
         },
@@ -545,7 +546,33 @@ fn a_rerun_of_each_job_gives_equal_stored_bytes() {
         let read = step.read(&mut db.login(), &ctx).unwrap();
         let again: Output = step.run(&ctx, read).unwrap();
         assert_eq!(again.output, stored.output, "{}", kind.name());
-        assert_eq!(again.facts, stored.facts, "{}", kind.name());
+        // The stored facts are the step's, byte for byte, beside the chain's
+        // history for the comparison with Python (a PCA or k-means result
+        // only), which the first result of a chain carries from its own facts.
+        let mut facts = stored.facts.clone();
+        let carried = facts.as_object_mut().unwrap().remove(carried::KEY);
+        assert_eq!(again.facts, facts, "{}", kind.name());
+        match kind {
+            MathKind::Pca | MathKind::Kmeans => {
+                let carried: Carried = serde_json::from_value(carried.unwrap()).unwrap();
+                assert_eq!(
+                    carried,
+                    Carried::at_root(&ctx, &again.facts).unwrap(),
+                    "{}",
+                    kind.name()
+                );
+                assert_eq!(
+                    (
+                        carried.updates_since_seed,
+                        carried.root_tick,
+                        carried.recent.len()
+                    ),
+                    (0, Some(1), 1)
+                );
+                assert!(carried.recent[0].root && carried.incomplete.is_none());
+            }
+            _ => assert_eq!(carried, None, "{}", kind.name()),
+        }
         assert_eq!(again.code_digest, stored.code_digest);
         let input = store::input(
             &mut db.su,

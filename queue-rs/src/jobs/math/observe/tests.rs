@@ -702,3 +702,36 @@ fn the_comparison_is_not_in_the_steps_code_identity() {
         assert!(!list.contains(file), "{file}");
     }
 }
+
+/// A chain whose carried history is incomplete is read as inside its window:
+/// what its past could explain is explained, the update is not judged, and
+/// the line says null for the counts since the seed.
+#[test]
+fn an_incomplete_history_is_inside_its_window_and_its_counts_are_null() {
+    let cut = ChainPast {
+        history_incomplete: true,
+        updates_since_seed: 3,
+        recent: vec![PastUpdate::default(); 3],
+        ..ChainPast::default()
+    };
+    let mut d = fixture::document();
+    fixture::move_a_base_cluster(&mut d);
+    let j = judge(&material(&d, cut.clone())).unwrap();
+    assert_eq!((j.verdict(), j.is_judged()), ("differs_in_window", false));
+    assert!(j.reasons.contains_key(&Reason::HistoryIncomplete));
+    let l = line(&ctx(), Some(FIRST), &Ok(j), 3, 1);
+    let v = held_to_the_list(&l);
+    assert!(v["updates_since_seed"].is_null(), "{l}");
+    assert!(v["skipped_since_seed"].is_null(), "{l}");
+    assert_eq!(v["skipped_updates"], 0);
+    assert_eq!(v["window_reasons"], "history_incomplete");
+    assert_eq!(v["judged"], 0);
+    // By the k-means chain, with nothing different: agrees, not judged.
+    let j = judge(&material_with(&fixture::document(), quiet(), cut)).unwrap();
+    assert_eq!((j.verdict(), j.is_judged()), ("agrees", false));
+    // A whole history says its counts as before.
+    let whole = judge(&material(&fixture::document(), quiet())).unwrap();
+    let v = held_to_the_list(&line(&ctx(), None, &Ok(whole), 3, 1));
+    assert_eq!(v["updates_since_seed"], 9);
+    assert_eq!(v["skipped_since_seed"], 0);
+}

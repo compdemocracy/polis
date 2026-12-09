@@ -7,6 +7,9 @@ impl Step for WithInput {
     fn kind(&self) -> MathKind {
         MathKind::Pca
     }
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<math::Read, StepFailure> {
+        bind_previous(db, job)
+    }
     fn run(&self, job: &JobContext, _read: math::Read) -> Result<Output, StepFailure> {
         Ok(Output {
             output: job.job_id.to_string().into_bytes(),

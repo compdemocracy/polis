@@ -395,6 +395,18 @@ fn settings(zids: &[i32]) -> MathSettings {
 
 type Seen = Arc<Mutex<Vec<JobContext>>>;
 
+/// What a stand-in step reads: as a real step binds its inputs, the result its
+/// job continues from, by its id (the worker carries that result's history for
+/// the comparison on from what the step read, and reads nothing itself).
+fn bind_previous(db: &mut Client, job: &JobContext) -> Result<math::Read, StepFailure> {
+    if let Some(previous) = job.previous_job_id {
+        store::result(db, &job.env, previous)
+            .map_err(|_| StepFailure::retry("math_reads_failed"))?
+            .ok_or_else(|| StepFailure::permanent("math_previous_missing"))?;
+    }
+    Ok(math::Read::nothing())
+}
+
 /// A stand-in step: an output naming its job, or a failure; it records the
 /// context it was given.
 struct Fixed {
@@ -406,6 +418,10 @@ struct Fixed {
 impl Step for Fixed {
     fn kind(&self) -> MathKind {
         self.kind
+    }
+
+    fn read(&self, db: &mut Client, job: &JobContext) -> Result<math::Read, StepFailure> {
+        bind_previous(db, job)
     }
 
     fn run(
@@ -1023,9 +1039,13 @@ fn extend_chain(db: &mut Db, root: Uuid, after: Uuid, key: &str, first: i64, las
                  COALESCE(p.job, '{after}'::uuid)
                FROM ext e LEFT JOIN ext p ON p.i = e.i - 1;
              INSERT INTO math_job_results(env, job_id, zid, root_job_id, chain_key, order_key,
-                 code_digest, output, output_sha256)
+                 code_digest, output, output_sha256, facts)
                SELECT '{ENV}', e.job, 1, '{root}', '{key}', e.i, '{CODE}', convert_to('o' || e.i, 'UTF8'),
-                 encode(sha256(convert_to('o' || e.i, 'UTF8')), 'hex') FROM ext e;"
+                 encode(sha256(convert_to('o' || e.i, 'UTF8')), 'hex'),
+                 jsonb_build_object('chain_past', jsonb_build_object('updates_since_seed', e.i - 1,
+                   'root_tick', 1, 'recent', '[]'::jsonb, 'comments_at_root', null,
+                   'in_conv_at_root', null, 'root_started_from_an_older_update', false))
+               FROM ext e;"
         ))
         .unwrap();
     let tail: Uuid = db.scalar("SELECT job FROM ext ORDER BY i DESC LIMIT 1", &[]);
