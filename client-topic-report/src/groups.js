@@ -147,7 +147,7 @@ export function ownMark(report, i, kind) {
 }
 
 /* The key: the example comment's mini graphic, its group letters joined to their rows. The chooser redraws it. */
-const keyBlock = (report, c) => (c ? `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div><figcaption>${esc(c.text)}</figcaption></figure>` : "");
+const keyBlock = (report, c) => (c ? `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div></figure>` : "");
 
 const SPACE = String.fromCharCode(160); // one that does not break, so "Group A" stays on one line
 
@@ -167,14 +167,12 @@ export function groupsSection(report, example) {
     return `<article class="card gc"><header><h3>Group ${esc(g.label)} <span class="own-at" data-own="${i}">${ownMark(report, i, "rows")}</span></h3><p class="label">${num(g.members)} of the ${num(report.grouped)} people in a group</p></header>${said}</article>`;
   };
 
-  const shared = chosen.filter((c) => lists.every((l) => l.includes(c.id)));
-  const onAll = !shared.length ? "" : ` ${capital(spelled(shared.length))} ${shared.length === 1 ? "is" : "are"} on every group’s list${shared.every((c) => c.stand === "opposed") ? `, because the groups stand on opposite sides of ${shared.length === 1 ? "it" : "them"}` : ""}.`;
   return (
     `<section id="differ"><h2>How the ${spelled(report.groups.length)} groups differ</h2>` +
     keyBlock(report, example) +
     (written ? `<div class="gs">${report.groups.map(groupCard).join("")}</div>` : "") +
     (chosen.length
-      ? `<figure class="plate fig"><figcaption>The comments most representative of the groups</figcaption><p class="sub">Polis’s math chooses them: for each group, the comments it voted on most unlike everyone else.${onAll}</p>${ladder(report, chosen)}</figure>`
+      ? `<figure class="plate fig"><figcaption>The comments most representative of the groups</figcaption>${ladder(report, chosen)}</figure>`
       : "") +
     "</section>"
   );

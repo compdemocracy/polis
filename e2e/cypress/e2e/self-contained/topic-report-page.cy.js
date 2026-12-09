@@ -93,6 +93,12 @@ describe('Topic report page', () => {
     // The key at the start: one comment's mini graphic, each group's letter joined to its row; each card's name marks its own row.
     cy.get('#differ > h2 + figure.key1 .call svg.callout text').should('have.length', 3).then((t) => expect([...t].map((x) => x.textContent)).to.deep.equal(['A', 'B', 'C']))
     cy.get('#differ figure.key1 svg.callout svg.mg-rows').should('have.length', 1)
+    // No caption under the key, and no line under the heading of the comments most representative of the groups.
+    cy.get('#differ figure.key1 figcaption, #differ p.sub').should('not.exist')
+    // Every barbell line is the same bold black line.
+    cy.get('#differ .lane .ln').each((ln) => expect(ln.css('height')).to.equal('5px'))
+    // How was this generated? in the contents opens in a new tab, with a drawn arrow out.
+    cy.get('#contents').contains('a', 'How was this generated?').should('have.attr', 'target', '_blank').find('svg.out').should('have.length', 1)
     cy.get('#differ .gc h3 .own-at svg.own-mark').should('have.length', 3)
     cy.get('#differ .gc').each((card, i) => cy.wrap(card).find('h3 .own-mark rect').eq(i).should('have.class', 'own'))
     // A statement card on the report has only how it was made under it.
@@ -146,11 +152,17 @@ describe('Topic report page', () => {
     // The key follows the drawing chosen; with Pile a card's name has no row to mark.
     cy.get('#differ figure.key1 svg.callout svg.mg-pile').should('have.length', 1)
     cy.get('#differ .gc h3 .own-at svg').should('not.exist')
+    // The votes legend under the group cards and the statements draws its marks in the drawing chosen.
+    cy.get('ul.lg.vt [data-vote]').should('have.length.greaterThan', 1).each((m) => expect(m.find('svg.mg-pile')).to.have.length(1))
     cy.get('#differ + .mgc [data-drawing="lanes"]').click()
     cy.get('#differ figure.key1 svg.callout svg.mg-lanes').should('have.length', 1)
+    cy.get('ul.lg.vt [data-vote]').each((m) => expect(m.find('svg.mg-lanes')).to.have.length(1))
+    cy.get('ul.lg.vt').first().should('contain.text', '% agree').and('contain.text', '% disagree')
     cy.get('#differ .gc h3 .own-at svg.own-mark').should('have.length', 3)
     cy.get('#differ + .mgc [data-drawing="rows"]').click()
     cy.get('#differ figure.key1 svg.callout svg.mg-rows').should('have.length', 1)
+    cy.get('ul.lg.vt i.sw.a[data-vote="a"]').should('have.length.greaterThan', 0)
+    cy.get('ul.lg.vt [data-vote] svg').should('not.exist')
     // Each topic row has the topic's chart in small: its dots, and nothing to click on them.
     cy.get('#t-1_1 .sr-h .swarm.mini svg circle.pt2').should('have.length', 5)
     cy.get('.sr-h .swarm.mini [data-dot]').should('not.exist')

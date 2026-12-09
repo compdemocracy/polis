@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { callout, ownMark } from "../src/groups.js";
 import { howPage } from "../src/how.js";
-import { bars, commentRows, evidence, meta } from "../src/marks.js";
+import { bars, commentRows, evidence, meta, voteMark } from "../src/marks.js";
 import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { dotKinds, dotsLegend, FOLD, SIZES } from "../src/parts.js";
@@ -85,7 +85,7 @@ test("the contents: bold, at the top, each entry going to a part that is on the 
     const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
     assert.ok(nav.length > 6 && html.indexOf(nav) < html.indexOf('id="made"'), name);
     for (const [, id] of nav.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), `${name}: #${id}`);
-    const top = [...nav.replace(/<ul class="sub">[\s\S]*?<\/ul>/g, "").matchAll(/<li><a href="[^"]*">([^<]*)/g)].map((m) => m[1].trim());
+    const top = [...nav.replace(/<ul class="sub">[\s\S]*?<\/ul>/g, "").matchAll(/<li><a href="[^"]*"(?: target="_blank" rel="noopener")?>([^<]*)/g)].map((m) => m[1].trim());
     const want = ["Overview", html.includes('id="differ"') && `How the ${spelled(report.groups.length)} groups differed`, report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
     assert.deepEqual(top, want, name);
     absent(nav, /href="#apart"|sets the groups apart/, name);
@@ -516,11 +516,12 @@ test("how the groups differ starts with the key, and each group card's name mark
     // The key: right after the heading, the comment important to the most people, its mini graphic with each group's letter joined to its row.
     assert.ok(differ.startsWith(`id="differ"><h2>How the ${spelled(n)} groups differ</h2><figure class="key1"><div class="call" data-key="${c.id}">`), name);
     const key = differ.slice(differ.indexOf('<figure class="key1">'), differ.indexOf("</figure>") + 9);
-    assert.equal(key, `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div><figcaption>${esc(c.text)}</figcaption></figure>`, name);
+    assert.equal(key, `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div></figure>`, name);
     assert.equal(key.split("<text ").length - 1, n, `${name}: each letter once`);
     assert.equal(key.split('class="ldr"').length - 1, c.g.filter((v) => v[0] + v[1]).length, `${name}: a line to each row drawn`);
     assert.ok(key.includes('<svg x="70" y="') && key.includes('class="mg mg-rows"'), name);
-    assert.equal(textOf(key).trim(), esc(c.text), `${name}: no words but the comment's own`);
+    assert.equal(textOf(key).trim(), "", `${name}: no caption, no words`);
+    absent(key, /figcaption/, name);
     // Each card's name: the mini graphic's outline, its own row dark.
     const heads = [...differ.matchAll(/<article class="card gc"><header><h3>([\s\S]*?)<\/h3>/g)].map((m) => m[1]);
     if (report.difference && report.difference.groups.some((g) => g.sentences.length)) assert.equal(heads.length, n, name);
@@ -583,4 +584,66 @@ test("the plot of the topics stands right under the Topics heading, before its l
     assert.equal(textOf(key).includes("Bold: has a narrative report."), report.narratives.length > 0, name);
   }
   assert.ok(plots > 0);
+});
+
+test("the contents: How was this generated? alone opens in a new tab, with a drawn arrow out and no words beside it", () => {
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = overviewPage(report, links);
+    const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
+    const how = /<li><a href="([^"]*)" target="_blank" rel="noopener">How was this generated\?(<svg class="out"[\s\S]*?<\/svg>)<\/a><\/li>/.exec(nav);
+    assert.ok(how, name);
+    assert.equal(how[1], links.how, name);
+    assert.match(how[2], /aria-hidden="true"/, name);
+    assert.equal(textOf(how[2]).trim(), "", name);
+    assert.equal(nav.split('target="_blank"').length - 1, 1, `${name}: only that entry`);
+  }
+});
+
+test("the contents list the topics in the order of the table's first order: most important first where the report has importance", () => {
+  let checked = 0;
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    if (report.topics.length > CONTENTS_LISTS_TOPICS_UP_TO) continue;
+    const html = overviewPage(report, links);
+    const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
+    const [, first, order] = topicOrders(report)[0];
+    if (report.byImportance) assert.equal(first, "Most important", name);
+    const listed = (prefix) => [...nav.matchAll(new RegExp(`<a href="#${prefix}([^"]+)">`, "g"))].map((m) => m[1]);
+    const sorted = (topics) => topics.slice().sort(order).map((t) => t.id);
+    const narr = nav.indexOf("Narrative reports");
+    if (narr >= 0) assert.deepEqual([...nav.slice(narr, nav.indexOf("</ul>", narr)).matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.narratives), `${name}: narrative reports`);
+    const every = nav.slice(nav.indexOf('<a href="#table">'));
+    assert.deepEqual([...every.matchAll(/<a href="#t-([^"]+)">/g)].map((m) => m[1]), sorted(report.topics), `${name}: every topic`);
+    assert.deepEqual(listed("s-"), sorted(report.statements), `${name}: collective statements`);
+    checked += report.byImportance ? 1 : 0;
+  }
+  assert.ok(checked >= 1, String(checked));
+});
+
+test("how the groups differ: no line under the heading of the comments most representative of the groups", () => {
+  for (const [name, doc] of documents) {
+    const report = readDocument(doc);
+    const html = overviewPage(report, links);
+    absent(html, /<p class="sub">|chooses them|most unlike everyone else|on every group’s list/, name);
+    const at = html.indexOf("<figcaption>The comments most representative of the groups</figcaption>");
+    if (at >= 0) assert.ok(html.startsWith('<div class="ladder', at + "<figcaption>The comments most representative of the groups</figcaption>".length), name);
+  }
+});
+
+test("the votes legend's marks: Rows' colours on the page as drawn; in Lanes and Pile, that drawing of a comment all agreed with and one all disagreed with", () => {
+  const report = readDocument(fixture("three-groups.report"));
+  assert.equal(voteMark(report, "a", "rows"), '<i class="sw a" data-vote="a"></i>');
+  assert.equal(voteMark(report, "d", "rows"), '<i class="sw d" data-vote="d"></i>');
+  assert.ok(overviewPage(report, links).includes('<ul class="lg vt"><li><i class="sw a" data-vote="a"></i>% agree</li><li><i class="sw d" data-vote="d"></i>% disagree</li></ul>'));
+  for (const kind of ["lanes", "pile"]) {
+    const a = voteMark(report, "a", kind);
+    const d = voteMark(report, "d", kind);
+    assert.match(a, new RegExp(`^<span class="vm" data-vote="a"><svg class="mg mg-${kind}" width="34" height="14"`), kind);
+    assert.match(d, new RegExp(`^<span class="vm" data-vote="d"><svg class="mg mg-${kind}" width="34" height="14"`), kind);
+    // The agree mark stands at the right end, the disagree mark at the left.
+    const x = (m) => Number(/<rect class="ink" x="([\d.]+)"/.exec(m)[1]);
+    assert.ok(x(a) > 25 && x(d) < 5, `${kind}: ${x(a)} ${x(d)}`);
+    assert.equal(textOf(a + d).trim(), "", kind);
+  }
 });

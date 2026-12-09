@@ -1,6 +1,6 @@
 /* The parts the three pages share: sentences with the votes they rest on, the
    legends, and a collective statement as a card. */
-import { dotMark, pictureButton } from "./marks.js";
+import { dotMark, pictureButton, voteMark } from "./marks.js";
 import { finding, method } from "./report.js";
 import { esc, num, smart } from "./words.js";
 
@@ -33,7 +33,8 @@ export function sentence(report, s, shown = new Set()) {
 export const words = (report, sentences) => `<div class="words">${sentences.map((s) => `<p>${sentence(report, s)}</p>`).join("")}</div>`;
 
 /* ---- legends: each shows the marks themselves, and only those that are there ---- */
-export const votesLegend = (after = "") => `<ul class="lg vt"><li><i class="sw a"></i>% agree</li><li><i class="sw d"></i>% disagree</li>${after}</ul>`;
+/* Its marks are drawn in Rows; the chooser redraws them in the drawing chosen. */
+export const votesLegend = (after = "") => `<ul class="lg vt"><li>${voteMark(null, "a", "rows")}% agree</li><li>${voteMark(null, "d", "rows")}% disagree</li>${after}</ul>`;
 
 /* Three circles of different sizes: the key to the size of the topics plot's circles. */
 export const SIZES = '<svg class="pm" width="38" height="17" viewBox="0 0 38 17" aria-hidden="true"><circle class="sz" cx="4" cy="8.5" r="2.6"/><circle class="sz" cx="14" cy="8.5" r="4.6"/><circle class="sz" cx="29" cy="8.5" r="7.6"/></svg>';

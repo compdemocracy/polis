@@ -184,6 +184,8 @@ function statements(report, links) {
 }
 
 /* ---- the contents, at the top: each part of the page that is there ---- */
+/* Beside an entry that opens in a new tab: a small arrow out. */
+const OUT = '<svg class="out" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 10.5 10 4M5 3.5h5.5V9"/></svg>';
 /* The contents list the topics by name under their entries only in a report with at most this many topics; above it an entry shows its count alone. */
 export const CONTENTS_LISTS_TOPICS_UP_TO = 10;
 
@@ -200,7 +202,7 @@ function contents(report, links, has) {
     (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
     (report.statements.length ? item("#statements", "Collective statements" + count(report.statements.length), list(report.statements, "s-")) : "") +
     (report.topics.length ? item("#table", "Every topic" + count(report.topics.length), list(report.topics, "t-")) : "") +
-    item(links.how, "How was this generated?") +
+    `<li><a href="${links.how}" target="_blank" rel="noopener">How was this generated?${OUT}</a></li>` +
     "</ol></nav>"
   );
 }

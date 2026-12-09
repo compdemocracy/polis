@@ -122,6 +122,14 @@ export const DRAWINGS = [
 ];
 export const picture = (report, c, drawing) => (c.g.length ? PICTURES[drawing](c, report.rule.side_tail) : "");
 
+/* A mark of the votes legend ("a" agree, "d" disagree) in a drawing: in Rows its colour;
+   in the others, that drawing of a comment one group all agreed with, or all disagreed with. */
+export function voteMark(report, which, drawing) {
+  if (drawing === "rows") return `<i class="sw ${which}" data-vote="${which}"></i>`;
+  const votes = which === "a" ? [100, 0, 0, 100] : [0, 100, 0, 100];
+  return `<span class="vm" data-vote="${which}">${PICTURES[drawing]({ g: [votes] }, report.rule.side_tail)}</span>`;
+}
+
 /* After a sentence and in a list: the picture, as the button that opens the comment. */
 export const pictureButton = (report, c, drawing = "rows") =>
   `<button type="button" class="ev-b" data-comment="${c.id}" aria-expanded="false" aria-label="Comment ${c.id}${report.groups.length ? ": " + status(report, c) : ""}. Show it and its votes.">${picture(report, c, drawing) || "votes"}</button>`;

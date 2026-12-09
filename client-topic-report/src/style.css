@@ -1336,6 +1336,11 @@ main {
   height: 10px;
   margin-right: 6px;
 }
+.lg .vm {
+  display: inline-flex;
+  flex: none;
+  margin-right: 6px;
+}
 .plate .lg {
   font-size: 14px;
 }
@@ -1788,13 +1793,6 @@ p + .tw {
 .key1 {
   margin: 18px 0 4px;
 }
-.key1 figcaption {
-  font-size: 14px;
-  line-height: 1.45;
-  color: var(--ink2);
-  margin-top: 6px;
-  max-width: 420px;
-}
 .callout {
   display: block;
   overflow: visible;
@@ -1929,8 +1927,8 @@ p + .tw {
 }
 .lane .ln {
   position: absolute;
-  top: 9px;
-  height: 2px;
+  top: 7.5px;
+  height: 5px;
   background: var(--ink);
 }
 .ab {
@@ -2108,6 +2106,16 @@ h1:focus {
 .toc > ol > li > a:hover {
   text-decoration: underline;
   text-decoration-thickness: 2px;
+}
+.toc .out {
+  display: inline-block;
+  margin-left: 6px;
+  vertical-align: 2px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .toc small {
   font-size: 16px;
