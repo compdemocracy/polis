@@ -56,7 +56,7 @@ export function howPage(report, links) {
   }
   if (report.statements.length) {
     step(
-      `${models(report.statements.map((t) => t.statement))} generated the statements`,
+      `${models(report.statements.map((t) => t.statement))} generated the collective statements`,
       `One call for each statement, from the comments that could go in. Each statement’s own page says ${report.heldBack ? "more. The counts are of the comments still in this report" : "what was used"}.`,
       table(["Statement", "Enough consensus to include", "Could go in", "In it"], report.statements.map((t) => [`<a href="${links.statement(t.id)}">${esc(t.name)}</a>`, num(t.included.length), num(t.statement.offered.length), num(t.cites.length)])),
     );

@@ -40,6 +40,12 @@ test("rows show only disagree for four disagrees and stay empty for passes or no
   assert.match(rows, /class="dis few" x="1" y="0"/);
 });
 
+test("rows have no line down the middle", () => {
+  const rows = pictureButton(...commentWithVotes([[3, 1, 4], [2, 6, 0], [5, 5, 1]]));
+  assert.doesNotMatch(rows, /<line/);
+  assert.doesNotMatch(rows, /class="half"/);
+});
+
 test("a mixed row divides at the agree share of the agrees and disagrees", () => {
   const rows = pictureButton(...commentWithVotes([[3, 1, 4], [0, 0, 0], [0, 0, 0]]));
   assert.deepEqual(rectangles(rows, "agr"), [[1, 24]]);

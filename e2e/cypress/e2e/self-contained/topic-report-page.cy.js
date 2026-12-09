@@ -84,6 +84,13 @@ describe('Topic report page', () => {
     cy.get('.ev[data-open]').should('not.exist')
     cy.get('#s-1_1 [data-dot="1"]').click({ force: true })
     cy.get('.ev[data-open="1"]').should('contain.text', 'It is in the collective statement.')
+    // A row of the comments most representative of the groups opens without its status or importance.
+    cy.get('#differ .lr .lb').first().click()
+    cy.get('#differ .lr .ev').should('have.length', 1).and('not.contain.text', 'consensus to include').and('not.contain.text', 'important to')
+    cy.get('body').type('{esc}')
+    // Each topic row has the topic's chart in small: its dots, and nothing to click on them.
+    cy.get('#t-1_1 .sr-h .swarm.mini svg circle.pt2').should('have.length', 5)
+    cy.get('.sr-h .swarm.mini [data-dot]').should('not.exist')
 
     cy.get('#t-1_1 .sr-h').click()
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
@@ -94,9 +101,7 @@ describe('Topic report page', () => {
 
     cy.contains('[data-sort]', 'Most comments').click()
     cy.get('.trs .sr').first().should('have.id', 't-1_1')
-    cy.contains('[data-order]', 'Topic by topic').click()
-    cy.get('.tp').should('have.length', 4).first().should('be.visible')
-    cy.location('search').should('equal', '?order=topic')
+    cy.get('[data-order]').should('not.exist')
     expectQuiet()
   })
 
@@ -142,21 +147,12 @@ describe('Topic report page', () => {
       cy.get('#s-1_1 .ev').should('have.length', 1)
       cy.window().should((win) => expect(win.document.documentElement.scrollWidth).to.be.at.most(win.innerWidth))
     })
-    cy.contains('[data-order]', 'Topic by topic').click()
-    cy.get('.scatter').should('not.be.visible')
-    cy.contains('[data-order]', 'Statements first').click()
     cy.get('[data-scatter] circle[data-go="0_0"]').click({ force: true })
     cy.location('hash').should('equal', '#t-0_0')
     cy.get('#t-0_0 .sr-b').should('be.visible')
     cy.focused().should('have.class', 'sr-h')
     cy.go('back')
     cy.location('hash').should('equal', '')
-    // The same from topic by topic: a link to a section shows it, and Back is the order again.
-    cy.contains('[data-order]', 'Topic by topic').click()
-    cy.window().then((win) => win.history.pushState(null, '', '#statements'))
-    cy.go('back')
-    cy.get('.tps').should('be.visible')
-    cy.get('[data-order="topic"]').should('have.attr', 'aria-pressed', 'true')
     expectQuiet()
   })
 

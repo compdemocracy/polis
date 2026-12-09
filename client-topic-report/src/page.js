@@ -33,7 +33,7 @@ function drawSwarm(el) {
   if (!W || el.dataset.width === String(W)) return;
   el.dataset.width = W;
   const t = report.topicById.get(el.dataset.swarm);
-  el.innerHTML = swarm(report, t, W, { cites: t.statement ? citations(t.statement.sentences) : null, numbered: el.hasAttribute("data-numbered") });
+  el.innerHTML = swarm(report, t, W, { cites: t.statement ? citations(t.statement.sentences) : null, numbered: el.hasAttribute("data-numbered"), mini: el.hasAttribute("data-mini") });
 }
 const context = document.createElement("canvas").getContext("2d");
 function measure(words, size, weight) {
@@ -68,11 +68,11 @@ function closeComment() {
   all('[data-comment][aria-expanded="true"]').forEach((b) => b.setAttribute("aria-expanded", "false"));
   all(".pt2.on").forEach((d) => d.classList.remove("on"));
 }
-function box(id) {
+function box(id, fromRow = false) {
   const el = document.createElement("div");
   el.className = "ev";
   el.dataset.open = id;
-  el.innerHTML = evidence(report, report.byId.get(id));
+  el.innerHTML = evidence(report, report.byId.get(id), fromRow);
   return el;
 }
 /* What was chosen stays where it is on the screen. */
@@ -87,7 +87,7 @@ function openFromButton(b) {
   keepStill(b, () => {
     closeComment();
     if (open) return;
-    const el = box(Number(b.dataset.comment));
+    const el = box(Number(b.dataset.comment), b.matches(".lb"));
     const item = b.closest(".every li, .lr");
     if (item) item.append(el);
     else b.closest("p").after(el);
@@ -196,6 +196,7 @@ function fillComments(details, order) {
 function redraw(inside = document) {
   if (drawing === "rows" && inside !== document) return;
   all(".ev-b", inside).forEach((b) => (b.innerHTML = picture(report, report.byId.get(Number(b.dataset.comment)), drawing)));
+  all("[data-picture]", inside).forEach((s) => (s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing)));
 }
 function showView(view) {
   const second = document.querySelector('[data-view="topic"]');

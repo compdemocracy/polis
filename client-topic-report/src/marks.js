@@ -79,7 +79,7 @@ const PICTURES = {
       const disagree = votes[1] ? rect("dis" + faint(c, i), split, L.y(i), x(1) - split, L.h) : "";
       return agree + disagree;
     });
-    return svg("rows", [...o, line("half", x(0.5), 0, x(0.5), HEIGHT)]);
+    return svg("rows", o);
   },
   // One lane for each group: a tick at its share of agree, on the band of its interval.
   lanes(c, tail) {
@@ -177,15 +177,16 @@ export function bars(report, c) {
   return `<div class="bars${groups.length > 3 ? " many" : ""}" style="--cols:${groups.length}">${groups.join("")}</div>`;
 }
 
-/* Where a comment stands, how many said important, and its id. */
-export function meta(report, c) {
+/* Where a comment stands, how many said important, and its id. Opened from a row
+   of the comments most representative of the groups (`fromRow`), its id alone. */
+export function meta(report, c, fromRow = false) {
   const important = !report.byImportance ? "" : c.important ? `<span class="imp">important to ${num(c.important)} of ${plural(c.voters, "voter")}</span>` : '<span class="dim">important to nobody who voted</span>';
   const where = report.groups.length ? `<span class="km-t">${dotMark(c.kind)}${status(report, c)}</span>` : "";
-  return `<p class="meta">${where}${important}<span class="dim">comment ${c.id}</span></p>`;
+  return `<p class="meta">${fromRow ? "" : where + important}<span class="dim">comment ${c.id}</span></p>`;
 }
 
 /* A comment opened in place. */
-export const evidence = (report, c) => `<p class="ev-t">${esc(c.text)}</p>${meta(report, c)}${bars(report, c)}`;
+export const evidence = (report, c, fromRow = false) => `<p class="ev-t">${esc(c.text)}</p>${meta(report, c, fromRow)}${bars(report, c)}`;
 /* A comment as a row of a list, with its place on the chart above it, if it has one. */
 export const commentRow = (report, c, label = "") => `<li class="cr"><span class="cn">${label}</span><div class="cb"><p class="ct">${esc(c.text)}</p>${meta(report, c)}</div>${bars(report, c)}</li>`;
 export const commentRows = (report, list, numbered) => `<ol class="crs">${list.map((c, i) => commentRow(report, c, numbered ? String(i + 1) : "")).join("")}</ol>`;

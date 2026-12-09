@@ -1,8 +1,8 @@
 /*
- * The three charts: a topic's comments (swarm), the same in a row of the table
- * (strip), and the topics by importance and consensus (scatter). On the first
- * two, left to right is all groups disagree to all groups agree, and the dashed
- * lines are the inclusion threshold.
+ * The charts: a topic's comments (swarm), and its mini version in a row of the
+ * table, and the topics by importance and consensus (scatter). On the swarm, left
+ * to right is all groups disagree to all groups agree, and the dashed lines are
+ * the inclusion threshold.
  */
 import { dot } from "./marks.js";
 import { esc, num } from "./words.js";
@@ -11,34 +11,38 @@ import { esc, num } from "./words.js";
 
 /* The share of a comment's voters who said important at which its dot is full size. */
 const FULL_SIZE = 0.22;
+/* The mini version's height: the same dots, threshold lines and votes scale, with
+   no words or numbers around them, and its dots do not open a comment. */
+const MINI = 64;
 
-export function swarm(report, topic, W, { cites = null, numbered = false } = {}) {
+export function swarm(report, topic, W, { cites = null, numbered = false, mini = false } = {}) {
   const line = report.rule.consensus;
   const n = topic.comments.length;
   const cited = new Set(cites || []);
   const number = new Map(numbered ? topic.examples.map((c, i) => [c.id, i + 1]) : []);
-  const left = 40;
-  const right = 8;
-  const top = 22;
-  const height = n > 100 ? 250 : n > 20 ? 168 : 118;
+  const left = mini ? 2 : 40;
+  const right = mini ? 2 : 8;
+  const top = mini ? 4 : 22;
+  const height = mini ? MINI - 5 : n > 100 ? 250 : n > 20 ? 168 : 118;
   const narrow = W < 470;
-  const H = top + height + (narrow ? 40 : 24);
+  const H = top + height + (mini ? 1 : narrow ? 40 : 24);
   const bottom = top + height;
-  const [small, large] = n > 100 ? [1.9, 5.2] : narrow ? [2.6, 7] : [3, 8.4];
-  const pad = 6;
+  const [small, large] = mini ? (n > 100 ? [1.2, 3] : [1.6, 4]) : n > 100 ? [1.9, 5.2] : narrow ? [2.6, 7] : [3, 8.4];
+  const pad = mini ? 3 : 6;
+  const inset = mini ? 4 : 10;
   const radius = (c) => {
-    if (c.kind === "few") return n > 100 ? 3 : 4.4;
+    if (c.kind === "few") return mini ? (n > 100 ? 1.8 : 2.4) : n > 100 ? 3 : 4.4;
     if (c.importance === null) return (small + large) / 2;
     return small + (large - small) * Math.sqrt(Math.min(1, c.importance / FULL_SIZE));
   };
   const x = (v) => left + pad + 2 + v * (W - left - right - 2 * pad - 4);
   const { lo, hi, ticks } = report.axis;
-  const y = (v) => bottom - 10 - ((Math.log(Math.max(lo, v)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * (height - 20);
+  const y = (v) => bottom - inset - ((Math.log(Math.max(lo, v)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * (height - 2 * inset);
   const xl = x(1 - line);
   const xr = x(line);
   const dots = topic.comments.map((c) => {
     const r = radius(c);
-    const R = r + (cited.has(c.id) ? (n > 100 ? 2 : 2.8) : 0);
+    const R = r + (cited.has(c.id) ? (mini ? 1.5 : n > 100 ? 2 : 2.8) : 0);
     const zone = c.consensus >= line ? "right" : c.consensus <= 1 - line ? "left" : "middle";
     return { c, r, R, zone, ring: cited.has(c.id), x: x(c.consensus), y: y(c.voters), x0: x(c.consensus), y0: y(c.voters) };
   });
@@ -91,72 +95,21 @@ export function swarm(report, topic, W, { cites = null, numbered = false } = {})
     return `<path class="ar" d="M${f1(from)} 8H${f1(to)}m${-4 * d} -3l${4 * d} 3l${-4 * d} 3"/>`;
   };
   let s = "";
-  for (const v of ticks) s += `<line class="tk" x1="${left}" x2="${W}" y1="${f1(y(v))}" y2="${f1(y(v))}"/><text text-anchor="end" x="${left - 6}" y="${f1(y(v) + 4)}">${v < 10000 ? v : v / 1000 + "k"}</text>`;
+  for (const v of ticks) s += `<line class="tk" x1="${left}" x2="${W}" y1="${f1(y(v))}" y2="${f1(y(v))}"/>` + (mini ? "" : `<text text-anchor="end" x="${left - 6}" y="${f1(y(v) + 4)}">${v < 10000 ? v : v / 1000 + "k"}</text>`);
   for (const v of [xl, xr]) s += `<line class="th2" x1="${f1(v)}" x2="${f1(v)}" y1="${top - 4}" y2="${bottom}"/>`;
-  s += `<line class="ax" x1="${left}" x2="${W}" y1="${bottom}" y2="${bottom}"/><text x="0" y="12">votes</text><text text-anchor="middle" x="${f1(mid)}" y="12">inclusion threshold</text>`;
-  s += arrow(mid - 60, xl + 3) + arrow(mid + 60, xr - 3);
+  s += `<line class="ax" x1="${left}" x2="${W}" y1="${bottom}" y2="${bottom}"/>`;
+  if (!mini) s += `<text x="0" y="12">votes</text><text text-anchor="middle" x="${f1(mid)}" y="12">inclusion threshold</text>` + arrow(mid - 60, xl + 3) + arrow(mid + 60, xr - 3);
   for (const o of dots) {
     const X = +f1(o.x);
     const Y = +f1(o.y);
-    s += dot(o.c.kind, X, Y, o.r, ` data-dot="${o.c.id}"`) + (o.ring ? `<circle class="rg" cx="${X}" cy="${Y}" r="${f1(o.R - 0.6)}"/>` : "");
+    s += dot(o.c.kind, X, Y, o.r, mini ? "" : ` data-dot="${o.c.id}"`) + (o.ring ? `<circle class="rg" cx="${X}" cy="${Y}" r="${f1(o.R - 0.6)}"/>` : "");
   }
   for (const o of dots) {
     if (number.has(o.c.id)) s += `<text class="no2" text-anchor="middle" x="${f1(o.x)}" y="${f1(o.y - o.R - 4 < 12 ? o.y + o.R + 12 : o.y - o.R - 4)}">${number.get(o.c.id)}</text>`;
   }
-  s += `<text x="${left}" y="${bottom + 18}">← ${report.say.disagree}</text><text text-anchor="end" x="${W}" y="${bottom + 18}">${report.say.agree} →</text><text text-anchor="middle" x="${f1(x(0.5))}" y="${bottom + (narrow ? 34 : 18)}">${report.say.split}</text>`;
+  if (!mini) s += `<text x="${left}" y="${bottom + 18}">← ${report.say.disagree}</text><text text-anchor="end" x="${W}" y="${bottom + 18}">${report.say.agree} →</text><text text-anchor="middle" x="${f1(x(0.5))}" y="${bottom + (narrow ? 34 : 18)}">${report.say.split}</text>`;
   const larger = report.byImportance ? "; larger, important to more of its voters" : "";
   return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="The comments of this topic: left to right, from ${report.say.disagree} to ${report.say.agree}; up, more votes${larger}">${s}</svg>`;
-}
-
-/* ---- a topic in the table, one dot a comment ----
-   Above the line every group is on the same side of the comment, below it groups
-   are on opposite sides: a group's side is its share of agree, over half or under. */
-const STRIP = 250;
-const together = (c) => c.share.every((s) => s >= 0.5) || c.share.every((s) => s <= 0.5);
-
-export function strip(report, topic) {
-  if (!report.groups.length) return "";
-  const line = report.rule.consensus;
-  const pitch = topic.comments.length > 100 ? STRIP / 40 : STRIP / 30;
-  const r = pitch / 2 - 0.35;
-  // A column is as wide as a dot and lies wholly on its own side of a dashed line.
-  const zones = [
-    [0, 1 - line],
-    [1 - line, line],
-    [line, 1],
-  ];
-  const cited = new Set(topic.cites);
-  const columns = new Map();
-  for (const c of topic.comments) {
-    const zone = c.consensus >= line ? 2 : c.consensus <= 1 - line ? 0 : 1;
-    const [from, to] = zones[zone];
-    const n = Math.max(1, Math.floor(((to - from) * STRIP) / pitch + 1e-9));
-    const i = Math.max(0, Math.min(n - 1, Math.floor(((c.consensus - from) / (to - from)) * n + 1e-9)));
-    const up = together(c);
-    const key = (up ? "u" : "d") + zone + "_" + i;
-    if (!columns.has(key)) columns.set(key, { up, x: (from + ((i + 0.5) * (to - from)) / n) * STRIP, comments: [] });
-    columns.get(key).comments.push(c);
-  }
-  const all = [...columns.values()];
-  const tall = (up) => Math.max(0, ...all.filter((o) => o.up === up).map((o) => o.comments.length));
-  const above = Math.max(36, tall(true) * pitch + 3);
-  const below = Math.max(28, tall(false) * pitch + 3);
-  const H = above + below + 1;
-  const first = { yes: 0, no: 0, not: 1, few: 2 };
-  let s = "";
-  for (const o of all) {
-    o.comments.sort((a, b) => cited.has(b.id) - cited.has(a.id) || first[a.kind] - first[b.kind] || a.consensus - b.consensus);
-    o.comments.forEach((c, j) => {
-      const ring = cited.has(c.id);
-      const X = o.x.toFixed(2);
-      const Y = (o.up ? above - 1 - (j + 0.5) * pitch : above + 2 + (j + 0.5) * pitch).toFixed(2);
-      s += dot(c.kind, +X, +Y, ring ? r - 1.5 : c.kind === "few" ? r - 0.5 : r) + (ring ? `<circle class="rg" cx="${X}" cy="${Y}" r="${(r - 0.35).toFixed(2)}"/>` : "");
-    });
-  }
-  const dashed = (v) => `<line class="q" x1="${(STRIP * v).toFixed(1)}" x2="${(STRIP * v).toFixed(1)}" y1="0" y2="${H.toFixed(1)}"/>`;
-  const same = topic.comments.filter(together).length;
-  const said = report.groups.length > 1 ? `${same} comments with all groups on the same side, ${topic.comments.length - same} with groups on opposite sides` : `${topic.comments.length} comments by consensus`;
-  return `<svg class="strip" viewBox="0 0 ${STRIP} ${H.toFixed(1)}" width="${STRIP}" height="${H.toFixed(1)}" role="img" aria-label="${said}">${dashed(1 - line)}${dashed(line)}<line class="ax" x1="0" x2="${STRIP}" y1="${(above + 0.5).toFixed(1)}" y2="${(above + 0.5).toFixed(1)}"/>${s}</svg>`;
 }
 
 /* ---- the topics by importance and group-informed consensus ----

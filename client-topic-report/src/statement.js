@@ -61,7 +61,7 @@ export function statementPage(report, links, t) {
   const others = report.statements.length < 2 ? "" : `<nav class="sec oth" aria-label="Collective statements"><h2>The others</h2><ul>${report.statements.map((o) => `<li><a href="${links.statement(o.id)}"${o === t ? ' aria-current="page"' : ""}>${esc(o.name)}</a></li>`).join("")}</ul></nav>`;
   return (
     `<main class="stats vals one"><nav class="crumb"><a href="${links.report}">All collective statements</a></nav>${freshnessNotice(report)}${card(report, links, t, { alone: true })}` +
-    `<section class="sec"><h2>Each part and the comment it comes from</h2><ol class="trace">${trace}</ol></section>${notIn}` +
+    `<section class="sec"><h2>Citations</h2><ol class="trace">${trace}</ol></section>${notIn}` +
     `<section class="sec"><h2>How this one was generated</h2><dl class="fx">${madeRows(t.statement.made)}` +
     row("Inclusion threshold", reach) +
     chosen +

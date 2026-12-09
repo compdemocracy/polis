@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { howPage } from "../src/how.js";
+import { evidence } from "../src/marks.js";
 import { everyComment, overviewPage, topicBody, topicByTopic } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { statementPage } from "../src/statement.js";
@@ -39,7 +40,7 @@ test("a topic with no text has its numbers alone", () => {
   absent(html, /data-share|data-order|data-scatter/);
   assert.equal(html.split('class="card gc"').length, 1, "no card without words for it");
   assert.match(text, /The comments most representative of the groups/);
-  assert.match(text, /On 64 of the 154 comments, all groups agree/);
+  absent(text, /comments, all groups agree/);
 });
 
 test("a topic with no text beside topics that have one", () => {
@@ -95,11 +96,71 @@ test("once a comment was taken out, a statement's page does not say what the mod
   assert.match(text, /Since then 1 comment was taken out of this report, with every sentence that rested on it\./);
 });
 
-test("that the statements are about what all groups agree on is said only where it is so", () => {
+test("how many comments all groups agree on is not said, nor that the statements are about those", () => {
   const doc = fixture("three-groups.report");
-  absent(textOf(overviewPage(readDocument(doc), links)), /are about those/, "a comment all groups disagree with is in the statement");
-  doc.topics.find((t) => t.statement).statement.sentences.pop();
-  assert.match(textOf(overviewPage(readDocument(doc), links)), /The collective statements are about those\./);
+  const without = structuredClone(doc);
+  without.topics.find((t) => t.statement).statement.sentences.pop();
+  for (const d of [doc, without, fixture("biodiversity.report")]) {
+    const html = overviewPage(readDocument(d), links);
+    absent(textOf(html), /comments, all groups agree|are about those/);
+    absent(html, /class="after"/);
+  }
+});
+
+test("the top of the page: no order to choose, and the drawing chooser is the group voting mini graphic", () => {
+  const html = overviewPage(readDocument(fixture("three-groups.report")), links);
+  absent(html, /data-order|class="order"|Order of the page/);
+  absent(textOf(html), /Statements first|Topic by topic|Votes after a sentence/);
+  assert.match(html, /<p class="label">Group voting mini graphic<\/p><div class="seg mgs">/);
+  assert.match(html, /data-colours="cvd"/, "the colours stay");
+  assert.equal(html.split("data-drawing=").length - 1, 3, "rows, lanes and pile stay");
+});
+
+test("how the groups differ: no group order, a black line, no 'clearly' in the legend, the mini graphic in each row", () => {
+  const report = readDocument(fixture("three-groups.report"));
+  const html = overviewPage(report, links);
+  const differ = html.slice(html.indexOf('id="differ"'), html.indexOf("</section>", html.indexOf('id="differ"')));
+  absent(textOf(differ), /above Group|clearly on opposite sides|not clearly/);
+  assert.match(textOf(differ), /% agree.*% disagree/);
+  const rows = [...differ.matchAll(/<li class="lr big">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+  assert.ok(rows.length > 0);
+  for (const row of rows) {
+    absent(textOf(row), /\d+ agree, \d+ disagree|\d+ pass/, "the counts are in the picture, not in words");
+    assert.match(row, /<span class="pic" data-picture="\d+"><svg class="mg mg-rows"/);
+    assert.match(row, /<span class="im"><b>[\d,]+<\/b> of [\d,]+<\/span>/);
+    assert.match(row, /aria-label="[^"]*Group [A-Z]: \d+ agree, \d+ disagree, \d+ pass\./, "the counts are still spoken");
+  }
+  assert.match(differ, /<span class="im">said important<\/span>/, "the column head is unchanged");
+});
+
+test("a row of the comments most representative of the groups opens without its status or importance; elsewhere they stay", () => {
+  const report = readDocument(fixture("three-groups.report"));
+  for (const c of report.comments) {
+    const row = textOf(evidence(report, c, true));
+    absent(row, /consensus to include|too few votes|important to/);
+    assert.match(row, new RegExp(`comment ${c.id}`));
+    assert.match(textOf(evidence(report, c)), /consensus to include|too few votes/);
+  }
+});
+
+test("the topics table: each row has the topic's mini chart; no above or below the line", () => {
+  const report = readDocument(fixture("biodiversity.report"));
+  const page = overviewPage(report, links);
+  const html = page.slice(page.indexOf('id="table"'), page.indexOf('id="read"'));
+  absent(html, /class="strip"|Above the line|Below:|on the same side|opposite sides/);
+  for (const t of report.topics) assert.match(html, new RegExp(`<span class="swarm mini" data-swarm="${t.id}" data-mini></span>`));
+  assert.match(textOf(html), /Each dot is a comment\. Dashed: the inclusion threshold/);
+});
+
+test("the statement's own page calls its sources citations; the how page says collective statements", () => {
+  const report = readDocument(fixture("three-groups.report"));
+  const page = statementPage(report, links, report.topicById.get("1_1"));
+  assert.match(page, /<h2>Citations<\/h2><ol class="trace">/);
+  absent(textOf(page), /Each part and the comment it comes from/);
+  const how = textOf(howPage(report, links));
+  assert.match(how, /generated the collective statements/);
+  absent(how, /generated the statements/);
+  assert.match(how, /generated the narrative reports/);
 });
 
 test("the orders offered are those that mean something", () => {

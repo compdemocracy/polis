@@ -188,10 +188,6 @@ main {
 .mg .ink.few {
   fill: #a0a5ae;
 }
-.mg .half {
-  stroke: var(--ground);
-  stroke-width: 1;
-}
 .mg .guide {
   stroke: var(--rule);
   stroke-width: 1;
@@ -657,12 +653,6 @@ main {
   color: var(--ink2);
   font-weight: 400;
 }
-.strip line {
-  stroke: var(--ink3);
-}
-.strip .q {
-  stroke: var(--rule);
-}
 .sr.open {
   border-bottom-color: var(--ink);
 }
@@ -963,10 +953,9 @@ main {
   .c-i .ml {
     color: var(--imp);
   }
-  .c-g .strip {
+  .c-g .swarm.mini {
     flex: 1;
     min-width: 0;
-    height: 36px;
   }
   .c-g em {
     min-width: 3em;
@@ -1063,12 +1052,6 @@ main {
   display: grid;
   gap: 14px;
   align-content: start;
-}
-.order .label {
-  margin-bottom: 5px;
-}
-.order button {
-  white-space: nowrap;
 }
 #statements,
 .tps {
@@ -1316,9 +1299,6 @@ main {
   .st {
     padding: 16px 16px 18px;
   }
-  .order button {
-    min-height: 38px;
-  }
 }
 
 /* ---- a comment is one symbol everywhere ----
@@ -1477,25 +1457,21 @@ main {
   grid-template-columns: 30px minmax(0, 1fr) 146px 136px 298px 158px;
   gap: 0 16px;
 }
-.strip {
+.swarm.mini {
   flex: none;
+  width: 250px;
+  margin: 0;
 }
-.strip .ax {
-  stroke: var(--ink);
+.swarm.mini svg {
+  pointer-events: none;
 }
-.strip .q {
-  stroke: var(--ink3);
-  stroke-dasharray: 3 3;
-}
-.strip .xx {
+.swarm.mini .xx {
   stroke-width: 1.2;
 }
-.strip .pt2.few {
+.swarm.mini .pt2.few {
   stroke-width: 1;
 }
-.strip .rg {
-  fill: none;
-  stroke: var(--ink);
+.swarm.mini .rg {
   stroke-width: 1.1;
 }
 .cg-h i {
@@ -1584,17 +1560,15 @@ main {
   .ls {
     padding-left: 0;
   }
-  .c-g .strip {
+  .c-g .swarm.mini {
     flex: 1;
-    width: 100%;
-    height: auto !important;
+    width: auto;
   }
   .sr-h {
     grid-template-columns: 24px minmax(0, 1fr) !important;
   }
 }
 @media (max-width: 720px) {
-  .order button,
   .share {
     min-height: 40px;
   }
@@ -1836,9 +1810,6 @@ p + .tw {
   margin-top: 8px;
   color: var(--ink2);
 }
-.after {
-  margin-top: 18px;
-}
 .gs {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1939,20 +1910,13 @@ p + .tw {
   line-height: 1.4;
   color: var(--ink);
 }
-.cnt .ps2 {
-  display: inline;
-}
-.cnt > span {
-  display: block;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--ink2);
-  white-space: nowrap;
-}
-.cnt b {
-  display: inline-block;
-  width: 13px;
+.lb .im {
   color: var(--ink);
+  font-weight: 300;
+}
+.lb .im b {
+  color: var(--imp);
+  font-weight: 700;
 }
 .lane {
   min-width: 0;
@@ -1972,7 +1936,7 @@ p + .tw {
   position: absolute;
   top: 9px;
   height: 2px;
-  background: #9aa1ac;
+  background: var(--ink);
 }
 .lane.op .ln {
   top: 7.5px;
@@ -2031,11 +1995,6 @@ p + .tw {
   top: 4px;
   height: 2px;
   background: #9aa1ac;
-}
-.lk.op .ln {
-  top: 2.5px;
-  height: 5px;
-  background: var(--ink);
 }
 .lk.few .ln {
   background: none;
@@ -2105,12 +2064,6 @@ p + .tw {
   .ax3 {
     letter-spacing: -0.02em;
     margin: 0;
-  }
-  .cnt span {
-    letter-spacing: -0.03em;
-  }
-  .cnt .ps2 {
-    display: none;
   }
 }
 /* nobody could say important: the ladder and the table without that column */

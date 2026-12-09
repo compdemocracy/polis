@@ -2,7 +2,7 @@
    statements, the topics by importance and consensus, every topic, and how to
    read it. A topic with no narrative report and no statement has its numbers. */
 import { freshnessNotice } from "./freshness.js";
-import { hasScatter, strip } from "./charts.js";
+import { hasScatter } from "./charts.js";
 import { DRAWINGS, commentRows, dotMark, evidence, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
 import { finding } from "./report.js";
@@ -16,14 +16,11 @@ const example = (report) => report.comments.slice().sort((a, b) => b.important -
 
 function header(report) {
   const c = example(report);
-  const order = report.statements.length
-    ? `<div class="order" role="group" aria-label="Order of the page"><p class="label">Order</p><div class="seg"><button type="button" data-order="first" ${pressed(true)}>Statements first</button><button type="button" data-order="topic" ${pressed(false)}>Topic by topic</button></div></div>`
-    : "";
   const drawings = DRAWINGS.map(([key, name]) => `<button type="button" data-drawing="${key}" ${pressed(key === "rows")} aria-label="${name}">${c ? picture(report, c, key) : ""}<span>${name}</span></button>`).join("");
   const options =
     '<div class="opts" role="group" aria-label="Colours and drawing"><div><p class="label">Colours</p><div class="seg">' +
     `<button type="button" data-colours="standard" ${pressed(true)}>Standard</button><button type="button" data-colours="cvd" ${pressed(false)}>Colour-blind</button></div></div>` +
-    (report.groups.length ? `<div><p class="label">Votes after a sentence</p><div class="seg mgs">${drawings}</div></div>` : "") +
+    (report.groups.length ? `<div><p class="label">Group voting mini graphic</p><div class="seg mgs">${drawings}</div></div>` : "") +
     "</div>";
   const fact = (value, words, cls = "") => `<li><b${cls}>${value}</b><span>${words}</span></li>`;
   const counted = (n, word) => fact(num(n), word + (n === 1 ? "" : "s"));
@@ -36,7 +33,7 @@ function header(report) {
     counted(report.topics.length, "topic"),
     report.byImportance ? fact(pct(report.importance), "of votes said important", ' class="imp"') : "",
   ].join("");
-  return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${order}${options}</div></div><ul class="facts six">${facts}</ul></header>`;
+  return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${options}</div></div><ul class="facts six">${facts}</ul></header>`;
 }
 
 /* ---- the plot ---- */
@@ -115,7 +112,7 @@ const shareBar = (report, t) => {
 
 function row(report, t) {
   const important = !report.byImportance ? "" : `<span class="c-i"><b class="ml">Important</b>${shareBar(report, t)}<em>${t.importance === null ? "" : pct(t.importance)}</em></span>`;
-  const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b>${strip(report, t)}<em>${t.consensus.toFixed(2)}</em></span>`;
+  const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b><span class="swarm mini" data-swarm="${t.id}" data-mini></span><em>${t.consensus.toFixed(2)}</em></span>`;
   const texts = (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "");
   return (
     `<section class="sr${t.narrative ? " full" : ""}" id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="false"><span class="rk">${t.place}</span>` +
@@ -142,12 +139,11 @@ export function topicOrders(report) {
 function stripLegend(report) {
   const has = (kind) => report.topics.flatMap((t) => t.comments).filter((c) => c.kind === kind);
   const li = (mark, text) => `<li>${mark}${text}</li>`;
-  const several = report.groups.length > 1 ? "<li><b>Above the line:</b>&nbsp;all groups are on the same side</li><li><b>Below:</b>&nbsp;groups are on opposite sides</li>" : "";
   const yes = has("yes");
   const no = has("no");
   const agreeing = yes.every((c) => c.sameSide || report.groups.length === 1) ? `: ${report.say.agree}` : "";
   return (
-    `<ul class="lg ls"><li>Each dot is a comment.</li>${several}<li><b>Dashed:</b>&nbsp;the inclusion threshold</li>` +
+    `<ul class="lg ls"><li>Each dot is a comment.</li><li><b>Dashed:</b>&nbsp;the inclusion threshold</li>` +
     (report.statements.length ? li(dotMark("yes", true), "in the collective statement") : "") +
     (yes.length ? li(dotMark("yes"), "enough consensus to include" + agreeing) : "") +
     (no.length ? li(dotMark("no"), rejectedWords(report, no) === report.say.disagree ? `enough to include: ${report.say.disagree}` : "enough to include, on disagreeing") : "") +
