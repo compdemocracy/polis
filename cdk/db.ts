@@ -21,7 +21,7 @@ export default (self: Construct, vpc: cdk.aws_ec2.IVpc) => {
     engine: rds.DatabaseInstanceEngine.postgres({version: rds.PostgresEngineVersion.VER_17 }),
     instanceType: ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.LARGE),
     vpc,
-    allocatedStorage: 20,
+    allocatedStorage: 40,
     maxAllocatedStorage: 100,
     storageType: rds.StorageType.GP2,
     credentials: rds.Credentials.fromGeneratedSecret('dbUser'),

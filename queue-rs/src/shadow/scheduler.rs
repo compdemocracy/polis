@@ -900,10 +900,9 @@ impl<'a> Scheduler<'a> {
     /// memory: a named run of the env not yet ended is taken up and watched
     /// (so at most one is in flight, whatever was lost); a conversation whose
     /// newest finished keyword run is already named by this namer (the same
-    /// selection and comment-set digests) or already asked about (its key
-    /// taken, unless every earlier ask kept keyword names and was admitted
-    /// before today) is passed over; otherwise the day's spend so far plus
-    /// this run's bound once for each of the queue's attempts must be within
+    /// selection and comment-set digests) or already asked about is passed
+    /// over. `db::naming_sources` releases eligible keyword fallbacks on a
+    /// later UTC day. Each new ask reserves its bound for every attempt under
     /// the daily limit (`plan::naming_room`).
     /// The namer is fixed: `plan::shadow_naming`. No line names a code or a
     /// conversation id.

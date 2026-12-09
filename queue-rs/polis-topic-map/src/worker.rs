@@ -641,8 +641,20 @@ impl Worker {
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
         let text_job = crate::report_text::read_job(&mut reader, &self.cfg.env, job)
             .map_err(Fail::Transient)?;
-        let blocs = crate::blocs_storage::read_job(&mut reader, &self.cfg.env, job)
-            .map_err(Fail::Transient)?;
+        let blocs = match crate::blocs_storage::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?
+        {
+            Some((zid, inputs)) => {
+                let created = crate::blocs_storage::source_created_at(
+                    &mut reader,
+                    &self.cfg.env,
+                    &inputs.report.run.job_id,
+                )
+                .map_err(Fail::Transient)?;
+                Some((zid, inputs, created))
+            }
+            None => None,
+        };
         let numbers = if blocs.is_none() {
             crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
                 .map_err(Fail::Transient)?
@@ -690,13 +702,13 @@ impl Worker {
                     "text".to_owned(),
                     vec![text_job.task.part()],
                 )
-            } else if let Some((zid, inputs)) = blocs {
+            } else if let Some((zid, inputs, created)) = blocs {
                 drop(reader);
                 #[cfg(feature = "db-tests")]
                 if let Some(before) = self.before_calculation.take() {
                     before();
                 }
-                let wire = crate::blocs_storage::select(&inputs, zid, job)
+                let wire = crate::blocs_storage::select(&inputs, zid, job, created.as_deref())
                     .map_err(|e| Fail::BlocsRefusal(crate::blocs_storage::refusal_code(&e)))?;
                 (
                     inputs.report.run.job_id,
@@ -704,7 +716,7 @@ impl Worker {
                     crate::blocs_storage::FAMILY,
                     wire,
                     "numbers".to_owned(),
-                    vec!["document", "sha256"],
+                    vec!["document", "sha256", crate::blocs_storage::capture::PART],
                 )
             } else if let Some((zid, inputs)) = numbers {
                 drop(reader);

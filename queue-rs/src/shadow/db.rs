@@ -456,30 +456,22 @@ pub struct NamingSource {
     /// The run (`job_id`) and its `config_effective`, or `None` when it has
     /// no finished keyword run yet.
     pub source: Option<(String, Value)>,
-    /// A named run by the same namer of the same comments has succeeded with
-    /// the model's names: under the same rule, with the same selection and
-    /// comment-set digests as the source, and its output manifest does not record the topic model as
-    /// `keywords` (the fallback), or it was admitted today (UTC, by the
-    /// database's clock): a fallback of these comments today holds every
-    /// keyword run of them, not only its own source, until the next day. A
-    /// run whose manifest cannot be found counts as named, so nothing is
-    /// asked again on a guess.
+    /// A successful run under this rule already covers both source digests
+    /// for this namer. Only a verified keyword fallback can expire at the
+    /// next UTC day boundary (see `naming_sources`). A verified fallback
+    /// with a single completed `topic_names_call` record whose outcome is
+    /// `too_large` does not expire.
     pub named: bool,
-    /// A named run of this very source by the same namer exists that is not
-    /// a fallback admitted before today (UTC, by the database's clock): one
-    /// in any state but succeeded on keyword names, or any admitted today.
-    /// Such a source is not asked again; one whose named runs all kept
-    /// keyword names on earlier days is asked once more, counted against
-    /// today's limit.
+    /// This source already has a run by this namer, in any state, other
+    /// than a keyword fallback eligible for another ask on this UTC day.
     pub asked: bool,
     /// How many named runs of this very source by the same namer exist: the
     /// next ask's key (`plan::asked_again`).
     pub asks: i64,
     /// A named run by the same namer under another of the three rules that
     /// names exactly the comments this source laid out
-    /// (`plan::same_comments_under_another_rule`), counted as `named` is
-    /// (succeeded, or a fallback admitted today): its job id and its rule,
-    /// the oldest first. Its names are these comments' names, so the source
+    /// (`plan::same_comments_under_another_rule`). Same eligibility as
+    /// `named`. Gives the oldest matching job id and rule. Its names are these comments' names, so the source
     /// is not named again: two identical comment sets of one conversation
     /// are named once.
     pub names_from: Option<(String, String)>,
@@ -552,7 +544,9 @@ pub fn naming_state(
 /// rule's scope (newest first, one row), two existence checks and a count
 /// over the same range, and for each named run met there its own attempts
 /// and their manifest lines, and the named runs under the other rules of the
-/// same comment-set digest (`names_from`). At most three targets for each of
+/// same comment-set digest (`names_from`); for a fallback admitted before
+/// today, its attempt's own log lines by `polis_queue_logs`'s primary key
+/// (env, attempt_id, seq), for its structured naming step. At most three targets for each of
 /// `RULE_LIST_MAX` conversations, the list's own bound. It reads only `delphi_jobs`, `polis_queue_attempts` and
 /// `polis_queue_logs`, which the read login already reads.
 pub fn naming_sources(
@@ -570,17 +564,29 @@ pub fn naming_sources(
         .iter()
         .map(|(_, s)| super::plan::rule_scope(s))
         .collect();
-    // A named run "fell back" when it succeeded and its finalized output
-    // manifest (the `manifest` line of one of its attempts whose SHA-256 the
-    // run record holds) names the topic model `keywords`. Read by the run's
-    // own attempts (`polis_queue_attempts` (env, job_id, lease_epoch)) and
-    // their log lines (`polis_queue_logs` (env, attempt_id, seq)).
-    const FELL_BACK: &str = "n.status = 'succeeded' AND EXISTS (\
+    // Only the digest-matched final manifest establishes that keyword names
+    // were stored. Only one completed topic_names_call from that attempt
+    // can establish a repeatable refusal. The namer's two too_large checks
+    // use the hierarchy size and the counted prompt size before any request.
+    // Every other keyword fallback retries on a later UTC day: over_run_cap
+    // depends on prices and settings, provider/access and namer_failed errors
+    // can clear, and reply validation describes a single response. Missing,
+    // malformed, conflicting or unfamiliar outcomes also leave the retry open.
+    const RETRYABLE_FALLBACK: &str = "n.status = 'succeeded' AND EXISTS (\
         SELECT 1 FROM public.polis_queue_attempts a JOIN public.polis_queue_logs g \
           ON g.env = a.env AND g.attempt_id = a.attempt_id AND g.stream = 'manifest' \
         WHERE a.env = $1 AND a.job_id = n.job_id \
           AND CASE WHEN sha256(convert_to(g.line, 'UTF8')) = n.output_manifest_digest \
-                   THEN g.line::jsonb #>> '{models,topic}' END = 'keywords')";
+                   THEN g.line::jsonb #>> '{models,topic}' END = 'keywords' \
+          AND ARRAY(SELECT CASE WHEN step ->> 'status' = 'ok' AND payload IS JSON OBJECT WITH UNIQUE KEYS \
+                                THEN step ->> 'outcome' END \
+                    FROM public.polis_queue_logs o \
+                    CROSS JOIN LATERAL (SELECT substr(o.line, length('delphi_step/1 ') + 1) AS payload) raw \
+                    CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(payload, 'jsonb') \
+                                                    THEN payload::jsonb END AS step) parsed \
+                    WHERE o.env = a.env AND o.attempt_id = a.attempt_id AND o.stream = 'stdout' \
+                      AND starts_with(o.line, 'delphi_step/1 ') AND step ->> 'step' = 'topic_names_call') \
+              <> ARRAY['too_large'])";
     let sql = format!(
         "WITH d AS (SELECT date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') \
                            AT TIME ZONE 'UTC' AS start) \
@@ -594,12 +600,12 @@ pub fn naming_sources(
                          = s.config_effective #>> '{{shadow,selection_sha256}}' \
                      AND n.config_effective #>> '{{shadow,comment_set_sha256}}' \
                          = s.config_effective #>> '{{shadow,comment_set_sha256}}' \
-                     AND NOT (n.created_at < d.start AND {FELL_BACK})), \
+                     AND NOT (n.created_at < d.start AND {RETRYABLE_FALLBACK})), \
                 s.job_id IS NOT NULL AND EXISTS (SELECT 1 FROM public.delphi_jobs n, d \
                    WHERE n.env = $1 AND n.zid = l.zid \
                      AND n.config_effective ->> 'names_of' = s.job_id::text \
                      AND n.config_effective #>> '{{shadow,namer}}' = $3 \
-                     AND NOT (n.created_at < d.start AND {FELL_BACK})), \
+                     AND NOT (n.created_at < d.start AND {RETRYABLE_FALLBACK})), \
                 (SELECT count(*) FROM public.delphi_jobs n \
                    WHERE s.job_id IS NOT NULL AND n.env = $1 AND n.zid = l.zid \
                      AND n.config_effective ->> 'names_of' = s.job_id::text \
@@ -616,7 +622,7 @@ pub fn naming_sources(
                      AND n.config_effective #>> '{{shadow,namer}}' = $3 \
                      AND n.config_effective #>> '{{shadow,comment_set_sha256}}' \
                          = s.config_effective #>> '{{shadow,comment_set_sha256}}' \
-                     AND NOT (n.created_at < d.start AND {FELL_BACK})) \
+                     AND NOT (n.created_at < d.start AND {RETRYABLE_FALLBACK})) \
          FROM unnest($2::int[], $4::text[], $5::text[]) WITH ORDINALITY AS l(zid, selection, scope, ord) \
          LEFT JOIN LATERAL (SELECT j.job_id, j.config_effective FROM public.delphi_jobs j \
                 WHERE j.env = $1 AND j.zid = l.zid AND j.status = 'succeeded' \

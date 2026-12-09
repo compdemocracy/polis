@@ -694,12 +694,9 @@ pub fn naming_reserve(bound: i64) -> i64 {
     bound.saturating_mul(NAMING_ATTEMPTS)
 }
 
-/// The admission of the `asks`-th earlier ask's successor of the same
-/// source: the first ask (`asks` 0) keeps its key; a source asked again
-/// after earlier named runs that all kept keyword names (on a later UTC day,
-/// `db::naming_sources`) gets the key `<first key>:<asks + 1>`, so the queue
-/// makes a new job rather than answering `existing`, and a restart that asks
-/// again the same day, reading the same history, gets the same key back.
+/// Keep the first ask's key. For an eligible later-day retry
+/// (`db::naming_sources`), append the next ask number so the queue creates
+/// one new job and a restart reading the same history uses the same key.
 pub fn asked_again(mut admission: Admission, asks: i64) -> Admission {
     if asks > 0 {
         admission.key = format!("{}:{}", admission.key, asks + 1);

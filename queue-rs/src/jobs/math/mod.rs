@@ -11,6 +11,10 @@
 //! (`POLIS_JOBS_MATH_KINDS`), and it starts only with its one switch
 //! (`POLIS_JOBS_MATH_WORKER=1`).
 //!
+//! The built-in program applies its conversation list before computation:
+//! an unlisted claim is parked in the claiming transaction, preserving the
+//! job and its attempt budget until a later list includes it.
+//!
 //! One job at a time: claim, read the job's context, run its step with the
 //! lease renewed by the existing heartbeat, then finish in one transaction
 //! (`store::finish`). A failed attempt ends through `pq_end_attempt`; once
@@ -46,6 +50,7 @@ pub mod admission;
 pub mod due;
 pub mod observe;
 pub mod pace;
+pub mod phase;
 pub mod steps;
 pub mod store;
 
@@ -317,6 +322,10 @@ pub enum Outcome {
 /// can only be a hint to read what is stored.
 pub type AfterCommit = Box<dyn FnMut(&mut postgres::Client, &JobContext) + Send>;
 
+/// Unlisted jobs parked in one claim pass before yielding to the loop's pace
+/// and shutdown check.
+const UNLISTED_PARK_PASS_LIMIT: usize = 64;
+
 /// A running math worker: its configuration, its two connections (the queue
 /// calls through `Rpc`, the math tables on `db`), its owner id and steps.
 pub struct Worker {
@@ -326,6 +335,8 @@ pub struct Worker {
     db: postgres::Client,
     owner: Uuid,
     kinds: Vec<MathKind>,
+    conversations: Option<Vec<i32>>,
+    more_to_park: bool,
     steps: Steps,
     counters: Counters,
     reaper: Reaper,
@@ -394,6 +405,8 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         db,
         owner: Uuid::new_v4(),
         kinds: cfg.math_kinds.iter().copied().collect(),
+        conversations: None,
+        more_to_park: false,
         steps,
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
@@ -458,62 +471,134 @@ impl Worker {
     /// never reissued: its exact token is renewed, and if that fails it is
     /// left for its lease to end.
     pub fn claim(&mut self) -> Result<Option<Lease>> {
+        self.more_to_park = false;
         let kinds: Vec<&str> = self.kinds.iter().map(|k| k.name()).collect();
+        let conversations = self.conversations.clone();
+        let started = Instant::now();
+        let mut parked = 0usize;
         for priority in 0..=2i16 {
-            let attempt = Uuid::new_v4();
-            let args = [
-                json!(self.cfg.env),
-                json!(priority),
-                json!(self.owner.to_string()),
-                json!(attempt.to_string()),
-                json!(self.cfg.lease_seconds),
-                json!(WorkerClass::MathCompute.name()),
-                json!(kinds),
-            ];
-            let reply = match self
-                .rpc
-                .call_typed("pq_claim", &crate::PQ_CLAIM_KINDS, &args)?
-            {
-                Completion::Committed(r) => r,
-                Completion::Unknown(r) => {
-                    if r["outcome"] != "owned" {
-                        continue;
-                    }
-                    let hb = self.rpc.call(
-                        "pq_heartbeat",
-                        &[
-                            json!(self.cfg.env),
-                            r["job_id"].clone(),
-                            json!(self.owner.to_string()),
-                            json!(attempt.to_string()),
-                            r["lease_epoch"].clone(),
-                            json!(self.cfg.lease_seconds),
-                        ],
-                    );
-                    match hb {
-                        Ok(Completion::Committed(h)) if h["outcome"] == "owned" => r,
-                        _ => {
-                            line(&format!(
-                                "uncertain claim of job {} not renewed; its lease will end it",
-                                r["job_id"].as_str().unwrap_or("?")
-                            ));
-                            continue;
+            loop {
+                let attempt = Uuid::new_v4();
+                let claimed = if let Some(conversations) = conversations.as_deref() {
+                    self.claim_listed(priority, attempt, conversations)?
+                } else {
+                    let args = [
+                        json!(self.cfg.env),
+                        json!(priority),
+                        json!(self.owner.to_string()),
+                        json!(attempt.to_string()),
+                        json!(self.cfg.lease_seconds),
+                        json!(WorkerClass::MathCompute.name()),
+                        json!(kinds),
+                    ];
+                    self.rpc
+                        .call_typed("pq_claim", &crate::PQ_CLAIM_KINDS, &args)?
+                };
+                let reply = match claimed {
+                    Completion::Committed(r) => r,
+                    Completion::Unknown(r) => {
+                        if r["outcome"] != "owned" {
+                            break;
+                        }
+                        let hb = self.rpc.call(
+                            "pq_heartbeat",
+                            &[
+                                json!(self.cfg.env),
+                                r["job_id"].clone(),
+                                json!(self.owner.to_string()),
+                                json!(attempt.to_string()),
+                                r["lease_epoch"].clone(),
+                                json!(self.cfg.lease_seconds),
+                            ],
+                        );
+                        match hb {
+                            Ok(Completion::Committed(h)) if h["outcome"] == "owned" => r,
+                            _ => {
+                                line(&format!(
+                                    "uncertain claim of job {} not renewed; its lease will end it",
+                                    r["job_id"].as_str().unwrap_or("?")
+                                ));
+                                break;
+                            }
                         }
                     }
+                };
+                match reply["outcome"].as_str() {
+                    Some("owned") => {
+                        let lease = Lease::of_claim(&reply, self.owner)?;
+                        anyhow::ensure!(
+                            lease.attempt_id == attempt,
+                            "claim reply attempt mismatch"
+                        );
+                        Counters::bump(&self.counters.claimed);
+                        return Ok(Some(lease));
+                    }
+                    Some("none") => break,
+                    Some("parked") => {
+                        parked += 1;
+                        if parked >= UNLISTED_PARK_PASS_LIMIT
+                            || started.elapsed() >= pace::PASS_LIMIT
+                        {
+                            self.more_to_park = true;
+                            return Ok(None);
+                        }
+                    }
+                    other => anyhow::bail!("unexpected claim outcome {other:?}"),
                 }
-            };
-            match reply["outcome"].as_str() {
-                Some("owned") => {
-                    let lease = Lease::of_claim(&reply, self.owner)?;
-                    anyhow::ensure!(lease.attempt_id == attempt, "claim reply attempt mismatch");
-                    Counters::bump(&self.counters.claimed);
-                    return Ok(Some(lease));
-                }
-                Some("none") => continue,
-                other => anyhow::bail!("unexpected claim outcome {other:?}"),
             }
         }
         Ok(None)
+    }
+
+    /// Claim and defer an unlisted job in one transaction. No capture,
+    /// manifest or vote is read for it, and parking preserves its attempt
+    /// budget. A crash cannot leave the intermediate claim committed alone.
+    /// The queue's reaper makes it eligible again after fifteen minutes;
+    /// widening the list then runs the original job at its original update.
+    fn claim_listed(
+        &mut self,
+        priority: i16,
+        attempt: Uuid,
+        conversations: &[i32],
+    ) -> Result<Completion> {
+        let (env, owner, seconds) = (
+            self.cfg.env.clone(),
+            self.owner,
+            i32::try_from(self.cfg.lease_seconds)?,
+        );
+        let kinds: Vec<String> = self.kinds.iter().map(|k| k.name().to_owned()).collect();
+        let mut tx = self.db()?.transaction()?;
+        tx.batch_execute(store::BOUNDS)?;
+        let mut reply: Value = tx
+            .query_one(
+                "SELECT public.pq_claim($1,$2,$3,$4,$5,'math_compute',$6)",
+                &[&env, &priority, &owner, &attempt, &seconds, &kinds],
+            )?
+            .try_get(0)?;
+        if reply["outcome"] == "owned" {
+            let lease = Lease::of_claim(&reply, owner)?;
+            let zid: i32 = tx
+                .query_one(
+                    "SELECT zid FROM public.math_job_admissions WHERE env=$1 AND job_id=$2",
+                    &[&env, &lease.job_id],
+                )?
+                .try_get(0)?;
+            if !conversations.contains(&zid) {
+                let epoch: i64 = lease.lease_epoch.parse()?;
+                reply = tx
+                    .query_one(
+                        "SELECT public.pq_park($1,$2,$3,$4,$5,'math_conversation_not_listed',true, \
+                     clock_timestamp() + interval '15 minutes')",
+                        &[&env, &lease.job_id, &owner, &attempt, &epoch],
+                    )?
+                    .try_get(0)?;
+                anyhow::ensure!(reply["outcome"] == "parked", "math_unlisted_park_failed");
+            }
+        }
+        Ok(match tx.commit() {
+            Ok(()) => Completion::Committed(reply),
+            Err(_) => Completion::Unknown(reply),
+        })
     }
 
     /// Claim one job and run it.
@@ -544,6 +629,7 @@ impl Worker {
 
     /// Runs one claimed attempt to its end.
     pub fn run_claimed(&mut self, lease: &Lease) -> Result<Outcome> {
+        let _phase = phase::enter(phase::Phase::Capture);
         self.transition(lease, "queued", "running", None);
         let context = store::job_context(self.db()?, lease);
         let ctx = match context {
@@ -600,6 +686,7 @@ impl Worker {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
                 Ok(read) => {
+                    let _phase = phase::enter(phase::Phase::Step);
                     let started = Instant::now();
                     let ran = run_step(step, &ctx, read, max);
                     self.computing += started.elapsed();
@@ -609,6 +696,7 @@ impl Worker {
             },
             None => StepRun::Done(Err(StepFailure::permanent("math_kind_without_step"))),
         };
+        let write_phase = phase::enter(phase::Phase::Write);
         let ran = match ran {
             StepRun::Done(ran) => ran,
             StepRun::TimedOut => {
@@ -680,7 +768,18 @@ impl Worker {
                 return self.fail(lease, Some(&ctx), &failure);
             }
         };
+        drop(write_phase);
+        let _phase = phase::enter(phase::Phase::Idle);
         if outcome == Outcome::Succeeded {
+            if due::KINDS.contains(&ctx.kind) {
+                line(&format!(
+                    "completed {} job {} for conversation {} tick {}",
+                    ctx.kind.name(),
+                    lease.job_id,
+                    ctx.zid,
+                    ctx.order_key
+                ));
+            }
             if ctx.kind == MathKind::Repness {
                 self.observe(&ctx);
             }
@@ -749,6 +848,7 @@ impl Worker {
         settings: &due::MathSettings,
         pace: &mut Pace,
     ) -> Result<admission::PassReport> {
+        self.conversations = Some(settings.conversations.iter().copied().collect());
         admission::pass_paced(self.db()?, settings, pace)
     }
 
@@ -819,6 +919,7 @@ impl Worker {
         root: Option<Uuid>,
         failure: &StepFailure,
     ) -> Result<Outcome> {
+        let _phase = phase::enter(phase::Phase::Write);
         let code = failure.checked_code();
         let mut args = lease.identity();
         args.extend([
@@ -1127,6 +1228,17 @@ impl Program for Built {
                 a.math_tick
             ));
         }
+        for acted in &report.acted {
+            if let admission::Outcome::Deferred(r) = &acted.outcome {
+                line(&format!(
+                    "deferred {} for conversation {} tick {}: {}",
+                    acted.kind.name(),
+                    r.zid,
+                    r.math_tick,
+                    r.reason
+                ));
+            }
+        }
         for (kind, r) in report.refused() {
             line(&format!(
                 "refused {} for conversation {} tick {}: {}",
@@ -1276,6 +1388,7 @@ pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop:
         let mut wait = pace.wait_for(spent);
         match passed {
             Ok(Pass::Ran { .. }) => {}
+            Ok(Pass::Idle) if worker.more_to_park => {}
             Ok(Pass::Idle) => wait = wait.max(cfg.poll),
             Err(e) => errors.push(format!("pass failed: {}", described(&e))),
         }

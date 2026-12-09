@@ -10,8 +10,8 @@
 //! `in-conv` list, the in-conversation set, the base clusters and the chosen
 //! groups (each as a set of sets of participants, the groups unfolded through
 //! the base clusters; never by cluster id), the chosen k as a document shows
-//! it (the larger of the number of groups and the highest group id plus one,
-//! read the same way on both sides, because an emptied group is dropped), and
+//! it (the count of distinct groups, read the same way on both sides, because
+//! group ids are lineage ids and an emptied group is dropped), and
 //! the comments chosen for representativeness and for consensus with their
 //! order, their direction and their counts. Floats within the tolerance: the
 //! PCA's centre and components (matched by comment, never by position), the
@@ -709,14 +709,10 @@ fn placed_differently(rust: &Clusters, python: &Clusters) -> usize {
 }
 
 /// The k a document with these groups shows (`polis_pca_kmeans::seed`, "The
-/// chosen k"): the larger of the number of groups and the highest id plus one.
+/// chosen k"): the count of distinct groups, or none when there are none.
 fn document_k(groups: &[GroupCluster]) -> Option<usize> {
-    groups
-        .iter()
-        .filter_map(|g| usize::try_from(g.id).ok())
-        .map(|id| id + 1)
-        .max()
-        .map(|k| k.max(groups.len()))
+    let k = groups.iter().map(|g| g.id).collect::<BTreeSet<_>>().len();
+    (k > 0).then_some(k)
 }
 
 /// The discrete part of a representativeness entry.

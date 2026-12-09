@@ -61,7 +61,23 @@ fn freshness_counts_regression_and_failure() {
     let f = fixture();
     let mut s = stored(&f);
     let d = document::decode(&s.documents[0]).unwrap();
-    s.captures.insert(d.digest.clone(),serde_json::to_vec(&json!({"schema":"polis-blocs.metadata/1","read_at_ms":1000,"freshness":{"vote_count":5,"comment_count":3}})).unwrap());
+    let capture = Capture::new(
+        &"c".repeat(64),
+        1000,
+        Some(polis_topic_map::blocs_storage::capture::CaptureFreshness {
+            vote_count: 5,
+            comment_count: 3,
+        }),
+        polis_topic_map::blocs_storage::capture::CaptureMath {
+            env: "test".into(),
+            tick: 7,
+        },
+        "00000000-0000-4000-8000-000000000001",
+        None,
+    )
+    .unwrap();
+    s.captures
+        .insert(d.digest.clone(), capture.encode().unwrap().into_bytes());
     for (v, c, time, status) in [
         (Some(5), Some(3), 1001, "fresh"),
         (Some(6), Some(3), 1001, "stale"),
