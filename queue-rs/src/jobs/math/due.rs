@@ -972,9 +972,10 @@ fn decide_own(view: &View) -> std::result::Result<Act, NotDue> {
 /// Where a refused update that would have started a new root is recorded:
 /// on the ended chain the due query read (or the one this action stops),
 /// when that chain is due again only because the tick moved past the newest
-/// tick it admitted or refused. None when there is no chain, the tick went
-/// down, or this action supersedes it: a new stopped root records the
-/// refusal then, once per such event.
+/// tick it admitted or refused, or when an already-ended chain is retrying a
+/// pending capture timeout at or above what its tail allows. None when there
+/// is no chain, the tick went down, or this action supersedes it: a new
+/// stopped root records the refusal then, once per such event.
 pub fn refusal_home(due: &Due, tick: i64) -> Option<(Uuid, ChainState)> {
     let chain = due.view.chain.as_ref()?;
     let own_end = due.ends.iter().find(|e| !matches!(e, End::Replaced { .. }));
@@ -984,8 +985,13 @@ pub fn refusal_home(due: &Due, tick: i64) -> Option<(Uuid, ChainState)> {
         (None, ended) => ended,
     };
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key)?;
-    (tick > base || (retry_attempt(chain.refused_reason.as_deref()).is_some() && chain.retry_ready))
-        .then_some((chain.root_job_id, state))
+    let retry_fits = own_end.is_none()
+        && chain.pending_capture_retry()
+        && chain.retry_ready
+        && chain.tail.as_ref().is_none_or(|tail| {
+            tail.tick < tick || (tail.capture_timeout_placeholder && tail.tick <= tick)
+        });
+    (tick > base || retry_fits).then_some((chain.root_job_id, state))
 }
 
 #[cfg(test)]
@@ -1250,6 +1256,89 @@ mod tests {
             Some(chain(ChainState::Active, Some((5, Some("running"))), None)),
         ));
         assert_eq!(refusal_home(&d, 2), None);
+    }
+
+    #[test]
+    fn refusal_home_never_writes_a_lower_tick_onto_a_stopped_chain_with_a_retry_marker() {
+        let due_of = |v: View| match decide(&v) {
+            Decision::Act { ends, start } => Due {
+                view: v,
+                ends,
+                start,
+            },
+            Decision::NotDue(n) => panic!("{n:?}"),
+        };
+        // Stopped chain with a consumed retry marker (refused_order_key == tail.tick).
+        let mut consumed = chain(ChainState::Stopped, Some((11, Some("dead"))), Some(11));
+        consumed.refused_reason = Some("capture_retry: SQLSTATE 57014; attempt:1".into());
+        consumed.retry_ready = true;
+        assert!(!consumed.pending_capture_retry());
+        let d = due_of(view(MathKind::Pca, Some(10), Some(consumed.clone())));
+        assert_eq!(refusal_home(&d, 10), None);
+        assert_eq!(
+            decide(&view(MathKind::Pca, Some(11), Some(consumed.clone()))),
+            Decision::NotDue(NotDue::Waiting)
+        );
+        let d = due_of(view(MathKind::Pca, Some(12), Some(consumed)));
+        assert_eq!(
+            refusal_home(&d, 12),
+            Some((Uuid::from_u128(1), ChainState::Stopped))
+        );
+
+        // Stopped chain with an unconsumed pending retry (refused_order_key > tail.tick).
+        let mut pending = chain(ChainState::Stopped, Some((11, Some("dead"))), Some(12));
+        pending.refused_reason = Some("capture_retry: SQLSTATE 57014; attempt:1".into());
+        pending.retry_ready = true;
+        assert!(pending.pending_capture_retry());
+        let d = due_of(view(MathKind::Pca, Some(10), Some(pending.clone())));
+        assert_eq!(refusal_home(&d, 10), None);
+        let d = due_of(view(MathKind::Pca, Some(11), Some(pending.clone())));
+        assert_eq!(refusal_home(&d, 11), None);
+        let d = due_of(view(MathKind::Pca, Some(12), Some(pending.clone())));
+        assert_eq!(
+            refusal_home(&d, 12),
+            Some((Uuid::from_u128(1), ChainState::Stopped))
+        );
+        let d = due_of(view(MathKind::Pca, Some(13), Some(pending)));
+        assert_eq!(
+            refusal_home(&d, 13),
+            Some((Uuid::from_u128(1), ChainState::Stopped))
+        );
+
+        // Active chain stopped by this action with a consumed retry marker.
+        let mut active_dead = chain(ChainState::Active, Some((11, Some("dead"))), Some(11));
+        active_dead.refused_reason = Some("capture_retry: SQLSTATE 57014; attempt:1".into());
+        active_dead.retry_ready = true;
+        let d = due_of(view(MathKind::Pca, Some(10), Some(active_dead.clone())));
+        assert_eq!(refusal_home(&d, 10), None);
+        let d = due_of(view(MathKind::Pca, Some(12), Some(active_dead)));
+        assert_eq!(
+            refusal_home(&d, 12),
+            Some((Uuid::from_u128(1), ChainState::Stopped))
+        );
+
+        // Timeout placeholder chain: same or higher tick reuses it, lower tick starts a new one.
+        let mut placeholder = chain(ChainState::Stopped, Some((10, Some("cancelled"))), Some(10));
+        placeholder
+            .tail
+            .as_mut()
+            .unwrap()
+            .capture_timeout_placeholder = true;
+        placeholder.refused_reason = Some("capture_retry: SQLSTATE 57014; attempt:1".into());
+        placeholder.retry_ready = true;
+        assert!(placeholder.pending_capture_retry());
+        let d = due_of(view(MathKind::Pca, Some(9), Some(placeholder.clone())));
+        assert_eq!(refusal_home(&d, 9), None);
+        let d = due_of(view(MathKind::Pca, Some(10), Some(placeholder.clone())));
+        assert_eq!(
+            refusal_home(&d, 10),
+            Some((Uuid::from_u128(1), ChainState::Stopped))
+        );
+        let d = due_of(view(MathKind::Pca, Some(11), Some(placeholder)));
+        assert_eq!(
+            refusal_home(&d, 11),
+            Some((Uuid::from_u128(1), ChainState::Stopped))
+        );
     }
     #[test]
     fn a_succeeded_job_whose_result_is_gone_stops_its_chain() {

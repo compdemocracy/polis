@@ -1488,6 +1488,238 @@ fn a_capture_retry_cannot_restart_a_permanent_failure_at_the_same_update() {
 }
 
 #[test]
+fn a_lower_tick_after_a_consumed_capture_retry_keeps_growing_backoff() {
+    let mut db = Db::new();
+    db.slow_documents();
+    let s = settings(&[1]);
+    // 1. Active chain succeeds at tick 2, times out at tick 3 (attempt:1),
+    //    recovers and admits tick 3 on the same chain, then tick 3 dies.
+    db.tick(1, 2);
+    let first = the_one(&pass(&db, &s), MathKind::Pca);
+    finish(&db, &[]);
+    db.slow_tick(1, 3, 30.0);
+    let root = deferred(&pass(&db, &s)).root_job_id;
+    assert_eq!(root, first.root_job_id);
+    db.tick(1, 3);
+    age_retry(&mut db, root, 61);
+    let recovered = the_one(&pass(&db, &s), MathKind::Pca);
+    assert_eq!(recovered.root_job_id, root);
+    finish(&db, &[MathKind::Pca]);
+    assert_eq!(db.chain(root).state, ChainState::Stopped);
+    assert_eq!(
+        refusal(&mut db, root),
+        (
+            Some(3),
+            Some("tick:3;unread:57014".into()),
+            Some("capture_retry: SQLSTATE 57014; attempt:1".into()),
+        )
+    );
+    // 2. After the old retry window elapses, math_tick drops below tail.tick
+    //    and times out. Must open a new placeholder chain instead of
+    //    overwriting root.refused_order_key with a lower tick.
+    age_retry(&mut db, root, 61);
+    db.slow_tick(1, 1, 30.0);
+    let r = pass(&db, &s);
+    let first_retry = deferred(&r);
+    let retry_root = first_retry.root_job_id;
+    assert_ne!(retry_root, root, "must not overwrite stopped chain {root}");
+    assert_eq!(first_retry.math_tick, 1);
+    assert_eq!(
+        first_retry.reason,
+        "capture_retry: SQLSTATE 57014; attempt:1"
+    );
+    assert_eq!(
+        db.refused(root),
+        Some(3),
+        "stopped chain's consumed refusal must stay untouched"
+    );
+    // 3. Immediate retries must wait without touching math_main, and repeated
+    //    timeouts must back off 1 -> 2 -> 4 -> 8 -> 15 -> 15 min on retry_root,
+    //    reporting SQLSTATE 57014 each time.
+    for (attempt, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
+        let before = Instant::now();
+        for _ in 0..3 {
+            let idle = pass(&db, &s);
+            assert!(
+                idle.acted.iter().all(|a| a.kind != MathKind::Pca),
+                "immediate pass must wait during backoff (attempt {attempt}): {idle:?}"
+            );
+            assert_eq!(idle.database, None);
+        }
+        assert!(
+            before.elapsed() < Duration::from_secs(1),
+            "waiting passes must not hit the 2s capture timeout"
+        );
+        age_retry(&mut db, retry_root, wait - 1);
+        let before = Instant::now();
+        assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, retry_root, wait + 1);
+        let r = pass(&db, &s);
+        let next = deferred(&r);
+        assert_eq!(next.root_job_id, retry_root);
+        assert_eq!(next.math_tick, 1);
+        assert_eq!(
+            next.reason,
+            format!("capture_retry: SQLSTATE 57014; attempt:{}", attempt + 1)
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
+        2
+    );
+    // 4. Built::admit surfaces the timeout as a database error (triggering Trouble).
+    age_retry(&mut db, retry_root, 901);
+    let mut worker = db.worker(fixed_steps());
+    let mut program = Built::with(fixed_steps, Some(s.clone()));
+    let mut pace = Pace::none();
+    let err = program.admit(&mut worker, &mut pace).unwrap_err();
+    assert!(
+        err.to_string().contains("SQLSTATE 57014"),
+        "Built::admit must report the database timeout: {err:#}"
+    );
+    // 5. Once healthy and past the backoff, tick 1 recovers cleanly.
+    db.tick(1, 1);
+    age_retry(&mut db, retry_root, 901);
+    let a = the_one(&pass(&db, &s), MathKind::Pca);
+    assert_eq!(a.math_tick, 1);
+    assert_ne!(a.root_job_id, root);
+    assert_ne!(a.root_job_id, retry_root);
+    finish(&db, &[]);
+    assert!(
+        store::result(&mut db.login(), ENV, a.job_id)
+            .unwrap()
+            .is_some()
+    );
+    db.assert_no_orphan();
+}
+
+#[test]
+fn a_lower_tick_matching_a_prior_timeout_still_backs_off_and_recovers() {
+    // Case A: consumed retry at tick 2, chain dies at tick 3, then tick drops
+    // back to 2 (matching the stopped chain's own refused_order_key/source_id)
+    // and times out.
+    {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        db.tick(1, 1);
+        let first = the_one(&pass(&db, &s), MathKind::Pca);
+        finish(&db, &[]);
+        db.slow_tick(1, 2, 30.0);
+        let root = deferred(&pass(&db, &s)).root_job_id;
+        assert_eq!(root, first.root_job_id);
+        db.tick(1, 2);
+        age_retry(&mut db, root, 61);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        finish(&db, &[]);
+        db.tick(1, 3);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        finish(&db, &[MathKind::Pca]);
+        assert_eq!(db.chain(root).state, ChainState::Stopped);
+        age_retry(&mut db, root, 61);
+        db.slow_tick(1, 2, 30.0);
+        let r = pass(&db, &s);
+        let retry = deferred(&r);
+        let retry_root = retry.root_job_id;
+        assert_ne!(retry_root, root);
+        assert_eq!(retry.reason, "capture_retry: SQLSTATE 57014; attempt:1");
+        let before = Instant::now();
+        assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, retry_root, 61);
+        let r2 = pass(&db, &s);
+        let retry2 = deferred(&r2);
+        assert_eq!(retry2.root_job_id, retry_root);
+        assert_eq!(retry2.reason, "capture_retry: SQLSTATE 57014; attempt:2");
+        db.tick(1, 2);
+        age_retry(&mut db, retry_root, 121);
+        let a = the_one(&pass(&db, &s), MathKind::Pca);
+        assert_eq!(a.math_tick, 2);
+        finish(&db, &[]);
+        db.assert_no_orphan();
+    }
+
+    // Case B: earlier placeholder at tick 1 recovered to active chain C2 at
+    // tick 1 -> tick 2, then tick drops back to 1 (superseding C2) and times
+    // out. The old placeholder must not make the new timeout return Skipped.
+    {
+        let mut db = Db::new();
+        db.slow_documents();
+        let s = settings(&[1]);
+        db.slow_tick(1, 1, 30.0);
+        let old_placeholder = deferred(&pass(&db, &s)).root_job_id;
+        db.tick(1, 1);
+        age_retry(&mut db, old_placeholder, 61);
+        let c2 = the_one(&pass(&db, &s), MathKind::Pca).root_job_id;
+        finish(&db, &[]);
+        db.tick(1, 2);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, c2);
+        finish(&db, &[]);
+        db.slow_tick(1, 1, 30.0);
+        let r = pass(&db, &s);
+        let retry = deferred(&r);
+        let retry_root = retry.root_job_id;
+        assert_ne!(retry_root, old_placeholder);
+        assert_ne!(retry_root, c2);
+        assert_eq!(retry.reason, "capture_retry: SQLSTATE 57014; attempt:1");
+        let before = Instant::now();
+        assert!(pass(&db, &s).acted.iter().all(|a| a.kind != MathKind::Pca));
+        assert!(before.elapsed() < Duration::from_secs(1));
+        age_retry(&mut db, retry_root, 61);
+        let r2 = pass(&db, &s);
+        let retry2 = deferred(&r2);
+        assert_eq!(retry2.root_job_id, retry_root);
+        assert_eq!(retry2.reason, "capture_retry: SQLSTATE 57014; attempt:2");
+        db.assert_no_orphan();
+    }
+
+    // Case C: permanent refusal (capture_too_large) at a lower tick on a
+    // stopped chain with a consumed retry marker, including concurrent
+    // admitters, records one new stopped chain and never loops.
+    {
+        let mut db = Db::new();
+        db.slow_documents();
+        let mut s = settings(&[1]);
+        db.tick(1, 2);
+        let first = the_one(&pass(&db, &s), MathKind::Pca);
+        finish(&db, &[]);
+        db.slow_tick(1, 3, 30.0);
+        let root = deferred(&pass(&db, &s)).root_job_id;
+        assert_eq!(root, first.root_job_id);
+        db.tick(1, 3);
+        age_retry(&mut db, root, 61);
+        assert_eq!(the_one(&pass(&db, &s), MathKind::Pca).root_job_id, root);
+        finish(&db, &[MathKind::Pca]);
+        assert_eq!(db.chain(root).state, ChainState::Stopped);
+        age_retry(&mut db, root, 61);
+        db.tick(1, 1);
+        s.max_capture_bytes = 16;
+        let reports = race(&db, &s, 4);
+        assert!(reports.iter().all(|r| r.failed.is_empty()), "{reports:?}");
+        let refusals: Vec<_> = reports
+            .iter()
+            .flat_map(|r| r.acted.iter())
+            .filter_map(|a| match &a.outcome {
+                Outcome::Refused(x) if x.math_tick == 1 => Some(x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refusals.len(), 1, "{reports:?}");
+        assert_ne!(refusals[0].root_job_id, root);
+        assert_eq!(
+            db.count("SELECT count(*) FROM math_job_chains WHERE kind='math_pca'"),
+            2
+        );
+        assert!(
+            pass(&db, &s).acted.is_empty(),
+            "permanent refusal at lower tick must not be retried"
+        );
+        db.assert_no_orphan();
+    }
+}
+
+#[test]
 fn repeated_capture_timeouts_back_off_durably_and_stop_growing_at_fifteen_minutes() {
     let mut db = Db::new();
     db.slow_documents();

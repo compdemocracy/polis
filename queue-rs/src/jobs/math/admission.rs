@@ -1155,6 +1155,7 @@ fn refuse(
     let old_reason = view
         .chain
         .as_ref()
+        .filter(|c| c.pending_capture_retry())
         .and_then(|c| c.refused_reason.as_deref());
     let retry_wait = due::retry_attempt(old_reason).map(due::retry_seconds);
     let refused = |root_job_id| {
@@ -1273,24 +1274,37 @@ fn refuse(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
             &[&lock],
         )?;
-        // Under the lock, an admitter that refused this same update first has
-        // committed: its chain is read here, and this one records nothing.
-        let taken: bool = tx
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM public.math_job_chains WHERE env = $1 AND zid = $2 \
-                 AND kind = $3 AND chain_key = $4 AND (state = 'active' \
-                 OR (refused_order_key = $5 AND refused_source_id = $6)))",
-                &[
-                    &settings.env,
-                    &view.zid,
-                    &view.kind.name(),
-                    &view.chain_key.as_str(),
-                    &tick,
-                    &source_id,
-                ],
-            )?
-            .try_get(0)?;
-        if taken {
+        // Under the lock, compare against the newest chain (same ordering as
+        // `due::ended_sql`), so an older chain's historical refusal for the
+        // same tick cannot block a new refusal while a concurrent admitter's
+        // newly committed chain or updated refusal still deduplicates.
+        let expected = (
+            view.chain.as_ref().map(|c| c.root_job_id),
+            view.chain.as_ref().and_then(|c| c.refused_order_key),
+            view.chain.as_ref().and_then(|c| c.refused_reason.clone()),
+        );
+        let row = tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM public.math_job_chains WHERE env = $1 AND zid = $2 \
+               AND kind = $3 AND chain_key = $4 AND state = 'active'), \
+               n.root_job_id, n.refused_order_key, n.refused_reason \
+             FROM (SELECT 1) _ \
+             LEFT JOIN LATERAL ( \
+               SELECT root_job_id, refused_order_key, refused_reason \
+               FROM public.math_job_chains \
+               WHERE env = $1 AND zid = $2 AND kind = $3 AND chain_key = $4 \
+               ORDER BY created_at DESC, root_job_id DESC LIMIT 1 \
+             ) n ON true",
+            &[
+                &settings.env,
+                &view.zid,
+                &view.kind.name(),
+                &view.chain_key.as_str(),
+            ],
+        )?;
+        let active: bool = row.try_get(0)?;
+        let newest: (Option<Uuid>, Option<i64>, Option<String>) =
+            (row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
+        if active || newest != expected {
             tx.rollback()?;
             return Ok(Outcome::Skipped(
                 "another admitter recorded this update first".into(),
