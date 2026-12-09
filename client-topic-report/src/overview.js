@@ -1,14 +1,14 @@
 /* /report_polis2_beta/<report id>: a table of contents, how the groups differ,
-   how to read it, the collective statements, and the topics by importance and
+   the collective statements, and the topics by importance and
    consensus, every one open. A topic with no narrative report and no statement
    has its numbers, and in the table, where those would be, the words that it can
    be generated with an Anthropic key. */
 import { freshnessNotice } from "./freshness.js";
 import { hasScatter } from "./charts.js";
-import { DRAWINGS, commentRows, evidence, picture } from "./marks.js";
+import { DRAWINGS, commentRows, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
 import { finding } from "./report.js";
-import { cards, dotKinds, methodLink, sentence, statementKind, swarmBox, votesLegend } from "./parts.js";
+import { cards, dotKinds, methodLink, sentence, statementKind, swarmBox } from "./parts.js";
 import { esc, list, num, pct, plural, spelled } from "./words.js";
 
 const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
@@ -16,7 +16,7 @@ const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
 /* The comment important to the most people; where nobody could say, the one most people voted on. */
 const example = (report) => report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
 
-/* The choice of drawing for every group voting mini graphic on the page; it stands after how to read it. */
+/* The choice of drawing for every group voting mini graphic on the page; it stands after how the groups differ. */
 function drawingChooser(report) {
   if (!report.groups.length) return "";
   const c = example(report);
@@ -167,21 +167,6 @@ function table(report, links) {
   return `<section class="table${without}" id="table"><div class="bar2"><div class="tl"><h2>Topics</h2>${tableLegend(report)}</div><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
 }
 
-/* ---- how to read it ---- */
-function reading(report) {
-  const c = example(report);
-  if (!c) return "";
-  const where = report.models.length ? "After a sentence stand the votes it rests on, one small picture for each comment." : "Beside a comment in a list stands a small picture of its votes.";
-  const pictures = report.groups.length ? `<p>${where} <b>Choose any of them to read the comment.</b></p>${votesLegend()}` : "";
-  const which = report.byImportance ? '<p><span class="imp">Violet is importance</span>: the people who ticked “important” as they voted. This is the comment important to the most people:</p>' : "<p>This is the comment the most people voted on:</p>";
-  const sw = (cls, text) => `<span><i class="sw ${cls}"></i>${text}</span>`;
-  return (
-    `<section class="text" id="read"><h2>How to read it</h2>${pictures}${which}<div class="ev is-open">${evidence(report, c, false)}</div>` +
-    '<p class="note">Each bar is drawn twice. Above, the whole group, with those who never saw the comment left empty. Below, the votes of those who did.</p>' +
-    `<p class="key votes">${sw("a", "Agree")}${sw("d", "Disagree")}${sw("p", "Pass")}${sw("u", "Did not see it")}</p></section>`
-  );
-}
-
 /* The statements, most important topic first; then those that rest on a comment
    all groups disagree with, which is consensus too, under a heading of their own. */
 function statements(report, links) {
@@ -211,7 +196,6 @@ function contents(report, links, has) {
     '<nav class="toc" id="contents" aria-label="Contents"><p class="label">Contents</p><ol>' +
     item("#top", "Overview") +
     (has.differ ? item("#differ", "How the groups differed") : "") +
-    (has.read ? item("#read", "How to read it") : "") +
     (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
     (report.statements.length ? item("#statements", "Collective statements" + count(report.statements.length), list(report.statements, "s-")) : "") +
     (report.topics.length ? item("#table", "Every topic" + count(report.topics.length), list(report.topics, "t-")) : "") +
@@ -231,11 +215,10 @@ function phoneBar(report) {
 }
 
 export function overviewPage(report, links) {
-  const read = reading(report);
   const differ = groupsSection(report, example(report));
-  const has = { read: !!read, differ: !!differ };
+  const has = { differ: !!differ };
   return (
-    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}<div class="col">${read}</div>${drawingChooser(report)}` +
+    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}${drawingChooser(report)}` +
     `${statements(report, links)}${plot(report)}${table(report, links)}` +
     `<div class="col"><section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>${phoneBar(report)}`
   );

@@ -27,15 +27,19 @@ for (const [name, doc] of documents) {
   });
 }
 
-test("the contents stand first, then how the groups differ, how to read it, the statements, every topic, and how it was generated", () => {
+test("the contents stand first, then how the groups differ, the statements, every topic, and how it was generated", () => {
   const html = overviewPage(readDocument(fixture("three-groups.report")), links);
-  const at = ['id="contents"', 'id="differ"', 'id="read"', 'id="statements"', "data-scatter", 'id="table"', 'id="made"'].map((s) => html.indexOf(s));
+  const at = ['id="contents"', 'id="differ"', 'id="statements"', "data-scatter", 'id="table"', 'id="made"'].map((s) => html.indexOf(s));
   assert.ok(at.every((v) => v > 0), String(at));
   assert.deepEqual(at.slice().sort((a, b) => a - b), at);
 });
 
-test("how to read it no longer says how people were put into groups", () => {
-  for (const name of NAMES) absent(textOf(overviewPage(readDocument(fixture(name)), links)), /People were put into groups|by nothing else|Each group counts the same here/);
+test("how to read it is gone, and its contents entry with it", () => {
+  for (const [name, doc] of documents) {
+    const html = overviewPage(readDocument(doc), links);
+    absent(html, /id="read"|href="#read"|class="ev is-open"/, name);
+    absent(textOf(html), /How to read it|Each bar is drawn twice|Choose any of them to read the comment|Violet is importance|People were put into groups|by nothing else|Each group counts the same here/, name);
+  }
 });
 
 test("what sets the groups apart is gone, and its contents entry with it; nothing about the groups is left at the bottom", () => {
@@ -77,13 +81,12 @@ test("the contents: bold, at the top, each entry going to a part that is on the 
     const report = readDocument(doc);
     const html = overviewPage(report, links);
     const nav = html.slice(html.indexOf('<nav class="toc" id="contents"'), html.indexOf("</nav>") + 6);
-    assert.ok(nav.length > 6 && html.indexOf(nav) < html.indexOf('id="read"'), name);
+    assert.ok(nav.length > 6 && html.indexOf(nav) < html.indexOf('id="made"'), name);
     for (const [, id] of nav.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), `${name}: #${id}`);
     const top = [...nav.replace(/<ul class="sub">[\s\S]*?<\/ul>/g, "").matchAll(/<li><a href="[^"]*">([^<]*)/g)].map((m) => m[1].trim());
-    const want = ["Overview", html.includes('id="differ"') && "How the groups differed", html.includes('id="read"') && "How to read it", report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
+    const want = ["Overview", html.includes('id="differ"') && "How the groups differed", report.topics.some((t) => t.narrative) && "Narrative reports", report.statements.length && "Collective statements", "Every topic", "How was this generated?"].filter(Boolean);
     assert.deepEqual(top, want, name);
     absent(nav, /href="#apart"|sets the groups apart/, name);
-    if (html.includes('id="differ"') && html.includes('id="read"')) assert.ok(html.indexOf('id="differ"') < html.indexOf('id="read"'), `${name}: the page in the contents' order`);
     assert.match(nav, new RegExp(`Every topic <small>${report.topics.length}</small>`), name);
     const small = report.topics.length <= CONTENTS_LISTS_TOPICS_UP_TO;
     for (const t of report.topics) assert.equal(nav.includes(`<a href="#t-${t.id}">`), small, `${name}: topic ${t.id} listed only in a small report`);
@@ -211,7 +214,7 @@ test("how many comments all groups agree on is not said, nor that the statements
   }
 });
 
-test("the top of the page: no order to choose; the group voting mini graphic chooser stands after how to read it, which follows how the groups differ", () => {
+test("the top of the page: no order to choose; the group voting mini graphic chooser stands right after how the groups differ, where how to read it was", () => {
   const html = overviewPage(readDocument(fixture("three-groups.report")), links);
   absent(html, /data-order|class="order"|Order of the page/);
   absent(textOf(html), /Statements first|Topic by topic|Votes after a sentence/);
@@ -224,9 +227,8 @@ test("the top of the page: no order to choose; the group voting mini graphic cho
   const chooser = html.indexOf('<div class="mgc"');
   const differEnds = html.indexOf("</section>", html.indexOf('id="differ"'));
   assert.ok(differEnds > html.indexOf("The comments most representative of the groups"));
-  const readEnds = html.indexOf("</section>", html.indexOf('id="read"'));
-  assert.ok(html.indexOf('id="read"') > differEnds, "how to read it after how the groups differ");
-  assert.ok(chooser > readEnds && chooser < html.indexOf('id="statements"'), "just after how to read it");
+  assert.equal(html.slice(differEnds, chooser), "</section>", "just after how the groups differ");
+  assert.ok(chooser < html.indexOf('id="statements"'));
 });
 
 test("one arrangement of the page: no topic by topic", () => {
@@ -291,19 +293,6 @@ test("a comment opened from a sentence in a group card has no status line; opene
     absent(evidence(report, c, false), /class="km-t"|consensus to include|too few votes/);
     assert.ok(evidence(report, c, false).includes(`<p class="ev-t">`), "its text stays");
     assert.match(evidence(report, c), /class="km-t"/);
-  }
-});
-
-test("in how to read it, the example comment shown open has no status line; elsewhere an opened comment keeps it", () => {
-  for (const name of NAMES) {
-    const report = readDocument(fixture(name));
-    if (!report.groups.length) continue;
-    const html = overviewPage(report, links);
-    const read = html.slice(html.indexOf('id="read"'), html.indexOf("</section>", html.indexOf('id="read"')));
-    const ev = read.slice(read.indexOf('<div class="ev is-open">'), read.indexOf('<p class="note">'));
-    assert.ok(ev.includes('class="ev-t"'), `${name}: the example is there`);
-    absent(ev, /class="km-t"|consensus to include|too few votes/, name);
-    for (const c of report.comments) assert.match(evidence(report, c), /class="km-t"/, `${name}: comment ${c.id} opened elsewhere keeps its status`);
   }
 });
 
@@ -491,7 +480,7 @@ test("how the groups differ starts with the key, and each group card's name mark
     const n = report.groups.length;
     const c = report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
     const differ = html.slice(html.indexOf('id="differ"'), html.indexOf("</section>", html.indexOf('id="differ"')));
-    // The key: right after the heading, the example comment of how to read it, its mini graphic with each group's letter joined to its row.
+    // The key: right after the heading, the comment important to the most people, its mini graphic with each group's letter joined to its row.
     assert.ok(differ.startsWith(`id="differ"><h2>How the groups differ</h2><figure class="key1"><div class="call" data-key="${c.id}">`), name);
     const key = differ.slice(differ.indexOf('<figure class="key1">'), differ.indexOf("</figure>") + 9);
     assert.equal(key, `<figure class="key1"><div class="call" data-key="${c.id}">${callout(report, c, "rows")}</div><figcaption>${esc(c.text)}</figcaption></figure>`, name);

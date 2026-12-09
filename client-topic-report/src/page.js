@@ -207,7 +207,7 @@ function toTop() {
 function sectionNow() {
   const bar = document.querySelector(".pbar");
   const line = (bar ? bar.getBoundingClientRect().bottom : 0) + 1;
-  const parts = all("#top, #contents, #read, #differ, #statements, #reject, #table, #made, .sr");
+  const parts = all("#top, #contents, #differ, #statements, #reject, #table, #made, .sr");
   return parts.filter((el) => el.getBoundingClientRect().top <= line).pop() || parts[0];
 }
 function sortFromBar(select) {

@@ -157,10 +157,6 @@ main {
   line-height: 1.2;
   margin-bottom: 18px;
 }
-.text p + p,
-.text .ev + p {
-  margin-top: 14px;
-}
 .mg {
   display: inline-block;
   vertical-align: -2px;
@@ -279,8 +275,7 @@ main {
 .sw.d {
   background: repeating-linear-gradient(45deg, var(--disagree) 0 2px, var(--disagree-t) 2px 4px);
 }
-.fan .p,
-.sw.p {
+.fan .p {
   background: var(--pass);
 }
 .fanw {
@@ -313,10 +308,6 @@ main {
   height: 10px;
   margin-right: 7px;
   vertical-align: -1px;
-}
-.sw.u {
-  background: #fff;
-  box-shadow: inset 0 0 0 1px var(--ink);
 }
 .sw.round {
   width: 11px;
@@ -1330,10 +1321,6 @@ main {
   height: 10px;
   margin-right: 6px;
 }
-.text .lg {
-  margin: 12px 0 16px;
-  font-size: 14px;
-}
 .plate .lg {
   font-size: 14px;
 }
@@ -1754,7 +1741,6 @@ p + .tw {
 #differ,
 #statements,
 #table,
-#read,
 #apart,
 #contents,
 #made {

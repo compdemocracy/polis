@@ -151,7 +151,7 @@ const keyBlock = (report, c) => (c ? `<figure class="key1"><div class="call" dat
 
 const SPACE = String.fromCharCode(160); // one that does not break, so "Group A" stays on one line
 
-/* `example` is the comment of how to read it, drawn as the key. */
+/* `example` is the comment important to the most people (where nobody could say, the one most voted on), drawn as the key. */
 export function groupsSection(report, example) {
   if (report.groups.length < 2) return "";
   const lists = report.groups.map((g) => g.representative.filter((id) => report.byId.has(id)));
