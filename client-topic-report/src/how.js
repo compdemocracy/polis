@@ -66,14 +66,14 @@ export function howPage(report, links) {
   }
   if (report.models.length) {
     step(
-      "What was checked",
+      null,
       `By a program, for every text: each part names the comments it rests on, and they are comments it was allowed to use.${report.statements.length ? " For a statement, every one had enough consensus to include." : ""}${report.difference ? " For how the groups differ, what each part claims a group did is what the group’s votes say." : ""} A text that fails is not shown.`,
     );
-    step("What another run would do", "The groups, the topics and the counts would come out the same, or nearly. The sentences would not. A model asked again words it differently, and may choose other comments.");
+    step(null, "The groups, the topics and the counts would come out the same, or nearly. The sentences would not. A model asked again words it differently, and may choose other comments.");
   }
-  const items = steps.map(([title, body], i) => `<li id="step-${i + 1}"><h2>${title}</h2>${body}</li>`).join("");
+  const items = steps.map(([title, body], i) => `<li id="step-${i + 1}">${title ? `<h2>${title}</h2>` : ""}${body}</li>`).join("");
   return (
     `<main class="stats vals how"><nav class="crumb"><a href="${links.report}">${report.statements.length ? "All collective statements" : "The report"}</a></nav>` +
-    `<header class="top"><h1>How was this generated?</h1><p class="desc">${esc(report.title)}</p><p class="desc">What ran, in order, from the records kept of it.</p></header>${freshnessNotice(report)}<ol class="steps2">${items}</ol></main>`
+    `<header class="top"><h1>How was this generated?</h1><p class="desc">${esc(report.title)}</p></header>${freshnessNotice(report)}<ol class="steps2">${items}</ol></main>`
   );
 }

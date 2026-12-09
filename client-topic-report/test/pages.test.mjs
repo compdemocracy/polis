@@ -177,6 +177,21 @@ test("what was taken out is counted, and its words are nowhere", () => {
   assert.match(textOf(howPage(report, links)), /the 9 that participants were shown.*Since then 1 comment was taken out of it/);
 });
 
+test("how it was generated: the last two steps have no heading, and there is no line under the title", () => {
+  for (const name of NAMES) {
+    const report = readDocument(fixture(name));
+    const html = howPage(report, links);
+    absent(textOf(html), /What was checked|What another run would do|What ran, in order|records kept of it/, name);
+    absent(html, /<h2><\/h2>/, name);
+    assert.equal((html.match(/<p class="desc">/g) || []).length, 1, name);
+    if (report.models.length) {
+      const steps = html.split('<li id="step-').slice(1);
+      for (const s of steps.slice(-2)) assert.ok(!s.includes("<h2>") && s.includes("<p>"), name);
+      for (const s of steps.slice(0, -2)) assert.ok(s.includes("<h2>"), name);
+    }
+  }
+});
+
 test("once a comment was taken out, a statement's page does not say what the model was given or used", () => {
   const report = readDocument(fixture("three-groups.reader"));
   const text = textOf(statementPage(report, links, report.topicById.get("1_1")));

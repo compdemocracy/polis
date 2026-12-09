@@ -193,6 +193,9 @@ describe('Topic report page', () => {
     cy.location('pathname').should('equal', `${PAGE}/how`)
     drawn()
     cy.get('.steps2 > li').should('have.length', 9)
+    // The last two steps have no heading; the title has only the report's name under it.
+    cy.get('.steps2 > li h2').should('have.length', 7)
+    cy.get('.how .top .desc').should('have.length', 1)
     cy.contains('a', 'All collective statements').click()
     cy.location('pathname').should('equal', PAGE)
   })
