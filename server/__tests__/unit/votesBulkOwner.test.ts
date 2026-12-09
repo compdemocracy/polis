@@ -1,7 +1,7 @@
 /**
  * Who may import a vote CSV into a conversation (POST /api/v3/votes-bulk).
  *
- * The delphi_enabled claim is checked first, exactly as before: a caller
+ * In the default claim mode, delphi_enabled is checked first: a caller
  * without it gets the reply it always got, and nothing is read. A caller WITH
  * the claim must also own the conversation the request names, or be a site
  * administrator (a uid in ADMIN_UIDS, read by shape as the Delphi routes read
@@ -118,6 +118,7 @@ let mappable: boolean;
 beforeEach(() => {
   jest.clearAllMocks();
   (Config as { adminUIDs: string }).adminUIDs = VALID_ADMIN_LIST;
+  (Config as { delphiEntitlement: string }).delphiEntitlement = "claim";
   ownerRows = [{ owner: OWNER_UID }];
   occupied = false;
   mappable = true;
@@ -426,5 +427,30 @@ describe.each(adminListShapes)(
         expectNothingImported();
       }
     });
+  }
+);
+
+// Exercise the complete import after row-based authorization with the same
+// declared CSV and downstream assertions as the default claim path above.
+test.each(["claim_or_db", "db"])(
+  "%s: a row-only owner imports the declared CSV",
+  async (source) => {
+    (Config as { delphiEntitlement: string }).delphiEntitlement = source;
+    const original = mockQuery.getMockImplementation()!;
+    mockQuery.mockImplementation((sql, params) =>
+      sql.includes("FROM delphi_entitlements")
+        ? Promise.resolve([{ "?column?": 1 }])
+        : original(sql, params)
+    );
+    const reply = await post(
+      { uid: OWNER_UID, delphiEnabled: false },
+      { csv: DECLARED_CSV }
+    );
+    expect(reply).toEqual({ status: 200, body: PROCESSING, replies: 1 });
+    expect(mockQuery.mock.calls[0]).toEqual([
+      "SELECT 1 FROM delphi_entitlements WHERE uid = ($1);",
+      [OWNER_UID],
+    ]);
+    expectImported(DECLARED_CSV);
   }
 );

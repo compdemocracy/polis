@@ -17,7 +17,9 @@
 //!
 //! What it can reach, by construction: this module and the daemon loop in
 //! `polis-topic-map derived-worker` are Rust reading stored rows. They link no
-//! embedding model, UMAP, EVoC, namer or pipeline, spawn no process, and the
+//! embedding model, UMAP, EVoC or pipeline and spawn no process. Optional
+//! report text uses the typed naming HTTP client only after dropping the
+//! reader, with its own key and switch. The
 //! only SQL they send is the queue's own functions (`pq_claim`,
 //! `pq_heartbeat`, `pq_reap`, `pq_fail`, `pq_finalize`,
 //! `pd_result_put_family`, `pd_result_seal`) and the two stored-run readers
@@ -38,6 +40,7 @@ use crate::from_run;
 use crate::stored::{self, Outcome, RunIdentity, Wires};
 use polis_queue_adapter::Completion;
 use polis_queue_adapter::jobs::lease::Heartbeat;
+use polis_queue_adapter::jobs::reaper::{Reaper, Selection};
 use polis_queue_adapter::jobs::rpc::Rpc;
 use polis_queue_adapter::jobs::transport::Connector;
 use serde_json::{Value, json};
@@ -47,6 +50,30 @@ use std::time::{Duration, Instant};
 
 /// The worker's switch: only `1` is on.
 pub const SWITCH: &str = "POLIS_JOBS_DERIVED_WORKER";
+pub const REPORT_ONLY: &str = "POLIS_JOBS_DERIVED_REPORT_ONLY";
+// The report-only setting includes blocs preview numbers jobs.
+const REPORT_OPERATIONS: &[&str] = &[
+    crate::report_numbers::OPERATION,
+    crate::report_text::OPERATION,
+    crate::blocs_storage::OPERATION,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Reports,
+}
+
+impl Scope {
+    pub fn load(get: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        match get(REPORT_ONLY).as_deref() {
+            None | Some("0") => Ok(Self::All),
+            Some("1") => Ok(Self::Reports),
+            _ => Err(format!("{REPORT_ONLY} must be 0 or 1")),
+        }
+    }
+}
+
 pub const CLASS: &str = "derived";
 pub const STAGE: &str = "delphi_derived";
 
@@ -84,6 +111,8 @@ pub enum Fail {
     /// The source cannot be made into this job's map, now or later: the job
     /// ends dead with this one word, and is never retried.
     Permanent(&'static str),
+    /// An immutable blocs input was refused, with a bounded category/reason.
+    BlocsRefusal(String),
     /// The database or the transport failed: a retry within the queue's
     /// attempt budget (`max_attempts` 3, then dead).
     Transient(String),
@@ -93,6 +122,7 @@ impl Fail {
     pub fn code(&self) -> &str {
         match self {
             Self::Permanent(w) => w,
+            Self::BlocsRefusal(code) => code,
             Self::Transient(_) => "derived_transient",
         }
     }
@@ -388,6 +418,15 @@ pub struct Worker {
     pub cfg: Config,
     pub owner: String,
     rpc: Rpc,
+    scope: Scope,
+    pub text_settings: Option<crate::report_text::Settings>,
+    /// Separate read-only report login, opened only for the visibility check.
+    pub text_visibility: Option<Arc<Connector>>,
+    pub text_provider: Box<dyn crate::report_text::Provider>,
+    /// Park at the calculation boundary to observe database session ownership.
+    #[cfg(feature = "db-tests")]
+    #[doc(hidden)]
+    pub before_calculation: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn args(v: &[Value]) -> Vec<Value> {
@@ -396,19 +435,48 @@ fn args(v: &[Value]) -> Vec<Value> {
 
 impl Worker {
     pub fn new(cfg: Config) -> Result<Self, String> {
+        Self::with_scope(cfg, Scope::All)
+    }
+
+    pub fn with_scope(cfg: Config, scope: Scope) -> Result<Self, String> {
+        if scope == Scope::Reports {
+            let mut client = cfg.connector.connect().map_err(|e| e.to_string())?;
+            let ready: bool = client.query_one(
+                "SELECT coalesce(has_function_privilege(to_regprocedure(
+                    'public.pq_claim_derived_by_operation(text,smallint,uuid,uuid,integer,text[])'), 'EXECUTE'), false)
+                    AND coalesce(has_function_privilege(to_regprocedure(
+                    'public.pq_reap_derived_by_operation(text,uuid,integer,text[])'), 'EXECUTE'), false)",
+                &[],
+            ).map_err(|e| e.to_string())?.get(0);
+            if !ready {
+                return Err(format!(
+                    "{REPORT_ONLY} requires the derived claim and reap functions"
+                ));
+            }
+        }
         let rpc = Rpc::new(cfg.connector.clone(), &cfg.env);
         Ok(Self {
             owner: uuid::Uuid::new_v4().to_string(),
             cfg,
             rpc,
+            scope,
+            text_settings: None,
+            text_visibility: None,
+            text_provider: Box::new(crate::report_text::LiveProvider),
+            #[cfg(feature = "db-tests")]
+            before_calculation: None,
         })
     }
 
     /// One reaper pass over class `derived` (the daemon's own reaper).
     pub fn reap(&mut self) -> Result<usize, String> {
         let counters = polis_queue_adapter::jobs::readiness::Counters::default();
-        polis_queue_adapter::jobs::reaper::Reaper::new(self.cfg.lease_seconds, Duration::ZERO)
-            .tick(&mut self.rpc, CLASS, &self.owner, &counters)
+        let selection = match self.scope {
+            Scope::All => Selection::Class(CLASS),
+            Scope::Reports => Selection::DerivedOperations(REPORT_OPERATIONS),
+        };
+        Reaper::new(self.cfg.lease_seconds, Duration::ZERO)
+            .tick_selected(&mut self.rpc, selection, &self.owner, &counters)
             .map_err(|e| e.to_string())
     }
 
@@ -420,18 +488,22 @@ impl Worker {
     #[doc(hidden)]
     pub fn pass_until(&mut self, crash: Option<CrashAt>) -> Result<Pass, String> {
         let attempt = uuid::Uuid::new_v4().to_string();
+        let (function, filter) = match self.scope {
+            Scope::All => ("pq_claim", json!(CLASS)),
+            Scope::Reports => ("pq_claim_derived_by_operation", json!(REPORT_OPERATIONS)),
+        };
         let claim = self
             .rpc
             .call(
-                "pq_claim",
-                &args(&[
+                function,
+                &[
                     json!(self.cfg.env),
                     json!(1),
                     json!(self.owner),
                     json!(attempt),
                     json!(self.cfg.lease_seconds),
-                    json!(CLASS),
-                ]),
+                    filter,
+                ],
             )
             .map_err(|e| e.to_string())?;
         match claim {
@@ -491,6 +563,10 @@ impl Worker {
         reply: Value,
         crash: Option<CrashAt>,
     ) -> Result<Pass, String> {
+        // Both ordinary and uncertain claims reach here. Neither the claim
+        // nor an earlier publication/reaper session may survive computation.
+        // Result publication (or failure) reconnects through the same RPC.
+        self.rpc.release();
         let attempt = attempt.to_owned();
         if reply["outcome"] != "owned" {
             return Ok(Pass::Idle);
@@ -518,7 +594,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.lease_seconds / 4).max(1)),
         );
         let started = Instant::now();
-        let result = self.attempt(&id, &job, &attempt, started, crash);
+        let result = self.attempt(
+            &id,
+            &job,
+            &attempt,
+            started,
+            crash,
+            reply["attempt_count"].as_u64().unwrap_or(0),
+        );
         heartbeat.stop();
         let pass = match result {
             Ok(p) => p,
@@ -526,7 +609,7 @@ impl Worker {
                 // No exit proof is claimed (`false`): this stage needs none.
                 let mut a = id.clone();
                 a.extend([
-                    json!(matches!(fail, Fail::Permanent(_))),
+                    json!(matches!(fail, Fail::Permanent(_) | Fail::BlocsRefusal(_))),
                     json!(fail.code()),
                     json!(false),
                 ]);
@@ -552,21 +635,146 @@ impl Worker {
         attempt: &str,
         started: Instant,
         crash: Option<CrashAt>,
+        attempt_count: u64,
     ) -> Result<Pass, Fail> {
         let deadline = Instant::now() + self.cfg.bounds.deadline;
         let mut reader = (self.cfg.reader)(deadline).map_err(Fail::Transient)?;
-        let (source, read) =
-            read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
-        drop(reader);
-        let made = make(&read, job)?;
+        let text_job = crate::report_text::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?;
+        let blocs = match crate::blocs_storage::read_job(&mut reader, &self.cfg.env, job)
+            .map_err(Fail::Transient)?
+        {
+            Some((zid, inputs)) => {
+                let created = crate::blocs_storage::source_created_at(
+                    &mut reader,
+                    &self.cfg.env,
+                    &inputs.report.run.job_id,
+                )
+                .map_err(Fail::Transient)?;
+                Some((zid, inputs, created))
+            }
+            None => None,
+        };
+        let numbers = if blocs.is_none() {
+            crate::report_numbers::read_job(&mut reader, &self.cfg.env, job)
+                .map_err(Fail::Transient)?
+        } else {
+            None
+        };
+        let (source_job, conversation, family, wire, outcome, parts) =
+            if let Some(text_job) = text_job {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                {
+                    let connector = self
+                        .text_visibility
+                        .as_ref()
+                        .ok_or(Fail::Permanent("report_text_visibility_unavailable"))?;
+                    let mut visibility = connector
+                        .connect_bounded(deadline, Duration::from_secs(2))
+                        .map_err(|_| Fail::Permanent("report_text_visibility_unavailable"))?;
+                    crate::report_text::check_visibility(
+                        &mut visibility,
+                        text_job.zid,
+                        &text_job.report,
+                    )
+                    .map_err(|_| Fail::Permanent("report_text_visibility_refused"))?;
+                }
+                let text = crate::report_text::generate(
+                    &text_job.report,
+                    &text_job.task,
+                    job,
+                    attempt_count,
+                    self.text_settings.as_ref(),
+                    self.text_provider.as_mut(),
+                )
+                .map_err(|_| Fail::Permanent("report_text_not_generated"))?;
+                let wire = crate::report_text::wire(&text, &text_job.task, job, text_job.zid)
+                    .map_err(|_| Fail::Permanent("report_text_too_large"))?;
+                (
+                    text_job.source,
+                    text_job.zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "text".to_owned(),
+                    vec![text_job.task.part()],
+                )
+            } else if let Some((zid, inputs, created)) = blocs {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::blocs_storage::select(&inputs, zid, job, created.as_deref())
+                    .map_err(|e| Fail::BlocsRefusal(crate::blocs_storage::refusal_code(&e)))?;
+                (
+                    inputs.report.run.job_id,
+                    zid.to_string(),
+                    crate::blocs_storage::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256", crate::blocs_storage::capture::PART],
+                )
+            } else if let Some((zid, inputs)) = numbers {
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let wire = crate::report_numbers::select(&inputs, zid, job)
+                    .map_err(|_| Fail::Permanent("report_numbers_invalid"))?;
+                (
+                    inputs.run.job_id,
+                    zid.to_string(),
+                    crate::report_numbers::FAMILY,
+                    wire,
+                    "numbers".to_owned(),
+                    vec!["document", "sha256"],
+                )
+            } else {
+                let (source, read) =
+                    read_source_until(&mut reader, &self.cfg.env, job, self.cfg.bounds, deadline)?;
+                drop(reader);
+                #[cfg(feature = "db-tests")]
+                if let Some(before) = self.before_calculation.take() {
+                    before();
+                }
+                let made = make(&read, job)?;
+                let (outcome, parts) = match &made.outcome {
+                    Outcome::Map { .. } => (
+                        "map".to_owned(),
+                        vec![
+                            stored::part::DOCUMENT,
+                            stored::part::GZIP,
+                            stored::part::EXECUTION,
+                            stored::part::SHA256,
+                        ],
+                    ),
+                    Outcome::NoMap { reason, .. } => (
+                        reason.as_str().to_owned(),
+                        vec![stored::part::EXECUTION, stored::part::NO_MAP],
+                    ),
+                };
+                (
+                    source.job_id,
+                    read.run.conversation_id.to_string(),
+                    stored::FAMILY,
+                    made.wire,
+                    outcome,
+                    parts,
+                )
+            };
         let crashed = || Ok(Pass::Crashed { job_id: job.into() });
         let mut put = id.to_vec();
-        put.extend([json!(stored::FAMILY), json!(made.wire)]);
+        put.extend([json!(family), json!(wire)]);
         let receipt = self
             .rpc
             .committed("pd_result_put_family", &put)
             .map_err(transient)?;
-        if receipt["sha256"] != hex(&Sha256::digest(made.wire.as_bytes())) {
+        if receipt["sha256"] != hex(&Sha256::digest(wire.as_bytes())) {
             return Err(Fail::Transient("put receipt".into()));
         }
         if crash == Some(CrashAt::AfterPut) {
@@ -576,35 +784,19 @@ impl Worker {
             .rpc
             .committed("pd_result_seal", id)
             .map_err(transient)?;
-        if results["batch_id"] != attempt || results["families"] != json!([stored::FAMILY]) {
+        if results["batch_id"] != attempt || results["families"] != json!([family]) {
             return Err(Fail::Transient("seal receipt".into()));
         }
         if crash == Some(CrashAt::AfterSeal) {
             return crashed();
         }
-        let conversation = read.run.conversation_id.to_string();
-        let (outcome, parts): (String, Vec<&str>) = match &made.outcome {
-            Outcome::Map { .. } => (
-                "map".into(),
-                vec![
-                    stored::part::DOCUMENT,
-                    stored::part::GZIP,
-                    stored::part::EXECUTION,
-                    stored::part::SHA256,
-                ],
-            ),
-            Outcome::NoMap { reason, .. } => (
-                reason.as_str().to_owned(),
-                vec![stored::part::EXECUTION, stored::part::NO_MAP],
-            ),
-        };
         let manifest = serde_json::to_string(&json!({
             "schema": "polis-jobs.output-manifest/2",
             "job_id": job, "attempt_id": attempt, "stage": STAGE,
             "phase": "run", "outcome": "succeeded",
             "inputs": {"math_env": null, "math_tick": null, "math_caching_tick": null,
                        "comment_set_sha256": null, "vote_hwm": null},
-            "outputs": [{"store": "postgres", "family": stored::FAMILY, "table": stored::FAMILY,
+            "outputs": [{"store": "postgres", "family": family, "table": family,
                          "rows": parts.len(),
                          "keys": parts.iter().map(|p| json!({"conversation_id": conversation, "part": p})).collect::<Vec<_>>()}],
             "models": {"embed": null, "topic": null, "narrative": null},
@@ -640,7 +832,7 @@ impl Worker {
         if word != "succeeded" && word != "already_succeeded" {
             return Err(Fail::Transient(format!("finalize: {word}")));
         }
-        log(job, attempt, "stored", &outcome, &source.job_id);
+        log(job, attempt, "stored", &outcome, &source_job);
         Ok(Pass::Stored {
             job_id: job.into(),
             outcome,
@@ -660,6 +852,7 @@ fn log(job: &str, attempt: &str, event: &str, word: &str, detail: &dyn std::fmt:
 /// The daemon: off unless [`SWITCH`] is `1`; then reap and claim
 /// one job at a time until a shutdown signal.
 pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let scope = Scope::load(&get)?;
     if get(SWITCH).as_deref() != Some("1") {
         eprintln!(
             "{}",
@@ -685,10 +878,18 @@ pub fn daemon(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         bounds,
     };
     polis_queue_adapter::jobs::shutdown::install();
-    let mut worker = Worker::new(cfg)?;
+    let mut worker = Worker::with_scope(cfg, scope)?;
+    worker.text_settings = crate::report_text::Settings::load(&get)?;
+    if worker.text_settings.is_some() {
+        worker.text_visibility = Some(Arc::new(crate::report_text::visibility_connector(&get)?));
+    }
     while !polis_queue_adapter::jobs::shutdown::requested() {
-        let _ = worker.reap();
+        let reaped = worker.reap();
+        if scope == Scope::Reports {
+            reaped?;
+        }
         match worker.pass() {
+            Err(error) if scope == Scope::Reports => return Err(error),
             Ok(Pass::Idle) | Err(_) => std::thread::sleep(Duration::from_secs(5)),
             Ok(_) => {}
         }

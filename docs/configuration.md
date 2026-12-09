@@ -158,6 +158,7 @@ The other workloads cap themselves through their own pool settings, each a membe
   - **Shadow alone.** When the served Delphi's results are in DynamoDB (`DELPHI_RESULT_BACKEND` unset, empty or `dynamodb`, the default), the route reads only the env that `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` names and never `DELPHI_RESULT_ENV`, so switching it on changes nothing for Node or the regular Delphi service, which read the same two keys. The served side then has nothing stored: a request naming no `source` answers from the shadow's runs (or, when the shadow has nothing either, the served side's "no run" answer), `source=shadow`, `job_id` and `selection` work as in the first mode, the job list lists the shadow's runs only, and `source=served` answers that no run is stored (a `job_id` with `source=served`: no such job).
   
   `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` must start `shadow-` and differ from `DELPHI_RESULT_ENV`. Startup refuses when neither mode is configured (no served env in Postgres and no shadow env; the message names both ways), when `DELPHI_RESULT_BACKEND=postgres` has no `DELPHI_RESULT_ENV`, and when `DELPHI_RESULT_BACKEND` is any value other than `postgres`, `dynamodb` or empty. `/health` lists the switch among `routing.enabledSwitches` in either mode.
+- **`POLIS_API_DELPHI_TOPIC_REPORT_READS`** (default off) enables `GET /api/v3/delphi/topicReport` on `1`. Add `delphiTopicReport` to `RUST_API_ROUTES` in the same deploy. ValidateService checks the pair. Set `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV` to the report worker’s shadow environment. The route reads published numbers and matching text through its own read-only pool (at most two connections, 50 ms acquire, 1 s statement timeout). See [Topic reports](#topic-reports) for its dedicated login.
 - The import worker reuses the API server's read-write and read pools (never the participation pools), so it carries those pools' per-process budget; it scales to a small number of tasks on queue depth.
 
 Production total against its single primary (no read replica; the RDS
@@ -236,16 +237,98 @@ the caps above.
 
 ### Polis 2 permission
 
-Starting Polis 2 work (a Delphi pipeline run, a narrative batch, a collective statement, the legacy narrative) needs an account that may use Polis 2, and then the conversation's owner or a site administrator ([generationOwner.ts](../server/src/routes/delphi/generationOwner.ts)). Whether the account may use Polis 2 is answered in one place, [entitlement.ts](../server/src/routes/delphi/entitlement.ts), and `GET /api/v3/delphi/me` gives the signed-in caller the same answer as `{"delphi_entitled": true}` or `{"delphi_entitled": false}`.
+Starting Polis 2 work (a Delphi pipeline run, a narrative batch, a collective statement, the legacy narrative, or a vote CSV import) needs an account that may use Polis 2, and then the conversation's owner or a site administrator ([generationOwner.ts](../server/src/routes/delphi/generationOwner.ts)). Whether the account may use Polis 2 is answered in one place, [entitlement.ts](../server/src/routes/delphi/entitlement.ts), and `GET /api/v3/delphi/me` gives the signed-in caller the same answer as `{"delphi_entitled": true}` or `{"delphi_entitled": false}`.
 
 - **`POLIS_DELPHI_ENTITLEMENT`** Where that answer comes from. Read at startup by [config](../server/src/config.ts) as `delphiEntitlement`; any value other than the three below stops the server.
   - `claim` (the default, also when unset or blank): the access token's `${AUTH_NAMESPACE}delphi_enabled` claim, set by the identity provider. The database is never read for this.
   - `claim_or_db`: the claim, or else a row for the account in the `delphi_entitlements` table (migration `000048`).
   - `db`: a row in `delphi_entitlements` only; the claim is not consulted.
 
-  With `claim_or_db` or `db` each of those requests makes one read of `delphi_entitlements` by primary key on the server's ordinary read-write pool; votes, comments and the next comment never make it. The vote CSV import (`POST /api/v3/votes-bulk`) still reads the claim directly under every value.
+  With `db`, each of those requests makes one read of `delphi_entitlements` by primary key on the server's ordinary read-write pool; `claim_or_db` does so only without a truthy claim. Participant votes, comments and the next comment never make this read. The vote CSV import (`POST /api/v3/votes-bulk`) follows this setting too, before its unchanged conversation-owner and CSV checks. A failed permission read answers the import's existing 500 error and starts nothing. With the setting absent, its claim truthiness, status codes and response bodies are unchanged.
 
   Rows are given with `polis delphi access grant <email or uid>`, removed with `polis delphi access revoke <email or uid>` and listed with `polis delphi access list`, by a site administrator (the CLI has these commands only after `polis auth login` or `polis auth status` as one), through the Rust route below (`POLIS_API_DELPHI_ENTITLEMENT_WRITES`).
+
+The Rust narrative-key creation route already requires a permission row or a site administrator, independently of this Node setting. Listing and revoking one's own keys require only sign-in, so losing permission cannot prevent removing a key. Rust permission management requires `ADMIN_UIDS`; neither a row nor a legacy claim makes someone a site administrator. These rules are unchanged.
+
+#### Read-only verification after selecting rows
+
+Before selecting `db`, give rows to every existing holder and site administrator. After deployment, use two **existing, mapped, non-administrator** verification accounts with deliberately different evidence:
+
+| Account | Access-token claim | Permission row | `/api/v3/delphi/me` with `db` |
+|---|---|---|---|
+| Row only | absent or false | present | `true` |
+| Claim only | true | absent | `false` |
+
+Both assertions are required. The first rejects claim-only behavior; the second rejects both claim-only and claim-or-row behavior. Accounts with both, or with neither, cannot prove the switch. Do not revoke a current holder to create this check. If suitable verification accounts and valid tokens are unavailable, the switch remains unverified; preparing them is a separate authorized action.
+
+Record the deployed version and effective source on **every serving replica**, not just the desired deployment settings. In the deployment's Compose directory, these commands only read running containers (the source must print `db` for each Node server):
+
+```sh
+docker compose ps -q server | while IFS= read -r container; do
+  docker inspect --format '{{.Id}} {{.Image}}' "$container"
+  docker exec "$container" node -e 'console.log("POLIS_DELPHI_ENTITLEMENT=" + ((process.env.POLIS_DELPHI_ENTITLEMENT || "").trim() || "claim"))'
+done
+docker compose ps -q polis-api | while IFS= read -r container; do
+  docker inspect --format '{{.Id}} {{.Image}}' "$container"
+done
+```
+
+Run the following with `BASE_URL` set to the site's HTTPS origin and `AUTH_NAMESPACE` to its claim namespace. `ROW_TOKEN_FILE`, `CLAIM_TOKEN_FILE` and `ADMIN_TOKEN_FILE` name private files outside the checkout containing existing access tokens for the two verification accounts and a site administrator. Keep tokens and account identifiers out of shared output. This performs GET requests only, does not grant or revoke anything, and never starts an import or narrative. Repeat through each serving replica using the deployment's normal authenticated routing; a load-balanced response alone does not establish that every replica has switched.
+
+```sh
+python3 - <<'PYTHON'
+import base64
+import json
+import os
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+base = os.environ["BASE_URL"].rstrip("/")
+assert base.startswith("https://"), "Use the site's HTTPS origin"
+namespace = os.environ["AUTH_NAMESPACE"]
+tokens = {name: Path(os.environ[name + "_TOKEN_FILE"]).read_text().strip()
+          for name in ("ROW", "CLAIM", "ADMIN")}
+
+def get(path, token=None):
+    headers = {"Cache-Control": "no-cache"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    with urlopen(Request(base + path, headers=headers), timeout=15) as response:
+        assert response.status == 200
+        return json.load(response)
+
+# Inspect only the claim shape locally; the API verifies the token's
+# signature, issuer and audience. Never print the payload or token.
+def claim(token):
+    part = token.split(".")[1]
+    payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    return payload.get(namespace + "delphi_enabled", False)
+
+assert claim(tokens["ROW"]) is False, "Row-only token must lack the claim or carry false"
+assert claim(tokens["CLAIM"]) is True, "Claim-only token must carry true"
+assert get("/api/v3/delphi/entitlements?caller=me", tokens["ADMIN"]) == {"site_admin": True}
+uids = {}
+for name in ("ROW", "CLAIM"):
+    assert get("/api/v3/delphi/entitlements?caller=me", tokens[name]) == {"site_admin": False}
+    uids[name] = get("/api/v3/users", tokens[name])["uid"]
+assert uids["ROW"] != uids["CLAIM"]
+
+def verify_rows():
+    listed = get("/api/v3/delphi/entitlements", tokens["ADMIN"])
+    assert listed["truncated"] is False, "A truncated list cannot prove absence"
+    held = {row["uid"] for row in listed["rows"]}
+    assert uids["ROW"] in held and uids["CLAIM"] not in held, "Verification rows do not match"
+
+print("version:", json.dumps(get("/api/v3/version"), sort_keys=True))
+verify_rows()
+assert get("/api/v3/delphi/me", tokens["ROW"]) == {"delphi_entitled": True}
+assert get("/api/v3/delphi/me", tokens["CLAIM"]) == {"delphi_entitled": False}
+verify_rows()
+print("PASS: row without claim = true; claim without row = false")
+PYTHON
+```
+
+The route tests cover the same conflicting evidence on every Node permission reader, including vote import, and signed claims on the Rust permission/key routes. The read-only production check above proves the deployed Node permission answer; it does not claim to exercise a production import or key write.
 
 ### Operations pages
 
@@ -483,7 +566,7 @@ Read only where the Delphi shadow runs (its services start on the exact line `DE
 
 ### Derived Topic Maps
 
-A derived job makes something new from a Delphi run that is already stored, and nothing else: it reads that run's stored results and stores its own output in a result batch of its own, without running any pipeline step or model again. The first and only kind today is the topic map: for a stored run that has no topic map, a derived job draws one from the run's stored layout, clusters and topic names. The run's own results are never changed. A derived job is recorded once per run (migration 000050), so asking again finds the same job.
+A derived job makes something new from a Delphi run that is already stored, and nothing else: it reads that run's stored results and stores its own output in a result batch of its own, without running any pipeline step or model again. One kind is the topic map: for a stored run that has no topic map, a derived job draws one from the run's stored layout, clusters and topic names. The run's own results are never changed. A derived job is recorded once per run (migration 000050), so asking again finds the same job.
 
 Everything here is off by default. **The first deployment of a release carrying the derived worker must have all four switches off. Let that deployment succeed before enabling any of them**, so the previous successful revision also knows this service. Existing services keep their configuration; validation additionally checks that the switched-off worker has no container.
 
@@ -493,7 +576,7 @@ The carrying release already removes switched-off worker containers during After
 
 Four switches, each `1` for on and anything else off, in the order one would turn them on:
 
-1. **`POLIS_JOBS_DERIVED_WORKER`** (`delphi-derived-worker`, default `0`) the worker, on the Delphi box. The deploy hook starts its service only on the exact line `POLIS_JOBS_DERIVED_WORKER=1`, after reading its composed settings back (it is not started, and the deploy goes on, when it has no job queue login `QUEUE_DATABASE_URL`, TLS without `POLIS_JOBS_CA_FILE` or a nonempty `POLIS_JOBS_HOST_ALLOWLIST`, an env other than the shadow's `DELPHI_SHADOW_ENV`, any other login, or a volume). Alone it runs only derived jobs already asked for; with none, it waits. It claims only jobs of worker class `derived`, which no other daemon claims. It uses the job queue's own login and at most three connections (never the web services' pools), one CPU, a 1 GiB memory ceiling, the lowest CPU weight and the highest OOM score, and keeps nothing on the box (no volume, a read-only root). With its switch on, the deploy check prints one line saying whether it runs; running is optional. With the switch off, a remaining container fails validation as described above.
+1. **`POLIS_JOBS_DERIVED_WORKER`** (`delphi-derived-worker`, default `0`) the worker, on the Delphi box. The deploy hook starts its service only on the exact line `POLIS_JOBS_DERIVED_WORKER=1`, after reading its composed settings back (it is not started, and the deploy goes on, when it has no job queue login `QUEUE_DATABASE_URL`, TLS without `POLIS_JOBS_CA_FILE` or a nonempty `POLIS_JOBS_HOST_ALLOWLIST`, an env other than the shadow's `DELPHI_SHADOW_ENV`, the web login as `DATABASE_URL`, or a volume). Alone it runs only derived jobs already asked for; with none, it waits. It claims only jobs of worker class `derived`, which no other daemon claims. It uses the job queue's own login and at most three connections (never the web services' pools), one CPU, a 1 GiB memory ceiling, the lowest CPU weight and the highest OOM score, and keeps nothing on the box (no volume, a read-only root). With its switch on, the deploy check prints one line saying whether it runs; running is optional. With the switch off, a remaining container fails validation as described above.
 2. **`POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS`** (`polis-api`, through its env file like every route switch; read only when `POLIS_API_DELPHI_TOPIC_MAP_READS=1`) the report topic map route also looks for a derived map: a run without its own map is served the map its derived job made, and the reply names both the run and the job that made the map. Alone, with no derived job, every reply is unchanged. Its login needs `SELECT` on `delphi_job_aliases`; without it no derived map is found (one log line says so) and replies stay unchanged.
 3. **`DELPHI_SHADOW_DERIVED_BACKFILL`** (`delphi-shadow-scheduler`, default `0`; needs `DELPHI_SHADOW_ENABLED=1`) the Delphi shadow's scheduler finds every stored run of the shadow's env without a map and asks for its map job, a few at a time. Its settings are in `docker-compose.derived.yml`, which the deploy hook adds only on the exact line `DELPHI_SHADOW_DERIVED_BACKFILL=1`; the scheduler then runs as `polis-topic-map shadow-scheduler` (same image, same limits). `DELPHI_SHADOW_DERIVED_PER_CYCLE` (default `2`, 1-20) is the most admission calls it makes in one cycle, whatever each answers (a job queued, one already there, a refusal), and the most queued or running before it asks again; `DELPHI_SHADOW_DERIVED_DAILY` (default `100`, 1-2000) the most derived jobs of the shadow's env made per UTC day, by any asker and for any conversation; `DELPHI_SHADOW_DERIVED_EVERY_SECONDS` (default `3600`, 60-86400) its rest after a pass that found nothing owed. It keeps the shadow's own pauses (math engine lag, database latency, disk, storage).
 4. **`POLIS_JOBS_DERIVED_ADMISSION`** (`delphi-shadow-scheduler`, default `0`) lets the backfill's requests be recorded as jobs. Without it the backfill logs `derived_held` `admission_off` and makes no derived storage reading, inventory or admission call. The deploy hook composes it `0` whenever no worker was started on the same deploy, so nothing is asked that nothing would run.
@@ -510,6 +593,34 @@ Full runs keep their original ledger and budget. A fresh listing excludes derive
 What one sees, with all four on: the scheduler's log lines `derived_*` (counts and closed words), and the admission's own line for each job it records (the source and derived job ids, the env and the derived key's SHA-256; never a conversation code or id); jobs of kind `derived` in the job tables, a few at a time; then, on the report's topic map page, maps for stored runs that had none, each saying which run it came from and which job made it.
 
 The way back: turn the switches off in the reverse order (admission, then the backfill, then the worker; the reader last or not at all) and deploy. Nothing is deleted: the derived jobs and their maps stay stored. With the reader switch on they are still served; with it off the route answers exactly as it did before derived maps. A job running when the worker is removed is retried by a worker after its lease, or waits queued while no worker runs. After the container-removal sequence above, an older release has no derived worker, scheduler or reader and ignores these rows: its daemons claim only their own classes. The migration's down file refuses once any derived job exists, and the way back never needs it.
+
+### Topic reports
+
+The report-only name of `POLIS_JOBS_DERIVED_REPORT_ONLY=1` understates its scope. A worker with this setting claims and recovers topic report numbers, topic report text and blocs preview numbers jobs in its queue environment and never claims or recovers topic map jobs. Unset or `0` keeps the full derived class. Other values stop startup. A confined worker requires both operation-filtered queue functions from migration 000059. This setting does not admit jobs or enable text. For a managed deployment, set it in the fetched settings document. The hook applies it only to the derived worker and checks the running worker against the requested scope.
+
+Report jobs use the existing `delphi-derived-worker`. Enable `POLIS_JOBS_DERIVED_WORKER=1` on one Delphi worker for the chosen `DELPHI_SHADOW_ENV`. Stop older map-only consumers of that derived queue before admitting a report. The worker processes one job at a time. The two admission switches start off and work requires an explicit command.
+
+| Project setting | Effect |
+| --- | --- |
+| `POLIS_JOBS_TOPIC_REPORT_NUMBERS` | `1` permits `polis-topic-map report-numbers-admit` to capture inputs and request a numbers job. |
+| `POLIS_JOBS_TOPIC_REPORT_TEXT` | `1` permits `report-text-admit` and enables paid text processing on the same worker. |
+| `POLIS_TOPIC_REPORT_TEXT_CAP_MICRO_USD` | Lifetime reservation ceiling in millionths of a US dollar. Paid text requires an integer from 1 through 50000000. The default is zero. Set a matching hard limit on the dedicated provider workspace. |
+| `POLIS_TOPIC_REPORT_READ_DATABASE_URL` | Dedicated capture and visibility reader for the derived worker. Grant its login the `polis_topic_report_reader` role. |
+| `POLIS_TOPIC_REPORT_TEXT_ANTHROPIC_API_KEY` | Provider key for paid text processing on the derived worker. |
+| `POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL` | Dedicated read-only login for published results and report identity reads on the main API. Create this login as a member of `polis_topic_report_page_reader`. |
+| `POLIS_API_DELPHI_BLOCS_DATABASE_URL` | Dedicated read-only login for stored blocs previews on the main API. Create this login as a member of `polis_blocs_page_reader`. |
+
+Put these four credentials in the fetched deployment settings as unquoted, single-line `NAME=value` entries.
+
+Before writing settings, the hook requires each input (the fetched document or a separate web environment file) to be plain if it mentions a credential name above, the worker scope name or a file selector name as a whole word, even in a comment or value. A plain document contains no carriage returns, and each LF-delimited line is empty, starts with `#`, or starts with an assignment matching `[A-Za-z_][A-Za-z0-9_]*=`. If the first nonblank character of the value is a single or double quote, that quote must immediately follow `=`, its match must end the line, and the text between them must contain neither that quote nor a backslash.
+
+On each deploy the hook rebuilds private files under `/opt/polis/service-settings` with directory mode `0700` and file mode `0600`. It also writes the shared `.env` with mode `0600`, removing the credentials and worker scope before running Compose or migrations. A replacement host uses the same settings document. If a separate `SERVER_ENV_FILE` exists, web services use a copy with the scoped settings removed. If it is missing, they use the sanitized deployment document.
+
+Remove `POLIS_TOPIC_REPORT_API_ENV_FILE` and `POLIS_TOPIC_REPORT_WORKER_ENV_FILE` from managed deployment settings. A nonempty legacy selector disables report credentials for its service because a replacement host cannot recover an operator-installed file.
+
+Use different PostgreSQL logins for all three readers, each separate from the queue, web and participation logins. Put the explicit login in the URL authority, percent-encode reserved characters in the password and omit the `user` and `options` query parameters. The worker uses the queue’s TLS CA and host allowlist for both endpoints. Both API readers use the API’s TLS CA and host allowlist and the password from their own URL. Before web replacement the hook constructs each selected reader’s connector. For topic reports, if the selector and read switch disagree, the reader is unavailable, or its connector check fails, the hook switches off the report read and removes only `delphiTopicReport` from the effective route list. The report endpoint then follows the normal Node 404 path. Correct the source settings and redeploy to retry. Invalid report worker settings skip the optional worker.
+
+From the deployed project directory, with root access to the generated environment files, run admissions with `docker compose -f docker-compose.yml -f docker-compose.images.yml --profile delphi-derived-worker exec -T delphi-derived-worker polis-topic-map` followed by the admission subcommand and its arguments. This uses the running service’s credentials and settings. Postgres holds the captured inputs, reservations and published results. A report read never admits another job. To withdraw, remove the report route and its paired read switch, turn off text and numbers admission and redeploy. Keep the derived worker enabled if other derived jobs still need it.
 
 ### Math Worker
 
@@ -874,3 +985,15 @@ publication again, and they ignore the graphs let go as unclaimed, so they
 neither hold admission after one nor admit its unchanged conversation again.
 Do not remove scheduler state or a
 journal to force progress.
+
+- **`POLIS_API_DELPHI_BLOCS_READS`** defaults off; only `1` enables the stored
+  blocs reader. It requires **`POLIS_API_DELPHI_BLOCS_DATABASE_URL`** for its own
+  read-only two-connection pool and `POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV`.
+  The optional nginx selector is `delphiBlocs`. The `/blocs_preview/<report id>`
+  page uses the topic-report static build. On a managed deploy the hook takes
+  the blocs login from the fetched settings and supplies it only to the main
+  API for this route. The login needs permission to execute
+  `pd_blocs_metadata(text, uuid)` in addition to reading published results.
+  If the selector and switch disagree, the login is missing or reused, or
+  the API cannot construct its connector, the hook disables blocs reads and
+  removes `delphiBlocs` for that deployment. Other routes keep their selectors.

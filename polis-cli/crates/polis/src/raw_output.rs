@@ -49,6 +49,7 @@ pub fn available(path: &str) -> bool {
                 | "topic proximity"
                 | "topic prioritize"
                 | "topic stats"
+                | "topic report"
                 | "collective list"
                 | "collective view"
                 | "collective statements"
@@ -76,6 +77,9 @@ fn rows<'a>(path: &str, value: &'a Value) -> &'a Value {
         "collective list" | "collective statements" => "statements",
         "topic list" | "report topics" => "topics",
         "topic proximity" => "proximity_data",
+        // One topic's comments with --topic, otherwise the topics.
+        "topic report" if value.get("topic").is_some() => "comments",
+        "topic report" => "topics",
         "delphi status" => "jobs",
         _ => return value,
     };

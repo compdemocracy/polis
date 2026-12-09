@@ -119,6 +119,19 @@ printf 'location /example { proxy_pass http://%s; }' "$RUST_API_UPSTREAM" > "$1/
                                     'up --no-build -d server nginx-proxy')
         self.assertEqual(web_services(changed, COMPOSE), {'server', 'nginx-proxy', 'polis-api'})
 
+    def test_report_compose_checks_and_service_starts(self):
+        start = '"${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate polis-api'
+        changed = self.replace_once(HOOK, start, start.replace('"${COMPOSE[@]}"', 'report_compose'))
+        for reader in ('check-topic-report-reader', 'check-blocs-reader'):
+            check = f'report_compose run --rm --no-deps -T polis-api {reader}'
+            for command in (check, f'if ! {check} >/dev/null 2>&1; then\nfi'):
+                self.assertEqual(web_services(command + '\n' + changed, COMPOSE), {'server', 'nginx-proxy', 'polis-api'})
+            for line in (check.replace('--rm', '-d'), check + ' unexpected', 'report_compose up -d unexpected',
+                         check + ' &', check + ' >/dev/null 2>&1 &',
+                         check + ' | cat', check + ' && true', check + ' || true', check + '; true'):
+                with self.subTest(line=line), self.assertRaises(ValueError):
+                    web_services(line + '\n' + changed, COMPOSE)
+
     def test_foreground_run_options_can_change(self):
         for command in [
             'docker run --rm --stop-timeout 30 --network host other-image deploy',

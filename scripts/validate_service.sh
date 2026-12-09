@@ -86,15 +86,20 @@ if [ "$NEXT_COMMENT_SHADOW_SELECTED" = 1 ] && [ "$NEXT_COMMENT_SELECTED" = 1 ]; 
   echo "nextCommentShadow and nextComment cannot be selected together" >&2
   exit 1
 fi
+ready_container_ids() {
+  local ids id state
+  ids=$(compose ps -q "$1") || return 1
+  [ -n "$ids" ] || return 1
+  for id in $ids; do
+    state=$(sudo docker inspect --format '{{.State.Status}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id") || return 1
+    case "$state" in 'running false healthy'|'running false none') ;; *) return 1 ;; esac
+  done
+  printf '%s\n' "$ids"
+}
 containers_ready() {
-  local service ids id state
+  local service
   for service in "$@"; do
-    ids=$(compose ps -q "$service") || return 1
-    [ -n "$ids" ] || return 1
-    for id in $ids; do
-      state=$(sudo docker inspect --format '{{.State.Status}} {{.State.Restarting}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id") || return 1
-      case "$state" in 'running false healthy'|'running false none') ;; *) return 1 ;; esac
-    done
+    ready_container_ids "$service" > /dev/null || return 1
   done
 }
 polis_api_ready() {
@@ -139,6 +144,8 @@ polis_api_ready() {
             ["delphiResult", "POLIS_API_DELPHI_RESULT_READS"],
             ["delphiRun", "POLIS_API_DELPHI_RUN_READS"],
             ["delphiTopicMap", "POLIS_API_DELPHI_TOPIC_MAP_READS"],
+            ["delphiTopicReport", "POLIS_API_DELPHI_TOPIC_REPORT_READS"],
+            ["delphiBlocs", "POLIS_API_DELPHI_BLOCS_READS"],
             ["delphiVisualizations", "POLIS_API_DELPHI_VISUALIZATIONS_READS"],
             ["domainWhitelist", "POLIS_API_DOMAIN_WHITELIST_READS"],
             ["einvitesRead", "POLIS_API_EINVITES_READ_READS"],
@@ -396,7 +403,25 @@ derived_worker_report() {
     fi
     return 0
   fi
-  if containers_ready delphi-derived-worker; then
+  if grep -Eqx 'POLIS_JOBS_TOPIC_REPORT_(NUMBERS|TEXT)=1' .env; then
+    local workers
+    workers=$(compose ps -q delphi-derived-worker) || return 1
+    if [[ "$workers" == *$'\n'* ]]; then
+      echo "Multiple delphi-derived-worker containers are consuming the report queue; exactly one is required" >&2
+      return 1
+    fi
+  fi
+  local requested ids id actual
+  if ids=$(ready_container_ids delphi-derived-worker); then
+    requested=$(compose --profile delphi-derived-worker config --format json |
+      jq -er '.["x-derived-report-only"] | select(. == "0" or . == "1")') || return 1
+    for id in $ids; do
+      actual=$(sudo docker inspect --format '{{range .Config.Env}}{{if eq . "POLIS_JOBS_DERIVED_REPORT_ONLY=1"}}1{{else if eq . "POLIS_JOBS_DERIVED_REPORT_ONLY=0"}}0{{end}}{{end}}' "$id") || return 1
+      if [ "$actual" != "$requested" ]; then
+        echo "Running delphi-derived-worker does not have the requested POLIS_JOBS_DERIVED_REPORT_ONLY" >&2
+        return 1
+      fi
+    done
     echo "delphi-derived-worker running (POLIS_JOBS_DERIVED_WORKER=1)"
   else
     echo "delphi-derived-worker is not running although POLIS_JOBS_DERIVED_WORKER=1 (optional work, so the deploy is not failed; the deploy log says why)" >&2

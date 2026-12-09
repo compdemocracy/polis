@@ -41,6 +41,8 @@ still exist in this source tree.
 | `/bot*`, `/gov*`, `/createuser*`, `/contrib*`, `/inbox`, `/hk*`, `/s`, `/s/*`, `/inboxApiTest*`, `/pwreset*`, `/demo`, `/company` | Node; page retirement is separate |
 | `/football`, `/pdf`, `/nabi`, `/about` and their slash forms | Node's redirects, or existing `about` switch |
 | `/topicsVizReport/<id>` | The topic map page, `/static/topic-map/index.html` from the build (`client-topic-map-embed`), through Node to `STATIC_FILES_HOST`; the query is kept and the page reads the report id from its address |
+| `/report_polis2_beta/<id>`, `/report_polis2_beta/<id>/statement/<topic>`, `/report_polis2_beta/<id>/how` | The topic report page, `/static/topic-report/index.html` from the build (`client-topic-report`), served the same way; the page reads what to show from its address |
+| `/blocs_preview/<id>` | Stored blocs preview, `/static/blocs/index.html` from `client-topic-report`; direct links and refresh use the same static serving stage. |
 | `/report/<id>`, `/narrativeReport/<id>`, `/stats/<id>`, `/commentsReport/<id>`, `/topicReport/<id>`, `/topicHierarchy/<id>`, `/collectiveStatements/<id>`, `/exportReport/<id>`, `/topicMapNarrativeReport/<id>`, `/topicStats/<id>` | Node's report shell/preload handler; preserve optional `r` and suffix matching |
 | `/embed`, `/embedPreprod`, `/embedReport`, `/embedReportPreprod`, `/styleguide`, `/dist/admin_bundle.js`, `/__webpack_hmr` | Node's existing registrations; page retirement is separate |
 | `/embed.js`, `/embedPreprod.js` | File-server; the live legacy embed script bypasses Node |
@@ -434,3 +436,5 @@ requires the same bytes.
 - **Selected but not taking the request:** polis-api's 502 (its handler not built), an unreachable polis-api, or a timeout falls to Node, so the caller gets Node's 404, the same answer as when the route is off.
 
 Votes, comments, the next comment and `/api/v3/delphi/me` are not touched by it. Proved by case 63 of `queue-rs/polis-api/conformance/nginx-routing.sh`.
+
+`/api/v3/delphi/blocs` uses the optional `delphiBlocs` Rust route selector and its own bounded rate zone. It remains unselected by default.

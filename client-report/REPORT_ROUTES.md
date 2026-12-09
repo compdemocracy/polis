@@ -47,6 +47,15 @@ This document provides a comprehensive overview of all available report routes i
 - Topic clustering and relationships
 - Visual exploration of conversation themes
 
+### `/report_polis2_beta/{report_id}`
+**Page:** `client-topic-report` (not a React component: nginx serves the built static page)  
+**Description:** The stored topic report of the conversation: how the groups differ, the collective statements, and every topic by importance and group-informed consensus.  
+**Features:**
+- Every sentence carries the votes of the comments it rests on
+- `/report_polis2_beta/{report_id}/statement/{topic}`: one collective statement, the comment behind each part, and how it was generated
+- `/report_polis2_beta/{report_id}/how`: how the report was generated
+- A topic with no narrative report or statement shows its numbers alone
+
 ### 6. `/exportReport/{report_id}`
 **Component:** ExportReport  
 **Description:** Data export interface for downloading conversation data.  

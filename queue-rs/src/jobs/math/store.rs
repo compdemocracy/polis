@@ -20,6 +20,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use postgres::{Client, GenericClient, IsolationLevel, error::SqlState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// The queue stage and worker class of every math job (000051).
@@ -1041,7 +1042,8 @@ pub enum Finish {
     Fenced,
     /// The queue refused the finish with this outcome: nothing was written.
     Refused(String),
-    /// The COMMIT's outcome is unknown; the queue's job status says which.
+    /// The COMMIT went unanswered: it may have happened, not have happened, or
+    /// be happening still (`settle`).
     Uncertain,
 }
 
@@ -1058,8 +1060,8 @@ pub fn output_uri(lease: &Lease) -> String {
 /// same transaction). Only when the finish reports exactly `succeeded` is
 /// the chain's failure count reset and the transaction committed; on any
 /// other answer it rolls back, so an attempt that lost its lease writes no
-/// row. An uncertain COMMIT is `Uncertain`: the caller reads
-/// `math_job_results` for the job to learn which way it went.
+/// row. A COMMIT without an answer is `Uncertain`: the caller asks `settle`
+/// which way it went.
 pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) -> Result<Finish> {
     check_code_digest(&out.code_digest)?;
     ensure!(out.facts.is_object(), "math_facts_not_an_object");
@@ -1144,6 +1146,85 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
             Ok(Finish::Refused(outcome))
         }
     }
+}
+
+/// How the transaction of a finish whose COMMIT went unanswered ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// It committed: this attempt's result and success are stored.
+    Committed,
+    /// It is over and did not commit: this attempt stored nothing.
+    NotCommitted,
+    /// It had not ended within the wait, so it may still go either way.
+    Open,
+}
+
+/// How long `settle` waits for the lock of a transaction that has not ended.
+/// The finishing transaction's own bounds (`BOUNDS`) end it within 30 s, as a
+/// session left idle in it or as a statement that takes too long; this is
+/// longer, so only a COMMIT held up past its point of no return (its write to
+/// a stalled disk) can outlast it.
+pub const SETTLE_WAIT: Duration = Duration::from_secs(35);
+
+/// Which way a finish whose COMMIT went unanswered went, decided only once its
+/// transaction is over. Reading the result at once is not enough: the server
+/// may still be committing, and shows nothing until it has.
+///
+/// The finishing transaction updated the job's row in `pq_finalize` before its
+/// COMMIT was sent, so it holds that row's lock until it has ended: committed,
+/// aborted, or ended by the server with its session. `pq_heartbeat` takes the
+/// lock of that one row and no other, so it answers only after that, with the
+/// row as it then is: `succeeded` by this attempt if it committed, and anything
+/// else if it did not. (The row names the attempt; a row in
+/// `math_job_results` would not.)
+///
+/// The call is made for its lock and its answer and is always rolled back, so
+/// it renews no lease and changes no row. It waits at most `wait` for the lock,
+/// and the statement ends 5 s after that whatever it waits for; then the answer
+/// is `Open`.
+pub fn settle(db: &mut Client, lease: &Lease, wait: Duration) -> Result<Settled> {
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
+    tx.batch_execute(BOUNDS)?;
+    let wait = wait.max(Duration::from_millis(1));
+    tx.batch_execute(&format!(
+        "SET LOCAL lock_timeout={}; SET LOCAL statement_timeout={}",
+        wait.as_millis(),
+        (wait + Duration::from_secs(5)).as_millis()
+    ))?;
+    let asked = tx.query_one(
+        "SELECT public.pq_heartbeat($1::text,$2::uuid,$3::uuid,$4::uuid,$5::bigint)",
+        &[
+            &lease.env,
+            &lease.job_id,
+            &lease.owner_id,
+            &lease.attempt_id,
+            &lease.epoch()?,
+        ],
+    );
+    let reply: Value = match asked {
+        Ok(row) => row.try_get(0)?,
+        Err(e)
+            if matches!(
+                e.code(),
+                Some(&SqlState::LOCK_NOT_AVAILABLE | &SqlState::QUERY_CANCELED)
+            ) =>
+        {
+            return Ok(Settled::Open);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // The answer stands whether or not this is answered: without a COMMIT the
+    // server undoes the call.
+    let _ = tx.rollback();
+    let mine = reply["attempt_id"].as_str() == Some(lease.attempt_id.to_string().as_str());
+    Ok(if mine && reply["state"] == "succeeded" {
+        Settled::Committed
+    } else {
+        Settled::NotCommitted
+    })
 }
 
 /// The manifest line `pd_finalize` (000051) reads for a job with no writer

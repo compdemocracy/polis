@@ -190,7 +190,11 @@ aside for a while so that the others go on. It finishes in ONE transaction on it
 `math_job_results` row, the manifest line the queue's finish reads (an empty
 `outputs` list), then `pq_finalize`, committed only when it answers
 `succeeded`, so an attempt that lost its lease writes nothing; a finish the
-queue refuses ends the attempt at once. A failed attempt ends with
+queue refuses ends the attempt at once. When the answer to that commit is lost,
+the worker connects again and waits (at most 35 s) until the old transaction is
+over, through the job's row lock, before it says whether the job succeeded
+(`math::store::settle`); one that is still open then is `uncertain`, and what is
+stored decides. A failed attempt ends with
 `pq_end_attempt`; a dead job stops its chain with the reason, and every
 reap tick cancels the queued jobs of any chain that has ended, so a cancel
 that failed is driven again from Postgres. Admission (`math::store::admit`)

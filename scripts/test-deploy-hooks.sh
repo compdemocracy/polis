@@ -17,6 +17,7 @@ inputs=(
   scripts/before_install.sh
   scripts/application_stop.sh
   scripts/validate_service.sh
+  scripts/topic-report-environment.py
   scripts/check-shadow-graph.py
   deploy/build-images.sh
   deploy/build-on-box.sh
@@ -56,6 +57,7 @@ if [ -n "${DEPLOY_HOOKS_COPY_ONLY:-}" ]; then
   echo "deploy-hook inputs copied; the hook tests run in another shard"
   exit 0
 fi
+python3 scripts/tests/test_topic_report_compose.py
 # The hook's jq programs are tested with the real jq; without it those tests
 # would skip and the suite would still read green.
 if ! "${compose[@]}" exec -T delphi sh -c 'command -v jq' > /dev/null; then

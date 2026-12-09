@@ -35,3 +35,12 @@ test('the topic map page installs an inline prelude in head before its font and 
   assert.match(build,/clientErrorReporter\.js/);
   assert.match(build,/clientErrorPrelude\(\),\n\s*\);/);
 });
+test('the topic report page installs an inline prelude in head before its sheet and script',()=>{
+  const html=fs.readFileSync(path.join(root,'client-topic-report/src/index.html'),'utf8');
+  const at=html.indexOf('{{CLIENT_ERRORS}}');
+  assert.ok(at>0); assert.ok(at<html.indexOf('<link')); assert.ok(at<html.indexOf('<script'));
+  const build=fs.readFileSync(path.join(root,'client-topic-report/build.mjs'),'utf8');
+  assert.match(build,/client-error-prelude\.cjs/);
+  assert.match(build,/clientErrorReporter\.js/);
+  assert.match(build,/clientErrorPrelude\(\)\)/);
+});

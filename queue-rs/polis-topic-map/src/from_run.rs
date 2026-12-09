@@ -28,6 +28,8 @@ pub struct FamilyRef {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub run: RunIdentity,
+    /// Effective source setting for a run that copies another run's layout and clusters.
+    pub names_of: Value,
     /// The three input families, in [`stored::INPUTS`] order.
     pub inputs: Vec<FamilyRef>,
     pub stored: Option<FamilyRef>,
@@ -108,6 +110,7 @@ pub fn plan(env: &str, job: &str, record: &Value) -> Result<Plan, String> {
         _ => return Err("the run's selection is not a name".into()),
     };
     Ok(Plan {
+        names_of: config["names_of"].clone(),
         run: RunIdentity {
             env: env.to_owned(),
             job_id: job.to_owned(),
