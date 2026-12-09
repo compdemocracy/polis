@@ -4,7 +4,7 @@ import { lane, lettersAt } from "../src/groups.js";
 import { interval } from "../src/marks.js";
 import { finding, method, notUsed, readDocument, status, votesAxis } from "../src/report.js";
 import { days, modelName, smart } from "../src/words.js";
-import { scatter, swarm } from "../src/charts.js";
+import { miniHeight, scatter, swarm } from "../src/charts.js";
 import { fixture, withGroups } from "./fixtures.mjs";
 
 const town = readDocument(fixture("three-groups.report"));
@@ -131,10 +131,16 @@ test("the mini version in the table is the topic's own chart, small: its dots, t
       assert.equal(mini.split('class="th2"').length, 3, "both inclusion threshold lines");
       assert.equal(mini.split('class="tk"').length, full.split('class="tk"').length, "the same votes scale");
       assert.doesNotMatch(mini, /<text|data-dot|class="ar"/, "no words, no arrows, and its dots open nothing");
-      assert.match(mini, /^<svg viewBox="0 0 250 64" height="64"/);
+      const h = miniHeight(t.comments.length);
+      assert.match(mini, new RegExp(`^<svg viewBox="0 0 250 ${h}" height="${h}"`));
       assert.match(full, /data-dot=/);
     }
   }
+});
+
+test("the mini version is as tall as its topic's comments need: 32 px for one, 48 for ten, 64 from a hundred", () => {
+  assert.deepEqual([1, 3, 5, 10, 13, 30, 99, 100, 1000].map(miniHeight), [32, 40, 44, 48, 50, 56, 64, 64, 64]);
+  for (let n = 1; n < 300; n++) assert.ok(miniHeight(n + 1) >= miniHeight(n), String(n));
 });
 
 test("the plot has every topic once, and its names do not lie on one another", () => {

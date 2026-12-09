@@ -73,6 +73,7 @@ describe('Topic report page', () => {
     drawn()
     cy.get('body').should('have.css', 'background-color', 'rgb(255, 255, 255)')
     cy.get('main h2').first().should('have.text', 'How the groups differ')
+    cy.get('#differ .intro').should('not.exist')
     cy.get('#differ .gc').should('have.length', 3)
     cy.get('#statements .unit').should('have.length', 1)
     cy.get('.trs .sr').should('have.length', 4)
@@ -106,6 +107,10 @@ describe('Topic report page', () => {
     // Each topic row has the topic's chart in small: its dots, and nothing to click on them.
     cy.get('#t-1_1 .sr-h .swarm.mini svg circle.pt2').should('have.length', 5)
     cy.get('.sr-h .swarm.mini [data-dot]').should('not.exist')
+    // Its height grows with the topic's comments: 44 px for five.
+    cy.get('#t-1_1 .sr-h .swarm.mini svg').should('have.attr', 'height', '44')
+    // A topic with no narrative report and no collective statement says, in words alone, that it can be generated.
+    cy.get('#t-0_1 .sr-h .c-l').should('have.text', 'Generate this with your Anthropic key').find('a, button, input').should('not.exist')
 
     cy.get('#t-1_1 .sr-h').click()
     cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')

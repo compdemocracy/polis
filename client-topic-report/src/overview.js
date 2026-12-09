@@ -1,6 +1,8 @@
 /* /report_polis2_beta/<report id>: how the groups differ, the collective
    statements, the topics by importance and consensus, every topic, and how to
-   read it. A topic with no narrative report and no statement has its numbers. */
+   read it. A topic with no narrative report and no statement has its numbers, and
+   in the table, where those would be, the words that it can be generated with an
+   Anthropic key. */
 import { freshnessNotice } from "./freshness.js";
 import { hasScatter } from "./charts.js";
 import { DRAWINGS, commentRows, dotMark, evidence, picture } from "./marks.js";
@@ -118,7 +120,7 @@ const shareBar = (report, t) => {
 function row(report, t) {
   const important = !report.byImportance ? "" : `<span class="c-i"><b class="ml">Important</b>${shareBar(report, t)}<em>${t.importance === null ? "" : pct(t.importance)}</em></span>`;
   const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b><span class="swarm mini" data-swarm="${t.id}" data-mini></span><em>${t.consensus.toFixed(2)}</em></span>`;
-  const texts = (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "");
+  const texts = t.narrative || t.statement ? (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "") : "<span>Generate this with your Anthropic key</span>";
   return (
     `<section class="sr${t.narrative ? " full" : ""}" id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="false"><span class="rk">${t.place}</span>` +
     `<span class="nm">${esc(t.name)}${t.inside ? `<small>in ${esc(t.inside.name)}</small>` : ""}</span>` +

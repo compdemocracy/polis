@@ -1714,11 +1714,6 @@ p + .tw {
 #made {
   scroll-margin-top: 16px;
 }
-.intro {
-  max-width: 720px;
-  margin-top: 8px;
-  color: var(--ink2);
-}
 .gs {
   display: grid;
   grid-template-columns: 1fr 1fr;

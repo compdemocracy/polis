@@ -66,7 +66,7 @@ export function groupsSection(report) {
   const shared = chosen.filter((c) => lists.every((l) => l.includes(c.id)));
   const onAll = !shared.length ? "" : ` ${capital(spelled(shared.length))} ${shared.length === 1 ? "is" : "are"} on every group’s list${shared.every((c) => c.stand === "opposed") ? `, because the groups stand on opposite sides of ${shared.length === 1 ? "it" : "them"}` : ""}.`;
   return (
-    '<section id="differ"><h2>How the groups differ</h2><p class="intro">People are in a group because of how they voted, and nothing else.</p>' +
+    '<section id="differ"><h2>How the groups differ</h2>' +
     (written ? `<div class="gs">${report.groups.map(groupCard).join("")}</div>` : "") +
     (chosen.length
       ? `<figure class="plate fig"><figcaption>The comments most representative of the groups</figcaption><p class="sub">Polis’s math chooses them: for each group, the comments it voted on most unlike everyone else.${onAll}</p>${ladder(report, chosen)}</figure>`

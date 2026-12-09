@@ -11,9 +11,13 @@ import { esc, num } from "./words.js";
 
 /* The share of a comment's voters who said important at which its dot is full size. */
 const FULL_SIZE = 0.22;
-/* The mini version's height: the same dots, threshold lines and votes scale, with
-   no words or numbers around them, and its dots do not open a comment. */
-const MINI = 64;
+/* The mini version: the same dots, threshold lines and votes scale, with no words
+   or numbers around them, and its dots do not open a comment. Its height grows with
+   the topic's comments: 32 px for one, 16 px more for each tenfold (48 at ten), and
+   64 px from a hundred on. It is the least height at which, measured on both
+   fixtures from 150 to 700 px wide, no topic's dots are pushed off their own place
+   more than at 64 px (by more than half a pixel on average or a pixel at most). */
+export const miniHeight = (n) => Math.min(64, Math.ceil(32 + 16 * Math.log10(Math.max(1, n))));
 
 export function swarm(report, topic, W, { cites = null, numbered = false, mini = false } = {}) {
   const line = report.rule.consensus;
@@ -23,7 +27,7 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
   const left = mini ? 2 : 40;
   const right = mini ? 2 : 8;
   const top = mini ? 4 : 22;
-  const height = mini ? MINI - 5 : n > 100 ? 250 : n > 20 ? 168 : 118;
+  const height = mini ? miniHeight(n) - 5 : n > 100 ? 250 : n > 20 ? 168 : 118;
   const narrow = W < 470;
   const H = top + height + (mini ? 1 : narrow ? 40 : 24);
   const bottom = top + height;

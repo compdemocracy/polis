@@ -135,7 +135,8 @@ test("how the groups differ: no group order, no legend, one kind of line, the mi
   const html = overviewPage(report, links);
   const differ = html.slice(html.indexOf('id="differ"'), html.indexOf("</section>", html.indexOf('id="differ"')));
   absent(textOf(differ), /above Group|clearly on opposite sides|not clearly|where each group stands|too few votes to say|said important: of/);
-  absent(differ, /class="lg ll"|class="lk/);
+  absent(differ, /class="lg ll"|class="lk|class="intro"/);
+  absent(textOf(differ), /People are in a group because of how they voted/);
   assert.match(differ, /<span class="ax3"><i>← disagree<\/i><i class="mid">split<\/i><i>agree →<\/i><\/span>/);
   assert.equal(differ.split('<span class="lane" data-lane=').length - 1, differ.split('class="lane').length - 1, "every barbell line is the same");
   assert.match(textOf(differ), /% agree.*% disagree/);
@@ -169,6 +170,26 @@ test("the topics table: each row has the topic's mini chart; no above or below t
   absent(html, /class="strip"|Above the line|Below:|on the same side|opposite sides/);
   for (const t of report.topics) assert.match(html, new RegExp(`<span class="swarm mini" data-swarm="${t.id}" data-mini></span>`));
   assert.match(textOf(html), /Each dot is a comment\. Dashed: the inclusion threshold/);
+});
+
+test("the topics table: a topic with no narrative report and no collective statement says, in words alone, that it can be generated", () => {
+  let without = 0;
+  for (const name of NAMES) {
+    const report = readDocument(fixture(name));
+    const page = overviewPage(report, links);
+    for (const t of report.topics) {
+      const at = page.indexOf(`id="t-${t.id}"`);
+      const cell = page.slice(page.indexOf('<span class="c-l">', at), page.indexOf("</button>", at));
+      if (t.narrative || t.statement) {
+        absent(cell, /Anthropic/);
+        assert.match(cell, /Narrative report|Collective statement/);
+      } else {
+        assert.equal(cell, '<span class="c-l"><span>Generate this with your Anthropic key</span></span>', "plain words: no link, no button, no key box");
+        without++;
+      }
+    }
+  }
+  assert.ok(without > 0);
 });
 
 test("the statement's own page calls its sources citations; the how page says collective statements", () => {
