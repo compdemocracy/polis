@@ -547,16 +547,16 @@ main {
 .stats .wide {
   margin-top: 56px;
 }
+.table > h2 {
+  font-size: 32px;
+  margin-top: 64px;
+}
 .bar2 {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px 24px;
-  margin-top: 80px;
-}
-.bar2 h2 {
-  font-size: 32px;
 }
 .th,
 .sr-h {
@@ -577,10 +577,8 @@ main {
   background: var(--ground);
   z-index: 3;
 }
-/* Each topic is in a box of its own, its row at the top. */
+/* Each topic, its row at the top, with no line around it. */
 .sr {
-  border: 1.5px solid var(--ink);
-  border-radius: 3px;
   margin-top: 24px;
   scroll-margin-top: 44px;
 }
@@ -731,7 +729,7 @@ main {
   margin-top: 40px;
 }
 .bar2 {
-  margin-top: 64px;
+  margin-top: 40px;
 }
 .ibar {
   position: relative;
@@ -1025,8 +1023,7 @@ main {
   .bar2 {
     display: block;
   }
-  .bar2 h2 {
-    margin-bottom: 12px;
+  .table > h2 {
     font-size: 28px;
   }
   .totop {
@@ -1430,7 +1427,7 @@ main {
   white-space: nowrap;
   text-decoration: none;
 }
-/* The table's heading and its legend, across from each other, above the orders. */
+/* The table's legend, under the plot, above the orders. */
 .tl {
   display: flex;
   flex-wrap: wrap;
@@ -1439,12 +1436,12 @@ main {
   gap: 8px 32px;
   width: 100%;
 }
-.tl + .sorts {
+.bar2 > .sorts {
   margin-left: auto;
 }
 .tl .lg {
   margin: 0;
-  justify-content: flex-end;
+  justify-content: flex-start;
   max-width: 640px;
 }
 .sw.s-hollow {

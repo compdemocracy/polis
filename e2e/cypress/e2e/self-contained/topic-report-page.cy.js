@@ -159,17 +159,20 @@ describe('Topic report page', () => {
     cy.get('.sr-h .swarm.mini svg .ax').should('not.exist')
     // A topic with no narrative report and no collective statement says, in words alone, that it can be generated.
     cy.get('#t-0_1 .sr-h .c-l').should('have.text', 'Generate this with your Anthropic key').find('a, button, input').should('not.exist')
-    // No number before a topic: its name leads the row, larger, and each topic is in a box of its own.
+    // No number before a topic: its name leads the row, larger, and no line goes around a topic.
     cy.get('.trs .rk').should('not.exist')
     cy.get('#t-1_1 .sr-h > :first-child').should('have.class', 'nm').and('have.css', 'font-size', '22px')
-    cy.get('#t-1_1').should('have.css', 'border-top-style', 'solid').and('have.css', 'border-left-style', 'solid')
-    // The legend, the importance key with it, stands across from "Topics", above the orders and the column names.
+    cy.get('#t-1_1').should('have.css', 'border-top-style', 'none').and('have.css', 'border-left-style', 'none').and('have.css', 'border-right-style', 'none').and('have.css', 'border-bottom-style', 'none')
+    // The legend, the importance key with it, stands under the plot, above the orders and the column names.
     // It speaks of the mini charts in a statement card's words: the chart's threshold and ends, and its legend's kinds of dot.
-    cy.get('#table .bar2 .tl h2 + .lg.ls').should('contain.text', 'inclusion threshold').and('contain.text', '← all groups disagree').and('contain.text', 'all groups agree →').and('contain.text', 'in the collective statement').and('contain.text', 'share of votes that said important').and('not.contain.text', 'Each dot is a comment.')
+    cy.get('#table > figure.plate.fig.wide + .bar2 > .tl > .lg.ls').should('contain.text', 'inclusion threshold').and('contain.text', '← all groups disagree').and('contain.text', 'all groups agree →').and('contain.text', 'in the collective statement').and('contain.text', 'share of votes that said important').and('not.contain.text', 'Each dot is a comment.')
     cy.get('#table .bar2 .tl + .sorts').should('exist')
     cy.get('#table > .key, #table > .lg').should('not.exist')
-    // The plot of the topics stands under "Topics", after its legend and orders; its key has three circles of different sizes and no words on size or on the dotted lines.
-    cy.get('#table > .bar2 + figure.plate.fig.wide [data-scatter]').should('exist')
+    cy.get('#table > .bar2 + .th').should('exist')
+    // The plot of the topics stands right under "Topics", before its legend and orders; its key has three circles of different sizes and no words on size or on the dotted lines.
+    cy.get('#table > h2 + figure.plate.fig.wide [data-scatter]').should('exist')
+    cy.get('#table > h2').should('have.text', 'Topics')
+    cy.get('#table > figure.wide > figcaption').should('have.text', 'Topics by importance and group-informed consensus')
     cy.get('#table > figure.wide .key svg.pm circle.sz').should('have.length', 3)
     cy.get('#table > figure.wide .key').should('not.contain.text', 'A larger circle').and('not.contain.text', 'dotted lines')
 

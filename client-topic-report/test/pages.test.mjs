@@ -338,7 +338,7 @@ test("the topics table: each row has the topic's mini chart; no above or below t
   assert.match(textOf(html), /inclusion threshold ← all groups disagree all groups agree →/);
 });
 
-test("the topics table: each topic's name leads its row, with no number; the legend, the importance key with it, stands across from the heading, above the orders and the column names", () => {
+test("the topics table: each topic's name leads its row, with no number; the legend, the importance key with it, stands under the plot, above the orders and the column names", () => {
   let withImportance = 0;
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
@@ -352,7 +352,7 @@ test("the topics table: each topic's name leads its row, with no number; the leg
       assert.equal(legend, -1, name);
       continue;
     }
-    assert.ok(html.indexOf('<div class="tl"><h2>Topics</h2><ul class="lg ls">') >= 0, `${name}: the legend is across from the heading`);
+    assert.ok(html.indexOf('<div class="bar2"><div class="tl"><ul class="lg ls">') >= 0, `${name}: the legend leads the bar of orders`);
     const end = html.indexOf("</ul>", legend);
     assert.ok(end < html.indexOf('class="seg sorts"') && end < html.indexOf('class="th"'), `${name}: the legend is above the orders and the column names`);
     const words = textOf(html.slice(legend, end));
@@ -558,7 +558,7 @@ test("the dots' legend says nothing of importance or size; the table's legend us
   }
 });
 
-test("the plot of the topics stands under the Topics heading, after its legend and orders and before the column names; its key has three circles of different sizes and no words on size or on the dotted lines", () => {
+test("the plot of the topics stands right under the Topics heading, before its legend, its orders and the column names, with his title; its key has three circles of different sizes and no words on size or on the dotted lines", () => {
   let plots = 0;
   for (const [name, doc] of documents) {
     const report = readDocument(doc);
@@ -571,9 +571,11 @@ test("the plot of the topics stands under the Topics heading, after its legend a
     assert.equal(page.split("data-scatter").length, 2, `${name}: one plot`);
     const table = page.slice(page.indexOf('id="table"'), page.indexOf('id="made"'));
     const fig = table.indexOf('<figure class="plate fig wide">');
-    assert.ok(table.indexOf('<div class="tl"><h2>Topics</h2>') < fig, `${name}: under the heading`);
-    assert.ok(table.includes('</div></div><figure class="plate fig wide">'), `${name}: right after the heading, its legend and its orders`);
-    assert.ok(table.indexOf("</figure>", fig) < table.indexOf('<div class="th"'), `${name}: before the column names`);
+    assert.ok(table.startsWith('id="table"><h2>Topics</h2><figure class="plate fig wide"><figcaption>Topics by importance and group-informed consensus</figcaption>'), `${name}: right after the heading, with its title`);
+    absent(page, /Importance and group-informed consensus, by topic/, name);
+    const bar = table.indexOf('<div class="bar2">');
+    assert.ok(table.indexOf("</figure>", fig) < bar, `${name}: before the legend and the orders`);
+    assert.ok(bar < table.indexOf('<div class="th"'), `${name}: and they before the column names`);
     const key = table.slice(table.indexOf('<p class="key">', fig), table.indexOf("</p>", table.indexOf('<p class="key">', fig)));
     assert.ok(key.includes(SIZES), `${name}: the three circles`);
     assert.equal(key.split('class="sz"').length - 1, 3, name);

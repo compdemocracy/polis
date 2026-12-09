@@ -43,13 +43,13 @@ function header(report) {
   return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${options}</div></div><ul class="facts six">${facts}</ul></header>`;
 }
 
-/* ---- the plot, in the topics part under its heading, its legend and its orders ---- */
+/* ---- the plot, in the topics part right under its heading, above its legend and its orders ---- */
 function plot(report) {
   if (!hasScatter(report)) return "";
   const any = (f) => report.topics.some(f);
   const key = (cls, text) => `<span><i class="sw ${cls} round"></i>${text}</span>`;
   return (
-    '<figure class="plate fig wide"><figcaption>Importance and group-informed consensus, by topic</figcaption><div class="scatter" data-scatter></div><p class="key">' +
+    '<figure class="plate fig wide"><figcaption>Topics by importance and group-informed consensus</figcaption><div class="scatter" data-scatter></div><p class="key">' +
     (any((t) => t.statement) ? key("s-agree", "a collective statement") : "") +
     (any((t) => !t.statement && t.included.length) ? key("s-some", `comments with enough consensus to include${any((t) => t.statement) ? ", no statement" : ""}`) : "") +
     (any((t) => !t.included.length) ? key("s-hollow", "no comment with enough") : "") +
@@ -144,7 +144,7 @@ export function topicOrders(report) {
   return orders;
 }
 
-/* The table's legend, at the top across from its heading: the mini charts in the
+/* The table's legend, under the plot and above the orders: the mini charts in the
    words of a statement card's chart (its threshold and its two ends) and of its
    legend (the kinds of dot, over every topic), then the importance bar. */
 const THRESHOLD = '<svg class="pm" width="9" height="17" viewBox="0 0 9 17" aria-hidden="true"><line class="th2" x1="4.5" x2="4.5" y1="1" y2="16"/></svg>';
@@ -164,7 +164,8 @@ function table(report, links) {
     (report.groups.length ? `<span class="cg-h">Group-informed consensus<i><u>← ${report.say.disagree}</u><u>${report.say.agree} →</u></i></span>` : "") +
     "<span></span></div>";
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
-  return `<section class="table${without}" id="table"><div class="bar2"><div class="tl"><h2>Topics</h2>${tableLegend(report)}</div><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${plot(report)}${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
+  const legend = tableLegend(report);
+  return `<section class="table${without}" id="table"><h2>Topics</h2>${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
 }
 
 /* The statements, most important topic first; then those that rest on a comment
