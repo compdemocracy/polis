@@ -38,6 +38,22 @@ export function ownWords(doc) {
   return d;
 }
 
+/* The same report with n topics: its own in order, then again, each copy under
+   an id of its own and inside the copy of its own parent. */
+export function repeated(doc, n) {
+  const d = structuredClone(doc);
+  const len = doc.topics.length;
+  const idIn = (id, round) => (round ? `${id.split("_")[0]}_${1000 * round + Number(id.split("_")[1])}` : id);
+  d.topics = Array.from({ length: n }, (_, i) => {
+    const round = Math.floor(i / len);
+    const t = structuredClone(doc.topics[i % len]);
+    t.id = idIn(t.id, round);
+    if (t.inside) t.inside = idIn(t.inside, round);
+    return t;
+  });
+  return d;
+}
+
 /* Fails with the few words around what should not be there. */
 export function absent(text, pattern, message = "") {
   const m = pattern.exec(text);

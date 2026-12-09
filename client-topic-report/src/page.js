@@ -6,7 +6,7 @@ import { callout, lane, ownMark } from "./groups.js";
 import { bars, evidence, picture, pictureButton, voteMark } from "./marks.js";
 import { howPage } from "./how.js";
 import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
-import { commentOrders, everyComment, overviewPage, topicBody, topicOrders } from "./overview.js";
+import { commentOrders, everyComment, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
 import { citations, readDocument } from "./report.js";
 import { statementPage } from "./statement.js";
 import { num, plural } from "./words.js";
@@ -160,6 +160,20 @@ function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expan
   }
 }
 
+/* ---- the topics shown: the first in the order chosen, and more at each "Next" ---- */
+function show(row) {
+  row.hidden = false;
+  if (!row.querySelector(".sr-b").firstChild && row.querySelector(".sr-h").getAttribute("aria-expanded") === "true") openRow(row, true);
+}
+function moreLeft() {
+  const more = document.querySelector(".topics-next");
+  if (more) more.hidden = !document.querySelector(".trs > .sr[hidden]");
+}
+function next() {
+  all(".trs > .sr[hidden]").slice(0, TOPICS_AT_A_TIME).forEach(show);
+  moreLeft();
+}
+
 /* Goes to what the address's # names: a topic, opened, or a section. */
 function goToHash(behavior) {
   const id = location.hash.slice(1);
@@ -170,6 +184,11 @@ function goToHash(behavior) {
     el.setAttribute("tabindex", "-1"); // the keyboard goes on from here
     el.focus({ preventScroll: true });
     return;
+  }
+  if (el.hidden) {
+    // A topic beyond those shown (from the contents, the plot or a link in a topic): shown where it stands in the order.
+    el.hidden = false;
+    moreLeft();
   }
   openRow(el, true);
   el.scrollIntoView({ behavior });
@@ -191,6 +210,8 @@ function sort(b) {
       list.append(row);
       places.set(t.id, i + 1);
     });
+  all(".trs > .sr").forEach((row, i) => (i < TOPICS_AT_A_TIME ? show(row) : (row.hidden = true)));
+  moreLeft();
   press(all("[data-sort]"), b);
   all("[data-sort-select]").forEach((s) => (s.value = b.dataset.sort));
   all("[data-scatter]").forEach((el) => drawScatter(el, true));
@@ -208,7 +229,7 @@ function toTop() {
 function sectionNow() {
   const bar = document.querySelector(".pbar");
   const line = (bar ? bar.getBoundingClientRect().bottom : 0) + 1;
-  const parts = all("#top, #contents, #differ, #statements, #reject, #table, #made, .sr");
+  const parts = all("#top, #contents, #differ, #statements, #reject, #table, #made, .sr:not([hidden])");
   return parts.filter((el) => el.getBoundingClientRect().top <= line).pop() || parts[0];
 }
 function sortFromBar(select) {
@@ -268,6 +289,7 @@ const ACTIONS = [
   ["[data-go]", (el) => go("t-" + el.dataset.go)],
   [".sr-h", (el) => openRow(el.closest(".sr"))],
   ["[data-sort]", sort],
+  ["[data-more]", next],
   ["[data-to]", (el) => (el.dataset.to === "top" ? toTop() : sectionNow().scrollIntoView())],
   ["[data-comments]", (el) => fillComments(el.closest(".every"), el.dataset.comments)],
   [

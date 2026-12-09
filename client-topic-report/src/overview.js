@@ -117,16 +117,20 @@ const shareBar = (report, t) => {
   return `<span class="ibar"><i style="width:${((100 * (t.importance || 0)) / most).toFixed(1)}%"></i><u style="left:${Math.min(100, (100 * report.importance) / most).toFixed(1)}%"></u></span>`;
 };
 
-/* Every row is open from the start; a reader can close it. */
-function row(report, links, t) {
+/* The topics part shows this many topics at first, in the order chosen, and this many more at each "Next". */
+export const TOPICS_AT_A_TIME = 10;
+
+/* Every row is open from the start; a reader can close it. A row not shown yet is
+   hidden, and its body is drawn when it is shown. */
+function row(report, links, t, shown = true) {
   const important = !report.byImportance ? "" : `<span class="c-i"><b class="ml">Important</b>${shareBar(report, t)}<em>${t.importance === null ? "" : pct(t.importance)}</em></span>`;
   const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b><span class="swarm mini" data-swarm="${t.id}" data-mini></span><em>${t.consensus.toFixed(2)}</em></span>`;
   const texts = t.narrative || t.statement ? (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "") : "<span>Generate this with your Anthropic key</span>";
   return (
-    `<section class="sr${t.narrative ? " full" : ""} open" id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">` +
+    `<section class="sr${t.narrative ? " full" : ""} open"${shown ? "" : " hidden"} id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">` +
     `<span class="nm">${esc(t.name)}${t.inside ? `<small>in ${esc(t.inside.name)}</small>` : ""}</span>` +
     `<span class="c-n">${plural(t.comments.length, "comment")}<small>${plural(t.votes, "vote")}</small><small>average ${num(Math.round(t.votes / t.comments.length))} per comment</small></span>` +
-    `${important}${consensus}<span class="c-l">${texts}</span></button></h3><div class="sr-b">${topicBody(report, links, t)}</div></section>`
+    `${important}${consensus}<span class="c-l">${texts}</span></button></h3><div class="sr-b">${shown ? topicBody(report, links, t) : ""}</div></section>`
   );
 }
 
@@ -165,7 +169,8 @@ function table(report, links) {
     "<span></span></div>";
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
   const legend = tableLegend(report);
-  return `<section class="table${without}" id="table"><h2>Topics</h2>${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t) => row(report, links, t)).join("")}</div></section>`;
+  const more = report.topics.length > TOPICS_AT_A_TIME ? `<div class="seg topics-next"><button type="button" data-more>Next ${TOPICS_AT_A_TIME}</button></div>` : "";
+  return `<section class="table${without}" id="table"><h2>Topics</h2>${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${report.topics.map((t, i) => row(report, links, t, i < TOPICS_AT_A_TIME)).join("")}</div>${more}</section>`;
 }
 
 /* The statements, most important topic first; then those that rest on a comment

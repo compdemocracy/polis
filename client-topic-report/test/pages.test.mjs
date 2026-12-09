@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { callout, ownMark } from "../src/groups.js";
 import { howPage } from "../src/how.js";
 import { bars, commentRows, evidence, meta, voteMark } from "../src/marks.js";
-import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders } from "../src/overview.js";
+import { CONTENTS_LISTS_TOPICS_UP_TO, everyComment, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "../src/overview.js";
 import { readDocument } from "../src/report.js";
 import { dotKinds, dotsLegend, FOLD, SIZES } from "../src/parts.js";
-import { hasScatter } from "../src/charts.js";
+import { hasScatter, scatter } from "../src/charts.js";
 import { statementPage } from "../src/statement.js";
 import { esc, pct, spelled } from "../src/words.js";
-import { absent, allPages, fixture, links, ownWords, textOf, withGroups } from "./fixtures.mjs";
+import { absent, allPages, fixture, links, ownWords, repeated, textOf, withGroups } from "./fixtures.mjs";
 
 const NAMES = ["three-groups.report", "three-groups.reader", "biodiversity.report"];
 const documents = [...NAMES.map((n) => [n, fixture(n)]), ...[0, 1].map((n) => [`biodiversity with ${n} group(s)`, withGroups(fixture("biodiversity.report"), n)])];
@@ -57,17 +57,23 @@ test("what sets the groups apart is gone, and its contents entry with it; nothin
   assert.ok(differ > 0);
 });
 
-test("every topic in the table is open from the start, its collective statement before its narrative report", () => {
+test("every topic in the table is open from the start, its collective statement before its narrative report; those beyond the first ten are hidden, their bodies drawn when shown", () => {
   let both = 0;
+  let beyond = 0;
   for (const name of NAMES) {
     const report = readDocument(fixture(name));
     const page = overviewPage(report, links);
-    for (const t of report.topics) {
+    report.topics.forEach((t, i) => {
+      const shown = i < TOPICS_AT_A_TIME;
       const at = page.indexOf(`id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">`);
       assert.ok(at > 0, t.id);
-      assert.match(page.slice(page.lastIndexOf('<section class="sr', at), at), /^<section class="sr( full)? open" $/, t.id);
-      assert.ok(page.includes(`<div class="sr-b">${topicBody(report, links, t)}</div></section>`), `${t.id}: its body is there, not hidden`);
-    }
+      assert.match(page.slice(page.lastIndexOf('<section class="sr', at), at), shown ? /^<section class="sr( full)? open" $/ : /^<section class="sr( full)? open" hidden $/, t.id);
+      if (shown) assert.ok(page.includes(`<div class="sr-b">${topicBody(report, links, t)}</div></section>`), `${t.id}: its body is there, not hidden`);
+      else {
+        assert.ok(page.slice(at, page.indexOf("</section>", at)).endsWith('<div class="sr-b"></div>'), `${t.id}: hidden, its body not drawn yet`);
+        beyond++;
+      }
+    });
     for (const t of report.topics.filter((t) => t.statement && t.narrative)) {
       const body = topicBody(report, links, t);
       both++;
@@ -76,6 +82,7 @@ test("every topic in the table is open from the start, its collective statement 
     }
   }
   assert.ok(both > 0);
+  assert.ok(beyond > 0);
 });
 
 test("the contents: bold, at the top, each entry going to a part that is on the page", () => {
@@ -645,5 +652,47 @@ test("the votes legend's marks: Rows' colours on the page as drawn; in Lanes and
     const x = (m) => Number(/<rect class="ink" x="([\d.]+)"/.exec(m)[1]);
     assert.ok(x(a) > 25 && x(d) < 5, `${kind}: ${x(a)} ${x(d)}`);
     assert.equal(textOf(a + d).trim(), "", kind);
+  }
+});
+
+test('the topics part shows ten topics at first and, under them, one "Next 10" where there are more', () => {
+  assert.equal(TOPICS_AT_A_TIME, 10);
+  const NEXT = '<div class="seg topics-next"><button type="button" data-more>Next 10</button></div>';
+  const big = overviewPage(readDocument(fixture("biodiversity.report")), links);
+  assert.equal(big.split(NEXT).length, 2, "one control");
+  const table = big.slice(big.indexOf('id="table"'), big.indexOf('id="made"'));
+  assert.ok(table.indexOf(NEXT) > table.lastIndexOf('<section class="sr'), "under the topics");
+  assert.equal(table.split('<section class="sr').length - 1, 13, "every topic has its row");
+  assert.equal(table.split(/<section class="sr[^"]*" hidden /).length - 1, 3, "three hidden");
+  const small = overviewPage(readDocument(fixture("three-groups.report")), links);
+  absent(small, /data-more|class="seg topics-next"/, "four topics: no control");
+});
+
+test("a report of 500 topics: ten drawn, the rest hidden with no body, one control, no topic listed in the contents", (t) => {
+  const report = readDocument(repeated(fixture("biodiversity.report"), 500));
+  assert.equal(report.topics.length, 500);
+  const start = performance.now();
+  const page = overviewPage(report, links);
+  const ms = performance.now() - start;
+  t.diagnostic(`the overview of 500 topics written in ${ms.toFixed(0)} ms, ${page.length} characters`);
+  assert.equal(page.split('<section class="sr').length - 1, 500);
+  assert.equal(page.split(/<section class="sr[^"]*" hidden /).length - 1, 490);
+  assert.equal(page.split('<div class="sr-b"></div></section>').length - 1, 490);
+  assert.equal(page.split("data-more>Next 10</button>").length, 2);
+  const nav = page.slice(page.indexOf('<nav class="toc"'), page.indexOf("</nav>"));
+  absent(nav, /href="#t-/, "no topic listed");
+});
+
+test("the plot of 500 topics has every topic, each going to its row", (t) => {
+  const report = readDocument(repeated(fixture("three-groups.report"), 500));
+  assert.ok(hasScatter(report));
+  const places = new Map(report.topics.map((x) => [x.id, x.place]));
+  const measure = (words, size) => words.length * size * 0.55;
+  for (const W of [1100, 358]) {
+    const start = performance.now();
+    const svg = scatter(report, W, places, measure);
+    t.diagnostic(`the plot of 500 topics at ${W} px drawn in ${(performance.now() - start).toFixed(0)} ms`);
+    assert.equal(svg.split("<circle data-go=").length - 1, 500);
+    for (const x of report.topics) assert.ok(svg.includes(`<circle data-go="${x.id}"`), x.id);
   }
 });

@@ -61,6 +61,20 @@ describe('Topic report page', () => {
     })
   }
   const drawn = () => cy.get('#report[data-state="report"]', { timeout: 20000 })
+  // The same report with n topics: its own in order, then again, each copy under
+  // an id of its own and inside the copy of its own parent.
+  function repeated(doc, n) {
+    const len = doc.topics.length
+    const idIn = (id, round) => (round ? `${id.split('_')[0]}_${1000 * round + Number(id.split('_')[1])}` : id)
+    const topics = Array.from({ length: n }, (_, i) => {
+      const round = Math.floor(i / len)
+      const t = JSON.parse(JSON.stringify(doc.topics[i % len]))
+      t.id = idIn(t.id, round)
+      if (t.inside) t.inside = idIn(t.inside, round)
+      return t
+    })
+    return { ...doc, topics }
+  }
 
   it('shows the contents, how the groups differ, the statements and every topic open; a sentence opens its comment, a topic closes and opens', () => {
     withFixture('three-groups.report')
@@ -253,9 +267,15 @@ describe('Topic report page', () => {
     cy.get('.card, [data-share], [data-order], [data-scatter]').should('not.exist')
     cy.get('.sr-b').first().should('be.visible').find('.swarm circle').should('have.length.greaterThan', 10)
     // Every comment in an open topic is closed at first, under its one control.
-    cy.get('.sr-b details.every').should('have.length', 11).and('not.have.attr', 'open')
+    cy.get('.sr-b details.every').should('have.length', 10).and('not.have.attr', 'open')
     cy.get('.sr-b details.every').first().find('> summary').should('contain.text', 'Every comment in this topic').click()
     cy.get('.sr-b details.every').first().should('have.attr', 'open').find('ol li').should('have.length.greaterThan', 0)
+    // Ten topics are shown at first; "Next 10" under them shows the rest, and then is gone.
+    cy.get('.trs .sr:visible').should('have.length', 10)
+    cy.get('#table > .trs + .topics-next button').should('have.length', 1).and('have.text', 'Next 10').click()
+    cy.get('.trs .sr:visible').should('have.length', 13)
+    cy.get('.sr-b details.every').should('have.length', 11)
+    cy.get('.topics-next').should('not.be.visible')
     // No number before a topic; its name leads, and the boxes stay inside the page.
     cy.get('.trs .rk').should('not.exist')
     cy.get('.trs .sr .sr-h > :first-child').first().should('have.class', 'nm').and('have.css', 'font-size', '20px')
@@ -267,6 +287,9 @@ describe('Topic report page', () => {
     cy.get('.pbar').should('be.visible').and('have.css', 'position', 'fixed')
     cy.get('.pbar select').select('Most comments')
     cy.get('[data-sort="comments"]').should('have.attr', 'aria-pressed', 'true')
+    // A new order shows its first ten.
+    cy.get('.trs .sr:visible').should('have.length', 10)
+    cy.get('.topics-next').should('be.visible')
     cy.window().should((win) => expect(win.document.getElementById('table').getBoundingClientRect().top).to.be.within(0, 80))
     cy.get('.trs .sr').eq(1).scrollIntoView()
     cy.window().then((win) => win.scrollBy(0, 20))
@@ -300,6 +323,56 @@ describe('Topic report page', () => {
     cy.focused().should('have.class', 'sr-h')
     cy.go('back')
     cy.location('hash').should('equal', '')
+    expectQuiet()
+  })
+
+  it('with 500 topics: ten shown, ten more at each "Next 10", and the first ten of a new order', () => {
+    cy.readFile(`${FIXTURES}/biodiversity.report.json`).then((doc) => answerWith({ statusCode: 200, body: repeated(doc, 500) }))
+    cy.visit(PAGE)
+    drawn()
+    cy.get('.trs > .sr').should('have.length', 500)
+    cy.get('.trs > .sr:visible').should('have.length', 10)
+    cy.get('.trs > .sr:visible .sr-b .in').should('have.length', 10)
+    cy.get('.trs > .sr[hidden] .sr-b .in').should('not.exist')
+    cy.get('.trs > .sr:visible .sr-h .swarm.mini svg').should('have.length', 10)
+    cy.get('#contents a[href^="#t-"]').should('not.exist')
+    cy.get('#table > .trs + .topics-next button').should('have.length', 1).and('have.text', 'Next 10').click()
+    cy.get('.trs > .sr:visible').should('have.length', 20)
+    cy.get('.trs > .sr:visible .sr-b .in').should('have.length', 20)
+    cy.get('.trs > .sr:visible .sr-h .swarm.mini svg').should('have.length', 20)
+    cy.get('.topics-next button').click()
+    cy.get('.trs > .sr:visible').should('have.length', 30)
+    cy.contains('[data-sort]', 'Most comments').click()
+    cy.get('.trs > .sr:visible').should('have.length', 10)
+    cy.get('.trs > .sr').then((rows) => expect([...rows].filter((r) => !r.hidden)).to.deep.equal([...rows].slice(0, 10)))
+    cy.get('.topics-next').should('be.visible')
+    expectQuiet()
+  })
+
+  it('a topic beyond those shown is shown when the contents or the plot go to it', () => {
+    cy.readFile(`${FIXTURES}/three-groups.report.json`).then((doc) => {
+      const d = repeated(doc, 16)
+      // The topics with a narrative report last, beyond the first ten.
+      d.topics.sort((a, b) => Boolean(a.narrative) - Boolean(b.narrative))
+      answerWith({ statusCode: 200, body: d })
+    })
+    cy.visit(PAGE)
+    drawn()
+    cy.get('.trs > .sr:visible').should('have.length', 10)
+    cy.get('#t-1_1').should('not.be.visible')
+    cy.contains('#contents a', 'Narrative reports').should('have.attr', 'href', '#t-1_1').click()
+    cy.location('hash').should('equal', '#t-1_1')
+    cy.get('#t-1_1 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
+    cy.get('.trs > .sr:visible').should('have.length', 11)
+    cy.get('#t-1_3001').should('not.be.visible')
+    cy.get('[data-scatter] circle[data-go="1_3001"]').click({ force: true })
+    cy.location('hash').should('equal', '#t-1_3001')
+    cy.get('#t-1_3001 .sr-b').should('be.visible').and('contain.text', 'Clean, and green')
+    cy.focused().should('have.class', 'sr-h')
+    // "Next 10" shows the next of those still hidden: here the last four.
+    cy.get('.topics-next button').click()
+    cy.get('.trs > .sr:visible').should('have.length', 16)
+    cy.get('.topics-next').should('not.be.visible')
     expectQuiet()
   })
 

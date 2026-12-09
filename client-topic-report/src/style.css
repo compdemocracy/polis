@@ -585,6 +585,13 @@ main {
 .trs > .sr:first-child {
   margin-top: 14px;
 }
+/* "Next 10", under the topics shown. */
+.topics-next {
+  margin-top: 24px;
+}
+.topics-next[hidden] {
+  display: none;
+}
 .c-n small {
   white-space: nowrap;
 }
