@@ -391,6 +391,10 @@ class DeployHealthCheck(unittest.TestCase):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
 
+    def test_health_uses_the_shell_route_separators(self):
+        self.check_vote_health("postVotes\r", [], True, asked=None)
+        self.check_vote_health("pca2,\tpostVotes\n", ["POLIS_API_POST_VOTES"], True)
+
     def test_vote_writer_must_report_what_the_settings_ask(self):
         # Selected, the writer must say it runs exactly the switches and the
         # conversation list the box's settings give it, and that its startup
