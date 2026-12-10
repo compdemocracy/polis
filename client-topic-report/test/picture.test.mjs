@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bars, pictureButton } from "../src/marks.js";
+import { bars, picture, pictureButton } from "../src/marks.js";
 import { readDocument } from "../src/report.js";
 import { fixture } from "./fixtures.mjs";
 
@@ -37,7 +37,27 @@ test("rows show only disagree for four disagrees and stay empty for passes or no
   assert.doesNotMatch(bars(...comment), /class="a"/);
   assert.deepEqual(rectangles(rows, "agr"), []);
   assert.deepEqual(rectangles(rows, "dis"), [[1, 32]]);
-  assert.match(rows, /class="dis few" x="1" y="0"/);
+  assert.match(rows, /class="dis" x="1" y="0"/);
+});
+
+test("no bar is drawn paler for few votes, in any of the three drawings", () => {
+  const [report, c] = commentWithVotes([[1, 1, 0], [0, 2, 3], [4, 0, 0]]);
+  for (const drawing of ["rows", "lanes", "pile"]) assert.doesNotMatch(picture(report, c, drawing), /few/, drawing);
+});
+
+test("the bars can stand inside a button: spans only, all groups and each group", () => {
+  const [report, c] = commentWithVotes([[3, 1, 4], [2, 6, 0], [5, 5, 1]]);
+  const html = bars(report, c, "span");
+  assert.doesNotMatch(html, /<div/);
+  assert.equal(html.split("<span").length, html.split("</span>").length);
+  assert.equal(html.split('class="fan"').length - 1, report.groups.length + 1);
+  assert.match(html, /All groups/);
+});
+
+test("rows have no line down the middle", () => {
+  const rows = pictureButton(...commentWithVotes([[3, 1, 4], [2, 6, 0], [5, 5, 1]]));
+  assert.doesNotMatch(rows, /<line/);
+  assert.doesNotMatch(rows, /class="half"/);
 });
 
 test("a mixed row divides at the agree share of the agrees and disagrees", () => {
