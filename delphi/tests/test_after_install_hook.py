@@ -94,6 +94,7 @@ if [[ "$*" == *" polis-api --check-vote-writer" ]]; then
   done
   if [ "${FAKE_PENDING:-}" = container ]; then
     touch "$HOME/create-pending"
+    if [ "${FAKE_CLIENT_LOST_RESULT:-}" = 1 ]; then exit 1; fi
     kill -TERM "$(cat "$HOME/hook.pid")"
     exec /bin/sleep 600
   fi
@@ -3421,6 +3422,29 @@ def test_canceled_create_needs_a_reconciled_daemon_result(tmp_path, resource, vi
     else:
         assert CLEANUP_REFUSAL in proc.stderr.splitlines()
         assert not any(c.startswith(("rm -f ", "network rm ")) for c in _calls(log, "docker"))
+
+
+@pytest.mark.parametrize("visibility", ["delayed", "unknown"])
+def test_client_error_after_container_submission(tmp_path, visibility):
+    proc, log = _writer_deploy(tmp_path, hook_rules=SHORT_DEADLINE, fakes={
+        "FAKE_PROJECT_NET": "existing", "FAKE_PENDING": "container",
+        "FAKE_CLIENT_LOST_RESULT": "1", "FAKE_VISIBILITY": visibility})
+    assert proc.returncode != 0
+    _replaced_nothing(log)
+    (check,) = _check_calls(log)
+    name = check.split("--name ")[1].split()[0]
+    lookup = f"ps -aq --no-trunc --filter name=^/{name}$ --filter label=org.pol.is.writer-check-owner={name}"
+    calls = _calls(log, "docker")
+    assert not any(c.startswith("network rm ") for c in calls)
+    if visibility == "delayed":
+        assert proc.stderr.splitlines() == ["The vote writer check could not run; refusing service replacement"]
+        remove = calls.index(f"rm -f {1:064x}")
+        assert calls[:remove].count(lookup) >= 2 and lookup in calls[remove + 1:]
+        assert not any((tmp_path / marker).exists() for marker in ("probe", "create-pending"))
+    else:
+        assert proc.stderr.splitlines() == [CLEANUP_REFUSAL]
+        assert calls.count(lookup) >= 2 and (tmp_path / "create-pending").exists()
+        assert not any(c.startswith("rm -f ") for c in calls)
 
 
 def test_hanging_cleanup_shares_the_probe_deadline(tmp_path):

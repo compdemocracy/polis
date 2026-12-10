@@ -86,7 +86,7 @@ def remove_owned(name, label, *, network, pending, expected_id, deadline, reap_d
                 break
             if not pending:
                 return True
-            # A killed client may have submitted its create. An empty snapshot
+            # A client that lost its result may have submitted its create. An empty snapshot
             # cannot resolve that request. Allow time to observe its owned ID.
             time.sleep(max(0, min(0.1, deadline - time.monotonic())))
         if not re.fullmatch(rb"[0-9a-f]{64}\n?", ids):
@@ -113,7 +113,7 @@ def probe(seconds, image, project_net, compose):
     owned_network = False
     network_id = None
     launched = False
-    compose_finished = False
+    container_creation_confirmed = False
     try:
         fmt = '{{eq (index .Config.Labels "' + LABEL + '") "1"}}'
         if run(["docker", "image", "inspect", "--format", fmt, image], deadline, cleanup_deadline) != (0, b"true\n"):
@@ -150,7 +150,11 @@ def probe(seconds, image, project_net, compose):
             launched = True
             status, output = run([*command, "run", "--rm", "--no-deps", "-T", "--name", name,
                                   "polis-api", "--check-vote-writer"], deadline, cleanup_deadline, stdin=sys.stdin.buffer)
-            compose_finished = status >= 0
+            # A failed Compose client can lose the daemon's create response.
+            # A complete reply from the check proves its container ran, even
+            # if the client subsequently failed. It does not authorize replacement.
+            container_creation_confirmed = status == 0 or re.search(
+                rb"^vote writer check: (?:off|ok|refused: [^\n]*)\n", output, re.MULTILINE) is not None
         if len(output) > LIMIT:
             raise OverflowError
         if status == 3:
@@ -171,7 +175,7 @@ def probe(seconds, image, project_net, compose):
         return "The vote writer check could not run; refusing service replacement"
     finally:
         budgets = {"deadline": cleanup_deadline, "reap_deadline": end}
-        clean = not launched or remove_owned(name, label, network=False, pending=not compose_finished,
+        clean = not launched or remove_owned(name, label, network=False, pending=not container_creation_confirmed,
                                              expected_id=None, **budgets)
         if owned_network:
             network_clean = remove_owned(name, label, network=True, pending=network_id is None,
