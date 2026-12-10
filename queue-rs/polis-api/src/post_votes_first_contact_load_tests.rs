@@ -126,6 +126,7 @@ fn app_with(stage: &Stage, rt: &tokio::runtime::Runtime, participation_writes: b
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: Some(FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
+            looks: db::Pool::new(connector(), commit_look_limits()),
             keys: Arc::new(keys(stage)),
             issuer: "fixture".into(),
             audience: "fixture".into(),
