@@ -831,3 +831,550 @@ fn comment_writers_recover_after_stale_idle_and_first_contact_commit_timeout() {
         .get(0);
     assert_eq!(stored, 1);
 }
+
+#[test]
+fn failed_commit_with_withheld_fin_does_not_hang_first_contact_or_member_slot() {
+    let f = Fixture::new("hardening_withheld_fin");
+    let upstream_port = f.db.config.get_ports()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_thread = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_nodelay(true);
+                    let stop_c = stop_bg.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream_port))
+                        else {
+                            return;
+                        };
+                        let _ = server.set_nodelay(true);
+                        let mut len_buf = [0u8; 4];
+                        if client.read_exact(&mut len_buf).is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        if len < 4 {
+                            return;
+                        }
+                        let mut body = vec![0u8; len - 4];
+                        if client.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        if server.write_all(&len_buf).is_err() || server.write_all(&body).is_err() {
+                            return;
+                        }
+                        let mut cw = client.try_clone().unwrap();
+                        let mut sr = server.try_clone().unwrap();
+                        let saw_fatal = Arc::new(AtomicBool::new(false));
+                        let saw_fatal_back = saw_fatal.clone();
+                        let stop_back = stop_c.clone();
+                        let back = std::thread::spawn(move || {
+                            let mut hdr = [0u8; 5];
+                            while sr.read_exact(&mut hdr).is_ok() {
+                                let plen =
+                                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                                if plen < 4 {
+                                    break;
+                                }
+                                let mut payload = vec![0u8; plen - 4];
+                                if sr.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                let is_25p03 =
+                                    hdr[0] == b'E' && payload.windows(5).any(|w| w == b"25P03");
+                                if cw.write_all(&hdr).is_err() || cw.write_all(&payload).is_err() {
+                                    break;
+                                }
+                                if is_25p03 {
+                                    // Forward FATAL 25P03, then withhold TCP FIN.
+                                    saw_fatal_back.store(true, Ordering::SeqCst);
+                                    while !stop_back.load(Ordering::Relaxed) {
+                                        std::thread::sleep(Duration::from_millis(25));
+                                    }
+                                    return;
+                                }
+                            }
+                            if !saw_fatal_back.load(Ordering::SeqCst) {
+                                let _ = cw.shutdown(std::net::Shutdown::Both);
+                            }
+                        });
+                        let mut hdr = [0u8; 5];
+                        while client.read_exact(&mut hdr).is_ok() {
+                            let plen =
+                                u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                            if plen < 4 {
+                                break;
+                            }
+                            let mut payload = vec![0u8; plen - 4];
+                            if client.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            if saw_fatal.load(Ordering::SeqCst) {
+                                while !stop_c.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                break;
+                            }
+                            if hdr[0] == b'Q'
+                                && payload
+                                    .split(|&b| b == 0)
+                                    .next()
+                                    .unwrap_or(&[])
+                                    .trim_ascii()
+                                    .eq_ignore_ascii_case(b"COMMIT")
+                            {
+                                std::thread::sleep(Duration::from_millis(1200));
+                            }
+                            if server.write_all(&hdr).is_err()
+                                || server.write_all(&payload).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = server.shutdown(std::net::Shutdown::Both);
+                        let _ = back.join();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dbname = f.db.config.get_dbname().unwrap_or("postgres");
+    let proxy_cfg: postgres::Config =
+        format!("postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable")
+            .parse()
+            .unwrap();
+    let app = f.vote_app(proxy_cfg, true);
+    let rt = runtime();
+
+    // First-contact vote: COMMIT fails at 1 s with FATAL 25P03 while proxy withholds FIN.
+    // Teardown must not spend another 5 s waiting on ROLLBACK.
+    let t0 = std::time::Instant::now();
+    let out_fc = rt.block_on(route::handle(app.clone(), vote_req(501, None)));
+    let elapsed_fc = t0.elapsed();
+    assert_eq!(out_fc.status, 502);
+    assert!(
+        elapsed_fc < Duration::from_secs(3),
+        "first-contact teardown after FATAL 25P03 with withheld FIN hung for {elapsed_fc:?}"
+    );
+
+    // Member vote: writer worker must release its pool slot promptly after FATAL 25P03
+    // rather than holding the slot for an extra 5 s ROLLBACK timeout.
+    let tok = f.member_token();
+    let pool = app.post_votes.as_ref().unwrap().pool.clone();
+    let t1 = std::time::Instant::now();
+    let out_m = rt.block_on(route::handle(app.clone(), vote_req(502, Some(&tok))));
+    assert_eq!(out_m.status, 202);
+    rt.block_on(async {
+        let reclaimed = tokio::time::timeout(Duration::from_secs(3), async {
+            while pool.evidence.snapshot()[3] < 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(
+            reclaimed.is_ok(),
+            "member writer slot remained held past 3 s after FATAL 25P03 with withheld FIN (elapsed {:?})",
+            t1.elapsed()
+        );
+    });
+    stop.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
+}
+
+#[test]
+fn writer_transaction_phase1_stays_inside_setup_deadline() {
+    let f = Fixture::new("hardening_phase1_deadline");
+    let upstream_port = f.db.config.get_ports()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let armed_bg = armed.clone();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_thread = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_nodelay(true);
+                    let stop_c = stop_bg.clone();
+                    let armed_c = armed_bg.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream_port))
+                        else {
+                            return;
+                        };
+                        let _ = server.set_nodelay(true);
+                        let mut len_buf = [0u8; 4];
+                        if client.read_exact(&mut len_buf).is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        if len < 4 {
+                            return;
+                        }
+                        let mut body = vec![0u8; len - 4];
+                        if client.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        if server.write_all(&len_buf).is_err() || server.write_all(&body).is_err() {
+                            return;
+                        }
+                        let mut cw = client.try_clone().unwrap();
+                        let mut sr = server.try_clone().unwrap();
+                        let back = std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = sr.read(&mut buf) {
+                                if n == 0 || cw.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = cw.shutdown(std::net::Shutdown::Both);
+                        });
+                        let mut hdr = [0u8; 5];
+                        while client.read_exact(&mut hdr).is_ok() {
+                            let plen =
+                                u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                            if plen < 4 {
+                                break;
+                            }
+                            let mut payload = vec![0u8; plen - 4];
+                            if client.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            if armed_c.load(Ordering::SeqCst) {
+                                let is_begin = hdr[0] == b'Q'
+                                    && payload
+                                        .windows(17)
+                                        .any(|w| w.eq_ignore_ascii_case(b"START TRANSACTION"));
+                                if hdr[0] == b'S' {
+                                    // Delay check_connection() Sync by 2.5 s so it succeeds mid-budget.
+                                    std::thread::sleep(Duration::from_millis(2500));
+                                } else if is_begin {
+                                    // Silently stall START TRANSACTION without answering.
+                                    while !stop_c.load(Ordering::Relaxed) {
+                                        std::thread::sleep(Duration::from_millis(25));
+                                    }
+                                    break;
+                                }
+                            }
+                            if server.write_all(&hdr).is_err()
+                                || server.write_all(&payload).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = server.shutdown(std::net::Shutdown::Both);
+                        let _ = back.join();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dbname = f.db.config.get_dbname().unwrap_or("postgres");
+    let proxy_cfg: postgres::Config =
+        format!("postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable")
+            .parse()
+            .unwrap();
+    let rt = runtime();
+    rt.block_on(async {
+        let pool = db::Pool::writer(
+            Connector::Plain(Box::new(proxy_cfg)),
+            db::Limits {
+                size: 1,
+                acquire_timeout: Duration::from_millis(100),
+                statement_timeout: Duration::from_secs(1),
+                max_lifetime: Duration::from_secs(300),
+            },
+        );
+        // Warm with simple_query so no Close message precedes check_connection().
+        pool.with(|c| Ok(c.simple_query("SELECT 1").map(drop)?))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        armed.store(true, Ordering::SeqCst);
+
+        let started = std::time::Instant::now();
+        let res: Result<()> = pool
+            .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |_tx| {
+                Ok(db::WriterTx::Abort(()))
+            })
+            .await;
+        let elapsed = started.elapsed();
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(5800),
+            "with_writer_transaction Phase 1 exceeded the single 5 s setup deadline: took {elapsed:?}"
+        );
+    });
+    stop.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
+}
+
+#[test]
+fn expired_idle_check_does_not_attempt_reconnect_or_record_failed_connect() {
+    use crate::db::connection_bounds_tests::Peer;
+
+    let f = Fixture::new("hardening_expired_check");
+    let rt = runtime();
+    rt.block_on(async {
+        for use_prepared in [false, true] {
+            let peer = Peer::new(Some(f.db.config.get_ports()[0])).await;
+            let dsn = format!(
+                "postgres://postgres@127.0.0.1:{}/{}",
+                f.db.config.get_ports()[0],
+                f.db.config.get_dbname().unwrap()
+            );
+            let pool = db::Pool::writer(
+                peer.connector(&dsn),
+                db::Limits {
+                    size: 1,
+                    acquire_timeout: Duration::from_millis(100),
+                    statement_timeout: Duration::from_secs(1),
+                    max_lifetime: Duration::from_secs(300),
+                },
+            );
+            assert!(pool.ping().await);
+            assert_eq!(peer.accepted.load(Ordering::SeqCst), 1);
+            tokio::time::sleep(Duration::from_millis(5100)).await;
+            peer.silence();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let obs = Arc::new(crate::db_connect::Observation::default());
+            let res: Result<()> = crate::db_connect::OBSERVATION
+                .scope(obs.clone(), async {
+                    if use_prepared {
+                        pool.with_writer_prepared(
+                            None,
+                            |c| Ok(c.query("SELECT 1", &[]).map(drop)?),
+                            |_c, ()| Ok(()),
+                        )
+                        .await
+                    } else {
+                        pool.with_writer_transaction(
+                            None,
+                            "SET LOCAL lock_timeout='100ms'",
+                            |_tx| Ok(db::WriterTx::Abort(())),
+                        )
+                        .await
+                    }
+                })
+                .await;
+            let snap = obs.snapshot();
+            let accepted = peer.accepted.load(Ordering::SeqCst);
+            peer.stop().await;
+
+            assert!(res.is_err());
+            assert_eq!(
+                accepted, 1,
+                "use_prepared={use_prepared}: expired check must not open a second connection"
+            );
+            assert_eq!(
+                snap.count, 0,
+                "use_prepared={use_prepared}: expired check must not invoke connect_observed (count={}, failed={})",
+                snap.count, snap.failed
+            );
+            assert_eq!(
+                snap.failed, 0,
+                "use_prepared={use_prepared}: expired check must not record a spurious failed connect"
+            );
+        }
+    });
+}
+
+#[test]
+fn phase1_query_canceled_does_not_drop_healthy_socket_or_reconnect() {
+    use std::sync::atomic::AtomicUsize;
+
+    let f = Fixture::new("hardening_57014_no_retry");
+    let upstream_port = f.db.config.get_ports()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stop_bg = stop.clone();
+    let accepted_bg = accepted.clone();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_thread = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_nodelay(true);
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    workers.push(std::thread::spawn(move || {
+                        let Ok(server) = TcpStream::connect(("127.0.0.1", upstream_port)) else {
+                            return;
+                        };
+                        let _ = server.set_nodelay(true);
+                        let mut cw = client.try_clone().unwrap();
+                        let mut sr = server.try_clone().unwrap();
+                        let mut sw = server.try_clone().unwrap();
+                        let back = std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut sr, &mut cw);
+                            let _ = cw.shutdown(std::net::Shutdown::Both);
+                        });
+                        let _ = std::io::copy(&mut client, &mut sw);
+                        let _ = sw.shutdown(std::net::Shutdown::Both);
+                        let _ = back.join();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let dbname = f.db.config.get_dbname().unwrap_or("postgres");
+    let mut proxy_cfg: postgres::Config =
+        format!("postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable")
+            .parse()
+            .unwrap();
+    proxy_cfg.application_name("polis-api-hardening-57014/1");
+    let rt = runtime();
+
+    rt.block_on(async {
+        let pool = db::Pool::writer(
+            Connector::Plain(Box::new(proxy_cfg)),
+            db::Limits {
+                size: 1,
+                acquire_timeout: Duration::from_millis(100),
+                statement_timeout: Duration::from_millis(150),
+                max_lifetime: Duration::from_secs(300),
+            },
+        );
+        assert!(pool.ping().await);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Part A: `with_writer_prepared` hits real PG 57014 query_canceled in Phase 1.
+        // Must NOT drop the healthy cached socket or open a second connection.
+        let prep_calls = Arc::new(AtomicUsize::new(0));
+        let prep_seen = prep_calls.clone();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let write_seen = write_calls.clone();
+        let res: Result<()> = pool
+            .with_writer_prepared(
+                None,
+                move |c| {
+                    prep_seen.fetch_add(1, Ordering::SeqCst);
+                    c.query("SELECT pg_sleep(1)", &[])?;
+                    Ok(())
+                },
+                move |_c, ()| {
+                    write_seen.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(res.is_err(), "statement_timeout must fail Phase 1");
+        assert_eq!(
+            prep_calls.load(Ordering::SeqCst),
+            1,
+            "57014 query_canceled must not retry Phase 1 prepare"
+        );
+        assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "57014 query_canceled in with_writer_prepared must not open a fresh connection"
+        );
+
+        // Part B: `with_writer_transaction` hits real PG 57014 query_canceled in Phase 1.
+        // Must NOT drop the healthy cached socket or open a second connection.
+        let tx_write_calls = Arc::new(AtomicUsize::new(0));
+        let tx_write_seen = tx_write_calls.clone();
+        let res_tx: Result<()> = pool
+            .with_writer_transaction(None, "SELECT pg_sleep(1)", move |_tx| {
+                tx_write_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(db::WriterTx::Abort(()))
+            })
+            .await;
+        assert!(res_tx.is_err(), "statement_timeout must fail Phase 1 tx");
+        assert_eq!(tx_write_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "57014 query_canceled in with_writer_transaction must not open a fresh connection"
+        );
+
+        // Follow-up healthy calls reuse the same connection without reconnecting.
+        let ok_prep: i32 = pool
+            .with_writer_prepared(
+                None,
+                |c| Ok(c.query_one("SELECT 7", &[])?.get::<_, i32>(0)),
+                |_c, v| Ok(v),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_prep, 7);
+        let ok_tx: i32 = pool
+            .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |tx| {
+                Ok(db::WriterTx::Commit(
+                    tx.query_one("SELECT 9", &[])?.get::<_, i32>(0),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok_tx, 9);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Part C (positive control): FATAL 57P01 (pg_terminate_backend) STILL triggers
+        // exactly one fresh reconnect and succeeds.
+        let cfg = f.db.config.clone();
+        let killed = tokio::task::spawn_blocking(move || {
+            let mut check = cfg.connect(postgres::NoTls).unwrap();
+            terminate_app_backends(&mut check, "polis-api-hardening-57014/1")
+        })
+        .await
+        .unwrap();
+        assert!(killed >= 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let recovered: i32 = pool
+            .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |tx| {
+                Ok(db::WriterTx::Commit(
+                    tx.query_one("SELECT 11", &[])?.get::<_, i32>(0),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered, 11);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "FATAL 57P01 must still reconnect once and recover"
+        );
+    });
+    stop.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
+}

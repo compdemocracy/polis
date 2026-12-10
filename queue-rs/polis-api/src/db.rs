@@ -365,13 +365,17 @@ impl Pool {
             {
                 if returned.elapsed() > IDLE_CHECK_AFTER {
                     client.set_deadline(Some(setup_deadline));
-                    let alive = client.check_connection().is_ok();
+                    let check = client.check_connection();
                     client.set_deadline(None);
-                    if alive {
-                        Some((client, born))
-                    } else {
-                        drop(client);
-                        None
+                    match check {
+                        Ok(()) => Some((client, born)),
+                        Err(error) => {
+                            drop(client);
+                            if Instant::now() >= setup_deadline {
+                                return Err(unavailable(error));
+                            }
+                            None
+                        }
                     }
                 } else {
                     Some((client, born))
@@ -447,7 +451,7 @@ impl Pool {
             let cached = pool.pop_writer_cached(setup_deadline)?;
             let (client, born, out) = match cached {
                 Some((mut client, born)) => {
-                    match run_writer_tx(&mut client, set_local, true, &mut write) {
+                    match run_writer_tx(&mut client, setup_deadline, set_local, true, &mut write) {
                         WriterAttempt::Done(res) => (client, born, res.map_err(unavailable)),
                         WriterAttempt::RetryCached(first_err) => {
                             // Dead cached idle socket failed at BEGIN / SET LOCAL before
@@ -459,8 +463,13 @@ impl Pool {
                             }
                             let (mut fresh, fresh_born) =
                                 pool.connect_observed(setup_deadline, &observation)?;
-                            let res = match run_writer_tx(&mut fresh, set_local, false, &mut write)
-                            {
+                            let res = match run_writer_tx(
+                                &mut fresh,
+                                setup_deadline,
+                                set_local,
+                                false,
+                                &mut write,
+                            ) {
                                 WriterAttempt::Done(res) => res,
                                 WriterAttempt::RetryCached(e) => Err(e),
                             };
@@ -469,9 +478,18 @@ impl Pool {
                     }
                 }
                 None => {
+                    if Instant::now() >= setup_deadline {
+                        return Err(unavailable("writer setup deadline expired"));
+                    }
                     let (mut fresh, fresh_born) =
                         pool.connect_observed(setup_deadline, &observation)?;
-                    let res = match run_writer_tx(&mut fresh, set_local, false, &mut write) {
+                    let res = match run_writer_tx(
+                        &mut fresh,
+                        setup_deadline,
+                        set_local,
+                        false,
+                        &mut write,
+                    ) {
                         WriterAttempt::Done(res) => res,
                         WriterAttempt::RetryCached(e) => Err(e),
                     };
@@ -544,10 +562,19 @@ impl Pool {
                     match prep {
                         Ok(state) => (client, born, state),
                         Err(first_err) => {
-                            drop(client);
-                            if Instant::now() >= setup_deadline {
+                            if !is_retryable_phase1_anyhow(&client, &first_err)
+                                || Instant::now() >= setup_deadline
+                            {
+                                if !client.is_closed()
+                                    && born.elapsed() < pool.limits.max_lifetime
+                                    && let Ok(mut idle) = pool.idle.lock()
+                                    && idle.len() < pool.limits.size
+                                {
+                                    idle.push((client, born, Instant::now()));
+                                }
                                 return Err(unavailable(first_err));
                             }
+                            drop(client);
                             let (mut fresh, fresh_born) =
                                 pool.connect_observed(setup_deadline, &observation)?;
                             fresh.set_deadline(Some(setup_deadline));
@@ -558,6 +585,9 @@ impl Pool {
                     }
                 }
                 None => {
+                    if Instant::now() >= setup_deadline {
+                        return Err(unavailable("writer setup deadline expired"));
+                    }
                     let (mut fresh, fresh_born) =
                         pool.connect_observed(setup_deadline, &observation)?;
                     fresh.set_deadline(Some(setup_deadline));
@@ -828,8 +858,55 @@ enum WriterAttempt<T> {
     RetryCached(anyhow::Error),
 }
 
+/// Upper bound on sending `ROLLBACK` after a non-fatal `COMMIT` error.
+#[cfg(all(test, feature = "db-tests"))]
+const FAILED_COMMIT_ROLLBACK_BOUND: Duration = Duration::from_millis(50);
+
+fn is_fatal_db_error(db: &postgres::error::DbError) -> bool {
+    matches!(
+        db.parsed_severity(),
+        Some(postgres::error::Severity::Fatal | postgres::error::Severity::Panic)
+    ) || matches!(db.severity(), "FATAL" | "PANIC")
+}
+
+/// Whether a Phase 1 error on a cached idle connection reflects a dead socket
+/// or terminated backend session rather than a live server error (such as
+/// `57014 query_canceled` under CPU load, lock contention, or row decoding).
+fn is_retryable_phase1_error(client: &Client, error: &postgres::Error) -> bool {
+    if client.is_closed() || error.is_closed() {
+        return true;
+    }
+    if let Some(db) = error.as_db_error() {
+        return is_fatal_db_error(db)
+            || db.code().code().starts_with("08")
+            || matches!(
+                *db.code(),
+                postgres::error::SqlState::ADMIN_SHUTDOWN
+                    | postgres::error::SqlState::CRASH_SHUTDOWN
+                    | postgres::error::SqlState::CANNOT_CONNECT_NOW
+            );
+    }
+    std::error::Error::source(error)
+        .is_some_and(|source| source.downcast_ref::<std::io::Error>().is_some())
+}
+
+fn is_retryable_phase1_anyhow(client: &Client, error: &anyhow::Error) -> bool {
+    if client.is_closed() {
+        return true;
+    }
+    error
+        .downcast_ref::<postgres::Error>()
+        .is_some_and(|pg| is_retryable_phase1_error(client, pg))
+}
+
+enum WriterTxFail {
+    Phase1(postgres::Error),
+    Commit(postgres::Error),
+}
+
 fn run_writer_tx<T, W>(
     client: &mut Client,
+    setup_deadline: Instant,
     set_local: &str,
     cached: bool,
     write: &mut Option<W>,
@@ -837,59 +914,79 @@ fn run_writer_tx<T, W>(
 where
     W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>>,
 {
-    let mut tx = match client
+    client.set_deadline(Some(setup_deadline));
+    let outcome: std::result::Result<Result<T>, WriterTxFail> = match client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
         .start()
     {
-        Ok(tx) => tx,
-        Err(error) if cached => return WriterAttempt::RetryCached(error.into()),
-        Err(error) => return WriterAttempt::Done(Err(error.into())),
-    };
-    if let Err(error) = tx.batch_execute(set_local) {
-        drop(tx);
-        return if cached {
-            WriterAttempt::RetryCached(error.into())
-        } else {
-            WriterAttempt::Done(Err(error.into()))
-        };
-    }
-    let Some(write) = write.take() else {
-        return WriterAttempt::Done(Err(anyhow::anyhow!("writer closure already consumed")));
-    };
-    match write(&mut tx) {
-        Ok(WriterTx::Commit(value)) => match tx.commit() {
-            Ok(()) => WriterAttempt::Done(Ok(value)),
+        Err(error) => Err(WriterTxFail::Phase1(error)),
+        Ok(mut tx) => match tx.batch_execute(set_local) {
             Err(error) => {
-                end_failed_commit(client);
-                WriterAttempt::Done(Err(anyhow::anyhow!(
-                    "commit acknowledgement unavailable: {error}"
-                )))
+                // Keep setup_deadline active across drop(tx)'s implicit ROLLBACK too.
+                drop(tx);
+                Err(WriterTxFail::Phase1(error))
+            }
+            Ok(()) => {
+                // Phase 1 finished inside setup_deadline; restore normal per-I/O timeout for Phase 2.
+                tx.set_deadline(None);
+                match write.take() {
+                    None => Ok(Err(anyhow::anyhow!("writer closure already consumed"))),
+                    Some(write) => match write(&mut tx) {
+                        Ok(WriterTx::Commit(value)) => match tx.commit() {
+                            Ok(()) => Ok(Ok(value)),
+                            Err(error) => Err(WriterTxFail::Commit(error)),
+                        },
+                        Ok(WriterTx::Abort(value)) => {
+                            drop(tx);
+                            Ok(Ok(value))
+                        }
+                        Err(error) => {
+                            drop(tx);
+                            Ok(Err(error))
+                        }
+                    },
+                }
             }
         },
-        Ok(WriterTx::Abort(value)) => {
-            drop(tx);
-            WriterAttempt::Done(Ok(value))
+    };
+    client.set_deadline(None);
+    match outcome {
+        Ok(res) => WriterAttempt::Done(res),
+        Err(WriterTxFail::Phase1(error)) => {
+            if cached && is_retryable_phase1_error(client, &error) {
+                WriterAttempt::RetryCached(error.into())
+            } else {
+                WriterAttempt::Done(Err(error.into()))
+            }
         }
-        Err(error) => {
-            drop(tx);
-            WriterAttempt::Done(Err(error))
+        Err(WriterTxFail::Commit(error)) => {
+            // Never wait on or reuse a writer-pool connection whose COMMIT failed:
+            // drop the socket immediately without sending another statement.
+            client.close_now();
+            WriterAttempt::Done(Err(anyhow::anyhow!(
+                "commit acknowledgement unavailable: {error}"
+            )))
         }
     }
 }
 
-/// After a `COMMIT` that failed. The driver counts a transaction as finished
-/// from the moment it sends `COMMIT`, so `Transaction::drop` sends no
-/// `ROLLBACK`. If PostgreSQL ended the session with a `FATAL` error (for
-/// example `idle_in_transaction_session_timeout`, `25P03`) and closed the
-/// socket, `client.is_closed()` can still be `false` until the next I/O reads
-/// EOF; the pool would otherwise hand the dead socket to the next caller. If
-/// PostgreSQL instead refused `COMMIT` with a non-fatal `ERROR`, the session
-/// remains in an aborted transaction and the next caller's `BEGIN` would fail.
-/// Sending `ROLLBACK` handles both without changing what the failed `COMMIT`
-/// stored.
+/// After a `COMMIT` that failed on a direct client outside a writer pool.
+/// The driver counts a transaction as finished from the moment it sends
+/// `COMMIT`, so `Transaction::drop` sends no `ROLLBACK`. Sends a tightly
+/// bounded `ROLLBACK` so a healthy session leaves any aborted transaction block
+/// while a dead or stalled socket closes promptly instead of blocking for the
+/// full I/O timeout.
+#[cfg(all(test, feature = "db-tests"))]
 pub(crate) fn end_failed_commit(c: &mut Client) {
-    let _ = c.batch_execute("ROLLBACK");
+    if c.is_closed() {
+        return;
+    }
+    c.set_deadline(Some(Instant::now() + FAILED_COMMIT_ROLLBACK_BOUND));
+    if c.batch_execute("ROLLBACK").is_err() {
+        c.close_now();
+    }
+    c.set_deadline(None);
 }
 
 #[cfg(test)]
