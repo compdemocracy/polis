@@ -1851,6 +1851,12 @@ pub(crate) fn access_log_as(
         Js::Num((took.as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
     );
     line.set("cache", Js::Str(cache.into()));
+    if status == 502
+        && req.path() == crate::next_comment::PATH
+        && let Some(reason) = observation.next_comment_handback.get()
+    {
+        line.set("handback", Js::Str((*reason).into()));
+    }
     let setup = observation.snapshot();
     let mut line = js::stringify(&Js::Obj(line));
     // Append after the existing keys, preserving their order and encoding.
@@ -2160,8 +2166,10 @@ pub(crate) async fn serve(app: &App, req: &Request) -> Outgoing {
     if req.path() == crate::connection::PATH && crate::connection::parse(app, req).is_none() {
         return bad_gateway();
     }
-    if req.path() == crate::next_comment::PATH && !crate::next_comment::eligible(app, req) {
-        return bad_gateway();
+    if req.path() == crate::next_comment::PATH
+        && let Some(reason) = crate::next_comment::ineligible(app, req)
+    {
+        return crate::next_comment::handback(reason);
     }
     if req.path() == crate::post_votes::PATH
         && req.method == "POST"

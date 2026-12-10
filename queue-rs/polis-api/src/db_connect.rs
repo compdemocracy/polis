@@ -21,6 +21,7 @@ tokio::task_local! {
 #[derive(Default)]
 pub(crate) struct Observation {
     head: AtomicPtr<Setup>,
+    pub(crate) next_comment_handback: std::sync::OnceLock<&'static str>,
 }
 struct Setup {
     next: *mut Setup,
