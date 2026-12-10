@@ -1516,6 +1516,11 @@ enum Outcome {
     Failure(u16, &'static str),
 }
 
+const TRANSACTION_BOUNDS: &str = "SET LOCAL lock_timeout='100ms';
+         SET LOCAL statement_timeout FROM CURRENT;
+         SET LOCAL idle_in_transaction_session_timeout='1s'";
+
+#[cfg(all(test, feature = "db-tests"))]
 fn append(c: &mut Client, a: &Admitted, fields: &ParsedFields) -> Result<AcceptedVote> {
     let mut tx = c
         .build_transaction()
@@ -1523,16 +1528,14 @@ fn append(c: &mut Client, a: &Admitted, fields: &ParsedFields) -> Result<Accepte
         .start()?;
     // Keep the writer pool's statement bound (one second in production),
     // with local lock and idle bounds for the whole vote transaction.
-    tx.batch_execute(
-        "SET LOCAL lock_timeout='100ms';
-         SET LOCAL statement_timeout FROM CURRENT;
-         SET LOCAL idle_in_transaction_session_timeout='1s'",
-    )?;
+    tx.batch_execute(TRANSACTION_BOUNDS)?;
     let vote = append_in_transaction(&mut tx, a, fields)?;
     // A failed acknowledgement cannot authorize a Node replay. Keep commit
     // errors distinct from statement rejections even if they carry SQLSTATE.
-    tx.commit()
-        .map_err(|error| anyhow::anyhow!("vote commit acknowledgement unavailable: {error}"))?;
+    if let Err(error) = tx.commit() {
+        db::end_failed_commit(c);
+        anyhow::bail!("vote commit acknowledgement unavailable: {error}");
+    }
     Ok(vote)
 }
 
@@ -2811,169 +2814,178 @@ async fn create(
     #[cfg(all(test, feature = "db-tests"))]
     let pool = lane.pool.clone();
     // However it ends, the blocking work has written the outcome when this
-    // returns, or handed it to the second look's task.
+    // returns, or handed it to the second look's task. Phase 1 reads `zinvites`
+    // (pure read, zero writes) so a dead cached idle socket is discarded and
+    // replaced once before `admit_then_claimed` ever runs.
     let _ = lane
         .pool
-        .with(move |c| {
-            let settler = settler;
-            let code = c
-                .query("select * from zinvites where zid = ($1);", &[&zid])?
-                .first()
-                .map(|row| row.try_get::<_, String>("zinvite"))
-                .transpose()?;
-            let Some(code) = code else {
-                // The conversation has no code left to name: nothing written.
-                settler.settle(Settled::RolledBack("first_contact_no_code"));
-                return Ok(());
-            };
-            #[cfg(all(test, feature = "db-tests"))]
-            for at in [
-                tests::Fault::InWorkerBeforeCommit,
-                tests::Fault::PauseBeforeCommit,
-            ] {
-                tests::inject_in_creation(&observation, at, &pool);
-            }
-            // The person and vote the transaction returned, kept past a
-            // COMMIT whose acknowledgement is lost, for the second look.
-            let mut staged = None;
-            #[cfg(all(test, feature = "db-tests"))]
-            let mut lost = None;
-            let outcome = join::admit_then_claimed(
-                c,
-                &join::Request {
-                    zid: Zid(zid),
-                    identity: account.map_or(join::Identity::Anonymous, join::Identity::Account),
-                    entry: join::Entry::Participation {
-                        create_if_missing: true,
+        .with_writer_prepared(
+            None,
+            move |c| {
+                Ok(
+                    c.query("select * from zinvites where zid = ($1);", &[&zid])?
+                        .first()
+                        .map(|row| row.try_get::<_, String>("zinvite"))
+                        .transpose()?,
+                )
+            },
+            move |c, code| {
+                let settler = settler;
+                let Some(code) = code else {
+                    // The conversation has no code left to name: nothing written.
+                    settler.settle(Settled::RolledBack("first_contact_no_code"));
+                    return Ok(());
+                };
+                #[cfg(all(test, feature = "db-tests"))]
+                for at in [
+                    tests::Fault::InWorkerBeforeCommit,
+                    tests::Fault::PauseBeforeCommit,
+                ] {
+                    tests::inject_in_creation(&observation, at, &pool);
+                }
+                // The person and vote the transaction returned, kept past a
+                // COMMIT whose acknowledgement is lost, for the second look.
+                let mut staged = None;
+                #[cfg(all(test, feature = "db-tests"))]
+                let mut lost = None;
+                let outcome = join::admit_then_claimed(
+                    c,
+                    &join::Request {
+                        zid: Zid(zid),
+                        identity: account
+                            .map_or(join::Identity::Anonymous, join::Identity::Account),
+                        entry: join::Entry::Participation {
+                            create_if_missing: true,
+                        },
+                        admin_uids: &admin_uids,
+                        x_name: None,
+                        x_email: None,
+                        x_profile_image_url: None,
                     },
-                    admin_uids: &admin_uids,
-                    x_name: None,
-                    x_email: None,
-                    x_profile_image_url: None,
-                },
-                &FIRST_CONTACT_BOUNDS,
-                |tx, person| {
-                    if !created_by_this_request(person, account) {
-                        return Err(InTransaction::NotThisRequest);
-                    }
-                    #[cfg(all(test, feature = "db-tests"))]
-                    tests::inject_in_creation(
-                        &observation,
-                        tests::Fault::PauseInTransaction,
-                        &pool,
-                    );
-                    voter.pid = person.pid.0 as i32;
-                    voter.uid = person.uid.0;
-                    let vote = append_in_transaction(tx, &voter, &fields)
-                        .map_err(|_| InTransaction::Vote)?;
-                    #[cfg(all(test, feature = "db-tests"))]
-                    if tests::loses_acknowledgement(&observation) {
-                        lost = tx
-                            .query_one("select txid_current()", &[])
-                            .ok()
-                            .map(|row| row.get::<_, i64>(0));
-                    }
-                    staged = Some(Committed {
-                        uid: person.uid,
-                        pid: person.pid,
-                        code: code.clone(),
-                        vote: vote.clone(),
-                        auth: None,
-                    });
-                    Ok(vote)
-                },
-                |_| {
-                    // The last thing before COMMIT, after the transaction id
-                    // is read: the worker claims it, or rolls back because the
-                    // request abandoned the vote. Once claimed, COMMIT is the
-                    // only statement left, so the request's wait from here is
-                    // one round trip and the second look.
-                    if !settler.claim() {
-                        return Err(InTransaction::Abandoned);
-                    }
-                    #[cfg(all(test, feature = "db-tests"))]
-                    tests::hold(&observation, tests::Hold::AfterClaim);
-                    Ok(())
-                },
-            );
-            #[cfg(all(test, feature = "db-tests"))]
-            let outcome = tests::lose_acknowledgement(&observation, outcome, lost);
-            let settled = match outcome {
-                Ok(join::Then::Created {
-                    admitted: person,
-                    value: vote,
-                }) => {
-                    *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(vote.clone());
-                    Ok(Settled::Committed {
-                        person: Committed {
+                    &FIRST_CONTACT_BOUNDS,
+                    |tx, person| {
+                        if !created_by_this_request(person, account) {
+                            return Err(InTransaction::NotThisRequest);
+                        }
+                        #[cfg(all(test, feature = "db-tests"))]
+                        tests::inject_in_creation(
+                            &observation,
+                            tests::Fault::PauseInTransaction,
+                            &pool,
+                        );
+                        voter.pid = person.pid.0 as i32;
+                        voter.uid = person.uid.0;
+                        let vote = append_in_transaction(tx, &voter, &fields)
+                            .map_err(|_| InTransaction::Vote)?;
+                        #[cfg(all(test, feature = "db-tests"))]
+                        if tests::loses_acknowledgement(&observation) {
+                            lost = tx
+                                .query_one("select txid_current()", &[])
+                                .ok()
+                                .map(|row| row.get::<_, i64>(0));
+                        }
+                        staged = Some(Committed {
                             uid: person.uid,
                             pid: person.pid,
-                            code,
-                            vote,
+                            code: code.clone(),
+                            vote: vote.clone(),
                             auth: None,
-                        },
-                        confirmed: None,
-                    })
-                }
-                Err(join::ThenError::CommitUnknown { transaction }) => match staged {
-                    Some(staged) => Err((transaction, staged)),
-                    None => Ok(Settled::Unresolved {
-                        transaction: Some(transaction),
-                        status: "unstaged",
-                    }),
-                },
-                // An existing participant: nothing was written.
-                Ok(join::Then::NotCreated(_)) => {
-                    Ok(Settled::RolledBack("first_contact_not_created"))
-                }
-                Err(join::ThenError::Refused(_)) => {
-                    Ok(Settled::RolledBack("first_contact_refused"))
-                }
-                // A lock wait past 100 ms, a statement past one second, the
-                // transaction past two, a dropped connection or one silent
-                // past `FIRST_CONTACT_SILENCE`: rolled back.
-                Err(join::ThenError::Unavailable) => {
-                    Ok(Settled::RolledBack("first_contact_unavailable"))
-                }
-                Err(join::ThenError::Callback(InTransaction::NotThisRequest)) => {
-                    Ok(Settled::RolledBack("first_contact_not_created"))
-                }
-                // The vote's own statements failed: the person rolled back
-                // with it.
-                Err(join::ThenError::Callback(InTransaction::Vote)) => {
-                    Ok(Settled::RolledBack("first_contact_vote_refused"))
-                }
-                Err(join::ThenError::Callback(InTransaction::Abandoned)) => {
-                    Ok(Settled::RolledBack(FIRST_CONTACT_ABANDONED))
-                }
-            };
-            match settled {
-                Ok(settled) => settler.settle(settled),
-                // The second look decides, in a task of its own: aborting the
-                // first contact's task does not stop it.
-                Err((transaction, staged)) => {
-                    runtime.spawn(look_again(
-                        settler,
-                        status_reads,
-                        look_until,
-                        transaction,
-                        staged,
-                        receipt,
+                        });
+                        Ok(vote)
+                    },
+                    |_| {
+                        // The last thing before COMMIT, after the transaction id
+                        // is read: the worker claims it, or rolls back because the
+                        // request abandoned the vote. Once claimed, COMMIT is the
+                        // only statement left, so the request's wait from here is
+                        // one round trip and the second look.
+                        if !settler.claim() {
+                            return Err(InTransaction::Abandoned);
+                        }
                         #[cfg(all(test, feature = "db-tests"))]
-                        observation.clone(),
-                    ));
+                        tests::hold(&observation, tests::Hold::AfterClaim);
+                        Ok(())
+                    },
+                );
+                #[cfg(all(test, feature = "db-tests"))]
+                let outcome = tests::lose_acknowledgement(&observation, outcome, lost);
+                let settled = match outcome {
+                    Ok(join::Then::Created {
+                        admitted: person,
+                        value: vote,
+                    }) => {
+                        *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(vote.clone());
+                        Ok(Settled::Committed {
+                            person: Committed {
+                                uid: person.uid,
+                                pid: person.pid,
+                                code,
+                                vote,
+                                auth: None,
+                            },
+                            confirmed: None,
+                        })
+                    }
+                    Err(join::ThenError::CommitUnknown { transaction }) => match staged {
+                        Some(staged) => Err((transaction, staged)),
+                        None => Ok(Settled::Unresolved {
+                            transaction: Some(transaction),
+                            status: "unstaged",
+                        }),
+                    },
+                    // An existing participant: nothing was written.
+                    Ok(join::Then::NotCreated(_)) => {
+                        Ok(Settled::RolledBack("first_contact_not_created"))
+                    }
+                    Err(join::ThenError::Refused(_)) => {
+                        Ok(Settled::RolledBack("first_contact_refused"))
+                    }
+                    // A lock wait past 100 ms, a statement past one second, the
+                    // transaction past two, a dropped connection or one silent
+                    // past `FIRST_CONTACT_SILENCE`: rolled back.
+                    Err(join::ThenError::Unavailable) => {
+                        Ok(Settled::RolledBack("first_contact_unavailable"))
+                    }
+                    Err(join::ThenError::Callback(InTransaction::NotThisRequest)) => {
+                        Ok(Settled::RolledBack("first_contact_not_created"))
+                    }
+                    // The vote's own statements failed: the person rolled back
+                    // with it.
+                    Err(join::ThenError::Callback(InTransaction::Vote)) => {
+                        Ok(Settled::RolledBack("first_contact_vote_refused"))
+                    }
+                    Err(join::ThenError::Callback(InTransaction::Abandoned)) => {
+                        Ok(Settled::RolledBack(FIRST_CONTACT_ABANDONED))
+                    }
+                };
+                match settled {
+                    Ok(settled) => settler.settle(settled),
+                    // The second look decides, in a task of its own: aborting the
+                    // first contact's task does not stop it.
+                    Err((transaction, staged)) => {
+                        runtime.spawn(look_again(
+                            settler,
+                            status_reads,
+                            look_until,
+                            transaction,
+                            staged,
+                            receipt,
+                            #[cfg(all(test, feature = "db-tests"))]
+                            observation.clone(),
+                        ));
+                    }
                 }
-            }
-            #[cfg(all(test, feature = "db-tests"))]
-            for at in [
-                tests::Fault::PauseAfterCommit,
-                tests::Fault::InWorkerAfterCommit,
-                tests::Fault::PoolErrorAfterCommit,
-            ] {
-                tests::inject_in_creation(&observation, at, &pool);
-            }
-            Ok(())
-        })
+                #[cfg(all(test, feature = "db-tests"))]
+                for at in [
+                    tests::Fault::PauseAfterCommit,
+                    tests::Fault::InWorkerAfterCommit,
+                    tests::Fault::PoolErrorAfterCommit,
+                ] {
+                    tests::inject_in_creation(&observation, at, &pool);
+                }
+                Ok(())
+            },
+        )
         .await;
 }
 
@@ -3377,29 +3389,33 @@ async fn dispatch(
         .and_then(|o| o.lock().unwrap().acquire_alarm_after)
         .unwrap_or(alarm_after);
     let (zid, tid) = (admitted.zid, fields.tid);
+    let alarm = Box::new(move || {
+        ACQUIRE_ALARM_HITS.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "{{\"event\":\"post_votes_writer_acquire_alarm\",\"alarmMs\":{},\"zid\":{zid},\"tid\":{tid}}}",
+            alarm_after.as_millis()
+        );
+        #[cfg(all(test, feature = "db-tests"))]
+        if let Some(observation) = observation {
+            observation.lock().unwrap().acquire_alarms += 1;
+        }
+    });
     let created = pool
-        .with_acquire_alarm(alarm_after, move || {
-            ACQUIRE_ALARM_HITS.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "{{\"event\":\"post_votes_writer_acquire_alarm\",\"alarmMs\":{},\"zid\":{zid},\"tid\":{tid}}}",
-                alarm_after.as_millis()
-            );
-            #[cfg(all(test, feature = "db-tests"))]
-            if let Some(observation) = observation {
-                observation.lock().unwrap().acquire_alarms += 1;
-            }
-        }, move |c| {
-            match append(c, &a, &f) {
-                Ok(vote) => Ok(Ok(vote)),
+        .with_writer_transaction(Some((alarm_after, alarm)), TRANSACTION_BOUNDS, move |tx| {
+            match append_in_transaction(tx, &a, &f) {
+                Ok(vote) => Ok(db::WriterTx::Commit(Ok(vote))),
                 Err(error) => match error
                     .downcast_ref::<postgres::Error>()
                     .and_then(postgres::Error::code)
                 {
-                    Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => {
-                        Ok(Err(Outcome::Failure(406, "polis_err_vote_duplicate")))
-                    }
-                    Some(_) => Ok(Err(Outcome::Failure(500, "polis_err_vote"))),
-                    // A broken connection or commit failure can hide a committed vote.
+                    Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => Ok(db::WriterTx::Abort(
+                        Err(Outcome::Failure(406, "polis_err_vote_duplicate")),
+                    )),
+                    Some(_) => Ok(db::WriterTx::Abort(Err(Outcome::Failure(
+                        500,
+                        "polis_err_vote",
+                    )))),
+                    // A broken connection can hide a write in flight.
                     None => Err(error),
                 },
             }

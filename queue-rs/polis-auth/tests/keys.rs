@@ -282,7 +282,10 @@ fn public_key_sources_keep_their_read_order_and_verify_the_same_token() {
         if settings.is_empty() {
             assert!(keys.is_err(), "JWT_PUBLIC_KEY_PATH");
         } else {
-            verify(&keys.expect("JWT_PUBLIC_KEY"));
+            let Ok(keys) = keys else {
+                panic!("JWT_PUBLIC_KEY");
+            };
+            verify(&keys);
         }
     }
 }
@@ -295,12 +298,12 @@ fn public_key_path_alias_keeps_both_error_renderings() {
         "JWT_PUBLIC_KEY_PATH",
         polis_auth::keys::LEGACY_PUBLIC_KEY_FILE,
     ] {
-        let error = load(&[
+        let Err(error) = load(&[
             ("JWT_PRIVATE_KEY", private()),
             (name, missing.to_str().unwrap()),
-        ])
-        .err()
-        .expect(name);
+        ]) else {
+            panic!("{name}");
+        };
         let message = "JWT_PUBLIC_KEY_PATH could not be read; set JWT_PUBLIC_KEY or JWT_PUBLIC_KEY_PATH to a readable key file";
         assert!(format!("{error}") == message, "{name} Display");
         assert!(

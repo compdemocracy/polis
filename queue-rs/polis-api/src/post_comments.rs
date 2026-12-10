@@ -1243,7 +1243,44 @@ const TRANSACTION_BOUNDS: &str = "SET LOCAL lock_timeout='100ms';
 /// `budget` is the time the statements may take in all, so that a refusal
 /// reaches the reply before its deadline: the insert runs under the pool's
 /// statement bound, and the vote's two statements share what the insert left.
+#[cfg(all(test, feature = "db-tests"))]
 fn store(c: &mut Client, writable: &Writable, budget: Duration) -> Stored {
+    let unknown = Stored::Failed(500, "polis_err_post_comment");
+    let insert_failed = |error: &postgres::Error| match refusal(error) {
+        Some(reason) => Stored::Refused(reason),
+        None => {
+            let (status, code) = classify(error);
+            Stored::Failed(status, code)
+        }
+    };
+    let mut tx = match c
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
+    {
+        Ok(tx) => tx,
+        Err(error) => return insert_failed(&error),
+    };
+    if let Err(error) = tx.batch_execute(TRANSACTION_BOUNDS) {
+        return insert_failed(&error);
+    }
+    match store_in_transaction(&mut tx, writable, budget) {
+        Stored::Tid(tid) => match tx.commit() {
+            Ok(()) => Stored::Tid(tid),
+            Err(_) => {
+                end_failed_commit(c);
+                unknown
+            }
+        },
+        other => other,
+    }
+}
+
+fn store_in_transaction(
+    tx: &mut postgres::Transaction<'_>,
+    writable: &Writable,
+    budget: Duration,
+) -> Stored {
     #[cfg(test)]
     tests::panic_point(writable);
     let began = Instant::now();
@@ -1259,18 +1296,7 @@ fn store(c: &mut Client, writable: &Writable, budget: Duration) -> Stored {
         Some(reason) => Stored::Refused(reason),
         None => Stored::Failed(500, "polis_err_post_comment"),
     };
-    let mut tx = match c
-        .build_transaction()
-        .isolation_level(postgres::IsolationLevel::ReadCommitted)
-        .start()
-    {
-        Ok(tx) => tx,
-        Err(error) => return insert_failed(&error),
-    };
-    if let Err(error) = tx.batch_execute(TRANSACTION_BOUNDS) {
-        return insert_failed(&error);
-    }
-    let tid = match insert(&mut tx, writable) {
+    let tid = match insert(tx, writable) {
         Ok(tid) => tid,
         Err(error) => return insert_failed(&error),
     };
@@ -1282,7 +1308,7 @@ fn store(c: &mut Client, writable: &Writable, budget: Duration) -> Stored {
         if let Err(error) = tx.batch_execute(&format!("SET LOCAL statement_timeout = {each}")) {
             return vote_failed(&error);
         }
-        if let Err(error) = author_vote(&mut tx, writable, tid, choice) {
+        if let Err(error) = author_vote(tx, writable, tid, choice) {
             if error.is::<ClosedBeforeVote>() {
                 return Stored::Refused("closed_before_vote");
             }
@@ -1292,13 +1318,7 @@ fn store(c: &mut Client, writable: &Writable, budget: Duration) -> Stored {
             };
         }
     }
-    match tx.commit() {
-        Ok(()) => Stored::Tid(tid),
-        Err(_) => {
-            end_failed_commit(c);
-            unknown
-        }
-    }
+    Stored::Tid(tid)
 }
 
 /// After a COMMIT that failed. The driver counts a transaction as finished
@@ -1313,8 +1333,9 @@ fn store(c: &mut Client, writable: &Writable, budget: Duration) -> Stored {
 /// nothing; on a connection that is gone it fails, and the pool drops the
 /// connection. It never changes what the failed COMMIT stored, which stays
 /// unknown.
+#[cfg(all(test, feature = "db-tests"))]
 fn end_failed_commit(c: &mut Client) {
-    let _ = c.batch_execute("ROLLBACK");
+    db::end_failed_commit(c);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1382,9 +1403,12 @@ async fn dispatch(
         (row.zid, row.pid, row.uid)
     };
     let result = pool
-        .with(move |c| {
+        .with_writer_transaction(None, TRANSACTION_BOUNDS, move |tx| {
             entered.store(true, Ordering::SeqCst);
-            Ok(store(c, &writable, budget))
+            Ok(match store_in_transaction(tx, &writable, budget) {
+                Stored::Tid(tid) => db::WriterTx::Commit(Stored::Tid(tid)),
+                other => db::WriterTx::Abort(other),
+            })
         })
         .await;
     match result {
@@ -1737,18 +1761,30 @@ async fn dispatch_first_contact(
     let worker_claim = claim.clone();
     let result = first
         .pool
-        .with(move |c| {
-            entered.store(true, Ordering::SeqCst);
-            Ok(create(
-                c,
-                &admins,
-                &writable,
-                account,
-                &worker_claim,
-                #[cfg(all(test, feature = "db-tests"))]
-                fault,
-            ))
-        })
+        .with_writer_prepared(
+            None,
+            move |c| {
+                Ok(
+                    c.query("select * from zinvites where zid = ($1);", &[&zid])?
+                        .first()
+                        .map(|row| row.try_get::<_, String>("zinvite"))
+                        .transpose()?,
+                )
+            },
+            move |c, code| {
+                entered.store(true, Ordering::SeqCst);
+                Ok(create(
+                    c,
+                    code,
+                    &admins,
+                    &writable,
+                    account,
+                    &worker_claim,
+                    #[cfg(all(test, feature = "db-tests"))]
+                    fault,
+                ))
+            },
+        )
         .await;
     let (tid, uid, pid, code) = match result {
         Ok(Created::Stored {
@@ -1848,6 +1884,7 @@ async fn dispatch_first_contact(
 /// read first, as the vote writer reads it.
 fn create(
     c: &mut Client,
+    code: Option<String>,
     admins: &[i32],
     writable: &Writable,
     account: Option<Uid>,
@@ -1855,17 +1892,8 @@ fn create(
     #[cfg(all(test, feature = "db-tests"))] fault: FirstContactFault,
 ) -> Created {
     let zid = writable.row().zid;
-    let code = match c.query("select * from zinvites where zid = ($1);", &[&zid]) {
-        Ok(rows) => match rows
-            .first()
-            .map(|row| row.try_get::<_, String>("zinvite"))
-            .transpose()
-        {
-            Ok(Some(code)) => code,
-            Ok(None) => return Created::Back("first_contact_no_code"),
-            Err(_) => return Created::Back("first_contact_unavailable"),
-        },
-        Err(_) => return Created::Back("first_contact_unavailable"),
+    let Some(code) = code else {
+        return Created::Back("first_contact_no_code");
     };
     let admin_uids: Vec<Uid> = admins.iter().copied().map(Uid).collect();
     let mut staged = None;
