@@ -45,9 +45,30 @@ export API_SERVER_PORT=${API_SERVER_PORT:-5000}
 COMMENTS_SHADOW_RATE=2
 COMMENTS_SHADOW_BURST=4
 READ_SHADOW_RATE=4
-mkdir -p "$1"
-: >${1}/upstreams.conf
-: >${1}/locations.conf
+templates=/etc/nginx/rust-api-templates/
+if [ "$1" = --locations ]; then
+  # The release hook only reads locations. Stream them before web replacement
+  # using the templates from the same bundle, without a writable render tree.
+  templates="$(dirname "$0")/rust-api/"
+  locations=/dev/stdout
+  upstreams=/dev/null
+  # The deploy host already runs Python. Expand only the named template
+  # variables so checking a release has no dependency on host gettext.
+  envsubst() {
+    python3 -c 'import os, re, sys
+names = set(re.findall(r"\w+", sys.argv[1]))
+def expand(match):
+    name = match[1] or match[2]
+    return os.environ.get(name, "") if name in names else match[0]
+sys.stdout.write(re.sub(r"\$\{(\w+)\}|\$(\w+)", expand, sys.stdin.read()))' "$1"
+  }
+else
+  mkdir -p "$1"
+  locations="$1/locations.conf"
+  upstreams="$1/upstreams.conf"
+fi
+: >"$upstreams"
+: >"$locations"
 RUST_API_MAP_ENTRIES=""
 RUST_API_VOTE_MAP_ENTRIES=""
 rust_api_locations=""
@@ -55,7 +76,8 @@ rust_api_shadows=""
 rust_api_read_shadows=""
 rust_api_unknown=""
 export RUST_API_UPSTREAM=${RUST_API_UPSTREAM:-polis-api:5100}
-for route in $(echo "${RUST_API_ROUTES:-}" | tr ',' ' '); do
+set -f
+for route in $(printf '%s' "${RUST_API_ROUTES:-}" | tr ',' ' '); do
   case "$route" in
     pca2)
       case " $rust_api_locations " in *" pca2 "*) continue ;; esac
@@ -510,33 +532,33 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ] &&
 elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   export RUST_API_MAP_ENTRIES RUST_API_VOTE_MAP_ENTRIES
   envsubst '${RUST_API_RESOLVER} ${RUST_API_MAP_ENTRIES} ${RUST_API_VOTE_MAP_ENTRIES}' \
-    </etc/nginx/rust-api-templates/upstreams.conf.template >${1}/upstreams.conf
+    <"${templates}upstreams.conf.template" >"$upstreams"
   if [ -n "$rust_api_shadows$rust_api_read_shadows" ]; then
-    cat /etc/nginx/rust-api-templates/shadow-http.conf.template >>${1}/upstreams.conf
+    cat "${templates}shadow-http.conf.template" >>"$upstreams"
   fi
   if [ -n "$rust_api_read_shadows" ]; then
-    cat /etc/nginx/rust-api-templates/shadow-read-http.conf.template >>${1}/upstreams.conf
+    cat "${templates}shadow-read-http.conf.template" >>"$upstreams"
   fi
   # The topic map's rate zone, used by its location alone.
   case " $rust_api_locations " in
     *" delphiTopicMap "*)
-      cat /etc/nginx/rust-api-templates/delphiTopicMap-rate.conf.template >>${1}/upstreams.conf ;;
+      cat "${templates}delphiTopicMap-rate.conf.template" >>"$upstreams" ;;
   esac
   # The topic report's, the same.
   case " $rust_api_locations " in
     *" delphiTopicReport "*)
-      cat /etc/nginx/rust-api-templates/delphiTopicReport-rate.conf.template >>${1}/upstreams.conf ;;
+      cat "${templates}delphiTopicReport-rate.conf.template" >>"$upstreams" ;;
   esac
   # The topic report's, the same.
   case " $rust_api_locations " in
     *" delphiBlocs "*)
-      cat /etc/nginx/rust-api-templates/delphiBlocs-rate.conf.template >>${1}/upstreams.conf ;;
+      cat "${templates}delphiBlocs-rate.conf.template" >>"$upstreams" ;;
   esac
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in
     *" postComments "*)
       envsubst '${RUST_API_UPSTREAM}' \
-        </etc/nginx/rust-api-templates/postComments-target.conf.template >>${1}/upstreams.conf ;;
+        <"${templates}postComments-target.conf.template" >>"$upstreams" ;;
   esac
   # A read route's own location, with its shadow's diversion first (a POST
   # the shadow is sent a copy of, and no other request): name, path, template.
@@ -567,20 +589,20 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
       comments:*" postComments "*) ;;
       votesRead:*:*" votesShadow "*)
         shadow_diverted votesShadow /api/v3/votes \
-          /etc/nginx/rust-api-templates/votesRead.location.conf.template >>${1}/locations.conf ;;
+          "${templates}votesRead.location.conf.template" >>"$locations" ;;
       comments:*:*" commentsShadow "*)
         shadow_diverted commentsShadow /api/v3/comments \
-          /etc/nginx/rust-api-templates/comments.location.conf.template >>${1}/locations.conf ;;
+          "${templates}comments.location.conf.template" >>"$locations" ;;
       postVotes:*)
         read_shadow_first /api/v3/votes \
-          </etc/nginx/rust-api-templates/postVotes.location.conf.template >>${1}/locations.conf ;;
+          <"${templates}postVotes.location.conf.template" >>"$locations" ;;
       postComments:*)
         read_shadow_first /api/v3/comments \
-          </etc/nginx/rust-api-templates/postComments.location.conf.template >>${1}/locations.conf ;;
-      *) cat /etc/nginx/rust-api-templates/${route}.location.conf.template >>${1}/locations.conf ;;
+          <"${templates}postComments.location.conf.template" >>"$locations" ;;
+      *) cat "${templates}${route}.location.conf.template" >>"$locations" ;;
     esac
     if [ "$route" = votesRead ]; then
-      cat /etc/nginx/rust-api-templates/votesRead-me.conf.template >>${1}/locations.conf
+      cat "${templates}votesRead-me.conf.template" >>"$locations"
     fi
   done
   for shadow in $rust_api_shadows; do
@@ -596,22 +618,22 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
     case " $rust_api_locations " in
       *" $shadow_read "*) ;;
       *) envsubst '${SHADOW_NAME} ${SHADOW_PATH}' \
-           </etc/nginx/rust-api-templates/shadow-path.conf.template |
-           read_shadow_first "$SHADOW_PATH" >>${1}/locations.conf ;;
+           <"${templates}shadow-path.conf.template" |
+           read_shadow_first "$SHADOW_PATH" >>"$locations" ;;
     esac
     if [ -z "$SHADOW_RATE" ]; then
       envsubst '${SHADOW_NAME} ${SHADOW_PATH}' \
-        </etc/nginx/rust-api-templates/shadow-mirror.conf.template >>${1}/locations.conf
+        <"${templates}shadow-mirror.conf.template" >>"$locations"
     else
       envsubst '${SHADOW_NAME} ${SHADOW_PATH} ${SHADOW_RATE} ${SHADOW_BURST}' \
-        </etc/nginx/rust-api-templates/shadow-rate.conf.template >>${1}/upstreams.conf
+        <"${templates}shadow-rate.conf.template" >>"$upstreams"
       # The limit is the first thing in the copy's location after the line
       # that names the shadow, which is the zone's key.
       envsubst '${SHADOW_NAME} ${SHADOW_PATH}' \
-        </etc/nginx/rust-api-templates/shadow-mirror.conf.template |
+        <"${templates}shadow-mirror.conf.template" |
         awk -v limit="    # A copy over the rate of this shadow ends here with 429 (the zone is in upstreams.conf).\n    limit_req zone=polis_shadow_${SHADOW_NAME} burst=${SHADOW_BURST} nodelay;\n    limit_req_status 429;\n    limit_req_log_level info;" \
           -v at="    set \$polis_shadow_name ${SHADOW_NAME};" \
-          '{ print } $0 == at { print limit }' >>${1}/locations.conf
+          '{ print } $0 == at { print limit }' >>"$locations"
     fi
   done
   for shadow in $rust_api_read_shadows; do
@@ -631,14 +653,14 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
     done
     if [ "$hosted" = 0 ]; then
       envsubst '${SHADOW_NAME} ${SHADOW_PATH}' \
-        </etc/nginx/rust-api-templates/shadow-read-path.conf.template >>${1}/locations.conf
+        <"${templates}shadow-read-path.conf.template" >>"$locations"
     fi
     envsubst '${SHADOW_NAME} ${SHADOW_PATH} ${SHADOW_RATE}' \
-      </etc/nginx/rust-api-templates/shadow-read-rate.conf.template >>${1}/upstreams.conf
+      <"${templates}shadow-read-rate.conf.template" >>"$upstreams"
     envsubst '${SHADOW_NAME} ${SHADOW_PATH} ${SHADOW_RATE}' \
-      </etc/nginx/rust-api-templates/shadow-read-mirror.conf.template >>${1}/locations.conf
+      <"${templates}shadow-read-mirror.conf.template" >>"$locations"
   done
   envsubst '${API_SERVER_PORT}' \
-    </etc/nginx/rust-api-templates/node.location.conf.template >>${1}/locations.conf
+    <"${templates}node.location.conf.template" >>"$locations"
 fi
 [ -z "$rust_api_unknown" ] || exit 1

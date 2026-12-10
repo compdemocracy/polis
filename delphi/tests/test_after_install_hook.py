@@ -36,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,12 @@ if [[ "$*" == *" polis-api --check-vote-writer" ]]; then
   for arg do
     if [[ "$arg" == */network.json ]]; then cp "$arg" "$HOME/probe-model.json"; fi
   done
+  if [ "${FAKE_PENDING:-}" = container ]; then
+    touch "$HOME/create-pending"
+    if [ "${FAKE_CLIENT_LOST_RESULT:-}" = 1 ]; then exit 1; fi
+    kill -TERM "$(cat "$HOME/hook.pid")"
+    exec /bin/sleep 600
+  fi
   touch "$HOME/probe"
   if [ "${FAKE_INTERRUPT:-0}" = 1 ]; then
     kill -TERM "$(cat "$HOME/hook.pid")"
@@ -163,27 +170,66 @@ fi
         'esac\n'),
     "docker": RECORD + (
         r'''
-if [ "$1 $2" = "image inspect" ]; then echo "${FAKE_CAPABLE:-true}"; exit; fi
-if [[ "$*" == *"/usr/local/bin/render-rust-api"* ]]; then
-  script="${@: -3:1}"
-  script="${script//\/usr\/local\/bin\/render-rust-api/$HOME/render-rust-api}"
-  script="${script//\/tmp\/candidate/$HOME/candidate}"
-  exec bash -ec "$script" sh "${@: -1}"
+if [ "$1 $2" = "image inspect" ]; then
+  if [ "${FAKE_TIME_CHECK:-}" = 1 ]; then python3 -c 'import time; print(time.monotonic())' > "$HOME/start"; fi
+  echo "${FAKE_CAPABLE:-true}"; exit
 fi
-if [ "$1 $2" = "network ls" ]; then
-  case "$*" in *label=*) [ ! -f "$HOME/owned-net" ] || echo abc123;;
-    *) [ "${FAKE_PROJECT_NET:-existing}" != existing ] || echo def456;; esac
+if [[ "$1" = run && "$*" == *"/usr/local/bin/render-rust-api"* ]]; then
+  [ "${FAKE_RENDER_UNAVAILABLE:-}" != 1 ] || exit 125
   exit 0
 fi
-if [ "$1 $2" = "network create" ]; then touch "$HOME/owned-net"; echo abc123; exit; fi
-if [ "$1 $2" = "network rm" ]; then [ "$3" = abc123 ] || exit 1; [ ! -f "$HOME/probe" ] || exit 1; rm "$HOME/owned-net"; exit; fi
+# A canceled daemon request becomes visible just after the first empty listing.
+pending_snapshot() {
+  if [ -f "$HOME/create-pending" ]; then
+    if [ "${FAKE_VISIBILITY:-delayed}" = delayed ]; then mv "$HOME/create-pending" "$1"; fi
+    exit 0
+  fi
+}
+bridge=$(printf 'abc123%058d' 0)
+prefix=${bridge:0:12}
+if [ "$1 $2" = "network create" ]; then
+  echo "${@: -1}" > "$HOME/net-name"
+  if [ "${FAKE_PENDING:-}" = bridge ]; then
+    touch "$HOME/create-pending"
+    kill -TERM "$(cat "$HOME/hook.pid")"
+    exec /bin/sleep 600
+  fi
+  touch "$HOME/owned-net"; echo "$bridge"; exit
+fi
+if [ "$1 $2" = "network ls" ]; then
+  if [[ "$*" != *label=* ]]; then
+    [ "${FAKE_PROJECT_NET:-existing}" != existing ] || echo def456
+  else
+    name=$(cat "$HOME/net-name")
+    [[ "$*" == *"label=org.pol.is.writer-check-owner=$name"* ]] || exit 1
+    if [[ "$*" == *name=^* && "$*" != *"name=^${name}$"* ]]; then exit 1; fi
+    pending_snapshot "$HOME/owned-net"
+    if [ -f "$HOME/owned-net" ]; then
+      case "${FAKE_BRIDGE_LIST:-normal}" in
+        short) echo "$prefix";;
+        ambiguous) echo "$bridge"; printf '%064x\n' 9;;
+        changed) printf '%064x\n' 9;;
+        *) if [[ "$*" == *--no-trunc* ]]; then echo "$bridge"; else echo "$prefix"; fi;;
+      esac
+    fi
+  fi
+  exit 0
+fi
+if [ "$1 $2" = "network rm" ]; then
+  if [ "$3" = "$prefix" ] && [ -f "$HOME/$prefix" ]; then rm "$HOME/$prefix"; exit; fi
+  [[ "$3" = "$bridge" || "$3" = "$prefix" ]] || exit 1
+  [ ! -f "$HOME/probe" ] || exit 1
+  [ "${FAKE_KEEP_BRIDGE:-}" = 1 ] || rm "$HOME/owned-net"
+  exit 0
+fi
 if [[ "$1" == ps && "$*" == *"name=^/polis-vote-writer-check-"* ]]; then
   [[ "$*" == *"label=org.pol.is.writer-check-owner=polis-vote-writer-check-"* ]] || exit 1
+  pending_snapshot "$HOME/probe"
   [ ! -f "$HOME/probe" ] || printf '%064x\n' 1
   exit 0
 fi
 if [[ "$1 $2 $3" == "rm -f $(printf '%064x' 1)" ]]; then
-  case "${FAKE_REMOVAL:-ok}" in fail) exit 1;; hang) exec /bin/sleep 600;; esac
+  case "${FAKE_REMOVAL:-ok}" in fail) exit 1;; hang) echo "$$" > "$HOME/removing.pid"; exec /bin/sleep 600;; esac
   rm -f "$HOME/probe"; exit
 fi
 '''
@@ -270,7 +316,9 @@ def _box(tmp_path, service_type, worker_class=None, unit=True):
 
 
 def _run(tmp_path, script_path, rules, root, env):
-    script = tmp_path / script_path.name
+    scripts = tmp_path / "scripts"
+    scripts.mkdir(exist_ok=True)
+    script = scripts / script_path.name
     script.write_text(_rewrite(script_path.read_text(), root, rules))
     proc = subprocess.run(["bash", str(script)], env=env, cwd=tmp_path,
                           capture_output=True, text=True, timeout=60)
@@ -386,10 +434,12 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     env["FAKE_SHADOW_START_FAILURE"] = "1" if shadow_start_failure else "0"
     env["FAKE_NOT_ON_BRANCH"] = "1" if not_on_branch else ""
     # The deploy workflow writes the bundle's commit and image manifest next to the hook.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
     if revision is not None:
-        (tmp_path / "deploy-revision.txt").write_text(revision + "\n")
+        (scripts / "deploy-revision.txt").write_text(revision + "\n")
     if images is not None:
-        (tmp_path / "deploy-images.txt").write_text(_manifest() if images == "default" else images)
+        (scripts / "deploy-images.txt").write_text(_manifest() if images == "default" else images)
     if previous is not None:
         (root / "opt/polis").mkdir()
         (root / "opt/polis/deployed-images.txt").write_text(previous)
@@ -411,21 +461,20 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
              ("/opt/polis", f"{root}/opt/polis", 2), *hook_rules]
     helper = HOOK_PATH.parent / "topic-report-environment.py"
     rules.append(("scripts/topic-report-environment.py", str(helper), 1))
-    # Run the release renderer and its own templates inside the stand-in image.
+    # Stage the release files at the same paths relative to the hook as the bundle.
     nginx = HOOK_PATH.parents[1] / "file-server/nginx"
-    renderer = tmp_path / "render-rust-api"
-    renderer.write_text((nginx / "render-rust-api.sh").read_text().replace(
-        "/etc/nginx/rust-api-templates", str(nginx / "rust-api")))
+    bundle = tmp_path / "file-server/nginx"
+    bundle.parent.mkdir()
     if env.get("FAKE_ALTER_LOCATION"):
-        with renderer.open("a") as script:
-            script.write('''
-if grep -q "^location @polis_api_vote_write {" "$1/locations.conf"; then
-  sed -i "/^location @polis_api_vote_write {/d" "$1/locations.conf"
-else
-  echo "location @polis_api_vote_write {" >> "$1/locations.conf"
-fi
-''')
-    renderer.chmod(0o755)
+        shutil.copytree(nginx / "rust-api", bundle / "rust-api")
+        (bundle / "render-rust-api.sh").symlink_to(nginx / "render-rust-api.sh")
+        marker = "location @polis_api_vote_write {"
+        template = bundle / "rust-api/postVotes.location.conf.template"
+        template.write_text(template.read_text().replace(marker, "location @changed {"))
+        with (bundle / "rust-api/pca2.location.conf.template").open("a") as template:
+            template.write(marker + "\n")
+    else:
+        bundle.symlink_to(nginx)
     if (helper.parent / "vote-writer-probe.py").exists():
         rules.append(("scripts/vote-writer-probe.py", str(helper.parent / "vote-writer-probe.py"), 1))
     rules.append(("set -eo pipefail", 'set -eo pipefail\necho "$$" > "$HOME/hook.pid"', 1))
@@ -3305,8 +3354,122 @@ def test_an_abnormal_probe_cleans_only_its_own_resources(tmp_path, network, fail
     else:
         assert not (tmp_path / "probe").exists()
     removed_networks = [c for c in calls if c.startswith("network rm")]
-    assert removed_networks == (["network rm abc123"] if network == "fresh" else [])
+    assert removed_networks == (["network rm " + BRIDGE_ID] if network == "fresh" else [])
     assert (tmp_path / "owned-net").exists() == (network == "fresh" and failure in ("fail", "hang"))
+
+
+BRIDGE_ID = "abc123" + "0" * 58
+CLEANUP_REFUSAL = "Could not verify vote writer check cleanup; refusing service replacement"
+SHORT_DEADLINE = [("VOTE_WRITER_CHECK_SECONDS=60", "VOTE_WRITER_CHECK_SECONDS=2", 1)]
+
+
+@pytest.mark.parametrize("routes", ["", "pca2", "votesShadow,commentsShadow"])
+def test_writer_off_replaces_web_when_the_render_container_is_unavailable(tmp_path, routes):
+    proc, log = _writer_deploy(tmp_path, routes=routes, switch=None, fakes={"FAKE_RENDER_UNAVAILABLE": "1"})
+    assert proc.returncode == 0
+    assert not _check_calls(log)
+    assert not any(c.startswith("image inspect ") for c in _calls(log, "docker"))
+    assert "--profile rust-api down" in _compose(log)
+    assert "up -d server nginx-proxy client-participation-alpha --no-build --force-recreate" in _compose(log)
+
+
+def test_fresh_bridge_cleanup_preserves_a_network_named_after_its_id_prefix(tmp_path):
+    other = tmp_path / BRIDGE_ID[:12]
+    other.touch()
+    proc, log = _writer_deploy(tmp_path, fakes={"FAKE_PROJECT_NET": "fresh"})
+    assert proc.returncode == 0
+    assert other.exists() and not (tmp_path / "owned-net").exists()
+    calls = _calls(log, "docker")
+    remove = calls.index("network rm " + BRIDGE_ID)
+    name = (tmp_path / "net-name").read_text().strip()
+    lookups = [i for i, c in enumerate(calls) if c.startswith("network ls ") and
+               all(arg in c.split() for arg in ("--no-trunc", f"name=^{name}$", f"label=org.pol.is.writer-check-owner={name}"))]
+    assert any(i < remove for i in lookups) and any(i > remove for i in lookups)
+
+
+@pytest.mark.parametrize("reply", ["short", "ambiguous", "changed"])
+def test_unverified_bridge_id_refuses_without_any_network_removal(tmp_path, reply):
+    proc, log = _writer_deploy(tmp_path, fakes={"FAKE_PROJECT_NET": "fresh", "FAKE_BRIDGE_LIST": reply})
+    assert proc.returncode != 0 and CLEANUP_REFUSAL in proc.stderr.splitlines()
+    calls = _calls(log, "docker")
+    assert not any(c.startswith("network rm ") for c in calls)
+    name = (tmp_path / "net-name").read_text().strip()
+    assert any(c.startswith("network ls ") and "--no-trunc" in c.split() and
+               f"name=^{name}$" in c.split() and f"label=org.pol.is.writer-check-owner={name}" in c.split()
+               for c in calls)
+    _replaced_nothing(log)
+
+
+def test_a_bridge_still_present_after_removal_refuses_replacement(tmp_path):
+    proc, log = _writer_deploy(tmp_path, fakes={"FAKE_PROJECT_NET": "fresh", "FAKE_KEEP_BRIDGE": "1"})
+    assert proc.returncode != 0 and CLEANUP_REFUSAL in proc.stderr.splitlines()
+    _replaced_nothing(log)
+
+
+@pytest.mark.parametrize("resource", ["container", "bridge"])
+@pytest.mark.parametrize("visibility", ["delayed", "unknown"])
+def test_canceled_create_needs_a_reconciled_daemon_result(tmp_path, resource, visibility):
+    proc, log = _writer_deploy(tmp_path, hook_rules=SHORT_DEADLINE, fakes={
+        "FAKE_PROJECT_NET": "fresh" if resource == "bridge" else "existing",
+        "FAKE_PENDING": resource, "FAKE_VISIBILITY": visibility})
+    assert proc.returncode != 0
+    _replaced_nothing(log)
+    if visibility == "delayed":
+        assert "The vote writer check was interrupted; refusing service replacement" in proc.stderr.splitlines()
+        command = f"rm -f {1:064x}" if resource == "container" else "network rm " + BRIDGE_ID
+        assert command in _calls(log, "docker")
+        assert not any((tmp_path / marker).exists() for marker in ("probe", "owned-net", "create-pending"))
+    else:
+        assert CLEANUP_REFUSAL in proc.stderr.splitlines()
+        assert not any(c.startswith(("rm -f ", "network rm ")) for c in _calls(log, "docker"))
+
+
+@pytest.mark.parametrize("visibility", ["delayed", "unknown"])
+def test_client_error_after_container_submission(tmp_path, visibility):
+    proc, log = _writer_deploy(tmp_path, hook_rules=SHORT_DEADLINE, fakes={
+        "FAKE_PROJECT_NET": "existing", "FAKE_PENDING": "container",
+        "FAKE_CLIENT_LOST_RESULT": "1", "FAKE_VISIBILITY": visibility})
+    assert proc.returncode != 0
+    _replaced_nothing(log)
+    (check,) = _check_calls(log)
+    name = check.split("--name ")[1].split()[0]
+    lookup = f"ps -aq --no-trunc --filter name=^/{name}$ --filter label=org.pol.is.writer-check-owner={name}"
+    calls = _calls(log, "docker")
+    assert not any(c.startswith("network rm ") for c in calls)
+    if visibility == "delayed":
+        assert proc.stderr.splitlines() == ["The vote writer check could not run; refusing service replacement"]
+        remove = calls.index(f"rm -f {1:064x}")
+        assert calls[:remove].count(lookup) >= 2 and lookup in calls[remove + 1:]
+        assert not any((tmp_path / marker).exists() for marker in ("probe", "create-pending"))
+    else:
+        assert proc.stderr.splitlines() == [CLEANUP_REFUSAL]
+        assert calls.count(lookup) >= 2 and (tmp_path / "create-pending").exists()
+        assert not any(c.startswith("rm -f ") for c in calls)
+
+
+def test_hanging_cleanup_shares_the_probe_deadline(tmp_path):
+    proc, log = _writer_deploy(tmp_path, hook_rules=SHORT_DEADLINE, fakes={
+        "FAKE_TIME_CHECK": "1", "FAKE_VOTE_WRITER_CHECK_HANG": "1", "FAKE_REMOVAL": "hang"})
+    elapsed = time.monotonic() - float((tmp_path / "start").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "removing.pid").read_text()), 0)
+    assert elapsed < 2.5  # Includes the shell's exit and harness collection.
+    assert proc.returncode != 0 and CLEANUP_REFUSAL in proc.stderr.splitlines()
+    _replaced_nothing(log)
+
+
+def test_term_as_the_hook_restores_its_traps_refuses_replacement(tmp_path):
+    restore = "trap - HUP INT TERM"
+    proc, log = _writer_deploy(tmp_path, hook_rules=[(restore, 'kill -TERM "$$"\n  ' + restore, 1)])
+    assert proc.returncode != 0
+    _replaced_nothing(log)
+
+
+def test_invalid_probe_arguments_have_a_fixed_diagnostic(tmp_path):
+    proc, log = _writer_deploy(tmp_path, hook_rules=[
+        ("VOTE_WRITER_CHECK_SECONDS=60", "VOTE_WRITER_CHECK_SECONDS=invalid", 1)])
+    assert proc.returncode != 0 and proc.stderr.splitlines() == ["Invalid vote writer check arguments"]
+    _replaced_nothing(log)
 
 
 # --- The hook's own output names no secret identifier and no database host ---
