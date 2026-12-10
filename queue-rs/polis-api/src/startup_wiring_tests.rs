@@ -193,17 +193,28 @@ fn configured_pools_keep_next_statement_separate() {
             r#"
         CREATE SCHEMA {schema}; SET search_path={schema};
         CREATE TABLE zinvites(zid integer,zinvite text);
-        CREATE TABLE conversations(zid integer,strict_moderation boolean);
+        CREATE TABLE conversations(zid integer,strict_moderation boolean,owner integer,is_active boolean,
+            xid_required boolean,use_xid_whitelist boolean,treevite_enabled boolean);
         CREATE TABLE comments(zid integer,tid integer,txt text,created bigint,quote_src_url text,
             is_seed boolean,is_meta boolean,lang text,pid integer,original_id uuid,
             active boolean,velocity real,mod integer);
-        CREATE TABLE votes_latest_unique(zid integer,pid integer,tid integer,vote integer);
+        CREATE TABLE votes_latest_unique(zid integer,pid integer,tid integer,vote integer,
+            weight_x_32767 smallint,modified bigint);
         CREATE TABLE math_main(zid integer,math_env text,math_tick bigint,data jsonb);
         CREATE TABLE treevite_login_codes(zid integer,pid integer,revoked boolean);
+        -- What the live vote writer's startup check asks its login about.
+        CREATE TABLE votes(zid integer,pid integer,tid integer,vote smallint,created bigint,
+            weight_x_32767 smallint,high_priority boolean);
+        CREATE TABLE stars(zid integer,pid integer,tid integer,starred integer,created bigint);
+        CREATE TABLE users(uid serial,site_id text);
+        CREATE TABLE participants(zid integer,pid integer,uid integer,last_interaction bigint,nsli smallint);
+        CREATE TABLE event_ptpt_no_more_comments(zid integer,pid integer,votes_placed smallint);
+        CREATE TABLE comment_translations(zid integer,tid integer,txt text,lang text);
         CREATE FUNCTION get_visible_comments(integer) RETURNS TABLE(tid integer)
             LANGUAGE SQL AS 'select tid from comments where zid=$1 AND active=true AND mod>=0';
+        CREATE FUNCTION now_as_millis() RETURNS bigint LANGUAGE SQL AS 'select 0::bigint';
         INSERT INTO zinvites VALUES(1,'generated-wiring');
-        INSERT INTO conversations VALUES(1,false);
+        INSERT INTO conversations(zid,strict_moderation) VALUES(1,false);
     "#,
             schema = fixture.schema
         ))
@@ -342,7 +353,7 @@ async fn check_startup() {
         app,
         owner,
         refresh_task,
-    } = startup().await.unwrap();
+    } = startup(None).await.unwrap();
     assert_eq!(cfg.listen, "127.0.0.1:0");
     // The snapshot was loaded by startup. Stop its periodic task before observing
     // request acquisitions so a background refresh cannot change the baseline.

@@ -361,6 +361,33 @@ fn negative_weight_hands_back_before_compare() {
     assert_eq!(entered(&app), 0);
 }
 
+#[test]
+fn observer_records_the_budget_reason_on_the_first_and_deferred_copy() {
+    let keys = signing();
+    let db = fixture("observe_priority_budget");
+    let mut observer = observer_for(&db, &keys);
+    observer.priorities = Arc::new(writer_priorities::Cache::with_max_bytes(4096));
+    let app = shadow_app(connector(&db), Some(observer));
+    let member = token(&keys, "2fixture");
+    runtime().block_on(async {
+        let lane = shadow::Lane::new(1000);
+        let body = vote_body("2fixture", 2, VoteChoice::Agree);
+        let mut reasons = Vec::new();
+        for _ in 0..2 {
+            let line = send(&app, &lane, &body, &member).await;
+            let value: Value = serde_json::from_str(&line).unwrap();
+            reasons.push(value["reason"].clone());
+        }
+        assert_eq!(
+            reasons,
+            [
+                json!("priorities_over_budget"),
+                json!("priorities_over_budget")
+            ]
+        );
+    });
+}
+
 /// Test 11. The comparison adds no statement and no connection: the reads
 /// and read-back pools' evidence moves by the same amounts for the same
 /// copies with the key absent and listing their conversation, and the shadow

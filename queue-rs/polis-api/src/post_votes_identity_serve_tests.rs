@@ -87,6 +87,7 @@ fn app_built(
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(connector(), read_limits()),
         background: NotificationPool::new(db::Pool::writer(
@@ -98,6 +99,13 @@ fn app_built(
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write,
+        conversations: crate::post_votes::Conversations::of(&[
+            "2plain",
+            "2listed",
+            "2tree",
+            "2required",
+            "2nowhere",
+        ]),
         identity_reads: identity_no_write.then(|| db::Pool::new(connector(), identity_limits)),
         first_contact: None,
     });
@@ -649,4 +657,87 @@ fn an_external_id_is_bound_only_where_logging_cannot_write_it() {
         Some(log) => assert!(!log.contains("= 'x3'"), "the external id reached the log"),
         None => eprintln!("no readable server log with the control id: the log is not checked"),
     }
+}
+
+/// Admission shares this reason with the observer. Both the member and the
+/// external-ID lane must carry it across the database pool boundary.
+#[test]
+fn priority_budget_refusals_keep_their_reason_on_both_read_pools() {
+    let stage = stage("priority_refusals");
+    let mut app = app(&stage, true);
+    let cache = Arc::new(writer_priorities::Cache::with_max_bytes(4608));
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .post_votes
+        .as_mut()
+        .unwrap()
+        .priorities = cache.clone();
+    let mut db = stage.db.connect();
+    db.batch_execute(
+        r#"INSERT INTO math_main(zid,math_env,math_tick,last_vote_timestamp,data)
+        VALUES(1,'test',0,0,'{"comment-priorities":{"101":2,"102":3,"103":4}}')"#,
+    )
+    .unwrap();
+    let member = token(&stage, 2, 0, "2plain", "anonymous");
+    let xid = token(&stage, 3, 1, "2plain", "xid");
+    let rt = runtime();
+    let refusal = |token: &str| {
+        let mut request = req(&ballot("2plain").to_string());
+        request.headers = Headers::from_raw([
+            ("content-type", "application/json"),
+            ("authorization", &format!("Bearer {token}")),
+        ]);
+        let writer = app.post_votes.as_ref().unwrap();
+        let refused = rt
+            .block_on(prepare(
+                &app,
+                writer.admission(),
+                &request,
+                route::res_for_tests(200),
+            ))
+            .err()
+            .expect("expected pre-dispatch refusal");
+        assert_eq!(refused.out.status, 502);
+        refused.reason
+    };
+    for (tick, first, deferred) in [(1, &member, &xid), (2, &xid, &member)] {
+        db.execute(
+            "UPDATE math_main SET math_tick=$1 WHERE zid=1",
+            &[&i64::from(tick)],
+        )
+        .unwrap();
+        assert_eq!(
+            [refusal(first), refusal(deferred), refusal(first)],
+            ["priorities_over_budget"; 3]
+        );
+        assert_eq!(cache.first_reads.load(Ordering::SeqCst), tick as usize);
+    }
+    // A small map fits by itself. While its old generation is leased,
+    // a new fitting generation can only be refused for temporary contention.
+    db.batch_execute("UPDATE math_main SET math_tick=3, data='{}'")
+        .unwrap();
+    let lease = cache
+        .snapshot(&mut db, 1, "test")
+        .unwrap()
+        .validate()
+        .unwrap();
+    db.batch_execute("UPDATE math_main SET math_tick=4")
+        .unwrap();
+    assert_eq!(refusal(&member), "priorities_busy");
+    assert_eq!(refusal(&xid), "priorities_busy");
+    drop(lease);
+    assert!(
+        cache
+            .snapshot(&mut db, 1, "test")
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
+
+    // Hold only this fixture's table until each lane's statement times out.
+    let mut tx = db.transaction().unwrap();
+    tx.batch_execute("LOCK TABLE math_main IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    assert_eq!(refusal(&member), "admission_unavailable");
+    assert_eq!(refusal(&xid), "identity_reads_unavailable");
 }

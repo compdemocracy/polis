@@ -12,6 +12,18 @@ tokio::task_local! {
 pub(super) fn record(line: &str) {
     let _ = LINES.try_with(|lines| lines.borrow_mut().push(line.into()));
 }
+/// Runs `work` and returns it with the access lines it printed, for the tests
+/// of other modules.
+pub(crate) async fn access_lines<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, Vec<String>) {
+    LINES
+        .scope(RefCell::new(Vec::new()), async {
+            let value = work.await;
+            (value, LINES.with(|lines| lines.borrow().clone()))
+        })
+        .await
+}
 fn app(pool: Arc<Pool>) -> Arc<App> {
     let cfg = Config {
         listen: String::new(),

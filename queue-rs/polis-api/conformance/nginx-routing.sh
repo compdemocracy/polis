@@ -1545,7 +1545,7 @@ for routes in votesRead,postVotes postVotes,votesRead; do
 done
 echo "ok vote read and write together: one vote location, reads keep their directives and hand-back, the write keeps its own"
 
-# polis-api received the vote and has not answered by the 5 s read timeout.
+# polis-api received the vote and has not answered by the writer location's 9 s read timeout.
 docker rm -f "$p-rust" >/dev/null
 docker run -d --name "$p-rust" --network "$net" --network-alias polis-api --entrypoint sh nginx:1.21.5-alpine -c \
   'sleep 3600 | nc -l -p 5100 >/dev/null' >/dev/null
@@ -1634,7 +1634,7 @@ done
 start postComments,postVotes
 expect_vote "comment write beside the vote write" 200 polis-api writer POST "$comment_json" "$comment_body"
 vote_path=/api/v3/votes expect_vote "vote write beside the comment write" 200 polis-api writer POST "$vote_json" "$vote_body"
-# polis-api received the comment and has not answered by the 5 s read timeout.
+# polis-api received the comment and has not answered by the writer location's 9 s read timeout.
 docker rm -f "$p-rust" >/dev/null
 docker run -d --name "$p-rust" --network "$net" --network-alias polis-api --entrypoint sh nginx:1.21.5-alpine -c \
   'sleep 3600 | nc -l -p 5100 >/dev/null' >/dev/null

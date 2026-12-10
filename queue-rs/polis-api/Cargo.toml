@@ -59,6 +59,7 @@ aws-sigv4 = { version = "1.6.6", default-features = false, features = ["sign-htt
 aws-smithy-runtime-api = { version = "1", default-features = false, features = ["client"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 openssl = "0.10"
 polis-migrate = { path = "../polis-migrate" }
 serde = { version = "1", features = ["derive"] }
