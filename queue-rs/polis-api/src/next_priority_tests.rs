@@ -168,7 +168,7 @@ fn json_and_jsonb_math_columns_give_the_same_priorities() {
     }
     assert_eq!(reads[0], reads[1], "jsonb and json differ");
     let priorities = |text: &str| Ok(Some(format!("{{\"comment-priorities\":{text}}}")));
-    let refused = || Err("unsupported math shape".to_owned());
+    let refused = || Err("priority_read: unsupported math shape".to_owned());
     let expected = [
         priorities(r#"{"0":2,"1":0.5,"9":4}"#),
         priorities(r#"{"0":2,"1":0.5,"2":0,"3":null,"5":false,"9":4}"#),
@@ -222,4 +222,198 @@ fn json_and_jsonb_math_columns_give_the_same_priorities() {
         .batch_execute("ALTER TABLE math_main ALTER COLUMN data TYPE text")
         .unwrap();
     assert!(Priorities::new(4).read(&mut f.client, 0, "test").is_err());
+}
+
+/// Both size checks must use tuple metadata. Even a cached TOAST page hit
+/// means the oversized column was fetched.
+#[test]
+fn large_plain_and_compressed_documents_do_not_fetch_toast_chunks() {
+    let mut f = Fixture::new();
+    let mut layouts = vec![("EXTERNAL", "pglz"), ("EXTENDED", "pglz")];
+    if f.client
+        .query_one(
+            "SELECT 'lz4' = ANY(enumvals) FROM pg_settings
+        WHERE name='default_toast_compression'",
+            &[],
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        layouts.push(("EXTENDED", "lz4"));
+    }
+    for kind in ["json", "jsonb"] {
+        for &(storage, codec) in &layouts {
+            f.client
+                .batch_execute(&format!(
+                    "TRUNCATE math_main;
+                 ALTER TABLE math_main ALTER COLUMN data TYPE {kind} USING data::{kind};
+                 ALTER TABLE math_main ALTER COLUMN data SET STORAGE {storage};
+                 ALTER TABLE math_main ALTER COLUMN data SET COMPRESSION {codec};
+                 INSERT INTO math_main VALUES (1,'test',1,
+                     json_build_object('padding', repeat('x', 7*1024*1024))::{kind})"
+                ))
+                .unwrap();
+            let compression: Option<String> = f
+                .client
+                .query_one("SELECT pg_column_compression(data) FROM math_main", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                compression.as_deref(),
+                (storage == "EXTENDED").then_some(codec)
+            );
+            let toast_accesses = |c: &mut Client| -> i64 {
+                c.batch_execute(
+                    "SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot()",
+                )
+                .unwrap();
+                c.query_one(
+                    "SELECT toast_blks_read + toast_blks_hit FROM pg_statio_user_tables
+                     WHERE relid='math_main'::regclass",
+                    &[],
+                )
+                .unwrap()
+                .get(0)
+            };
+            let before = toast_accesses(&mut f.client);
+            let cache = Priorities::new(4);
+            let error = cache.read(&mut f.client, 1, "test").unwrap_err();
+            assert_eq!(error.to_string(), "priority_oversize", "{kind} {storage}");
+            assert_eq!(
+                toast_accesses(&mut f.client),
+                before,
+                "{kind} {storage} {codec}"
+            );
+            // A deliberate projection must move the same counter.
+            f.client
+                .query_one("SELECT length(data->>'padding') FROM math_main", &[])
+                .unwrap();
+            assert!(toast_accesses(&mut f.client) > before);
+        }
+    }
+}
+
+#[test]
+fn sql_failure_is_remembered_only_for_its_generation_and_within_capacity() {
+    let mut f = Fixture::new();
+    let cache = Priorities::new(1);
+    let read = |c: &mut Client, zid, tick| {
+        cache.read_with_tick_until(
+            c,
+            zid,
+            "test",
+            Instant::now() + Duration::from_secs(2),
+            Some(tick),
+        )
+    };
+    f.client
+        .batch_execute("ALTER TABLE math_main RENAME TO stored_math")
+        .unwrap();
+    assert_eq!(
+        read(&mut f.client, 1, 0).unwrap_err().to_string(),
+        "priority_read"
+    );
+    assert_eq!(
+        read(&mut f.client, 1, 0).unwrap_err().to_string(),
+        "priority_deferred"
+    );
+    assert_eq!(
+        read(&mut f.client, 2, 0).unwrap_err().to_string(),
+        "priority_read"
+    );
+    f.client
+        .batch_execute("ALTER TABLE stored_math RENAME TO math_main")
+        .unwrap();
+    assert!(
+        read(&mut f.client, 1, 0).unwrap().is_some(),
+        "oldest failure was evicted"
+    );
+    assert!(
+        read(&mut f.client, 2, 1).unwrap().is_none(),
+        "a new tick is admitted"
+    );
+}
+
+#[test]
+fn admitted_jsonb_with_an_oversized_text_projection_is_refused() {
+    let mut f = Fixture::new();
+    f.client
+        .batch_execute(
+            "ALTER TABLE math_main ALTER COLUMN data TYPE jsonb USING data::jsonb;
+             UPDATE math_main SET data = jsonb_build_object(
+        'comment-priorities', (SELECT jsonb_object_agg(i::text, '1e125000'::numeric)
+        FROM generate_series(1,10) i))",
+        )
+        .unwrap();
+    let error = Priorities::new(4)
+        .read(&mut f.client, 1, "test")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "priority_text_oversize");
+}
+
+#[test]
+fn next_comment_caches_a_success_that_finishes_after_the_deadline() {
+    let mut f = Fixture::new();
+    f.client
+        .batch_execute(
+            "ALTER TABLE math_main RENAME TO stored_math;
+         CREATE VIEW math_main AS SELECT stored_math.* FROM stored_math, pg_sleep(0.15)",
+        )
+        .unwrap();
+    let cache = Priorities::new(4);
+    let deadline = Instant::now() + DEADLINE;
+    let leader = cache.read_with_tick_until(&mut f.client, 1, "test", deadline, Some(0));
+    assert!(Instant::now() >= deadline);
+    f.client.batch_execute("DROP VIEW math_main").unwrap();
+    // The next caller can only get the committed weights from the success cache.
+    let next = cache.read(&mut f.client, 1, "test").unwrap().unwrap();
+    assert_eq!(js::stringify(&next), r#"{"comment-priorities":{"0":2}}"#);
+    assert!(Arc::ptr_eq(&leader.unwrap().unwrap().0, &next));
+}
+
+#[test]
+fn next_comment_retries_a_timeout_but_keeps_an_unreadable_generation() {
+    let mut f = Fixture::new();
+    f.client
+        .batch_execute("INSERT INTO math_main VALUES (2,'test',0,'null'), (3,'test',0,'{}')")
+        .unwrap();
+    let cache = Priorities::new(4);
+    let read = |c: &mut Client, zid| {
+        cache.read_with_tick_until(
+            c,
+            zid,
+            "test",
+            Instant::now() + Duration::from_secs(2),
+            Some(0),
+        )
+    };
+    assert_eq!(
+        read(&mut f.client, 2).unwrap_err().to_string(),
+        "priority_read"
+    );
+    let mut lock = f.connect();
+    lock.batch_execute("BEGIN; LOCK TABLE math_main IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    f.client
+        .batch_execute("SET statement_timeout='50ms'")
+        .unwrap();
+    let error = read(&mut f.client, 1).unwrap_err();
+    assert_eq!(error.to_string(), "priority_read");
+    assert_eq!(
+        error.downcast_ref::<postgres::Error>().unwrap().code(),
+        Some(&postgres::error::SqlState::QUERY_CANCELED)
+    );
+    lock.batch_execute("ROLLBACK").unwrap();
+    f.client.batch_execute("RESET statement_timeout").unwrap();
+    assert_eq!(
+        read(&mut f.client, 1).unwrap_err().to_string(),
+        "priority_deferred"
+    );
+    assert!(read(&mut f.client, 3).unwrap().is_some());
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        read(&mut f.client, 2).unwrap_err().to_string(),
+        "priority_deferred"
+    );
+    assert!(read(&mut f.client, 1).unwrap().is_some());
 }
