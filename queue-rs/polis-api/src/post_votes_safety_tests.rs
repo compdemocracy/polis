@@ -19,16 +19,27 @@ fn setup(db: &Database) -> (Arc<App>, Request) {
 }
 
 fn setup_with_statement_timeout(db: &Database, statement_timeout: Duration) -> (Arc<App>, Request) {
-    setup_full(db, statement_timeout, false)
+    setup_full(db, statement_timeout, false, Conversations::Every)
+}
+
+/// `setup` with the writer's conversation list as `configure` reads it from
+/// `POLIS_API_POST_VOTES_CONVERSATIONS`. The fixture's vote names `2fixture`.
+fn setup_listing(db: &Database, conversations: Conversations) -> (Arc<App>, Request) {
+    setup_full(db, Duration::from_secs(1), false, conversations)
 }
 
 /// `setup` with the wait switch: the admission pool waits as `configure`
 /// builds it with `POLIS_API_POST_VOTES_WAIT=1`.
 fn setup_waiting(db: &Database) -> (Arc<App>, Request) {
-    setup_full(db, Duration::from_secs(1), true)
+    setup_full(db, Duration::from_secs(1), true, Conversations::Every)
 }
 
-fn setup_full(db: &Database, statement_timeout: Duration, waiting: bool) -> (Arc<App>, Request) {
+fn setup_full(
+    db: &Database,
+    statement_timeout: Duration,
+    waiting: bool,
+    conversations: Conversations,
+) -> (Arc<App>, Request) {
     db.connect()
         .batch_execute(
             "INSERT INTO users(uid) VALUES(1);
@@ -92,6 +103,7 @@ fn setup_full(db: &Database, statement_timeout: Duration, waiting: bool) -> (Arc
         identity_no_write: false,
         identity_reads: None,
         first_contact: None,
+        conversations,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
     });
@@ -2409,4 +2421,92 @@ fn wait_switch_loaded_votes_are_all_served() {
         .unwrap()
         .get(0);
     assert_eq!(stored, VOTES as i64);
+}
+
+// The live writer's conversation list (`POLIS_API_POST_VOTES_CONVERSATIONS`)
+// against a real database: a listed vote is written and answered as before,
+// with the stored value of an agree unchanged; an unlisted one takes no
+// connection of any writer pool and writes nothing.
+
+fn stored_rows(db: &Database) -> (i64, i64) {
+    let mut c = db.connect();
+    let mut count = |table: &str| {
+        c.query_one(&format!("SELECT count(*) FROM {table}"), &[])
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    (count("votes"), count("votes_latest_unique"))
+}
+
+fn assert_written_as_before(label: &str, conversations: Conversations) {
+    let db = Database::new(label);
+    let (app, request) = setup_listing(&db, conversations);
+    runtime().block_on(async {
+        let (response, _, observation) =
+            observed_handle_with_completion(app.clone(), request).await;
+        assert_eq!(response.status, 200, "{label}");
+        let receipt = durable_dispatch(&db, &response, observation).await;
+        assert!(!receipt.replayed);
+        assert_eq!(receipt.vote, crate::votes::WIRE_AGREE);
+        wait_for_idle(app.post_votes.as_ref().unwrap()).await;
+    });
+    assert_eq!(stored_rows(&db), (1, 1), "{label}");
+    let row = db
+        .connect()
+        .query_one("SELECT pid, vote FROM votes", &[])
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 0);
+    let stored = i32::from(row.get::<_, i16>(1));
+    // Storage agree is the convention's, and today the same number as the
+    // wire's agree: minus one.
+    assert_eq!(stored, contract::stored_vote(VoteChoice::Agree));
+    assert_eq!(stored, i32::from(crate::votes::WIRE_AGREE));
+}
+
+#[test]
+fn a_listed_conversation_vote_is_written_and_answered_as_before() {
+    assert_written_as_before(
+        "conversations_listed",
+        Conversations::parse(Some("abc123,2fixture")).unwrap(),
+    );
+}
+
+#[test]
+fn every_conversation_vote_is_written_with_the_every_value() {
+    assert_written_as_before(
+        "conversations_every",
+        Conversations::parse(Some(EVERY_CONVERSATION)).unwrap(),
+    );
+}
+
+#[test]
+fn an_unlisted_vote_takes_no_writer_connection_and_writes_nothing() {
+    for (label, value) in [
+        ("conversations_absent", None),
+        ("conversations_empty", Some("")),
+        ("conversations_other", Some("abc123")),
+        ("conversations_alias", Some("2FIXTURE")),
+    ] {
+        let db = Database::new(label);
+        let (app, request) = setup_listing(&db, Conversations::parse(value).unwrap());
+        let writer = app.post_votes.as_ref().unwrap();
+        let pools = [&writer.pool, &writer.reads, &writer.background.pool];
+        // After setup's warm-up: every pool's acquisitions so far.
+        let before = pools.map(|pool| pool.evidence.snapshot());
+        runtime().block_on(async {
+            for _ in 0..3 {
+                let (response, dispatched, observation) =
+                    observed_handle_with_completion(app.clone(), copy_request(&request)).await;
+                assert_handback(&response);
+                assert!(dispatched.is_none(), "{label}");
+                assert!(!observation.lock().unwrap().created, "{label}");
+            }
+        });
+        assert_eq!(
+            pools.map(|pool| pool.evidence.snapshot()),
+            before,
+            "{label}: an unlisted vote acquired a connection"
+        );
+        assert_eq!(stored_rows(&db), (0, 0), "{label}");
+    }
 }

@@ -1296,14 +1296,21 @@ pub(crate) fn revoked_rewrite(app: &App, req: &Request, out: Outgoing) -> Outgoi
 pub async fn handle(app: Arc<App>, req: Request) -> Outgoing {
     let started = std::time::Instant::now();
     let observation = Arc::new(crate::db_connect::Observation::default());
-    let (mut out, cache) = crate::db_connect::OBSERVATION
+    let (mut out, cache, handback) = crate::db_connect::OBSERVATION
         .scope(
             observation.clone(),
-            crate::pca::CACHE_OUTCOME.scope(std::cell::Cell::new("none"), async {
-                let out = serve(&app, &req).await;
-                let out = revoked_rewrite(&app, &req, out);
-                (out, crate::pca::CACHE_OUTCOME.with(std::cell::Cell::get))
-            }),
+            crate::pca::CACHE_OUTCOME.scope(
+                std::cell::Cell::new("none"),
+                crate::post_votes::HANDBACK_REASON.scope(std::cell::Cell::new(None), async {
+                    let out = serve(&app, &req).await;
+                    let out = revoked_rewrite(&app, &req, out);
+                    (
+                        out,
+                        crate::pca::CACHE_OUTCOME.with(std::cell::Cell::get),
+                        crate::post_votes::HANDBACK_REASON.with(std::cell::Cell::get),
+                    )
+                }),
+            ),
         )
         .await;
     if req.path() == crate::domain_whitelist::PATH {
@@ -1794,13 +1801,17 @@ pub async fn handle(app: Arc<App>, req: Request) -> Outgoing {
         started.elapsed(),
         cache,
         &observation,
+        handback,
     );
     out
 }
 
 /// One line per request, in the shape family of the Node server's
 /// `http_request` log (`middleware_http_json_logger`). The path only: no
-/// query string, no headers, nothing a credential could ride in.
+/// query string, no headers, nothing a credential could ride in. A vote the
+/// live writer handed back for a reason of its own (`handback`, a fixed word
+/// such as `post_votes::UNLISTED`) carries it as a last key; every other line
+/// is as before.
 fn access_log(
     app: &App,
     req: &Request,
@@ -1808,8 +1819,9 @@ fn access_log(
     took: std::time::Duration,
     cache: &str,
     observation: &crate::db_connect::Observation,
+    handback: Option<&'static str>,
 ) {
-    access_log_as(app, req, status, took, cache, observation, None);
+    access_line(app, req, status, took, cache, observation, None, handback);
 }
 
 /// `access_log` for a listener other than the main one (the shadow's): its
@@ -1823,6 +1835,20 @@ pub(crate) fn access_log_as(
     cache: &str,
     observation: &crate::db_connect::Observation,
     listener: Option<&str>,
+) {
+    access_line(app, req, status, took, cache, observation, listener, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn access_line(
+    app: &App,
+    req: &Request,
+    status: u16,
+    took: std::time::Duration,
+    cache: &str,
+    observation: &crate::db_connect::Observation,
+    listener: Option<&str>,
+    handback: Option<&'static str>,
 ) {
     let level = match status {
         500.. => "error",
@@ -1862,6 +1888,10 @@ pub(crate) fn access_log_as(
         ",\"db_connect\":{{\"count\":{},\"failed\":{},\"ms\":{:.3},\"in_flight\":{}}}}}",
         setup.count, setup.failed, setup.ms, setup.in_flight,
     );
+    if let Some(reason) = handback {
+        line.pop();
+        let _ = write!(line, ",\"handback\":\"{reason}\"}}");
+    }
     #[cfg(test)]
     db_connect_tests::record(&line);
     #[cfg(test)]
@@ -7632,4 +7662,4 @@ mod startup_pools_tests;
 
 #[cfg(test)]
 #[path = "db_connect_tests.rs"]
-mod db_connect_tests;
+pub(crate) mod db_connect_tests;
