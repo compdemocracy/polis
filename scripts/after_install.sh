@@ -75,13 +75,13 @@ if [ -z "$SECRET_ARN" ]; then
   exit 1
 fi
 
-echo "Retrieved Secret ARN from SSM Parameter: $SECRET_ARN"
+echo "Retrieved the DB Secret ARN from SSM Parameter /polis/db-secret-arn"
 
 # 2. Retrieve Secret Value from Secrets Manager
 SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "$SECRET_ARN" --query 'SecretString' --output text --region us-east-1)
 
 if [ -z "$SECRET_JSON" ]; then
-  echo "Error: Could not retrieve DB Secret from Secrets Manager using ARN: $SECRET_ARN"
+  echo "Error: Could not retrieve DB Secret from Secrets Manager using the ARN in SSM Parameter /polis/db-secret-arn"
   exit 1
 fi
 
@@ -98,7 +98,7 @@ DB_PORT=$(aws ssm get-parameter --name "/polis/db-port" --query 'Parameter.Value
 # --- Construct DATABASE_URL using values from Secrets Manager AND SSM Parameters ---
 DATABASE_URL="postgres://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require"
 
-echo "Constructed DATABASE_URL for host ${DB_HOST}:${DB_PORT}"
+echo "Constructed DATABASE_URL from SSM Parameters /polis/db-host and /polis/db-port"
 
 # --- Append DATABASE_URL to the end of .env ---
 echo "Appending DATABASE_URL to .env"

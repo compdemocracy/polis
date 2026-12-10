@@ -137,10 +137,10 @@ FAKES = {
         'case "$*" in\n'
         '  *ollama*) exit 255;;\n'
         '  *polis-web-app-env-vars*) echo "PUBLIC_SERVICE_URL=https://example.invalid"; [ -z "${FAKE_ENV_EXTRA-}" ] || printf "%s\\n" "$FAKE_ENV_EXTRA";;\n'
-        '  *"ssm get-parameter"*) echo value;;\n'
+        '  *"ssm get-parameter"*) echo "${FAKE_SSM_VALUE:-value}";;\n'
         '  *"sts get-caller-identity"*) echo 123456789012;;\n'
         '  *"ecr get-login-password"*) echo token;;\n'
-        '  *) echo \'{"username":"u","password":"p","dbname":"d"}\';;\n'
+        '  *) [ "${FAKE_DB_SECRET_EMPTY:-0}" != 1 ] || exit 0; echo \'{"username":"u","password":"p","dbname":"d"}\';;\n'
         'esac\n'),
     "docker": RECORD + (
         'if [ "$1" = login ]; then cat >/dev/null; fi\n'
@@ -3140,3 +3140,23 @@ def test_a_model_that_changes_after_the_plan_refuses_the_deploy(tmp_path):
     assert "The vote writer's composed settings are not the ones the env document gave" in proc.stderr
     _replaced_nothing(log)
     assert _check_calls(log) == []
+
+
+# --- The hook's own output names no secret identifier and no database host ---
+SENTINEL = "zz-sentinel-7f3a"
+
+
+@pytest.mark.parametrize("failure", [None, "db-secret", "migration"])
+def test_the_hook_prints_no_secret_identifier_or_database_host(tmp_path, failure):
+    fakes = {"FAKE_SSM_VALUE": SENTINEL}
+    kw = {}
+    if failure == "db-secret":
+        fakes["FAKE_DB_SECRET_EMPTY"] = "1"
+    if failure == "migration":
+        kw["migration_failure"] = "run"
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2", fakes=fakes, **kw)
+    assert (proc.returncode == 0) == (failure is None), proc.stdout + proc.stderr
+    assert SENTINEL not in proc.stdout
+    assert SENTINEL not in proc.stderr
+    if failure == "db-secret":
+        assert "Could not retrieve DB Secret" in proc.stdout
