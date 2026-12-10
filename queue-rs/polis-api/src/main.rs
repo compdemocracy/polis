@@ -826,19 +826,55 @@ struct Startup {
     refresh_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-// Keep startup construction in one place so tests observe the same pools as main.
-async fn startup() -> Result<Startup> {
-    // The participant signing keys are required whenever a route that verifies
-    // participant tokens is selected; otherwise their absence is reported on
-    // the health document rather than refusing to boot (a box that routes
-    // nothing to this service must still start it).
+/// The participant signing keys, as startup loads them. They are required
+/// whenever a route that verifies participant tokens is selected; otherwise
+/// their absence is reported on the health document rather than refusing to
+/// boot (a box that routes nothing to this service must still start it).
+fn participant_keys() -> Result<Option<polis_auth::keys::Keys>> {
     let participant_reads =
         std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1");
-    let participant_keys = if participant_reads {
+    Ok(if participant_reads {
         Some(polis_auth::keys::Keys::from_env()?)
     } else {
         polis_auth::keys::Keys::from_env_optional()?
+    })
+}
+
+/// The main role's live vote writer as startup builds it from the settings,
+/// before any pool connects: None when it is off. The writer's participant key
+/// falls back to `keys`. Startup builds it here.
+fn configured_vote_writer(
+    keys: Option<&polis_auth::keys::Keys>,
+) -> Result<Option<post_votes::Writer>> {
+    match post_votes::configure(shadow::Role::Main, keys)? {
+        post_votes::Configured::Off => Ok(None),
+        post_votes::Configured::Live(writer) => Ok(Some(writer)),
+        post_votes::Configured::Observe(_) => {
+            anyhow::bail!("observe mode is built only by the shadow role")
+        }
+    }
+}
+
+/// The live vote writer this process starts with, checked: it proves, before
+/// anything is served, that each of its pools connects on its login, that a
+/// pool that writes is on a database it can write, and that the login holds
+/// what a vote needs, all within `deadline`, and refuses to start otherwise
+/// (`post_votes::write_check`). It writes nothing. Off, nothing is checked and
+/// nothing connects.
+async fn vote_writer(
+    keys: Option<&polis_auth::keys::Keys>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<post_votes::Writer>> {
+    let Some(writer) = configured_vote_writer(keys)? else {
+        return Ok(None);
     };
+    writer.check_can_write_until(deadline).await?;
+    Ok(Some(writer))
+}
+
+// Keep startup construction in one place so tests observe the same pools as main.
+async fn startup() -> Result<Startup> {
+    let participant_keys = participant_keys()?;
     if participant_keys.is_none() {
         eprintln!(
             "participant signing keys not configured (JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_PATH, JWT_PUBLIC_KEY or JWT_PUBLIC_KEY_PATH); participant token routes cannot be selected"
@@ -867,22 +903,13 @@ async fn startup() -> Result<Startup> {
             state.conversation_pages[i] = conversation_pages::Client::from_env_for(switch).await?;
         }
     }
-    // The writer's participant key falls back to the keys loaded above.
-    state.post_votes =
-        match post_votes::configure(shadow::Role::Main, state.participant_keys.as_ref())? {
-            post_votes::Configured::Off => None,
-            post_votes::Configured::Live(writer) => Some(writer),
-            post_votes::Configured::Observe(_) => {
-                anyhow::bail!("observe mode is built only by the shadow role")
-            }
-        };
-    // The live writer proves, before anything is served, that each of its
-    // pools connects on its login and that the login holds what a vote needs,
-    // and refuses to start otherwise (`post_votes::write_check`). It writes
-    // nothing. Off, nothing is checked and nothing connects.
-    if let Some(writer) = state.post_votes.as_ref() {
-        writer.check_can_write().await?;
-    }
+    // The live vote writer, checked before anything is served (`vote_writer`);
+    // its participant key falls back to the keys loaded above.
+    state.post_votes = vote_writer(
+        state.participant_keys.as_ref(),
+        tokio::time::Instant::now() + post_votes::write_check::DEADLINE,
+    )
+    .await?;
     // The comment handler: off unless its own switch is set. Observe is the
     // shadow role's, and is refused here.
     state.post_comments =

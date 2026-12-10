@@ -134,7 +134,27 @@ fn the_check_asks_each_pool_for_what_its_statements_need() {
             [write_check::FIRST_CONTACT, write_check::VOTE].concat()
         )
     );
-    assert_eq!(steps[5], ("commit look pool", vec![]));
+    assert_eq!(
+        steps[5],
+        ("commit look pool", write_check::COMMIT_LOOK.to_vec())
+    );
+    // The pools whose statements write are asked whether they can.
+    let writes: Vec<(&str, bool)> = first
+        .write_check_plan()
+        .iter()
+        .map(|step| (step.pool, step.writes))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            ("vote append pool", true),
+            ("notification pool", true),
+            ("admission reads pool", false),
+            ("identity reads pool", false),
+            ("first contact pool", true),
+            ("commit look pool", false),
+        ]
+    );
     // The statements' own rights, by name: the latest row is locked FOR
     // UPDATE; a first vote's open check is FOR SHARE and its new user takes a
     // number from the sequence.
@@ -154,6 +174,29 @@ fn the_check_asks_each_pool_for_what_its_statements_need() {
     ] {
         assert!(write_check::FIRST_CONTACT.contains(&right), "{right:?}");
     }
+    // The functions and the rights the statements reach beyond their
+    // tables: every vote's `now_as_millis()`, a new user's defaults, the
+    // participant-number trigger's count, the transaction's id before COMMIT
+    // and the second look; an external id's account and the logging settings.
+    let helper = Right::Function("now_as_millis()");
+    assert!(write_check::VOTE.contains(&helper));
+    assert!(write_check::NOTIFICATIONS.contains(&helper));
+    for right in [
+        Right::Function("pg_catalog.txid_current()"),
+        Right::Function("random_polis_site_id()"),
+        Right::Function("random_string(integer)"),
+        Right::Column("conversations", "participant_count", "UPDATE"),
+    ] {
+        assert!(write_check::FIRST_CONTACT.contains(&right), "{right:?}");
+    }
+    assert_eq!(
+        write_check::COMMIT_LOOK,
+        [Right::Function("pg_catalog.txid_status(bigint)")]
+    );
+    let settings = Right::Table("pg_catalog.pg_settings", "SELECT");
+    assert!(write_check::IDENTITY_READS.contains(&Right::Table("oidc_user_mappings", "SELECT")));
+    assert!(write_check::IDENTITY_READS.contains(&settings));
+    assert!(write_check::EXTENDED_INFO.contains(&settings));
 }
 
 #[test]
@@ -181,7 +224,12 @@ fn an_unreachable_database_stops_the_writer_naming_its_pools_and_no_value() {
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     closer.join().unwrap();
     let message = format!("{error:#}");
-    assert!(message.contains("POLIS_API_POST_VOTES=1"), "{message}");
+    // A fixed start that names no setting and no value.
+    assert!(
+        message.starts_with("vote writer startup check failed: "),
+        "{message}"
+    );
+    assert!(!message.contains("=1"), "{message}");
     assert!(
         message.contains("POLIS_API_POST_VOTES_DATABASE_URL"),
         "{message}"
@@ -203,6 +251,73 @@ fn an_unreachable_database_stops_the_writer_naming_its_pools_and_no_value() {
         accepted.load(std::sync::atomic::Ordering::SeqCst) > 0,
         "the check must try to connect"
     );
+}
+
+/// An address that accepts every connection and never answers on it: a
+/// database that has gone silent. The connections stay open until `stop`.
+fn silent() -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+    impl Fn() -> Connector,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let holder = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut held = vec![];
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        })
+    };
+    let mut config = postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(port)
+        .user(LOGIN)
+        .password(PASSWORD)
+        .dbname("postgres");
+    (stop, holder, move || {
+        Connector::Plain(Box::new(config.clone()))
+    })
+}
+
+#[test]
+fn a_silent_database_ends_the_check_at_its_one_deadline() {
+    // Six pools, each allowed five seconds to set up a connection: without
+    // one bound on the whole check, it would take half a minute.
+    assert_eq!(write_check::DEADLINE, Duration::from_secs(20));
+    let (stop, holder, connector) = silent();
+    let first = writer(&connector, true, true, listed(&["2fixture"]));
+    let rt = runtime();
+    let started = std::time::Instant::now();
+    let error = rt
+        .block_on(
+            first.check_can_write_until(tokio::time::Instant::now() + Duration::from_millis(400)),
+        )
+        .unwrap_err();
+    let took = started.elapsed();
+    let refused = error.downcast_ref::<write_check::Refused>().unwrap();
+    assert_eq!(refused.0, vec![write_check::Refusal::Deadline]);
+    assert!(took < Duration::from_secs(2), "the check took {took:?}");
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with("vote writer startup check failed: "),
+        "{message}"
+    );
+    for value in [LOGIN, PASSWORD, "127.0.0.1"] {
+        assert!(!message.contains(value), "a value leaked: {message}");
+    }
+    // The connection the deadline cut is not waited for.
+    rt.shutdown_background();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    holder.join().unwrap();
 }
 
 fn app_with(writer: Option<Writer>) -> Arc<App> {
@@ -326,6 +441,19 @@ fn an_unlisted_vote_is_counted_apart_as_well_as_handed_back() {
 mod database {
     use super::super::database::Database;
     use super::*;
+    use write_check::{Refusal, Refused};
+
+    /// This file's databases: the vote tables, and the account mappings an
+    /// external id's account check reads (`IDENTITY_READS`).
+    fn database(label: &str) -> Database {
+        let db = Database::new(label);
+        db.connect()
+            .batch_execute(include_str!(
+                "../../../server/postgres/migrations/000010_create_oidc_user_mappings.sql"
+            ))
+            .unwrap();
+        db
+    }
 
     /// Every row count a vote or a first contact could change, and where the
     /// user number sequence stands.
@@ -371,7 +499,7 @@ mod database {
 
     #[test]
     fn a_login_with_every_right_passes_and_writes_nothing() {
-        let db = Database::new("write_check_held");
+        let db = database("write_check_held");
         let before = written(&db);
         let connector = || Connector::Plain(Box::new(db.config.clone()));
         let rt = runtime();
@@ -413,9 +541,14 @@ mod database {
             Self { name }
         }
 
-        fn connector(&self, db: &Database) -> impl Fn() -> Connector + use<> {
+        fn config(&self, db: &Database) -> postgres::Config {
             let mut config = db.config.clone();
             config.user(&self.name).password(PASSWORD);
+            config
+        }
+
+        fn connector(&self, db: &Database) -> impl Fn() -> Connector + use<> {
+            let config = self.config(db);
             move || Connector::Plain(Box::new(config.clone()))
         }
     }
@@ -433,7 +566,7 @@ mod database {
     fn a_login_missing_a_right_is_refused_naming_it_and_no_value() {
         let login;
         {
-            let db = Database::new("write_check_missing");
+            let db = database("write_check_missing");
             login = Login::new(&db, "missing");
             db.connect()
                 .batch_execute(&format!(
@@ -506,7 +639,7 @@ mod database {
             }
             return;
         }
-        let db = Database::new("write_check_startup");
+        let db = database("write_check_startup");
         // `startup` also loads the participant revocation snapshot, from the
         // table the stop tests give it.
         db.connect()
@@ -568,6 +701,176 @@ mod database {
             .unwrap();
         run(url(Some(&login.name)), "refused");
         drop(db);
+        drop(login);
+    }
+
+    /// The pools whose statements write, and only those, name what they lack.
+    fn lacking_pools(error: &anyhow::Error) -> Vec<&'static str> {
+        error
+            .downcast_ref::<Refused>()
+            .unwrap()
+            .0
+            .iter()
+            .map(|refusal| match refusal {
+                Refusal::Lacks(pool, missing) => {
+                    assert_eq!(missing, &vec![(Right::Function("now_as_millis()"), true)]);
+                    *pool
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Every table right the plan lists, and no EXECUTE on `now_as_millis()`,
+    /// which every vote calls: refused at startup, naming the right on each
+    /// pool whose statements call it. Before the check asked for functions a
+    /// vote calls, this login passed and every vote it took failed.
+    #[test]
+    fn a_login_without_execute_on_the_vote_helper_is_refused_and_writes_nothing() {
+        let login;
+        {
+            let db = database("write_check_helper");
+            login = Login::new(&db, "helper");
+            db.connect()
+                .batch_execute("REVOKE EXECUTE ON FUNCTION now_as_millis() FROM PUBLIC")
+                .unwrap();
+            let before = written(&db);
+            let live = writer(
+                login.connector(&db),
+                true,
+                true,
+                Conversations::of(&["2fixture"]),
+            );
+            let error = runtime().block_on(live.check_can_write()).unwrap_err();
+            let message = format!("{error:#}");
+            assert_eq!(
+                lacking_pools(&error),
+                [
+                    "vote append pool",
+                    "notification pool",
+                    "first contact pool"
+                ],
+                "{message}"
+            );
+            assert!(
+                message.starts_with("vote writer startup check failed: "),
+                "{message}"
+            );
+            for value in [login.name.as_str(), PASSWORD] {
+                assert!(!message.contains(value), "a value leaked: {message}");
+            }
+            // What a vote would have met: the login cannot call it.
+            let denied = login
+                .config(&db)
+                .connect(postgres::NoTls)
+                .unwrap()
+                .query_one("select now_as_millis()", &[])
+                .unwrap_err();
+            assert_eq!(
+                denied.code(),
+                Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+            );
+            assert_eq!(written(&db), before, "the check wrote something");
+            drop(live);
+        }
+        drop(login);
+    }
+
+    /// A pool whose statements write, on sessions whose default transaction
+    /// mode is read-only (the read pools' session setup): refused, naming
+    /// each such pool; the pools that only read pass.
+    #[test]
+    fn a_read_only_session_in_a_pool_that_writes_is_refused_and_writes_nothing() {
+        let db = database("write_check_read_only");
+        let before = written(&db);
+        let connector = || Connector::Plain(Box::new(db.config.clone()));
+        let mut live = writer(connector, true, true, Conversations::of(&["2fixture"]));
+        live.pool = db::Pool::new(connector(), writer_limits());
+        live.background = NotificationPool::new(db::Pool::new(connector(), writer_limits()));
+        live.first_contact.as_mut().unwrap().pool =
+            db::Pool::new(connector(), first_contact_limits());
+        let error = runtime().block_on(live.check_can_write()).unwrap_err();
+        let message = format!("{error:#}");
+        assert_eq!(
+            error.downcast_ref::<Refused>().unwrap().0,
+            vec![
+                Refusal::NotWritable("vote append pool"),
+                Refusal::NotWritable("notification pool"),
+                Refusal::NotWritable("first contact pool"),
+            ],
+            "{message}"
+        );
+        assert!(
+            message.contains("is on a database in recovery, or its transactions are read-only"),
+            "{message}"
+        );
+        assert_eq!(written(&db), before, "the check wrote something");
+        drop(live);
+    }
+
+    /// A hot standby of the test database, with the writer's login and every
+    /// right replicated to it: its sessions accept the writer's session setup
+    /// and answer the rights query, and every transaction on them is
+    /// read-only. Refused, naming each pool whose statements write.
+    #[test]
+    #[ignore = "needs a hot standby of the test database in POLIS_API_TEST_STANDBY_DATABASE_URL"]
+    fn a_hot_standby_is_refused_and_writes_nothing() {
+        let standby: postgres::Config = std::env::var("POLIS_API_TEST_STANDBY_DATABASE_URL")
+            .expect("POLIS_API_TEST_STANDBY_DATABASE_URL names a hot standby of the test database")
+            .parse()
+            .unwrap();
+        let login;
+        {
+            let db = database("write_check_standby");
+            login = Login::new(&db, "standby");
+            let before = written(&db);
+            let mut config = standby.clone();
+            config
+                .dbname(db.config.get_dbname().unwrap())
+                .user(&login.name)
+                .password(PASSWORD)
+                .connect_timeout(Duration::from_secs(2));
+            // The standby has replayed the database, the login and its rights.
+            let replayed = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let ready = config.connect(postgres::NoTls).ok().and_then(|mut c| {
+                    c.query_one(
+                        "select pg_is_in_recovery() and has_table_privilege('votes', 'INSERT')
+                         and to_regclass('oidc_user_mappings') is not null",
+                        &[],
+                    )
+                    .ok()
+                    .map(|row| row.get::<_, bool>(0))
+                });
+                if ready == Some(true) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < replayed,
+                    "the standby never replayed"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let live = writer(
+                move || Connector::Plain(Box::new(config.clone())),
+                true,
+                true,
+                Conversations::of(&["2fixture"]),
+            );
+            let error = runtime().block_on(live.check_can_write()).unwrap_err();
+            let message = format!("{error:#}");
+            assert_eq!(
+                error.downcast_ref::<Refused>().unwrap().0,
+                vec![
+                    Refusal::NotWritable("vote append pool"),
+                    Refusal::NotWritable("notification pool"),
+                    Refusal::NotWritable("first contact pool"),
+                ],
+                "{message}"
+            );
+            assert_eq!(written(&db), before, "the check wrote something");
+            drop(live);
+        }
         drop(login);
     }
 }

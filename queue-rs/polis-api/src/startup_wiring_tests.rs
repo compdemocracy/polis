@@ -209,6 +209,7 @@ fn configured_pools_keep_next_statement_separate() {
         CREATE TABLE comment_translations(zid integer,tid integer,txt text,lang text);
         CREATE FUNCTION get_visible_comments(integer) RETURNS TABLE(tid integer)
             LANGUAGE SQL AS 'select tid from comments where zid=$1 AND active=true AND mod>=0';
+        CREATE FUNCTION now_as_millis() RETURNS bigint LANGUAGE SQL AS 'select 0::bigint';
         INSERT INTO zinvites VALUES(1,'generated-wiring');
         INSERT INTO conversations VALUES(1,false);
     "#,
