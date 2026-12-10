@@ -24,11 +24,11 @@ if [ "$role" = server ]; then
   POLIS_API_START=$(compose --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   RUST_API_ROUTES=$(compose --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
   case "$POLIS_API_START" in 0|1) ;; *) echo "Invalid POLIS_API_START" >&2; exit 1 ;; esac
-  if [ "$POLIS_API_START" = 1 ] || [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\r\n')" ]; then
+  if [ "$POLIS_API_START" = 1 ] || [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\n')" ]; then
     POLIS_API_HEALTH_CHECK=1
   fi
   # A warm, unrouted process is observed without making Node deployment fail.
-  if [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\r\n')" ]; then
+  if [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\n')" ]; then
     POLIS_API_HEALTH_REQUIRED=1
   fi
 fi
@@ -52,6 +52,7 @@ NEXT_COMMENT_SHADOW_SELECTED=0
 VOTES_READ_SELECTED=0
 COMMENT_READS_SELECTED=0
 NEXT_COMMENT_SELECTED=0
+set -f
 for route in $(printf '%s' "$RUST_API_ROUTES" | tr ',' ' '); do
   case "$route" in
     votesShadow) VOTES_SHADOW_SELECTED=1; SHADOW_SELECTED=1 ;;
@@ -66,6 +67,7 @@ for route in $(printf '%s' "$RUST_API_ROUTES" | tr ',' ' '); do
     nextComment) NEXT_COMMENT_SELECTED=1 ;;
   esac
 done
+set +f
 if [ "$VOTES_SHADOW_SELECTED" = 1 ] && [ "$POST_VOTES_SELECTED" = 1 ]; then
   echo "votesShadow and postVotes cannot be selected together" >&2
   exit 1
@@ -179,7 +181,7 @@ polis_api_ready() {
       fetch("http://polis-api:5100/health", {signal: AbortSignal.timeout(4000)})
         .then(async r => {
           const h = await r.json(), p = h.pools?.common;
-          const routes = value => value.split(/[,\s]+/).filter(Boolean).sort().join(",");
+          const routes = value => value.split(/[, \t\n]+/).filter(Boolean).sort().join(",");
           const selected = routes(expected).split(",");
           // Each nginx route name in RUST_API_ROUTES, and the one polis-api
           // switch that answers it, written as /health lists it in

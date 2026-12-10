@@ -26,6 +26,9 @@ RUN GIT_HASH="$GIT_HASH" POLIS_BUILD_DISTANCE="$POLIS_BUILD_DISTANCE" \
 ENV POLIS_BUILD_INFO=/src/build-info.json
 RUN cargo build --release --locked -p polis-api ${FEATURES:+--features "$FEATURES"} \
  && cp target/release/polis-api /polis-api
+# Only a binary that implements the check-only protocol can earn the label.
+RUN --network=none reply=$(timeout --kill-after=1 5 /polis-api --check-vote-writer) \
+ && test "$reply" = "vote writer check: off"
 
 FROM docker.io/library/debian:trixie-slim
 RUN apt-get update \
@@ -43,3 +46,4 @@ ENV POLIS_API_LISTEN=0.0.0.0:5100
 EXPOSE 5100
 USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/polis-api-entrypoint"]
+LABEL org.pol.is.check-vote-writer="1"

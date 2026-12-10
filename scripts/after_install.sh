@@ -234,23 +234,23 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     esac
   done
   if [ "$VOTES_SHADOW_SELECTED" = 1 ] && [ "$POST_VOTES_SELECTED" = 1 ]; then
-    echo "votesShadow and postVotes cannot be selected together; refusing service replacement" >&2
+    echo "votesShadow and postVotes cannot be selected together in RUST_API_ROUTES; refusing service replacement" >&2
     exit 1
   fi
   if [ "$COMMENTS_SHADOW_SELECTED" = 1 ] && [ "$POST_COMMENTS_SELECTED" = 1 ]; then
-    echo "commentsShadow and postComments cannot be selected together; refusing service replacement" >&2
+    echo "commentsShadow and postComments cannot be selected together in RUST_API_ROUTES; refusing service replacement" >&2
     exit 1
   fi
   if [ "$VOTES_READ_SHADOW_SELECTED" = 1 ] && [ "$VOTES_READ_SELECTED" = 1 ]; then
-    echo "votesReadShadow and votesRead cannot be selected together; refusing service replacement" >&2
+    echo "votesReadShadow and votesRead cannot be selected together in RUST_API_ROUTES; refusing service replacement" >&2
     exit 1
   fi
   if [ "$COMMENTS_READ_SHADOW_SELECTED" = 1 ] && [ "$COMMENT_READS_SELECTED" = 1 ]; then
-    echo "commentsReadShadow and comments cannot be selected together; refusing service replacement" >&2
+    echo "commentsReadShadow and comments cannot be selected together in RUST_API_ROUTES; refusing service replacement" >&2
     exit 1
   fi
   if [ "$NEXT_COMMENT_SHADOW_SELECTED" = 1 ] && [ "$NEXT_COMMENT_SELECTED" = 1 ]; then
-    echo "nextCommentShadow and nextComment cannot be selected together; refusing service replacement" >&2
+    echo "nextCommentShadow and nextComment cannot be selected together in RUST_API_ROUTES; refusing service replacement" >&2
     exit 1
   fi
   REPORT_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_TOPIC_REPORT_READS // ""')
@@ -893,49 +893,58 @@ worker_daemon() {
   sudo systemctl restart --no-block polis-jobs.service
 }
 
-# The live vote writer, last, before any web service is stopped: the final
-# composed model (every file and override the main polis-api starts with)
-# must plan what the env document planned above, and a writer that is on is
-# run once, from the pulled image, as polis-api --check-vote-writer: the same
-# files, mounts, login and image as its start below, a mode that validates the
-# writer's settings and runs its startup write check on every pool startup
-# would check, binds no listener, starts no background work and writes
-# nothing. It answers one line, "vote writer check: ok" (exit 0) or "vote
-# writer check: refused: " and a pool, setting or right's name (exit 3); its
-# own deadline is 20 seconds, and this one bounds the whole run, image start
-# included. Anything else refuses the deploy with the running revision in
-# place, printing only fixed text and that name; the container's other output
-# is never printed. With the writer off nothing is run.
+# The check uses the pulled digest and the same private settings as startup.
 VOTE_WRITER_CHECK_SECONDS=60
 vote_writer_check() {
-  local name="polis-vote-writer-check-$$" out status line detail
-  if [ -n "$REPORT_OVERRIDE" ]; then
-    out=$(printf '%s\n' "$REPORT_OVERRIDE" | timeout --kill-after=10 "$VOTE_WRITER_CHECK_SECONDS" "${COMPOSE[@]}" -f - run --rm --no-deps -T --name "$name" polis-api --check-vote-writer 2>&1) && status=0 || status=$?
-  else
-    out=$(timeout --kill-after=10 "$VOTE_WRITER_CHECK_SECONDS" "${COMPOSE[@]}" run --rm --no-deps -T --name "$name" polis-api --check-vote-writer 2>&1) && status=0 || status=$?
+  local pid interrupted=0 rc=0 network api_image
+  local -a private_file=()
+  network=$(printf '%s' "$FINAL_WEB_MODEL" | jq -er '.networks["polis-net"].name') || return 1
+  api_image=$(image_ref polis-api)
+  if ! printf '%s' "$FINAL_WEB_MODEL" | jq -e --arg image "$api_image" '.services["polis-api"].image == $image' >/dev/null; then
+    echo "RUST_API_ROUTES and POLIS_API_POST_VOTES require the pulled image; refusing service replacement" >&2
+    return 1
   fi
-  line=$(printf '%s\n' "$out" | grep -E '^vote writer check: ' | tail -n 1) || line=""
-  unset out
-  case "$status" in
-    0)
-      if [ "$line" = "vote writer check: ok" ]; then
-        echo "vote writer check: ok"
-        return 0
-      fi
-      echo "The vote writer check did not answer ok; refusing service replacement" >&2 ;;
-    3)
-      detail=$(printf '%s\n' "$line" | sed -n 's/^vote writer check: refused: \([A-Za-z0-9_.(), -]\{1,120\}\)$/\1/p')
-      echo "The vote writer check refused${detail:+ ($detail)}; refusing service replacement" >&2 ;;
-    124|137)
-      sudo docker rm -f "$name" > /dev/null 2>&1 || true
-      echo "The vote writer check did not end within $VOTE_WRITER_CHECK_SECONDS seconds; refusing service replacement" >&2 ;;
-    *)
-      echo "The vote writer check could not run; refusing service replacement" >&2 ;;
-  esac
-  return 1
+  if [ -n "$REPORT_OVERRIDE" ]; then private_file=(-f -); fi
+  # A lifecycle signal can target just the hook PID. Forward it while the
+  # helper is running and wait for its bounded cleanup before returning.
+  trap 'interrupted=1; if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || :; fi' HUP INT TERM
+  printf '%s\n' "$REPORT_OVERRIDE" | sudo python3 scripts/vote-writer-probe.py \
+    "$VOTE_WRITER_CHECK_SECONDS" "$api_image" "$network" /usr/local/bin/docker-compose "${private_file[@]}" &
+  pid=$!
+  if [ "$interrupted" = 1 ]; then kill -TERM "$pid" 2>/dev/null || :; fi
+  wait "$pid" || rc=$?
+  if [ "$interrupted" = 1 ]; then
+    trap '' HUP INT TERM
+    wait "$pid" || :
+    rc=1
+  fi
+  trap - HUP INT TERM
+  return "$rc"
+}
+
+# Run only the candidate image's renderer, with its own templates, in a
+# disposable filesystem. No service entrypoint, network, ports or mounts.
+candidate_routes_match() {
+  printf '%s' "$FINAL_WEB_MODEL" | jq -j '
+    .services["nginx-proxy"].environment |
+    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // "")][] |
+    if index("\u0000") then error("invalid environment") else ., "\u0000" end' |
+    sudo timeout --kill-after=2 15 docker run --rm -i --network none --entrypoint timeout \
+      "$(image_ref nginx-proxy)" -k 1 10 sh -ec '
+        for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
+          IFS= read -r -d "" "$var"
+          export "$var"
+        done
+        /usr/local/bin/render-rust-api /tmp/candidate
+        test -f /tmp/candidate/locations.conf
+        actual=off
+        if grep -Fxq "location @polis_api_vote_write {" /tmp/candidate/locations.conf; then actual=on; fi
+        test "$actual" = "$1"
+      ' sh "$VOTE_WRITER_COMPOSED"
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
-  VOTE_WRITER_COMPOSED=$(report_compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_PLAN") || VOTE_WRITER_COMPOSED=unreadable
+  FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)
+  VOTE_WRITER_COMPOSED=$(printf '%s' "$FINAL_WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN") || VOTE_WRITER_COMPOSED=unreadable
   if vote_writer_refused "$VOTE_WRITER_COMPOSED"; then
     exit 1
   fi
@@ -946,6 +955,11 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   if [ "$VOTE_WRITER_COMPOSED" = on ] && ! vote_writer_check; then
     exit 1
   fi
+  if ! candidate_routes_match >/dev/null 2>&1; then
+    echo "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" >&2
+    exit 1
+  fi
+  unset FINAL_WEB_MODEL
 fi
 
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
