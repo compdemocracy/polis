@@ -204,6 +204,10 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   fi
   REPORT_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_TOPIC_REPORT_READS // ""')
   BLOCS_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_BLOCS_READS // ""')
+  # The live vote writer's switch, as the env document sets it for the main
+  # polis-api. Only 1 builds the writer, and only then does the image override
+  # below give polis-api the writer's own settings (VOTE_WRITER_ENVIRONMENT).
+  POST_VOTES_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_POST_VOTES // ""')
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
     if [ "$REPORT_READ_SWITCH" != 1 ] || ! REPORT_OVERRIDE=$(report_environment polis-api); then
@@ -451,6 +455,22 @@ if [ "$SERVICE_FROM_FILE" == "delphi" ] && grep -qx 'POLIS_JOBS_ROUTING_WORKER=1
   SCORES_WORKER_SELECTED=1
 fi
 
+# What the main polis-api needs to build the live vote writer, which it builds
+# only with POLIS_API_POST_VOTES=1 (read above). The override below gives them
+# to that service alone and only then, so with the switch off its composed
+# configuration is exactly what it was. The writer's primary is interpolated by
+# Compose from the box's own DATABASE_URL (appended to .env above), as
+# docker-compose.yml does for polis-api-shadow; it is never in the env
+# document, and this file names the interpolation, never an address. The
+# writer's priorities cache is bounded to 128 MiB (unbounded by a setting, it
+# takes up to 256 MiB): beside the PCA cache's 192 MiB in polis-api's 512 MiB,
+# that leaves 192 MiB, the headroom polis-api-shadow runs its own writer cache
+# with (384 MiB, less 128 MiB and its 64 MiB routing plan cache), and the same
+# bound, so a priority map the shadow's writer admits, this one admits.
+# scripts/tests/test_vote_writer_compose.py resolves these lines with Compose.
+# shellcheck disable=SC2016
+VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=134217728\n'
+
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
 if [ -n "$ROLE_IMAGES" ]; then
@@ -465,6 +485,12 @@ if [ -n "$ROLE_IMAGES" ]; then
       # The signing keys written above, for the main polis-api alone.
       if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
         printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
+      fi
+      # The live vote writer's settings, for the main polis-api alone, only
+      # when its switch is 1; in the same environment as the keys' path.
+      if [ "$image" = polis-api ] && [ "${POST_VOTES_SWITCH:-}" = 1 ]; then
+        [ -n "$JWKS_SWITCHES_ON" ] || printf '    environment:\n'
+        printf '%b' "$VOTE_WRITER_ENVIRONMENT"
       fi
     done
     if [ "$DELPHI_SHADOW_SELECTED" = 1 ]; then

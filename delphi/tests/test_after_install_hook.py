@@ -111,11 +111,13 @@ FAKES = {
     # file that blanks it, unless a test says what the composed list holds.
     # (__fail__: jq itself fails; __compose_fail__: the docker-compose fake
     # fails to render the files for that read-back.)
+    # The live vote writer's switch, as composed for polis-api from the env
+    # document: empty unless a test says.
     "jq": RECORD
           + 'if [ "$1" = -s ]; then\n'
           + '  if [ "$FAKE_READER_MERGE_FAILURE" = 1 ]; then cat >&2; echo partial; exit 1; fi\n'
           + '  PATH=/usr/bin:/bin exec jq "$@"\n'
-          + 'fi\nstdin=$(cat)\n' + 'case "$*" in *POLIS_API_DELPHI_BLOCS_READS*) echo "${FAKE_BLOCS_READS:-0}";; *POLIS_API_DELPHI_TOPIC_REPORT_READS*) echo "${FAKE_REPORT_READS:-0}";; *"or .POLIS_JOBS_TOPIC_REPORT_TEXT"*) echo "${FAKE_REPORT_JOBS:-false}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
+          + 'fi\nstdin=$(cat)\n' + 'case "$*" in *POLIS_API_DELPHI_BLOCS_READS*) echo "${FAKE_BLOCS_READS:-0}";; *POLIS_API_DELPHI_TOPIC_REPORT_READS*) echo "${FAKE_REPORT_READS:-0}";; *"or .POLIS_JOBS_TOPIC_REPORT_TEXT"*) echo "${FAKE_REPORT_JOBS:-false}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *"environment.POLIS_API_POST_VOTES //"*) printf "%s\\n" "${FAKE_POST_VOTES_SWITCH-}";; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
@@ -2795,3 +2797,74 @@ def test_mismatched_blocs_switch_withdraws_only_blocs(tmp_path, routes, reads):
     assert proc.returncode == 0, proc.stderr
     assert "RUST_API_ROUTES='pca2'\nPOLIS_API_DELPHI_BLOCS_READS=0" in (_box_dir(tmp_path) / ".env").read_text()
     assert "up -d --no-deps --no-build --force-recreate polis-api" in _compose(log)
+
+
+# --- The live vote writer: what the main polis-api needs, only when it is on --
+#
+# The writer is built only when the env document sets POLIS_API_POST_VOTES=1.
+# Then, and only then, the image override gives the main polis-api the
+# writer's primary (interpolated by Compose from the box's own DATABASE_URL,
+# as docker-compose.yml does for polis-api-shadow) and a bound on its
+# priorities cache. With the switch anything else, the override is the one
+# the hook wrote before the writer existed: polis-api's image and nothing more.
+
+POST_VOTES_SWITCH = '-r .services["polis-api"].environment.POLIS_API_POST_VOTES // ""'
+API_IMAGE_LINES = f"  polis-api:\n    image: {IMAGES['polis-api']}\n"
+WRITER_LINES = ("      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n"
+                "      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=134217728\n")
+
+
+def _service_block(override, name):
+    """The override's lines for one service: its name line to the next service's."""
+    lines = override.splitlines(keepends=True)
+    start = lines.index(f"  {name}:\n")
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
+    return "".join(lines[start:end])
+
+
+@pytest.mark.parametrize("switch", [None, "", "0", "observe", "true", "yes", " 1", "1 ", "01"])
+@pytest.mark.parametrize("routes", ["pca2", "pca2,postVotes", "pca2,votesShadow,commentsShadow"])
+def test_with_the_vote_writer_off_the_main_api_override_is_as_it_was(tmp_path, switch, routes):
+    fakes = {} if switch is None else {"FAKE_POST_VOTES_SWITCH": switch}
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes=fakes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    override = _override(tmp_path)
+    assert _service_block(override, "polis-api") == API_IMAGE_LINES
+    assert "POLIS_API_POST_VOTES_DATABASE_URL" not in override
+    assert "POLIS_API_WRITER_PRIORITIES_CACHE_BYTES" not in override
+
+
+@pytest.mark.parametrize("routes", ["pca2,postVotes", "postVotes", "pca2", "pca2,commentsShadow"])
+def test_with_the_vote_writer_on_the_main_api_gets_its_primary_and_cache_bound(tmp_path, routes):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes={"FAKE_POST_VOTES_SWITCH": "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    override = _override(tmp_path)
+    assert _service_block(override, "polis-api") == API_IMAGE_LINES + "    environment:\n" + WRITER_LINES
+    # For the main polis-api alone: the shadow's part is what it was.
+    assert override.count("POLIS_API_POST_VOTES_DATABASE_URL") == 1
+    assert override.count("POLIS_API_WRITER_PRIORITIES_CACHE_BYTES") == 1
+    assert "POLIS_API_POST_VOTES" not in _service_block(override, "polis-api-shadow")
+    # The file names the interpolation, never an address: Compose resolves it.
+    assert "postgres://" not in override
+    # Read from the new revision's composed settings before anything is pulled.
+    assert POST_VOTES_SWITCH in _calls(log, "jq")
+    assert log.index(f"jq {POST_VOTES_SWITCH}") < log.index(f"docker pull {IMAGES['migrate']}")
+    assert "postgres://" not in proc.stdout + proc.stderr
+
+
+def test_with_the_vote_writer_and_the_signing_keys_on_the_main_api_has_one_environment(tmp_path):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2,postVotes,delphiEntitlements",
+                        jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES",
+                        fakes={"FAKE_POST_VOTES_SWITCH": "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    block = _service_block(_override(tmp_path), "polis-api")
+    assert block == API_IMAGE_LINES + JWKS_MOUNT_LINES + WRITER_LINES
+    assert block.count("environment:") == 1
+
+
+def test_the_delphi_box_override_never_names_the_vote_writer(tmp_path):
+    proc, log = _deploy(tmp_path, "delphi", fakes={"FAKE_POST_VOTES_SWITCH": "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    override = _override(tmp_path)
+    assert "polis-api" not in override
+    assert POST_VOTES_SWITCH not in _calls(log, "jq")
