@@ -1375,7 +1375,14 @@ fn a_lost_connection_is_not_a_refusal() {
     });
     let r = admission::pass(&mut db.login(), &mut db.pool(), &s).unwrap();
     killer.join().unwrap();
-    assert_eq!(r.database.as_deref(), Some("SQLSTATE 57P01"), "{r:?}");
+    // The driver can observe EOF before the query consumes the shutdown response.
+    assert!(
+        matches!(
+            r.database.as_deref(),
+            Some("SQLSTATE 57P01" | "connection closed")
+        ),
+        "{r:?}"
+    );
     assert!(r.acted.is_empty() && r.failed.is_empty(), "{r:?}");
     let chains: i64 = db.scalar("SELECT count(*) FROM math_job_chains", &[]);
     assert_eq!(chains, 0);
