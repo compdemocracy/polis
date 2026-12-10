@@ -262,10 +262,11 @@ mod tests {
 
     #[test]
     fn worker_connector_keeps_the_original_refusal() {
-        let error =
+        let Err(error) =
             Connector::from_parts("invalid", &TransportKind::Loopback, None, "polis-jobs/1")
-                .err()
-                .expect("QUEUE_DATABASE_URL");
+        else {
+            panic!("QUEUE_DATABASE_URL");
+        };
         let expected = "transport refused: unparseable DSN";
         assert!(
             error.to_string() == expected && format!("{error:?}") == expected,

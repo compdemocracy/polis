@@ -2213,12 +2213,23 @@ pub(crate) fn health(app: &App) -> Js {
         ("handedBack", &HANDED_BACK),
         ("unknown", &UNKNOWN),
         ("inFlight", &IN_FLIGHT),
-        ("firstContactAbandoned", &FIRST_CONTACT_ABANDONED),
-        ("firstContactCommitUnknown", &FIRST_CONTACT_UNKNOWN),
-        ("firstContactCommitConfirmed", &FIRST_CONTACT_CONFIRMED),
-        ("firstContactCommitUnresolved", &FIRST_CONTACT_UNRESOLVED),
     ] {
         body.set(key, Js::Num(value.load(Ordering::Relaxed) as f64));
+    }
+    // Only with the first-contact switch on: off, the body is unchanged.
+    if app
+        .post_comments
+        .as_ref()
+        .is_some_and(|w| w.first_contact.is_some())
+    {
+        for (key, value) in [
+            ("firstContactAbandoned", &FIRST_CONTACT_ABANDONED),
+            ("firstContactCommitUnknown", &FIRST_CONTACT_UNKNOWN),
+            ("firstContactCommitConfirmed", &FIRST_CONTACT_CONFIRMED),
+            ("firstContactCommitUnresolved", &FIRST_CONTACT_UNRESOLVED),
+        ] {
+            body.set(key, Js::Num(value.load(Ordering::Relaxed) as f64));
+        }
     }
     let background = app.post_comments.as_ref().map(|w| &w.background);
     body.set(

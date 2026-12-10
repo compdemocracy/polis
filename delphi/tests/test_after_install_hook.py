@@ -157,7 +157,7 @@ fi
           # polis-api's environment a test gives (_deploy builds it).
           + 'case "$*" in *POLIS_API_POST_VOTES_FIRST_CONTACT*) printf "%s\\n" "$stdin" | PATH=/usr/bin:/bin jq "$@"; exit;; esac\n'
           + 'case "$*" in *POLIS_API_DELPHI_BLOCS_READS*) echo "${FAKE_BLOCS_READS:-0}";; *POLIS_API_DELPHI_TOPIC_REPORT_READS*) echo "${FAKE_REPORT_READS:-0}";; *"or .POLIS_JOBS_TOPIC_REPORT_TEXT"*) echo "${FAKE_REPORT_JOBS:-false}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
-    "git": RECORD + ('case "$1" in clone) mkdir -p "${@: -1}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
+    "git": RECORD + ('case "$1" in clone) mkdir -p "${!#}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
     "aws": RECORD + (
         'case "$*" in\n'
@@ -362,7 +362,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
             jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None,
-            routing_settings_elsewhere=None, previous_env=None, writer_env=None, **kw):
+            routing_settings_elsewhere=None, previous_env=None, writer_env=None, nginx_env=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
     env.update(fakes or {})
     # The composed model the vote writer's plan is read from: the routes, and
@@ -371,9 +371,10 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     api_env = dict(writer_env or {})
     if "FAKE_POST_VOTES_SWITCH" in env:
         api_env["POLIS_API_POST_VOTES"] = env["FAKE_POST_VOTES_SWITCH"]
+    proxy_env = {"RUST_API_ROUTES": rust_api_routes, **(nginx_env or {})}
     env["FAKE_WRITER_MODEL"] = json.dumps({"services": {
         "polis-api": {"environment": api_env},
-        "nginx-proxy": {"environment": {"RUST_API_ROUTES": rust_api_routes}}}})
+        "nginx-proxy": {"environment": proxy_env}}})
     final = json.loads(env["FAKE_WRITER_MODEL"])
     if "FAKE_FINAL_SWITCH" in env:
         final["services"]["polis-api"]["environment"]["POLIS_API_POST_VOTES"] = env["FAKE_FINAL_SWITCH"]
@@ -528,7 +529,7 @@ def test_the_other_service_types_behave_as_before(tmp_path, service_type):
 # no route in it renders no Rust route, so polis-api is not started either.
 @pytest.mark.parametrize("routes,starts", [
     ("", False), (" ", False), (",", False), (" , ,", False),
-    ("robots,pca2", True), ("pca2", True), (" robots ", True),
+    ("robots,about", True), ("pca2", True), (" robots ", True),
 ])
 def test_route_selection_starts_polis_api_without_the_independent_start_flag(tmp_path, routes, starts):
     proc, log = _deploy(tmp_path, "server", rust_api_routes=routes)
@@ -824,7 +825,8 @@ def test_the_vote_shadow_starts_after_polis_api_when_selected(tmp_path, routes):
     assert log.index(f"jq {SHADOW_TRANSPORT}") < log.index(f"docker pull {IMAGES['migrate']}")
 
 
-@pytest.mark.parametrize("routes", ["", " , ", "pca2", "votesRead", "pca2,votesRead"])
+@pytest.mark.parametrize("routes", ["", " , ", "pca2", "votesRead", "votesShadows", "xvotesShadow",
+                                    "votesshadow", "pca2,votesRead"])
 def test_the_vote_shadow_is_not_started_unselected(tmp_path, routes):
     proc, log = _deploy(tmp_path, "server", rust_api_routes=routes)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -947,7 +949,9 @@ def test_the_vote_shadow_alone_leaves_the_comment_observer_off(tmp_path, routes)
     assert SHADOW_COMMENTS_SWITCH in _calls(log, "jq")
 
 
-@pytest.mark.parametrize("routes", ["", " , ", "pca2", "pca2,version", "comments", "pca2,comments", "postComments"])
+@pytest.mark.parametrize("routes", ["", " , ", "pca2", "pca2,version", "comments", "pca2,comments",
+                                    "commentsShadows", "xcommentsShadow", "commentsshadow", "CommentsShadow",
+                                    "commentShadow", "postComments"])
 def test_no_shadow_selected_starts_no_shadow_service_and_writes_no_switch(tmp_path, routes):
     proc, log = _deploy(tmp_path, "server", rust_api_routes=routes)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1123,7 +1127,8 @@ def test_a_wrong_comment_switch_is_still_refused_first(tmp_path, routes):
     assert not [c for c in _compose(log) if c.endswith("down") or c.startswith("up")]
 
 
-@pytest.mark.parametrize("routes", ["", " , ", "pca2", "pca2,version", "comments", "votesRead", "postComments"])
+@pytest.mark.parametrize("routes", ["", " , ", "pca2", "pca2,version", "comments", "votesRead", "postComments",
+                                    "commentsShadows", "votesshadow"])
 def test_no_shadow_selected_reads_back_no_shadow_setting(tmp_path, routes):
     # Even a composition that would be refused is not read when no shadow
     # starts: the deploy is what it was.
@@ -1366,7 +1371,9 @@ def test_the_read_shadow_starts_last_when_selected(tmp_path, routes):
 
 
 @pytest.mark.parametrize("routes", ["", " , ", "pca2", "votesShadow", "pca2,votesShadow,commentsShadow",
-                                    "votesRead,comments,nextComment", "votesRead", "postVotes"])
+                                    "votesRead,comments,nextComment", "votesreadshadow", "VotesReadShadow",
+                                    "readShadow", "nextCommentShadows", "xnextCommentShadow", "commentReadShadow",
+                                    "votesRead", "postVotes"])
 def test_no_read_shadow_selected_starts_no_read_shadow_and_writes_nothing_of_it(tmp_path, routes):
     # Even a composition that would be refused is not read: the deploy is
     # what it was before the read shadow existed.
@@ -3081,14 +3088,17 @@ def test_a_valid_conversation_list_is_checked_by_the_candidate_image(tmp_path, v
         assert value not in proc.stdout + proc.stderr + "".join(_check_calls(log))
 
 
-# Its further switches, by the same rules, and what each requires.
+# Its further switches, by the same rules, and what each requires whenever
+# the vote writer is selected in RUST_API_ROUTES or composed on.
 @pytest.mark.parametrize("writer_env,switch,routes,name", [
     ({"POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "true"}, "1", "postVotes", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"),
     ({"POLIS_API_POST_VOTES_FIRST_CONTACT": "yes"}, "1", "postVotes", "POLIS_API_POST_VOTES_FIRST_CONTACT"),
     ({"POLIS_API_POST_VOTES_WAIT": "1 "}, "1", "postVotes", "POLIS_API_POST_VOTES_WAIT"),
-    ({"POLIS_API_POST_VOTES_WAIT": "on"}, None, "pca2", "POLIS_API_POST_VOTES_WAIT"),
-    ({"POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1"}, None, "pca2", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"),
-    ({"POLIS_API_POST_VOTES_WAIT": "1"}, "0", "pca2", "POLIS_API_POST_VOTES_WAIT"),
+    ({"POLIS_API_POST_VOTES_WAIT": "on"}, None, "postVotes", "POLIS_API_POST_VOTES_WAIT"),
+    ({"POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1"}, None, "postVotes", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"),
+    ({"POLIS_API_POST_VOTES_WAIT": "1"}, "0", "postVotes", "POLIS_API_POST_VOTES_WAIT"),
+    ({"POLIS_API_POST_VOTES_FIRST_CONTACT": "1"}, "0", "postVotes", "POLIS_API_POST_VOTES_FIRST_CONTACT"),
+    ({"POLIS_API_POST_VOTES_WAIT": "on"}, "1", "pca2", "POLIS_API_POST_VOTES_WAIT"),
     ({"POLIS_API_POST_VOTES_FIRST_CONTACT": "1"}, "1", "postVotes", "POLIS_API_POST_VOTES_FIRST_CONTACT"),
     ({"POLIS_API_POST_VOTES_FIRST_CONTACT": "1", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "0"}, "1", "postVotes",
      "POLIS_API_POST_VOTES_FIRST_CONTACT"),
@@ -3101,6 +3111,26 @@ def test_a_further_switch_the_writer_refuses_refuses_the_deploy(tmp_path, writer
     assert f"The vote writer's setting {name} is malformed or lacks what it requires" in proc.stderr
     _replaced_nothing(log)
     assert _check_calls(log) == []
+
+
+# With the vote writer off (unset, empty or 0) and postVotes not selected, a
+# leftover or malformed writer sub-switch never refuses the deploy (including a
+# Node-only box with POLIS_API_START=0 and empty RUST_API_ROUTES).
+@pytest.mark.parametrize("routes", ["", "pca2"])
+@pytest.mark.parametrize("switch", [None, "", "0"])
+@pytest.mark.parametrize("writer_env", [
+    {"POLIS_API_POST_VOTES_WAIT": "1"},
+    {"POLIS_API_POST_VOTES_WAIT": "on"},
+    {"POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1"},
+    {"POLIS_API_POST_VOTES_FIRST_CONTACT": "1"},
+])
+def test_dangling_writer_subswitches_proceed_when_writer_is_off(tmp_path, routes, switch, writer_env):
+    proc, log = _writer_deploy(tmp_path, routes=routes, switch=switch, writer_env=writer_env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _service_block(_override(tmp_path), "polis-api") == API_IMAGE_LINES
+    assert _check_calls(log) == []
+    assert "--profile rust-api down" in _compose(log)
+    assert "up -d server nginx-proxy client-participation-alpha --no-build --force-recreate" in _compose(log)
 
 
 @pytest.mark.parametrize("writer_env", [
@@ -3261,24 +3291,41 @@ def test_a_model_that_changes_after_the_plan_refuses_the_deploy(tmp_path):
     assert _check_calls(log) == []
 
 
-@pytest.mark.parametrize("routes", [
-    "postVotes\r", "postVotes,unknownRoute", "pca2,unknownRoute", "robots,about", "votesShadows", "xvotesShadow",
-    "votesshadow", "commentsShadows", "xcommentsShadow", "commentsshadow", "CommentsShadow", "commentShadow",
-    "votesreadshadow", "VotesReadShadow", "readShadow", "nextCommentShadows", "xnextCommentShadow", "commentReadShadow",
+@pytest.mark.parametrize("routes,nginx_env", [
+    ("postVotes\r", None),
+    ("postVotes,unknownRoute", None),
+    ("postVotes,votesShadows", None),
+    ("postVotes", {"RUST_API_UPSTREAM": "bad upstream"}),
+    ("postVotes", {"RUST_API_RESOLVER": "bad;resolver"}),
 ])
-def test_the_candidate_renderer_must_accept_every_route(tmp_path, routes):
-    writer = "postVotes" in routes
-    proc, log = _writer_deploy(tmp_path, routes=routes, switch="1" if writer else "0")
+def test_the_candidate_renderer_must_accept_every_route(tmp_path, routes, nginx_env):
+    proc, log = _writer_deploy(tmp_path, routes=routes, switch="1", nginx_env=nginx_env)
     _replaced_nothing(log)
     assert proc.returncode != 0
     assert "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" in proc.stderr
     assert "Selection rejected" not in proc.stderr and "unknownRoute" not in proc.stdout + proc.stderr
-    assert len(_check_calls(log)) == int(writer)
+    assert len(_check_calls(log)) == 1
 
 
-@pytest.mark.parametrize("routes", ["postVotes", "pca2"])
-def test_the_rendered_writer_location_must_match_the_plan(tmp_path, routes):
-    proc, log = _writer_deploy(tmp_path, routes=routes, switch="1" if routes == "postVotes" else "0",
+@pytest.mark.parametrize("routes,nginx_env", [
+    ("pca2,unknownRoute", None),
+    ("robots,about", None),
+    ("pca2", {"RUST_API_UPSTREAM": "bad upstream"}),
+    ("pca2", {"RUST_API_RESOLVER": "bad;resolver"}),
+])
+def test_writer_off_proceeds_on_unknown_route_or_bad_nginx_settings(tmp_path, routes, nginx_env):
+    # With the writer off, the hook does not refuse invalid routes, upstreams
+    # or resolvers: nginx falls back to Node at startup by its own invariant.
+    proc, log = _writer_deploy(tmp_path, routes=routes, switch="0", nginx_env=nginx_env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _service_block(_override(tmp_path), "polis-api") == API_IMAGE_LINES
+    assert _check_calls(log) == []
+    assert "--profile rust-api down" in _compose(log)
+    assert "up -d server nginx-proxy client-participation-alpha --no-build --force-recreate" in _compose(log)
+
+
+def test_the_rendered_writer_location_must_match_the_plan(tmp_path):
+    proc, log = _writer_deploy(tmp_path, routes="postVotes", switch="1",
                                fakes={"FAKE_ALTER_LOCATION": "1"})
     _replaced_nothing(log)
     assert proc.returncode != 0

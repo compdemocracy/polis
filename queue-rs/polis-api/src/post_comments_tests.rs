@@ -2920,3 +2920,95 @@ fn the_identity_switches_are_the_live_handlers_and_first_contact_needs_identity(
         (false, false)
     );
 }
+
+#[test]
+fn health_reports_first_contact_counters_only_with_switch_on() {
+    use polis_queue_adapter::jobs::transport::Connector;
+
+    let pg: postgres::Config = "postgresql://u@127.0.0.1:1/d".parse().unwrap();
+    let make_connector = || Connector::Plain(Box::new(pg.clone()));
+    let cfg = config::Config {
+        listen: String::new(),
+        math_env: "python".into(),
+        cache_size: 1,
+        pca_cache_size: 1,
+        pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+        dev_mode: false,
+        use_network_host: false,
+        production: true,
+        pool: db::Limits {
+            size: 8,
+            acquire_timeout: Duration::from_millis(2000),
+            statement_timeout: Duration::from_millis(3000),
+            max_lifetime: Duration::from_millis(300000),
+        },
+    };
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    let private = String::from_utf8(rsa.private_key_to_pem().unwrap()).unwrap();
+    let public = String::from_utf8(rsa.public_key_to_pem().unwrap()).unwrap();
+    let keys = polis_auth::keys::Keys::from_environment(|name| match name {
+        "JWT_PRIVATE_KEY" => Some(private.clone().into()),
+        "JWT_PUBLIC_KEY" => Some(public.clone().into()),
+        _ => None,
+    })
+    .unwrap();
+    let first_contact_keys = [
+        "firstContactAbandoned",
+        "firstContactCommitUnknown",
+        "firstContactCommitConfirmed",
+        "firstContactCommitUnresolved",
+    ];
+    let has_keys = |app: &App| {
+        let Js::Obj(body) = health(app) else {
+            unreachable!()
+        };
+        first_contact_keys.map(|key| body.get(key).is_some())
+    };
+
+    // Handler off: none of the four first-contact keys appear, and the object
+    // keeps the exact nine keys of the released edge health body.
+    let mut app = App::new(&cfg, db::Pool::new(make_connector(), cfg.pool.clone()));
+    assert_eq!(has_keys(&app), [false; 4]);
+    let off_json: serde_json::Value = serde_json::from_str(&js::stringify(&health(&app))).unwrap();
+    let mut off_keys: Vec<&str> = off_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    off_keys.sort_unstable();
+    assert_eq!(
+        off_keys,
+        vec![
+            "enabled",
+            "handBackReasons",
+            "handedBack",
+            "inFlight",
+            "mode",
+            "notificationDropped",
+            "notificationsInFlight",
+            "served",
+            "unknown",
+        ]
+    );
+
+    // Handler live without first contact: still none of the four keys appear.
+    let verifier = keys.verifier("fixture", "fixture").unwrap();
+    let mut writer = Writer::new(|_| Ok(make_connector()), verifier, vec![], false, false).unwrap();
+    app.post_comments = Some(writer);
+    assert_eq!(has_keys(&app), [false; 4]);
+
+    // Handler live with first contact on: all four counters appear.
+    let verifier = keys.verifier("fixture", "fixture").unwrap();
+    writer = Writer::new(|_| Ok(make_connector()), verifier, vec![], false, false).unwrap();
+    writer.identity = true;
+    writer.first_contact = Some(FirstContact {
+        pool: db::Pool::writer(make_connector(), post_votes::first_contact_limits()),
+        looks: db::Pool::new(make_connector(), post_votes::commit_look_limits()),
+        keys: Arc::new(keys),
+        issuer: "fixture".into(),
+        audience: "fixture".into(),
+    });
+    app.post_comments = Some(writer);
+    assert_eq!(has_keys(&app), [true; 4]);
+}

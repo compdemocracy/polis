@@ -146,16 +146,20 @@ disable_reader() {
 
 # The live vote writer's settings, read from a composed model the way the main
 # polis-api reads them at startup (queue-rs/polis-api/src/post_votes.rs,
-# configure): POLIS_API_POST_VOTES and its three further switches are each
-# unset, empty, 0 or 1 (the main role refuses observe and anything else); the
-# identity switch needs the writer, first contact needs identity, waiting needs
-# the writer; the writer needs the main role; and its conversation list is
-# unset or empty (no conversation), or codes of 1 to 100 ASCII letters and
-# digits separated by commas, each named once, compared exactly. The route
-# postVotes (RUST_API_ROUTES, split on commas and blanks as nginx splits it) is
-# selected exactly when the writer is on. jq prints one fixed word: on, off,
-# "refused" and a setting's name, or which of the route and the switch is
-# missing; never a value.
+# configure): POLIS_API_POST_VOTES is unset, empty, 0 or 1 (the main role
+# refuses observe and anything else). When the writer is off (unset, empty or
+# 0) and postVotes is not selected in RUST_API_ROUTES, its further switches
+# are ignored here so a leftover setting cannot refuse a writer-off deploy.
+# Whenever postVotes is selected or POLIS_API_POST_VOTES is 1, its three
+# further switches are each unset, empty, 0 or 1; the identity switch needs
+# the writer, first contact needs identity, waiting needs the writer; the
+# writer needs the main role; its conversation list is unset or empty (no
+# conversation), or codes of 1 to 100 ASCII letters and digits separated by
+# commas, each named once, compared exactly; and the route postVotes
+# (RUST_API_ROUTES, split on commas and blanks as nginx splits it) is selected
+# exactly when the writer is on. jq prints one fixed word: on, off, "refused"
+# and a setting's name, or which of the route and the switch is missing; never
+# a value.
 # shellcheck disable=SC2016
 VOTE_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" elif . == "1" then "on" else "malformed" end;
   def code: length >= 1 and length <= 100
@@ -170,6 +174,7 @@ VOTE_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" eli
   | ($e.POLIS_API_POST_VOTES_FIRST_CONTACT | switch) as $first
   | ($e.POLIS_API_POST_VOTES_WAIT | switch) as $wait
   | if $writer == "malformed" then "refused POLIS_API_POST_VOTES"
+    elif $writer == "off" and ($route | not) then "off"
     elif $identity == "malformed" then "refused POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"
     elif $first == "malformed" then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
     elif $wait == "malformed" then "refused POLIS_API_POST_VOTES_WAIT"
@@ -260,7 +265,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # switch that disagree, refuse the deploy here, before anything is pulled.
   # Only on builds the writer, and only then does the image override below
   # give polis-api the writer's own settings (VOTE_WRITER_ENVIRONMENT).
-  VOTE_WRITER_PLANNED=$(printf '%s\n' "$WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN") || VOTE_WRITER_PLANNED=unreadable
+  VOTE_WRITER_PLANNED=$(printf '%s\n' "$WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN" 2>/dev/null) || VOTE_WRITER_PLANNED=unreadable
   if vote_writer_refused "$VOTE_WRITER_PLANNED"; then
     exit 1
   fi
@@ -942,7 +947,7 @@ candidate_routes_match() {
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)
-  VOTE_WRITER_COMPOSED=$(printf '%s' "$FINAL_WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN") || VOTE_WRITER_COMPOSED=unreadable
+  VOTE_WRITER_COMPOSED=$(printf '%s' "$FINAL_WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN" 2>/dev/null) || VOTE_WRITER_COMPOSED=unreadable
   if vote_writer_refused "$VOTE_WRITER_COMPOSED"; then
     exit 1
   fi
@@ -950,12 +955,19 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     echo "The vote writer's composed settings are not the ones the env document gave; refusing service replacement" >&2
     exit 1
   fi
-  if [ "$VOTE_WRITER_COMPOSED" = on ] && ! vote_writer_check; then
-    exit 1
-  fi
-  if ! candidate_routes_match >/dev/null 2>&1; then
-    echo "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" >&2
-    exit 1
+  # Only when the vote writer is composed on (and postVotes is selected):
+  # run the candidate writer check and verify the candidate nginx renderer
+  # accepts the full route selection and emits the writer location. With the
+  # writer off, nginx keeps its documented fallback-to-Node behavior on
+  # startup for any invalid route, upstream or resolver.
+  if [ "$VOTE_WRITER_COMPOSED" = on ]; then
+    if ! vote_writer_check; then
+      exit 1
+    fi
+    if ! candidate_routes_match >/dev/null 2>&1; then
+      echo "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" >&2
+      exit 1
+    fi
   fi
   unset FINAL_WEB_MODEL
 fi

@@ -123,7 +123,7 @@ if [ "$POST_VOTES_SELECTED" = 1 ]; then
       elif $list == null then "refused POLIS_API_POST_VOTES_CONVERSATIONS"
       else {identityNoWrite: $identity, firstContact: $first, wait: $wait,
             conversations: (if $list == [] then {mode: "none", count: 0}
-              else {mode: "list", count: ($list | length)} end)} | tojson end')
+              else {mode: "list", count: ($list | length)} end)} | tojson end' 2>/dev/null) || POST_VOTES_EXPECTED=""
   case "$POST_VOTES_EXPECTED" in
     "{"*) ;;
     "refused POLIS_API_"*)
@@ -167,7 +167,7 @@ polis_api_list_as_asked() {
       "POLIS_API_POST_VOTES_CONVERSATIONS=" as $name
       | (.[0].services["polis-api"].environment.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked
       | ([(.[1] // [])[] | select(startswith($name)) | .[($name | length):]] | last | codes) as $running
-      | $asked != null and $running != null and $asked == $running' > /dev/null || return 1
+      | $asked != null and $running != null and $asked == $running' > /dev/null 2>&1 || return 1
   after=$(ready_container_ids polis-api) || return 1
   [ "$after" = "$id" ]
 }

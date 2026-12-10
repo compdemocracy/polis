@@ -53,7 +53,7 @@ case "$1" in
        case "${@: -1}" in delphi-derived-worker) echo "$DERIVED_IDS";; polis-api) echo rust;; polis-api-shadow) echo shadow;; polis-api-shadow-reads) echo reads;; *) echo owned;; esac ;; esac ;;
  exec) case "$*" in *polis-api:5100*) echo rust >> "$CALLS"; echo "$# ${@: -1}" >> "$CALLS.rust"; exit "$RUST_HTTP";;
        *polis-api-shadow-reads:5102*) echo reads >> "$CALLS"; echo "${@: -3}" >> "$CALLS.reads"; exit "$READS_HTTP";;
-       *polis-api-shadow:5101*) echo shadow >> "$CALLS"; echo "${@: -1}" >> "$CALLS.comments"; exit "$SHADOW_HTTP";;
+       *polis-api-shadow:5101*) echo shadow >> "$CALLS"; echo "${!#}" >> "$CALLS.comments"; exit "$SHADOW_HTTP";;
        *) echo http >> "$CALLS"; exit "$HTTP_STATUS";; esac ;;
  *) exit 90 ;; esac''',
         # The vote writer's list comparison (jq -se) is run by real jq, on what

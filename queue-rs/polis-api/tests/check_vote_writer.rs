@@ -200,6 +200,130 @@ fn off_service_keeps_connector_causes() {
 }
 
 #[test]
+fn off_service_health_bytes_match_edge() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    // Exact /health JSON bytes returned by released edge (7feb416d7) when both
+    // writers are off, no participant keys are configured, and the database is
+    // unreachable (HTTP 503). Any added, removed, or reordered field fails here.
+    let expected = format!(
+        concat!(
+            r#"{{"version":"{}","commit":"{}","pools":{{"common":{{"readOnly":true,"reachable":false,"limit":8,"available":8,"acquireTimeoutMs":2000,"statementTimeoutMs":3000,"maxLifetimeMs":300000}}}},"#,
+            r#""routing":{{"configuredRoutes":"","enabledSwitches":[]}},"#,
+            r#""pcaCache":{{"entries":0,"bytes":0,"maxEntries":300,"maxBytes":201326592,"evictionsEntries":0,"evictionsBytes":0,"oversized":0}},"#,
+            r#""identity":{{"tokens_minted_anonymous":0,"tokens_minted_xid":0,"tokens_minted_standard_user":0,"tokens_minted_treevite":0,"participants_created":0,"users_created_anonymous":0,"users_created_oidc":0,"xid_rows_upserted":0,"xid.refused.admin":0,"xid.refused.conversation_owner":0,"xid.refused.owner_flag":0,"xid.refused.site_moderator":0,"xid.refused.oidc_mapped":0,"xid.refused.check_failed":0,"refusal_polis_err_xid_required":0,"refusal_polis_err_xid_not_allowed":0,"refusal_polis_err_treevite_auth_required":0,"refusal_polis_err_domain":0,"refusal_too_many_requests":0,"refusal_invalid_user_data":0,"refusal_authentication_conflict":0,"refusal_user_creation_failed":0,"refusal_authentication_error":0,"refusal_no_authentication_token_found":0,"refusal_invalid_token_format":0,"refusal_invalid_authentication_token":0,"retries_23505":0,"lock_timeouts_55P03":0,"oidc_jwks_misses":0,"oidc_jwks_refresh_failures":0,"oidc_jwks_refresh_successes":0,"signing_failures":0,"handoff_credential_shape":0,"handoff_conversation_scope":0,"handoff_verifier_unavailable":0,"handoff_participant_verification":0,"handoff_participant_membership":0,"handoff_unsupported_kind":0,"handoff_oidc_verification":0,"handoff_oidc_profile":0,"handoff_oidc_mapping":0,"handoff_conversation_missing":0,"handoff_database":0}},"#,
+            r#""postVotes":{{"enabled":false,"mode":"off","served":0,"handedBack":0,"durableAcceptedWithDegradedFollowOn":0,"unknown":0,"writerAcquireAlarmHits":0,"inFlight":0,"notificationsInFlight":0,"notificationDropped":0}},"#,
+            r#""postComments":{{"enabled":false,"mode":"off","served":0,"handedBack":0,"unknown":0,"inFlight":0,"notificationsInFlight":0,"notificationDropped":0,"handBackReasons":{{}}}},"#,
+            r#""postTreeviteWaves":{{"enabled":false}},"#,
+            r#""treeviteWrite":{{"enabled":false,"dispatchLimit":8,"cryptoWorkers":4,"dispatchDeadlineMs":1000}},"#,
+            r#""treeviteRevocations":{{"loaded":false}},"#,
+            r#""treeviteCodeWrites":false,"participantKeysLoaded":false,"participantPublicKeyFingerprint":null,"#,
+            r#""conversationPageServed":0,"conversationPageFallback":0,"status":"degraded","#,
+            r#""participantServed":0,"participantFallback":0,"connectionServed":0,"connectionFallback":0,"#,
+            r#""reportExportServed":0,"reportExportFallback":0,"perfStatsServed":0,"perfStatsFallback":0,"#,
+            r#""robotsServed":0,"robotsFallback":0,"opsCatchallServed":0,"opsCatchallFallback":0,"#,
+            r#""opsPageServed":0,"opsPageFallback":0,"opsWhoamiServed":0,"opsWhoamiFallback":0,"#,
+            r#""delphiReportsServed":0,"delphiReportsFallback":0,"delphiVisualizationsServed":0,"delphiVisualizationsFallback":0,"#,
+            r#""topicStatsServed":0,"topicStatsFallback":0,"delphiLogsServed":0,"delphiLogsFallback":0,"#,
+            r#""delphiRunServed":0,"delphiRunFallback":0,"delphiResultServed":0,"delphiResultFallback":0,"#,
+            r#""delphiTopicMapServed":0,"delphiTopicMapFallback":0,"#,
+            r#""delphiTopicMap":{{"inFlight":0,"maxInFlight":0,"busy":0,"sent":0,"notModified":0,"heldBytes":0,"maxHeldBytes":0,"checked":0,"rewrites":0,"maxRewriting":0,"formsReused":0,"formsKept":0,"formBytesKept":0}},"#,
+            r#""delphiTopicReportServed":0,"delphiTopicReportFallback":0,"#,
+            r#""delphiTopicReport":{{"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,"madeOfOlder":0,"leftOut":0,"formsKept":0}},"#,
+            r#""delphiBlocs":{{"inFlight":0,"busy":0,"sent":0,"notModified":0,"made":0,"formsKept":0}},"#,
+            r#""collectiveStatementServed":0,"collectiveStatementFallback":0,"delphiReadServed":0,"delphiReadFallback":0,"#,
+            r#""databaseServed":0,"databaseFallback":0,"contextsServed":0,"contextsFallback":0,"#,
+            r#""domainWhitelistServed":0,"domainWhitelistFallback":0,"metadataQuestionsServed":0,"metadataQuestionsFallback":0,"#,
+            r#""metadataAnswersServed":0,"metadataAnswersFallback":0,"reportCommentsServed":0,"reportCommentsFallback":0,"#,
+            r#""moderationCommentsServed":0,"moderationCommentsFallback":0,"participantCommentsServed":0,"participantCommentsFallback":0,"#,
+            r#""participantsReadServed":0,"participantsReadFallback":0,"ptptoisServed":0,"ptptoisFallback":0,"#,
+            r#""myInvitesCsvServed":0,"myInvitesCsvFallback":0,"bidServed":0,"bidFallback":0,"#,
+            r#""locationsServed":0,"locationsFallback":0,"votesReadServed":0,"votesReadFallback":0,"#,
+            r#""votesFamousServed":0,"votesFamousFallback":0,"#,
+            r#""votesFamousHandbacks":{{"off":0,"request":0,"identity":0,"conversation":0,"math_unreadable":0,"math_incoherent":0,"math_shape":0,"ambiguous_rows":0,"oversize":0,"database":0,"deadline":0}},"#,
+            r#""metadataReadServed":0,"metadataReadFallback":0,"metadataQueryServed":0,"metadataQueryFallback":0,"#,
+            r#""metadataChoicesServed":0,"metadataChoicesFallback":0,"recentStartedServed":0,"recentStartedFallback":0,"#,
+            r#""recentActivityServed":0,"recentActivityFallback":0,"treeviteWavesServed":0,"treeviteWavesFallback":0,"#,
+            r#""treeviteInvitesServed":0,"treeviteInvitesFallback":0,"treeviteCsvServed":0,"treeviteCsvFallback":0,"#,
+            r#""conversationPreloadServed":0,"conversationPreloadFallback":0,"participationReadServed":0,"participationReadFallback":0,"#,
+            r#""allConversationsServed":0,"allConversationsFallback":0,"reportsReadServed":0,"reportsReadFallback":0,"#,
+            r#""bidToPidServed":0,"bidToPidFallback":0,"conversationStatsServed":0,"conversationStatsFallback":0,"#,
+            r#""statementImportanceServed":0,"statementImportanceFallback":0,"topicSelectionsServed":0,"topicSelectionsFallback":0,"#,
+            r#""treeviteMyInvitesServed":0,"treeviteMyInvitesFallback":0,"topicPrioritizeServed":0,"topicPrioritizeFallback":0,"#,
+            r#""legacyConversationsServed":0,"legacyConversationsFallback":0,"treeviteMeServed":0,"treeviteMeFallback":0,"#,
+            r#""xidReportServed":0,"xidReportFallback":0,"einvitesReadServed":0,"einvitesReadFallback":0,"#,
+            r#""integratePageServed":0,"integratePageFallback":0,"adminPageServed":0,"adminPageFallback":0,"#,
+            r#""mathEnv":"python","served":0,"failed":0,"nextCommentServed":0,"nextCommentFallback":0}}"#
+        ),
+        env!("POLIS_VERSION"),
+        env!("GIT_HASH"),
+    );
+
+    for off in [None, Some(""), Some("0")] {
+        let port = {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let listen = format!("127.0.0.1:{port}");
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_polis-api"));
+        command
+            .env_clear()
+            .env("POLIS_API_DATABASE_URL", url(1, "main"))
+            .env("POLIS_API_DB_TRANSPORT", "loopback")
+            .env("MATH_ENV", "python")
+            .env("POLIS_API_LISTEN", &listen)
+            .env("POLIS_API_POST_COMMENTS", "0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(value) = off {
+            command.env("POLIS_API_POST_VOTES", value);
+        }
+        let mut service = Reaped(command.spawn().unwrap());
+        let started = Instant::now();
+        let mut response = Vec::new();
+        while started.elapsed() < Duration::from_secs(10) {
+            if let Some(status) = service.0.try_wait().unwrap() {
+                panic!("polis-api exited early ({status})");
+            }
+            if let Ok(mut stream) = TcpStream::connect(&listen) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .write_all(
+                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                stream.read_to_end(&mut response).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(service);
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header boundary");
+        let head = std::str::from_utf8(&response[..split]).unwrap();
+        let body = &response[split + 4..];
+        assert!(head.starts_with("HTTP/1.1 503 "), "off={off:?} head={head}");
+        assert_eq!(
+            std::str::from_utf8(body).unwrap(),
+            expected,
+            "off={off:?} /health bytes drifted from released edge"
+        );
+    }
+}
+
+#[test]
 fn off_service_keeps_bad_setting_missing_key_and_unreachable_database_output() {
     let (_, public) = key_pair();
     let settings = with(
