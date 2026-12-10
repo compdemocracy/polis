@@ -58,6 +58,7 @@ if [ -n "${DEPLOY_HOOKS_COPY_ONLY:-}" ]; then
   exit 0
 fi
 python3 scripts/tests/test_topic_report_compose.py
+python3 scripts/tests/test_vote_writer_compose.py
 # The hook's jq programs are tested with the real jq; without it those tests
 # would skip and the suite would still read green.
 if ! "${compose[@]}" exec -T delphi sh -c 'command -v jq' > /dev/null; then
