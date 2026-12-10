@@ -73,6 +73,7 @@ check_project "$SHADOW_STACK_PROJECT"
   # interrupted earlier run may have left the second pass's shape installed.
   cargo run --locked -p polis-api --example older_database_shape -- remove
   cargo test --locked -p polis-api --features db-tests
+  node polis-api/conformance/unlisted-vote-exit.mjs
   # Compare timely replies with full selections from the same run. Execute
   # the optimized queue test in both local and hosted CI.
   cargo test --release --locked -p polis-api --features db-tests sustained_votes_keep_delivering -- --nocapture

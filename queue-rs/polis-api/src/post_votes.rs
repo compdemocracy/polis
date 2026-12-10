@@ -316,10 +316,10 @@ fn first_contact_switch() -> Result<bool> {
 }
 
 /// The live writer's conversation list (`Conversations`): the codes of the
-/// conversations whose votes it answers, separated by commas, each one a code
-/// the writer supports. Unset or empty, it answers none: every vote is handed
-/// back, marked, and Node answers it. No value answers every conversation.
-/// Any other value stops the process at startup with a message that names
+/// conversations where it may write votes, separated by commas. An empty or
+/// unset list permits no writes. Revoked sessions still receive a 401.
+/// Otherwise eligible unlisted votes receive a marked hand-back to Node.
+/// A malformed list stops the process at startup with a message that names
 /// this setting and never its value. Read only by the main
 /// role, and only when `POLIS_API_POST_VOTES=1`: with the writer off, or in
 /// observe mode, it is never read.
@@ -327,8 +327,9 @@ pub(crate) const CONVERSATIONS_SETTING: &str = "POLIS_API_POST_VOTES_CONVERSATIO
 
 /// The reason a vote for a conversation the writer does not answer is handed
 /// back: the one word the request's access line carries for it
-/// (`HANDBACK_REASON`), so that listed and unlisted votes can be counted.
+/// (`HANDBACK_REASON`), which identifies the unlisted classification.
 pub(crate) const UNLISTED: &str = "conversation_unlisted";
+const PRIORITIES_OVER_BUDGET: &str = "priorities_over_budget";
 
 /// The longest code a list may hold: the longest `request_reasoned` reads.
 const CONVERSATION_CODE_MAX: usize = 100;
@@ -1022,7 +1023,14 @@ fn admit(
             return Ok(Err(Turned::Back("xid_allowlist")));
         }
     }
-    let snapshot = cache.snapshot(c, zid, env)?;
+    // Carry a remembered budget refusal through the pool as an admission
+    // decision. The pool maps query and connection errors to unavailable.
+    let snapshot = match cache.snapshot(c, zid, env) {
+        Err(error) if error.is::<writer_priorities::CacheOverBudget>() => {
+            return Ok(Err(Turned::Back(PRIORITIES_OVER_BUDGET)));
+        }
+        result => result?,
+    };
     Ok(Ok((
         Admitted {
             zid,
@@ -1809,6 +1817,9 @@ async fn prepare(
                 Ok(Err(error)) if error.is::<writer_priorities::CacheBusy>() => {
                     return Err(Turned::Back("priorities_busy"));
                 }
+                Ok(Err(error)) if error.is::<writer_priorities::CacheOverBudget>() => {
+                    return Err(Turned::Back(PRIORITIES_OVER_BUDGET));
+                }
                 Ok(Err(_)) => return Err(Turned::Back("priorities_invalid")),
                 Err(_) => return Err(Turned::Back("admission_unavailable")),
             },
@@ -1941,7 +1952,6 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         Err(refused) => {
             if refused.reason == UNLISTED {
                 name_handback(UNLISTED);
-                UNLISTED_HANDED_BACK.fetch_add(1, Ordering::Relaxed);
             }
             return refused.out;
         }
@@ -3742,13 +3752,16 @@ static FIRST_CONTACT_ABORTED: AtomicU64 = AtomicU64::new(0);
 /// also counted in `firstContactExtendedInfoDropped`.
 static EXTENDED_INFO_NOT_SENT: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn observe(out: &Outgoing) {
+pub(crate) fn observe(out: &Outgoing, handback: Option<&str>) {
     let (counter, event) = if out.status == 502 {
         (&HANDED_BACK, "post_votes_handed_back")
     } else {
         (&SERVED, "post_votes_served")
     };
     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if out.status == 502 && handback == Some(UNLISTED) {
+        UNLISTED_HANDED_BACK.fetch_add(1, Ordering::Relaxed);
+    }
     if count.is_power_of_two() {
         eprintln!("{{\"event\":\"{event}\",\"count\":{count}}}");
     }

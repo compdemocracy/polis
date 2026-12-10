@@ -1293,6 +1293,11 @@ pub(crate) fn revoked_rewrite(app: &App, req: &Request, out: Outgoing) -> Outgoi
     out
 }
 
+#[cfg(all(test, feature = "db-tests"))]
+tokio::task_local! {
+    pub(crate) static AFTER_SERVE: Box<dyn Fn(u16, Option<&'static str>) + Send + Sync>;
+}
+
 pub async fn handle(app: Arc<App>, req: Request) -> Outgoing {
     let started = std::time::Instant::now();
     let observation = Arc::new(crate::db_connect::Observation::default());
@@ -1303,6 +1308,13 @@ pub async fn handle(app: Arc<App>, req: Request) -> Outgoing {
                 std::cell::Cell::new("none"),
                 crate::post_votes::HANDBACK_REASON.scope(std::cell::Cell::new(None), async {
                     let out = serve(&app, &req).await;
+                    #[cfg(all(test, feature = "db-tests"))]
+                    let _ = AFTER_SERVE.try_with(|hook| {
+                        hook(
+                            out.status,
+                            crate::post_votes::HANDBACK_REASON.with(std::cell::Cell::get),
+                        );
+                    });
                     let out = revoked_rewrite(&app, &req, out);
                     (
                         out,
@@ -1410,7 +1422,7 @@ pub async fn handle(app: Arc<App>, req: Request) -> Outgoing {
         if out.status == 502 {
             crate::post_votes::mark_handback(&mut out);
         }
-        crate::post_votes::observe(&out);
+        crate::post_votes::observe(&out, handback);
     }
     if req.path() == crate::post_comments::PATH && req.method == "POST" {
         if out.status == 502 {

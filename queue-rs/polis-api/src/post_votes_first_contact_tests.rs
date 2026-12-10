@@ -3587,6 +3587,15 @@ fn listed_route_vote(
     app: &Arc<App>,
     token: Option<&str>,
 ) -> (Outgoing, Value) {
+    let request = unlisted_request(token);
+    let (out, lines) = rt.block_on(crate::route::db_connect_tests::access_lines(
+        crate::route::handle(app.clone(), request),
+    ));
+    assert_eq!(lines.len(), 1, "one request, one access line: {lines:?}");
+    (out, serde_json::from_str(&lines[0]).unwrap())
+}
+
+fn unlisted_request(token: Option<&str>) -> Request {
     let mut request = req(&ballot("2plain").to_string());
     let bearer = token.map(|t| format!("Bearer {t}"));
     let mut headers = vec![
@@ -3598,11 +3607,7 @@ fn listed_route_vote(
         headers.push(("authorization", bearer));
     }
     request.headers = Headers::from_raw(headers);
-    let (out, lines) = rt.block_on(crate::route::db_connect_tests::access_lines(
-        crate::route::handle(app.clone(), request),
-    ));
-    assert_eq!(lines.len(), 1, "one request, one access line: {lines:?}");
-    (out, serde_json::from_str(&lines[0]).unwrap())
+    request
 }
 
 fn body_text(out: &Outgoing) -> String {
@@ -3683,7 +3688,20 @@ fn with_revocations_installed_unlisted_votes_are_handed_on_once_and_a_revoked_on
     // A revoked session: the shared route's 401, for a conversation the list
     // does not name, never handed on.
     let revoked = member_token(&stage, 4, 2);
-    let (out, line) = listed_route_vote(&rt, &app, Some(&revoked));
+    let (out, lines) = rt.block_on(crate::route::db_connect_tests::access_lines(
+        crate::route::AFTER_SERVE.scope(
+            Box::new(|status, reason| {
+                assert_eq!(
+                    (status, reason),
+                    (401, None),
+                    "the entry check precedes classification"
+                );
+            }),
+            crate::route::handle(app.clone(), unlisted_request(Some(&revoked))),
+        ),
+    ));
+    assert_eq!(lines.len(), 1);
+    let line: Value = serde_json::from_str(&lines[0]).unwrap();
     assert_eq!(out.status, 401);
     assert!(!marked_for_node(&out), "a revoked vote was handed on");
     assert_eq!(
@@ -3738,4 +3756,160 @@ fn a_refresh_between_entry_and_return_keeps_an_unlisted_votes_hand_on() {
     rt.block_on(refreshing).unwrap();
     assert!(refreshes.load(std::sync::atomic::Ordering::SeqCst) > 0);
     assert_eq!((rows(&stage), writer_pool_evidence(&app)), before);
+}
+
+/// Health counters are process-wide. Run this pair alone so exact deltas
+/// belong to the two final responses even in a parallel cargo test run.
+#[test]
+fn unlisted_exit_revocation_counts_final_handbacks() {
+    const CHILD: &str = "POLIS_TEST_UNLISTED_EXIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let rt = runtime();
+    let (stage, mut app, refresh) = revocations_installed("exit_revocation", &rt);
+    // The loopback conformance proxy serves HTTP, as on a network host.
+    Arc::get_mut(&mut app).unwrap().use_network_host = true;
+    let before = (rows(&stage), writer_pool_evidence(&app));
+    for (uid, pid, status) in [(4, 2, 401), (2, 0, 502)] {
+        let replacement = polis_auth::revocation::Snapshot::load(&mut stage.db.connect()).unwrap();
+        assert!(replacement.contains(1, 2));
+        refresh.snapshot.replace(Default::default());
+        let mut request = unlisted_request(Some(&member_token(&stage, uid, pid)));
+        // A JSON reserialization would lose these bytes on the hand-back.
+        request.body.extend_from_slice(b" \n");
+        let snapshot = refresh.snapshot.clone();
+        let replacement = Arc::new(Mutex::new(Some(replacement)));
+        let app_for_route = app.clone();
+        let handler = Arc::new(move |request| {
+            let (snapshot, replacement, app) =
+                (snapshot.clone(), replacement.clone(), app_for_route.clone());
+            async move {
+                let publish = move |status, reason| {
+                    assert_eq!((status, reason), (502, Some(UNLISTED)));
+                    assert!(!snapshot.contains("2plain", pid as i32));
+                    snapshot.replace(replacement.lock().unwrap().take().unwrap());
+                };
+                let (out, lines) = crate::route::db_connect_tests::access_lines(
+                    crate::route::AFTER_SERVE
+                        .scope(Box::new(publish), crate::route::handle(app, request)),
+                )
+                .await;
+                assert_eq!(out.status, status);
+                assert_eq!(lines.len(), 1);
+                let line: Value = serde_json::from_str(&lines[0]).unwrap();
+                assert_eq!(line["http"]["status_code"], status);
+                if status == 401 {
+                    assert!(
+                        !out.headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("X-Polis-Vote-Dispatch"))
+                    );
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&body_text(&out)).unwrap()["error"],
+                        "polis_err_treevite_session_revoked"
+                    );
+                } else {
+                    assert!(marked_for_node(&out));
+                    assert_eq!(line["handback"], UNLISTED);
+                }
+                out
+            }
+        });
+        let unlisted = UNLISTED_HANDED_BACK.load(Ordering::Relaxed);
+        let back = HANDED_BACK.load(Ordering::Relaxed);
+        rt.block_on(async {
+            if let Some(dir) = std::env::var_os("POLIS_TEST_UNLISTED_PROXY_DIR") {
+                proxy_vote(std::path::Path::new(&dir), handler, request, status).await;
+            } else {
+                handler(request).await;
+            }
+        });
+        assert!(
+            refresh.snapshot.contains("2plain", 2),
+            "exit hook must publish"
+        );
+        assert_eq!((rows(&stage), writer_pool_evidence(&app)), before);
+        let expected = u64::from(status == 502);
+        assert_eq!(HANDED_BACK.load(Ordering::Relaxed) - back, expected);
+        assert_eq!(
+            UNLISTED_HANDED_BACK.load(Ordering::Relaxed) - unlisted,
+            expected
+        );
+    }
+    // A 502 from the route prelude has no unlisted classification.
+    let unlisted = UNLISTED_HANDED_BACK.load(Ordering::Relaxed);
+    let mut malformed = unlisted_request(None);
+    malformed.body.clear();
+    assert_eq!(
+        rt.block_on(crate::route::handle(app, malformed)).status,
+        502
+    );
+    assert_eq!(UNLISTED_HANDED_BACK.load(Ordering::Relaxed), unlisted);
+}
+
+/// The conformance driver supplies a loopback bridge to nginx and a Node
+/// receiver. Exercise the same route and assertions with the original POST
+/// buffered by nginx. Its Node receiver echoes exactly the bytes it got.
+async fn proxy_vote<H, F>(dir: &std::path::Path, handler: Arc<H>, request: Request, status: u16)
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = Outgoing> + Send + 'static,
+{
+    let ports = (32000..32128)
+        .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect::<Vec<_>>();
+    let listener = tokio::net::TcpListener::bind(ports.as_slice())
+        .await
+        .unwrap();
+    std::fs::write(
+        dir.join("writer-port"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = crate::http::serve_until(listener, handler, crate::http::Listener::Main, async {
+        let _ = stopped.await;
+    });
+    let client = async {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(dir.join("proxy.sock"))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(format!("http://localhost{PATH}"))
+            .header("content-type", "application/json")
+            .header(
+                "authorization",
+                request.headers.get("authorization").unwrap(),
+            )
+            .body(request.body.clone())
+            .send()
+            .await
+            .unwrap();
+        if status == 502 {
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.bytes().await.unwrap().as_ref(), request.body);
+        } else {
+            assert_eq!(response.status(), 401);
+        }
+        stop.send(()).unwrap();
+    };
+    let (served, ()) = tokio::join!(server, client);
+    served.unwrap();
 }

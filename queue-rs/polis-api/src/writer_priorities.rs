@@ -38,6 +38,27 @@ impl std::fmt::Display for FirstReadDeferred {
 }
 impl std::error::Error for FirstReadDeferred {}
 
+#[derive(Debug)]
+pub(super) struct CacheOverBudget;
+impl std::fmt::Display for CacheOverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("priority map exceeds cache budget")
+    }
+}
+impl std::error::Error for CacheOverBudget {}
+
+#[derive(Clone, Copy)]
+enum FailureCause {
+    Read,
+    CacheOverBudget,
+}
+
+struct FailedRead {
+    tick: i64,
+    at: Instant,
+    cause: FailureCause,
+}
+
 /// Every resident generation is held by work in progress, so none can be
 /// evicted. Its own type lets observe mode report the reason; the message is
 /// the one this refusal has always carried.
@@ -161,8 +182,8 @@ pub(super) struct Cache {
     entries: Mutex<Entries>,
     max_bytes: usize,
     /// Per conversation and environment: the generation whose first read
-    /// last failed here, and when.
-    failed: Mutex<HashMap<(i32, String), (i64, Instant)>>,
+    /// last failed here, when, and its bounded cause.
+    failed: Mutex<HashMap<(i32, String), FailedRead>>,
     retry: Duration,
     /// First reads of `data` this cache has sent, for the tests that count
     /// them.
@@ -195,36 +216,43 @@ impl Cache {
         }
     }
 
-    /// Whether the first read of this generation failed here less than
+    /// Why the first read of this generation failed here less than
     /// `retry` ago. A failure of another generation, or an older one, is
     /// forgotten.
-    fn failed_recently(&self, zid: i32, env: &str, tick: i64) -> bool {
-        let Ok(mut failed) = self.failed.lock() else {
-            return false;
-        };
+    fn recent_failure(&self, zid: i32, env: &str, tick: i64) -> Option<FailureCause> {
+        let mut failed = self.failed.lock().ok()?;
         let key = (zid, env.to_owned());
         match failed.get(&key) {
-            Some((failed_tick, at)) if *failed_tick == tick && at.elapsed() < self.retry => true,
+            Some(failure) if failure.tick == tick && failure.at.elapsed() < self.retry => {
+                Some(failure.cause)
+            }
             Some(_) => {
                 failed.remove(&key);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
-    fn remember_failure(&self, zid: i32, env: &str, tick: i64) {
+    fn remember_failure(&self, zid: i32, env: &str, tick: i64, cause: FailureCause) {
         let Ok(mut failed) = self.failed.lock() else {
             return;
         };
         if failed.len() >= MAX_FAILED_READS {
             let retry = self.retry;
-            failed.retain(|_, (_, at)| at.elapsed() < retry);
+            failed.retain(|_, failure| failure.at.elapsed() < retry);
             if failed.len() >= MAX_FAILED_READS {
                 failed.clear();
             }
         }
-        failed.insert((zid, env.to_owned()), (tick, Instant::now()));
+        failed.insert(
+            (zid, env.to_owned()),
+            FailedRead {
+                tick,
+                at: Instant::now(),
+                cause,
+            },
+        );
     }
 }
 
@@ -276,8 +304,13 @@ impl Snapshot {
                 // newer generation. A busy cache (CacheBusy, below) is not.
                 if charge > max_bytes {
                     drop(entries);
-                    self.cache.remember_failure(key.0, &key.1, key.2);
-                    bail!("priority map exceeds cache budget");
+                    self.cache.remember_failure(
+                        key.0,
+                        &key.1,
+                        key.2,
+                        FailureCause::CacheOverBudget,
+                    );
+                    return Err(CacheOverBudget.into());
                 }
                 while entries.values.len() >= MAX_ENTRIES
                     || entries.bytes.saturating_add(charge) > max_bytes
@@ -358,8 +391,13 @@ impl Cache {
         // refused as over its byte budget (`Snapshot::validate`). Two votes can each start
         // the first read of a new generation (one per reads connection)
         // before either has failed; none follows them.
-        if self.failed_recently(zid, env, tick) {
-            return Err(FirstReadDeferred.into());
+        if let Some(cause) = self.recent_failure(zid, env, tick) {
+            return Err(match cause {
+                FailureCause::Read => FirstReadDeferred.into(),
+                FailureCause::CacheOverBudget => {
+                    anyhow::Error::new(CacheOverBudget).context(FirstReadDeferred)
+                }
+            });
         }
         #[cfg(test)]
         self.first_reads
@@ -373,7 +411,7 @@ impl Cache {
                 text,
             }),
             Err(error) => {
-                self.remember_failure(zid, env, tick);
+                self.remember_failure(zid, env, tick, FailureCause::Read);
                 Err(error)
             }
         }

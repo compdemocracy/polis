@@ -1972,8 +1972,8 @@ other conversation (another code of a listed conversation included) is handed
 back, marked `X-Polis-Vote-Dispatch: not-started`, right after its body is
 read: before the writer verifies its token or membership and before it takes
 any connection. nginx then gives it to Node, as every hand-back. Its access
-line carries `"handback":"conversation_unlisted"`, so listed and unlisted votes
-can be counted; it never carries the code. A value
+line records the unlisted classification as `"handback":"conversation_unlisted"`
+without the code. A value
 that is not one of these (a space, an empty item, a repeated code, a code over
 100 characters) stops the process at startup with a message that names the
 setting and not its value. The list is read only by the main role with
@@ -1982,7 +1982,7 @@ read. The cost of an unlisted vote is one more hop inside the box: nginx to
 polis-api, which parses the body and answers 502, then nginx to Node. Any
 harness or fixture that starts the live writer and expects votes to be written
 (a fault harness, a load run, a local stack) must set the list too, to the
-fixture's code (or codes): without it every vote is handed back.
+fixture's code (or codes). An empty list permits no Rust vote writes.
 
 Before the process serves anything, the live writer checks that it can write
 (`post_votes_write_check.rs`): each of its pools opens a connection on the
@@ -1999,8 +1999,10 @@ With the live writer, `/health`'s `postVotes` also carries `switches`
 (`identityNoWrite`, `firstContact`, `wait`, each true or false),
 `conversations` (`{"mode":"none","count":0}` or `{"mode":"list","count":N}`;
 never a code), `startupCheck` (`passed`) and
-`handedBackUnlisted`, the votes handed back because their conversation is not
-listed (they are counted in `handedBack` too). Off or in observe mode, none of
+`handedBackUnlisted`, the final Rust 502 responses for unlisted conversations
+(also counted in `handedBack`). A response rewritten to 401 contributes to
+neither counter. These counts do not measure receipt by Node or identify
+listed votes by subtraction. Off or in observe mode, none of
 these keys is there. With `postVotes` selected, the deploy check
 (`scripts/validate_service.sh`) reads the same switches and the list's mode and
 count from the composed settings of the main polis-api and refuses a box whose
