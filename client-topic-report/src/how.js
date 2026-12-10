@@ -49,7 +49,7 @@ export function howPage(report, links) {
   step(
     "Topic statistics",
     report.byImportance
-      ? "<b>Important:</b> the share of votes on a topic’s comments where the voter also said important. The topics are in that order."
+      ? "<b>Important:</b> the share of votes on a topic’s comments where the voter also said important."
       : `Nobody said a comment was important to them, so the topics are in the order of their ${report.groups.length ? "consensus, for or against" : "votes"}.`,
     report.groups.length && `<b>Group-informed consensus:</b> for each group, (agree + 1) ÷ (agree + disagree + 2), then the average over the groups. A pass does not count. A topic’s is the average of its comments’.`,
     report.groups.length && `<b>The inclusion threshold:</b> ${thresholdWords(report).replace(/^A/, "a")} ${num(report.comments.filter((c) => c.kind === "yes" || c.kind === "no").length)} of the ${plural(report.comments.length, "comment")} reach it.`,
