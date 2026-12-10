@@ -822,7 +822,10 @@ fn over_the_cache_budget(data_type: &str) {
         "{data_type}: the same over-budget generation was read again"
     );
     let deferred = again.err().expect("the same generation must be refused");
-    assert!(deferred.is::<FirstReadDeferred>(), "{data_type}: {deferred}");
+    assert!(
+        deferred.is::<FirstReadDeferred>(),
+        "{data_type}: {deferred}"
+    );
     // A newer generation that fits is read and admitted.
     c.execute(
         &format!("UPDATE math_main SET math_tick=1, data=$1::text::{data_type}"),
