@@ -21,7 +21,7 @@ def _validate_service_path():
 
 VALIDATE_SERVICE_PATH = _validate_service_path()
 
-def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0"):
+def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0", writer_settings='{"writer":"settings"}', writer_settings_status=0):
     bin_dir=tmp_path/'bin';bin_dir.mkdir()
     (tmp_path/'service_type.txt').write_text(role)
     (tmp_path/'VERSION').write_text('2.0.0\n')
@@ -50,19 +50,21 @@ case "$1" in
      fi
      [ "$MISSING" = 1 ] || case " $ABSENT " in *" ${@: -1} "*) ;; *)
        case "${@: -1}" in delphi-derived-worker) echo "$DERIVED_IDS";; polis-api) echo rust;; polis-api-shadow) echo shadow;; polis-api-shadow-reads) echo reads;; *) echo owned;; esac ;; esac ;;
- exec) case "$*" in *polis-api:5100*) echo rust >> "$CALLS"; exit "$RUST_HTTP";;
+ exec) case "$*" in *polis-api:5100*) echo rust >> "$CALLS"; echo "$# ${@: -1}" >> "$CALLS.rust"; exit "$RUST_HTTP";;
        *polis-api-shadow-reads:5102*) echo reads >> "$CALLS"; echo "${@: -3}" >> "$CALLS.reads"; exit "$READS_HTTP";;
        *polis-api-shadow:5101*) echo shadow >> "$CALLS"; echo "${@: -1}" >> "$CALLS.comments"; exit "$SHADOW_HTTP";;
        *) echo http >> "$CALLS"; exit "$HTTP_STATUS";; esac ;;
  *) exit 90 ;; esac''',
         'jq':'''cat >/dev/null
-case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";; *) echo "$ROUTES";; esac''',
+case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";;
+  *POLIS_API_POST_VOTES_CONVERSATIONS*) echo writer >> "$CALLS.jq"; [ "$WRITER_SETTINGS_STATUS" = 0 ] || exit "$WRITER_SETTINGS_STATUS"; echo "$WRITER_SETTINGS";;
+  *) echo "$ROUTES";; esac''',
         'docker':'''case "$*" in *POLIS_JOBS_DERIVED_REPORT_ONLY*) echo "$RUNNING_SCOPE";; *' rust') echo "$RUST_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
         'systemctl':'''n=0; [ ! -f "$COUNT" ] || n=$(cat "$COUNT"); n=$((n+1)); echo "$n" > "$COUNT"; [ "$n" -gt "$DRAIN" ]''',
     }
     for name,body in fakes.items():
         f=bin_dir/name;f.write_text('#!/bin/bash\n'+body+'\n');f.chmod(0o755)
-    env=dict(os.environ,REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
+    env=dict(os.environ,WRITER_SETTINGS=writer_settings,WRITER_SETTINGS_STATUS=str(writer_settings_status),REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
     return subprocess.run(['bash',str(script)],env=env,text=True,capture_output=True,timeout=30)
 
 def test_healthy_server_requires_three_http_successes(tmp_path):
@@ -238,6 +240,43 @@ def test_comment_shadow_with_a_live_comment_route_is_refused_before_polling(tmp_
     p = probe(tmp_path, routes=routes)
     assert p.returncode != 0
     assert 'commentsShadow and postComments' in p.stderr
+    assert not (tmp_path/'calls').exists()
+
+
+# With postVotes selected, the deploy check reads from Compose what the box's
+# settings ask of the vote writer (its switches, its conversation list's mode
+# and count) and hands it to polis-api's health check as a fourth argument, on
+# every poll. Not selected, it reads nothing more and the health check is
+# called with its three arguments, exactly as before.
+def rust_arguments(tmp_path):
+    path = tmp_path/'calls.rust'
+    return path.read_text().splitlines() if path.exists() else []
+
+
+@pytest.mark.parametrize("routes", ["postVotes", "pca2,postVotes", " pca2 postVotes ",
+                                    "postVotes,commentsShadow", "postVotes,postVotes"])
+def test_the_vote_writer_is_told_what_the_settings_ask(tmp_path, routes):
+    settings = '{"identityNoWrite":false,"firstContact":false,"wait":false,"conversations":{"mode":"list","count":2}}'
+    p = probe(tmp_path, routes=routes, writer_settings=settings)
+    assert p.returncode == 0, p.stderr
+    # exec -T server node -e SCRIPT ROUTES REVISION VERSION SETTINGS.
+    assert rust_arguments(tmp_path) == [f'10 {settings}'] * 3
+    assert (tmp_path/'calls.jq').read_text().splitlines() == ['writer']
+
+
+@pytest.mark.parametrize("routes", ["", "pca2", "votesShadow", "postComments", "postVotesX",
+                                    "xpostVotes", "PostVotes", "votesRead,comments"])
+def test_without_the_vote_writer_nothing_more_is_read_or_passed(tmp_path, routes):
+    p = probe(tmp_path, start='1', routes=routes, writer_settings_status=1)
+    assert p.returncode == 0, p.stderr
+    assert not (tmp_path/'calls.jq').exists()
+    # The health check's last argument is the version, as before.
+    assert rust_arguments(tmp_path) == ['9 2.0.0'] * 3
+
+
+def test_settings_that_cannot_be_read_fail_before_polling(tmp_path):
+    p = probe(tmp_path, routes='postVotes', writer_settings_status=1)
+    assert p.returncode != 0
     assert not (tmp_path/'calls').exists()
 
 
