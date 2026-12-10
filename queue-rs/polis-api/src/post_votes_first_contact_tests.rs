@@ -68,7 +68,9 @@ fn app_with_lane_lifetime(
         rt,
         first_contact,
         lane_lifetime,
-        crate::post_votes::Conversations::Every,
+        crate::post_votes::Conversations::of(&[
+            "2plain", "2closed", "2tree", "2other", "2alias", "2gone",
+        ]),
     )
 }
 
@@ -3554,7 +3556,6 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
     assert!(failures.is_empty(), "rows failed:\n{}", failures.join("\n"));
 }
 
-
 // The conversation list with the production revocation snapshot installed, as
 // `revocation::configure` installs it at startup: the list limits Rust vote
 // writes, and the shared route checks a session's revocation before writer
@@ -3672,7 +3673,11 @@ fn with_revocations_installed_unlisted_votes_are_handed_on_once_and_a_revoked_on
         let (out, line) = listed_route_vote(&rt, &app, token);
         assert_eq!(out.status, 502, "{case}");
         assert!(marked_for_node(&out), "{case}: handed on unmarked");
-        assert_eq!(line["handback"], crate::post_votes::UNLISTED, "{case}: {line}");
+        assert_eq!(
+            line["handback"],
+            crate::post_votes::UNLISTED,
+            "{case}: {line}"
+        );
         assert_eq!(line["http"]["status_code"], 502, "{case}");
     }
     // A revoked session: the shared route's 401, for a conversation the list
@@ -3722,7 +3727,10 @@ fn a_refresh_between_entry_and_return_keeps_an_unlisted_votes_hand_on() {
         for token in [Some(member.as_str()), None] {
             let (out, line) = listed_route_vote(&rt, &app, token);
             assert_eq!(out.status, 502, "round {round} {}", token.is_some());
-            assert!(marked_for_node(&out), "round {round}: the hand-on lost its mark");
+            assert!(
+                marked_for_node(&out),
+                "round {round}: the hand-on lost its mark"
+            );
             assert_eq!(line["handback"], crate::post_votes::UNLISTED, "{line}");
         }
     }

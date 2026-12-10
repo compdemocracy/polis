@@ -99,7 +99,13 @@ fn app_built(
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write,
-        conversations: crate::post_votes::Conversations::Every,
+        conversations: crate::post_votes::Conversations::of(&[
+            "2plain",
+            "2listed",
+            "2tree",
+            "2required",
+            "2nowhere",
+        ]),
         identity_reads: identity_no_write.then(|| db::Pool::new(connector(), identity_limits)),
         first_contact: None,
     });

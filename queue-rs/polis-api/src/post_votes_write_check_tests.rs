@@ -176,7 +176,7 @@ fn an_unreachable_database_stops_the_writer_naming_its_pools_and_no_value() {
             }
         })
     };
-    let first = writer(&connector, true, true, Conversations::Every);
+    let first = writer(&connector, true, true, listed(&["2fixture"]));
     let error = runtime().block_on(first.check_can_write()).unwrap_err();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     closer.join().unwrap();
@@ -260,7 +260,6 @@ fn health_says_what_the_live_writer_runs_and_nothing_more_when_it_is_off() {
                 listed(&["2demo1", "7samplecode", "abc"]),
                 serde_json::json!({"mode": "list", "count": 3}),
             ),
-            (Conversations::Every, serde_json::json!({"mode": "every"})),
         ] {
             let mut live = writer(&connector, identity, first, conversations);
             live.wait = wait;
@@ -377,7 +376,7 @@ mod database {
         let connector = || Connector::Plain(Box::new(db.config.clone()));
         let rt = runtime();
         for (identity, first) in [(false, false), (true, false), (true, true)] {
-            let live = writer(connector, identity, first, Conversations::Every);
+            let live = writer(connector, identity, first, Conversations::of(&["2fixture"]));
             rt.block_on(live.check_can_write()).unwrap();
         }
         assert!(write_check::PASSED.load(std::sync::atomic::Ordering::Relaxed));
@@ -445,7 +444,12 @@ mod database {
                 ))
                 .unwrap();
             let before = written(&db);
-            let live = writer(login.connector(&db), true, true, Conversations::Every);
+            let live = writer(
+                login.connector(&db),
+                true,
+                true,
+                Conversations::of(&["2fixture"]),
+            );
             let error = runtime().block_on(live.check_can_write()).unwrap_err();
             let message = format!("{error:#}");
             for named in [

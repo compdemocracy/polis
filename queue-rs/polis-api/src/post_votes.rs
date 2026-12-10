@@ -316,19 +316,14 @@ fn first_contact_switch() -> Result<bool> {
 }
 
 /// The live writer's conversation list (`Conversations`): the codes of the
-/// conversations whose votes it answers, separated by commas. Unset or empty,
-/// it answers none: every vote is handed back, marked, and Node answers it.
-/// `EVERY_CONVERSATION` alone answers every conversation; nothing else, and no
-/// omission, means that. Any other value stops the process at startup with a
-/// message that names this setting and never its value. Read only by the main
+/// conversations whose votes it answers, separated by commas, each one a code
+/// the writer supports. Unset or empty, it answers none: every vote is handed
+/// back, marked, and Node answers it. No value answers every conversation.
+/// Any other value stops the process at startup with a message that names
+/// this setting and never its value. Read only by the main
 /// role, and only when `POLIS_API_POST_VOTES=1`: with the writer off, or in
 /// observe mode, it is never read.
 pub(crate) const CONVERSATIONS_SETTING: &str = "POLIS_API_POST_VOTES_CONVERSATIONS";
-
-/// The one value of `CONVERSATIONS_SETTING` that answers every conversation.
-/// It holds a hyphen, so it can never be a conversation code (ASCII letters
-/// and digits, `request_reasoned`), and a list can never spell it.
-pub(crate) const EVERY_CONVERSATION: &str = "all-conversations";
 
 /// The reason a vote for a conversation the writer does not answer is handed
 /// back: the one word the request's access line carries for it
@@ -344,8 +339,6 @@ pub(crate) enum Conversations {
     /// These codes, exactly as the request names its conversation. Empty, it
     /// answers none. Another code of a listed conversation is not listed.
     Listed(std::collections::BTreeSet<String>),
-    /// `EVERY_CONVERSATION`: every conversation.
-    Every,
 }
 
 impl Conversations {
@@ -353,12 +346,11 @@ impl Conversations {
     pub(crate) fn parse(value: Option<&str>) -> Result<Self> {
         let malformed = || {
             anyhow::anyhow!(
-                "{CONVERSATIONS_SETTING} must be unset, empty, {EVERY_CONVERSATION}, or conversation codes (ASCII letters and digits, at most {CONVERSATION_CODE_MAX} each) separated by commas, each named once"
+                "{CONVERSATIONS_SETTING} must be unset, empty, or conversation codes (ASCII letters and digits, at most {CONVERSATION_CODE_MAX} each) separated by commas, each named once"
             )
         };
         let value = match value {
             None | Some("") => return Ok(Self::Listed(Default::default())),
-            Some(EVERY_CONVERSATION) => return Ok(Self::Every),
             Some(value) => value,
         };
         let mut codes = std::collections::BTreeSet::new();
@@ -387,23 +379,23 @@ impl Conversations {
     /// codes it names. Never a code.
     pub(crate) fn health(&self) -> Js {
         let mut body = js::Obj::new();
-        match self {
-            Self::Every => body.set("mode", Js::Str("every".into())),
-            Self::Listed(codes) => {
-                let mode = if codes.is_empty() { "none" } else { "list" };
-                body.set("mode", Js::Str(mode.into()));
-                body.set("count", Js::Num(codes.len() as f64));
-            }
-        }
+        let Self::Listed(codes) = self;
+        let mode = if codes.is_empty() { "none" } else { "list" };
+        body.set("mode", Js::Str(mode.into()));
+        body.set("count", Js::Num(codes.len() as f64));
         Js::Obj(body)
     }
 
     /// Whether the writer answers a vote for the conversation `code` names.
     pub(crate) fn answers(&self, code: &str) -> bool {
-        match self {
-            Self::Every => true,
-            Self::Listed(codes) => codes.contains(code),
-        }
+        let Self::Listed(codes) = self;
+        codes.contains(code)
+    }
+
+    /// A list of `codes`, for the tests that build a writer by hand.
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn of(codes: &[&str]) -> Self {
+        Self::Listed(codes.iter().map(|code| (*code).to_owned()).collect())
     }
 }
 

@@ -1,4 +1,5 @@
 """Actual validation shell control flow, deterministic command-level failure probes."""
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -272,6 +273,36 @@ def test_without_the_vote_writer_nothing_more_is_read_or_passed(tmp_path, routes
     assert not (tmp_path/'calls.jq').exists()
     # The health check's last argument is the version, as before.
     assert rust_arguments(tmp_path) == ['9 2.0.0'] * 3
+
+
+# The settings the deploy check passes, as its own jq program reads them from
+# the composed model, run by real jq. The list has no mode for every
+# conversation: the spelling an earlier draft reserved for it is read as a
+# list of one code, which the writer itself refuses at startup.
+def _writer_settings(environment):
+    source = VALIDATE_SERVICE_PATH.read_text()
+    program = source.split("POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -c '")[1]
+    program = program.split("')\nfi\n")[0]
+    model = {"services": {"polis-api": {"environment": environment}}}
+    done = subprocess.run(["jq", "-c", program], input=json.dumps(model),
+                          capture_output=True, text=True, check=True)
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("value, conversations", [
+    (None, {"mode": "none", "count": 0}),
+    ("", {"mode": "none", "count": 0}),
+    ("2demo1", {"mode": "list", "count": 1}),
+    ("2demo1,7samplecode", {"mode": "list", "count": 2}),
+    ("all-conversations", {"mode": "list", "count": 1}),
+])
+def test_the_settings_passed_name_no_mode_for_every_conversation(value, conversations):
+    environment = {"POLIS_API_POST_VOTES": "1"}
+    if value is not None:
+        environment["POLIS_API_POST_VOTES_CONVERSATIONS"] = value
+    assert _writer_settings(environment) == {
+        "identityNoWrite": False, "firstContact": False, "wait": False,
+        "conversations": conversations}
 
 
 def test_settings_that_cannot_be_read_fail_before_polling(tmp_path):

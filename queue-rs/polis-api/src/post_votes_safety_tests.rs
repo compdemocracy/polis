@@ -19,7 +19,12 @@ fn setup(db: &Database) -> (Arc<App>, Request) {
 }
 
 fn setup_with_statement_timeout(db: &Database, statement_timeout: Duration) -> (Arc<App>, Request) {
-    setup_full(db, statement_timeout, false, Conversations::Every)
+    setup_full(
+        db,
+        statement_timeout,
+        false,
+        Conversations::of(&["2fixture", "3fixture"]),
+    )
 }
 
 /// `setup` with the writer's conversation list as `configure` reads it from
@@ -31,7 +36,12 @@ fn setup_listing(db: &Database, conversations: Conversations) -> (Arc<App>, Requ
 /// `setup` with the wait switch: the admission pool waits as `configure`
 /// builds it with `POLIS_API_POST_VOTES_WAIT=1`.
 fn setup_waiting(db: &Database) -> (Arc<App>, Request) {
-    setup_full(db, Duration::from_secs(1), true, Conversations::Every)
+    setup_full(
+        db,
+        Duration::from_secs(1),
+        true,
+        Conversations::of(&["2fixture", "3fixture"]),
+    )
 }
 
 fn setup_full(
@@ -2468,14 +2478,6 @@ fn a_listed_conversation_vote_is_written_and_answered_as_before() {
     assert_written_as_before(
         "conversations_listed",
         Conversations::parse(Some("abc123,2fixture")).unwrap(),
-    );
-}
-
-#[test]
-fn every_conversation_vote_is_written_with_the_every_value() {
-    assert_written_as_before(
-        "conversations_every",
-        Conversations::parse(Some(EVERY_CONVERSATION)).unwrap(),
     );
 }
 

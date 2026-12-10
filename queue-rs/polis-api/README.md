@@ -1961,8 +1961,8 @@ every value but `1` meant off.
 live writer answers: conversation codes (ASCII letters and digits, as the
 request's `conversation_id` names them) separated by commas, for example
 `2demo1,7samplecode`. Unset or empty, the live writer answers no conversation.
-The value `all-conversations` alone answers every one; no omission or other
-spelling means that. The list limits which votes Rust writes, not which
+It takes individual codes only: no value answers every conversation, and a
+word that is not a supported code stops startup. The list limits which votes Rust writes, not which
 requests Rust answers: the route checks a
 session's revocation (the Treevite revocation snapshot) on every vote before
 writer admission, and again before it returns a 502, so once the route is on
@@ -1982,7 +1982,7 @@ read. The cost of an unlisted vote is one more hop inside the box: nginx to
 polis-api, which parses the body and answers 502, then nginx to Node. Any
 harness or fixture that starts the live writer and expects votes to be written
 (a fault harness, a load run, a local stack) must set the list too, to the
-fixture's code or to `all-conversations`: without it every vote is handed back.
+fixture's code (or codes): without it every vote is handed back.
 
 Before the process serves anything, the live writer checks that it can write
 (`post_votes_write_check.rs`): each of its pools opens a connection on the
@@ -1997,8 +1997,8 @@ right, never a value. With the writer off nothing is checked.
 
 With the live writer, `/health`'s `postVotes` also carries `switches`
 (`identityNoWrite`, `firstContact`, `wait`, each true or false),
-`conversations` (`{"mode":"none","count":0}`, `{"mode":"list","count":N}` or
-`{"mode":"every"}`; never a code), `startupCheck` (`passed`) and
+`conversations` (`{"mode":"none","count":0}` or `{"mode":"list","count":N}`;
+never a code), `startupCheck` (`passed`) and
 `handedBackUnlisted`, the votes handed back because their conversation is not
 listed (they are counted in `handedBack` too). Off or in observe mode, none of
 these keys is there. With `postVotes` selected, the deploy check

@@ -89,7 +89,7 @@ fi
 # With postVotes selected: what the box's settings ask of the vote writer, read
 # from Compose as POLIS_API_START is above. Its three further switches, each on
 # only at exactly 1, and its conversation list's mode and count: none (unset or
-# empty), every (all-conversations) or a list of N codes. Never a code: only
+# empty) or a list of N codes. Never a code: only
 # the mode and the count leave jq, and nothing here is logged. The writer's
 # /health must say the same, and that its startup check passed. Not selected,
 # nothing is read and nothing more is passed to the health check.
@@ -102,7 +102,6 @@ if [ "$POST_VOTES_SELECTED" = 1 ]; then
        firstContact: (($e.POLIS_API_POST_VOTES_FIRST_CONTACT // "") == "1"),
        wait: (($e.POLIS_API_POST_VOTES_WAIT // "") == "1"),
        conversations: (if $list == "" then {mode: "none", count: 0}
-         elif $list == "all-conversations" then {mode: "every"}
          else {mode: "list", count: ($list | split(",") | length)} end)}')
 fi
 ready_container_ids() {
@@ -227,8 +226,8 @@ polis_api_ready() {
           // The vote writer reports itself enabled, with its counters, exactly
           // when its route is selected. Selected, it must also report what the
           // settings of this box ask of it (the fourth argument, from Compose):
-          // its three further switches, the mode of its conversation list and, for
-          // a list, its count; and that its startup check passed.
+          // its three further switches, the mode of its conversation list (none
+          // or a list) and its count; and that its startup check passed.
           const writer = h.postVotes;
           const asked = selected.includes("postVotes") ? JSON.parse(process.argv[4]) : null;
           const writerAsAsked = w => w?.startupCheck === "passed" &&
@@ -236,9 +235,9 @@ polis_api_ready() {
               typeof asked[key] === "boolean" && w.switches?.[key] === asked[key]) &&
             typeof asked.conversations?.mode === "string" &&
             w.conversations?.mode === asked.conversations.mode &&
-            (asked.conversations.mode === "every" ||
-              (Number.isSafeInteger(asked.conversations.count) &&
-                w.conversations.count === asked.conversations.count));
+            ["none", "list"].includes(asked.conversations.mode) &&
+            Number.isSafeInteger(asked.conversations.count) &&
+            w.conversations.count === asked.conversations.count;
           const writerReady = selected.includes("postVotes") ?
             writer?.enabled === true && ["served", "handedBack",
               "durableAcceptedWithDegradedFollowOn", "unknown", "writerAcquireAlarmHits",

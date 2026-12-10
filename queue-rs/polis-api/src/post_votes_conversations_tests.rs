@@ -18,6 +18,11 @@ use std::{
 /// A value a malformed list carries in these tests: no message may repeat it.
 const PRIVATE: &str = "privatecode";
 
+/// The word an earlier draft of the list read as every conversation. It is a
+/// spelling Node can look up as a conversation code, so the list takes no such
+/// word: it stops startup like any value that is not a list of codes.
+const RESERVED: &str = "all-conversations";
+
 fn listed(codes: &[&str]) -> Conversations {
     Conversations::Listed(codes.iter().map(|code| (*code).to_owned()).collect())
 }
@@ -41,14 +46,7 @@ fn a_list_answers_exactly_its_codes() {
     assert!(conversations.answers("abc123"));
     // Another spelling, a longer or shorter code, or a code the list does
     // not name is not answered.
-    for code in [
-        "2FIXTURE",
-        "2fixture2",
-        "2fixtur",
-        "abc",
-        "",
-        EVERY_CONVERSATION,
-    ] {
+    for code in ["2FIXTURE", "2fixture2", "2fixtur", "abc", "", RESERVED] {
         assert!(!conversations.answers(code), "{code}");
     }
     let longest = "a".repeat(CONVERSATION_CODE_MAX);
@@ -60,15 +58,14 @@ fn a_list_answers_exactly_its_codes() {
 }
 
 #[test]
-fn only_the_every_value_answers_every_conversation() {
-    let every = Conversations::parse(Some(EVERY_CONVERSATION)).unwrap();
-    assert_eq!(every, Conversations::Every);
-    for code in ["2fixture", "a", "Z9"] {
-        assert!(every.answers(code), "{code}");
-    }
+fn no_value_answers_every_conversation() {
+    // The reserved spelling is refused at startup, naming the setting.
+    let error =
+        Conversations::parse(Some(RESERVED)).expect_err("the reserved spelling must stop startup");
+    assert!(format!("{error:#}").contains(CONVERSATIONS_SETTING));
     // Words that could be read as everybody are codes like any other, and
     // answer only a conversation of that code.
-    for word in ["all", "everybody", "ALL", "true", "1"] {
+    for word in ["all", "everybody", "ALL", "true", "1", "allconversations"] {
         let conversations = Conversations::parse(Some(word)).unwrap();
         assert_eq!(conversations, listed(&[word]), "{word}");
         assert!(!conversations.answers("2fixture"), "{word}");
@@ -92,10 +89,11 @@ fn a_malformed_list_is_refused_naming_the_setting_and_never_its_value() {
         format!("{PRIVATE}é"),
         format!("{PRIVATE},{PRIVATE}"),
         long.clone() + &long,
-        format!("{PRIVATE},{EVERY_CONVERSATION}"),
-        format!("{EVERY_CONVERSATION},{EVERY_CONVERSATION}"),
-        format!("{EVERY_CONVERSATION} "),
-        EVERY_CONVERSATION.to_uppercase(),
+        RESERVED.to_owned(),
+        format!("{PRIVATE},{RESERVED}"),
+        format!("{RESERVED},{RESERVED}"),
+        format!("{RESERVED} "),
+        RESERVED.to_uppercase(),
         "*".to_owned(),
     ];
     for value in malformed {
@@ -137,14 +135,13 @@ fn the_list_is_read_only_by_the_live_writer_and_a_malformed_one_stops_startup() 
                 assert!(message.contains(CONVERSATIONS_SETTING), "{message}");
                 assert!(!message.contains(PRIVATE), "the value leaked: {message}");
             }
-            "none" | "listed" | "every" => {
+            "none" | "listed" => {
                 let Configured::Live(writer) = main().unwrap() else {
                     panic!("the live writer must start");
                 };
                 let expected = match expect.as_str() {
                     "none" => listed(&[]),
-                    "listed" => listed(&["2fixture", "abc123"]),
-                    _ => Conversations::Every,
+                    _ => listed(&["2fixture", "abc123"]),
                 };
                 assert_eq!(writer.conversations, expected);
             }
@@ -173,7 +170,7 @@ fn the_list_is_read_only_by_the_live_writer_and_a_malformed_one_stops_startup() 
         (Some("1"), None, "none"),
         (Some("1"), Some("".into()), "none"),
         (Some("1"), Some("2fixture,abc123".into()), "listed"),
-        (Some("1"), Some(EVERY_CONVERSATION.into()), "every"),
+        (Some("1"), Some(RESERVED.into()), "refused"),
         (Some("1"), Some(malformed.clone().into()), "refused"),
         (Some("1"), Some(not_unicode), "refused"),
         // With the writer off, or in observe mode, the list is never read.
@@ -392,12 +389,8 @@ fn an_unlisted_vote_is_handed_back_before_its_token_or_any_connection() {
 }
 
 #[test]
-fn a_listed_or_every_conversation_vote_goes_on_to_admission() {
-    for conversations in [
-        listed(&["2fixture"]),
-        listed(&["abc", "2fixture"]),
-        Conversations::Every,
-    ] {
+fn a_listed_conversation_vote_goes_on_to_admission() {
+    for conversations in [listed(&["2fixture"]), listed(&["abc", "2fixture"])] {
         let listener = Listener::new();
         let (app, token) = app(&listener, conversations.clone());
         runtime().block_on(async {

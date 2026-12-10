@@ -398,7 +398,7 @@ class DeployHealthCheck(unittest.TestCase):
         from itertools import product
         post = ['POLIS_API_POST_VOTES']
         lists = (dict(mode='none', count=0), dict(mode='list', count=1),
-                 dict(mode='list', count=3), dict(mode='every'))
+                 dict(mode='list', count=3))
         for identity, first, wait in product((False, True), repeat=3):
             for conversations in lists:
                 asked = dict(identityNoWrite=identity, firstContact=first, wait=wait,
@@ -433,6 +433,13 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_vote_health('postVotes', post, False, writer=writer)
         # The settings argument itself: absent, not JSON, or not a settings
         # object, the check cannot compare, and refuses.
+        # No list asks for every conversation: a writer and settings that both
+        # say so are refused, as is a list asked with no count.
+        every = dict(self.ASKED, conversations=dict(mode='every'))
+        with self.subTest(asked='every'):
+            self.check_vote_health('postVotes', post, False,
+                                   writer=self.writer_health(True, every),
+                                   asked=json.dumps(every))
         for asked in (None, '', 'not json', '{}', '[]', 'null',
                       json.dumps(dict(self.ASKED, wait='false')),
                       json.dumps(dict(self.ASKED, conversations=dict(mode='list'))),
