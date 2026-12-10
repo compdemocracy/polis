@@ -207,7 +207,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # The live vote writer's switch, as the env document sets it for the main
   # polis-api. Only 1 builds the writer, and only then does the image override
   # below give polis-api the writer's own settings (VOTE_WRITER_ENVIRONMENT).
-  POST_VOTES_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_POST_VOTES // ""')
+  POST_VOTES_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_POST_VOTES == "1"')
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
     if [ "$REPORT_READ_SWITCH" != 1 ] || ! REPORT_OVERRIDE=$(report_environment polis-api); then
@@ -488,7 +488,7 @@ if [ -n "$ROLE_IMAGES" ]; then
       fi
       # The live vote writer's settings, for the main polis-api alone, only
       # when its switch is 1; in the same environment as the keys' path.
-      if [ "$image" = polis-api ] && [ "${POST_VOTES_SWITCH:-}" = 1 ]; then
+      if [ "$image" = polis-api ] && [ "${POST_VOTES_SWITCH:-}" = true ]; then
         [ -n "$JWKS_SWITCHES_ON" ] || printf '    environment:\n'
         printf '%b' "$VOTE_WRITER_ENVIRONMENT"
       fi
