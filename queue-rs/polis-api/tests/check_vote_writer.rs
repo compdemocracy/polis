@@ -8,6 +8,7 @@
 
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Values the settings carry that no line may ever print.
@@ -91,11 +92,15 @@ fn key_pair() -> (String, String) {
 
 /// A loopback port with nothing listening on it.
 fn closed_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Keep the address reserved without listening so both the service and
+    // the connection that supplies its expected error get the same refusal.
+    static SOCKET: OnceLock<tokio::net::TcpSocket> = OnceLock::new();
+    let socket = SOCKET.get_or_init(|| {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        socket
+    });
+    socket.local_addr().unwrap().port()
 }
 
 fn url(port: u16, database: &str) -> String {
