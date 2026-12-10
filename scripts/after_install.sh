@@ -144,6 +144,57 @@ disable_reader() {
   esac
 }
 
+# The live vote writer's settings, read from a composed model the way the main
+# polis-api reads them at startup (queue-rs/polis-api/src/post_votes.rs,
+# configure): POLIS_API_POST_VOTES and its three further switches are each
+# unset, empty, 0 or 1 (the main role refuses observe and anything else); the
+# identity switch needs the writer, first contact needs identity, waiting needs
+# the writer; the writer needs the main role; and its conversation list is
+# unset or empty (no conversation), or codes of 1 to 100 ASCII letters and
+# digits separated by commas, each named once, compared exactly. The route
+# postVotes (RUST_API_ROUTES, split on commas and blanks as nginx splits it) is
+# selected exactly when the writer is on. jq prints one fixed word: on, off,
+# "refused" and a setting's name, or which of the route and the switch is
+# missing; never a value.
+# shellcheck disable=SC2016
+VOTE_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" elif . == "1" then "on" else "malformed" end;
+  def code: length >= 1 and length <= 100
+    and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)));
+  def codes: if . == null or . == "" then []
+    else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c else null end end;
+  (.services["polis-api"].environment // {}) as $e
+  | ([(.services["nginx-proxy"].environment.RUST_API_ROUTES // "") | splits("[,[:space:]]+") | select(. == "postVotes")]
+     | length > 0) as $route
+  | ($e.POLIS_API_POST_VOTES | switch) as $writer
+  | ($e.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | switch) as $identity
+  | ($e.POLIS_API_POST_VOTES_FIRST_CONTACT | switch) as $first
+  | ($e.POLIS_API_POST_VOTES_WAIT | switch) as $wait
+  | if $writer == "malformed" then "refused POLIS_API_POST_VOTES"
+    elif $identity == "malformed" then "refused POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"
+    elif $first == "malformed" then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
+    elif $wait == "malformed" then "refused POLIS_API_POST_VOTES_WAIT"
+    elif $identity == "on" and $writer != "on" then "refused POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"
+    elif $first == "on" and $identity != "on" then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
+    elif $wait == "on" and $writer != "on" then "refused POLIS_API_POST_VOTES_WAIT"
+    elif $writer == "on" and (($e.POLIS_API_ROLE // "") | . != "" and . != "main") then "refused POLIS_API_ROLE"
+    elif $writer == "on" and ($e.POLIS_API_POST_VOTES_CONVERSATIONS | codes) == null
+      then "refused POLIS_API_POST_VOTES_CONVERSATIONS"
+    elif $route and $writer != "on" then "route without switch"
+    elif $writer == "on" and ($route | not) then "switch without route"
+    else $writer end'
+# Whether a plan VOTE_WRITER_PLAN printed refuses the deploy: if so, one fixed
+# line naming at most a setting, and 0; for on or off, 1.
+vote_writer_refused() {
+  case "$1" in
+    on|off) return 1 ;;
+    "refused POLIS_API_"*) echo "The vote writer's setting ${1#refused } is malformed or lacks what it requires; refusing service replacement" >&2 ;;
+    "route without switch") echo "postVotes is selected in RUST_API_ROUTES but POLIS_API_POST_VOTES is not 1; refusing service replacement" >&2 ;;
+    "switch without route") echo "POLIS_API_POST_VOTES is 1 but postVotes is not selected in RUST_API_ROUTES; refusing service replacement" >&2 ;;
+    *) echo "The vote writer's settings could not be read; refusing service replacement" >&2 ;;
+  esac
+  return 0
+}
+
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # Resolve the new revision's environment before pulling images. The previous
   # image override is not needed here. Never print config: it contains credentials.
@@ -204,10 +255,19 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   fi
   REPORT_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_TOPIC_REPORT_READS // ""')
   BLOCS_READ_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_DELPHI_BLOCS_READS // ""')
-  # The live vote writer's switch, as the env document sets it for the main
-  # polis-api. Only 1 builds the writer, and only then does the image override
-  # below give polis-api the writer's own settings (VOTE_WRITER_ENVIRONMENT).
-  POST_VOTES_SWITCH=$(printf '%s\n' "$WEB_MODEL" | jq -r '.services["polis-api"].environment.POLIS_API_POST_VOTES == "1"')
+  # The live vote writer, as the env document sets it for the main polis-api
+  # (VOTE_WRITER_PLAN). Settings it would refuse at startup, or a route and a
+  # switch that disagree, refuse the deploy here, before anything is pulled.
+  # Only on builds the writer, and only then does the image override below
+  # give polis-api the writer's own settings (VOTE_WRITER_ENVIRONMENT).
+  VOTE_WRITER_PLANNED=$(printf '%s\n' "$WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN") || VOTE_WRITER_PLANNED=unreadable
+  if vote_writer_refused "$VOTE_WRITER_PLANNED"; then
+    exit 1
+  fi
+  POST_VOTES_SWITCH=false
+  if [ "$VOTE_WRITER_PLANNED" = on ]; then
+    POST_VOTES_SWITCH=true
+  fi
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
     if [ "$REPORT_READ_SWITCH" != 1 ] || ! REPORT_OVERRIDE=$(report_environment polis-api); then
@@ -832,6 +892,61 @@ worker_daemon() {
   "${COMPOSE[@]}" down
   sudo systemctl restart --no-block polis-jobs.service
 }
+
+# The live vote writer, last, before any web service is stopped: the final
+# composed model (every file and override the main polis-api starts with)
+# must plan what the env document planned above, and a writer that is on is
+# run once, from the pulled image, as polis-api --check-vote-writer: the same
+# files, mounts, login and image as its start below, a mode that validates the
+# writer's settings and runs its startup write check on every pool startup
+# would check, binds no listener, starts no background work and writes
+# nothing. It answers one line, "vote writer check: ok" (exit 0) or "vote
+# writer check: refused: " and a pool, setting or right's name (exit 3); its
+# own deadline is 20 seconds, and this one bounds the whole run, image start
+# included. Anything else refuses the deploy with the running revision in
+# place, printing only fixed text and that name; the container's other output
+# is never printed. With the writer off nothing is run.
+VOTE_WRITER_CHECK_SECONDS=60
+vote_writer_check() {
+  local name="polis-vote-writer-check-$$" out status line detail
+  if [ -n "$REPORT_OVERRIDE" ]; then
+    out=$(printf '%s\n' "$REPORT_OVERRIDE" | timeout --kill-after=10 "$VOTE_WRITER_CHECK_SECONDS" "${COMPOSE[@]}" -f - run --rm --no-deps -T --name "$name" polis-api --check-vote-writer 2>&1) && status=0 || status=$?
+  else
+    out=$(timeout --kill-after=10 "$VOTE_WRITER_CHECK_SECONDS" "${COMPOSE[@]}" run --rm --no-deps -T --name "$name" polis-api --check-vote-writer 2>&1) && status=0 || status=$?
+  fi
+  line=$(printf '%s\n' "$out" | grep -E '^vote writer check: ' | tail -n 1) || line=""
+  unset out
+  case "$status" in
+    0)
+      if [ "$line" = "vote writer check: ok" ]; then
+        echo "vote writer check: ok"
+        return 0
+      fi
+      echo "The vote writer check did not answer ok; refusing service replacement" >&2 ;;
+    3)
+      detail=$(printf '%s\n' "$line" | sed -n 's/^vote writer check: refused: \([A-Za-z0-9_.(), -]\{1,120\}\)$/\1/p')
+      echo "The vote writer check refused${detail:+ ($detail)}; refusing service replacement" >&2 ;;
+    124|137)
+      sudo docker rm -f "$name" > /dev/null 2>&1 || true
+      echo "The vote writer check did not end within $VOTE_WRITER_CHECK_SECONDS seconds; refusing service replacement" >&2 ;;
+    *)
+      echo "The vote writer check could not run; refusing service replacement" >&2 ;;
+  esac
+  return 1
+}
+if [ "$SERVICE_FROM_FILE" == "server" ]; then
+  VOTE_WRITER_COMPOSED=$(report_compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_PLAN") || VOTE_WRITER_COMPOSED=unreadable
+  if vote_writer_refused "$VOTE_WRITER_COMPOSED"; then
+    exit 1
+  fi
+  if [ "$VOTE_WRITER_COMPOSED" != "$VOTE_WRITER_PLANNED" ]; then
+    echo "The vote writer's composed settings are not the ones the env document gave; refusing service replacement" >&2
+    exit 1
+  fi
+  if [ "$VOTE_WRITER_COMPOSED" = on ] && ! vote_writer_check; then
+    exit 1
+  fi
+fi
 
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   echo "Starting the pulled 'server', 'nginx-proxy', and 'client-participation-alpha' images"
