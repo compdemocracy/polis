@@ -1973,7 +1973,32 @@ that is not one of these (a space, an empty item, a repeated code, a code over
 setting and not its value. The list is read only by the main role with
 `POLIS_API_POST_VOTES=1`: with the writer off, or in observe mode, it is never
 read. The cost of an unlisted vote is one more hop inside the box: nginx to
-polis-api, which parses the body and answers 502, then nginx to Node.
+polis-api, which parses the body and answers 502, then nginx to Node. Any
+harness or fixture that starts the live writer and expects votes to be written
+(a fault harness, a load run, a local stack) must set the list too, to the
+fixture's code or to `all-conversations`: without it every vote is handed back.
+
+Before the process serves anything, the live writer checks that it can write
+(`post_votes_write_check.rs`): each of its pools opens a connection on the
+login in `POLIS_API_POST_VOTES_DATABASE_URL`, and that login is asked, through
+PostgreSQL's privilege functions, whether it holds what the statements on that
+pool need (the vote and its star on the append pool, the notification lane's
+updates, admission's and the next comment's reads, and with the identity and
+first-contact switches their reads and a first vote's person). It writes
+nothing and takes no lock a vote waits on. A pool that cannot connect, or a
+missing right, stops the process with a message that names the pool and the
+right, never a value. With the writer off nothing is checked.
+
+With the live writer, `/health`'s `postVotes` also carries `switches`
+(`identityNoWrite`, `firstContact`, `wait`, each true or false),
+`conversations` (`{"mode":"none","count":0}`, `{"mode":"list","count":N}` or
+`{"mode":"every"}`; never a code), `startupCheck` (`passed`) and
+`handedBackUnlisted`, the votes handed back because their conversation is not
+listed (they are counted in `handedBack` too). Off or in observe mode, none of
+these keys is there. With `postVotes` selected, the deploy check
+(`scripts/validate_service.sh`) reads the same switches and the list's mode and
+count from the composed settings of the main polis-api and refuses a box whose
+`/health` says anything else, or whose startup check has not passed.
 
 `POLIS_API_ROLE` selects the process: `main` (the default) or `shadow`. The main
 role refuses `observe`. The shadow role is its own process, run as its own
