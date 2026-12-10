@@ -38,6 +38,7 @@ mod setup;
 mod site_admin;
 mod sites;
 mod sizes;
+mod topic_report;
 mod update;
 mod voting;
 use clap::ArgMatches;
@@ -226,6 +227,7 @@ fn execute(root: &ArgMatches, config: &mut profiles::Config, site: &str) -> Resu
         "participant highlight list" => highlights::execute(m, config, site, timeout),
         "participant group-members" => membership::execute(m, config, site, timeout),
         "comment stats" => comment_stats::execute(m, config, site, timeout),
+        "topic report" => topic_report::execute(m, config, site, timeout),
         "math view" => math::execute(m, config, site, timeout),
         "metadata answer add" => pass11::execute(m, config, site, timeout),
         "metadata question delete" | "metadata answer delete" => {
@@ -905,6 +907,16 @@ fn main() -> ExitCode {
     {
         if let Ok(value) = &result {
             print!("{}", listing::terminal_text(&comment_stats::text(value)));
+            return ExitCode::SUCCESS;
+        }
+    }
+    if !json_mode
+        && root
+            .subcommand_matches("topic")
+            .is_some_and(|m| m.subcommand_name() == Some("report"))
+    {
+        if let Ok(value) = &result {
+            print!("{}", listing::terminal_text(&topic_report::text(value)));
             return ExitCode::SUCCESS;
         }
     }

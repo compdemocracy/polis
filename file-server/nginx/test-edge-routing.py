@@ -139,7 +139,8 @@ pages = ['/', '/4fixture', '/4fixture/suffix', '/m/4fixture/topics', '/polis_sit
 for family in ['report', 'narrativeReport', 'stats', 'commentsReport', 'topicReport', 'topicsVizReport', 'report_polis2_beta',
                'topicHierarchy', 'collectiveStatements', 'exportReport', 'topicMapNarrativeReport', 'topicStats']:
     pages += [f'/{family}/r4fixture', f'/{family}/4fixture/suffix']
-pages += ['/blocs_preview/r4fixture', '/blocs_preview/4fixture', '/report_polis2_beta/r4fixture/how', '/report_polis2_beta/r4fixture/statement/1_1']
+pages += ['/blocs_preview/r4fixture', '/blocs_preview/4fixture', '/report_polis2_beta/r4fixture/how', '/report_polis2_beta/r4fixture/statement/1_1',
+          '/collective_statements_polis2_beta/r4fixture', '/collective_statements_polis2_beta/4fixture']
 for path in pages:
     for method in ['GET', 'HEAD']:
         got = request(edge_port, method, path)
@@ -160,6 +161,7 @@ assert 'GET /static/topic-report/index.html ' in node_log, 'the topic report pag
 assert 'GET /static/blocs/index.html ' in node_log, 'blocs preview must reach its static file'
 assert 'GET /blocs_preview/' not in node_log, 'blocs preview must not reach the report shell'
 assert 'GET /report_polis2_beta/' not in node_log, 'Node has no page at /report_polis2_beta'
+assert 'GET /collective_statements_polis2_beta/' not in node_log, 'Node has no page at /collective_statements_polis2_beta'
 print(f'ok {len(pages)} page samples (GET/HEAD), both embed scripts and alpha assets', flush=True)
 
 output = os.environ.get('NGINX_RENDERED_DIR')

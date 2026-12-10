@@ -7,6 +7,7 @@
  * Votes are named counts everywhere: [agree, disagree, pass, voted].
  */
 import { readFreshness } from "./freshness.js";
+import { estimates } from "./tokens.js";
 import { days, modelName, smart } from "./words.js";
 
 /* A comment needs this many voters before its importance can place it. */
@@ -114,6 +115,8 @@ export function readDocument(doc) {
 
   // A comment can be taken out of a report after it was stored. A topic with none left is not shown.
   const shown = doc.topics.filter((t) => t.comments.length);
+  // The tokens of each text a topic shown can have generated, and of them all (tokens.js).
+  const generate = estimates(doc, shown);
   const topics = shown.map((t, i) => {
     const own = t.comments.map((id) => byId.get(id));
     const topic = {
@@ -133,6 +136,7 @@ export function readDocument(doc) {
       narrative: t.narrative,
       statement: t.statement,
       cites: t.statement ? citations(t.statement.sentences) : [],
+      gen: generate.byTopic.get(t.id),
       inside: null,
       holds: [],
     };
@@ -174,6 +178,7 @@ export function readDocument(doc) {
     topicById,
     statements: topics.filter((t) => t.statement),
     narratives: topics.filter((t) => t.narrative),
+    generate: generate.all,
     models: [...new Set(texts.map((t) => t.made.model))],
     axis: votesAxis(comments.length ? comments.map((c) => c.voters) : [1]),
     // "All groups", never a number of them, whatever the number. One group is not all groups.
@@ -201,8 +206,10 @@ export function finding(report, t) {
   if (!report.groups.length) return n === 1 ? "The one comment on this topic" : `The ${n} comments on this topic`;
   const had = t.included.length;
   const rejected = t.included.filter((c) => c.kind === "no");
-  if (n === 1) return `The one comment on this topic ${had ? "had" : "did not have"} high enough consensus to include` + (rejected.length ? `, because ${report.say.disagree}` : "");
-  let s = (had === 0 ? `None of the ${n}` : had === n ? `All ${n}` : `${had} of ${n}`) + " comments on this topic had high enough consensus to include";
+  // Consensus is among all groups; with one group the page says it as before.
+  const enough = report.groups.length >= 2 ? "enough consensus amongst all groups to include" : "high enough consensus to include";
+  if (n === 1) return `The one comment on this topic ${had ? "had" : "did not have"} ${enough}` + (rejected.length ? `, because ${report.say.disagree}` : "");
+  let s = (had === 0 ? `None of the ${n}` : had === n ? `All ${n}` : `${had} of ${n}`) + ` comments on this topic had ${enough}`;
   if (rejected.length) s += rejected.every((c) => c.sameSide || report.groups.length === 1) ? `, ${rejected.length} of them because ${report.say.disagree}` : `, ${rejected.length} of them on disagreeing`;
   // What the model was given is not known any more once a comment was taken out.
   if (t.statement && !report.heldBack && had > t.statement.offered.length) {

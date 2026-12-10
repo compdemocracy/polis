@@ -1,15 +1,15 @@
-/* The script of /report_polis2_beta/<report id> and the two addresses under it:
-   reads the report once, draws the page the address names, and answers what is
-   chosen on it. */
-import { locator, scatter, swarm } from "./charts.js";
-import { lane } from "./groups.js";
-import { evidence, picture, pictureButton } from "./marks.js";
+/* The script of /report_polis2_beta/<report id>, the two addresses under it and
+   /collective_statements_polis2_beta/<report id>: reads the report once, draws the
+   page the address names, and answers what is chosen on it. */
+import { scatter, swarm } from "./charts.js";
+import { callout, lane, ownMark } from "./groups.js";
+import { bars, evidence, picture, pictureButton, voteMark } from "./marks.js";
 import { howPage } from "./how.js";
-import { addresses, fromAddress, readPlaces, readReport, TEXT } from "./load.js";
-import { commentOrders, everyComment, overviewPage, topicBody, topicByTopic, topicOrders } from "./overview.js";
+import { addresses, fromAddress, readReport, TEXT } from "./load.js";
+import { commentOrders, CONTENTS_TOPICS_AT_A_TIME, everyComment, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
 import { citations, readDocument } from "./report.js";
 import { statementPage } from "./statement.js";
-import { num, plural } from "./words.js";
+import { statementsPage } from "./statements.js";
 
 const root = document.getElementById("report");
 const all = (selector, inside = document) => [...inside.querySelectorAll(selector)];
@@ -33,7 +33,7 @@ function drawSwarm(el) {
   if (!W || el.dataset.width === String(W)) return;
   el.dataset.width = W;
   const t = report.topicById.get(el.dataset.swarm);
-  el.innerHTML = swarm(report, t, W, { cites: t.statement ? citations(t.statement.sentences) : null, numbered: el.hasAttribute("data-numbered") });
+  el.innerHTML = swarm(report, t, W, { cites: t.statement ? citations(t.statement.sentences) : null, numbered: el.hasAttribute("data-numbered"), mini: el.hasAttribute("data-mini") });
 }
 const context = document.createElement("canvas").getContext("2d");
 function measure(words, size, weight) {
@@ -65,14 +65,19 @@ function watch(inside) {
 /* ---- one comment at a time, opened beside what was chosen ---- */
 function closeComment() {
   all(".ev[data-open]").forEach((x) => x.remove());
+  all("[data-picture][data-open]").forEach((s) => {
+    delete s.dataset.open;
+    s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing);
+  });
   all('[data-comment][aria-expanded="true"]').forEach((b) => b.setAttribute("aria-expanded", "false"));
   all(".pt2.on").forEach((d) => d.classList.remove("on"));
 }
-function box(id) {
+/* `withStatus` is false for a comment opened from a sentence in a group card of how the groups differ: there it has no status line. */
+function box(id, withStatus = true) {
   const el = document.createElement("div");
   el.className = "ev";
   el.dataset.open = id;
-  el.innerHTML = evidence(report, report.byId.get(id));
+  el.innerHTML = evidence(report, report.byId.get(id), withStatus);
   return el;
 }
 /* What was chosen stays where it is on the screen. */
@@ -87,11 +92,19 @@ function openFromButton(b) {
   keepStill(b, () => {
     closeComment();
     if (open) return;
-    const el = box(Number(b.dataset.comment));
-    const item = b.closest(".every li, .lr");
+    const id = Number(b.dataset.comment);
+    const pic = b.querySelector("[data-picture]");
+    b.setAttribute("aria-expanded", "true");
+    // A row of the comments most representative of the groups: its bars in place of its mini graphic.
+    if (pic) {
+      pic.dataset.open = id;
+      pic.innerHTML = bars(report, report.byId.get(id), "span");
+      return;
+    }
+    const el = box(id, !b.closest("#differ .gc"));
+    const item = b.closest(".every li");
     if (item) item.append(el);
     else b.closest("p").after(el);
-    b.setAttribute("aria-expanded", "true");
   });
 }
 function openFromDot(d) {
@@ -117,20 +130,6 @@ function openFromDot(d) {
 }
 
 /* ---- the rows of the table ---- */
-let onMap = null;
-function fillPlaces(inside) {
-  all("[data-places]", inside).forEach(async (el) => {
-    onMap = onMap || readPlaces(window.fetch.bind(window), address.reportId, report.run.job_id);
-    const on = await onMap;
-    const t = report.topicById.get(el.dataset.places);
-    const drawn = on ? locator(report, t, on) : "";
-    if (!drawn) return;
-    const among = report.comments.filter((c) => on.has(c.id)).length;
-    const own = t.comments.filter((c) => on.has(c.id)).length;
-    el.innerHTML = `${drawn}<figcaption>Its ${plural(own, "comment")}, among all ${num(among)} placed by their wording</figcaption>`;
-    el.hidden = false;
-  });
-}
 function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expanded") !== "true") {
   const body = row.querySelector(".sr-b");
   if (open && !body.firstChild) {
@@ -140,24 +139,56 @@ function openRow(row, open = row.querySelector(".sr-h").getAttribute("aria-expan
   row.querySelector(".sr-h").setAttribute("aria-expanded", open ? "true" : "false");
   row.classList.toggle("open", open);
   body.hidden = !open;
-  if (open) {
-    watch(body);
-    fillPlaces(body);
-  }
+  if (open) watch(body);
 }
-const orderInAddress = () => (new URLSearchParams(location.search).get("order") === "topic" && report.statements.length ? "topic" : "first");
 
+/* ---- the topics shown: the first in the order chosen, and more at each "Next" ---- */
+function show(row) {
+  row.hidden = false;
+  if (!row.querySelector(".sr-b").firstChild && row.querySelector(".sr-h").getAttribute("aria-expanded") === "true") openRow(row, true);
+}
+function moreLeft() {
+  const more = document.querySelector(".topics-next");
+  if (more) more.hidden = !document.querySelector(".trs > .sr[hidden]");
+}
+function next() {
+  all(".trs > .sr[hidden]").slice(0, TOPICS_AT_A_TIME).forEach(show);
+  moreLeft();
+}
+
+/* The topics listed under "Every topic" in the contents: the next ones, or all. */
+function listMore(b, n) {
+  const entry = b.closest("li");
+  all(".sub > li[hidden]", entry)
+    .slice(0, n)
+    .forEach((li) => (li.hidden = false));
+  b.closest(".toc-more").hidden = !entry.querySelector(".sub > li[hidden]");
+}
+
+/* What a # of the report named before its collective statements were inside their
+   topics: a statement, now its topic; the part of them, the first topic with one. */
+function moved(id) {
+  if (address.view !== "report" || document.getElementById(id)) return id;
+  const statement = /^s-([0-9]+_[0-9]+)$/.exec(id);
+  if (statement) return "t-" + statement[1];
+  const first = (id === "statements" || id === "reject") && firstOrdered(report).find((t) => t.statement);
+  return first ? "t-" + first.id : id;
+}
 /* Goes to what the address's # names: a topic, opened, or a section. */
 function goToHash(behavior) {
-  const id = location.hash.slice(1);
+  const id = moved(location.hash.slice(1));
   const el = /^[a-z]+(-[0-9]+_[0-9]+)?$/.test(id) ? document.getElementById(id) : null;
   if (!el || !root.contains(el)) return;
-  if (el.closest('[data-view="first"]')) showView("first");
   el.scrollIntoView({ behavior });
   if (!el.matches(".sr")) {
     el.setAttribute("tabindex", "-1"); // the keyboard goes on from here
     el.focus({ preventScroll: true });
     return;
+  }
+  if (el.hidden) {
+    // A topic beyond those shown (from the contents, the plot or a link in a topic): shown where it stands in the order.
+    el.hidden = false;
+    moreLeft();
   }
   openRow(el, true);
   el.scrollIntoView({ behavior });
@@ -177,11 +208,35 @@ function sort(b) {
     .forEach((t, i) => {
       const row = document.getElementById("t-" + t.id);
       list.append(row);
-      row.querySelector(".rk").textContent = i + 1;
       places.set(t.id, i + 1);
     });
+  all(".trs > .sr").forEach((row, i) => (i < TOPICS_AT_A_TIME ? show(row) : (row.hidden = true)));
+  moreLeft();
   press(all("[data-sort]"), b);
+  all("[data-sort-select]").forEach((s) => (s.value = b.dataset.sort));
   all("[data-scatter]").forEach((el) => drawScatter(el, true));
+}
+
+/* ---- the bar at the top of a phone ---- */
+function toTop() {
+  window.scrollTo({ top: 0 });
+  history.replaceState(null, "", location.pathname + location.search);
+  const h1 = document.querySelector("h1");
+  h1.setAttribute("tabindex", "-1");
+  h1.focus({ preventScroll: true });
+}
+/* The part being read: the last part, or opened topic, whose start is above the bar's lower edge. */
+function sectionNow() {
+  const bar = document.querySelector(".pbar");
+  const line = (bar ? bar.getBoundingClientRect().bottom : 0) + 1;
+  const parts = all("#top, #contents, #differ, #table, #made, .sr:not([hidden])");
+  return parts.filter((el) => el.getBoundingClientRect().top <= line).pop() || parts[0];
+}
+function sortFromBar(select) {
+  const b = document.querySelector(`[data-sort="${select.value}"]`);
+  if (!b) return;
+  sort(b);
+  document.getElementById("table").scrollIntoView();
 }
 
 /* ---- every comment of a topic, when it is opened ---- */
@@ -196,17 +251,10 @@ function fillComments(details, order) {
 function redraw(inside = document) {
   if (drawing === "rows" && inside !== document) return;
   all(".ev-b", inside).forEach((b) => (b.innerHTML = picture(report, report.byId.get(Number(b.dataset.comment)), drawing)));
-}
-function showView(view) {
-  const second = document.querySelector('[data-view="topic"]');
-  if (!second) return;
-  if (view === "topic" && !second.firstChild) {
-    second.innerHTML = topicByTopic(report);
-    redraw(second);
-  }
-  all("[data-view]").forEach((v) => (v.hidden = v.dataset.view !== view));
-  if (view === "topic") watch(second);
-  press(all("[data-order]"), document.querySelector(`[data-order="${view}"]`)); // none when there is no statement
+  all("[data-picture]:not([data-open])", inside).forEach((s) => (s.innerHTML = picture(report, report.byId.get(Number(s.dataset.picture)), drawing)));
+  all("[data-key]", inside).forEach((k) => (k.innerHTML = callout(report, report.byId.get(Number(k.dataset.key)), drawing)));
+  all("[data-own]", inside).forEach((s) => (s.innerHTML = ownMark(report, Number(s.dataset.own), drawing)));
+  all("[data-vote]", inside).forEach((m) => (m.outerHTML = voteMark(report, m.dataset.vote, drawing)));
 }
 
 /* Share: the address of the statement's own page, through the phone's own share or onto the clipboard. */
@@ -241,18 +289,11 @@ const ACTIONS = [
   ["[data-go]", (el) => go("t-" + el.dataset.go)],
   [".sr-h", (el) => openRow(el.closest(".sr"))],
   ["[data-sort]", sort],
+  ["[data-more]", next],
+  ["[data-toc-more]", (el) => listMore(el, CONTENTS_TOPICS_AT_A_TIME)],
+  ["[data-toc-all]", (el) => listMore(el, Infinity)],
+  ["[data-to]", (el) => (el.dataset.to === "top" ? toTop() : sectionNow().scrollIntoView())],
   ["[data-comments]", (el) => fillComments(el.closest(".every"), el.dataset.comments)],
-  [
-    "[data-order]",
-    (el) => {
-      showView(el.dataset.order);
-      const url = new URL(location.href);
-      url.hash = "";
-      if (el.dataset.order === "topic") url.searchParams.set("order", "topic");
-      else url.searchParams.delete("order");
-      history.replaceState(null, "", url);
-    },
-  ],
   [
     "[data-colours]",
     (el) => {
@@ -286,9 +327,9 @@ function listen() {
       }
     }
   });
-  window.addEventListener("popstate", () => {
-    showView(orderInAddress());
-    goToHash("instant");
+  window.addEventListener("popstate", () => goToHash("instant"));
+  document.addEventListener("change", (event) => {
+    if (event.target.matches("[data-sort-select]")) sortFromBar(event.target);
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeComment();
@@ -302,37 +343,35 @@ function listen() {
     true,
   );
   const top = document.querySelector(".totop");
-  const showTop = () => (top.hidden = window.scrollY < window.innerHeight);
+  const bar = document.querySelector(".pbar");
+  const toc = document.getElementById("contents");
+  const showTop = () => {
+    top.hidden = window.scrollY < window.innerHeight;
+    if (bar && toc) bar.hidden = toc.getBoundingClientRect().bottom > 0;
+  };
   window.addEventListener("scroll", showTop, { passive: true });
   top.addEventListener("click", (event) => {
     event.preventDefault();
-    window.scrollTo({ top: 0 });
-    history.replaceState(null, "", location.pathname + location.search);
-    const h1 = document.querySelector("h1");
-    h1.setAttribute("tabindex", "-1");
-    h1.focus({ preventScroll: true });
+    toTop();
   });
 }
 
 function draw() {
   const t = address.topic && report.topicById.get(address.topic);
-  if (address.view === "statement" && !(t && t.statement)) {
+  if ((address.view === "statement" && !(t && t.statement)) || (address.view === "statements" && !report.statements.length)) {
     message(TEXT.noStatement);
     const p = document.createElement("p");
     p.innerHTML = `<a href="${links.report}">The report</a>`;
     root.querySelector("main").append(p);
     return;
   }
-  document.title = { report: report.title, how: `How was this generated? ${report.title}`, statement: t && `${t.name}: collective statement` }[address.view];
-  report.topics.forEach((topic) => places.set(topic.id, topic.place));
-  const html = { report: () => overviewPage(report, links), how: () => howPage(report, links), statement: () => statementPage(report, links, t) }[address.view]();
+  document.title = { report: report.title, how: `How was this generated? ${report.title}`, statement: t && `${t.name}: collective statement`, statements: `Collective statements: ${report.title}` }[address.view];
+  firstOrdered(report).forEach((topic, i) => places.set(topic.id, i + 1));
+  const html = { report: () => overviewPage(report, links), how: () => howPage(report, links), statement: () => statementPage(report, links, t), statements: () => statementsPage(report, links) }[address.view]();
   root.innerHTML = html + '<a class="totop" href="#top" hidden>↑ Back to top</a>';
   listen();
   watch(root);
-  if (address.view === "report") {
-    showView(orderInAddress());
-    goToHash("instant");
-  }
+  if (address.view === "report" || address.view === "statements") goToHash("instant");
   root.dataset.state = "report";
 }
 

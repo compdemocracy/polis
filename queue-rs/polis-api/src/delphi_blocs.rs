@@ -3,6 +3,7 @@ use crate::{
     http::{Outgoing, Request},
     route::{self, App, Res},
 };
+use polis_topic_map::blocs_storage::capture::{BlocsCapture as Capture, Invalid as CaptureInvalid};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -82,9 +83,10 @@ pub fn env_from_setting(value: Option<&str>) -> anyhow::Result<String> {
 pub(crate) struct Stored {
     /// Numbers documents, newest first, without texts.
     pub(crate) documents: Vec<Vec<u8>>,
-    /// Captured atom envelopes, keyed by the numbers digest of the job that
-    /// published each document. The store must verify that job/atom binding.
-    /// Older stored reports may have no atom or no freshness in their atom.
+    /// The stored capture facts (`capture` rows), keyed by the numbers digest
+    /// of the job that published each document. The store verifies that they
+    /// bind to the document and the job. Results stored before the job wrote
+    /// the row have none, and a row may carry no freshness.
     pub(crate) captures: BTreeMap<String, Vec<u8>>,
 }
 impl Stored {
@@ -198,23 +200,10 @@ fn activity(c: &mut postgres::Client, zid: i32, deadline: Instant) -> anyhow::Re
     result
 }
 
-// Decode only capture metadata; the immutable numbers schema stays unchanged.
-#[derive(serde::Deserialize)]
-struct Capture {
-    schema: String,
-    #[serde(flatten)]
-    inputs: CaptureInputs,
-}
-#[derive(serde::Deserialize)]
-struct CaptureInputs {
-    read_at_ms: u64,
-    freshness: Option<CaptureCounts>,
-}
-#[derive(serde::Deserialize)]
-struct CaptureCounts {
-    vote_count: u64,
-    comment_count: u64,
-    newest_vote_created_ms: Option<u64>,
+// The capture facts the job stored beside its document, through the contract
+// the job wrote them with. The immutable numbers schema stays unchanged.
+pub(crate) fn decode_capture(bytes: &[u8]) -> Result<Capture, CaptureInvalid> {
+    Capture::decode(std::str::from_utf8(bytes).map_err(|_| CaptureInvalid::Json)?)
 }
 
 fn freshness(
@@ -227,13 +216,11 @@ fn freshness(
         .captures
         .get(&digest)
         .map(|wire| {
-            let capture: Capture = serde_json::from_slice(wire).map_err(|_| Refused::Unreadable)?;
-            if capture.schema != "polis-blocs.metadata/1"
-                || capture.inputs.read_at_ms != report.source.capture_ms
-            {
+            let capture = decode_capture(wire).map_err(|_| Refused::Unreadable)?;
+            if capture.read_at_ms != report.source.capture_ms {
                 return Err(Refused::Unreadable);
             }
-            Ok(capture.inputs.freshness)
+            Ok(capture.freshness)
         })
         .transpose()?
         .flatten();
@@ -250,9 +237,8 @@ fn freshness(
     let Some(baseline) = baseline else {
         return unknown(contract::UnknownReason::CaptureBoundaryUnavailable);
     };
-    // Creation time is provenance, not an event boundary: equal timestamps
-    // and transactions committed after capture still count by raw row delta.
-    let _ = baseline.newest_vote_created_ms;
+    // Equal timestamps and transactions committed after capture still count
+    // by raw row delta: the stored facts carry totals, never a vote's time.
     let Some(current) = current else {
         return unknown(contract::UnknownReason::ObservationUnavailable);
     };
@@ -340,8 +326,7 @@ fn read(
     }
     let needs_activity = stored.captures.iter().any(|(digest, wire)| {
         version.as_ref().is_none_or(|v| v == digest)
-            && serde_json::from_slice::<Capture>(wire)
-                .is_ok_and(|capture| capture.inputs.freshness.is_some())
+            && decode_capture(wire).is_ok_and(|capture| capture.freshness.is_some())
     });
     let activity = if needs_activity {
         // Leave room to assemble the already-read report after an optional
@@ -442,11 +427,16 @@ fn make(read: &Read, stored: [u8; 32]) -> Form {
         .iter()
         .map(|bytes| {
             let mut doc = document::decode(bytes)?;
-            if let Some(metadata) = read.stored.captures.get(&doc.digest) {
-                let meta: serde_json::Value =
-                    serde_json::from_slice(metadata).map_err(|_| Refused::Unreadable)?;
-                doc.source_created_at = meta["source_created_at"].as_str().map(str::to_owned);
-            }
+            // The source run's creation time is only ever the capture row's:
+            // a result without the row has none, whatever its document says.
+            doc.source_created_at = match read.stored.captures.get(&doc.digest) {
+                Some(metadata) => {
+                    decode_capture(metadata)
+                        .map_err(|_| Refused::Unreadable)?
+                        .source_created_at
+                }
+                None => None,
+            };
             Ok(doc)
         })
         .collect();

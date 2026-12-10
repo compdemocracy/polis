@@ -21,7 +21,7 @@ def _validate_service_path():
 
 VALIDATE_SERVICE_PATH = _validate_service_path()
 
-def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned"):
+def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0"):
     bin_dir=tmp_path/'bin';bin_dir.mkdir()
     (tmp_path/'service_type.txt').write_text(role)
     (tmp_path/'VERSION').write_text('2.0.0\n')
@@ -56,13 +56,13 @@ case "$1" in
        *) echo http >> "$CALLS"; exit "$HTTP_STATUS";; esac ;;
  *) exit 90 ;; esac''',
         'jq':'''cat >/dev/null
-case "$*" in *POLIS_API_START*) echo "$START";; *) echo "$ROUTES";; esac''',
-        'docker':'''case "$*" in *' rust') echo "$RUST_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
+case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";; *) echo "$ROUTES";; esac''',
+        'docker':'''case "$*" in *POLIS_JOBS_DERIVED_REPORT_ONLY*) echo "$RUNNING_SCOPE";; *' rust') echo "$RUST_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
         'systemctl':'''n=0; [ ! -f "$COUNT" ] || n=$(cat "$COUNT"); n=$((n+1)); echo "$n" > "$COUNT"; [ "$n" -gt "$DRAIN" ]''',
     }
     for name,body in fakes.items():
         f=bin_dir/name;f.write_text('#!/bin/bash\n'+body+'\n');f.chmod(0o755)
-    env=dict(os.environ,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
+    env=dict(os.environ,REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
     return subprocess.run(['bash',str(script)],env=env,text=True,capture_output=True,timeout=30)
 
 def test_healthy_server_requires_three_http_successes(tmp_path):
@@ -403,3 +403,11 @@ def test_selected_report_jobs_have_only_one_local_consumer(tmp_path, ids, accept
     proc = probe(tmp_path, role="delphi", derived_ids=ids)
     assert (proc.returncode == 0) == accepted
     assert ("Multiple delphi-derived-worker" in proc.stderr) != accepted
+
+@pytest.mark.parametrize("requested,actual,valid", [("1", "1", True), ("1", "0", False), ("0", "1", False), ("1", "", False)])
+def test_running_worker_has_the_requested_report_scope(tmp_path, requested, actual, valid):
+    (tmp_path / ".env").write_text(f"POLIS_JOBS_DERIVED_WORKER=1\nPOLIS_JOBS_DERIVED_REPORT_ONLY={requested}\n")
+    proc = probe(tmp_path, role="delphi", running_scope=actual, requested_scope=requested)
+    assert (proc.returncode == 0) == valid
+    if not valid:
+        assert "POLIS_JOBS_DERIVED_REPORT_ONLY" in proc.stderr

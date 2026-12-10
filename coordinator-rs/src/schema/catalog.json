@@ -13975,6 +13975,14 @@
     {
       "path": "server/postgres/migrations/000058_store_blocs_inputs.sql",
       "sha256": "05cd4e263f504a5ba712a97323778250d0000ea5a77980b8d8ee19050cc53c2e"
+    },
+    {
+      "path": "server/postgres/migrations/000059_derived_queue_by_operation.sql",
+      "sha256": "1e1b48aae4666ee0a689601b3141b4e68986e6d28fc81ad447707ffe25adf09d"
+    },
+    {
+      "path": "server/postgres/migrations/000060_add_report_page_readers.sql",
+      "sha256": "37560757455a5fa52f0ff1043e4b7cc08ff636ed5efa2a43220bdfd7f4c36a3a"
     }
   ]
 }

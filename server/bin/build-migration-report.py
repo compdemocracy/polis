@@ -98,7 +98,9 @@ def build():
                '000055_add_topic_report_family.sql',
                '000056_store_topic_report_inputs.sql',
                '000057_add_topic_report_reader.sql',
-               '000058_store_blocs_inputs.sql'}
+               '000058_store_blocs_inputs.sql',
+               '000059_derived_queue_by_operation.sql',
+               '000060_add_report_page_readers.sql'}
     assert selected == {p.name for p in files} | pending, 'report scope differs from release selection'
     assert held == {'000021_create_polis_coordinator.sql'}, 'review changed hold policy'
     numbered = sorted(MIG.glob('*.sql'))

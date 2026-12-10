@@ -2,15 +2,24 @@ use std::process::Command;
 
 #[test]
 fn startup_report_reader_checks_tls_with_its_own_password() -> std::io::Result<()> {
+    check_reader(
+        "check-topic-report-reader",
+        "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL",
+    )
+}
+
+#[test]
+fn startup_blocs_reader_checks_tls_with_its_own_password() -> std::io::Result<()> {
+    check_reader("check-blocs-reader", "POLIS_API_DELPHI_BLOCS_DATABASE_URL")
+}
+
+fn check_reader(command: &str, setting: &str) -> std::io::Result<()> {
     let check = |host: &str, shadow: &str| {
         Command::new(env!("CARGO_BIN_EXE_polis-api"))
-            .arg("check-topic-report-reader")
+            .arg(command)
             .env_clear()
             .env("POLIS_API_DELPHI_TOPIC_MAP_SHADOW_ENV", shadow)
-            .env(
-                "POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL",
-                format!("postgres://published:test-only@{host}/db"),
-            )
+            .env(setting, format!("postgres://published:test-only@{host}/db"))
             .env("POLIS_API_DB_TRANSPORT", "tls")
             .env("POLIS_API_DB_HOST_ALLOWLIST", "reader.invalid")
             .env(

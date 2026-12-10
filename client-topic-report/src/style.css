@@ -157,10 +157,6 @@ main {
   line-height: 1.2;
   margin-bottom: 18px;
 }
-.text p + p,
-.text .ev + p {
-  margin-top: 14px;
-}
 .mg {
   display: inline-block;
   vertical-align: -2px;
@@ -179,19 +175,6 @@ main {
 .h-l {
   fill: var(--disagree);
 }
-.mg .agr.few {
-  fill: color-mix(in srgb, var(--agree) 45%, #fff);
-}
-.mg .dis.few {
-  fill: color-mix(in srgb, var(--disagree) 32%, #fff);
-}
-.mg .ink.few {
-  fill: #a0a5ae;
-}
-.mg .half {
-  stroke: var(--ground);
-  stroke-width: 1;
-}
 .mg .guide {
   stroke: var(--rule);
   stroke-width: 1;
@@ -203,7 +186,7 @@ main {
 .mg .band {
   fill: #d5d8dd;
 }
-.mg .ink:not(.few) {
+.mg .ink {
   fill: var(--ink);
 }
 .ev-b {
@@ -292,8 +275,7 @@ main {
 .sw.d {
   background: repeating-linear-gradient(45deg, var(--disagree) 0 2px, var(--disagree-t) 2px 4px);
 }
-.fan .p,
-.sw.p {
+.fan .p {
   background: var(--pass);
 }
 .fanw {
@@ -326,10 +308,6 @@ main {
   height: 10px;
   margin-right: 7px;
   vertical-align: -1px;
-}
-.sw.u {
-  background: #fff;
-  box-shadow: inset 0 0 0 1px var(--ink);
 }
 .sw.round {
   width: 11px;
@@ -411,8 +389,9 @@ main {
 .prose p {
   text-wrap: pretty;
 }
+/* A collective statement in a topic is bounded on every side by the heavy rule; the topic's own box, at 1.5 px, is fainter. */
 .statement {
-  border: 1px solid var(--ink);
+  border: 3px solid var(--ink);
   border-radius: 3px;
   padding: 22px 26px 18px;
   margin-top: 36px;
@@ -429,24 +408,6 @@ main {
 }
 .statement .note {
   margin-top: 14px;
-}
-.loc {
-  color: var(--ink2);
-}
-.loc svg {
-  display: block;
-  width: 100%;
-}
-.loc .all {
-  fill: #c9ced6;
-}
-.loc .in {
-  fill: var(--ink);
-}
-.loc figcaption {
-  font-size: 13px;
-  line-height: 1.4;
-  margin-top: 6px;
 }
 .every {
   border-top: 1px solid var(--rule);
@@ -560,21 +521,29 @@ main {
 .stats .wide {
   margin-top: 56px;
 }
+/* The heading of the topics part, and against it the buttons that generate every text. */
+.table > .tt {
+  margin-top: 64px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+}
+.table > .tt > h2 {
+  font-size: 32px;
+}
 .bar2 {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px 24px;
-  margin-top: 80px;
-}
-.bar2 h2 {
-  font-size: 32px;
 }
 .th,
 .sr-h {
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) 166px 160px 208px 166px;
+  grid-template-columns: minmax(0, 1fr) 166px 160px 208px 166px;
   gap: 0 18px;
   align-items: center;
 }
@@ -584,15 +553,26 @@ main {
   color: var(--ink2);
   align-items: end;
   border-bottom: 1px solid var(--ink);
-  padding: 18px 0 8px;
+  padding: 18px 13px 8px;
   position: sticky;
   top: 0;
   background: var(--ground);
   z-index: 3;
 }
+/* Each topic, its row at the top, with no line around it. */
 .sr {
-  border-bottom: 1px solid var(--rule);
+  margin-top: 24px;
   scroll-margin-top: 44px;
+}
+.trs > .sr:first-child {
+  margin-top: 14px;
+}
+/* "Next 10", under the topics shown. */
+.topics-next {
+  margin-top: 24px;
+}
+.topics-next[hidden] {
+  display: none;
 }
 .c-n small {
   white-space: nowrap;
@@ -607,17 +587,19 @@ main {
   border: 0;
   background: none;
   text-align: left;
-  padding: 9px 0;
+  padding: 9px 12px;
 }
 .sr-h:hover .nm {
   text-decoration: underline;
 }
-.sr .rk {
-  font-size: 14px;
-  color: var(--ink2);
-}
 .sr .nm {
-  line-height: 1.3;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.sr .nm small {
+  font-size: 14px;
+  margin-top: 2px;
 }
 .sr.full .nm {
   font-weight: 600;
@@ -657,15 +639,6 @@ main {
   color: var(--ink2);
   font-weight: 400;
 }
-.strip line {
-  stroke: var(--ink3);
-}
-.strip .q {
-  stroke: var(--rule);
-}
-.sr.open {
-  border-bottom-color: var(--ink);
-}
 .sr.open .sr-h {
   position: sticky;
   top: 44px;
@@ -674,18 +647,13 @@ main {
   border-bottom: 1px solid var(--rule);
 }
 .sr-b .in {
-  padding: 22px 0 44px 48px;
+  padding: 22px 12px 30px 30px;
 }
 .sr-b .lead {
   max-width: 800px;
 }
-.two {
-  display: grid;
-  grid-template-columns: minmax(0, var(--measure)) 200px;
-  gap: 0 60px;
-}
-.two .loc {
-  margin-top: 34px;
+.sr-b .prose {
+  max-width: var(--measure);
 }
 .stats .col {
   max-width: 926px;
@@ -720,9 +688,11 @@ main {
 .opts .label {
   margin-bottom: 5px;
 }
-.opts .mgs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+.mgc {
+  margin-top: 28px;
+}
+.mgc .label {
+  margin-bottom: 5px;
 }
 .opts .seg button {
   background: var(--ground);
@@ -743,7 +713,7 @@ main {
   margin-top: 40px;
 }
 .bar2 {
-  margin-top: 64px;
+  margin-top: 40px;
 }
 .ibar {
   position: relative;
@@ -824,20 +794,20 @@ main {
     display: none;
   }
   .sr-h {
-    grid-template-columns: 26px minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 6px 10px;
   }
   .c-n {
-    grid-column: 3;
+    grid-column: 2;
     text-align: right;
     font-size: 14px;
   }
   .c-i,
   .c-g {
-    grid-column: 2 / -1;
+    grid-column: 1 / -1;
   }
   .c-l {
-    grid-column: 2 / -1;
+    grid-column: 1 / -1;
     display: flex;
     gap: 14px;
   }
@@ -845,13 +815,7 @@ main {
     position: static;
   }
   .sr-b .in {
-    padding-left: 0;
-  }
-  .two {
-    display: block;
-  }
-  .two .loc {
-    max-width: 200px;
+    padding-left: 12px;
   }
   .sr {
     scroll-margin-top: 8px;
@@ -931,13 +895,13 @@ main {
     grid-template-columns: repeat(3, 1fr);
   }
   .sr-h {
-    grid-template-columns: 24px minmax(0, 1fr) !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 8px 10px;
-    padding: 14px 0;
+    padding: 14px 12px;
     align-items: start;
   }
   .v2 .c-n {
-    grid-column: 2;
+    grid-column: 1;
     text-align: left;
     display: flex;
     flex-wrap: wrap;
@@ -951,7 +915,7 @@ main {
   }
   .c-i,
   .c-g {
-    grid-column: 2;
+    grid-column: 1;
   }
   .ml {
     display: block;
@@ -963,10 +927,9 @@ main {
   .c-i .ml {
     color: var(--imp);
   }
-  .c-g .strip {
+  .c-g .swarm.mini {
     flex: 1;
     min-width: 0;
-    height: 36px;
   }
   .c-g em {
     min-width: 3em;
@@ -984,6 +947,20 @@ main {
   .only-s {
     display: inline;
   }
+  .sr .nm {
+    font-size: 20px;
+  }
+  .sr-h {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .sr-b .in {
+    padding: 16px 10px 24px 10px;
+  }
+  .sr .plate {
+    margin-left: -10px;
+    margin-right: -10px;
+  }
   .v2 .top {
     padding-top: 14px;
   }
@@ -992,15 +969,6 @@ main {
   }
   .opts .label {
     font-size: 13px;
-  }
-  .opts .mgs {
-    display: flex;
-  }
-  .opts .mgs button {
-    padding: 10px 7px;
-  }
-  .opts .mgs button span {
-    display: none;
   }
   .opts [data-colours] {
     min-height: 38px;
@@ -1033,8 +1001,7 @@ main {
   .bar2 {
     display: block;
   }
-  .bar2 h2 {
-    margin-bottom: 12px;
+  .table > .tt > h2 {
     font-size: 28px;
   }
   .totop {
@@ -1064,14 +1031,7 @@ main {
   gap: 14px;
   align-content: start;
 }
-.order .label {
-  margin-bottom: 5px;
-}
-.order button {
-  white-space: nowrap;
-}
-#statements,
-.tps {
+#statements {
   margin-top: 56px;
 }
 .units {
@@ -1099,8 +1059,7 @@ main {
   border-radius: 3px;
   padding: 26px 30px 20px;
 }
-.card .kind,
-.st .kind {
+.card .kind {
   font-size: 15px !important;
   margin: 0 !important;
 }
@@ -1135,6 +1094,22 @@ main {
 .from .f {
   border-top: 1px solid var(--rule);
   padding-top: 14px;
+}
+/* Under a statement, its line, chart and legend are closed at first; the control carries the rule the line had. */
+.from .fold > summary {
+  border-top: 1px solid var(--rule);
+  padding-top: 14px;
+  font-size: 15px;
+  cursor: pointer;
+}
+.from .fold .f {
+  border: 0;
+  padding-top: 0;
+  margin-top: 10px;
+}
+.big .from .fold > summary {
+  border: 0;
+  padding-top: 0;
 }
 .card footer {
   border-top: 1px solid var(--rule);
@@ -1202,69 +1177,6 @@ main {
   stroke-width: 1.8;
   pointer-events: none;
 }
-.tp {
-  display: grid;
-  grid-template-columns: 270px minmax(0, 1fr);
-  gap: 0 56px;
-  border-top: 1px solid var(--ink);
-  padding: 18px 0 44px;
-  scroll-margin-top: 16px;
-}
-.tp h3 {
-  font-size: 24px;
-  line-height: 1.18;
-  letter-spacing: -0.015em;
-  margin: 2px 0 10px;
-}
-.tp .label {
-  margin: 0;
-}
-.ishare {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 12px 0 2px;
-}
-.ishare em {
-  font-style: normal;
-  font-size: 15px;
-  color: var(--imp);
-}
-.tp .label.imp {
-  color: var(--imp);
-}
-.st {
-  border: 1.5px solid var(--ink);
-  border-radius: 3px;
-  padding: 18px 24px 20px;
-  margin: 18px 0 0;
-}
-.st .kind {
-  margin-bottom: 8px !important;
-}
-.rep,
-.tp .every {
-  border-top: 1px solid var(--rule);
-  margin-top: 18px;
-}
-.rep + .every {
-  margin-top: 0;
-}
-.tp .every {
-  border-bottom: 1px solid var(--rule);
-}
-.rep > summary {
-  padding: 11px 0;
-  font-size: 16px;
-  cursor: pointer;
-}
-.rep > div {
-  padding: 6px 0 22px;
-  max-width: 720px;
-}
-.rep .prose h5 {
-  margin-top: 24px;
-}
 @media (max-width: 1000px) {
   .vals .hd {
     grid-template-columns: 1fr;
@@ -1290,11 +1202,6 @@ main {
   .big .from {
     padding-top: 24px;
   }
-  .tp {
-    grid-template-columns: 1fr;
-    gap: 14px;
-    padding-bottom: 32px;
-  }
   .ibar {
     max-width: 320px;
   }
@@ -1312,12 +1219,6 @@ main {
   }
   .words p {
     font-size: 18px;
-  }
-  .st {
-    padding: 16px 16px 18px;
-  }
-  .order button {
-    min-height: 38px;
   }
 }
 
@@ -1373,13 +1274,18 @@ main {
   stroke: var(--ink2);
   stroke-width: 1.3;
 }
+/* On the plot's grey plate, the size key's circles are white, as they were on a white card. */
+.key .sz {
+  fill: var(--ground);
+}
 .swarm .tk {
   stroke: #e3e7ec;
 }
 .plate .swarm .tk {
   stroke: #dde1e7;
 }
-.swarm .th2 {
+.swarm .th2,
+.pm .th2 {
   stroke: var(--ink);
   stroke-dasharray: 3 3;
 }
@@ -1408,15 +1314,15 @@ main {
   height: 10px;
   margin-right: 6px;
 }
-.text .lg {
-  margin: 12px 0 16px;
-  font-size: 14px;
+.lg .vm {
+  display: inline-flex;
+  flex: none;
+  margin-right: 6px;
 }
 .plate .lg {
   font-size: 14px;
 }
-.card .vt,
-.st .vt {
+.card .vt {
   margin-top: 14px;
 }
 .units {
@@ -1435,8 +1341,7 @@ main {
   margin-top: 20px;
   padding-top: 0;
 }
-.card .f,
-.tp .f {
+.card .f {
   font-weight: 400;
   font-size: 15px;
 }
@@ -1474,28 +1379,24 @@ main {
 }
 .th,
 .sr-h {
-  grid-template-columns: 30px minmax(0, 1fr) 146px 136px 298px 158px;
+  grid-template-columns: minmax(0, 1fr) 146px 136px 298px 158px;
   gap: 0 16px;
 }
-.strip {
+.swarm.mini {
   flex: none;
+  width: 250px;
+  margin: 0;
 }
-.strip .ax {
-  stroke: var(--ink);
+.swarm.mini svg {
+  pointer-events: none;
 }
-.strip .q {
-  stroke: var(--ink3);
-  stroke-dasharray: 3 3;
-}
-.strip .xx {
+.swarm.mini .xx {
   stroke-width: 1.2;
 }
-.strip .pt2.few {
+.swarm.mini .pt2.few {
   stroke-width: 1;
 }
-.strip .rg {
-  fill: none;
-  stroke: var(--ink);
+.swarm.mini .rg {
   stroke-width: 1.1;
 }
 .cg-h i {
@@ -1509,9 +1410,22 @@ main {
   white-space: nowrap;
   text-decoration: none;
 }
-.ls {
-  margin: 10px 0 0;
-  padding: 0 0 10px 48px;
+/* The table's legend, under the plot, above the orders. */
+.tl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 32px;
+  width: 100%;
+}
+.bar2 > .sorts {
+  margin-left: auto;
+}
+.tl .lg {
+  margin: 0;
+  justify-content: flex-start;
+  max-width: 640px;
 }
 .sw.s-hollow {
   background: #fff;
@@ -1581,20 +1495,19 @@ main {
   .big .card .from {
     margin-top: 20px;
   }
-  .ls {
-    padding-left: 0;
-  }
-  .c-g .strip {
+  .c-g .swarm.mini {
     flex: 1;
-    width: 100%;
-    height: auto !important;
+    width: auto;
   }
   .sr-h {
-    grid-template-columns: 24px minmax(0, 1fr) !important;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
 @media (max-width: 720px) {
-  .order button,
+  .tl .lg {
+    justify-content: flex-start;
+    margin-bottom: 12px;
+  }
   .share {
     min-height: 40px;
   }
@@ -1710,7 +1623,8 @@ code {
 .how {
   max-width: 800px;
 }
-.how .top {
+.how .top,
+.wall .top {
   padding-top: 26px;
 }
 .steps2 {
@@ -1826,18 +1740,10 @@ p + .tw {
 #differ,
 #statements,
 #table,
-#read,
-#groups,
+#apart,
+#contents,
 #made {
   scroll-margin-top: 16px;
-}
-.intro {
-  max-width: 720px;
-  margin-top: 8px;
-  color: var(--ink2);
-}
-.after {
-  margin-top: 18px;
 }
 .gs {
   display: grid;
@@ -1861,6 +1767,34 @@ p + .tw {
 .gc .vt {
   margin-top: auto;
   padding-top: 18px;
+}
+/* The key before the group cards, and each group card's own row. */
+.key1 {
+  margin: 18px 0 4px;
+}
+.callout {
+  display: block;
+  overflow: visible;
+}
+.callout text {
+  font: 600 14px var(--sans);
+  fill: var(--ink);
+}
+.callout .ldr {
+  fill: none;
+  stroke: var(--ink3);
+  stroke-width: 1;
+}
+.own-at {
+  display: inline-block;
+  margin-left: 8px;
+  vertical-align: 1px;
+}
+.own-mark .own {
+  fill: var(--ink);
+}
+.own-mark .oth {
+  fill: var(--rule);
 }
 .sub {
   font-size: 15px;
@@ -1893,6 +1827,15 @@ p + .tw {
 }
 .ax3 i {
   font-style: normal;
+}
+.ax3 {
+  position: relative;
+}
+.ax3 .mid {
+  position: absolute;
+  bottom: 0;
+  left: calc(50% + 4.5px);
+  transform: translateX(-50%);
 }
 .im {
   color: var(--imp);
@@ -1939,20 +1882,13 @@ p + .tw {
   line-height: 1.4;
   color: var(--ink);
 }
-.cnt .ps2 {
-  display: inline;
-}
-.cnt > span {
-  display: block;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--ink2);
-  white-space: nowrap;
-}
-.cnt b {
-  display: inline-block;
-  width: 13px;
+.lb .im {
   color: var(--ink);
+  font-weight: 300;
+}
+.lb .im b {
+  color: var(--imp);
+  font-weight: 700;
 }
 .lane {
   min-width: 0;
@@ -1970,19 +1906,9 @@ p + .tw {
 }
 .lane .ln {
   position: absolute;
-  top: 9px;
-  height: 2px;
-  background: #9aa1ac;
-}
-.lane.op .ln {
   top: 7.5px;
   height: 5px;
   background: var(--ink);
-}
-.lane.few .ln {
-  background: none;
-  border-top: 2px dotted #59606b;
-  height: 0;
 }
 .ab {
   position: absolute;
@@ -1999,60 +1925,12 @@ p + .tw {
   border: 1.4px solid var(--ink);
   color: var(--ink);
 }
-.lane.op .ab {
-  background: var(--ink);
-  color: #fff;
-}
-.lane.few .ab {
-  border: 1.4px dotted #59606b;
-  color: var(--ink2);
-}
-.ll .ab {
-  margin-left: 0;
-  position: static;
-  display: inline-block;
-  margin-right: 3px;
-  flex: none;
-}
-.ll .ab + .ab {
-  margin-right: 7px;
-}
-.lk {
-  position: relative;
-  width: 26px;
-  height: 10px;
-  margin-right: 7px;
-  flex: none;
-}
-.lk .ln {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 4px;
-  height: 2px;
-  background: #9aa1ac;
-}
-.lk.op .ln {
-  top: 2.5px;
-  height: 5px;
-  background: var(--ink);
-}
-.lk.few .ln {
-  background: none;
-  border-top: 2px dotted #59606b;
-  height: 0;
-}
-.ll {
-  margin-top: 10px;
-}
-.lg li.imp {
-  color: var(--imp);
-}
 .plate .ladder {
   margin-top: 14px;
 }
-.lr .ev {
-  margin: 4px 0 12px;
+.pic .bars {
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  margin-top: 0;
 }
 .plate .ev {
   background: #fff;
@@ -2106,11 +1984,12 @@ p + .tw {
     letter-spacing: -0.02em;
     margin: 0;
   }
-  .cnt span {
-    letter-spacing: -0.03em;
+  .ax3 {
+    padding-top: 17px;
   }
-  .cnt .ps2 {
-    display: none;
+  .ax3 .mid {
+    left: 50%;
+    bottom: 17px;
   }
 }
 /* nobody could say important: the ladder and the table without that column */
@@ -2120,15 +1999,15 @@ p + .tw {
 }
 .table.noimp .th,
 .table.noimp .sr-h {
-  grid-template-columns: 30px minmax(0, 1fr) 146px 298px 158px;
+  grid-template-columns: minmax(0, 1fr) 146px 298px 158px;
 }
 .table.nogroups .th,
 .table.nogroups .sr-h {
-  grid-template-columns: 30px minmax(0, 1fr) 146px 136px 158px;
+  grid-template-columns: minmax(0, 1fr) 146px 136px 158px;
 }
 .table.noimp.nogroups .th,
 .table.noimp.nogroups .sr-h {
-  grid-template-columns: 30px minmax(0, 1fr) 146px 158px;
+  grid-template-columns: minmax(0, 1fr) 146px 158px;
 }
 @media (min-width: 1001px) {
   .plate .ladder.noimp .lh,
@@ -2153,7 +2032,6 @@ p + .tw {
 .card,
 .card > *,
 .cols > *,
-.tp > *,
 .bars > * {
   min-width: 0;
 }
@@ -2179,4 +2057,254 @@ h1:focus {
   padding: 16px;
   border: 1px solid currentColor;
   line-height: 1.5;
+}
+
+/* ---- the contents, at the top ---- */
+.toc {
+  margin-top: 44px;
+  border-top: 3px solid var(--ink);
+  padding-top: 12px;
+}
+.toc > .label {
+  font-weight: 600;
+  color: var(--ink);
+}
+.toc > ol {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px 40px;
+  margin-top: 12px;
+}
+.toc > ol > li > a {
+  font-size: 25px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  text-decoration: none;
+}
+.toc > ol > li > a:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+.toc .out {
+  display: inline-block;
+  margin-left: 6px;
+  vertical-align: 2px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.toc small {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink2);
+  margin-left: 4px;
+}
+.toc .sub {
+  margin-top: 6px;
+}
+/* "Show 10 more" and "Show all", under the topics listed under "Every topic". */
+.toc .toc-more {
+  margin-top: 8px;
+}
+.toc .toc-more[hidden] {
+  display: none;
+}
+.toc .sub li {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.35;
+  padding: 3px 0;
+}
+
+/* ---- an opened topic: its collective statement first, as wide as the narrative report beside it ---- */
+.sr.full .in > .statement {
+  max-width: var(--measure);
+}
+.sr-b .statement + .kind {
+  margin-top: 36px !important;
+}
+
+/* ---- on a phone, the bar locked to the top once the contents have scrolled away ---- */
+.pbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #fff;
+  border-bottom: 1px solid var(--ink);
+}
+.pbar[hidden] {
+  display: none;
+}
+.pbar button {
+  appearance: none;
+  background: #fff;
+  color: var(--ink);
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  font-size: 15px;
+  line-height: 1;
+  padding: 10px 11px;
+  min-height: 40px;
+  white-space: nowrap;
+}
+.pbar label {
+  margin-left: auto;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink2);
+  min-width: 0;
+}
+.pbar label span {
+  white-space: nowrap;
+}
+.pbar select {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 15px;
+  color: var(--ink);
+  min-height: 40px;
+  border: 1px solid var(--ink);
+  border-radius: 3px;
+  background: #fff;
+  padding: 0 6px;
+}
+@media (min-width: 721px) {
+  .pbar {
+    display: none !important;
+  }
+}
+@media (max-width: 1000px) {
+  .toc > ol {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .toc > ol {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .toc > ol > li > a {
+    font-size: 23px;
+  }
+  .totop {
+    display: none !important;
+  }
+  #report [id] {
+    scroll-margin-top: 64px;
+  }
+}
+
+/* ---- the buttons that generate a text, with its tokens: the page's only solid buttons ---- */
+/* A topic: its row, which opens and closes it; beside it (under it on a narrow
+   screen) the texts it has and the buttons for those it can have generated, not
+   part of the row's button; then the topic opened. */
+.sr {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 186px;
+  align-items: center;
+}
+.sr[hidden] {
+  display: none;
+}
+.sr > .sr-b {
+  grid-column: 1 / -1;
+}
+.sr > .c-l {
+  padding: 9px 12px 9px 16px;
+}
+.sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px 136px 298px;
+}
+.table.noimp .sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px 298px;
+}
+.table.nogroups .sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px 136px;
+}
+.table.noimp.nogroups .sr-h {
+  grid-template-columns: minmax(0, 1fr) 146px;
+}
+/* The line under an opened topic's row runs under all of it. */
+.sr.open .sr-h {
+  border-bottom: 0;
+}
+.sr.open > .sr-b {
+  border-top: 1px solid var(--rule);
+}
+.gen {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 3px;
+  background: var(--ink);
+  color: var(--ground);
+  text-align: left;
+  padding: 7px 10px 8px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.gen .tk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  margin-top: 3px;
+  font-size: 13px;
+  font-weight: 400;
+  color: inherit;
+}
+.gen .tk span {
+  display: inline;
+  font-weight: 400;
+  color: inherit;
+}
+.gen-all {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gen-all .gen {
+  width: auto;
+}
+@media (min-width: 1001px) {
+  .sr-h {
+    padding-right: 0;
+  }
+  .c-l > * + .gen {
+    margin-top: 8px;
+  }
+}
+@media (max-width: 1000px) {
+  .sr {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sr > .c-l {
+    padding: 0 12px 14px;
+    margin-top: -6px;
+  }
+  .c-l:has(.gen) {
+    row-gap: 8px;
+  }
+  .c-l .gen {
+    width: auto;
+  }
+}
+@media (max-width: 720px) {
+  .sr > .c-l {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
 }

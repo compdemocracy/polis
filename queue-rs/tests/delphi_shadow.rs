@@ -1198,13 +1198,17 @@ fn namer() -> String {
 /// shown, in the shadow's own scope, whose census had selection digest
 /// `digest`. Returns its job id and configuration.
 fn keyword_source(f: &Fixture, zid: i32, digest: &str) -> (String, Value) {
-    let job = Uuid::new_v4();
     let config = serde_json::json!({
         "selection": plan::SELECTION, "result_scope": config::SCOPE,
         "result_backend": "postgres", "exclude_comment_selections": false,
         "shadow": {"schema": "delphi-shadow/2", "comment_set_sha256": format!("{digest}-set"),
                    "comments": 3, "selection": plan::SELECTION, "selection_sha256": digest,
                    "selected": 3, "size_class": "small"}});
+    store_keyword_source(f, zid, config)
+}
+
+fn store_keyword_source(f: &Fixture, zid: i32, config: Value) -> (String, Value) {
+    let job = Uuid::new_v4();
     let mut c = f.superuser();
     let mut tx = c.transaction().unwrap();
     tx.batch_execute("SET LOCAL session_replication_role = replica")
@@ -1304,25 +1308,83 @@ fn attempt_started(f: &Fixture, job: &str, epoch: i64, started: &str) {
     tx.commit().unwrap();
 }
 
-/// A constructed succeeded named run of `source`, admitted today or (with
-/// `yesterday`) an hour before today's UTC start, with one attempt and the
-/// finalized output manifest that attempt wrote, whose topic model is
-/// `topic` (`keywords` for a run that kept its keyword names).
-fn named_outcome(f: &Fixture, zid: i32, source: &str, digest: &str, topic: &str, yesterday: bool) {
-    let job = Uuid::new_v4();
-    let attempt = Uuid::new_v4();
-    let config = serde_json::json!({
-        "selection": plan::SELECTION, "names_of": source,
-        "result_scope": plan::names_scope(plan::SELECTION, &namer()),
-        "shadow": {"namer": namer(), "selection_sha256": digest,
-                   "comment_set_sha256": format!("{digest}-set"), "comments": 3,
-                   "names_of": source, "price_bound_micro_usd": 500_000}});
-    let manifest = serde_json::json!({
+/// An hour before the start of the current UTC day, by the database's clock.
+const YESTERDAY: &str = "date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '1 hour'";
+
+/// The stdout record emitted when the pipeline's naming step completes.
+fn naming_line(word: &str) -> String {
+    let step = serde_json::json!({"step": "topic_names_call", "status": "ok", "outcome": word});
+    format!("delphi_step/1 {step}")
+}
+
+/// The finalized output manifest of a named run whose topic model is `topic`.
+fn named_manifest(topic: &str) -> String {
+    serde_json::json!({
         "schema": "polis-jobs.output-manifest/2",
         "models": {"embed": "fixture-embed", "topic": topic, "narrative": null}})
-    .to_string();
+    .to_string()
+}
+
+/// One attempt of `job` (lease epoch `epoch`) started at `when`, with the
+/// manifest it wrote and, given `word`, the pipeline's naming line before it.
+fn attempt_with_lines(
+    tx: &mut postgres::Transaction<'_>,
+    job: &Uuid,
+    epoch: i64,
+    when: &str,
+    manifest: &str,
+    word: Option<&str>,
+) {
+    let attempt = Uuid::new_v4();
+    tx.execute(
+        &format!(
+            "INSERT INTO polis_queue_attempts(env,attempt_id,job_id,owner_id,lease_epoch,outcome,started_at) \
+             VALUES($1,$2,$3,$4,$5,'succeeded',{when})"
+        ),
+        &[&ENV, &attempt, job, &Uuid::new_v4(), &epoch],
+    )
+    .unwrap();
+    if let Some(word) = word {
+        tx.execute(
+            "INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line) VALUES($1,$2,1,'stdout',$3)",
+            &[&ENV, &attempt, &naming_line(word)],
+        )
+        .unwrap();
+    }
+    tx.execute(
+        "INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line) VALUES($1,$2,2,'manifest',$3)",
+        &[&ENV, &attempt, &manifest],
+    )
+    .unwrap();
+}
+
+/// A constructed succeeded named run of `source` by `namer`, admitted today
+/// or (with `yesterday`) an hour before today's UTC start, with one attempt,
+/// the finalized output manifest that attempt wrote, whose topic model is
+/// `topic` (`keywords` for a run that kept its keyword names), and the
+/// pipeline's naming line (outcome `word`) in the same attempt; `None`
+/// writes no such line. Returns the run's job id.
+#[allow(clippy::too_many_arguments)]
+fn named_outcome_by(
+    f: &Fixture,
+    zid: i32,
+    source: &str,
+    digest: &str,
+    topic: &str,
+    yesterday: bool,
+    namer: &str,
+    word: Option<&str>,
+) -> String {
+    let job = Uuid::new_v4();
+    let config = serde_json::json!({
+        "selection": plan::SELECTION, "names_of": source,
+        "result_scope": plan::names_scope(plan::SELECTION, namer),
+        "shadow": {"namer": namer, "selection_sha256": digest,
+                   "comment_set_sha256": format!("{digest}-set"), "comments": 3,
+                   "names_of": source, "price_bound_micro_usd": 500_000}});
+    let manifest = named_manifest(topic);
     let when = if yesterday {
-        "date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '1 hour'"
+        YESTERDAY
     } else {
         "clock_timestamp()"
     };
@@ -1338,20 +1400,56 @@ fn named_outcome(f: &Fixture, zid: i32, source: &str, digest: &str, topic: &str,
         &[&job, &ENV, &zid, &config, &manifest],
     )
     .unwrap();
+    attempt_with_lines(&mut tx, &job, 1, when, &manifest, word);
+    tx.commit().unwrap();
+    job.to_string()
+}
+
+/// Ends the admitted named run `job` as the pipeline ends one that kept its
+/// keyword names for `word`: succeeded, admitted an hour before today's UTC
+/// start, with an attempt holding the naming line and the finalized manifest.
+fn ended_on_keywords(f: &Fixture, job: &str, word: &str) {
+    let job = Uuid::parse_str(job).unwrap();
+    let manifest = named_manifest("keywords");
+    let mut c = f.superuser();
+    let mut tx = c.transaction().unwrap();
+    tx.batch_execute("SET LOCAL session_replication_role = replica")
+        .unwrap();
     tx.execute(
         &format!(
-            "INSERT INTO polis_queue_attempts(env,attempt_id,job_id,owner_id,lease_epoch,outcome,started_at) \
-             VALUES($1,$2,$3,$4,1,'succeeded',{when})"
+            "UPDATE delphi_jobs SET status = 'succeeded', created_at = {YESTERDAY}, \
+             output_manifest_digest = sha256(convert_to($3::text,'UTF8')) \
+             WHERE env = $1 AND job_id = $2"
         ),
-        &[&ENV, &attempt, &job, &Uuid::new_v4()],
+        &[&ENV, &job, &manifest],
     )
     .unwrap();
-    tx.execute(
-        "INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line) VALUES($1,$2,0,'manifest',$3)",
-        &[&ENV, &attempt, &manifest],
-    )
-    .unwrap();
+    attempt_with_lines(&mut tx, &job, 90, YESTERDAY, &manifest, Some(word));
     tx.commit().unwrap();
+}
+
+/// The queue's named-run request keys of the shadow env, in order.
+fn names_requests(f: &Fixture) -> Vec<String> {
+    f.superuser()
+        .query(
+            "SELECT request_key FROM polis_queue_requests \
+             WHERE env = $1 AND request_key LIKE 'shadow:names:%' ORDER BY request_key",
+            &[&ENV],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+/// What `db::naming_sources` reads for these conversations' runs under what
+/// participants are shown, by `namer`.
+fn sources_by(f: &Fixture, zids: &[i32], namer: &str) -> Vec<db::NamingSource> {
+    let targets: Vec<(i32, &str)> = zids.iter().map(|z| (*z, plan::SELECTION)).collect();
+    db::read_only(&mut f.superuser(), 30_000, |tx| {
+        db::naming_sources(tx, ENV, &targets, namer)
+    })
+    .unwrap()
 }
 
 /// The named runs of the shadow env, oldest first: (zid, job, config).
@@ -1688,12 +1786,13 @@ fn an_attempt_is_counted_on_the_utc_day_it_started() {
 }
 
 /// A named run that kept keyword names (its manifest's topic model is
-/// `keywords`) does not make its conversation named: its source is asked
-/// again on a later UTC day, under a key of its own, counted against that
-/// day's limit, and never again the same day. One whose manifest names the
-/// model is named for good.
+/// `keywords`) because of a provider error (`http_503`) leaves its source
+/// eligible for a retry. It
+/// is asked again on a later UTC day, under a key of its own, counted
+/// against that day's limit, and never again the same day (a timeout
+/// today). One whose manifest names the model is named for good.
 #[test]
-fn a_named_run_that_fell_back_is_asked_again_on_a_later_day_only() {
+fn a_named_run_that_fell_back_on_a_provider_error_is_asked_again_on_a_later_day_only() {
     let f = Fixture::new();
     for zid in [441, 442, 443] {
         f.conversation(zid, 3);
@@ -1701,9 +1800,37 @@ fn a_named_run_that_fell_back_is_asked_again_on_a_later_day_only() {
     let (s441, _) = keyword_source(&f, 441, "digest441");
     let (s442, _) = keyword_source(&f, 442, "digest442");
     let (s443, _) = keyword_source(&f, 443, "digest443");
-    named_outcome(&f, 441, &s441, "digest441", "keywords", true);
-    named_outcome(&f, 442, &s442, "digest442", "keywords", false);
-    named_outcome(&f, 443, &s443, "digest443", "claude-sonnet-5-5", true);
+    let n = namer();
+    named_outcome_by(
+        &f,
+        441,
+        &s441,
+        "digest441",
+        "keywords",
+        true,
+        &n,
+        Some("http_503"),
+    );
+    named_outcome_by(
+        &f,
+        442,
+        &s442,
+        "digest442",
+        "keywords",
+        false,
+        &n,
+        Some("timeout"),
+    );
+    named_outcome_by(
+        &f,
+        443,
+        &s443,
+        "digest443",
+        "claude-sonnet-5-5",
+        true,
+        &n,
+        Some("named"),
+    );
     let cfg = f.config(&[
         ("DELPHI_SHADOW_BENCHMARK", "z441 z442 z443"),
         (NAMED, "z443 z442 z441"),
@@ -1716,17 +1843,7 @@ fn a_named_run_that_fell_back_is_asked_again_on_a_later_day_only() {
         flight.zid, 441,
         "443 has the model's names; 442 fell back today; 441 fell back yesterday"
     );
-    let keys: Vec<String> = f
-        .superuser()
-        .query(
-            "SELECT request_key FROM polis_queue_requests \
-             WHERE env = $1 AND request_key LIKE 'shadow:names:%' ORDER BY request_key",
-            &[&ENV],
-        )
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let keys = names_requests(&f);
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(keys[0].starts_with("shadow:names:441:"), "{keys:?}");
     assert!(keys[0].ends_with(":2"), "a key of its own: {keys:?}");
@@ -1746,16 +1863,25 @@ fn a_named_run_that_fell_back_is_asked_again_on_a_later_day_only() {
     assert_eq!(named_jobs(&f).len(), 4, "the three stored and the one ask");
 }
 
-/// A named run of these comments that kept keyword names today holds every
-/// keyword run of the same comments until the next UTC day, not only its own
-/// source: a newer keyword run of the same comments (a repeat) is not asked
-/// the same day.
+/// A named run of these comments that kept keyword names today, even for a
+/// reason that can pass (a timeout), holds every keyword run of the same
+/// comments until the next UTC day, not only its own source: a newer keyword
+/// run of the same comments (a repeat) is not asked the same day.
 #[test]
 fn a_fallback_today_holds_a_newer_keyword_run_of_the_same_comments() {
     let f = Fixture::new();
     f.conversation(451, 3);
     let (first, _) = keyword_source(&f, 451, "digest451");
-    named_outcome(&f, 451, &first, "digest451", "keywords", false);
+    named_outcome_by(
+        &f,
+        451,
+        &first,
+        "digest451",
+        "keywords",
+        false,
+        &namer(),
+        Some("timeout"),
+    );
     let (_rerun, _) = keyword_source(&f, 451, "digest451");
     let cfg = f.config(&[
         ("DELPHI_SHADOW_BENCHMARK", "z451"),
@@ -1769,6 +1895,288 @@ fn a_fallback_today_holds_a_newer_keyword_run_of_the_same_comments() {
         "fell back today: the repeat waits for a later day"
     );
     assert_eq!(named_jobs(&f).len(), 1, "only the fallback of today");
+}
+
+/// A large source's named run was refused by
+/// the naming program before any request (`too_large`) and kept its keyword
+/// names on an earlier UTC day. Today, with the comments unchanged, no named
+/// run is admitted, for that source or for a newer keyword run of the same
+/// comments, on any cycle: no run record, no queue request, nothing stored.
+#[test]
+fn a_source_refused_as_too_large_is_not_asked_again_while_its_comments_are_unchanged() {
+    let f = Fixture::new();
+    f.conversation(461, 3);
+    let (source, _) = keyword_source(&f, 461, "digest461");
+    named_outcome_by(
+        &f,
+        461,
+        &source,
+        "digest461",
+        "keywords",
+        true,
+        &namer(),
+        Some("too_large"),
+    );
+    let cfg = f.config(&[
+        ("DELPHI_SHADOW_BENCHMARK", "z461"),
+        (NAMED, "z461"),
+        (DAILY, "5"),
+    ]);
+    let mut s = Scheduler::new(&cfg).unwrap();
+    for _ in 0..3 {
+        s.cycle().unwrap();
+    }
+    assert!(s.state.in_flight.is_none(), "not asked again");
+    assert_eq!(named_jobs(&f).len(), 1, "only the earlier fallback");
+    assert!(names_requests(&f).is_empty(), "no request to the queue");
+    let passed = kept_events(&f, "already_named");
+    assert_eq!(passed.len(), 1, "said once: {passed:?}");
+    assert_eq!(passed[0]["job_id"], source.as_str());
+    let read = sources_by(&f, &[461], &namer());
+    assert!(read[0].named && read[0].asked, "{read:?}");
+    assert_eq!(read[0].asks, 1);
+
+    // A newer keyword run of the same comments (the same digests) is held
+    // by the same refusal.
+    let (repeat, _) = keyword_source(&f, 461, "digest461");
+    for _ in 0..2 {
+        s.cycle().unwrap();
+    }
+    assert!(s.state.in_flight.is_none());
+    assert_eq!(named_jobs(&f).len(), 1);
+    assert!(names_requests(&f).is_empty());
+    let storage = f
+        .superuser()
+        .query_one(
+            "SELECT (SELECT count(*) FROM polis_queue_attempts WHERE env=$1),
+                (SELECT count(*) FROM delphi_result_batches WHERE env=$1),
+                (SELECT count(*) FROM delphi_result_rows WHERE env=$1)",
+            &[&ENV],
+        )
+        .unwrap();
+    assert_eq!(storage.get::<_, i64>(0), 1, "only the original attempt");
+    assert_eq!(storage.get::<_, i64>(1), 0, "no new result batch");
+    assert_eq!(storage.get::<_, i64>(2), 0, "no new result row");
+    let read = sources_by(&f, &[461], &namer());
+    assert_eq!(read[0].source.as_ref().unwrap().0, repeat);
+    assert!(
+        read[0].named && !read[0].asked,
+        "named by the same comments: {read:?}"
+    );
+}
+
+/// One comment added to a source refused as `too_large` makes a keyword run
+/// of other comments (other digests): it is asked once, under its own key,
+/// and when that run is refused in turn it is held like the first.
+#[test]
+fn a_comment_added_to_a_refused_source_is_asked_once_and_then_held() {
+    let f = Fixture::new();
+    f.conversation(462, 3);
+    let snapshot = || {
+        let census =
+            db::read_only(&mut f.superuser(), 30_000, |tx| db::comment_set(tx, 462)).unwrap();
+        let mut config = plan::admission(462, &census, None, None).config;
+        config["result_scope"] = config::SCOPE.into();
+        store_keyword_source(&f, 462, config)
+    };
+    let (old, config) = snapshot();
+    let refused = stored_names_of(&f, 462, &old, &config);
+    ended_on_keywords(&f, &refused, "too_large");
+    assert!(sources_by(&f, &[462], &namer())[0].named);
+
+    f.superuser().execute(
+        "INSERT INTO comments(zid,pid,uid,txt,mod,active) VALUES(462,0,462000,'one more comment',0,true)",
+        &[],
+    ).unwrap();
+    let (grown, config) = snapshot();
+    assert_eq!(config["shadow"]["selected"], 4);
+    let cfg = f.config(&[
+        ("DELPHI_SHADOW_BENCHMARK", "z462"),
+        (NAMED, "z462"),
+        (DAILY, "5"),
+    ]);
+    let mut s = Scheduler::new(&cfg).unwrap();
+    s.cycle().unwrap();
+    let flight = s.state.in_flight.clone().expect("asked once");
+    let named = named_jobs(&f);
+    assert_eq!(named.len(), 2, "the earlier fallback and one ask");
+    assert_eq!(named[1].2["names_of"], grown.as_str());
+    let keys = names_requests(&f);
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(!keys[0].ends_with(":2"), "its first ask: {keys:?}");
+    // While it is in flight nothing else is admitted.
+    s.cycle().unwrap();
+    assert_eq!(named_jobs(&f).len(), 2);
+
+    // It is refused too; on a later day it is not asked again.
+    ended_on_keywords(&f, &flight.job_id, "too_large");
+    let read = sources_by(&f, &[462], &namer());
+    assert_eq!(read[0].source.as_ref().unwrap().0, grown);
+    assert!(read[0].named && read[0].asked, "held: {read:?}");
+    assert_eq!(read[0].asks, 1);
+}
+
+/// An earlier model refused this source. The current namer gets one ask,
+/// even across scheduler cycles, and its own refusal holds on a later day.
+#[test]
+fn a_new_namer_asks_a_refused_source_once() {
+    let f = Fixture::new();
+    f.conversation(463, 3);
+    let (source, _) = keyword_source(&f, 463, "digest463");
+    let mut previous = plan::shadow_naming();
+    previous["model"] = "claude-haiku-5-5".into();
+    let previous = plan::namer_word(&previous).unwrap();
+    assert_ne!(previous, namer());
+    named_outcome_by(
+        &f,
+        463,
+        &source,
+        "digest463",
+        "keywords",
+        true,
+        &previous,
+        Some("too_large"),
+    );
+    assert!(sources_by(&f, &[463], &previous)[0].asked);
+
+    let cfg = f.config(&[
+        ("DELPHI_SHADOW_BENCHMARK", "z463"),
+        (NAMED, "z463"),
+        (DAILY, "5"),
+    ]);
+    let mut s = Scheduler::new(&cfg).unwrap();
+    s.cycle().unwrap();
+    let job = s.state.in_flight.as_ref().unwrap().job_id.clone();
+    let jobs = named_jobs(&f);
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].2["names_of"], source.as_str());
+    assert_eq!(jobs[1].2["shadow"]["namer"], namer());
+    ended_on_keywords(&f, &job, "too_large");
+    let read = sources_by(&f, &[463], &namer());
+    assert!(read[0].named && read[0].asked);
+    assert_eq!(read[0].asks, 1);
+    s.cycle().unwrap();
+    assert_eq!(names_requests(&f).len(), 1);
+}
+
+/// The scheduler retries yesterday's verified keyword fallback under a new
+/// key, even if the call record was lost or only the start of it survived.
+#[test]
+fn recoverable_or_unreadable_fallbacks_get_one_next_day_request() {
+    for (word, extra_line) in [
+        (Some("namer_failed"), None),
+        (Some("http_400"), None),
+        (None, None),
+        (
+            None,
+            Some(r#"delphi_step/1 {"step":"topic_names_call","status":"ok","outcome":"too_large""#),
+        ),
+        (None, Some("Topic naming by fixture: outcome too_large")),
+        (
+            None,
+            Some(
+                r#"delphi_step/1 {"step":"topic_names_call","status":"ok","outcome":"timeout","outcome":"too_large"}"#,
+            ),
+        ),
+        (
+            Some("too_large"),
+            Some(r#"delphi_step/1 {"step":"topic_names_call","status":"ok","outcome":"timeout"}"#),
+        ),
+    ] {
+        let f = Fixture::new();
+        f.conversation(464, 3);
+        let (source, _) = keyword_source(&f, 464, "digest464");
+        let job = named_outcome_by(
+            &f,
+            464,
+            &source,
+            "digest464",
+            "keywords",
+            true,
+            &namer(),
+            word,
+        );
+        if let Some(line) = extra_line {
+            f.superuser()
+                .execute(
+                    "INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line) \
+                 SELECT env,attempt_id,0,'stdout',$3 FROM polis_queue_attempts \
+                 WHERE env=$1 AND job_id=$2::text::uuid",
+                    &[&ENV, &job, &line],
+                )
+                .unwrap();
+        }
+        let cfg = f.config(&[
+            ("DELPHI_SHADOW_BENCHMARK", "z464"),
+            (NAMED, "z464"),
+            (DAILY, "5"),
+        ]);
+        let mut s = Scheduler::new(&cfg).unwrap();
+        s.cycle().unwrap();
+        s.cycle().unwrap();
+        let keys = names_requests(&f);
+        assert_eq!(keys.len(), 1, "{word:?}, {extra_line:?}");
+        assert!(keys[0].ends_with(":2"), "{keys:?}");
+        let jobs = named_jobs(&f);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].2["names_of"], source.as_str());
+    }
+}
+
+/// Eligibility of previous-day asks by their call outcomes and final writer.
+#[test]
+fn every_naming_outcome_is_either_asked_again_or_held() {
+    let f = Fixture::new();
+    let cases: &[(Option<&str>, &str, bool)] = &[
+        (Some("timeout"), "keywords", true),
+        (Some("connect_error"), "keywords", true),
+        (Some("http_408"), "keywords", true),
+        (Some("http_429"), "keywords", true),
+        (Some("http_500"), "keywords", true),
+        (Some("http_503"), "keywords", true),
+        (Some("http_529"), "keywords", true),
+        (Some("no_key"), "keywords", true),
+        (Some("no_credentials"), "keywords", true),
+        (Some("no_region"), "keywords", true),
+        (Some("no_price"), "keywords", true),
+        (Some("http_401"), "keywords", true),
+        (Some("http_403"), "keywords", true),
+        (Some("too_large"), "keywords", false),
+        (Some("over_run_cap"), "keywords", true),
+        (Some("refused"), "keywords", true),
+        (Some("truncated"), "keywords", true),
+        (Some("bad_json"), "keywords", true),
+        (Some("bad_cover"), "keywords", true),
+        (Some("wrong_language"), "keywords", true),
+        (Some("bad_length"), "keywords", true),
+        (Some("repeated_names"), "keywords", true),
+        (Some("http_400"), "keywords", true),
+        (Some("http_404"), "keywords", true),
+        (Some("http_413"), "keywords", true),
+        (Some("http_5000"), "keywords", true),
+        (Some("namer_failed"), "keywords", true),
+        (Some("timeout_x"), "keywords", true),
+        (None, "keywords", true),
+        (Some("named"), "keywords", true),
+        (Some("named"), "claude-sonnet-5-5", false),
+    ];
+    let mut zids = Vec::new();
+    for (i, (word, topic, _)) in cases.iter().enumerate() {
+        let zid = 600 + i as i32;
+        f.conversation(zid, 3);
+        let digest = format!("digest{zid}");
+        let (source, _) = keyword_source(&f, zid, &digest);
+        named_outcome_by(&f, zid, &source, &digest, topic, true, &namer(), *word);
+        zids.push(zid);
+    }
+    let read = sources_by(&f, &zids, &namer());
+    for ((word, _, again), s) in cases.iter().zip(&read) {
+        assert_eq!(
+            (s.named, s.asked),
+            (!again, !again),
+            "{word:?}: asked again on a later day: {again}"
+        );
+    }
 }
 
 /// A newer keyword run of the same comments (the same selection and

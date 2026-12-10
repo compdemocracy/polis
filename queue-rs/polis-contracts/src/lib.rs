@@ -3,6 +3,8 @@ pub mod admin_page;
 pub mod all_conversations;
 pub mod auth_envelope;
 pub mod bid_to_pid;
+/// The capture facts stored beside a blocs result.
+pub mod blocs_capture;
 pub mod collective_statement;
 pub mod connection;
 pub mod contexts;
