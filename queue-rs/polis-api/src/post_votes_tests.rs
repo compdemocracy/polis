@@ -973,5 +973,8 @@ fn first_contact_startup_requires_the_signing_key_to_match_the_verifier() {
 #[path = "post_votes_observe_tests.rs"]
 mod observe_tests;
 
+#[path = "post_votes_conversations_tests.rs"]
+mod conversations;
+
 #[path = "post_votes_two_route_shadow_tests.rs"]
 mod two_route_shadow;

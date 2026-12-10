@@ -74,6 +74,11 @@ pub(crate) struct Writer {
     /// instead of handing the request back at 100 ms, 250 ms and 1 s. Off,
     /// every bound is what it was before the switch existed.
     pub(crate) wait: bool,
+    /// `POLIS_API_POST_VOTES_CONVERSATIONS` (`Conversations`): the
+    /// conversations whose votes this writer answers. Every other vote is
+    /// handed back before its token is read or any connection is taken
+    /// (`prepare`).
+    pub(crate) conversations: Conversations,
 }
 
 /// What a first contact writes with: a pool of its own on the primary, and the
@@ -174,6 +179,7 @@ impl Writer {
             identity_reads: _,
             first_contact: _,
             wait: _,
+            conversations: _,
         } = self;
         let NotificationPool {
             pool: background_pool,
@@ -217,6 +223,7 @@ impl Writer {
             identity: self.identity_no_write,
             identity_reads: self.identity_reads.as_ref(),
             first_contact: self.first_contact.is_some(),
+            conversations: Some(&self.conversations),
             deadline: if self.wait {
                 wait::ADMISSION
             } else {
@@ -301,6 +308,96 @@ fn first_contact_switch() -> Result<bool> {
         Some("1") => Ok(true),
         Some(_) => anyhow::bail!("{FIRST_CONTACT_SWITCH} must be unset, 0 or 1"),
     }
+}
+
+/// The live writer's conversation list (`Conversations`): the codes of the
+/// conversations whose votes it answers, separated by commas. Unset or empty,
+/// it answers none: every vote is handed back, marked, and Node answers it.
+/// `EVERY_CONVERSATION` alone answers every conversation; nothing else, and no
+/// omission, means that. Any other value stops the process at startup with a
+/// message that names this setting and never its value. Read only by the main
+/// role, and only when `POLIS_API_POST_VOTES=1`: with the writer off, or in
+/// observe mode, it is never read.
+pub(crate) const CONVERSATIONS_SETTING: &str = "POLIS_API_POST_VOTES_CONVERSATIONS";
+
+/// The one value of `CONVERSATIONS_SETTING` that answers every conversation.
+/// It holds a hyphen, so it can never be a conversation code (ASCII letters
+/// and digits, `request_reasoned`), and a list can never spell it.
+pub(crate) const EVERY_CONVERSATION: &str = "all-conversations";
+
+/// The reason a vote for a conversation the writer does not answer is handed
+/// back: the one word the request's access line carries for it
+/// (`HANDBACK_REASON`), so that listed and unlisted votes can be counted.
+pub(crate) const UNLISTED: &str = "conversation_unlisted";
+
+/// The longest code a list may hold: the longest `request_reasoned` reads.
+const CONVERSATION_CODE_MAX: usize = 100;
+
+/// Which conversations' votes the live writer answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Conversations {
+    /// These codes, exactly as the request names its conversation. Empty, it
+    /// answers none. Another code of a listed conversation is not listed.
+    Listed(std::collections::BTreeSet<String>),
+    /// `EVERY_CONVERSATION`: every conversation.
+    Every,
+}
+
+impl Conversations {
+    /// Reads `CONVERSATIONS_SETTING`'s value: None when it is unset.
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self> {
+        let malformed = || {
+            anyhow::anyhow!(
+                "{CONVERSATIONS_SETTING} must be unset, empty, {EVERY_CONVERSATION}, or conversation codes (ASCII letters and digits, at most {CONVERSATION_CODE_MAX} each) separated by commas, each named once"
+            )
+        };
+        let value = match value {
+            None | Some("") => return Ok(Self::Listed(Default::default())),
+            Some(EVERY_CONVERSATION) => return Ok(Self::Every),
+            Some(value) => value,
+        };
+        let mut codes = std::collections::BTreeSet::new();
+        for code in value.split(',') {
+            let shaped = !code.is_empty()
+                && code.len() <= CONVERSATION_CODE_MAX
+                && code.bytes().all(|b| b.is_ascii_alphanumeric());
+            if !shaped || !codes.insert(code.to_owned()) {
+                return Err(malformed());
+            }
+        }
+        Ok(Self::Listed(codes))
+    }
+
+    /// `CONVERSATIONS_SETTING` from the environment. A value that is not
+    /// UTF-8 is malformed, never read as unset.
+    fn from_env() -> Result<Self> {
+        match std::env::var(CONVERSATIONS_SETTING) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => Self::parse(Some(",")),
+        }
+    }
+
+    /// Whether the writer answers a vote for the conversation `code` names.
+    pub(crate) fn answers(&self, code: &str) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Listed(codes) => codes.contains(code),
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The live writer's own reason for a hand-back, for the request's access
+    /// line (`route::handle`): only `UNLISTED` is recorded. A fixed word: never
+    /// the conversation, the participant or the vote.
+    pub(crate) static HANDBACK_REASON: std::cell::Cell<Option<&'static str>>;
+}
+
+/// Records `reason` for the request's access line; outside a request (a test
+/// that calls the handler directly) nothing is recorded.
+fn name_handback(reason: &'static str) {
+    let _ = HANDBACK_REASON.try_with(|cell| cell.set(Some(reason)));
 }
 
 /// The first contact signs the tokens this writer later verifies. A signing
@@ -461,6 +558,9 @@ pub(crate) fn configure(
         observer.compare = observe::compare_from_env()?;
         return Ok(Configured::Observe(observer));
     }
+    // The live writer's conversation list: read only here, after observe mode
+    // has returned, so neither observe mode nor a writer that is off reads it.
+    let conversations = Conversations::from_env()?;
     let first_contact = if first_contact {
         let keys = polis_auth::keys::Keys::from_env()
             .map_err(|error| anyhow::anyhow!("{FIRST_CONTACT_SWITCH}=1: {error:?}"))?;
@@ -521,6 +621,7 @@ pub(crate) fn configure(
         },
         first_contact,
         wait: waiting,
+        conversations,
     }))
 }
 
@@ -537,6 +638,8 @@ struct Admission<'a> {
     identity_reads: Option<&'a Arc<db::Pool>>,
     /// The live writer's first-contact switch; always false in observe mode.
     first_contact: bool,
+    /// The live writer's conversation list; always None in observe mode.
+    conversations: Option<&'a Conversations>,
     /// How long admission may take: `ADMISSION_DEADLINE`, or with the wait
     /// switch `wait::ADMISSION`.
     deadline: Duration,
@@ -1523,6 +1626,15 @@ async fn prepare(
         request_reasoned(req).map(|(cid, raw)| (cid, raw, None))
     }
     .map_err(Refused::handback)?;
+    // The conversation list, before the token, the admin refusal and any
+    // connection: a vote for a conversation the live writer does not answer
+    // is handed back, marked, and Node answers it. Observe mode has no list.
+    if writer
+        .conversations
+        .is_some_and(|conversations| !conversations.answers(&cid))
+    {
+        return Err(Refused::handback(UNLISTED));
+    }
     let auth = req.headers.get("authorization");
     let now = (crate::clock::now_ms() / 1000.0) as u64;
     let mut account = None;
@@ -1811,7 +1923,12 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         first_contact,
     } = match prepare(app, writer.admission(), req, res).await {
         Ok(prepared) => prepared,
-        Err(refused) => return refused.out,
+        Err(refused) => {
+            if refused.reason == UNLISTED {
+                name_handback(UNLISTED);
+            }
+            return refused.out;
+        }
     };
     // Once the process is stopping nothing more is dispatched: this vote is
     // handed back, marked, and nginx gives it to Node (`crate::shutdown`). A
