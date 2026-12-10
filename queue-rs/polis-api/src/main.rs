@@ -842,7 +842,7 @@ fn participant_keys() -> Result<Option<polis_auth::keys::Keys>> {
 
 /// The main role's live vote writer as startup builds it from the settings,
 /// before any pool connects: None when it is off. The writer's participant key
-/// falls back to `keys`. Startup builds it here.
+/// falls back to `keys`. Startup and `--check-vote-writer` both build it here.
 fn configured_vote_writer(
     keys: Option<&polis_auth::keys::Keys>,
 ) -> Result<Option<post_votes::Writer>> {
@@ -870,6 +870,93 @@ async fn vote_writer(
     };
     writer.check_can_write_until(deadline).await?;
     Ok(Some(writer))
+}
+
+/// What `polis-api --check-vote-writer` found: its one line and exit status.
+#[derive(Debug, PartialEq, Eq)]
+enum VoteWriterCheck {
+    /// The main role would build no live vote writer.
+    Off,
+    /// It would, and its startup check passed.
+    Ok,
+    /// It would refuse to start: a pool's name, a setting's name, a right, or
+    /// `deadline`. Never a value.
+    Refused(String),
+}
+
+impl VoteWriterCheck {
+    fn line(&self) -> String {
+        match self {
+            Self::Off => "vote writer check: off".to_owned(),
+            Self::Ok => "vote writer check: ok".to_owned(),
+            Self::Refused(name) => format!("vote writer check: refused: {name}"),
+        }
+    }
+
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Off | Self::Ok => 0,
+            Self::Refused(_) => 3,
+        }
+    }
+}
+
+/// `polis-api --check-vote-writer`: with the settings, files and mounts the
+/// process would start with, whether the main live vote writer would start.
+/// It reads the settings as startup does (`participant_keys`,
+/// `configured_vote_writer`) and runs the same startup check
+/// (`Writer::check_can_write_until`) on every pool startup checks. It binds
+/// no listener, builds no other route's pools, starts no background work and
+/// writes nothing. The whole check, the settings included, ends by
+/// `deadline`.
+async fn check_vote_writer(deadline: tokio::time::Instant) -> VoteWriterCheck {
+    use post_votes::write_check::refusal_name;
+    match shadow::role() {
+        Ok(shadow::Role::Main) => {}
+        Ok(shadow::Role::Shadow) => return VoteWriterCheck::Off,
+        Err(_) => return VoteWriterCheck::Refused("POLIS_API_ROLE".to_owned()),
+    }
+    let checked = tokio::time::timeout_at(deadline, async {
+        let keys = participant_keys();
+        let writer = match configured_vote_writer(keys.as_ref().ok().and_then(Option::as_ref)) {
+            Ok(None) => return VoteWriterCheck::Off,
+            Ok(Some(writer)) => writer,
+            Err(error) => {
+                return VoteWriterCheck::Refused(refusal_name(
+                    keys.as_ref().err().unwrap_or(&error),
+                ));
+            }
+        };
+        if let Err(error) = &keys {
+            return VoteWriterCheck::Refused(refusal_name(error));
+        }
+        match writer.check_can_write_until(deadline).await {
+            Ok(()) => VoteWriterCheck::Ok,
+            Err(error) => VoteWriterCheck::Refused(refusal_name(&error)),
+        }
+    })
+    .await;
+    checked.unwrap_or_else(|_| VoteWriterCheck::Refused("deadline".to_owned()))
+}
+
+/// Runs `check_vote_writer` within `post_votes::write_check::DEADLINE`, prints
+/// its one line on standard output, and gives the exit status: 0 for off or
+/// ok, 3 for a refusal. Work a deadline cut is not waited for.
+fn check_vote_writer_main() -> i32 {
+    let deadline = tokio::time::Instant::now() + post_votes::write_check::DEADLINE;
+    let verdict = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => {
+            let verdict = runtime.block_on(check_vote_writer(deadline));
+            runtime.shutdown_background();
+            verdict
+        }
+        Err(_) => VoteWriterCheck::Refused("deadline".to_owned()),
+    };
+    println!("{}", verdict.line());
+    verdict.exit_code()
 }
 
 // Keep startup construction in one place so tests observe the same pools as main.
@@ -2148,6 +2235,7 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("check-topic-report-reader") => return topic_report_reader().map(|_| ()),
         Some("check-blocs-reader") => return blocs_reader().map(|_| ()),
+        Some("--check-vote-writer") => std::process::exit(check_vote_writer_main()),
         _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

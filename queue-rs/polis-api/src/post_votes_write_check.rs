@@ -226,6 +226,20 @@ pub(crate) enum Refusal {
     Deadline,
 }
 
+impl Refusal {
+    /// The one name the check-only invocation prints for it: the pool, the
+    /// first right missing, or `deadline`.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Unreachable(pool) | Self::NotWritable(pool) => (*pool).to_owned(),
+            Self::Lacks(pool, missing) => missing
+                .first()
+                .map_or_else(|| (*pool).to_owned(), |(right, _)| right.missing()),
+            Self::Deadline => "deadline".to_owned(),
+        }
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -336,8 +350,8 @@ impl Writer {
     }
 
     /// The startup check (the module's comment says what it proves and why it
-    /// writes nothing), within `DEADLINE` from now: what `startup` runs
-    /// (`check_can_write_until`), for the tests.
+    /// writes nothing), within `DEADLINE` from now: what `startup` and
+    /// `--check-vote-writer` run (`check_can_write_until`), for the tests.
     #[cfg(test)]
     pub(crate) async fn check_can_write(&self) -> Result<()> {
         self.check_can_write_until(tokio::time::Instant::now() + DEADLINE)
@@ -444,3 +458,65 @@ const RIGHTS: &str = "select case r.kind
   from unnest($1::text[], $2::text[], $3::text[], $4::text[])
     with ordinality as r(kind, object, detail, extra, n)
   order by r.n";
+
+/// The settings the vote writer reads at startup, each by its name. A
+/// refusal before any pool is checked names the first of these its message
+/// names, and nothing else of it.
+const SETTINGS: &[&str] = &[
+    "POLIS_API_POST_VOTES",
+    IDENTITY_NO_WRITE_SWITCH,
+    FIRST_CONTACT_SWITCH,
+    WAIT_SWITCH,
+    CONVERSATIONS_SETTING,
+    LOGIN,
+    "POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE",
+    "POLIS_API_PARTICIPANT_READS",
+    "POLIS_API_ROLE",
+    "POLIS_API_DB_TRANSPORT",
+    "POLIS_API_DB_PASSWORD_FILE",
+    "POLIS_API_WRITER_PRIORITIES_CACHE_BYTES",
+    "POLIS_JWT_ISSUER",
+    "POLIS_JWT_AUDIENCE",
+    "TOPICAL_COMMENT_RATIO",
+    "SHOULD_USE_TRANSLATION_API",
+    "ADMIN_UIDS",
+    "JWT_PRIVATE_KEY",
+    "JWT_PRIVATE_KEY_PATH",
+    "JWT_PUBLIC_KEY",
+    "JWT_PUBLIC_KEY_PATH",
+];
+
+/// Refusals whose message names no setting, and the setting each is about.
+const UNNAMED: &[(&str, &str)] = &[
+    (
+        "explicit ordinary next-statement selection",
+        "TOPICAL_COMMENT_RATIO",
+    ),
+    ("explicit primary database", LOGIN),
+];
+
+/// The one name `--check-vote-writer` prints for a refusal: for the startup
+/// check's, its first pool, right or the deadline (`Refusal::name`); for a
+/// setting refused before any pool was checked, the first setting of
+/// `SETTINGS` its message names, matched as a whole word. Only a name from
+/// this file is ever returned, never text of the error. A message that names
+/// none of them is reported as the writer's switch.
+pub(crate) fn refusal_name(error: &anyhow::Error) -> String {
+    if let Some(Refused(refusals)) = error.downcast_ref::<Refused>() {
+        return refusals
+            .first()
+            .map_or_else(|| "deadline".to_owned(), Refusal::name);
+    }
+    let text = format!("{error:#}");
+    let named = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find_map(|word| SETTINGS.iter().find(|name| **name == word));
+    if let Some(name) = named {
+        return (*name).to_owned();
+    }
+    UNNAMED
+        .iter()
+        .find(|(phrase, _)| text.contains(phrase))
+        .map_or("POLIS_API_POST_VOTES", |(_, name)| name)
+        .to_owned()
+}

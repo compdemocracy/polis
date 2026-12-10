@@ -314,10 +314,78 @@ fn a_silent_database_ends_the_check_at_its_one_deadline() {
     for value in [LOGIN, PASSWORD, "127.0.0.1"] {
         assert!(!message.contains(value), "a value leaked: {message}");
     }
+    assert_eq!(write_check::refusal_name(&error), "deadline");
     // The connection the deadline cut is not waited for.
     rt.shutdown_background();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     holder.join().unwrap();
+}
+
+#[test]
+fn a_refusal_is_named_by_a_pool_a_right_or_a_setting_and_nothing_else() {
+    use write_check::{Refusal, Refused};
+    let refused = |refusals: Vec<Refusal>| anyhow::Error::new(Refused(refusals));
+    assert_eq!(
+        write_check::refusal_name(&refused(vec![
+            Refusal::Lacks(
+                "vote append pool",
+                vec![(Right::Function("now_as_millis()"), true)]
+            ),
+            Refusal::Unreachable("notification pool"),
+        ])),
+        "EXECUTE on now_as_millis()"
+    );
+    assert_eq!(
+        write_check::refusal_name(&refused(vec![Refusal::Lacks(
+            "first contact pool",
+            vec![(Right::Table("stars", "INSERT"), false)]
+        )])),
+        "INSERT on stars"
+    );
+    assert_eq!(
+        write_check::refusal_name(&refused(vec![Refusal::NotWritable("vote append pool")])),
+        "vote append pool"
+    );
+    assert_eq!(
+        write_check::refusal_name(&refused(vec![Refusal::Unreachable("commit look pool")])),
+        "commit look pool"
+    );
+    // A setting refused before any pool: the first setting its message
+    // names, as a whole word; never anything else of the message.
+    for (message, name) in [
+        (
+            "POLIS_API_POST_VOTES_FIRST_CONTACT=1 requires the participant signing key (JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_PATH)",
+            "POLIS_API_POST_VOTES_FIRST_CONTACT",
+        ),
+        (
+            "POLIS_API_POST_VOTES must be unset, 0, 1 or observe",
+            "POLIS_API_POST_VOTES",
+        ),
+        (
+            "post votes requires explicit ordinary next-statement selection",
+            "TOPICAL_COMMENT_RATIO",
+        ),
+        (
+            "post votes requires an explicit primary database: environment variable not found",
+            "POLIS_API_POST_VOTES_DATABASE_URL",
+        ),
+        // A value that looks like a setting is not one this file names.
+        (
+            "invalid value POLIS_API_POST_VOTES_SECRETX at private-host",
+            "POLIS_API_POST_VOTES",
+        ),
+    ] {
+        assert_eq!(
+            write_check::refusal_name(&anyhow::anyhow!("{message}")),
+            name,
+            "{message}"
+        );
+    }
+    let conversations = Conversations::parse(Some("all-conversations")).unwrap_err();
+    assert_eq!(
+        write_check::refusal_name(&conversations),
+        "POLIS_API_POST_VOTES_CONVERSATIONS"
+    );
 }
 
 fn app_with(writer: Option<Writer>) -> Arc<App> {
@@ -752,6 +820,10 @@ mod database {
                 ],
                 "{message}"
             );
+            assert_eq!(
+                write_check::refusal_name(&error),
+                "EXECUTE on now_as_millis()"
+            );
             assert!(
                 message.starts_with("vote writer startup check failed: "),
                 "{message}"
@@ -804,6 +876,7 @@ mod database {
             message.contains("is on a database in recovery, or its transactions are read-only"),
             "{message}"
         );
+        assert_eq!(write_check::refusal_name(&error), "vote append pool");
         assert_eq!(written(&db), before, "the check wrote something");
         drop(live);
     }
