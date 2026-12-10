@@ -5,13 +5,52 @@ use crate::{
     js::{self, Js, Obj},
     lru::Lru,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use postgres::{Client, types::Type};
 use std::{
     collections::HashMap,
     sync::{Arc, Condvar, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+// Admission uses tuple metadata only. The smaller stored-byte budgets for
+// compressed columns keep multi-megabyte decoded documents out even when
+// they contain long repeats. No JSON-to-text cast belongs in this check.
+const MAX_DOCUMENT_BYTES: i32 = 1024 * 1024;
+const MAX_PGLZ_BYTES: i32 = 48 * 1024;
+const MAX_COMPRESSED_BYTES: i32 = 16 * 1024;
+// A jsonb number can take more space when rendered as text.
+const MAX_PRIORITY_TEXT_BYTES: i32 = MAX_DOCUMENT_BYTES;
+const CACHE_LIFETIME: Duration = Duration::from_secs(3);
+const MAX_FAILED_GENERATIONS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Oversize,
+    ProjectionOversize,
+    Read,
+    Deferred,
+    Deadline,
+    Changed,
+}
+impl Refusal {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Oversize => "priority_oversize",
+            Self::ProjectionOversize => "priority_text_oversize",
+            Self::Read => "priority_read",
+            Self::Deferred => "priority_deferred",
+            Self::Deadline => "deadline",
+            Self::Changed => "priority_changed",
+        }
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+impl std::error::Error for Refusal {}
 
 type Key = (String, i32);
 #[derive(Clone)]
@@ -20,14 +59,22 @@ struct Entry {
     tick: i64,
     data: Arc<Js>,
 }
-type Outcome = std::result::Result<Option<Entry>, String>;
+type Outcome = std::result::Result<Option<Entry>, (Option<Refusal>, String)>;
 #[derive(Default)]
 struct Flight {
     outcome: Mutex<Option<Outcome>>,
     ready: Condvar,
 }
+#[derive(Clone, Copy)]
+struct FailedGeneration {
+    tick: i64,
+    // A document refusal lasts for the generation. A failed database operation
+    // can recover without a new generation.
+    retry_at: Option<Instant>,
+}
 struct State {
     cache: Lru<Key, Option<Entry>>,
+    failed: Lru<Key, FailedGeneration>,
     flights: HashMap<Key, Arc<Flight>>,
 }
 pub(crate) struct Priorities {
@@ -42,6 +89,7 @@ impl Priorities {
         Self {
             state: Mutex::new(State {
                 cache: Lru::new(size),
+                failed: Lru::new(size.min(MAX_FAILED_GENERATIONS)),
                 flights: HashMap::new(),
             }),
             #[cfg(test)]
@@ -69,20 +117,82 @@ impl Priorities {
         deadline: Instant,
     ) -> Result<Option<Arc<Js>>> {
         Ok(self
-            .read_with_tick_until(c, zid, env, deadline)?
+            .read_with_tick_until(c, zid, env, deadline, None)?
             .map(|(data, _)| data))
     }
-    /// `read_until`, with the math generation the priorities came from.
+    pub(crate) fn fresh(&self, zid: i32, env: &str) -> Result<Option<(Arc<Js>, i64)>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("priority cache lock"))?;
+        Ok(state
+            .cache
+            .get(&(env.to_owned(), zid))
+            .flatten()
+            .filter(|entry| entry.until > now_ms())
+            .map(|entry| (entry.data, entry.tick)))
+    }
+
+    /// The ordinary route already reads the conversation. Its query includes
+    /// the committed tick so even a cancelled SQL projection has a known
+    /// generation. The projection checks the tick again in its own snapshot.
     pub(crate) fn read_with_tick_until(
         &self,
         c: &mut Client,
         zid: i32,
         env: &str,
         deadline: Instant,
+        observed_tick: Option<i64>,
     ) -> Result<Option<(Arc<Js>, i64)>> {
+        let key = (env.to_owned(), zid);
         Ok(self
-            .load_entry((env.to_owned(), zid), deadline, |cached| {
-                refresh(c, zid, env, cached)
+            .load_entry(key.clone(), deadline, |cached| {
+                let failed_tick = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("priority cache lock"))?
+                    .failed
+                    .get(&key)
+                    .filter(|failure| failure.retry_at.is_none_or(|at| Instant::now() < at))
+                    .map(|failure| failure.tick);
+                if observed_tick.is_some() && failed_tick == observed_tick {
+                    return Err(Refusal::Deferred.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Refusal::Deadline.into());
+                }
+                let mut reading_tick = observed_tick;
+                // The HTTP deadline bounds the caller. Keep a successful refresh
+                // in the cache even if the caller has already handed back.
+                let result = refresh(c, zid, env, cached, failed_tick, &mut reading_tick);
+                let (error, tick) = match (result, reading_tick) {
+                    (Err(error), Some(tick)) => (error, tick),
+                    (result, _) => return result,
+                };
+                let (error, retry_at) = match error.downcast_ref::<Refusal>() {
+                    Some(Refusal::Changed | Refusal::Deferred | Refusal::Deadline) => {
+                        return Err(error);
+                    }
+                    Some(Refusal::Oversize | Refusal::ProjectionOversize | Refusal::Read) => {
+                        (error, None)
+                    }
+                    None => {
+                        // Postgres can reject the JSON during projection, before
+                        // returning a row. Class 22 identifies a data exception.
+                        let data_error = error
+                            .downcast_ref::<postgres::Error>()
+                            .and_then(postgres::Error::code)
+                            .is_some_and(|code| code.code().starts_with("22"));
+                        let retry_at = (!data_error).then(|| Instant::now() + CACHE_LIFETIME);
+                        (error.context(Refusal::Read), retry_at)
+                    }
+                };
+                self.state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("priority cache lock"))?
+                    .failed
+                    .set(key, FailedGeneration { tick, retry_at });
+                Err(error)
             })?
             .map(|entry| (entry.data, entry.tick)))
     }
@@ -136,7 +246,7 @@ impl Priorities {
                 result
                     .as_ref()
                     .map(Clone::clone)
-                    .map_err(|e| format!("{e:#}")),
+                    .map_err(|e| (e.downcast_ref::<Refusal>().copied(), e.to_string())),
             );
             return result;
         }
@@ -168,7 +278,8 @@ impl Priorities {
         match outcome.as_ref() {
             Some(Ok(Some(entry))) if entry.until > now_ms() => Ok(Some(entry.clone())),
             Some(Ok(None)) => Ok(None),
-            Some(Err(error)) => bail!("{error}"),
+            Some(Err((Some(reason), _))) => Err((*reason).into()),
+            Some(Err((None, error))) => bail!("{error}"),
             _ => bail!("priority flight unavailable"),
         }
     }
@@ -218,54 +329,90 @@ impl Leader<'_> {
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.complete(Err("priority read interrupted".into()));
+            self.complete(Err((None, "priority read interrupted".into())));
         }
     }
 }
-fn refresh(c: &mut Client, zid: i32, env: &str, cached: Option<Entry>) -> Result<Option<Entry>> {
-    let tick = cached.as_ref().map(|entry| entry.tick);
-    // Explicit parameter types batch Parse/Bind/Execute into one exchange.
-    // CASE does not evaluate or transfer the JSONB projection on a cache hit.
-    // A missing priority field is distinct from a reused generation (SQL NULL).
-    //
-    // `data` is jsonb in a database built from the migrations and json in
-    // installations older than them. Nothing here remembers which: the
-    // server resolves `->` and the inner CASE against the column it is
-    // reading, each time the statement runs. Only the arm of the column's
-    // own type is evaluated, and its cast is to the type the column already
-    // has, so it does nothing; the other arm's cast, which would convert the
-    // whole document, never runs. A column of any other type has no `->` and
-    // fails the statement.
-    let rows = c.query_typed(
-        "select math_tick, case when math_tick = $3 then null else \
-           case pg_typeof(data) \
-             when 'pg_catalog.jsonb'::regtype then jsonb_typeof(data::jsonb) \
-             when 'pg_catalog.json'::regtype then json_typeof(data::json) \
-           end \
-         end, \
-         case when math_tick = $3 then null else (data->'comment-priorities')::text end \
-         from math_main where zid=$1 and math_env=$2 and math_tick>=0",
-        &[(&zid, Type::INT4), (&env, Type::TEXT), (&tick, Type::INT8)],
+fn refresh(
+    c: &mut Client,
+    zid: i32,
+    env: &str,
+    cached: Option<Entry>,
+    failed_tick: Option<i64>,
+    reading_tick: &mut Option<i64>,
+) -> Result<Option<Entry>> {
+    let cached_tick = cached.as_ref().map(|entry| entry.tick);
+    // Only the admitted arm evaluates either JSON operation. Materialize
+    // the projected text once, so checking its length never projects twice.
+    let row = c.query_typed_opt(
+        "with projection as materialized (
+           select math_tick,
+             case when $4 is not null and math_tick <> $4 then 'changed'
+                  when math_tick = $5 then 'deferred'
+                  when math_tick = $3 then 'cached'
+                  when pg_column_size(data) > case coalesce(pg_column_compression(data), 'plain')
+                         when 'plain' then $6
+                         when 'pglz' then $8
+                         else $9 end then 'oversize'
+                  else 'read' end as action, data
+           from math_main where zid=$1 and math_env=$2 and math_tick>=0
+         ), weights as materialized (
+           select math_tick, action,
+             case when action='read' then
+               case pg_typeof(data)
+                 when 'pg_catalog.jsonb'::regtype then jsonb_typeof(data::jsonb)
+                 when 'pg_catalog.json'::regtype then json_typeof(data::json)
+               end end as shape,
+             case when action='read' then (data->'comment-priorities')::text end as weights
+           from projection
+         )
+         select math_tick, action, shape, octet_length(weights) > $7,
+                case when octet_length(weights) <= $7 then weights end from weights",
+        &[
+            (&zid, Type::INT4),
+            (&env, Type::TEXT),
+            (&cached_tick, Type::INT8),
+            (&*reading_tick, Type::INT8),
+            (&failed_tick, Type::INT8),
+            (&MAX_DOCUMENT_BYTES, Type::INT4),
+            (&MAX_PRIORITY_TEXT_BYTES, Type::INT4),
+            (&MAX_PGLZ_BYTES, Type::INT4),
+            (&MAX_COMPRESSED_BYTES, Type::INT4),
+        ],
     )?;
-    let Some(row) = rows.first() else {
+    let Some(row) = row else {
         return Ok(None);
     };
     let current: i64 = row.try_get(0)?;
-    if let Some(mut entry) = cached.filter(|entry| entry.tick == current) {
-        entry.until = now_ms() + 3000.0;
-        return Ok(Some(entry));
+    *reading_tick = Some(current);
+    match row.try_get::<_, &str>(1)? {
+        "changed" => return Err(Refusal::Changed.into()),
+        "deferred" => return Err(Refusal::Deferred.into()),
+        "oversize" => return Err(Refusal::Oversize.into()),
+        "cached" => {
+            let mut entry = cached.ok_or_else(|| anyhow::anyhow!("missing cached priorities"))?;
+            entry.until = now_ms() + CACHE_LIFETIME.as_millis() as f64;
+            return Ok(Some(entry));
+        }
+        _ => {}
     }
-    if row.try_get::<_, Option<String>>(1)?.as_deref() != Some("object") {
-        bail!("unsupported math shape");
+    if row.try_get::<_, Option<bool>>(3)? == Some(true) {
+        return Err(Refusal::ProjectionOversize.into());
+    }
+    if row.try_get::<_, Option<&str>>(2)? != Some("object") {
+        return Err(anyhow::anyhow!("unsupported math shape").context(Refusal::Read));
     }
     // Retain the small wrapper so selection's missing/null/array semantics are
     // unchanged. No unrelated math fields are parsed, cloned or retained.
     let mut obj = Obj::new();
-    if let Some(text) = row.try_get::<_, Option<String>>(2)? {
-        obj.set("comment-priorities", js::parse(&text)?);
+    if let Some(text) = row.try_get::<_, Option<&str>>(4)? {
+        obj.set(
+            "comment-priorities",
+            js::parse(text).context(Refusal::Read)?,
+        );
     }
     Ok(Some(Entry {
-        until: now_ms() + 3000.0,
+        until: now_ms() + CACHE_LIFETIME.as_millis() as f64,
         tick: current,
         data: Arc::new(Js::Obj(obj)),
     }))
@@ -283,7 +430,7 @@ mod tests {
     };
     fn entry() -> Entry {
         Entry {
-            until: now_ms() + 3000.0,
+            until: now_ms() + CACHE_LIFETIME.as_millis() as f64,
             tick: 0,
             data: Arc::new(Js::Obj(Obj::new())),
         }
