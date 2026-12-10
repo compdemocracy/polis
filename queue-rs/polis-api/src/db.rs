@@ -305,7 +305,7 @@ impl Pool {
         T: Send + 'static,
         F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
     {
-        self.with_acquire_policy(None, f).await
+        self.with_acquire_policy(None, None, f).await
     }
 
     /// Wait for an already dispatched write within its pool's acquisition
@@ -322,13 +322,28 @@ impl Pool {
         T: Send + 'static,
         F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
     {
-        self.with_acquire_policy(Some((alarm_after, Box::new(alarm))), f)
+        self.with_acquire_policy(Some((alarm_after, Box::new(alarm))), None, f)
             .await
+    }
+
+    /// Do not open a startup-check connection after its blocking-queue wait
+    /// has consumed the whole process deadline.
+    pub(crate) async fn with_startup_deadline<T, F>(
+        self: &Arc<Self>,
+        deadline: Instant,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
+    {
+        self.with_acquire_policy(None, Some(deadline), f).await
     }
 
     async fn with_acquire_policy<T, F>(
         self: &Arc<Self>,
         alarm: Option<(Duration, Box<dyn FnOnce() + Send>)>,
+        startup_deadline: Option<Instant>,
         f: F,
     ) -> Result<T>
     where
@@ -402,6 +417,9 @@ impl Pool {
         let observation = crate::db_connect::OBSERVATION.try_with(Arc::clone).ok();
         tokio::task::spawn_blocking(move || -> Result<T> {
             let _permit = permit;
+            if startup_deadline.is_some_and(|until| Instant::now() >= until) {
+                return Err(unavailable("startup deadline"));
+            }
             #[cfg(all(test, feature = "db-tests"))]
             struct Completion<'a>(&'a PoolEvidence, bool);
             #[cfg(all(test, feature = "db-tests"))]

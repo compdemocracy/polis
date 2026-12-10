@@ -197,6 +197,25 @@ further web box adds 14 more beside its 51-59. polis-api's other pools (its
 common pool, `POLIS_API_DB_POOL`, and each Rust route's own) and the shadow
 services' pools are not counted in this section.
 
+The main process checks each enabled vote writer pool before serving requests.
+Startup refuses an invalid writer setting, a pool that cannot connect, a writing
+pool on a standby or in a read-only transaction, or a login missing a required
+right. The check reads privileges on the writer's login and calls
+`now_as_millis()` in a read-only transaction. It takes no participant lock
+and spends no sequence value. One 20-second deadline covers runtime setup,
+key, password and CA file reads, all pool checkouts and cleanup before the
+check-only command exits.
+
+Run `polis-api --check-vote-writer` with the service's settings and mounts to
+check the writer without starting a listener. It prints one line on standard
+output and leaves standard error empty.
+
+| Output | Exit code | Meaning |
+| --- | --- | --- |
+| `vote writer check: off` | 0 | This role would start without a live vote writer. |
+| `vote writer check: ok` | 0 | All enabled writer pools passed. |
+| `vote writer check: refused: <name>` | 3 | The name identifies a setting, pool or missing right. A check that runs out of time names `deadline`. |
+
 ### Docker Concerns
 
 - **`TAG`** selects Compose image tags; defaults to `dev` at [Compose:242](../docker-compose.yml#L242). Project naming is configured separately.

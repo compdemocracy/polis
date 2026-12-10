@@ -13,7 +13,7 @@
 //! deadline (`DEADLINE`).
 //!
 //! It asks the database's privilege functions (`has_table_privilege` and its
-//! siblings) and two settings, which read the catalog and nothing else, so it
+//! siblings) and two settings, then calls the timestamp helper in a read-only transaction. It
 //! writes nothing: no vote, no participant, no row anyone or the math would
 //! see. A trial write in a transaction rolled back at the end would not do: a
 //! vote must name a conversation and a participant that exist, so it needs
@@ -33,9 +33,7 @@
 //! one; `pid_auto`'s statements are checked, as the first contact pool's
 //! rights), a row-level policy, a constraint a real row would break, a right
 //! revoked or a failover after startup, and an error at commit. Those still
-//! fail a vote, and the vote is answered as any failed vote is. It can also
-//! refuse a login that holds a right through column grants alone where a table
-//! right is asked for.
+//! fail a vote, and the vote is answered as any failed vote is.
 use super::*;
 
 /// The setting every message names: the writer's login is in it.
@@ -53,14 +51,16 @@ pub(crate) static PASSED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// One right a pool's statements need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Right {
-    /// A privilege on a table or view: `SELECT`, `INSERT` or `UPDATE`.
-    Table(&'static str, &'static str),
+    /// The referenced columns, or every current column for a wildcard projection.
+    Columns(&'static str, &'static str, &'static str),
+    /// A function needed only on a particular installed schema.
+    ConditionalFunction(&'static str, &'static str),
     /// A privilege on at least one column of a table: `SELECT ... FOR SHARE`
     /// needs `UPDATE` on one.
     AnyColumn(&'static str, &'static str),
     /// A privilege on one named column of a table: (table, column, privilege).
     Column(&'static str, &'static str, &'static str),
-    /// `USAGE` on the sequence behind a column's default, which an insert that
+    /// `USAGE` or `UPDATE` on the sequence behind a column's default, which an insert that
     /// leaves the column out takes its value from. A column with no sequence
     /// asks for none.
     Sequence(&'static str, &'static str),
@@ -72,7 +72,10 @@ impl Right {
     /// The four text columns the rights query reads.
     fn columns(self) -> [&'static str; 4] {
         match self {
-            Self::Table(table, privilege) => ["table", table, privilege, ""],
+            Self::Columns(table, privilege, columns) => ["columns", table, privilege, columns],
+            Self::ConditionalFunction(signature, condition) => {
+                ["conditional", signature, "EXECUTE", condition]
+            }
             Self::AnyColumn(table, privilege) => ["any column", table, privilege, ""],
             Self::Column(table, column, privilege) => ["column", table, privilege, column],
             Self::Sequence(table, column) => ["sequence", table, column, ""],
@@ -83,7 +86,7 @@ impl Right {
     /// What is missing, in the words of a message: the right and its object.
     pub(crate) fn missing(self) -> String {
         match self {
-            Self::Table(table, privilege) => format!("{privilege} on {table}"),
+            Self::Columns(table, privilege, _) => format!("{privilege} on {table}"),
             Self::AnyColumn(table, privilege) => {
                 format!("{privilege} on a column of {table}")
             }
@@ -91,9 +94,11 @@ impl Right {
                 format!("{privilege} on {table}.{column}")
             }
             Self::Sequence(table, column) => {
-                format!("USAGE on the sequence of {table}.{column}")
+                format!("USAGE or UPDATE on the sequence of {table}.{column}")
             }
-            Self::Function(signature) => format!("EXECUTE on {signature}"),
+            Self::Function(signature) | Self::ConditionalFunction(signature, _) => {
+                format!("EXECUTE on {signature}")
+            }
         }
     }
 }
@@ -106,14 +111,22 @@ const NOW_AS_MILLIS: Right = Right::Function("now_as_millis()");
 /// (`star`): on the append pool for a member, on the first contact's pool
 /// for a first vote.
 pub(crate) const VOTE: &[Right] = &[
-    Right::Table("votes_latest_unique", "SELECT"),
-    Right::Table("votes_latest_unique", "INSERT"),
+    Right::Columns("votes_latest_unique", "SELECT", "zid,pid,tid,vote,modified"),
+    Right::Columns(
+        "votes_latest_unique",
+        "INSERT",
+        "zid,pid,tid,vote,weight_x_32767,modified",
+    ),
     // `select ... for update` of the latest row.
-    Right::Table("votes_latest_unique", "UPDATE"),
+    Right::AnyColumn("votes_latest_unique", "UPDATE"),
     // `returning created`.
-    Right::Table("votes", "SELECT"),
-    Right::Table("votes", "INSERT"),
-    Right::Table("stars", "INSERT"),
+    Right::Columns("votes", "SELECT", "created"),
+    Right::Columns(
+        "votes",
+        "INSERT",
+        "pid,zid,tid,vote,weight_x_32767,high_priority",
+    ),
+    Right::Columns("stars", "INSERT", "pid,zid,tid,starred,created"),
     NOW_AS_MILLIS,
 ];
 
@@ -122,39 +135,64 @@ pub(crate) const VOTE: &[Right] = &[
 /// when nothing is left to vote on, with the count of the participant's votes
 /// it carries (its `created` defaults to `now_as_millis()`).
 pub(crate) const NOTIFICATIONS: &[Right] = &[
-    Right::Table("participants", "SELECT"),
-    Right::Table("participants", "UPDATE"),
-    Right::Table("event_ptpt_no_more_comments", "INSERT"),
-    Right::Table("votes", "SELECT"),
+    Right::Columns("participants", "SELECT", "zid,uid"),
+    Right::Columns("participants", "UPDATE", "last_interaction,nsli"),
+    Right::Columns(
+        "event_ptpt_no_more_comments",
+        "INSERT",
+        "zid,pid,votes_placed",
+    ),
+    Right::Columns("votes", "SELECT", "zid,pid"),
     NOW_AS_MILLIS,
 ];
 
 /// The server's logging settings, read before an external id, a referrer or
 /// an origin is bound as a parameter (`external_id_may_be_sent`).
-const LOGGING_SETTINGS: Right = Right::Table("pg_catalog.pg_settings", "SELECT");
+const LOG_NAME: Right = Right::Column("pg_catalog.pg_settings", "name", "SELECT");
+const LOG_SETTING: Right = Right::Column("pg_catalog.pg_settings", "setting", "SELECT");
 
 /// With the first-contact switch the notification lane also records where a
 /// new participant came from (`schedule_extended_info`), after reading the
 /// logging settings on the same connection.
 pub(crate) const EXTENDED_INFO: &[Right] = &[
-    Right::Table("participants_extended", "SELECT"),
-    Right::Table("participants_extended", "UPDATE"),
-    LOGGING_SETTINGS,
+    Right::Columns("participants_extended", "SELECT", "referrer,origin,zid,uid"),
+    Right::Columns(
+        "participants_extended",
+        "UPDATE",
+        "referrer,origin,modified",
+    ),
+    LOG_NAME,
+    LOG_SETTING,
 ];
 
 /// Admission and the next comment, on the reads pool: the conversation's code
 /// and rules, the member and its account, the comments, the votes already
 /// cast, the priorities, the counts and the stored translations.
 pub(crate) const READS: &[Right] = &[
-    Right::Table("zinvites", "SELECT"),
-    Right::Table("conversations", "SELECT"),
-    Right::Table("users", "SELECT"),
-    Right::Table("participants", "SELECT"),
-    Right::Table("comments", "SELECT"),
-    Right::Table("votes_latest_unique", "SELECT"),
-    Right::Table("comment_translations", "SELECT"),
-    Right::Table("math_main", "SELECT"),
+    Right::Columns("zinvites", "SELECT", "zid,zinvite"),
+    Right::Columns(
+        "conversations",
+        "SELECT",
+        "owner,zid,is_active,xid_required,use_xid_whitelist,treevite_enabled,strict_moderation",
+    ),
+    Right::Columns("users", "SELECT", "uid,site_id"),
+    Right::Columns("participants", "SELECT", "zid,uid,pid"),
+    Right::Columns("comments", "SELECT", "*"),
+    Right::Columns("votes_latest_unique", "SELECT", "*"),
+    Right::Columns("comment_translations", "SELECT", "*"),
     Right::Function("get_visible_comments(integer)"),
+];
+
+// Both CASE arms in the generation query require EXECUTE at expression
+// initialization. The -> operator is resolved for the installed column type.
+pub(crate) const PRIORITIES: &[Right] = &[
+    Right::Columns("math_main", "SELECT", "zid,math_env,math_tick,data"),
+    Right::Function("pg_catalog.pg_typeof(\"any\")"),
+    Right::Function("pg_catalog.octet_length(text)"),
+    Right::Function("pg_catalog.json_typeof(json)"),
+    Right::Function("pg_catalog.jsonb_typeof(jsonb)"),
+    Right::ConditionalFunction("pg_catalog.json_object_field(json,text)", "json"),
+    Right::ConditionalFunction("pg_catalog.jsonb_object_field(jsonb,text)", "jsonb"),
 ];
 
 /// The identity reads (the identity switch): who an external id's token, a
@@ -162,14 +200,20 @@ pub(crate) const READS: &[Right] = &[
 /// (`xid_account`, which reads whether the user signs in with an account),
 /// the allow-list, and the logging settings before an external id is bound.
 pub(crate) const IDENTITY_READS: &[Right] = &[
-    Right::Table("zinvites", "SELECT"),
-    Right::Table("conversations", "SELECT"),
-    Right::Table("users", "SELECT"),
-    Right::Table("participants", "SELECT"),
-    Right::Table("xids", "SELECT"),
-    Right::Table("xid_whitelist", "SELECT"),
-    Right::Table("oidc_user_mappings", "SELECT"),
-    LOGGING_SETTINGS,
+    Right::Columns("zinvites", "SELECT", "zid,zinvite"),
+    Right::Columns(
+        "conversations",
+        "SELECT",
+        "owner,zid,is_active,xid_required,use_xid_whitelist,treevite_enabled",
+    ),
+    Right::Columns("users", "SELECT", "uid,site_id,is_owner"),
+    Right::Columns("participants", "SELECT", "zid,uid,pid"),
+    Right::Columns("xids", "SELECT", "uid,xid,owner"),
+    Right::Columns("xid_whitelist", "SELECT", "owner,xid"),
+    Right::Column("oidc_user_mappings", "uid", "SELECT"),
+    Right::Function("pg_catalog.set_config(text,text,boolean)"),
+    LOG_NAME,
+    LOG_SETTING,
 ];
 
 /// A first vote's person (`polis_auth::admission::admit_then`): the
@@ -181,19 +225,48 @@ pub(crate) const IDENTITY_READS: &[Right] = &[
 /// participant count), and the transaction's id read before COMMIT. The
 /// vote's own statements follow on the same pool (`VOTE`).
 pub(crate) const FIRST_CONTACT: &[Right] = &[
-    Right::Table("zinvites", "SELECT"),
-    Right::Table("conversations", "SELECT"),
+    Right::Columns("zinvites", "SELECT", "*"),
+    Right::Columns(
+        "conversations",
+        "SELECT",
+        "owner,zid,is_active,xid_required,use_xid_whitelist,treevite_enabled",
+    ),
     Right::AnyColumn("conversations", "UPDATE"),
     Right::Column("conversations", "participant_count", "UPDATE"),
-    Right::Table("users", "SELECT"),
-    Right::Table("users", "INSERT"),
+    Right::Columns("users", "SELECT", "uid"),
+    Right::Columns("users", "INSERT", "created"),
     Right::Sequence("users", "uid"),
     Right::Function("random_polis_site_id()"),
     Right::Function("random_string(integer)"),
-    Right::Table("participants", "SELECT"),
-    Right::Table("participants", "INSERT"),
-    Right::Table("participants_extended", "INSERT"),
-    Right::Table("xids", "SELECT"),
+    Right::Function("pg_catalog.nextval(regclass)"),
+    Right::Function("pg_catalog.random()"),
+    Right::Function("pg_catalog.generate_series(integer,integer)"),
+    Right::Function("pg_catalog.ceil(double precision)"),
+    Right::Function("pg_catalog.substring(text,integer,integer)"),
+    Right::Function("pg_catalog.array_to_string(anyarray,text)"),
+    Right::Function("pg_catalog.float8mul(double precision,double precision)"),
+    Right::Function("pg_catalog.int4(double precision)"),
+    Right::Function("pg_catalog.textcat(text,text)"),
+    Right::Function("pg_catalog.set_config(text,text,boolean)"),
+    Right::ConditionalFunction(
+        "pg_catalog.pg_advisory_xact_lock(integer,integer)",
+        "transaction lock",
+    ),
+    Right::ConditionalFunction(
+        "pg_catalog.pg_advisory_lock(integer,integer)",
+        "session lock",
+    ),
+    Right::ConditionalFunction(
+        "pg_catalog.pg_advisory_unlock(integer,integer)",
+        "session lock",
+    ),
+    Right::Columns("participants_extended", "SELECT", "zid,uid"),
+    Right::Columns("participants", "SELECT", "zid,uid,pid"),
+    Right::Columns("participants", "INSERT", "pid,zid,uid,created"),
+    Right::Columns("participants_extended", "INSERT", "zid,uid"),
+    Right::Columns("xids", "SELECT", "uid"),
+    Right::Function("pg_catalog.max(integer)"),
+    Right::Function("pg_catalog.int4pl(integer,integer)"),
     Right::Function("pg_catalog.txid_current()"),
 ];
 
@@ -320,7 +393,7 @@ impl Writer {
             Step {
                 pool: "admission reads pool",
                 connections: &self.reads,
-                rights: READS.to_vec(),
+                rights: [READS, PRIORITIES].concat(),
                 writes: false,
             },
         ];
@@ -328,7 +401,7 @@ impl Writer {
             plan.push(Step {
                 pool: "identity reads pool",
                 connections: identity_reads,
-                rights: IDENTITY_READS.to_vec(),
+                rights: [IDENTITY_READS, PRIORITIES].concat(),
                 writes: false,
             });
         }
@@ -365,7 +438,14 @@ impl Writer {
         let checked = tokio::time::timeout_at(deadline, async {
             let mut failures = Vec::new();
             for step in self.write_check_plan() {
-                match lacking(step.connections, &step.rights, step.writes).await {
+                match lacking(
+                    step.connections,
+                    &step.rights,
+                    step.writes,
+                    deadline.into_std(),
+                )
+                .await
+                {
                     Ok(Found::Holds) => {}
                     Ok(Found::NotWritable) => failures.push(Refusal::NotWritable(step.pool)),
                     Ok(Found::Lacks(missing)) => failures.push(Refusal::Lacks(step.pool, missing)),
@@ -401,10 +481,15 @@ pub(crate) const WRITABLE: &str = "select not pg_catalog.pg_is_in_recovery()
 /// table, column or function does not exist). An error when the pool cannot
 /// connect or a query fails; the error is never put in a message, since a
 /// connection's error can carry the login's name or its host.
-async fn lacking(connections: &Arc<db::Pool>, rights: &[Right], writes: bool) -> Result<Found> {
+async fn lacking(
+    connections: &Arc<db::Pool>,
+    rights: &[Right],
+    writes: bool,
+    deadline: std::time::Instant,
+) -> Result<Found> {
     let rights = rights.to_vec();
     connections
-        .with(move |c| {
+        .with_startup_deadline(deadline, move |c| {
             if writes && !c.query_one(WRITABLE, &[])?.try_get::<_, bool>(0)? {
                 return Ok(Found::NotWritable);
             }
@@ -425,6 +510,24 @@ async fn lacking(connections: &Arc<db::Pool>, rights: &[Right], writes: bool) ->
                     None => missing.push((*right, false)),
                 }
             }
+            // PL/pgSQL resolves the timestamp helper's body as its invoker,
+            // including casts and operators. Check it on this same login.
+            if rights.contains(&NOW_AS_MILLIS) && !missing.iter().any(|(r, _)| *r == NOW_AS_MILLIS)
+            {
+                let mut tx = c.build_transaction().read_only(true).start()?;
+                let result = tx.query_one("select now_as_millis()", &[]);
+                tx.rollback()?;
+                match result {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.code()
+                            == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+                    {
+                        missing.push((NOW_AS_MILLIS, true));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
             Ok(if missing.is_empty() {
                 Found::Holds
             } else {
@@ -439,7 +542,24 @@ async fn lacking(connections: &Arc<db::Pool>, rights: &[Right], writes: bool) ->
 /// exist. Names resolve through the session's search path, as the writer's
 /// own statements do. `WITH ORDINALITY` keeps the order.
 const RIGHTS: &str = "select case r.kind
-    when 'table' then has_table_privilege(to_regclass(r.object)::oid, r.detail)
+    when 'columns' then case when r.extra = '*' then
+            has_table_privilege(to_regclass(r.object)::oid, r.detail) or (
+            select bool_and(has_column_privilege(a.attrelid, a.attnum, r.detail))
+            from pg_catalog.pg_attribute a where a.attrelid = to_regclass(r.object)
+              and a.attnum > 0 and not a.attisdropped)
+        else (select bool_and(has_column_privilege(a.attrelid, a.attnum, r.detail))
+              from unnest(string_to_array(r.extra, ',')) as col(name)
+              left join pg_catalog.pg_attribute a on a.attrelid = to_regclass(r.object)
+                and a.attname = col.name and a.attnum > 0 and not a.attisdropped
+              having count(a.attnum) = count(*))
+        end
+    when 'conditional' then case when case r.extra
+        when 'session lock' then legacy.pid_lock
+        when 'transaction lock' then not legacy.pid_lock
+        else exists (select 1 from pg_catalog.pg_attribute a
+            where a.attrelid = to_regclass('math_main') and a.attname = 'data'
+              and a.atttypid = to_regtype('pg_catalog.' || r.extra))
+        end then has_function_privilege(to_regprocedure(r.object)::oid, r.detail) else true end
     when 'any column' then has_any_column_privilege(to_regclass(r.object)::oid, r.detail)
     when 'column' then case when exists (
             select 1 from pg_attribute a
@@ -451,72 +571,27 @@ const RIGHTS: &str = "select case r.kind
             select 1 from pg_attribute a
             where a.attrelid = to_regclass(r.object) and a.attname = r.detail
               and a.attnum > 0 and not a.attisdropped)
-        then coalesce(has_sequence_privilege(pg_get_serial_sequence(r.object, r.detail), 'USAGE'), true)
+        then coalesce(has_sequence_privilege(pg_get_serial_sequence(r.object, r.detail), 'USAGE,UPDATE'), true)
         end
     when 'function' then has_function_privilege(to_regprocedure(r.object)::oid, r.detail)
     end
   from unnest($1::text[], $2::text[], $3::text[], $4::text[])
     with ordinality as r(kind, object, detail, extra, n)
+  cross join (select exists (select 1 from pg_catalog.pg_trigger
+      where tgrelid = to_regclass('participants') and tgname = 'pid_auto_unlock') as pid_lock) legacy
   order by r.n";
 
-/// The settings the vote writer reads at startup, each by its name. A
-/// refusal before any pool is checked names the first of these its message
-/// names, and nothing else of it.
-const SETTINGS: &[&str] = &[
-    "POLIS_API_POST_VOTES",
-    IDENTITY_NO_WRITE_SWITCH,
-    FIRST_CONTACT_SWITCH,
-    WAIT_SWITCH,
-    CONVERSATIONS_SETTING,
-    LOGIN,
-    "POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE",
-    "POLIS_API_PARTICIPANT_READS",
-    "POLIS_API_ROLE",
-    "POLIS_API_DB_TRANSPORT",
-    "POLIS_API_DB_PASSWORD_FILE",
-    "POLIS_API_WRITER_PRIORITIES_CACHE_BYTES",
-    "POLIS_JWT_ISSUER",
-    "POLIS_JWT_AUDIENCE",
-    "TOPICAL_COMMENT_RATIO",
-    "SHOULD_USE_TRANSLATION_API",
-    "ADMIN_UIDS",
-    "JWT_PRIVATE_KEY",
-    "JWT_PRIVATE_KEY_PATH",
-    "JWT_PUBLIC_KEY",
-    "JWT_PUBLIC_KEY_PATH",
-];
-
-/// Refusals whose message names no setting, and the setting each is about.
-const UNNAMED: &[(&str, &str)] = &[
-    (
-        "explicit ordinary next-statement selection",
-        "TOPICAL_COMMENT_RATIO",
-    ),
-    ("explicit primary database", LOGIN),
-];
-
-/// The one name `--check-vote-writer` prints for a refusal: for the startup
-/// check's, its first pool, right or the deadline (`Refusal::name`); for a
-/// setting refused before any pool was checked, the first setting of
-/// `SETTINGS` its message names, matched as a whole word. Only a name from
-/// this file is ever returned, never text of the error. A message that names
-/// none of them is reported as the writer's switch.
 pub(crate) fn refusal_name(error: &anyhow::Error) -> String {
     if let Some(Refused(refusals)) = error.downcast_ref::<Refused>() {
         return refusals
             .first()
             .map_or_else(|| "deadline".to_owned(), Refusal::name);
     }
-    let text = format!("{error:#}");
-    let named = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .find_map(|word| SETTINGS.iter().find(|name| **name == word));
-    if let Some(name) = named {
-        return (*name).to_owned();
+    if let Some(setting) = error.downcast_ref::<config::Setting>() {
+        return setting.0.to_owned();
     }
-    UNNAMED
-        .iter()
-        .find(|(phrase, _)| text.contains(phrase))
-        .map_or("POLIS_API_POST_VOTES", |(_, name)| name)
-        .to_owned()
+    if let Some(key) = error.downcast_ref::<polis_auth::keys::LoadError>() {
+        return key.setting().to_owned();
+    }
+    "POLIS_API_POST_VOTES".to_owned()
 }

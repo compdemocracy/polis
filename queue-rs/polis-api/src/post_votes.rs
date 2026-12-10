@@ -466,6 +466,14 @@ pub(crate) fn configure(
     role: crate::shadow::Role,
     keys: Option<&polis_auth::keys::Keys>,
 ) -> Result<Configured> {
+    configure_with(role, keys, config::Diagnostics::Service)
+}
+
+pub(crate) fn configure_with(
+    role: crate::shadow::Role,
+    keys: Option<&polis_auth::keys::Keys>,
+    diagnostics: config::Diagnostics,
+) -> Result<Configured> {
     let switch = switch()?;
     // Identity is observed only beside the vote observer, in the shadow role.
     // The main role never reads its switch.
@@ -476,22 +484,32 @@ pub(crate) fn configure(
         identity::SWITCH
     );
     // The live writer's identity switch: never read by the shadow role.
-    let identity_no_write = role == crate::shadow::Role::Main && identity_no_write_switch()?;
+    let identity_no_write = role == crate::shadow::Role::Main
+        && identity_no_write_switch()
+            .map_err(|e| diagnostics.input(IDENTITY_NO_WRITE_SWITCH, e))?;
     anyhow::ensure!(
         !identity_no_write || switch == Switch::Live,
-        "{IDENTITY_NO_WRITE_SWITCH}=1 requires POLIS_API_POST_VOTES=1"
+        diagnostics.input(
+            IDENTITY_NO_WRITE_SWITCH,
+            anyhow::anyhow!("{IDENTITY_NO_WRITE_SWITCH}=1 requires POLIS_API_POST_VOTES=1")
+        )
     );
     // The first-contact switch: never read by the shadow role.
-    let first_contact = role == crate::shadow::Role::Main && first_contact_switch()?;
+    let first_contact = role == crate::shadow::Role::Main
+        && first_contact_switch().map_err(|e| diagnostics.input(FIRST_CONTACT_SWITCH, e))?;
     anyhow::ensure!(
         !first_contact || identity_no_write,
-        "{FIRST_CONTACT_SWITCH}=1 requires {IDENTITY_NO_WRITE_SWITCH}=1 and POLIS_API_POST_VOTES=1"
+        diagnostics.input(FIRST_CONTACT_SWITCH, anyhow::anyhow!("{FIRST_CONTACT_SWITCH}=1 requires {IDENTITY_NO_WRITE_SWITCH}=1 and POLIS_API_POST_VOTES=1"))
     );
     // The wait switch: never read by the shadow role.
-    let waiting = role == crate::shadow::Role::Main && wait::switch(WAIT_SWITCH)?;
+    let waiting = role == crate::shadow::Role::Main
+        && wait::switch(WAIT_SWITCH).map_err(|e| diagnostics.input(WAIT_SWITCH, e))?;
     anyhow::ensure!(
         !waiting || switch == Switch::Live,
-        "{WAIT_SWITCH}=1 requires POLIS_API_POST_VOTES=1"
+        diagnostics.input(
+            WAIT_SWITCH,
+            anyhow::anyhow!("{WAIT_SWITCH}=1 requires POLIS_API_POST_VOTES=1")
+        )
     );
     let admission_limits = |limits: db::Limits| {
         if waiting {
@@ -514,35 +532,60 @@ pub(crate) fn configure(
     // admitted slice. An absent setting does not imply ordinary selection.
     anyhow::ensure!(
         std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0"),
-        "post votes requires explicit ordinary next-statement selection"
+        diagnostics.input(
+            "TOPICAL_COMMENT_RATIO",
+            anyhow::anyhow!("post votes requires explicit ordinary next-statement selection")
+        )
     );
     anyhow::ensure!(
         std::env::var("SHOULD_USE_TRANSLATION_API").ok().as_deref() == Some("false"),
-        "post votes requires SHOULD_USE_TRANSLATION_API=false"
+        diagnostics.input(
+            "SHOULD_USE_TRANSLATION_API",
+            anyhow::anyhow!("post votes requires SHOULD_USE_TRANSLATION_API=false")
+        )
     );
     let dsn = std::env::var("POLIS_API_POST_VOTES_DATABASE_URL")
-        .context("post votes requires an explicit primary database")?;
-    let key = match std::env::var("POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE")
-        .ok()
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) => Some(std::fs::read(path)?),
-        None => None,
+        .context("post votes requires an explicit primary database")
+        .map_err(|e| diagnostics.input("POLIS_API_POST_VOTES_DATABASE_URL", e))?;
+    let key =
+        match std::env::var("POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE")
+            .ok()
+            .filter(|path| !path.is_empty())
+        {
+            Some(path) => Some(std::fs::read(path).map_err(|e| {
+                diagnostics.input("POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE", e.into())
+            })?),
+            None => None,
+        };
+    let jwt_setting = |name| -> Result<String> {
+        let value = std::env::var(name).map_err(|e| diagnostics.input(name, e.into()))?;
+        if diagnostics == config::Diagnostics::Writer && value.is_empty() {
+            return Err(config::Setting(name).into());
+        }
+        Ok(value)
     };
-    let issuer = std::env::var("POLIS_JWT_ISSUER")?;
-    let audience = std::env::var("POLIS_JWT_AUDIENCE")?;
+    let issuer = jwt_setting("POLIS_JWT_ISSUER")?;
+    let audience = jwt_setting("POLIS_JWT_AUDIENCE")?;
+    let verifier_setting = if key.is_some() {
+        "POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE"
+    } else {
+        "JWT_PUBLIC_KEY"
+    };
     let verifier = match (key, keys) {
         (Some(key), _) => participant::Verifier::new(&key, &issuer, &audience),
         (None, Some(keys)) => keys.verifier(&issuer, &audience),
-        (None, None) => anyhow::bail!(
+        (None, None) => return Err(diagnostics.input(verifier_setting, anyhow::anyhow!(
             "post votes requires the participant public key: POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE, or the participant keys the process loads (JWT_PUBLIC_KEY or JWT_PUBLIC_KEY_PATH)"
-        ),
+        ))),
     }
-    .context("invalid participant verifier configuration")?;
+    .context("invalid participant verifier configuration")
+    .map_err(|e| diagnostics.input(verifier_setting, e))?;
     let admins: Vec<i32> =
-        serde_json::from_str(&std::env::var("ADMIN_UIDS").unwrap_or_else(|_| "[]".into()))?;
+        serde_json::from_str(&std::env::var("ADMIN_UIDS").unwrap_or_else(|_| "[]".into()))
+            .map_err(|e| diagnostics.input("ADMIN_UIDS", e.into()))?;
     let priorities = Arc::new(writer_priorities::Cache::with_max_bytes(
-        writer_priorities::max_bytes_from_env()?,
+        writer_priorities::max_bytes_from_env()
+            .map_err(|e| diagnostics.input("POLIS_API_WRITER_PRIORITIES_CACHE_BYTES", e))?,
     ));
     if switch == Switch::Observe {
         // Observe never calls db::Pool::writer: both pools are read-only
@@ -573,25 +616,28 @@ pub(crate) fn configure(
     }
     // The live writer's conversation list: read only here, after observe mode
     // has returned, so neither observe mode nor a writer that is off reads it.
-    let conversations = Conversations::from_env()?;
+    let conversations =
+        Conversations::from_env().map_err(|e| diagnostics.input(CONVERSATIONS_SETTING, e))?;
     let first_contact = if first_contact {
-        let keys = polis_auth::keys::Keys::from_env()
-            .map_err(|error| anyhow::anyhow!("{FIRST_CONTACT_SWITCH}=1: {error:?}"))?;
+        let keys = polis_auth::keys::Keys::from_env().map_err(|error| match diagnostics {
+            config::Diagnostics::Service => anyhow::anyhow!("{FIRST_CONTACT_SWITCH}=1: {error:?}"),
+            config::Diagnostics::Writer => config::Setting(error.setting()).into(),
+        })?;
         anyhow::ensure!(
             keys.private_key().is_some(),
-            "{FIRST_CONTACT_SWITCH}=1 requires the participant signing key (JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_PATH)"
+            diagnostics.input("JWT_PRIVATE_KEY", anyhow::anyhow!("{FIRST_CONTACT_SWITCH}=1 requires the participant signing key (JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_PATH)"))
         );
-        signer_matches_verifier(&keys, &verifier, &issuer, &audience)?;
+        signer_matches_verifier(&keys, &verifier, &issuer, &audience)
+            .map_err(|e| diagnostics.input("JWT_PRIVATE_KEY", e))?;
         Some(FirstContact {
             pool: db::Pool::writer(
-                first_contact_connector(config::connector_for_dsn(
-                    &dsn,
-                    "polis-api-vote-first-contact/1",
-                )?),
+                first_contact_connector(
+                    diagnostics.connector(&dsn, "polis-api-vote-first-contact/1")?,
+                ),
                 first_contact_limits(),
             ),
             looks: db::Pool::new(
-                config::connector_for_dsn(&dsn, "polis-api-vote-commit-looks/1")?,
+                diagnostics.connector(&dsn, "polis-api-vote-commit-looks/1")?,
                 commit_look_limits(),
             ),
             keys: Arc::new(keys),
@@ -603,11 +649,11 @@ pub(crate) fn configure(
     };
     Ok(Configured::Live(Writer {
         pool: db::Pool::writer(
-            config::connector_for_dsn(&dsn, "polis-api-post-votes/1")?,
+            diagnostics.connector(&dsn, "polis-api-post-votes/1")?,
             writer_limits(),
         ),
         background: NotificationPool::new(db::Pool::writer(
-            config::connector_for_dsn(&dsn, "polis-api-vote-notifications/1")?,
+            diagnostics.connector(&dsn, "polis-api-vote-notifications/1")?,
             db::Limits {
                 size: 2,
                 acquire_timeout: Duration::from_millis(100),
@@ -617,7 +663,7 @@ pub(crate) fn configure(
         )),
         verifier,
         reads: db::Pool::new(
-            config::connector_for_dsn(&dsn, "polis-api-vote-reads/1")?,
+            diagnostics.connector(&dsn, "polis-api-vote-reads/1")?,
             admission_limits(read_limits()),
         ),
         admins,
@@ -626,7 +672,7 @@ pub(crate) fn configure(
         identity_no_write,
         identity_reads: if identity_no_write {
             Some(db::Pool::new(
-                config::connector_for_dsn(&dsn, "polis-api-vote-identity-reads/1")?,
+                diagnostics.connector(&dsn, "polis-api-vote-identity-reads/1")?,
                 admission_limits(identity_read_limits()),
             ))
         } else {

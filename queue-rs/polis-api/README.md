@@ -1984,16 +1984,24 @@ harness or fixture that starts the live writer and expects votes to be written
 (a fault harness, a load run, a local stack) must set the list too, to the
 fixture's code (or codes). An empty list permits no Rust vote writes.
 
-Before the process serves anything, the live writer checks that it can write
-(`post_votes_write_check.rs`): each of its pools opens a connection on the
-login in `POLIS_API_POST_VOTES_DATABASE_URL`, and that login is asked, through
-PostgreSQL's privilege functions, whether it holds what the statements on that
-pool need (the vote and its star on the append pool, the notification lane's
-updates, admission's and the next comment's reads, and with the identity and
-first-contact switches their reads and a first vote's person). It writes
-nothing and takes no lock a vote waits on. A pool that cannot connect, or a
-missing right, stops the process with a message that names the pool and the
-right, never a value. With the writer off nothing is checked.
+The main process checks each enabled vote writer pool before serving requests.
+Startup refuses an invalid writer setting, a pool that cannot connect, a writing
+pool on a standby or in a read-only transaction, or a login missing a required
+right. The check reads privileges on the writer's login and calls
+`now_as_millis()` in a read-only transaction. It takes no participant lock
+and spends no sequence value. One 20-second deadline covers runtime setup,
+key, password and CA file reads, all pool checkouts and cleanup before the
+check-only command exits.
+
+Run `polis-api --check-vote-writer` with the service's settings and mounts to
+check the writer without starting a listener. It prints one line on standard
+output and leaves standard error empty.
+
+| Output | Exit code | Meaning |
+| --- | --- | --- |
+| `vote writer check: off` | 0 | This role would start without a live vote writer. |
+| `vote writer check: ok` | 0 | All enabled writer pools passed. |
+| `vote writer check: refused: <name>` | 3 | The name identifies a setting, pool or missing right. A check that runs out of time names `deadline`. |
 
 With the live writer, `/health`'s `postVotes` also carries `switches`
 (`identityNoWrite`, `firstContact`, `wait`, each true or false),

@@ -103,7 +103,10 @@ fn the_check_asks_each_pool_for_what_its_statements_need() {
         vec![
             ("vote append pool", write_check::VOTE.to_vec()),
             ("notification pool", write_check::NOTIFICATIONS.to_vec()),
-            ("admission reads pool", write_check::READS.to_vec()),
+            (
+                "admission reads pool",
+                [write_check::READS, write_check::PRIORITIES].concat()
+            ),
         ]
     );
     // Each pool in the plan is the writer's own.
@@ -117,7 +120,10 @@ fn the_check_asks_each_pool_for_what_its_statements_need() {
     let identity = writer(&connector, true, false, listed(&[]));
     assert_eq!(
         plan(&identity)[3],
-        ("identity reads pool", write_check::IDENTITY_READS.to_vec())
+        (
+            "identity reads pool",
+            [write_check::IDENTITY_READS, write_check::PRIORITIES].concat()
+        )
     );
     assert_eq!(plan(&identity).len(), 4);
     let first = writer(&connector, true, true, listed(&[]));
@@ -159,18 +165,26 @@ fn the_check_asks_each_pool_for_what_its_statements_need() {
     // UPDATE; a first vote's open check is FOR SHARE and its new user takes a
     // number from the sequence.
     for right in [
-        Right::Table("votes", "INSERT"),
-        Right::Table("votes_latest_unique", "INSERT"),
-        Right::Table("votes_latest_unique", "UPDATE"),
-        Right::Table("stars", "INSERT"),
+        Right::Columns(
+            "votes",
+            "INSERT",
+            "pid,zid,tid,vote,weight_x_32767,high_priority",
+        ),
+        Right::Columns(
+            "votes_latest_unique",
+            "INSERT",
+            "zid,pid,tid,vote,weight_x_32767,modified",
+        ),
+        Right::AnyColumn("votes_latest_unique", "UPDATE"),
+        Right::Columns("stars", "INSERT", "pid,zid,tid,starred,created"),
     ] {
         assert!(write_check::VOTE.contains(&right), "{right:?}");
     }
     for right in [
         Right::AnyColumn("conversations", "UPDATE"),
         Right::Sequence("users", "uid"),
-        Right::Table("users", "INSERT"),
-        Right::Table("participants", "INSERT"),
+        Right::Columns("users", "INSERT", "created"),
+        Right::Columns("participants", "INSERT", "pid,zid,uid,created"),
     ] {
         assert!(write_check::FIRST_CONTACT.contains(&right), "{right:?}");
     }
@@ -193,8 +207,12 @@ fn the_check_asks_each_pool_for_what_its_statements_need() {
         write_check::COMMIT_LOOK,
         [Right::Function("pg_catalog.txid_status(bigint)")]
     );
-    let settings = Right::Table("pg_catalog.pg_settings", "SELECT");
-    assert!(write_check::IDENTITY_READS.contains(&Right::Table("oidc_user_mappings", "SELECT")));
+    let settings = Right::Column("pg_catalog.pg_settings", "setting", "SELECT");
+    assert!(write_check::IDENTITY_READS.contains(&Right::Column(
+        "oidc_user_mappings",
+        "uid",
+        "SELECT"
+    )));
     assert!(write_check::IDENTITY_READS.contains(&settings));
     assert!(write_check::EXTENDED_INFO.contains(&settings));
 }
@@ -289,6 +307,33 @@ fn silent() -> (
 }
 
 #[test]
+fn queued_checkout_expires_without_opening_a_connection() {
+    let (listener, connector) = unreachable();
+    listener.set_nonblocking(true).unwrap();
+    let writer = writer(connector, false, false, listed(&[]));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    let (entered, ready) = std::sync::mpsc::channel();
+    rt.spawn_blocking(move || {
+        entered.send(()).unwrap();
+        held.recv().unwrap();
+    });
+    ready.recv().unwrap();
+    let start = std::time::Instant::now();
+    let result =
+        rt.block_on(writer.check_can_write_until((start + Duration::from_millis(150)).into()));
+    release.send(()).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(write_check::refusal_name(&result.unwrap_err()), "deadline");
+    drop(rt);
+    assert!(listener.accept().is_err(), "expired checkout connected");
+}
+
+#[test]
 fn a_silent_database_ends_the_check_at_its_one_deadline() {
     // Six pools, each allowed five seconds to set up a connection: without
     // one bound on the whole check, it would take half a minute.
@@ -338,7 +383,10 @@ fn a_refusal_is_named_by_a_pool_a_right_or_a_setting_and_nothing_else() {
     assert_eq!(
         write_check::refusal_name(&refused(vec![Refusal::Lacks(
             "first contact pool",
-            vec![(Right::Table("stars", "INSERT"), false)]
+            vec![(
+                Right::Columns("stars", "INSERT", "pid,zid,tid,starred,created"),
+                false
+            )]
         )])),
         "INSERT on stars"
     );
@@ -350,42 +398,9 @@ fn a_refusal_is_named_by_a_pool_a_right_or_a_setting_and_nothing_else() {
         write_check::refusal_name(&refused(vec![Refusal::Unreachable("commit look pool")])),
         "commit look pool"
     );
-    // A setting refused before any pool: the first setting its message
-    // names, as a whole word; never anything else of the message.
-    for (message, name) in [
-        (
-            "POLIS_API_POST_VOTES_FIRST_CONTACT=1 requires the participant signing key (JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_PATH)",
-            "POLIS_API_POST_VOTES_FIRST_CONTACT",
-        ),
-        (
-            "POLIS_API_POST_VOTES must be unset, 0, 1 or observe",
-            "POLIS_API_POST_VOTES",
-        ),
-        (
-            "post votes requires explicit ordinary next-statement selection",
-            "TOPICAL_COMMENT_RATIO",
-        ),
-        (
-            "post votes requires an explicit primary database: environment variable not found",
-            "POLIS_API_POST_VOTES_DATABASE_URL",
-        ),
-        // A value that looks like a setting is not one this file names.
-        (
-            "invalid value POLIS_API_POST_VOTES_SECRETX at private-host",
-            "POLIS_API_POST_VOTES",
-        ),
-    ] {
-        assert_eq!(
-            write_check::refusal_name(&anyhow::anyhow!("{message}")),
-            name,
-            "{message}"
-        );
-    }
-    let conversations = Conversations::parse(Some("all-conversations")).unwrap_err();
-    assert_eq!(
-        write_check::refusal_name(&conversations),
-        "POLIS_API_POST_VOTES_CONVERSATIONS"
-    );
+    let error = anyhow::anyhow!("invalid value containing POLIS_API_ROLE")
+        .context(crate::config::Setting("ADMIN_UIDS"));
+    assert_eq!(write_check::refusal_name(&error), "ADMIN_UIDS");
 }
 
 fn app_with(writer: Option<Writer>) -> Arc<App> {
@@ -515,11 +530,17 @@ mod database {
     /// external id's account check reads (`IDENTITY_READS`).
     fn database(label: &str) -> Database {
         let db = Database::new(label);
-        db.connect()
-            .batch_execute(include_str!(
+        let mut client = db.connect();
+        for migration in [
+            include_str!(
+                "../../../server/postgres/migrations/000003_add_origin_permanent_cookie_columns.sql"
+            ),
+            include_str!(
                 "../../../server/postgres/migrations/000010_create_oidc_user_mappings.sql"
-            ))
-            .unwrap();
+            ),
+        ] {
+            client.batch_execute(migration).unwrap();
+        }
         db
     }
 
@@ -658,7 +679,7 @@ mod database {
                 "vote append pool",
                 "first contact pool",
                 "INSERT on votes",
-                "UPDATE on votes_latest_unique",
+                "UPDATE on a column of votes_latest_unique",
                 "INSERT on stars (it does not exist)",
             ] {
                 assert!(message.contains(named), "{named}: {message}");
@@ -689,7 +710,7 @@ mod database {
     fn startup_refuses_a_writer_whose_login_cannot_write_a_vote() {
         const CHILD: &str = "POLIS_VOTE_WRITE_CHECK_STARTUP_TEST";
         if let Ok(expect) = std::env::var(CHILD) {
-            let started = runtime().block_on(crate::startup());
+            let started = runtime().block_on(crate::startup(None));
             match expect.as_str() {
                 "refused" => {
                     let message = format!("{:#}", started.err().expect("startup must refuse"));
@@ -756,11 +777,13 @@ mod database {
                 .env("POLIS_API_POST_VOTES_DATABASE_URL", writer_url)
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "startup child failed");
             assert!(
-                output.status.success(),
-                "{expect}\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed;")),
+                "startup child did not report one passing test"
             );
         };
         run(url(Some(&login.name)), "started");

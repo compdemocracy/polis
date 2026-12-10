@@ -3773,10 +3773,13 @@ fn unlisted_exit_revocation_counts_final_handbacks() {
             .env(CHILD, "1")
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "exit-check child failed");
         assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+            stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "exit-check child did not report one passing test"
         );
         return;
     }
