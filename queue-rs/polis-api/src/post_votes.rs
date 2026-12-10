@@ -78,9 +78,11 @@ pub(crate) struct Writer {
     /// every bound is what it was before the switch existed.
     pub(crate) wait: bool,
     /// `POLIS_API_POST_VOTES_CONVERSATIONS` (`Conversations`): the
-    /// conversations whose votes this writer answers. Every other vote is
-    /// handed back before its token is read or any connection is taken
-    /// (`prepare`).
+    /// conversations whose votes this writer writes. The list limits writes,
+    /// not the route: the route's revocation check (`route::serve`) runs
+    /// first, so a revoked session gets its 401 for any conversation. Every
+    /// other vote it does not list is handed back before this writer verifies
+    /// its token or membership or takes any connection (`prepare`).
     pub(crate) conversations: Conversations,
 }
 
@@ -1644,9 +1646,12 @@ async fn prepare(
         request_reasoned(req).map(|(cid, raw)| (cid, raw, None))
     }
     .map_err(Refused::handback)?;
-    // The conversation list, before the token, the admin refusal and any
-    // connection: a vote for a conversation the live writer does not answer
-    // is handed back, marked, and Node answers it. Observe mode has no list.
+    // The conversation list, before this writer verifies the token, the
+    // admin refusal and any connection: a vote for a conversation the live
+    // writer does not list is handed back, marked, and Node answers it. The
+    // route's revocation check has already run (`route::serve`), and runs
+    // again before a 502 leaves (`route::revoked_rewrite`): a revoked
+    // session is refused for any conversation. Observe mode has no list.
     if writer
         .conversations
         .is_some_and(|conversations| !conversations.answers(&cid))

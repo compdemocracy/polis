@@ -63,6 +63,24 @@ fn app_with_lane_lifetime(
     first_contact: bool,
     lane_lifetime: Duration,
 ) -> Arc<App> {
+    app_listing(
+        stage,
+        rt,
+        first_contact,
+        lane_lifetime,
+        crate::post_votes::Conversations::Every,
+    )
+}
+
+/// `app_with_lane_lifetime`, answering the conversations `conversations`
+/// lists.
+fn app_listing(
+    stage: &Stage,
+    rt: &tokio::runtime::Runtime,
+    first_contact: bool,
+    lane_lifetime: Duration,
+    conversations: crate::post_votes::Conversations,
+) -> Arc<App> {
     let connector = || Connector::Plain(Box::new(stage.db.config.clone()));
     let limits = db::Limits {
         size: 4,
@@ -100,7 +118,7 @@ fn app_with_lane_lifetime(
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write: true,
-        conversations: crate::post_votes::Conversations::Every,
+        conversations,
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: first_contact.then(|| FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
@@ -3534,4 +3552,182 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
         );
     }
     assert!(failures.is_empty(), "rows failed:\n{}", failures.join("\n"));
+}
+
+
+// The conversation list with the production revocation snapshot installed, as
+// `revocation::configure` installs it at startup: the list limits Rust vote
+// writes, and the shared route checks a session's revocation before writer
+// admission. An unlisted vote that is not revoked is handed on to Node once,
+// marked, before the writer verifies membership or takes a connection; a
+// revoked one is refused with the 401 for any conversation and writes nothing.
+
+/// The writer's every pool, as their acquisitions stand.
+fn writer_pool_evidence(app: &Arc<App>) -> Vec<[usize; 6]> {
+    let writer = app.post_votes.as_ref().unwrap();
+    let lane = writer.first_contact.as_ref().unwrap();
+    [
+        &writer.pool,
+        &writer.reads,
+        &writer.background.pool,
+        writer.identity_reads.as_ref().unwrap(),
+        &lane.pool,
+        &lane.looks,
+    ]
+    .iter()
+    .map(|pool| pool.evidence.snapshot())
+    .collect()
+}
+
+/// A vote for `2plain` through the whole route, and the one access line it
+/// printed.
+fn listed_route_vote(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    token: Option<&str>,
+) -> (Outgoing, Value) {
+    let mut request = req(&ballot("2plain").to_string());
+    let bearer = token.map(|t| format!("Bearer {t}"));
+    let mut headers = vec![
+        ("host", "localhost"),
+        ("content-type", "application/json"),
+        ("x-forwarded-proto", "https"),
+    ];
+    if let Some(bearer) = &bearer {
+        headers.push(("authorization", bearer));
+    }
+    request.headers = Headers::from_raw(headers);
+    let (out, lines) = rt.block_on(crate::route::db_connect_tests::access_lines(
+        crate::route::handle(app.clone(), request),
+    ));
+    assert_eq!(lines.len(), 1, "one request, one access line: {lines:?}");
+    (out, serde_json::from_str(&lines[0]).unwrap())
+}
+
+fn body_text(out: &Outgoing) -> String {
+    match &out.body {
+        Body::Empty => String::new(),
+        Body::Fixed(bytes) => String::from_utf8(bytes.clone()).unwrap(),
+        Body::Chunked(chunks) => String::from_utf8(chunks.concat()).unwrap(),
+    }
+}
+
+/// An app whose writer lists only `2other` (so `2plain`'s votes are
+/// unlisted), with identity and first contact on, and the revocation snapshot
+/// loaded from the database and installed as at startup. Participant 2 of
+/// `2plain` (user 4) has a revoked session.
+fn revocations_installed(
+    label: &str,
+    rt: &tokio::runtime::Runtime,
+) -> (Stage, Arc<App>, Arc<crate::revocation::Refresh>) {
+    let stage = stage(label);
+    let mut c = stage.db.connect();
+    c.batch_execute(include_str!(
+        "../../../server/postgres/migrations/000013_create_treevite.sql"
+    ))
+    .unwrap();
+    c.batch_execute(
+        "INSERT INTO users(uid) VALUES (4);
+         ALTER TABLE participants DISABLE TRIGGER USER;
+         INSERT INTO participants(zid,pid,uid,nsli) VALUES (1,2,4,0);
+         ALTER TABLE participants ENABLE TRIGGER USER;
+         INSERT INTO treevite_login_codes(zid,pid,login_code_hash,login_code_fingerprint,revoked)
+           VALUES (1,2,'fixture','fixture',true);",
+    )
+    .unwrap();
+    let mut app = app_listing(
+        &stage,
+        rt,
+        true,
+        Duration::from_secs(300),
+        crate::post_votes::Conversations::parse(Some("2other")).unwrap(),
+    );
+    let refresh = rt
+        .block_on(crate::revocation::Refresh::load(db::Pool::new(
+            Connector::Plain(Box::new(stage.db.config.clone())),
+            crate::revocation::limits(),
+        )))
+        .unwrap();
+    assert!(refresh.snapshot.contains("2plain", 2));
+    assert!(!refresh.snapshot.contains("2plain", 0));
+    let state = Arc::get_mut(&mut app).unwrap();
+    state
+        .post_votes
+        .as_mut()
+        .unwrap()
+        .set_revocations(refresh.snapshot.clone());
+    state.revocations = Some(refresh.clone());
+    (stage, app, refresh)
+}
+
+#[test]
+fn with_revocations_installed_unlisted_votes_are_handed_on_once_and_a_revoked_one_refused() {
+    let rt = runtime();
+    let (stage, app, _refresh) = revocations_installed("list_revocations", &rt);
+    let before = (rows(&stage), writer_pool_evidence(&app));
+    // An ordinary member's vote, and a first vote (no token): each is handed
+    // on once, marked for Node, for its conversation not being listed.
+    let member = member_token(&stage, 2, 0);
+    for (case, token) in [("member", Some(member.as_str())), ("first vote", None)] {
+        let (out, line) = listed_route_vote(&rt, &app, token);
+        assert_eq!(out.status, 502, "{case}");
+        assert!(marked_for_node(&out), "{case}: handed on unmarked");
+        assert_eq!(line["handback"], crate::post_votes::UNLISTED, "{case}: {line}");
+        assert_eq!(line["http"]["status_code"], 502, "{case}");
+    }
+    // A revoked session: the shared route's 401, for a conversation the list
+    // does not name, never handed on.
+    let revoked = member_token(&stage, 4, 2);
+    let (out, line) = listed_route_vote(&rt, &app, Some(&revoked));
+    assert_eq!(out.status, 401);
+    assert!(!marked_for_node(&out), "a revoked vote was handed on");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_text(&out)).unwrap()["error"],
+        "polis_err_treevite_session_revoked"
+    );
+    assert!(line.get("handback").is_none(), "{line}");
+    // Nothing written, and no pool of the writer's touched by any of them.
+    assert_eq!(
+        (rows(&stage), writer_pool_evidence(&app)),
+        before,
+        "an unlisted or revoked vote wrote a row or took a writer connection"
+    );
+}
+
+#[test]
+fn a_refresh_between_entry_and_return_keeps_an_unlisted_votes_hand_on() {
+    let rt = runtime();
+    let (stage, app, refresh) = revocations_installed("list_revocations_refresh", &rt);
+    let before = (rows(&stage), writer_pool_evidence(&app));
+    // Refreshes land while the votes are in the route: the snapshot is
+    // replaced again and again, between a loaded one and an empty one, as a
+    // refresh replaces it, on another worker of the same runtime.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refreshing = rt.spawn({
+        let (refresh, stop, refreshes) = (refresh.clone(), stop.clone(), refreshes.clone());
+        async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                refresh.refresh().await;
+                refresh
+                    .snapshot
+                    .replace(polis_auth::revocation::Snapshot::default());
+                refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let member = member_token(&stage, 2, 0);
+    for round in 0..200 {
+        for token in [Some(member.as_str()), None] {
+            let (out, line) = listed_route_vote(&rt, &app, token);
+            assert_eq!(out.status, 502, "round {round} {}", token.is_some());
+            assert!(marked_for_node(&out), "round {round}: the hand-on lost its mark");
+            assert_eq!(line["handback"], crate::post_votes::UNLISTED, "{line}");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.block_on(refreshing).unwrap();
+    assert!(refreshes.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    assert_eq!((rows(&stage), writer_pool_evidence(&app)), before);
 }

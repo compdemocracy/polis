@@ -1962,12 +1962,18 @@ live writer answers: conversation codes (ASCII letters and digits, as the
 request's `conversation_id` names them) separated by commas, for example
 `2demo1,7samplecode`. Unset or empty, the live writer answers no conversation.
 The value `all-conversations` alone answers every one; no omission or other
-spelling means that. A vote for any other conversation (another code of a
-listed conversation included) is handed back, marked `X-Polis-Vote-Dispatch:
-not-started`, right after its body is read: before its token is verified and
-before any connection is taken. nginx then gives it to Node, as every
-hand-back. Its access line carries `"handback":"conversation_unlisted"`, so
-listed and unlisted votes can be counted; it never carries the code. A value
+spelling means that. The list limits which votes Rust writes, not which
+requests Rust answers: the route checks a
+session's revocation (the Treevite revocation snapshot) on every vote before
+writer admission, and again before it returns a 502, so once the route is on
+a revoked session is refused by Rust with its 401 for any conversation, listed
+or not, and that vote never reaches Node. An otherwise eligible vote for any
+other conversation (another code of a listed conversation included) is handed
+back, marked `X-Polis-Vote-Dispatch: not-started`, right after its body is
+read: before the writer verifies its token or membership and before it takes
+any connection. nginx then gives it to Node, as every hand-back. Its access
+line carries `"handback":"conversation_unlisted"`, so listed and unlisted votes
+can be counted; it never carries the code. A value
 that is not one of these (a space, an empty item, a repeated code, a code over
 100 characters) stops the process at startup with a message that names the
 setting and not its value. The list is read only by the main role with
