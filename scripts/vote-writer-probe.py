@@ -27,7 +27,7 @@ def interrupt(_signum, _frame):
     interrupted = True
 
 
-def run(argv, deadline, *, stdin=None, cleanup=False):
+def run(argv, deadline, reap_deadline, *, stdin=None, cleanup=False):
     """Bound the entire client process group and retain at most LIMIT bytes."""
     if interrupted and not cleanup:
         raise InterruptedError
@@ -45,10 +45,8 @@ def run(argv, deadline, *, stdin=None, cleanup=False):
             if remaining <= 0:
                 raise TimeoutError
             if select.select([child.stdout], [], [], min(remaining, 0.1))[0]:
-                chunk = os.read(child.stdout.fileno(), LIMIT + 1 - len(output))
-                output.extend(chunk)
-                if len(output) > LIMIT:
-                    raise OverflowError
+                chunk = os.read(child.stdout.fileno(), LIMIT + 1)
+                output.extend(chunk[:LIMIT + 1 - len(output)])
                 if not chunk:
                     if child.poll() is not None:
                         complete = True
@@ -60,40 +58,65 @@ def run(argv, deadline, *, stdin=None, cleanup=False):
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            child.wait(timeout=1)
+            try:
+                child.wait(timeout=max(0, min(1, reap_deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                raise CleanupError
         child.stdout.close()
 
 
-def docker_cleanup(*args):
+def remove_owned(name, label, *, network, pending, expected_id, deadline, reap_deadline):
+    def docker(*args):
+        return run(["docker", *args], min(deadline, time.monotonic() + CLEANUP_SECONDS),
+                   reap_deadline, cleanup=True)
+
+    if network:
+        lookup = ["network", "ls", "-q", "--no-trunc", "--filter", f"name=^{name}$"]
+        remove = ["network", "rm"]
+    else:
+        lookup = ["ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$"]
+        remove = ["rm", "-f"]
+    lookup.extend(["--filter", "label=" + label])
     try:
-        return run(["docker", *args], time.monotonic() + CLEANUP_SECONDS, cleanup=True)
-    except (OSError, TimeoutError, OverflowError, subprocess.TimeoutExpired):
-        return 1, b""
-
-
-def remove_probe(name, label):
-    lookup = ("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$", "--filter", "label=" + label)
-    status, ids = docker_cleanup(*lookup)
-    if status:
-        status, ids = docker_cleanup(*lookup)
-    if status or not ids:
-        return status == 0
-    if not re.fullmatch(rb"[0-9a-f]{64}\n?", ids):
+        while True:
+            status, ids = docker(*lookup)
+            if status:
+                return False
+            if ids:
+                break
+            if not pending:
+                return True
+            # A killed client may have submitted its create. An empty snapshot
+            # cannot resolve that request. Allow time to observe its owned ID.
+            time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+        if not re.fullmatch(rb"[0-9a-f]{64}\n?", ids):
+            return False
+        resource_id = ids.strip()
+        if expected_id is not None and resource_id != expected_id:
+            return False
+        try:
+            docker(*remove, resource_id.decode("ascii"))
+        except TimeoutError:
+            pass  # The daemon may have finished the removal. Verify below.
+        return docker(*lookup) == (0, b"")
+    except (OSError, TimeoutError):
         return False
-    docker_cleanup("rm", "-f", ids.strip().decode())
-    return docker_cleanup(*lookup) == (0, b"")
 
 
 def probe(seconds, image, project_net, compose):
-    deadline = time.monotonic() + seconds
+    end = time.monotonic() + seconds
+    deadline = end - min(10, seconds / 2)
+    cleanup_deadline = end - min(1, seconds / 8)
     name = "polis-vote-writer-check-" + str(uuid.uuid4().int)
     owner_key = "org.pol.is.writer-check-owner"
     label = owner_key + "=" + name
     owned_network = False
+    network_id = None
     launched = False
+    compose_finished = False
     try:
         fmt = '{{eq (index .Config.Labels "' + LABEL + '") "1"}}'
-        if run(["docker", "image", "inspect", "--format", fmt, image], deadline) != (0, b"true\n"):
+        if run(["docker", "image", "inspect", "--format", fmt, image], deadline, cleanup_deadline) != (0, b"true\n"):
             return "RUST_API_ROUTES and POLIS_API_POST_VOTES require a check-capable image; refusing service replacement"
 
         # Declare an external network so Compose cannot create or replace the
@@ -101,15 +124,18 @@ def probe(seconds, image, project_net, compose):
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", project_net):
             raise ValueError
         status, ids = run(["docker", "network", "ls", "-q", "--filter",
-                           "name=^" + re.escape(project_net) + "$"], deadline)
+                           "name=^" + re.escape(project_net) + "$"], deadline, cleanup_deadline)
         if status:
             raise RuntimeError
         network = project_net
         if not ids.strip():
             network = name
             owned_network = True
-            if run(["docker", "network", "create", "--label", label, network], deadline)[0]:
+            status, created = run(["docker", "network", "create", "--label", label, network],
+                                  deadline, cleanup_deadline)
+            if status or not re.fullmatch(rb"[0-9a-f]{64}\n?", created):
                 raise RuntimeError
+            network_id = created.strip()
 
         # This file contains only public image and resource identifiers. The
         # private report override reaches Compose on its original stdin.
@@ -123,7 +149,10 @@ def probe(seconds, image, project_net, compose):
                                      "-f", str(override)] + compose[1:]
             launched = True
             status, output = run([*command, "run", "--rm", "--no-deps", "-T", "--name", name,
-                                  "polis-api", "--check-vote-writer"], deadline, stdin=sys.stdin.buffer)
+                                  "polis-api", "--check-vote-writer"], deadline, cleanup_deadline, stdin=sys.stdin.buffer)
+            compose_finished = status >= 0
+        if len(output) > LIMIT:
+            raise OverflowError
         if status == 3:
             return "The vote writer check refused; refusing service replacement"
         if status:
@@ -141,16 +170,13 @@ def probe(seconds, image, project_net, compose):
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return "The vote writer check could not run; refusing service replacement"
     finally:
-        # Match both the unique label and name. Remove by immutable ID.
-        clean = not launched or remove_probe(name, label)
+        budgets = {"deadline": cleanup_deadline, "reap_deadline": end}
+        clean = not launched or remove_owned(name, label, network=False, pending=not compose_finished,
+                                             expected_id=None, **budgets)
         if owned_network:
-            rc, ids = docker_cleanup("network", "ls", "-q", "--filter", "label=" + label)
-            clean = clean and rc == 0
-            if rc == 0 and ids.strip():
-                # An ID identifies this bridge even if the name is reused.
-                # Docker refuses removal while any endpoint is attached.
-                if not re.fullmatch(rb"[0-9a-f]+\n?", ids) or docker_cleanup("network", "rm", ids.strip().decode())[0]:
-                    clean = False
+            network_clean = remove_owned(name, label, network=True, pending=network_id is None,
+                                         expected_id=network_id, **budgets)
+            clean = clean and network_clean
         if not clean:
             raise CleanupError
 
@@ -159,7 +185,12 @@ if __name__ == "__main__":
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupt)
     try:
-        error = probe(int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:])
+        seconds = int(sys.argv[1]) if len(sys.argv) >= 5 else 0
+        if seconds <= 0:
+            raise ValueError
+        error = probe(seconds, sys.argv[2], sys.argv[3], sys.argv[4:])
+    except (ValueError, OverflowError):
+        error = "Invalid vote writer check arguments"
     except CleanupError:
         error = "Could not verify vote writer check cleanup; refusing service replacement"
     if interrupted and not error:

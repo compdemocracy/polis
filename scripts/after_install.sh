@@ -919,28 +919,26 @@ vote_writer_check() {
     rc=1
   fi
   trap - HUP INT TERM
+  if [ "$interrupted" = 1 ]; then return 1; fi
   return "$rc"
 }
 
-# Run only the candidate image's renderer, with its own templates, in a
-# disposable filesystem. No service entrypoint, network, ports or mounts.
+# Check the same renderer and templates shipped in this revision and its nginx
+# image. Only the locations stream is needed. Never write the serving includes.
 candidate_routes_match() {
   printf '%s' "$FINAL_WEB_MODEL" | jq -j '
     .services["nginx-proxy"].environment |
     [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // "")][] |
-    if index("\u0000") then error("invalid environment") else ., "\u0000" end' |
-    sudo timeout --kill-after=2 15 docker run --rm -i --network none --entrypoint timeout \
-      "$(image_ref nginx-proxy)" -k 1 10 sh -ec '
-        for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
-          IFS= read -r -d "" "$var"
-          export "$var"
-        done
-        /usr/local/bin/render-rust-api /tmp/candidate
-        test -f /tmp/candidate/locations.conf
-        actual=off
-        if grep -Fxq "location @polis_api_vote_write {" /tmp/candidate/locations.conf; then actual=on; fi
-        test "$actual" = "$1"
-      ' sh "$VOTE_WRITER_COMPOSED"
+    if index("\u0000") then error("invalid environment") else ., "\u0000" end' | (
+      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
+        IFS= read -r -d "" "$var" || exit 1
+        export "$var"
+      done
+      bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --locations |
+        awk -v expected="$VOTE_WRITER_COMPOSED" '
+          $0 == "location @polis_api_vote_write {" { found=1 }
+          END { exit ((found ? "on" : "off") != expected) }'
+    )
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)

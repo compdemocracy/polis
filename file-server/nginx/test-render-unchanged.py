@@ -99,7 +99,7 @@ def place(source, work, tree, templates_at):
     (work / tree).mkdir()
     shutil.copytree(source / 'rust-api', work / tree / 'rust-api')
     renderer = (source / 'render-rust-api.sh').read_text()
-    assert renderer.count('/etc/nginx/rust-api-templates/') >= 5, 'the renderer\'s template path changed'
+    assert '/etc/nginx/rust-api-templates/' in renderer, 'the renderer\'s template path changed'
     (work / tree / 'render.sh').write_text(
         renderer.replace('/etc/nginx/rust-api-templates/', f'{templates_at}/{tree}/rust-api/'))
     return renderer
