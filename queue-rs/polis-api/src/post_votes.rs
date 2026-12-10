@@ -31,6 +31,9 @@ pub(crate) mod wait;
 pub(crate) mod observe;
 pub(crate) use observe::Observer;
 
+#[path = "post_votes_write_check.rs"]
+pub(crate) mod write_check;
+
 #[path = "post_votes_identity.rs"]
 pub(crate) mod identity;
 
@@ -376,6 +379,21 @@ impl Conversations {
             Err(std::env::VarError::NotPresent) => Self::parse(None),
             Err(std::env::VarError::NotUnicode(_)) => Self::parse(Some(",")),
         }
+    }
+
+    /// What `/health` says of the list: its mode and, for a list, how many
+    /// codes it names. Never a code.
+    pub(crate) fn health(&self) -> Js {
+        let mut body = js::Obj::new();
+        match self {
+            Self::Every => body.set("mode", Js::Str("every".into())),
+            Self::Listed(codes) => {
+                let mode = if codes.is_empty() { "none" } else { "list" };
+                body.set("mode", Js::Str(mode.into()));
+                body.set("count", Js::Num(codes.len() as f64));
+            }
+        }
+        Js::Obj(body)
     }
 
     /// Whether the writer answers a vote for the conversation `code` names.
@@ -1926,6 +1944,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         Err(refused) => {
             if refused.reason == UNLISTED {
                 name_handback(UNLISTED);
+                UNLISTED_HANDED_BACK.fetch_add(1, Ordering::Relaxed);
             }
             return refused.out;
         }
@@ -3711,6 +3730,9 @@ impl Drop for ActiveDispatch {
 }
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static HANDED_BACK: AtomicU64 = AtomicU64::new(0);
+/// Of `HANDED_BACK`, the votes whose conversation the live writer's list does
+/// not name (`UNLISTED`).
+static UNLISTED_HANDED_BACK: AtomicU64 = AtomicU64::new(0);
 static DEGRADED: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 static ACQUIRE_ALARM_HITS: AtomicU64 = AtomicU64::new(0);
@@ -3766,6 +3788,35 @@ pub(crate) fn health(app: &App) -> Js {
     // Only with the wait switch on: off, the body is unchanged.
     if app.post_votes.as_ref().is_some_and(|w| w.wait) {
         body.set("wait", Js::Bool(true));
+    }
+    // Only with the live writer: the switches it was started with, its
+    // conversation list's mode and count (never a code), whether its startup
+    // check passed, and the votes handed back because their conversation is
+    // not listed (counted in `handedBack` too). Off or in observe mode, the
+    // body is unchanged. The deploy check compares these with the box's
+    // settings.
+    if let Some(writer) = &app.post_votes {
+        let mut switches = js::Obj::new();
+        switches.set("identityNoWrite", Js::Bool(writer.identity_no_write));
+        switches.set("firstContact", Js::Bool(writer.first_contact.is_some()));
+        switches.set("wait", Js::Bool(writer.wait));
+        body.set("switches", Js::Obj(switches));
+        body.set("conversations", writer.conversations.health());
+        body.set(
+            "startupCheck",
+            Js::Str(
+                if write_check::PASSED.load(Ordering::Relaxed) {
+                    "passed"
+                } else {
+                    "not run"
+                }
+                .into(),
+            ),
+        );
+        body.set(
+            "handedBackUnlisted",
+            Js::Num(UNLISTED_HANDED_BACK.load(Ordering::Relaxed) as f64),
+        );
     }
     for (key, value) in [
         ("served", &SERVED),

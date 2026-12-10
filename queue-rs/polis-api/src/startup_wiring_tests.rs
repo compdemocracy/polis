@@ -200,6 +200,13 @@ fn configured_pools_keep_next_statement_separate() {
         CREATE TABLE votes_latest_unique(zid integer,pid integer,tid integer,vote integer);
         CREATE TABLE math_main(zid integer,math_env text,math_tick bigint,data jsonb);
         CREATE TABLE treevite_login_codes(zid integer,pid integer,revoked boolean);
+        -- What the live vote writer's startup check asks its login about.
+        CREATE TABLE votes(zid integer,pid integer,tid integer,vote smallint,created bigint);
+        CREATE TABLE stars(zid integer,pid integer,tid integer,starred integer,created bigint);
+        CREATE TABLE users(uid serial,site_id text);
+        CREATE TABLE participants(zid integer,pid integer,uid integer);
+        CREATE TABLE event_ptpt_no_more_comments(zid integer,pid integer,votes_placed smallint);
+        CREATE TABLE comment_translations(zid integer,tid integer,txt text,lang text);
         CREATE FUNCTION get_visible_comments(integer) RETURNS TABLE(tid integer)
             LANGUAGE SQL AS 'select tid from comments where zid=$1 AND active=true AND mod>=0';
         INSERT INTO zinvites VALUES(1,'generated-wiring');

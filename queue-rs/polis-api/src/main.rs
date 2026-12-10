@@ -876,6 +876,13 @@ async fn startup() -> Result<Startup> {
                 anyhow::bail!("observe mode is built only by the shadow role")
             }
         };
+    // The live writer proves, before anything is served, that each of its
+    // pools connects on its login and that the login holds what a vote needs,
+    // and refuses to start otherwise (`post_votes::write_check`). It writes
+    // nothing. Off, nothing is checked and nothing connects.
+    if let Some(writer) = state.post_votes.as_ref() {
+        writer.check_can_write().await?;
+    }
     // The comment handler: off unless its own switch is set. Observe is the
     // shadow role's, and is refused here.
     state.post_comments =

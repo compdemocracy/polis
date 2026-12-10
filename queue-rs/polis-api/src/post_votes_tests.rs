@@ -976,5 +976,8 @@ mod observe_tests;
 #[path = "post_votes_conversations_tests.rs"]
 mod conversations;
 
+#[path = "post_votes_write_check_tests.rs"]
+mod write_check;
+
 #[path = "post_votes_two_route_shadow_tests.rs"]
 mod two_route_shadow;
