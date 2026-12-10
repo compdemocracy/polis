@@ -1957,6 +1957,24 @@ off, `1` is live (it serves `POST /api/v3/votes`), and `observe` is observe
 mode. Any other value stops the process at startup; before observe existed,
 every value but `1` meant off.
 
+`POLIS_API_POST_VOTES_CONVERSATIONS` names the conversations whose votes the
+live writer answers: conversation codes (ASCII letters and digits, as the
+request's `conversation_id` names them) separated by commas, for example
+`2demo1,7samplecode`. Unset or empty, the live writer answers no conversation.
+The value `all-conversations` alone answers every one; no omission or other
+spelling means that. A vote for any other conversation (another code of a
+listed conversation included) is handed back, marked `X-Polis-Vote-Dispatch:
+not-started`, right after its body is read: before its token is verified and
+before any connection is taken. nginx then gives it to Node, as every
+hand-back. Its access line carries `"handback":"conversation_unlisted"`, so
+listed and unlisted votes can be counted; it never carries the code. A value
+that is not one of these (a space, an empty item, a repeated code, a code over
+100 characters) stops the process at startup with a message that names the
+setting and not its value. The list is read only by the main role with
+`POLIS_API_POST_VOTES=1`: with the writer off, or in observe mode, it is never
+read. The cost of an unlisted vote is one more hop inside the box: nginx to
+polis-api, which parses the body and answers 502, then nginx to Node.
+
 `POLIS_API_ROLE` selects the process: `main` (the default) or `shadow`. The main
 role refuses `observe`. The shadow role is its own process, run as its own
 Compose service with its own CPU and memory limits, and listens only on
