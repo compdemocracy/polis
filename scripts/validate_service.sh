@@ -24,11 +24,11 @@ if [ "$role" = server ]; then
   POLIS_API_START=$(compose --profile rust-api config --format json | jq -r '.services["polis-api"].environment.POLIS_API_START // "0"')
   RUST_API_ROUTES=$(compose --profile rust-api config --format json | jq -r '.services["nginx-proxy"].environment.RUST_API_ROUTES // ""')
   case "$POLIS_API_START" in 0|1) ;; *) echo "Invalid POLIS_API_START" >&2; exit 1 ;; esac
-  if [ "$POLIS_API_START" = 1 ] || [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\r\n')" ]; then
+  if [ "$POLIS_API_START" = 1 ] || [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\n')" ]; then
     POLIS_API_HEALTH_CHECK=1
   fi
   # A warm, unrouted process is observed without making Node deployment fail.
-  if [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\r\n')" ]; then
+  if [ -n "$(printf '%s' "$RUST_API_ROUTES" | tr -d ', \t\n')" ]; then
     POLIS_API_HEALTH_REQUIRED=1
   fi
 fi
@@ -52,6 +52,7 @@ NEXT_COMMENT_SHADOW_SELECTED=0
 VOTES_READ_SELECTED=0
 COMMENT_READS_SELECTED=0
 NEXT_COMMENT_SELECTED=0
+set -f
 for route in $(printf '%s' "$RUST_API_ROUTES" | tr ',' ' '); do
   case "$route" in
     votesShadow) VOTES_SHADOW_SELECTED=1; SHADOW_SELECTED=1 ;;
@@ -66,6 +67,7 @@ for route in $(printf '%s' "$RUST_API_ROUTES" | tr ',' ' '); do
     nextComment) NEXT_COMMENT_SELECTED=1 ;;
   esac
 done
+set +f
 if [ "$VOTES_SHADOW_SELECTED" = 1 ] && [ "$POST_VOTES_SELECTED" = 1 ]; then
   echo "votesShadow and postVotes cannot be selected together" >&2
   exit 1
@@ -86,6 +88,50 @@ if [ "$NEXT_COMMENT_SHADOW_SELECTED" = 1 ] && [ "$NEXT_COMMENT_SELECTED" = 1 ]; 
   echo "nextCommentShadow and nextComment cannot be selected together" >&2
   exit 1
 fi
+# With postVotes selected: what the box's settings ask of the vote writer, read
+# from Compose as POLIS_API_START is above, by the rules the writer reads them
+# with at startup (queue-rs/polis-api/src/post_votes.rs, configure; the deploy
+# hook's VOTE_WRITER_PLAN): POLIS_API_POST_VOTES at exactly 1; its three
+# further switches each unset, empty, 0 or 1, first contact only with
+# identity; and its conversation list unset or empty (none), or codes of 1 to
+# 100 ASCII letters and digits separated by commas, each named once. A value
+# outside those rules refuses validation, naming the setting, and is never
+# read as off. Never a code: only the switches, the list's mode and its count
+# leave jq, and nothing here is logged. The writer's /health must say the
+# same, and that its startup check passed; and the running container's own
+# list must be the same set of codes (polis_api_list_as_asked). Not selected,
+# nothing is read and nothing more is passed to the health check.
+# shellcheck disable=SC2016
+VOTE_WRITER_CODES='
+  def code: length >= 1 and length <= 100
+    and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)));
+  def codes: if . == null or . == "" then []
+    else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c | sort else null end end;'
+POST_VOTES_EXPECTED=""
+if [ "$POST_VOTES_SELECTED" = 1 ]; then
+  POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_CODES"'
+    def switch: if . == null or . == "" or . == "0" then false elif . == "1" then true else null end;
+    .services["polis-api"].environment as $e
+    | ($e.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $list
+    | ($e.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | switch) as $identity
+    | ($e.POLIS_API_POST_VOTES_FIRST_CONTACT | switch) as $first
+    | ($e.POLIS_API_POST_VOTES_WAIT | switch) as $wait
+    | if $e.POLIS_API_POST_VOTES != "1" then "refused POLIS_API_POST_VOTES"
+      elif $identity == null then "refused POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"
+      elif $first == null or ($first and ($identity | not)) then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
+      elif $wait == null then "refused POLIS_API_POST_VOTES_WAIT"
+      elif $list == null then "refused POLIS_API_POST_VOTES_CONVERSATIONS"
+      else {identityNoWrite: $identity, firstContact: $first, wait: $wait,
+            conversations: (if $list == [] then {mode: "none", count: 0}
+              else {mode: "list", count: ($list | length)} end)} | tojson end' 2>/dev/null) || POST_VOTES_EXPECTED=""
+  case "$POST_VOTES_EXPECTED" in
+    "{"*) ;;
+    "refused POLIS_API_"*)
+      echo "The vote writer's requested setting ${POST_VOTES_EXPECTED#refused } is malformed or lacks what it requires" >&2
+      exit 1 ;;
+    *) echo "The vote writer's requested settings could not be read" >&2; exit 1 ;;
+  esac
+fi
 ready_container_ids() {
   local ids id state
   ids=$(compose ps -q "$1") || return 1
@@ -102,6 +148,29 @@ containers_ready() {
     ready_container_ids "$service" > /dev/null || return 1
   done
 }
+# The running main container's conversation list, from the environment it was
+# created with (docker inspect's Config.Env, fixed for the container's life),
+# must be exactly the set of codes the box's settings ask for now, read by the
+# writer's rules (VOTE_WRITER_CODES): order aside, nothing added, removed or
+# respelled, and neither side malformed. Both reach one jq on its standard
+# input, never as arguments, and jq answers only true or false, which is not
+# printed: no code, and nothing computed from the list, leaves it. The
+# container is the one polis-api container, whose /health has just matched
+# this revision, and it must still be the one afterwards.
+polis_api_list_as_asked() {
+  local id after
+  id=$(ready_container_ids polis-api) || return 1
+  case "$id" in ""|*$'\n'*) return 1 ;; esac
+  { compose --profile rust-api config --format json &&
+    sudo docker inspect --format '{{json .Config.Env}}' "$id"; } |
+    jq -se "$VOTE_WRITER_CODES"'
+      "POLIS_API_POST_VOTES_CONVERSATIONS=" as $name
+      | (.[0].services["polis-api"].environment.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked
+      | ([(.[1] // [])[] | select(startswith($name)) | .[($name | length):]] | last | codes) as $running
+      | $asked != null and $running != null and $asked == $running' > /dev/null 2>&1 || return 1
+  after=$(ready_container_ids polis-api) || return 1
+  [ "$after" = "$id" ]
+}
 polis_api_ready() {
     if ! containers_ready polis-api; then
       echo "polis-api health failed (container absent, stopped or restarting)" >&2
@@ -112,7 +181,7 @@ polis_api_ready() {
       fetch("http://polis-api:5100/health", {signal: AbortSignal.timeout(4000)})
         .then(async r => {
           const h = await r.json(), p = h.pools?.common;
-          const routes = value => value.split(/[,\s]+/).filter(Boolean).sort().join(",");
+          const routes = value => value.split(/[, \t\n]+/).filter(Boolean).sort().join(",");
           const selected = routes(expected).split(",");
           // Each nginx route name in RUST_API_ROUTES, and the one polis-api
           // switch that answers it, written as /health lists it in
@@ -206,13 +275,26 @@ polis_api_ready() {
             (key === "POLIS_API_PARTICIPANT_READS" && h.participantKeysLoaded === true);
           const enabledSwitches = (h.routing?.enabledSwitches ?? ["!"]).filter(key => !optional(key));
           // The vote writer reports itself enabled, with its counters, exactly
-          // when its route is selected.
+          // when its route is selected. Selected, it must also report what the
+          // settings of this box ask of it (the fourth argument, from Compose):
+          // its three further switches, the mode of its conversation list (none
+          // or a list) and its count; and that its startup check passed.
           const writer = h.postVotes;
+          const asked = selected.includes("postVotes") ? JSON.parse(process.argv[4]) : null;
+          const writerAsAsked = w => w?.startupCheck === "passed" &&
+            ["identityNoWrite", "firstContact", "wait"].every(key =>
+              typeof asked[key] === "boolean" && w.switches?.[key] === asked[key]) &&
+            typeof asked.conversations?.mode === "string" &&
+            w.conversations?.mode === asked.conversations.mode &&
+            ["none", "list"].includes(asked.conversations.mode) &&
+            Number.isSafeInteger(asked.conversations.count) &&
+            w.conversations.count === asked.conversations.count;
           const writerReady = selected.includes("postVotes") ?
             writer?.enabled === true && ["served", "handedBack",
               "durableAcceptedWithDegradedFollowOn", "unknown", "writerAcquireAlarmHits",
               "inFlight", "notificationsInFlight", "notificationDropped"]
-              .every(key => Number.isSafeInteger(writer[key]) && writer[key] >= 0) :
+              .every(key => Number.isSafeInteger(writer[key]) && writer[key] >= 0) &&
+              writerAsAsked(writer) :
             writer?.enabled !== true;
           // The comment handler likewise reports itself enabled, with its
           // counters, exactly when its route is selected.
@@ -243,8 +325,12 @@ polis_api_ready() {
             if (replies[0] !== replies[1]) throw Error("Version identity mismatch");
           }
         }).then(() => process.exit(0)).catch(() => process.exit(1));
-    ' "$RUST_API_ROUTES" "$(sed -n 's/^revision=//p' /opt/polis/deployed-images.txt)" "$(cat VERSION)"; then
+    ' "$RUST_API_ROUTES" "$(sed -n 's/^revision=//p' /opt/polis/deployed-images.txt)" "$(cat VERSION)" ${POST_VOTES_EXPECTED:+"$POST_VOTES_EXPECTED"}; then
       echo "polis-api health failed (HTTP, database or expected configuration check)" >&2
+      return 1
+    fi
+    if [ -n "$POST_VOTES_EXPECTED" ] && ! polis_api_list_as_asked; then
+      echo "polis-api health failed (POLIS_API_POST_VOTES_CONVERSATIONS is not the list the running vote writer started with)" >&2
       return 1
     fi
     echo "polis-api health ok"

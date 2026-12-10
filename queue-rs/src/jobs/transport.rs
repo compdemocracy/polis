@@ -20,26 +20,52 @@ pub enum Connector {
     Plain(Box<PgConfig>),
 }
 
-fn refuse(reason: &str) -> anyhow::Error {
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    Dsn,
+    Transport,
+    Hosts,
+    PasswordFile,
+    CaFile,
+}
+
+type Refusal = fn(Input, &'static str) -> anyhow::Error;
+
+fn refuse(_: Input, reason: &'static str) -> anyhow::Error {
     anyhow::anyhow!("transport refused: {reason}")
 }
 
 pub fn parse(dsn: &str, kind: &TransportKind) -> Result<PgConfig> {
-    let mut config: PgConfig = dsn.parse().map_err(|_| refuse("unparseable DSN"))?;
-    ensure!(!config.get_hosts().is_empty(), refuse("DSN names no host"));
+    parse_with(dsn, kind, refuse)
+}
+
+fn parse_with(dsn: &str, kind: &TransportKind, refuse: Refusal) -> Result<PgConfig> {
+    let mut config: PgConfig = dsn
+        .parse()
+        .map_err(|_| refuse(Input::Dsn, "unparseable DSN"))?;
+    ensure!(
+        !config.get_hosts().is_empty(),
+        refuse(Input::Dsn, "DSN names no host")
+    );
     ensure!(
         config.get_hostaddrs().is_empty(),
-        refuse("hostaddr is not allowed")
+        refuse(Input::Dsn, "hostaddr is not allowed")
     );
     match kind {
         TransportKind::Tls { host_allowlist, .. } => {
             for host in config.get_hosts() {
                 match host {
                     Host::Tcp(name) if !name.is_empty() && host_allowlist.contains(name) => {}
-                    Host::Tcp(_) => bail!(refuse("host not in POLIS_JOBS_HOST_ALLOWLIST")),
+                    Host::Tcp(_) => bail!(refuse(
+                        Input::Hosts,
+                        "host not in POLIS_JOBS_HOST_ALLOWLIST"
+                    )),
                     #[cfg(unix)]
                     Host::Unix(_) => {
-                        bail!(refuse("a Unix socket needs POLIS_JOBS_TRANSPORT=local"))
+                        bail!(refuse(
+                            Input::Transport,
+                            "a Unix socket needs POLIS_JOBS_TRANSPORT=local"
+                        ))
                     }
                 }
             }
@@ -51,6 +77,7 @@ pub fn parse(dsn: &str, kind: &TransportKind) -> Result<PgConfig> {
                     #[cfg(unix)]
                     Host::Unix(path) if path.is_absolute() => {}
                     _ => bail!(refuse(
+                        Input::Transport,
                         "local transport takes only absolute Unix socket directories"
                     )),
                 }
@@ -65,6 +92,7 @@ pub fn parse(dsn: &str, kind: &TransportKind) -> Result<PgConfig> {
                             .parse::<std::net::IpAddr>()
                             .is_ok_and(|a| a.is_loopback()) => {}
                     _ => bail!(refuse(
+                        Input::Transport,
                         "loopback transport takes only literal 127.0.0.1/::1; use tls for any other host"
                     )),
                 }
@@ -97,25 +125,40 @@ impl Connector {
         password_file: Option<&std::path::Path>,
         application_name: &str,
     ) -> Result<Self> {
-        let mut config = parse(dsn, transport)?;
+        Self::from_parts_with(dsn, transport, password_file, application_name, refuse)
+    }
+
+    /// A caller with its own configuration names can format a refusal at its boundary.
+    pub fn from_parts_with(
+        dsn: &str,
+        transport: &TransportKind,
+        password_file: Option<&std::path::Path>,
+        application_name: &str,
+        refuse: Refusal,
+    ) -> Result<Self> {
+        let mut config = parse_with(dsn, transport, refuse)?;
         config.application_name(application_name);
         if let Some(path) = password_file {
             ensure!(
                 config.get_password().is_none(),
-                refuse("password in both DSN and POLIS_JOBS_PASSWORD_FILE")
+                refuse(
+                    Input::PasswordFile,
+                    "password in both DSN and POLIS_JOBS_PASSWORD_FILE"
+                )
             );
-            let bytes = std::fs::read(path).map_err(|_| refuse("unreadable password file"))?;
+            let bytes = std::fs::read(path)
+                .map_err(|_| refuse(Input::PasswordFile, "unreadable password file"))?;
             let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec();
             ensure!(
                 !bytes.is_empty() && bytes.len() <= 65536 && !bytes.contains(&0),
-                refuse("invalid password file")
+                refuse(Input::PasswordFile, "invalid password file")
             );
             config.password(bytes);
         }
         match transport {
             TransportKind::Tls { ca_file, .. } => {
-                let pem =
-                    std::fs::read_to_string(ca_file).map_err(|_| refuse("unreadable CA file"))?;
+                let pem = std::fs::read_to_string(ca_file)
+                    .map_err(|_| refuse(Input::CaFile, "unreadable CA file"))?;
                 let mut builder = TlsConnector::builder();
                 builder
                     .disable_built_in_roots(true)
@@ -129,16 +172,21 @@ impl Connector {
                     ensure!(
                         part.trim_start().starts_with("-----BEGIN CERTIFICATE-----")
                             && part.ends_with(end),
-                        refuse("CA file is not a PEM certificate bundle")
+                        refuse(Input::CaFile, "CA file is not a PEM certificate bundle")
                     );
                     builder.add_root_certificate(
                         Certificate::from_pem(part.trim().as_bytes())
-                            .map_err(|_| refuse("CA certificate does not parse"))?,
+                            .map_err(|_| refuse(Input::CaFile, "CA certificate does not parse"))?,
                     );
                     count += 1;
                 }
-                ensure!(count > 0, refuse("CA file holds no certificate"));
-                let tls = builder.build().map_err(|_| refuse("TLS connector"))?;
+                ensure!(
+                    count > 0,
+                    refuse(Input::CaFile, "CA file holds no certificate")
+                );
+                let tls = builder
+                    .build()
+                    .map_err(|_| refuse(Input::CaFile, "TLS connector"))?;
                 Ok(Self::Tls(Box::new(config), tls))
             }
             TransportKind::Local | TransportKind::Loopback => Ok(Self::Plain(Box::new(config))),
@@ -211,6 +259,24 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_connector_keeps_the_original_refusal() {
+        let Err(error) =
+            Connector::from_parts("invalid", &TransportKind::Loopback, None, "polis-jobs/1")
+        else {
+            panic!("QUEUE_DATABASE_URL");
+        };
+        let expected = "transport refused: unparseable DSN";
+        assert!(
+            error.to_string() == expected && format!("{error:?}") == expected,
+            "QUEUE_DATABASE_URL"
+        );
+        assert!(
+            error.downcast_ref::<String>().is_some(),
+            "QUEUE_DATABASE_URL"
+        );
+    }
 
     fn tls() -> TransportKind {
         TransportKind::Tls {

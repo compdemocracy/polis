@@ -19,6 +19,37 @@ fn setup(db: &Database) -> (Arc<App>, Request) {
 }
 
 fn setup_with_statement_timeout(db: &Database, statement_timeout: Duration) -> (Arc<App>, Request) {
+    setup_full(
+        db,
+        statement_timeout,
+        false,
+        Conversations::of(&["2fixture", "3fixture"]),
+    )
+}
+
+/// `setup` with the writer's conversation list as `configure` reads it from
+/// `POLIS_API_POST_VOTES_CONVERSATIONS`. The fixture's vote names `2fixture`.
+fn setup_listing(db: &Database, conversations: Conversations) -> (Arc<App>, Request) {
+    setup_full(db, Duration::from_secs(1), false, conversations)
+}
+
+/// `setup` with the wait switch: the admission pool waits as `configure`
+/// builds it with `POLIS_API_POST_VOTES_WAIT=1`.
+fn setup_waiting(db: &Database) -> (Arc<App>, Request) {
+    setup_full(
+        db,
+        Duration::from_secs(1),
+        true,
+        Conversations::of(&["2fixture", "3fixture"]),
+    )
+}
+
+fn setup_full(
+    db: &Database,
+    statement_timeout: Duration,
+    waiting: bool,
+    conversations: Conversations,
+) -> (Arc<App>, Request) {
     db.connect()
         .batch_execute(
             "INSERT INTO users(uid) VALUES(1);
@@ -63,8 +94,16 @@ fn setup_with_statement_timeout(db: &Database, statement_timeout: Duration) -> (
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        wait: waiting,
         pool: db::Pool::writer(connector(), limits.clone()),
-        reads: db::Pool::new(connector(), read_limits()),
+        reads: db::Pool::new(
+            connector(),
+            if waiting {
+                crate::post_votes::wait::admission_reads(read_limits())
+            } else {
+                read_limits()
+            },
+        ),
         background: NotificationPool::new(db::Pool::writer(
             connector(),
             db::Limits { size: 2, ..limits },
@@ -74,6 +113,7 @@ fn setup_with_statement_timeout(db: &Database, statement_timeout: Duration) -> (
         identity_no_write: false,
         identity_reads: None,
         first_contact: None,
+        conversations,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
     });
@@ -2244,3 +2284,231 @@ mod priority_capacity;
 
 #[path = "post_votes_follow_on_tests.rs"]
 mod follow_on_tests;
+
+/// With the wait switch, a vote whose admission finds the admission pool full
+/// waits for a connection, past the bounds that hand it back without the
+/// switch, and is served: nothing is handed back to Node. Without the switch
+/// the same vote is handed back, for contrast.
+#[test]
+fn wait_switch_full_admission_pool_waits_and_serves_the_vote() {
+    let rt = runtime();
+    let db = Database::new("wait_off_admission_full");
+    let (app, request) = setup(&db);
+    rt.block_on(async {
+        let writer = app.post_votes.as_ref().unwrap();
+        let held = hold_pool(&writer.reads, 2).await;
+        let response = crate::route::handle(app.clone(), copy_request(&request)).await;
+        assert_handback(&response);
+        held.release().await;
+    });
+    // /health shows the switch only when it is on.
+    let shows_wait = |app: &Arc<App>| match crate::post_votes::health(app) {
+        crate::js::Js::Obj(body) => body.get("wait").is_some(),
+        _ => unreachable!(),
+    };
+    assert!(!shows_wait(&app));
+    let db = Database::new("wait_on_admission_full");
+    let (app, request) = setup_waiting(&db);
+    assert!(shows_wait(&app));
+    rt.block_on(async {
+        let writer = app.post_votes.as_ref().unwrap();
+        let held = hold_pool(&writer.reads, 2).await;
+        let started = tokio::time::Instant::now();
+        let vote = tokio::spawn(crate::route::handle(app.clone(), copy_request(&request)));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !vote.is_finished(),
+            "the vote did not wait for its connection"
+        );
+        held.release().await;
+        let response = vote.await.unwrap();
+        assert_eq!(response.status, 200);
+        assert!(started.elapsed() < crate::post_votes::wait::ADMISSION);
+    });
+    let stored: i64 = db
+        .connect()
+        .query_one(
+            "select count(*) from votes where zid=1 and pid=0 and tid=7",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 1);
+}
+
+/// With the wait switch, a vote whose writer pool is full for longer than the
+/// one-second reply bound it has without the switch (where the answer would be
+/// the unknown 202) waits, and is answered with the vote.
+#[test]
+fn wait_switch_full_writer_pool_is_answered_with_the_vote() {
+    let rt = runtime();
+    let db = Database::new("wait_on_writer_full");
+    let (app, request) = setup_waiting(&db);
+    rt.block_on(async {
+        let writer = app.post_votes.as_ref().unwrap();
+        let held = hold_pool(&writer.pool, 4).await;
+        let vote = tokio::spawn(crate::route::handle(app.clone(), copy_request(&request)));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !vote.is_finished(),
+            "the vote did not wait for its connection"
+        );
+        held.release().await;
+        let response = vote.await.unwrap();
+        assert_eq!(response.status, 200);
+    });
+    let stored: i64 = db
+        .connect()
+        .query_one(
+            "select count(*) from votes where zid=1 and pid=0 and tid=7",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 1);
+}
+
+/// Loaded, with the wait switch: many votes at once against the writer's own
+/// small pools (two admission connections, four writer connections). Every
+/// vote waits and is served: none is handed back, none is answered "unknown",
+/// and every answer comes inside the participation client's timeout. Run it
+/// on a quiet box with the open-file limit raised, as the other loaded vote
+/// tests run.
+#[test]
+#[ignore = "loaded: run on a quiet box"]
+fn wait_switch_loaded_votes_are_all_served() {
+    const VOTES: i32 = 400;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let db = Database::new("wait_on_loaded");
+    let (app, request) = setup_waiting(&db);
+    let answers = rt.block_on(async {
+        let mut tasks = Vec::new();
+        for tid in 0..VOTES {
+            let mut vote = copy_request(&request);
+            vote.body = json!({"conversation_id":"2fixture","tid":tid,
+                "vote":crate::votes::WIRE_AGREE})
+            .to_string()
+            .into_bytes();
+            let app = app.clone();
+            tasks.push(tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                let response = crate::route::handle(app, vote).await;
+                (response.status, started.elapsed())
+            }));
+        }
+        let mut answers = Vec::new();
+        for task in tasks {
+            answers.push(task.await.unwrap());
+        }
+        answers
+    });
+    let status = |code: u16| answers.iter().filter(|(s, _)| *s == code).count();
+    let slowest = answers.iter().map(|(_, e)| *e).max().unwrap();
+    eprintln!(
+        "wait_switch_loaded: {VOTES} votes; 200: {}, 202: {}, 502: {}; slowest {} ms",
+        status(200),
+        status(202),
+        status(502),
+        slowest.as_millis()
+    );
+    assert_eq!(status(502), 0, "a vote was handed back");
+    assert_eq!(status(202), 0, "a vote was answered unknown");
+    assert_eq!(status(200), VOTES as usize);
+    // Inside nginx's read timeout on the vote writer, with half the margin
+    // the bounds leave: a slower answer would be nginx's 504 in production.
+    assert!(
+        slowest + crate::post_votes::wait::OUTSIDE_BOUNDS / 2
+            < crate::post_votes::wait::NGINX_VOTE_READ_TIMEOUT,
+        "slowest {slowest:?}"
+    );
+    let stored: i64 = db
+        .connect()
+        .query_one("select count(*) from votes where zid=1 and pid=0", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, VOTES as i64);
+}
+
+// The live writer's conversation list (`POLIS_API_POST_VOTES_CONVERSATIONS`)
+// against a real database: a listed vote is written and answered as before,
+// with the stored value of an agree unchanged; an unlisted one takes no
+// connection of any writer pool and writes nothing.
+
+fn stored_rows(db: &Database) -> (i64, i64) {
+    let mut c = db.connect();
+    let mut count = |table: &str| {
+        c.query_one(&format!("SELECT count(*) FROM {table}"), &[])
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    (count("votes"), count("votes_latest_unique"))
+}
+
+fn assert_written_as_before(label: &str, conversations: Conversations) {
+    let db = Database::new(label);
+    let (app, request) = setup_listing(&db, conversations);
+    runtime().block_on(async {
+        let (response, _, observation) =
+            observed_handle_with_completion(app.clone(), request).await;
+        assert_eq!(response.status, 200, "{label}");
+        let receipt = durable_dispatch(&db, &response, observation).await;
+        assert!(!receipt.replayed);
+        assert_eq!(receipt.vote, crate::votes::WIRE_AGREE);
+        wait_for_idle(app.post_votes.as_ref().unwrap()).await;
+    });
+    assert_eq!(stored_rows(&db), (1, 1), "{label}");
+    let row = db
+        .connect()
+        .query_one("SELECT pid, vote FROM votes", &[])
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 0);
+    let stored = i32::from(row.get::<_, i16>(1));
+    // Storage agree is the convention's, and today the same number as the
+    // wire's agree: minus one.
+    assert_eq!(stored, contract::stored_vote(VoteChoice::Agree));
+    assert_eq!(stored, i32::from(crate::votes::WIRE_AGREE));
+}
+
+#[test]
+fn a_listed_conversation_vote_is_written_and_answered_as_before() {
+    assert_written_as_before(
+        "conversations_listed",
+        Conversations::parse(Some("abc123,2fixture")).unwrap(),
+    );
+}
+
+#[test]
+fn an_unlisted_vote_takes_no_writer_connection_and_writes_nothing() {
+    for (label, value) in [
+        ("conversations_absent", None),
+        ("conversations_empty", Some("")),
+        ("conversations_other", Some("abc123")),
+        ("conversations_alias", Some("2FIXTURE")),
+    ] {
+        let db = Database::new(label);
+        let (app, request) = setup_listing(&db, Conversations::parse(value).unwrap());
+        let writer = app.post_votes.as_ref().unwrap();
+        let pools = [&writer.pool, &writer.reads, &writer.background.pool];
+        // After setup's warm-up: every pool's acquisitions so far.
+        let before = pools.map(|pool| pool.evidence.snapshot());
+        runtime().block_on(async {
+            for _ in 0..3 {
+                let (response, dispatched, observation) =
+                    observed_handle_with_completion(app.clone(), copy_request(&request)).await;
+                assert_handback(&response);
+                assert!(dispatched.is_none(), "{label}");
+                assert!(!observation.lock().unwrap().created, "{label}");
+            }
+        });
+        assert_eq!(
+            pools.map(|pool| pool.evidence.snapshot()),
+            before,
+            "{label}: an unlisted vote acquired a connection"
+        );
+        assert_eq!(stored_rows(&db), (0, 0), "{label}");
+    }
+}

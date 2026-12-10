@@ -244,6 +244,33 @@ fn token(case: &Value, key: &EncodingKey) -> Option<String> {
     Some(format!("Bearer {signed}"))
 }
 
+/// Every conversation code the corpus names: each `zinvite` and
+/// `conversation_id` string, anywhere in it, of the shape a list holds.
+fn corpus_codes(corpus: &Value) -> std::collections::BTreeSet<String> {
+    fn walk(value: &Value, codes: &mut std::collections::BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if matches!(key.as_str(), "zinvite" | "conversation_id")
+                        && let Some(code) = value.as_str()
+                        && !code.is_empty()
+                        && code.len() <= 100
+                        && code.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        codes.insert(code.to_owned());
+                    }
+                    walk(value, codes);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, codes)),
+            _ => {}
+        }
+    }
+    let mut codes = std::collections::BTreeSet::new();
+    walk(corpus, &mut codes);
+    codes
+}
+
 #[test]
 fn recorded_votes_pin_node_differences_or_pre_mutation_handoff() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -297,6 +324,7 @@ fn recorded_votes_pin_node_differences_or_pre_mutation_handoff() {
     );
     app = App::new(&cfg, db::Pool::new(connector(), limits.clone()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         background: NotificationPool::new(db::Pool::writer(
             connector(),
@@ -306,6 +334,9 @@ fn recorded_votes_pin_node_differences_or_pre_mutation_handoff() {
         reads: db::Pool::new(connector(), read_limits()),
         admins: vec![],
         identity_no_write: false,
+        // Every conversation code the corpus names, so that each recorded
+        // vote reaches the writer as it did before the list existed.
+        conversations: crate::post_votes::Conversations::Listed(corpus_codes(&corpus)),
         identity_reads: None,
         first_contact: None,
         priorities: Arc::default(),

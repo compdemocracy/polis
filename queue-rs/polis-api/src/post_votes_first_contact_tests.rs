@@ -63,6 +63,26 @@ fn app_with_lane_lifetime(
     first_contact: bool,
     lane_lifetime: Duration,
 ) -> Arc<App> {
+    app_listing(
+        stage,
+        rt,
+        first_contact,
+        lane_lifetime,
+        crate::post_votes::Conversations::of(&[
+            "2plain", "2closed", "2tree", "2other", "2alias", "2gone",
+        ]),
+    )
+}
+
+/// `app_with_lane_lifetime`, answering the conversations `conversations`
+/// lists.
+fn app_listing(
+    stage: &Stage,
+    rt: &tokio::runtime::Runtime,
+    first_contact: bool,
+    lane_lifetime: Duration,
+    conversations: crate::post_votes::Conversations,
+) -> Arc<App> {
     let connector = || Connector::Plain(Box::new(stage.db.config.clone()));
     let limits = db::Limits {
         size: 4,
@@ -83,6 +103,7 @@ fn app_with_lane_lifetime(
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        wait: false,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(connector(), read_limits()),
         background: NotificationPool::new(db::Pool::writer(
@@ -99,9 +120,11 @@ fn app_with_lane_lifetime(
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write: true,
+        conversations,
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: first_contact.then(|| FirstContact {
             pool: db::Pool::writer(connector(), first_contact_limits()),
+            looks: db::Pool::new(connector(), commit_look_limits()),
             keys: Arc::new(keys(stage)),
             issuer: "fixture".into(),
             audience: "fixture".into(),
@@ -699,6 +722,305 @@ fn with_the_first_contact_switch_off_tokens_for_another_conversation_are_handed_
     assert_eq!(rows(&stage), before);
 }
 
+/// Drops members' rows: uid 3's (participant 1) and uid 2's (participant 0),
+/// and gives participant number 1 to another person, uid 5, as the highest
+/// plus one would after uid 3's row was removed.
+fn stage_with_rows_gone(label: &str) -> Stage {
+    let stage = stage(label);
+    stage
+        .db
+        .connect()
+        .batch_execute(
+            "INSERT INTO users(uid) VALUES (5);
+             DELETE FROM participants WHERE zid=1 AND uid IN (2,3);
+             ALTER TABLE participants DISABLE TRIGGER USER;
+             INSERT INTO participants(zid,pid,uid,nsli) VALUES (1,1,5,0);
+             ALTER TABLE participants ENABLE TRIGGER USER;",
+        )
+        .unwrap();
+    stage
+}
+
+fn pid_of(stage: &Stage, zid: i32, uid: i32) -> Option<i32> {
+    stage
+        .db
+        .connect()
+        .query_opt(
+            "select pid from participants where zid=$1 and uid=$2",
+            &[&zid, &uid],
+        )
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+/// A valid participant token whose row is gone gets a new participant for its
+/// user and a new token, and never votes under the number it carries, which
+/// here is another person's.
+#[test]
+fn a_member_whose_row_is_gone_gets_a_new_row_and_a_new_token() {
+    let stage = stage_with_rows_gone("first_contact_rejoin");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    // An anonymous member, its number now uid 5's.
+    let before = rows(&stage);
+    let stale = member_token(&stage, 3, 1);
+    let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&stale));
+    assert_eq!(status, 200, "{body}");
+    // No user; a participant, its extended row and the vote.
+    assert_eq!(
+        rows(&stage),
+        vec![before[0], before[1] + 1, before[2] + 1, before[3] + 1]
+    );
+    assert_eq!(pid_of(&stage, 1, 3), Some(2));
+    assert_eq!(stored_votes(&stage, 2, 7), vec![agree()]);
+    assert!(
+        stored_votes(&stage, 1, 7).is_empty(),
+        "nothing under uid 5's number"
+    );
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["currentPid"], json!(2));
+    let token = reply_token(&body).to_owned();
+    assert_eq!(
+        claims(&stage, &token),
+        (participant::Kind::Anonymous, 3, 2, None)
+    );
+    // Its new token makes it a member: no token in the reply, nobody new.
+    let after = rows(&stage);
+    let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(r#""auth""#));
+    assert_eq!(rows(&stage), after);
+    // A signed-in member keeps its account: a standard-user token back.
+    let signed = token_for(
+        &stage,
+        polis_auth::participant_mint::Identity::standard_user(Uid(2), "auth0|fixture").unwrap(),
+        "2plain",
+        0,
+    );
+    let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&signed));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(pid_of(&stage, 1, 2), Some(3));
+    assert_eq!(
+        claims(&stage, reply_token(&body)),
+        (
+            participant::Kind::StandardUser,
+            2,
+            3,
+            Some("auth0|fixture".into())
+        )
+    );
+}
+
+/// Where the rule does not reach, a member token with no row of its own
+/// stays handed back with nothing written; into a closed conversation it is
+/// refused first, with nothing written and no token.
+#[test]
+fn a_member_token_without_its_row_is_otherwise_handed_back_or_refused_first() {
+    let stage = stage_with_rows_gone("first_contact_rejoin_not");
+    let rt = runtime();
+    let before = rows(&stage);
+    // The first-contact switch off: handed back, as before the rule.
+    let off = app(&stage, &rt, false);
+    assert_eq!(
+        vote(
+            &rt,
+            &off,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1))
+        )
+        .0,
+        502
+    );
+    let on = app(&stage, &rt, true);
+    // A row with another number is not the token's: handed back.
+    assert_eq!(
+        vote(
+            &rt,
+            &on,
+            ballot("2plain"),
+            Some(&member_token(&stage, 5, 4))
+        )
+        .0,
+        502
+    );
+    // A user that no longer exists: handed back.
+    assert_eq!(
+        vote(
+            &rt,
+            &on,
+            ballot("2plain"),
+            Some(&member_token(&stage, 77, 1))
+        )
+        .0,
+        502
+    );
+    // A Treevite conversation: with no row there is no membership, and Node
+    // admits nobody new without an invite. Handed back.
+    stage
+        .db
+        .connect()
+        .batch_execute("UPDATE conversations SET treevite_enabled=true WHERE zid=1")
+        .unwrap();
+    assert_eq!(
+        vote(
+            &rt,
+            &on,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1))
+        )
+        .0,
+        502
+    );
+    // Closed: Node's 403, nobody created, no token.
+    let closed = token_for(&stage, anonymous(2), "2closed", 0);
+    assert_eq!(
+        vote(&rt, &on, ballot("2closed"), Some(&closed)),
+        (403, node_refusal(403, "polis_err_conversation_is_closed"))
+    );
+    assert_eq!(rows(&stage), before);
+}
+
+/// The rule reaches a conversation that requires external ids, and one that
+/// keeps an allow-list: those rules stop a new user, and a member whose row is
+/// gone is a known one. An anonymous member and a signed-in member each get a
+/// new number and a new token; nothing goes under the old number.
+#[test]
+fn a_member_whose_row_is_gone_gets_a_new_row_where_external_ids_or_an_allow_list_are_required() {
+    for (label, rule) in [
+        ("first_contact_rejoin_xid_required", "xid_required=true"),
+        ("first_contact_rejoin_allow_list", "use_xid_whitelist=true"),
+    ] {
+        let stage = stage_with_rows_gone(label);
+        stage
+            .db
+            .connect()
+            .batch_execute(&format!("UPDATE conversations SET {rule} WHERE zid=1"))
+            .unwrap();
+        let rt = runtime();
+        let app = app(&stage, &rt, true);
+        let before = rows(&stage);
+        let (status, body) = vote(
+            &rt,
+            &app,
+            ballot("2plain"),
+            Some(&member_token(&stage, 3, 1)),
+        );
+        assert_eq!(status, 200, "{rule}: {body}");
+        assert_eq!(
+            rows(&stage),
+            vec![before[0], before[1] + 1, before[2] + 1, before[3] + 1],
+            "{rule}"
+        );
+        assert_eq!(pid_of(&stage, 1, 3), Some(2), "{rule}");
+        assert_eq!(stored_votes(&stage, 2, 7), vec![agree()], "{rule}");
+        assert!(
+            stored_votes(&stage, 1, 7).is_empty(),
+            "{rule}: nothing under uid 5's number"
+        );
+        assert_eq!(
+            claims(&stage, reply_token(&body)),
+            (participant::Kind::Anonymous, 3, 2, None),
+            "{rule}"
+        );
+        let after = rows(&stage);
+        let signed = token_for(
+            &stage,
+            polis_auth::participant_mint::Identity::standard_user(Uid(2), "auth0|fixture").unwrap(),
+            "2plain",
+            0,
+        );
+        let (status, body) = vote(&rt, &app, ballot("2plain"), Some(&signed));
+        assert_eq!(status, 200, "{rule}: {body}");
+        assert_eq!(
+            rows(&stage),
+            vec![after[0], after[1] + 1, after[2] + 1, after[3] + 1],
+            "{rule}"
+        );
+        assert_eq!(pid_of(&stage, 1, 2), Some(3), "{rule}");
+        assert_eq!(stored_votes(&stage, 3, 7), vec![agree()], "{rule}");
+        assert!(stored_votes(&stage, 0, 7).is_empty(), "{rule}");
+        assert_eq!(
+            claims(&stage, reply_token(&body)),
+            (
+                participant::Kind::StandardUser,
+                2,
+                3,
+                Some("auth0|fixture".into())
+            ),
+            "{rule}"
+        );
+    }
+}
+
+/// A member token whose row is gone is identity work: the rejoin's reads take
+/// the identity pool. The members' admission pool lends only the admission
+/// that found the row missing and, after the commit, the next comment, as
+/// for a first contact.
+#[test]
+fn a_rejoins_reads_take_the_identity_pool_not_a_members_slot() {
+    let stage = stage_with_rows_gone("first_contact_rejoin_pools");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let writer = app.post_votes.as_ref().unwrap();
+    let identity = || writer.identity_reads.as_ref().unwrap().evidence.snapshot();
+    let reads = || writer.reads.evidence.snapshot();
+    let (identity_before, reads_before) = (identity(), reads());
+    let (status, body) = vote(
+        &rt,
+        &app,
+        ballot("2plain"),
+        Some(&member_token(&stage, 3, 1)),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        identity()[0],
+        identity_before[0] + 1,
+        "the rejoin's reads, on the identity pool"
+    );
+    assert_eq!(
+        reads()[0],
+        reads_before[0] + 2,
+        "the members' pool: the admission and the next comment only"
+    );
+}
+
+/// A token issued for another conversation, anonymous or a signed-in
+/// account's, on a first contact into a closed conversation gets Node's 403
+/// with nothing written and no token, as a first vote with no token does.
+#[test]
+fn a_token_for_another_conversation_into_a_closed_conversation_is_refused_first() {
+    let stage = stage_with_another("first_contact_other_closed");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let before = rows(&stage);
+    let tokens = [
+        token_for(&stage, anonymous(4), "2other", 0),
+        token_for(
+            &stage,
+            polis_auth::participant_mint::Identity::standard_user(Uid(4), "auth0|fixture").unwrap(),
+            "2other",
+            0,
+        ),
+    ];
+    for presented in &tokens {
+        assert_eq!(
+            vote(&rt, &app, ballot("2closed"), Some(presented)),
+            (403, node_refusal(403, "polis_err_conversation_is_closed"))
+        );
+    }
+    // Closed, with a rule Node answers before it creates anybody: handed
+    // back, as a first vote with no token is.
+    stage
+        .db
+        .connect()
+        .batch_execute("UPDATE conversations SET xid_required=true WHERE zid=5")
+        .unwrap();
+    for presented in &tokens {
+        assert_eq!(vote(&rt, &app, ballot("2closed"), Some(presented)).0, 502);
+    }
+    assert_eq!(rows(&stage), before);
+}
+
 /// With the first-contact switch on, a request with no token into a
 /// Treevite conversation is still not a first contact Rust answers: with no
 /// external id, or one bound to nobody, Node creates a user before its
@@ -1220,6 +1542,9 @@ fn marked_for_node(out: &Outgoing) -> bool {
 /// What a first vote answers.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
+    /// 500, unmarked, Node's `polis_err_vote`: a claimed write never handed
+    /// to Node.
+    Failed,
     /// 502 with the pre-dispatch marker: nginx gives the request to Node.
     HandedBack,
     /// 200, unmarked, with the person's token as its last key and the
@@ -1234,6 +1559,7 @@ fn answer_of(out: &Outgoing, body: &str) -> Answer {
     let marked = marked_for_node(out);
     match out.status {
         502 if marked => Answer::HandedBack,
+        500 if !marked && body.contains(crate::post_votes::FAILED_WRITE) => Answer::Failed,
         200 if !marked && !reply_token(body).is_empty() => {
             let value: Value = serde_json::from_str(body).unwrap();
             if value["followOn"]["nextComment"] == "degraded" {
@@ -1276,6 +1602,7 @@ enum Counted {
     FirstContactHandedBack,
     Confirmed,
     Unresolved,
+    Aborted,
     Degraded,
     Served,
 }
@@ -1289,6 +1616,7 @@ impl Counted {
             Self::FirstContactHandedBack => &FIRST_CONTACT_HANDED_BACK,
             Self::Confirmed => &FIRST_CONTACT_CONFIRMED,
             Self::Unresolved => &FIRST_CONTACT_UNRESOLVED,
+            Self::Aborted => &FIRST_CONTACT_ABORTED,
             Self::Degraded => &DEGRADED,
             Self::Served => &SERVED,
         }
@@ -1374,7 +1702,7 @@ fn every_state_of_a_first_vote_writes_its_person_and_vote_together_or_neither() 
             on(9),
             Answer::HandedBack,
             false,
-            Counted::FirstContactHandedBack,
+            Counted::Aborted,
         ),
         (
             "the worker unwinds after the acknowledged COMMIT",
@@ -1776,7 +2104,8 @@ fn a_first_vote_handed_back_before_its_transaction_begins_never_commits_afterwar
 /// during its second look: the request asks the database itself. Committed,
 /// it answers the degraded 200 with the person's token, counted confirmed;
 /// never a hand-back. When the request's own look cannot tell either, it is
-/// the counted and logged unresolved hand-back.
+/// Node's error for a failed write, counted and logged unresolved; never a
+/// hand-back.
 #[test]
 fn a_first_vote_whose_task_ends_during_its_second_look_is_answered_by_the_request() {
     let stage = stage("first_contact_dropped_look");
@@ -1806,20 +2135,127 @@ fn a_first_vote_whose_task_ends_during_its_second_look_is_answered_by_the_reques
     assert_eq!(person_and_vote(&stage), after(before, true));
 
     // Still stalled when the request looks: its look's bound passes, and the
-    // vote is the counted unresolved hand-back. Both exist.
+    // vote is Node's error, counted unresolved. Both exist.
     let before = person_and_vote(&stage);
     let unresolved = Counted::Unresolved.read();
     let (observation, task) = paused_first_vote(&rt, &app, Fault::StatusReadStalls);
     observation.lock().unwrap().task.as_ref().unwrap().abort();
     let out = rt.block_on(task).unwrap();
     observation.lock().unwrap().worker_released = true;
-    assert_eq!(out.status, 502);
-    assert!(marked_for_node(&out));
+    assert_eq!(out.status, 500);
+    assert!(!marked_for_node(&out));
     assert!(
         Counted::Unresolved.read() > unresolved,
         "counted unresolved"
     );
     assert_eq!(person_and_vote(&stage), after(before, true));
+}
+
+/// A lost acknowledgement whose transaction still reads "in progress" at the
+/// second look's first reads: the look keeps asking, past the three reads
+/// and the 250 ms it once stopped at, inside the reply window, and answers
+/// what the database then says. Committed: the degraded 200 with the
+/// person's token, counted confirmed. Never a hand-back.
+#[test]
+fn a_second_look_keeps_asking_while_the_transaction_is_in_progress() {
+    let stage = stage("first_contact_keeps_asking");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let before = person_and_vote(&stage);
+    let confirmed = Counted::Confirmed.read();
+    let observation = DispatchObservation::default();
+    {
+        let mut state = observation.lock().unwrap();
+        state.fault = Some(Fault::StatusInProgressThenReal);
+        state.look_window = Some(Duration::from_secs(3));
+    }
+    let started = std::time::Instant::now();
+    let out = rt.block_on(async {
+        let mut route = Box::pin(crate::route::handle(app.clone(), first_request()));
+        std::future::poll_fn(|cx| {
+            observing_dispatch(&observation, || {
+                std::future::Future::poll(route.as_mut(), cx)
+            })
+        })
+        .await
+    });
+    let took = started.elapsed();
+    let reply = reply_of(&out);
+    assert_eq!(answer_of(&out, &reply), Answer::Degraded, "{reply}");
+    assert!(!marked_for_node(&out));
+    let reads = observation.lock().unwrap().status_reads;
+    assert!(reads > 5, "the look asked {reads} times");
+    assert!(
+        took > Duration::from_millis(250),
+        "the look kept asking past its old bound: {took:?}"
+    );
+    assert!(Counted::Confirmed.read() > confirmed, "counted confirmed");
+    assert_eq!(person_and_vote(&stage), after(before, true));
+}
+
+/// A first vote whose COMMIT's acknowledgement is lost and whose second
+/// look's read stalls inside a connection of the look pool, as on a database
+/// that has stopped answering, asking for `window`; and the route's task.
+fn stalled_look_first_vote(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    window: Duration,
+) -> (DispatchObservation, tokio::task::JoinHandle<Outgoing>) {
+    let observation = DispatchObservation::default();
+    {
+        let mut state = observation.lock().unwrap();
+        state.fault = Some(Fault::StatusReadStalls);
+        state.look_window = Some(window);
+    }
+    let watched = observation.clone();
+    let held = app.clone();
+    let task = rt.spawn(async move {
+        let mut route = Box::pin(crate::route::handle(held, first_request()));
+        std::future::poll_fn(|cx| {
+            observing_dispatch(&watched, || std::future::Future::poll(route.as_mut(), cx))
+        })
+        .await
+    });
+    assert!(
+        eventually(|| observation.lock().unwrap().worker_paused),
+        "the second look reached its stalled read"
+    );
+    (observation, task)
+}
+
+/// Two lost acknowledgements at once, each second look stalled inside a read
+/// that holds a connection of the look pool (both of its connections): first
+/// votes are still admitted and served by Rust, never handed to Node, because
+/// the look reads on a pool of its own and no admission waits in its queue.
+/// (When the look read on the identity read pool, both of its connections
+/// were the looks', and every first vote shed to Node before dispatch.) Let
+/// go, each look finds its COMMIT and answers with the person's token.
+#[test]
+fn two_lost_acknowledgements_at_once_leave_first_votes_admitted() {
+    let stage = stage("first_contact_two_looks");
+    let rt = runtime();
+    let app = app(&stage, &rt, true);
+    let looks: Vec<_> = (0..commit_look_limits().size)
+        .map(|_| stalled_look_first_vote(&rt, &app, Duration::from_secs(5)))
+        .collect();
+    for _ in 0..3 {
+        let before = person_and_vote(&stage);
+        let (out, reply, _) = first_vote_with(&rt, &app, ballot("2plain"), None);
+        assert_eq!(answer_of(&out, &reply), Answer::Served, "{reply}");
+        assert!(!marked_for_node(&out), "admitted while two looks ask");
+        assert_eq!(person_and_vote(&stage), after(before, true));
+    }
+    for (observation, _) in &looks {
+        observation.lock().unwrap().worker_released = true;
+    }
+    for (_, task) in looks {
+        let out = rt.block_on(task).unwrap();
+        let reply = reply_of(&out);
+        assert_eq!(answer_of(&out, &reply), Answer::Degraded, "{reply}");
+        assert!(!marked_for_node(&out));
+        let pid = i32::try_from(claims(&stage, reply_token(&reply)).2).unwrap();
+        assert_eq!(stored_votes(&stage, pid, 7), vec![agree()]);
+    }
 }
 
 /// Whether this caller's first vote has reached `place`.
@@ -1852,7 +2288,10 @@ fn a_first_vote_held_after_its_claim_past_the_wait_is_answered_by_its_commit() {
     let (observation, task) = paused_first_vote(&rt, &app, Fault::PauseBeforeCommit);
     observation.lock().unwrap().hold.push(Hold::AfterClaim);
     // Most of the request's wait passes before the transaction begins.
-    std::thread::sleep(Duration::from_millis(2600).saturating_sub(started.elapsed()));
+    std::thread::sleep(
+        (crate::post_votes::FIRST_CONTACT_WAIT - Duration::from_millis(500))
+            .saturating_sub(started.elapsed()),
+    );
     observation.lock().unwrap().worker_released = true;
     assert!(
         eventually(|| reached(&observation, Hold::AfterClaim)),
@@ -2179,8 +2618,9 @@ fn a_first_vote_through_a_second_code_gets_the_code_node_signs() {
 }
 
 /// The writer's pools' evidence: the members' admission (reads) pool, the
-/// append pool, the first contact's pool and the identity read pool.
-fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 4] {
+/// append pool, the first contact's pool, the identity read pool and the
+/// second look's pool.
+fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 5] {
     let writer = app.post_votes.as_ref().unwrap();
     [
         writer.reads.evidence.snapshot(),
@@ -2193,16 +2633,24 @@ fn second_look_pools(app: &Arc<App>) -> [[usize; 6]; 4] {
             .evidence
             .snapshot(),
         writer.identity_reads.as_ref().unwrap().evidence.snapshot(),
+        writer
+            .first_contact
+            .as_ref()
+            .unwrap()
+            .looks
+            .evidence
+            .snapshot(),
     ]
 }
 
 /// A COMMIT whose acknowledgement is lost, with its transaction id, is looked
-/// at again on the identity read pool. Landed: the degraded 200, with a token
-/// that verifies for the one person and vote the transaction wrote, counted
-/// as confirmed and never handed back; the look takes one identity read
-/// connection and none of the members' admission pool, the append pool or the
-/// first contact's pool. Not landed (refused at COMMIT, or the session ended
-/// during it): a marked hand-back with nothing written and no token.
+/// at again on the second look's own pool. Landed: the degraded 200, with a
+/// token that verifies for the one person and vote the transaction wrote,
+/// counted as confirmed and never handed back; the look takes one connection
+/// of its own pool and none of the members' admission pool, the append pool,
+/// the first contact's pool or the identity read pool (admission's only). Not landed (refused at COMMIT, or the session ended
+/// during it): nothing written and no token; handed back, marked, for Node
+/// to store once while Node exists, and counted as aborted.
 #[test]
 fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() {
     let stage = stage("first_contact_second_look");
@@ -2249,35 +2697,56 @@ fn a_lost_commit_acknowledgement_is_answered_by_what_the_database_says_it_did() 
     let after_pools = second_look_pools(&app);
     let acquired = |i: usize| after_pools[i][0] - pools[i][0];
     assert_eq!(
-        [acquired(0), acquired(1), acquired(2), acquired(3)],
-        [0, 0, 1, 2],
-        "members' reads, append, first contact, identity reads (admission and the second look)"
+        [
+            acquired(0),
+            acquired(1),
+            acquired(2),
+            acquired(3),
+            acquired(4)
+        ],
+        [0, 0, 1, 1, 1],
+        "members' reads, append, first contact, identity reads (admission), the second look's pool"
     );
 
+    // A COMMIT refusal, but every status read fails: the writer
+    // cannot confirm the rollback and must not permit replay. The person
+    // sees an error even though neither their identity nor vote was stored.
+    let before = person_and_vote(&stage);
+    let unresolved = Counted::Unresolved.read();
+    let (out, reply, _) = first_vote_with(&rt, &app, on(9), Some(Fault::StatusReadFails));
+    assert_eq!(person_and_vote(&stage), before);
+    assert_eq!(answer_of(&out, &reply), Answer::Failed, "{reply}");
+    assert_eq!(out.status, 500);
+    assert!(!marked_for_node(&out));
+    assert!(!reply.contains("token"));
+    assert!(Counted::Unresolved.read() > unresolved);
+
     // Not landed: refused at COMMIT, and the session ended during COMMIT.
+    // Nothing was stored: handed back, marked, for Node to store once.
     for (state, tid) in [
         ("refused at COMMIT", 9),
         ("the session ended during COMMIT", 10),
     ] {
         let before = person_and_vote(&stage);
-        let handed_back = Counted::FirstContactHandedBack.read();
+        let aborted = Counted::Aborted.read();
         let (out, reply, _) = first_vote_with(&rt, &app, on(tid), None);
         assert_eq!(answer_of(&out, &reply), Answer::HandedBack, "{state}");
+        assert!(marked_for_node(&out), "{state}: marked for Node");
         assert!(!reply.contains("token"), "{state}: no token");
         assert_eq!(person_and_vote(&stage), after(before, false), "{state}");
         assert!(
-            Counted::FirstContactHandedBack.read() > handed_back,
-            "{state}: counted as handed back"
+            Counted::Aborted.read() > aborted,
+            "{state}: counted as aborted"
         );
     }
 }
 
-/// A second look that cannot tell (its read fails, or the transaction is
-/// still in progress after every read) hands the vote back, marked, and
-/// counts it as unresolved: the case in which a person whose COMMIT landed is
-/// counted twice.
+/// A second look that cannot tell in its window (every read fails, or the
+/// transaction is still in progress) answers Node's error for a failed write,
+/// unmarked, and counts it as unresolved. The write had begun, so it is never
+/// handed to Node, which could create the person a second time.
 #[test]
-fn a_second_look_that_cannot_tell_is_handed_back_and_counted_unresolved() {
+fn a_second_look_that_cannot_tell_answers_nodes_error_and_counts_unresolved() {
     let stage = stage("first_contact_unresolved");
     let rt = runtime();
     let app = app(&stage, &rt, true);
@@ -2285,17 +2754,17 @@ fn a_second_look_that_cannot_tell_is_handed_back_and_counted_unresolved() {
         let before = person_and_vote(&stage);
         let unresolved = Counted::Unresolved.read();
         let (out, reply, _) = first_vote_with(&rt, &app, ballot("2plain"), Some(fault));
-        assert_eq!(answer_of(&out, &reply), Answer::HandedBack, "{fault:?}");
+        assert_eq!(answer_of(&out, &reply), Answer::Failed, "{fault:?}");
         assert!(!reply.contains("token"), "{fault:?}: no token");
-        // The COMMIT landed: Node, given the request, creates the person
-        // again. That is what the count and the line are for.
+        // The COMMIT landed; nothing is handed to Node, so nobody is
+        // created twice. The count and the line say it happened.
         assert_eq!(person_and_vote(&stage), after(before, true), "{fault:?}");
         assert!(Counted::Unresolved.read() > unresolved, "{fault:?}");
     }
 }
 
 /// A second look on a database that has stopped answering is cut at its
-/// bound: the first vote is handed back, counted unresolved, well before the
+/// bound: the first vote is answered Node's error, counted unresolved, well before the
 /// look's work ends; and a member's vote during the stall, which reads on the
 /// members' pools, is answered without waiting on it.
 #[test]
@@ -2341,7 +2810,7 @@ fn a_stalled_second_look_keeps_its_bound_and_never_delays_a_members_vote() {
             !observation.lock().unwrap().worker_released,
             "both answered while the second look stalled"
         );
-        assert!(marked_for_node(&out) && out.status == 502);
+        assert!(!marked_for_node(&out) && out.status == 500);
         assert!(
             first_took < Duration::from_secs(1),
             "the first vote waited {first_took:?} on a stalled second look"
@@ -2382,6 +2851,10 @@ enum Heard {
     Degraded,
     /// The request is gone: nobody is told.
     Nothing,
+    /// 500, unmarked, Node's `polis_err_vote`, no token: a claimed write
+    /// whose COMMIT cannot be told, never handed to Node. (One the database
+    /// reports aborted is `Marked`.)
+    Failed,
     /// Anything else: always a failure of the row.
     Other(u16, bool),
 }
@@ -2412,19 +2885,27 @@ struct Case {
     heard: Heard,
     /// What the vote's outcome is counted as, each time, exactly.
     counted: &'static [&'static str],
-    /// The one accepted case: the COMMIT's acknowledgement lost and the
-    /// second look unable to tell, handed back with both written.
+    /// An accepted marked hand-back with both written. None since a write
+    /// that has begun is never handed to Node: every row is false, and a
+    /// marked hand-back with both written fails any row.
     accepted: bool,
 }
 
 /// The first contact's four counters, in `/health` order of this table:
 /// handed back, confirmed, unresolved, unknown.
-const FIRST_CONTACT_COUNTERS: [&str; 4] = ["handed_back", "confirmed", "unresolved", "unknown"];
+const FIRST_CONTACT_COUNTERS: [&str; 5] = [
+    "handed_back",
+    "aborted",
+    "confirmed",
+    "unresolved",
+    "unknown",
+];
 const UNRESOLVED_ONCE: &[&str] = &["unresolved"];
 
-fn first_contact_counters() -> [u64; 4] {
+fn first_contact_counters() -> [u64; 5] {
     [
         &FIRST_CONTACT_HANDED_BACK,
+        &FIRST_CONTACT_ABORTED,
         &FIRST_CONTACT_CONFIRMED,
         &FIRST_CONTACT_UNRESOLVED,
         &FIRST_CONTACT_UNKNOWN,
@@ -2445,6 +2926,7 @@ fn heard_of(out: &Outgoing, body: &str) -> Heard {
     let token = body.contains(r#","auth":{"token":""#);
     match (out.status, marked, token) {
         (502, true, false) => Heard::Marked,
+        (500, false, false) if body.contains(crate::post_votes::FAILED_WRITE) => Heard::Failed,
         (200, false, true) => {
             let value: Value = serde_json::from_str(body).unwrap();
             if value["followOn"]["nextComment"] == "degraded" {
@@ -2614,7 +3096,10 @@ fn held_after_the_claim_past_the_wait(t: &Table) -> Seen {
     let started = std::time::Instant::now();
     let (observation, task) = paused_first_vote(&t.rt, &t.app, Fault::PauseBeforeCommit);
     observation.lock().unwrap().hold.push(Hold::AfterClaim);
-    std::thread::sleep(Duration::from_millis(2600).saturating_sub(started.elapsed()));
+    std::thread::sleep(
+        (crate::post_votes::FIRST_CONTACT_WAIT - Duration::from_millis(500))
+            .saturating_sub(started.elapsed()),
+    );
     observation.lock().unwrap().worker_released = true;
     assert!(
         eventually(|| reached(&observation, Hold::AfterClaim)),
@@ -2797,12 +3282,12 @@ fn runtime_stopped_during_the_look(t: &Table) -> Seen {
 /// request's answer, if a request is left (its status, the pre-dispatch
 /// marker, a token that verifies for the person whose vote was stored); and
 /// exactly what the vote's outcome was counted as, across the first
-/// contact's four counters (`counted`, recorded per vote; the process-wide
+/// contact's five counters (`counted`, recorded per vote; the process-wide
 /// counters, which the module's other tests also raise, rise by at least as
 /// much). And, for every row in one place: a marked hand-back never comes
-/// with the person and the vote committed, except in the one accepted case,
-/// a COMMIT whose acknowledgement was lost and whose second look cannot
-/// tell, counted unresolved exactly once.
+/// with the person and the vote committed. A COMMIT whose acknowledgement
+/// was lost and whose second look cannot tell returns an unmarked error,
+/// counted unresolved exactly once.
 #[test]
 fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
     let stage = stage("first_contact_table");
@@ -2851,7 +3336,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             drive: the_transaction_id_read_fails_after_the_claim,
             both: neither,
             heard: Heard::Marked,
-            counted: &["handed_back"],
+            counted: &["aborted"],
             accepted: false,
         },
         Case {
@@ -2883,7 +3368,7 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             drive: commit_refused_found_aborted,
             both: neither,
             heard: Heard::Marked,
-            counted: &["handed_back"],
+            counted: &["aborted"],
             accepted: false,
         },
         Case {
@@ -2891,32 +3376,32 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             drive: session_ended_during_commit_found_aborted,
             both: neither,
             heard: Heard::Marked,
-            counted: &["handed_back"],
+            counted: &["aborted"],
             accepted: false,
         },
         Case {
             name: "8. the worker claims: acknowledgement lost, the look's read fails",
             drive: lost_acknowledgement_read_fails,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "8b. the worker claims: acknowledgement lost, the look finds it still in progress",
             drive: lost_acknowledgement_still_in_progress,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "8c. the worker claims: acknowledgement lost, the look stalls past its bound",
             drive: lost_acknowledgement_look_past_its_bound,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "9. the worker claims: the task aborted during the look, which finds it committed",
@@ -2930,9 +3415,9 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
             name: "10. the worker claims: the task aborted, the look stalls past its bound",
             drive: task_aborted_look_past_its_bound,
             both,
-            heard: Heard::Marked,
+            heard: Heard::Failed,
             counted: UNRESOLVED_ONCE,
-            accepted: true,
+            accepted: false,
         },
         Case {
             name: "11. the worker claims: the request and the task gone, the look stalls past its bound",
@@ -3069,4 +3554,365 @@ fn every_way_a_first_vote_ends_is_answered_once_and_counted_once() {
         );
     }
     assert!(failures.is_empty(), "rows failed:\n{}", failures.join("\n"));
+}
+
+// The conversation list with the production revocation snapshot installed, as
+// `revocation::configure` installs it at startup: the list limits Rust vote
+// writes, and the shared route checks a session's revocation before writer
+// admission. An unlisted vote that is not revoked is handed on to Node once,
+// marked, before the writer verifies membership or takes a connection; a
+// revoked one is refused with the 401 for any conversation and writes nothing.
+
+/// The writer's every pool, as their acquisitions stand.
+fn writer_pool_evidence(app: &Arc<App>) -> Vec<[usize; 6]> {
+    let writer = app.post_votes.as_ref().unwrap();
+    let lane = writer.first_contact.as_ref().unwrap();
+    [
+        &writer.pool,
+        &writer.reads,
+        &writer.background.pool,
+        writer.identity_reads.as_ref().unwrap(),
+        &lane.pool,
+        &lane.looks,
+    ]
+    .iter()
+    .map(|pool| pool.evidence.snapshot())
+    .collect()
+}
+
+/// A vote for `2plain` through the whole route, and the one access line it
+/// printed.
+fn listed_route_vote(
+    rt: &tokio::runtime::Runtime,
+    app: &Arc<App>,
+    token: Option<&str>,
+) -> (Outgoing, Value) {
+    let request = unlisted_request(token);
+    let (out, lines) = rt.block_on(crate::route::db_connect_tests::access_lines(
+        crate::route::handle(app.clone(), request),
+    ));
+    assert_eq!(lines.len(), 1, "one request, one access line: {lines:?}");
+    (out, serde_json::from_str(&lines[0]).unwrap())
+}
+
+fn unlisted_request(token: Option<&str>) -> Request {
+    let mut request = req(&ballot("2plain").to_string());
+    let bearer = token.map(|t| format!("Bearer {t}"));
+    let mut headers = vec![
+        ("host", "localhost"),
+        ("content-type", "application/json"),
+        ("x-forwarded-proto", "https"),
+    ];
+    if let Some(bearer) = &bearer {
+        headers.push(("authorization", bearer));
+    }
+    request.headers = Headers::from_raw(headers);
+    request
+}
+
+fn body_text(out: &Outgoing) -> String {
+    match &out.body {
+        Body::Empty => String::new(),
+        Body::Fixed(bytes) => String::from_utf8(bytes.clone()).unwrap(),
+        Body::Chunked(chunks) => String::from_utf8(chunks.concat()).unwrap(),
+    }
+}
+
+/// An app whose writer lists only `2other` (so `2plain`'s votes are
+/// unlisted), with identity and first contact on, and the revocation snapshot
+/// loaded from the database and installed as at startup. Participant 2 of
+/// `2plain` (user 4) has a revoked session.
+fn revocations_installed(
+    label: &str,
+    rt: &tokio::runtime::Runtime,
+) -> (Stage, Arc<App>, Arc<crate::revocation::Refresh>) {
+    let stage = stage(label);
+    let mut c = stage.db.connect();
+    c.batch_execute(include_str!(
+        "../../../server/postgres/migrations/000013_create_treevite.sql"
+    ))
+    .unwrap();
+    c.batch_execute(
+        "INSERT INTO users(uid) VALUES (4);
+         ALTER TABLE participants DISABLE TRIGGER USER;
+         INSERT INTO participants(zid,pid,uid,nsli) VALUES (1,2,4,0);
+         ALTER TABLE participants ENABLE TRIGGER USER;
+         INSERT INTO treevite_login_codes(zid,pid,login_code_hash,login_code_fingerprint,revoked)
+           VALUES (1,2,'fixture','fixture',true);",
+    )
+    .unwrap();
+    let mut app = app_listing(
+        &stage,
+        rt,
+        true,
+        Duration::from_secs(300),
+        crate::post_votes::Conversations::parse(Some("2other")).unwrap(),
+    );
+    let refresh = rt
+        .block_on(crate::revocation::Refresh::load(db::Pool::new(
+            Connector::Plain(Box::new(stage.db.config.clone())),
+            crate::revocation::limits(),
+        )))
+        .unwrap();
+    assert!(refresh.snapshot.contains("2plain", 2));
+    assert!(!refresh.snapshot.contains("2plain", 0));
+    let state = Arc::get_mut(&mut app).unwrap();
+    state
+        .post_votes
+        .as_mut()
+        .unwrap()
+        .set_revocations(refresh.snapshot.clone());
+    state.revocations = Some(refresh.clone());
+    (stage, app, refresh)
+}
+
+#[test]
+fn with_revocations_installed_unlisted_votes_are_handed_on_once_and_a_revoked_one_refused() {
+    let rt = runtime();
+    let (stage, app, _refresh) = revocations_installed("list_revocations", &rt);
+    let before = (rows(&stage), writer_pool_evidence(&app));
+    // An ordinary member's vote, and a first vote (no token): each is handed
+    // on once, marked for Node, for its conversation not being listed.
+    let member = member_token(&stage, 2, 0);
+    for (case, token) in [("member", Some(member.as_str())), ("first vote", None)] {
+        let (out, line) = listed_route_vote(&rt, &app, token);
+        assert_eq!(out.status, 502, "{case}");
+        assert!(marked_for_node(&out), "{case}: handed on unmarked");
+        assert_eq!(
+            line["handback"],
+            crate::post_votes::UNLISTED,
+            "{case}: {line}"
+        );
+        assert_eq!(line["http"]["status_code"], 502, "{case}");
+    }
+    // A revoked session: the shared route's 401, for a conversation the list
+    // does not name, never handed on.
+    let revoked = member_token(&stage, 4, 2);
+    let (out, lines) = rt.block_on(crate::route::db_connect_tests::access_lines(
+        crate::route::AFTER_SERVE.scope(
+            Box::new(|status, reason| {
+                assert_eq!(
+                    (status, reason),
+                    (401, None),
+                    "the entry check precedes classification"
+                );
+            }),
+            crate::route::handle(app.clone(), unlisted_request(Some(&revoked))),
+        ),
+    ));
+    assert_eq!(lines.len(), 1);
+    let line: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(out.status, 401);
+    assert!(!marked_for_node(&out), "a revoked vote was handed on");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_text(&out)).unwrap()["error"],
+        "polis_err_treevite_session_revoked"
+    );
+    assert!(line.get("handback").is_none(), "{line}");
+    // Nothing written, and no pool of the writer's touched by any of them.
+    assert_eq!(
+        (rows(&stage), writer_pool_evidence(&app)),
+        before,
+        "an unlisted or revoked vote wrote a row or took a writer connection"
+    );
+}
+
+#[test]
+fn a_refresh_between_entry_and_return_keeps_an_unlisted_votes_hand_on() {
+    let rt = runtime();
+    let (stage, app, refresh) = revocations_installed("list_revocations_refresh", &rt);
+    let before = (rows(&stage), writer_pool_evidence(&app));
+    // Refreshes land while the votes are in the route: the snapshot is
+    // replaced again and again, between a loaded one and an empty one, as a
+    // refresh replaces it, on another worker of the same runtime.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refreshing = rt.spawn({
+        let (refresh, stop, refreshes) = (refresh.clone(), stop.clone(), refreshes.clone());
+        async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                refresh.refresh().await;
+                refresh
+                    .snapshot
+                    .replace(polis_auth::revocation::Snapshot::default());
+                refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let member = member_token(&stage, 2, 0);
+    for round in 0..200 {
+        for token in [Some(member.as_str()), None] {
+            let (out, line) = listed_route_vote(&rt, &app, token);
+            assert_eq!(out.status, 502, "round {round} {}", token.is_some());
+            assert!(
+                marked_for_node(&out),
+                "round {round}: the hand-on lost its mark"
+            );
+            assert_eq!(line["handback"], crate::post_votes::UNLISTED, "{line}");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.block_on(refreshing).unwrap();
+    assert!(refreshes.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    assert_eq!((rows(&stage), writer_pool_evidence(&app)), before);
+}
+
+/// Health counters are process-wide. Run this pair alone so exact deltas
+/// belong to the two final responses even in a parallel cargo test run.
+#[test]
+fn unlisted_exit_revocation_counts_final_handbacks() {
+    const CHILD: &str = "POLIS_TEST_UNLISTED_EXIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "exit-check child failed");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "exit-check child did not report one passing test"
+        );
+        return;
+    }
+    let rt = runtime();
+    let (stage, mut app, refresh) = revocations_installed("exit_revocation", &rt);
+    // The loopback conformance proxy serves HTTP, as on a network host.
+    Arc::get_mut(&mut app).unwrap().use_network_host = true;
+    let before = (rows(&stage), writer_pool_evidence(&app));
+    for (uid, pid, status) in [(4, 2, 401), (2, 0, 502)] {
+        let replacement = polis_auth::revocation::Snapshot::load(&mut stage.db.connect()).unwrap();
+        assert!(replacement.contains(1, 2));
+        refresh.snapshot.replace(Default::default());
+        let mut request = unlisted_request(Some(&member_token(&stage, uid, pid)));
+        // A JSON reserialization would lose these bytes on the hand-back.
+        request.body.extend_from_slice(b" \n");
+        let snapshot = refresh.snapshot.clone();
+        let replacement = Arc::new(Mutex::new(Some(replacement)));
+        let app_for_route = app.clone();
+        let handler = Arc::new(move |request| {
+            let (snapshot, replacement, app) =
+                (snapshot.clone(), replacement.clone(), app_for_route.clone());
+            async move {
+                let publish = move |status, reason| {
+                    assert_eq!((status, reason), (502, Some(UNLISTED)));
+                    assert!(!snapshot.contains("2plain", pid as i32));
+                    snapshot.replace(replacement.lock().unwrap().take().unwrap());
+                };
+                let (out, lines) = crate::route::db_connect_tests::access_lines(
+                    crate::route::AFTER_SERVE
+                        .scope(Box::new(publish), crate::route::handle(app, request)),
+                )
+                .await;
+                assert_eq!(out.status, status);
+                assert_eq!(lines.len(), 1);
+                let line: Value = serde_json::from_str(&lines[0]).unwrap();
+                assert_eq!(line["http"]["status_code"], status);
+                if status == 401 {
+                    assert!(
+                        !out.headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("X-Polis-Vote-Dispatch"))
+                    );
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&body_text(&out)).unwrap()["error"],
+                        "polis_err_treevite_session_revoked"
+                    );
+                } else {
+                    assert!(marked_for_node(&out));
+                    assert_eq!(line["handback"], UNLISTED);
+                }
+                out
+            }
+        });
+        let unlisted = UNLISTED_HANDED_BACK.load(Ordering::Relaxed);
+        let back = HANDED_BACK.load(Ordering::Relaxed);
+        rt.block_on(async {
+            if let Some(dir) = std::env::var_os("POLIS_TEST_UNLISTED_PROXY_DIR") {
+                proxy_vote(std::path::Path::new(&dir), handler, request, status).await;
+            } else {
+                handler(request).await;
+            }
+        });
+        assert!(
+            refresh.snapshot.contains("2plain", 2),
+            "exit hook must publish"
+        );
+        assert_eq!((rows(&stage), writer_pool_evidence(&app)), before);
+        let expected = u64::from(status == 502);
+        assert_eq!(HANDED_BACK.load(Ordering::Relaxed) - back, expected);
+        assert_eq!(
+            UNLISTED_HANDED_BACK.load(Ordering::Relaxed) - unlisted,
+            expected
+        );
+    }
+    // A 502 from the route prelude has no unlisted classification.
+    let unlisted = UNLISTED_HANDED_BACK.load(Ordering::Relaxed);
+    let mut malformed = unlisted_request(None);
+    malformed.body.clear();
+    assert_eq!(
+        rt.block_on(crate::route::handle(app, malformed)).status,
+        502
+    );
+    assert_eq!(UNLISTED_HANDED_BACK.load(Ordering::Relaxed), unlisted);
+}
+
+/// The conformance driver supplies a loopback bridge to nginx and a Node
+/// receiver. Exercise the same route and assertions with the original POST
+/// buffered by nginx. Its Node receiver echoes exactly the bytes it got.
+async fn proxy_vote<H, F>(dir: &std::path::Path, handler: Arc<H>, request: Request, status: u16)
+where
+    H: Fn(Request) -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = Outgoing> + Send + 'static,
+{
+    let ports = (32000..32128)
+        .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect::<Vec<_>>();
+    let listener = tokio::net::TcpListener::bind(ports.as_slice())
+        .await
+        .unwrap();
+    std::fs::write(
+        dir.join("writer-port"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = crate::http::serve_until(listener, handler, crate::http::Listener::Main, async {
+        let _ = stopped.await;
+    });
+    let client = async {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(dir.join("proxy.sock"))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(format!("http://localhost{PATH}"))
+            .header("content-type", "application/json")
+            .header(
+                "authorization",
+                request.headers.get("authorization").unwrap(),
+            )
+            .body(request.body.clone())
+            .send()
+            .await
+            .unwrap();
+        if status == 502 {
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.bytes().await.unwrap().as_ref(), request.body);
+        } else {
+            assert_eq!(response.status(), 401);
+        }
+        stop.send(()).unwrap();
+    };
+    let (served, ()) = tokio::join!(server, client);
+    served.unwrap();
 }

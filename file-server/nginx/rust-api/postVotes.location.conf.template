@@ -36,9 +36,16 @@ location = /api/v3/votes {
 # The vote writer. nginx reads the whole body before it contacts polis-api,
 # so a hand-back can give Node the complete request. polis-api answers within
 # its own deadlines (250 ms to admit the vote, then 1 s for the dispatched
-# write, after which it answers 202 "acceptance unknown" instead of failing);
-# the 5 s read timeout is for a process that has stopped answering. polis-api's
-# own answers, 202 and the 4xx and 500 refusals included, pass through.
+# write, after which it answers 202 "acceptance unknown" instead of failing;
+# with POLIS_API_POST_VOTES_WAIT=1, 1.5 s and 2.5 s). A first vote (no token)
+# can take longer: once its worker has begun the COMMIT of the new participant
+# and the vote, the request waits for the outcome, so that the token is never
+# lost. The 9 s read timeout is above every writer path's worst case and below
+# the participation client's 10 s; polis-api's writer_reply_bounds_tests and
+# writer_wait.rs read this value and check each path against it, with either
+# switch state. A timeout here is nginx's own 504, never a replay to Node, so a
+# reply that came after it would be lost. polis-api's own answers, 202 and the
+# 4xx and 500 refusals included, pass through.
 location @polis_api_vote_write {
     recursive_error_pages on;
     error_page 418 = @polis_node_api;
@@ -54,14 +61,17 @@ location @polis_api_vote_write {
     proxy_set_header Connection close;
     proxy_connect_timeout 100ms;
     proxy_send_timeout 5s;
-    proxy_read_timeout 5s;
+    proxy_read_timeout 9s;
     proxy_buffering off;
     proxy_request_buffering on;
 }
 
-# Node takes a vote back only when it cannot have been written: polis-api said
-# so (it marks every hand-back X-Polis-Vote-Dispatch: not-started, and hands
-# back only before it dispatches the write), or no byte of the request reached
+# Node takes a vote back only when polis-api said so (it marks every hand-back
+# X-Polis-Vote-Dispatch: not-started, and hands back only a vote with nothing
+# stored: before the write has begun, or a first vote whose claimed COMMIT
+# the database reports aborted; a claimed COMMIT it cannot tell about is
+# answered with Node's error for a failed write, 500, never handed back), or
+# no byte of the request reached
 # polis-api (no such host, connection refused, connect timeout). Any other
 # failure (a reset, a close or a timeout after polis-api received the request)
 # can follow a committed vote, and Node would record it a second time, so

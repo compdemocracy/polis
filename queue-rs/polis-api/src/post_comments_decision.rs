@@ -111,6 +111,16 @@ impl Writable {
     pub(crate) fn row(&self) -> &Row {
         &self.0
     }
+
+    /// The same row for the person a first contact creates, whose
+    /// participant and user numbers are known only inside the transaction
+    /// that creates them. Still only a row `decide` made writable.
+    pub(crate) fn authored(&self, pid: i32, uid: i32) -> Self {
+        let mut row = self.0.clone();
+        row.pid = pid;
+        row.uid = uid;
+        Self(row)
+    }
 }
 
 /// A row Node would store that this crate must not: the comment of a

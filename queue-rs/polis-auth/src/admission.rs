@@ -227,7 +227,35 @@ pub fn admit_then<T, E, F>(
 where
     F: FnOnce(&mut Transaction<'_>, &Admitted) -> Result<T, E>,
 {
+    admit_then_claimed(client, request, bounds, then, |_| Ok(()))
+}
+
+/// `admit_then`, with a last hook, `claim`, for a caller that must decide
+/// at the last moment whether this transaction commits (the vote writer's
+/// first contact: its worker claims the COMMIT, or finds the request has given
+/// up and rolls back).
+///
+/// - `claim` runs after `then` and after the transaction id has been read
+///   (the read that also proves the transaction is not aborted), so once it
+///   returns Ok, COMMIT is the only statement sent. A caller that bounds its
+///   wait from the claim counts one round trip, the COMMIT, and nothing else.
+/// - An error from `claim` rolls everything back and is returned as
+///   `ThenError::Callback`, like an error from `then`.
+/// - When `then` fails, or the transaction id cannot be read, `claim` is
+///   never called.
+pub fn admit_then_claimed<T, E, F, C>(
+    client: &mut Client,
+    request: &Request<'_>,
+    bounds: &Bounds,
+    then: F,
+    claim: C,
+) -> Result<Then<T>, ThenError<E>>
+where
+    F: FnOnce(&mut Transaction<'_>, &Admitted) -> Result<T, E>,
+    C: FnOnce(&T) -> Result<(), E>,
+{
     let mut then = Some(then);
+    let mut claim = Some(claim);
     for attempt in 0..3 {
         let mut tx = begin_within(client, bounds).map_err(|_| ThenError::Unavailable)?;
         match run(&mut tx, request) {
@@ -249,8 +277,19 @@ where
                     let _ = tx.rollback();
                     return Err(ThenError::Unavailable);
                 };
-                tx.commit()
-                    .map_err(|_| ThenError::CommitUnknown { transaction })?;
+                let Some(claim) = claim.take() else {
+                    let _ = tx.rollback();
+                    return Err(ThenError::Unavailable);
+                };
+                if let Err(error) = claim(&value) {
+                    let _ = tx.rollback();
+                    return Err(ThenError::Callback(error));
+                }
+                // Nothing but COMMIT after the claim.
+                if tx.commit().is_err() {
+                    crate::transaction::end_failed_commit(client);
+                    return Err(ThenError::CommitUnknown { transaction });
+                }
                 return Ok(Then::Created { admitted, value });
             }
             Ok(found) => {
@@ -262,8 +301,10 @@ where
                     let _ = tx.rollback();
                     return Err(ThenError::Unavailable);
                 };
-                tx.commit()
-                    .map_err(|_| ThenError::CommitUnknown { transaction })?;
+                if tx.commit().is_err() {
+                    crate::transaction::end_failed_commit(client);
+                    return Err(ThenError::CommitUnknown { transaction });
+                }
                 return Err(ThenError::Refused(reason));
             }
             Err(error) => {
@@ -327,11 +368,17 @@ fn admit_in(
         let result = run(&mut tx, request);
         match result {
             Ok(admitted) => {
-                tx.commit().map_err(|_| Error::CommitUnknown)?;
+                if tx.commit().is_err() {
+                    crate::transaction::end_failed_commit(client);
+                    return Err(Error::CommitUnknown);
+                }
                 return Ok(admitted);
             }
             Err(Failure::Burned(reason)) => {
-                tx.commit().map_err(|_| Error::CommitUnknown)?;
+                if tx.commit().is_err() {
+                    crate::transaction::end_failed_commit(client);
+                    return Err(Error::CommitUnknown);
+                }
                 return Err(Error::Refused(reason));
             }
             Err(error) => {

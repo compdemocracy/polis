@@ -8,6 +8,34 @@ use polis_queue_adapter::jobs::transport::Connector;
 use postgres::config::{Config as PgConfig, Host, SslMode};
 use std::{path::PathBuf, time::Duration};
 
+/// The operator input behind a configuration failure. Public diagnostics can
+/// use its name even when a lower-level error contains a supplied value.
+#[derive(Debug)]
+pub(crate) struct Setting(pub(crate) &'static str);
+
+impl std::fmt::Display for Setting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Setting {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Diagnostics {
+    Service,
+    Writer,
+}
+
+impl Diagnostics {
+    pub(crate) fn input(self, name: &'static str, error: anyhow::Error) -> anyhow::Error {
+        match self {
+            Self::Service => error,
+            Self::Writer => Setting(name).into(),
+        }
+    }
+}
+
 pub struct Config {
     pub listen: String,
     /// `Config.mathEnv` (`MATH_ENV`). The served label and the row filter.
@@ -143,8 +171,14 @@ pub fn db_connector() -> Result<Connector> {
 }
 
 pub fn connector_for_dsn(dsn: &str, name: &str) -> Result<Connector> {
-    let password_file = env("POLIS_API_DB_PASSWORD_FILE").map(PathBuf::from);
-    connector_for_dsn_with_password(dsn, name, password_file)
+    Diagnostics::Service.connector(dsn, name)
+}
+
+impl Diagnostics {
+    pub(crate) fn connector(self, dsn: &str, name: &str) -> Result<Connector> {
+        let password_file = env("POLIS_API_DB_PASSWORD_FILE").map(PathBuf::from);
+        connector(dsn, name, password_file, self)
+    }
 }
 
 /// As `connector_for_dsn`, under the same transport settings, with the
@@ -155,6 +189,15 @@ pub fn connector_for_dsn_with_password(
     dsn: &str,
     name: &str,
     password_file: Option<PathBuf>,
+) -> Result<Connector> {
+    connector(dsn, name, password_file, Diagnostics::Service)
+}
+
+fn connector(
+    dsn: &str,
+    name: &str,
+    password_file: Option<PathBuf>,
+    diagnostics: Diagnostics,
 ) -> Result<Connector> {
     let list = |var: &str| -> Vec<String> {
         env(var)
@@ -167,13 +210,19 @@ pub fn connector_for_dsn_with_password(
     let kind = env("POLIS_API_DB_TRANSPORT").unwrap_or_else(|| "tls".into());
     let shared = match kind.as_str() {
         "tls" => TransportKind::Tls {
-            ca_file: PathBuf::from(
-                env("POLIS_API_DB_CA_FILE").context("POLIS_API_DB_CA_FILE is required for tls")?,
-            ),
+            ca_file: PathBuf::from(env("POLIS_API_DB_CA_FILE").ok_or_else(|| {
+                diagnostics.input(
+                    "POLIS_API_DB_CA_FILE",
+                    anyhow::anyhow!("POLIS_API_DB_CA_FILE is required for tls"),
+                )
+            })?),
             host_allowlist: {
                 let hosts = list("POLIS_API_DB_HOST_ALLOWLIST");
                 if hosts.is_empty() {
-                    bail!("POLIS_API_DB_HOST_ALLOWLIST is required for tls");
+                    return Err(diagnostics.input(
+                        "POLIS_API_DB_HOST_ALLOWLIST",
+                        anyhow::anyhow!("POLIS_API_DB_HOST_ALLOWLIST is required for tls"),
+                    ));
                 }
                 hosts
             },
@@ -183,15 +232,35 @@ pub fn connector_for_dsn_with_password(
         "docker-internal" => {
             let hosts = list("POLIS_API_DB_PLAIN_HOSTS");
             if hosts.is_empty() {
-                bail!("POLIS_API_DB_PLAIN_HOSTS is required for docker-internal");
+                return Err(diagnostics.input(
+                    "POLIS_API_DB_PLAIN_HOSTS",
+                    anyhow::anyhow!("POLIS_API_DB_PLAIN_HOSTS is required for docker-internal"),
+                ));
             }
-            return docker_internal(dsn, &hosts, password_file, name);
+            return docker_internal(dsn, &hosts, password_file, name, diagnostics);
         }
         other => {
-            bail!("POLIS_API_DB_TRANSPORT {other:?} is not tls, local, loopback or docker-internal")
+            return Err(diagnostics.input("POLIS_API_DB_TRANSPORT", anyhow::anyhow!(
+                "POLIS_API_DB_TRANSPORT {other:?} is not tls, local, loopback or docker-internal"
+            )));
         }
     };
-    Connector::from_parts(dsn, &shared, password_file.as_deref(), name)
+    match diagnostics {
+        Diagnostics::Service => Connector::from_parts(dsn, &shared, password_file.as_deref(), name),
+        Diagnostics::Writer => {
+            Connector::from_parts_with(dsn, &shared, password_file.as_deref(), name, |input, _| {
+                use polis_queue_adapter::jobs::transport::Input;
+                Setting(match input {
+                    Input::Dsn => "POLIS_API_POST_VOTES_DATABASE_URL",
+                    Input::Transport => "POLIS_API_DB_TRANSPORT",
+                    Input::Hosts => "POLIS_API_DB_HOST_ALLOWLIST",
+                    Input::PasswordFile => "POLIS_API_DB_PASSWORD_FILE",
+                    Input::CaFile => "POLIS_API_DB_CA_FILE",
+                })
+                .into()
+            })
+        }
+    }
 }
 
 fn docker_internal(
@@ -199,19 +268,34 @@ fn docker_internal(
     hosts: &[String],
     password_file: Option<PathBuf>,
     name: &str,
+    diagnostics: Diagnostics,
 ) -> Result<Connector> {
-    let mut config: PgConfig = dsn.parse().context("unparseable DSN")?;
+    let login = "POLIS_API_POST_VOTES_DATABASE_URL";
+    let mut config: PgConfig = dsn
+        .parse()
+        .context("unparseable DSN")
+        .map_err(|e| diagnostics.input(login, e))?;
     if config.get_hosts().is_empty() || !config.get_hostaddrs().is_empty() {
-        bail!("docker-internal needs a host name and no hostaddr");
+        return Err(diagnostics.input(
+            login,
+            anyhow::anyhow!("docker-internal needs a host name and no hostaddr"),
+        ));
     }
     for host in config.get_hosts() {
         match host {
             Host::Tcp(h) if hosts.iter().any(|allowed| allowed == h) => {}
-            _ => bail!("host not in POLIS_API_DB_PLAIN_HOSTS"),
+            _ => {
+                return Err(diagnostics.input(
+                    "POLIS_API_DB_PLAIN_HOSTS",
+                    anyhow::anyhow!("host not in POLIS_API_DB_PLAIN_HOSTS"),
+                ));
+            }
         }
     }
     if let Some(path) = password_file {
-        let bytes = std::fs::read(&path).context("unreadable password file")?;
+        let bytes = std::fs::read(&path)
+            .context("unreadable password file")
+            .map_err(|e| diagnostics.input("POLIS_API_DB_PASSWORD_FILE", e))?;
         let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec();
         config.password(bytes);
     }
@@ -273,11 +357,10 @@ mod tests {
     #[test]
     fn docker_internal_only_reaches_listed_hosts() {
         let hosts = vec!["postgres".to_string()];
-        assert!(docker_internal("postgres://u@postgres:5432/d", &hosts, None, "n").is_ok());
-        assert!(docker_internal("postgres://u@db.example:5432/d", &hosts, None, "n").is_err());
-        assert!(docker_internal("host=/tmp user=u", &hosts, None, "n").is_err());
-        assert!(
-            docker_internal("host=postgres hostaddr=10.0.0.1 user=u", &hosts, None, "n").is_err()
-        );
+        let connect = |dsn: &str| docker_internal(dsn, &hosts, None, "n", Diagnostics::Service);
+        assert!(connect("postgres://u@postgres:5432/d").is_ok());
+        assert!(connect("postgres://u@db.example:5432/d").is_err());
+        assert!(connect("host=/tmp user=u").is_err());
+        assert!(connect("host=postgres hostaddr=10.0.0.1 user=u").is_err());
     }
 }

@@ -38,6 +38,27 @@ impl std::fmt::Display for FirstReadDeferred {
 }
 impl std::error::Error for FirstReadDeferred {}
 
+#[derive(Debug)]
+pub(super) struct CacheOverBudget;
+impl std::fmt::Display for CacheOverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("priority map exceeds cache budget")
+    }
+}
+impl std::error::Error for CacheOverBudget {}
+
+#[derive(Clone, Copy)]
+enum FailureCause {
+    Read,
+    CacheOverBudget,
+}
+
+struct FailedRead {
+    tick: i64,
+    at: Instant,
+    cause: FailureCause,
+}
+
 /// Every resident generation is held by work in progress, so none can be
 /// evicted. Its own type lets observe mode report the reason; the message is
 /// the one this refusal has always carried.
@@ -161,8 +182,8 @@ pub(super) struct Cache {
     entries: Mutex<Entries>,
     max_bytes: usize,
     /// Per conversation and environment: the generation whose first read
-    /// last failed here, and when.
-    failed: Mutex<HashMap<(i32, String), (i64, Instant)>>,
+    /// last failed here, when, and its bounded cause.
+    failed: Mutex<HashMap<(i32, String), FailedRead>>,
     retry: Duration,
     /// First reads of `data` this cache has sent, for the tests that count
     /// them.
@@ -195,36 +216,43 @@ impl Cache {
         }
     }
 
-    /// Whether the first read of this generation failed here less than
+    /// Why the first read of this generation failed here less than
     /// `retry` ago. A failure of another generation, or an older one, is
     /// forgotten.
-    fn failed_recently(&self, zid: i32, env: &str, tick: i64) -> bool {
-        let Ok(mut failed) = self.failed.lock() else {
-            return false;
-        };
+    fn recent_failure(&self, zid: i32, env: &str, tick: i64) -> Option<FailureCause> {
+        let mut failed = self.failed.lock().ok()?;
         let key = (zid, env.to_owned());
         match failed.get(&key) {
-            Some((failed_tick, at)) if *failed_tick == tick && at.elapsed() < self.retry => true,
+            Some(failure) if failure.tick == tick && failure.at.elapsed() < self.retry => {
+                Some(failure.cause)
+            }
             Some(_) => {
                 failed.remove(&key);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
-    fn remember_failure(&self, zid: i32, env: &str, tick: i64) {
+    fn remember_failure(&self, zid: i32, env: &str, tick: i64, cause: FailureCause) {
         let Ok(mut failed) = self.failed.lock() else {
             return;
         };
         if failed.len() >= MAX_FAILED_READS {
             let retry = self.retry;
-            failed.retain(|_, (_, at)| at.elapsed() < retry);
+            failed.retain(|_, failure| failure.at.elapsed() < retry);
             if failed.len() >= MAX_FAILED_READS {
                 failed.clear();
             }
         }
-        failed.insert((zid, env.to_owned()), (tick, Instant::now()));
+        failed.insert(
+            (zid, env.to_owned()),
+            FailedRead {
+                tick,
+                at: Instant::now(),
+                cause,
+            },
+        );
     }
 }
 
@@ -270,7 +298,20 @@ impl Snapshot {
                     .saturating_mul(32)
                     .saturating_add(4096);
                 let max_bytes = self.cache.max_bytes;
-                anyhow::ensure!(charge <= max_bytes, "priority map exceeds cache budget");
+                // Remembered as a failed first read (with the tick read with
+                // the text), so the next vote does not read the same
+                // over-budget generation again until the retry time or a
+                // newer generation. A busy cache (CacheBusy, below) is not.
+                if charge > max_bytes {
+                    drop(entries);
+                    self.cache.remember_failure(
+                        key.0,
+                        &key.1,
+                        key.2,
+                        FailureCause::CacheOverBudget,
+                    );
+                    return Err(CacheOverBudget.into());
+                }
                 while entries.values.len() >= MAX_ENTRIES
                     || entries.bytes.saturating_add(charge) > max_bytes
                 {
@@ -346,11 +387,17 @@ impl Cache {
         // A generation whose first read failed a moment ago is refused here,
         // after the tick-only read and before any expression on data. Any
         // failure counts: a timeout, a statement error, a document that is
-        // not an object, a map over the text budget. Two votes can each start
+        // not an object, a map over the text budget, and a map the cache
+        // refused as over its byte budget (`Snapshot::validate`). Two votes can each start
         // the first read of a new generation (one per reads connection)
         // before either has failed; none follows them.
-        if self.failed_recently(zid, env, tick) {
-            return Err(FirstReadDeferred.into());
+        if let Some(cause) = self.recent_failure(zid, env, tick) {
+            return Err(match cause {
+                FailureCause::Read => FirstReadDeferred.into(),
+                FailureCause::CacheOverBudget => {
+                    anyhow::Error::new(CacheOverBudget).context(FirstReadDeferred)
+                }
+            });
         }
         #[cfg(test)]
         self.first_reads
@@ -364,7 +411,7 @@ impl Cache {
                 text,
             }),
             Err(error) => {
-                self.remember_failure(zid, env, tick);
+                self.remember_failure(zid, env, tick, FailureCause::Read);
                 Err(error)
             }
         }
@@ -754,6 +801,79 @@ fn failed_first_read(data_type: &str) {
         .validate()
         .unwrap();
     assert_eq!(again.select(&[0], 0.5).unwrap(), (0, 2.5));
+    assert_eq!(cache.first_reads.load(SeqCst), 2);
+    c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// A generation whose priorities are read and then refused by the cache as
+/// over its byte budget is remembered as a failed read: the next vote for the
+/// same generation does not read its data again (until the retry time has
+/// passed), and a newer generation that fits is read and admitted.
+#[cfg(all(test, feature = "db-tests"))]
+#[test]
+fn a_generation_over_the_cache_budget_is_read_once() {
+    for data_type in DATA_TYPES {
+        over_the_cache_budget(data_type);
+    }
+}
+
+#[cfg(all(test, feature = "db-tests"))]
+fn over_the_cache_budget(data_type: &str) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let url = std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap();
+    let mut c = Client::connect(&url, postgres::NoTls).unwrap();
+    let schema = format!("priority_budget_{data_type}_{}", std::process::id());
+    c.batch_execute(&format!(
+        "CREATE SCHEMA {schema}; SET search_path={schema};
+         CREATE TABLE math_main(zid integer,math_env text,math_tick bigint,data {data_type});"
+    ))
+    .unwrap();
+    // Two hundred weights are charged far above this budget; one fits.
+    let large = format!(
+        "{{\"comment-priorities\":{{{}}}}}",
+        (0..200)
+            .map(|tid| format!("\"{tid}\":2"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    c.execute(
+        &format!("INSERT INTO math_main VALUES(1,'test',0,$1::text::{data_type})"),
+        &[&large],
+    )
+    .unwrap();
+    let cache = Arc::new(Cache::with_max_bytes(4096 + 32 * 64));
+    // The first vote reads the generation; the cache refuses it.
+    let refused = cache
+        .snapshot(&mut c, 1, "test")
+        .unwrap()
+        .validate()
+        .err()
+        .expect("an over-budget map must be refused");
+    assert_eq!(refused.to_string(), "priority map exceeds cache budget");
+    assert_eq!(cache.first_reads.load(SeqCst), 1);
+    // The next vote for the same generation does not read it again.
+    let again = cache.snapshot(&mut c, 1, "test");
+    assert_eq!(
+        cache.first_reads.load(SeqCst),
+        1,
+        "{data_type}: the same over-budget generation was read again"
+    );
+    let deferred = again.err().expect("the same generation must be refused");
+    assert!(
+        deferred.is::<FirstReadDeferred>(),
+        "{data_type}: {deferred}"
+    );
+    // A newer generation that fits is read and admitted.
+    c.execute(
+        &format!("UPDATE math_main SET math_tick=1, data=$1::text::{data_type}"),
+        &[&r#"{"comment-priorities":{"0":3}}"#],
+    )
+    .unwrap();
+    let snapshot = cache.snapshot(&mut c, 1, "test").unwrap();
+    assert_eq!(snapshot.tick(), Some(1));
+    let weights = snapshot.validate().unwrap();
+    assert_eq!(weights.select(&[0], 0.5).unwrap(), (0, 1.5));
     assert_eq!(cache.first_reads.load(SeqCst), 2);
     c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();

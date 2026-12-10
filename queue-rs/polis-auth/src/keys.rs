@@ -26,23 +26,47 @@ pub struct Keys {
 }
 
 /// Contains only fixed setting names and plain words, never supplied values.
-#[derive(Debug)]
-pub struct LoadError(String);
+pub struct LoadError(&'static str, String);
+
+impl fmt::Debug for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("LoadError").field(&self.1).finish()
+    }
+}
+
+impl LoadError {
+    pub fn setting(&self) -> &'static str {
+        self.0
+    }
+}
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.1)
     }
 }
 impl std::error::Error for LoadError {}
 
-fn invalid(setting: &str) -> LoadError {
-    LoadError(format!("{setting} must contain a valid RSA key"))
+// Keep the shared loader's existing diagnostics for the legacy path alias.
+// A caller that reports one configuration input can use its actual name.
+fn diagnostic_name(setting: &'static str) -> &'static str {
+    if setting == LEGACY_PUBLIC_KEY_FILE {
+        "JWT_PUBLIC_KEY_PATH"
+    } else {
+        setting
+    }
+}
+
+fn invalid(setting: &'static str) -> LoadError {
+    LoadError(
+        setting,
+        format!("{} must contain a valid RSA key", diagnostic_name(setting)),
+    )
 }
 
 fn read_key(
     get: &impl Fn(&str) -> Option<OsString>,
     value_name: &'static str,
-    path_name: &'static str,
+    path_name: impl FnOnce() -> &'static str,
     default_path: &str,
 ) -> Result<(Vec<u8>, &'static str), LoadError> {
     if let Some(value) = get(value_name).filter(|v| !v.is_empty()) {
@@ -74,12 +98,14 @@ fn read_key(
         };
         return Ok((pem, value_name));
     }
+    let path_name = path_name();
     let path = get(path_name)
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| default_path.into());
     let pem = std::fs::read(path).map_err(|_| {
-        LoadError(format!(
-            "{path_name} could not be read; set {value_name} or {path_name} to a readable key file"
+        let path_label = diagnostic_name(path_name);
+        LoadError(path_name, format!(
+            "{path_label} could not be read; set {value_name} or {path_label} to a readable key file"
         ))
     })?;
     Ok((pem, path_name))
@@ -137,7 +163,7 @@ impl Keys {
             let (private_pem, name) = read_key(
                 &get,
                 "JWT_PRIVATE_KEY",
-                "JWT_PRIVATE_KEY_PATH",
+                || "JWT_PRIVATE_KEY_PATH",
                 "/app/keys/jwt-private.pem",
             )?;
             private_name = name;
@@ -152,19 +178,17 @@ impl Keys {
         }
         // The public key is required; the legacy path setting stands in for
         // JWT_PUBLIC_KEY_PATH when neither JWT_PUBLIC_KEY form is set.
-        let public_get = |name: &str| -> Option<OsString> {
-            if name == "JWT_PUBLIC_KEY_PATH"
-                && !set(&get, "JWT_PUBLIC_KEY_PATH")
-                && set(&get, LEGACY_PUBLIC_KEY_FILE)
-            {
-                return get(LEGACY_PUBLIC_KEY_FILE);
+        let public_path = || {
+            if !set(&get, "JWT_PUBLIC_KEY_PATH") && set(&get, LEGACY_PUBLIC_KEY_FILE) {
+                LEGACY_PUBLIC_KEY_FILE
+            } else {
+                "JWT_PUBLIC_KEY_PATH"
             }
-            get(name)
         };
         let (public_pem, public_name) = read_key(
-            &public_get,
+            &get,
             "JWT_PUBLIC_KEY",
-            "JWT_PUBLIC_KEY_PATH",
+            public_path,
             "/app/keys/jwt-public.pem",
         )?;
         let public = PKey::public_key_from_pem(&public_pem)
@@ -175,9 +199,13 @@ impl Keys {
             .as_ref()
             .is_some_and(|private| !private.public_eq(&public))
         {
-            return Err(LoadError(format!(
-                "{private_name} and {public_name} must be the same RSA key pair"
-            )));
+            return Err(LoadError(
+                private_name,
+                format!(
+                    "{private_name} and {} must be the same RSA key pair",
+                    diagnostic_name(public_name)
+                ),
+            ));
         }
         let der = public
             .public_key_to_der()

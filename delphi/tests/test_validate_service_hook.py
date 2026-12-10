@@ -1,4 +1,5 @@
 """Actual validation shell control flow, deterministic command-level failure probes."""
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -21,7 +22,7 @@ def _validate_service_path():
 
 VALIDATE_SERVICE_PATH = _validate_service_path()
 
-def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0"):
+def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0", writer_settings='{"writer":"settings"}', writer_settings_status=0, writer_model='{}', running_env='[]', real_writer_jq=False):
     bin_dir=tmp_path/'bin';bin_dir.mkdir()
     (tmp_path/'service_type.txt').write_text(role)
     (tmp_path/'VERSION').write_text('2.0.0\n')
@@ -37,7 +38,7 @@ def probe(tmp_path, role='server', state='running false none', http=0, missing=F
         'sudo':'exec "$@"',
         'sleep':'echo "$*" >> "$CALLS.sleep"',
         'docker-compose':'''shift 4
-case "$*" in *"config --format json"*) exit "$CONFIG_STATUS";; esac
+case "$*" in *"config --format json"*) [ "$CONFIG_STATUS" != 0 ] || printf '%s\\n' "$WRITER_MODEL"; exit "$CONFIG_STATUS";; esac
 case "$1" in
  ps) echo "${@: -1}" >> "$CALLS.ps"
      if [ "$*" = 'ps -a -q delphi-derived-worker' ]; then
@@ -50,19 +51,27 @@ case "$1" in
      fi
      [ "$MISSING" = 1 ] || case " $ABSENT " in *" ${@: -1} "*) ;; *)
        case "${@: -1}" in delphi-derived-worker) echo "$DERIVED_IDS";; polis-api) echo rust;; polis-api-shadow) echo shadow;; polis-api-shadow-reads) echo reads;; *) echo owned;; esac ;; esac ;;
- exec) case "$*" in *polis-api:5100*) echo rust >> "$CALLS"; exit "$RUST_HTTP";;
+ exec) case "$*" in *polis-api:5100*) echo rust >> "$CALLS"; echo "$# ${@: -1}" >> "$CALLS.rust"; exit "$RUST_HTTP";;
        *polis-api-shadow-reads:5102*) echo reads >> "$CALLS"; echo "${@: -3}" >> "$CALLS.reads"; exit "$READS_HTTP";;
-       *polis-api-shadow:5101*) echo shadow >> "$CALLS"; echo "${@: -1}" >> "$CALLS.comments"; exit "$SHADOW_HTTP";;
+       *polis-api-shadow:5101*) echo shadow >> "$CALLS"; echo "${!#}" >> "$CALLS.comments"; exit "$SHADOW_HTTP";;
        *) echo http >> "$CALLS"; exit "$HTTP_STATUS";; esac ;;
  *) exit 90 ;; esac''',
-        'jq':'''cat >/dev/null
-case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";; *) echo "$ROUTES";; esac''',
-        'docker':'''case "$*" in *POLIS_JOBS_DERIVED_REPORT_ONLY*) echo "$RUNNING_SCOPE";; *' rust') echo "$RUST_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
+        # The vote writer's list comparison (jq -se) is run by real jq, on what
+        # the fakes print: the composed model (WRITER_MODEL) and the running
+        # container's creation environment (RUNNING_ENV). With real_writer_jq,
+        # so is the reading of the requested settings.
+        'jq':'''if [ "$1" = -se ]; then PATH=/usr/bin:/bin exec jq "$@"; fi
+if [ "$REAL_WRITER_JQ" = 1 ]; then case "$*" in *POLIS_API_POST_VOTES_CONVERSATIONS*) PATH=/usr/bin:/bin exec jq "$@";; esac; fi
+cat >/dev/null
+case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";;
+  *POLIS_API_POST_VOTES_CONVERSATIONS*) echo writer >> "$CALLS.jq"; [ "$WRITER_SETTINGS_STATUS" = 0 ] || exit "$WRITER_SETTINGS_STATUS"; echo "$WRITER_SETTINGS";;
+  *) echo "$ROUTES";; esac''',
+        'docker':'''case "$*" in *"json .Config.Env"*) echo "$RUNNING_ENV";; *POLIS_JOBS_DERIVED_REPORT_ONLY*) echo "$RUNNING_SCOPE";; *' rust') echo "$RUST_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
         'systemctl':'''n=0; [ ! -f "$COUNT" ] || n=$(cat "$COUNT"); n=$((n+1)); echo "$n" > "$COUNT"; [ "$n" -gt "$DRAIN" ]''',
     }
     for name,body in fakes.items():
         f=bin_dir/name;f.write_text('#!/bin/bash\n'+body+'\n');f.chmod(0o755)
-    env=dict(os.environ,REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
+    env=dict(os.environ,WRITER_MODEL=writer_model,RUNNING_ENV=running_env,REAL_WRITER_JQ=str(int(real_writer_jq)),WRITER_SETTINGS=writer_settings,WRITER_SETTINGS_STATUS=str(writer_settings_status),REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
     return subprocess.run(['bash',str(script)],env=env,text=True,capture_output=True,timeout=30)
 
 def test_healthy_server_requires_three_http_successes(tmp_path):
@@ -238,6 +247,196 @@ def test_comment_shadow_with_a_live_comment_route_is_refused_before_polling(tmp_
     p = probe(tmp_path, routes=routes)
     assert p.returncode != 0
     assert 'commentsShadow and postComments' in p.stderr
+    assert not (tmp_path/'calls').exists()
+
+
+# With postVotes selected, the deploy check reads from Compose what the box's
+# settings ask of the vote writer (its switches, its conversation list's mode
+# and count) and hands it to polis-api's health check as a fourth argument, on
+# every poll. Not selected, it reads nothing more and the health check is
+# called with its three arguments, exactly as before.
+def rust_arguments(tmp_path):
+    path = tmp_path/'calls.rust'
+    return path.read_text().splitlines() if path.exists() else []
+
+
+@pytest.mark.parametrize("routes", ["postVotes", "pca2,postVotes", " pca2 postVotes ",
+                                    "postVotes,commentsShadow", "postVotes,postVotes"])
+def test_the_vote_writer_is_told_what_the_settings_ask(tmp_path, routes):
+    settings = '{"identityNoWrite":false,"firstContact":false,"wait":false,"conversations":{"mode":"list","count":2}}'
+    p = probe(tmp_path, routes=routes, writer_settings=settings)
+    assert p.returncode == 0, p.stderr
+    # exec -T server node -e SCRIPT ROUTES REVISION VERSION SETTINGS.
+    assert rust_arguments(tmp_path) == [f'10 {settings}'] * 3
+    assert (tmp_path/'calls.jq').read_text().splitlines() == ['writer']
+
+
+@pytest.mark.parametrize("routes", ["", "pca2", "votesShadow", "postComments", "postVotesX",
+                                    "xpostVotes", "PostVotes", "votesRead,comments"])
+def test_without_the_vote_writer_nothing_more_is_read_or_passed(tmp_path, routes):
+    p = probe(tmp_path, start='1', routes=routes, writer_settings_status=1)
+    assert p.returncode == 0, p.stderr
+    assert not (tmp_path/'calls.jq').exists()
+    # The health check's last argument is the version, as before.
+    assert rust_arguments(tmp_path) == ['9 2.0.0'] * 3
+
+
+# The settings the deploy check passes, as its own jq program reads them from
+# the composed model, run by real jq: the writer's own rules, so a value the
+# writer refuses is refused here, naming the setting, never read as off. The
+# list has no mode for every conversation: the spelling an earlier draft
+# reserved for it is malformed, alone or in any position.
+def _program(source, start):
+    return source.split(start, 1)[1].split("'", 1)[0]
+
+
+def _writer_settings(environment):
+    source = VALIDATE_SERVICE_PATH.read_text()
+    program = (_program(source, "VOTE_WRITER_CODES='")
+               + _program(source, 'POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_CODES"' + "'"))
+    model = {"services": {"polis-api": {"environment": environment}}}
+    done = subprocess.run(["jq", "-r", program], input=json.dumps(model),
+                          capture_output=True, text=True, check=True)
+    out = done.stdout.strip()
+    return json.loads(out) if out.startswith("{") else out
+
+
+@pytest.mark.parametrize("value, conversations", [
+    (None, {"mode": "none", "count": 0}),
+    ("", {"mode": "none", "count": 0}),
+    ("2demo1", {"mode": "list", "count": 1}),
+    ("2demo1,7samplecode", {"mode": "list", "count": 2}),
+])
+def test_the_settings_passed_name_no_mode_for_every_conversation(value, conversations):
+    environment = {"POLIS_API_POST_VOTES": "1"}
+    if value is not None:
+        environment["POLIS_API_POST_VOTES_CONVERSATIONS"] = value
+    assert _writer_settings(environment) == {
+        "identityNoWrite": False, "firstContact": False, "wait": False,
+        "conversations": conversations}
+
+
+@pytest.mark.parametrize("value", ["all-conversations", "all-conversations,2demo1", "2demo1,all-conversations",
+                                   "2demo1,all-conversations,7sample", "2demo1,2demo1", "2demo1,", ",2demo1",
+                                   "2demo1,,7sample", ",", " 2demo1", "2demo1 ", "2de-mo1", "2demo1\n", "x" * 101])
+def test_a_malformed_list_is_refused_by_name(value):
+    environment = {"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": value}
+    assert _writer_settings(environment) == "refused POLIS_API_POST_VOTES_CONVERSATIONS"
+
+
+# A malformed sub-switch never compares equal to a disabled one: it is refused
+# by name, while unset, empty and 0 are off and 1 is on.
+@pytest.mark.parametrize("name,key", [("POLIS_API_POST_VOTES_IDENTITY_NO_WRITE", "identityNoWrite"),
+                                      ("POLIS_API_POST_VOTES_FIRST_CONTACT", "firstContact"),
+                                      ("POLIS_API_POST_VOTES_WAIT", "wait")])
+@pytest.mark.parametrize("value", ["true", "false", "yes", "no", "on", "off", " 0", "0 ", "00", "1\n", "observe"])
+def test_a_malformed_sub_switch_is_refused_not_read_as_off(name, key, value):
+    environment = {"POLIS_API_POST_VOTES": "1", name: value}
+    if name == "POLIS_API_POST_VOTES_FIRST_CONTACT":
+        environment["POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"] = "1"
+    assert _writer_settings(environment) == f"refused {name}"
+
+
+@pytest.mark.parametrize("value,on", [(None, False), ("", False), ("0", False), ("1", True)])
+def test_a_sub_switch_reads_as_the_writer_reads_it(value, on):
+    for name, key in (("POLIS_API_POST_VOTES_IDENTITY_NO_WRITE", "identityNoWrite"),
+                      ("POLIS_API_POST_VOTES_WAIT", "wait")):
+        environment = {"POLIS_API_POST_VOTES": "1"}
+        if value is not None:
+            environment[name] = value
+        assert _writer_settings(environment)[key] is on
+
+
+@pytest.mark.parametrize("environment,name", [
+    ({"POLIS_API_POST_VOTES": "0"}, "POLIS_API_POST_VOTES"),
+    ({}, "POLIS_API_POST_VOTES"),
+    ({"POLIS_API_POST_VOTES": "1\n"}, "POLIS_API_POST_VOTES"),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_FIRST_CONTACT": "1"}, "POLIS_API_POST_VOTES_FIRST_CONTACT"),
+])
+def test_the_writer_and_first_contact_need_what_they_need(environment, name):
+    assert _writer_settings(environment) == f"refused {name}"
+
+
+def _model(environment):
+    return json.dumps({"services": {"polis-api": {"environment": environment}}})
+
+
+def _env(value):
+    """The running container's creation environment, with the list or without it."""
+    base = ["PATH=/usr/local/bin:/usr/bin", "POLIS_API_POST_VOTES=1"]
+    return json.dumps(base + ([] if value is None else [f"POLIS_API_POST_VOTES_CONVERSATIONS={value}"]))
+
+
+# The check's settings refused, the whole validation fails before polling,
+# naming the setting, beside a healthy process that reports the switch off.
+def test_a_malformed_sub_switch_beside_a_healthy_process_reporting_it_off_fails(tmp_path):
+    p = probe(tmp_path, routes='postVotes', real_writer_jq=True,
+              writer_model=_model({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_WAIT": "false"}),
+              running_env=_env(None))
+    assert p.returncode != 0
+    assert "The vote writer's requested setting POLIS_API_POST_VOTES_WAIT is malformed" in p.stderr
+    assert not (tmp_path/'calls').exists()
+
+
+def test_a_legitimately_disabled_sub_switch_passes(tmp_path):
+    p = probe(tmp_path, routes='postVotes', real_writer_jq=True,
+              writer_model=_model({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_WAIT": "0"}),
+              running_env=_env(None))
+    assert p.returncode == 0, p.stderr
+    assert rust_arguments(tmp_path) == ['10 {"identityNoWrite":false,"firstContact":false,"wait":false,'
+                                        '"conversations":{"mode":"none","count":0}}'] * 3
+
+
+# The running container's own list, from the environment it was created with,
+# against the requested one: the same set of codes, exactly, or validation
+# fails, naming only the setting. Neither list reaches an argument or a line.
+@pytest.mark.parametrize("asked,running,same", [
+    ("2demo1", "7sample", False),                    # different lists of equal length
+    ("2demo1,7sample", "2demo1,8sample", False),
+    ("2demo1,7sample", "7sample,2demo1", True),      # reordered equal sets
+    ("2demo1,7sample", "2demo1,7sample", True),
+    ("2demo1", "2Demo1", False),                     # case-sensitive
+    ("2demo1", "2demo1,7sample", False),
+    ("2demo1,7sample", "2demo1", False),
+    ("2demo1,2demo1", "2demo1", False),              # duplicates
+    ("2demo1", "2demo1,2demo1", False),
+    ("all-conversations", "all-conversations", False),  # the former selector, in each position
+    ("all-conversations,2demo1", "all-conversations,2demo1", False),
+    ("2demo1,all-conversations", "2demo1,all-conversations", False),
+    ("2demo1,all-conversations,7sample", "2demo1,all-conversations,7sample", False),
+    ("all-conversations", "2demo1", False),
+    ("2demo1", "all-conversations", False),
+    (None, None, True),
+    ("", None, True),
+    (None, "", True),
+    (None, "2demo1", False),
+    ("2demo1", None, False),
+    ("2demo1 ", "2demo1", False),
+])
+def test_the_running_list_must_be_the_requested_set(tmp_path, asked, running, same):
+    environment = {"POLIS_API_POST_VOTES": "1"}
+    if asked is not None:
+        environment["POLIS_API_POST_VOTES_CONVERSATIONS"] = asked
+    p = probe(tmp_path, routes='postVotes', writer_model=_model(environment), running_env=_env(running))
+    assert (p.returncode == 0) == same, p.stderr
+    if not same:
+        assert ("POLIS_API_POST_VOTES_CONVERSATIONS is not the list the running vote writer started with"
+                in p.stderr)
+        assert 'ValidateService failed' in p.stderr
+    for code in ("2demo1", "7sample", "8sample", "2Demo1", "all-conversations"):
+        assert code not in p.stdout + p.stderr
+        assert code not in "".join(rust_arguments(tmp_path))
+
+
+def test_the_list_is_compared_only_with_the_vote_writer_selected(tmp_path):
+    p = probe(tmp_path, start='1', routes='pca2', writer_settings_status=1,
+              writer_model=_model({"POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1"}), running_env=_env("7sample"))
+    assert p.returncode == 0, p.stderr
+
+
+def test_settings_that_cannot_be_read_fail_before_polling(tmp_path):
+    p = probe(tmp_path, routes='postVotes', writer_settings_status=1)
+    assert p.returncode != 0
     assert not (tmp_path/'calls').exists()
 
 

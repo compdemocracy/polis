@@ -35,8 +35,12 @@ location = /api/v3/comments {
 }
 
 # The comment writer. nginx reads the whole body before it contacts
-# polis-api, so a hand-back can give Node the complete request. The 5 s read
-# timeout is for a process that has stopped answering. polis-api's own
+# polis-api, so a hand-back can give Node the complete request. The 9 s read
+# timeout is above every comment writer path's worst case (a first comment
+# waits for the COMMIT its worker has begun, so that the token is never lost)
+# and below the participation client's 10 s; polis-api's
+# writer_reply_bounds_tests reads this value and checks each path against it.
+# A timeout here is nginx's own 504, never a replay to Node. polis-api's own
 # answers, its 4xx and 500 refusals included, pass through.
 location @polis_api_comment_write {
     recursive_error_pages on;
@@ -53,7 +57,7 @@ location @polis_api_comment_write {
     proxy_set_header Connection close;
     proxy_connect_timeout 100ms;
     proxy_send_timeout 5s;
-    proxy_read_timeout 5s;
+    proxy_read_timeout 9s;
     proxy_buffering off;
     proxy_request_buffering on;
 }
@@ -61,7 +65,8 @@ location @polis_api_comment_write {
 # Node takes a comment back only when nothing can have been stored: polis-api
 # said so (every hand-back of its comment handler is a 502 marked
 # X-Polis-Comment-Dispatch: not-started, when nothing was dispatched, or
-# refused, when PostgreSQL refused the write before any commit), or no byte of
+# refused, when PostgreSQL refused the write before any commit or reported a
+# first comment's claimed COMMIT aborted), or no byte of
 # the request reached polis-api (no such host, connection refused, connect
 # timeout). Any other failure (a reset, a close or a timeout after polis-api
 # received the request) can follow a stored comment, and Node would store it
