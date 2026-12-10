@@ -9,16 +9,15 @@ rests on. Under it:
   statement, the comment behind each part, what had enough consensus and is not
   in it, and how it was generated. *Share* gives this address.
 - `/report_polis2_beta/<report id>/how`: how the report was generated.
+- `/collective_statements_polis2_beta/<report id>`: every collective statement
+  of the report as cards, with a link to the report. Its address is
+  `STATEMENTS_PAGE` in `src/load.js`.
 
 It is one static page (`dist/static/topic-report/`), which nginx serves at all
-three. It has no library and loads nothing from another host. It reads one
+four. It has no library and loads nothing from another host. It reads one
 document, `polis-topic-report/1`, from `GET /api/v3/delphi/topicReport`; what is
 in it is in `queue-rs/polis-contracts/README.md`. While that route is off, or
 nothing is stored, the page says so in one line.
-
-When a narrative report is first opened it also asks for the stored topic map of
-the report's own run, only for where its comments sit. Without it that small map
-is left out.
 
 ## What it holds to
 
@@ -40,10 +39,10 @@ is left out.
 
 | File | What it is |
 | --- | --- |
-| `src/load.js` | the addresses, the two requests, what each answer means |
+| `src/load.js` | the addresses, the request, what each answer means |
 | `src/report.js` | the document as the page reads it, and where a comment stands in words |
 | `src/marks.js`, `src/charts.js` | the votes and the charts, as functions from counts to markup |
-| `src/parts.js`, `src/groups.js`, `src/overview.js`, `src/statement.js`, `src/how.js` | the pages, as functions from a report to markup |
+| `src/parts.js`, `src/groups.js`, `src/overview.js`, `src/statement.js`, `src/statements.js`, `src/how.js` | the pages, as functions from a report to markup |
 | `src/page.js` | the script: reads, draws, and answers what is chosen |
 
 ## Working on it

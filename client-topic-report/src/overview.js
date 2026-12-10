@@ -1,12 +1,16 @@
-/* /report_polis2_beta/<report id>: how the groups differ, the collective
-   statements, the topics by importance and consensus, every topic, and how to
-   read it. A topic with no narrative report and no statement has its numbers. */
+/* /report_polis2_beta/<report id>: a table of contents, how the groups differ,
+   and the topics, with the plot of them by importance and consensus, every one
+   open, each with its collective statement inside it. Beside a topic's row, not
+   part of what opens and closes it, a button for each text it can have generated
+   with the tokens it would take (tokens.js); against the heading, the buttons for
+   all of them. The collective statements as cards, all together, are a page of
+   their own (statements.js). */
 import { freshnessNotice } from "./freshness.js";
-import { hasScatter, strip } from "./charts.js";
-import { DRAWINGS, commentRows, dotMark, evidence, picture } from "./marks.js";
+import { hasScatter } from "./charts.js";
+import { DRAWINGS, commentRows, picture } from "./marks.js";
 import { groupsSection } from "./groups.js";
 import { finding } from "./report.js";
-import { cards, methodLink, rejectedWords, sentence, statementKind, swarmBox, votesLegend, words } from "./parts.js";
+import { SIZES, cards, dotKinds, methodLink, sentence, statementKind, swarmBox } from "./parts.js";
 import { esc, list, num, pct, plural, spelled } from "./words.js";
 
 const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
@@ -14,16 +18,18 @@ const pressed = (on) => `aria-pressed="${on ? "true" : "false"}"`;
 /* The comment important to the most people; where nobody could say, the one most people voted on. */
 const example = (report) => report.comments.slice().sort((a, b) => b.important - a.important || b.voters - a.voters)[0];
 
-function header(report) {
+/* The choice of drawing for every group voting mini graphic on the page; it stands after how the groups differ. */
+function drawingChooser(report) {
+  if (!report.groups.length) return "";
   const c = example(report);
-  const order = report.statements.length
-    ? `<div class="order" role="group" aria-label="Order of the page"><p class="label">Order</p><div class="seg"><button type="button" data-order="first" ${pressed(true)}>Statements first</button><button type="button" data-order="topic" ${pressed(false)}>Topic by topic</button></div></div>`
-    : "";
   const drawings = DRAWINGS.map(([key, name]) => `<button type="button" data-drawing="${key}" ${pressed(key === "rows")} aria-label="${name}">${c ? picture(report, c, key) : ""}<span>${name}</span></button>`).join("");
+  return `<div class="mgc" role="group" aria-label="Group voting mini graphic"><p class="label">Group voting mini graphic</p><div class="seg mgs">${drawings}</div></div>`;
+}
+
+function header(report) {
   const options =
-    '<div class="opts" role="group" aria-label="Colours and drawing"><div><p class="label">Colours</p><div class="seg">' +
+    '<div class="opts" role="group" aria-label="Colours"><div><p class="label">Colours</p><div class="seg">' +
     `<button type="button" data-colours="standard" ${pressed(true)}>Standard</button><button type="button" data-colours="cvd" ${pressed(false)}>Colour-blind</button></div></div>` +
-    (report.groups.length ? `<div><p class="label">Votes after a sentence</p><div class="seg mgs">${drawings}</div></div>` : "") +
     "</div>";
   const fact = (value, words, cls = "") => `<li><b${cls}>${value}</b><span>${words}</span></li>`;
   const counted = (n, word) => fact(num(n), word + (n === 1 ? "" : "s"));
@@ -36,20 +42,20 @@ function header(report) {
     counted(report.topics.length, "topic"),
     report.byImportance ? fact(pct(report.importance), "of votes said important", ' class="imp"') : "",
   ].join("");
-  return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${order}${options}</div></div><ul class="facts six">${facts}</ul></header>`;
+  return `<header class="top" id="top"><div class="hd"><div>${report.dates ? `<p class="label">${report.dates}</p>` : ""}<h1>${esc(report.title)}</h1></div><div class="side">${options}</div></div><ul class="facts six">${facts}</ul></header>`;
 }
 
-/* ---- the plot ---- */
+/* ---- the plot, in the topics part right under its heading, above its legend and its orders ---- */
 function plot(report) {
   if (!hasScatter(report)) return "";
   const any = (f) => report.topics.some(f);
   const key = (cls, text) => `<span><i class="sw ${cls} round"></i>${text}</span>`;
   return (
-    '<figure class="plate fig wide"><figcaption>Importance and group-informed consensus, by topic</figcaption><div class="scatter" data-scatter></div><p class="key">' +
+    '<figure class="plate fig wide"><figcaption>Topics by importance and group-informed consensus</figcaption><div class="scatter" data-scatter></div><p class="key">' +
     (any((t) => t.statement) ? key("s-agree", "a collective statement") : "") +
     (any((t) => !t.statement && t.included.length) ? key("s-some", `comments with enough consensus to include${any((t) => t.statement) ? ", no statement" : ""}`) : "") +
     (any((t) => !t.included.length) ? key("s-hollow", "no comment with enough") : "") +
-    `<span>${report.narratives.length ? "<b>Bold:</b> has a narrative report. " : ""}A larger circle has more comments. The dotted lines are the whole conversation.</span><span class="only-s">The numbers are the topics’ places in the list below.</span></p></figure>`
+    `<span>${report.narratives.length ? "<b>Bold:</b> has a narrative report. " : ""}${SIZES}</span><span class="only-s">The numbers are the topics’ places in the list below.</span></p></figure>`
   );
 }
 
@@ -76,12 +82,11 @@ function figure(report, t) {
   return `<figure class="plate fig"><figcaption>${finding(report, t)}</figcaption>${t.chart ? swarmBox(report, t, true) : ""}${commentRows(report, t.examples, t.chart)}</figure>`;
 }
 
-/* What a row of the table opens to. */
+/* What a row of the table opens to: the collective statement first, then the narrative report. */
 export function topicBody(report, links, t) {
   const statement = t.statement ? `<section class="statement">${statementKind("h4")}<div>${t.statement.sentences.map((s) => `<p>${sentence(report, s)}</p>`).join("")}</div><p class="note">${methodLink(report, links)}</p></section>` : "";
-  const places = `<figure class="loc" data-places="${t.id}" hidden></figure>`;
-  const narrative = t.narrative ? `<h4 class="kind">Narrative report</h4>${lead(report, t)}${place(t)}<div class="two"><div>${prose(report, t)}${statement}</div>${places}</div>` : place(t) + statement;
-  return `<div class="in">${narrative}${figure(report, t)}${t.chart ? every(t, "in this topic ") : ""}</div>`;
+  const narrative = t.narrative ? `<h4 class="kind">Narrative report</h4>${lead(report, t)}${place(t)}${prose(report, t)}` : place(t);
+  return `<div class="in">${statement}${narrative}${figure(report, t)}${t.chart ? every(t, "in this topic ") : ""}</div>`;
 }
 
 /* Every comment of a topic, in one of a few orders. */
@@ -113,17 +118,49 @@ const shareBar = (report, t) => {
   return `<span class="ibar"><i style="width:${((100 * (t.importance || 0)) / most).toFixed(1)}%"></i><u style="left:${Math.min(100, (100 * report.importance) / most).toFixed(1)}%"></u></span>`;
 };
 
-function row(report, t) {
+/* The topics part shows this many topics at first, in the order chosen, and this many more at each "Next". */
+export const TOPICS_AT_A_TIME = 10;
+
+/* A button that generates a text, with the tokens it would read and write. Pressing it does nothing yet. */
+const tokens = (e) => `<span class="tk"><span>${num(e.in)} tokens in</span><span>${num(e.out)} tokens out</span></span>`;
+const generate = (kind, words, e) => `<button type="button" class="gen" data-generate="${kind}">${words}${tokens(e)}</button>`;
+/* Beside the row: the texts the topic has and, for each it has not, its button where it can be generated. */
+function texts(t) {
+  const narrative = t.narrative ? "<b>Narrative report</b>" : t.gen.narrative ? generate("narrative", "Generate narrative report", t.gen.narrative) : "";
+  const statement = t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : t.gen.statement ? generate("statement", "Generate collective statement", t.gen.statement) : "";
+  return `<div class="c-l">${narrative}${statement}</div>`;
+}
+
+/* Every row is open from the start; a reader can close it. A row not shown yet is
+   hidden, and its body is drawn when it is shown. */
+function row(report, links, t, shown = true) {
   const important = !report.byImportance ? "" : `<span class="c-i"><b class="ml">Important</b>${shareBar(report, t)}<em>${t.importance === null ? "" : pct(t.importance)}</em></span>`;
-  const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b>${strip(report, t)}<em>${t.consensus.toFixed(2)}</em></span>`;
-  const texts = (t.narrative ? "<b>Narrative report</b>" : "") + (t.statement ? '<b><i class="sw round s-agree"></i>Collective statement</b>' : "");
+  const consensus = !report.groups.length ? "" : `<span class="c-g"><b class="ml">Consensus</b><span class="swarm mini" data-swarm="${t.id}" data-mini></span><em>${t.consensus.toFixed(2)}</em></span>`;
   return (
-    `<section class="sr${t.narrative ? " full" : ""}" id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="false"><span class="rk">${t.place}</span>` +
+    `<section class="sr${t.narrative ? " full" : ""} open"${shown ? "" : " hidden"} id="t-${t.id}" data-topic="${t.id}"><h3><button type="button" class="sr-h" aria-expanded="true">` +
     `<span class="nm">${esc(t.name)}${t.inside ? `<small>in ${esc(t.inside.name)}</small>` : ""}</span>` +
     `<span class="c-n">${plural(t.comments.length, "comment")}<small>${plural(t.votes, "vote")}</small><small>average ${num(Math.round(t.votes / t.comments.length))} per comment</small></span>` +
-    `${important}${consensus}<span class="c-l">${texts}</span></button></h3><div class="sr-b" hidden></div></section>`
+    `${important}${consensus}</button></h3>${texts(t)}<div class="sr-b">${shown ? topicBody(report, links, t) : ""}</div></section>`
   );
 }
+
+/* The order the topics stand in, in the table and in the contents, until a reader
+   chooses one of the orders below (none is pressed until then): a topic with a
+   collective statement first; then the larger share of votes said important (a
+   topic with none known last); then the more divided, as "Most divided" counts it
+   (the share of its comments the groups are opposed on); then the document's own
+   order. Where nobody could say important that step is left out, and with fewer
+   than two groups the division step. */
+export function firstOrder(report) {
+  const important = (t) => (t.importance === null ? -1 : t.importance);
+  const divided = (t) => t.divided / t.comments.length;
+  return (a, b) =>
+    Number(!!b.statement) - Number(!!a.statement) ||
+    (report.byImportance ? important(b) - important(a) : 0) ||
+    (report.groups.length > 1 ? divided(b) - divided(a) : 0) ||
+    a.place - b.place;
+}
+export const firstOrdered = (report) => report.topics.slice().sort(firstOrder(report));
 
 /* The orders of the table. The first is the document's own: by importance or,
    where nobody could say important, by consensus for or against (by votes, where
@@ -139,98 +176,98 @@ export function topicOrders(report) {
   return orders;
 }
 
-function stripLegend(report) {
-  const has = (kind) => report.topics.flatMap((t) => t.comments).filter((c) => c.kind === kind);
+/* The table's legend, under the plot and above the orders: the mini charts in the
+   words of a statement card's chart (its threshold and its two ends) and of its
+   legend (the kinds of dot, over every topic), then the importance bar. */
+const THRESHOLD = '<svg class="pm" width="9" height="17" viewBox="0 0 9 17" aria-hidden="true"><line class="th2" x1="4.5" x2="4.5" y1="1" y2="16"/></svg>';
+function tableLegend(report) {
   const li = (mark, text) => `<li>${mark}${text}</li>`;
-  const several = report.groups.length > 1 ? "<li><b>Above the line:</b>&nbsp;all groups are on the same side</li><li><b>Below:</b>&nbsp;groups are on opposite sides</li>" : "";
-  const yes = has("yes");
-  const no = has("no");
-  const agreeing = yes.every((c) => c.sameSide || report.groups.length === 1) ? `: ${report.say.agree}` : "";
-  return (
-    `<ul class="lg ls"><li>Each dot is a comment.</li>${several}<li><b>Dashed:</b>&nbsp;the inclusion threshold</li>` +
-    (report.statements.length ? li(dotMark("yes", true), "in the collective statement") : "") +
-    (yes.length ? li(dotMark("yes"), "enough consensus to include" + agreeing) : "") +
-    (no.length ? li(dotMark("no"), rejectedWords(report, no) === report.say.disagree ? `enough to include: ${report.say.disagree}` : "enough to include, on disagreeing") : "") +
-    (has("not").length ? li(dotMark("not"), "not enough consensus to include") : "") +
-    (has("few").length ? li(dotMark("few"), "too few votes") : "") +
-    "</ul>"
-  );
+  const dots = !report.groups.length ? "" : li(THRESHOLD, "inclusion threshold") + li("", `← ${report.say.disagree}`) + li("", `${report.say.agree} →`) + dotKinds(report, report.topics);
+  const important = report.byImportance ? li('<i class="sw imp-sw"></i>', `share of votes that said important; the line is the whole conversation, ${pct(report.importance)}`) : "";
+  return dots || important ? `<ul class="lg ls">${dots}${important}</ul>` : "";
 }
 
-function table(report) {
+function table(report, links) {
   if (!report.topics.length) return "";
-  const sorts = topicOrders(report).map(([key, name], i) => `<button type="button" data-sort="${key}" ${pressed(i === 0)}>${name}</button>`).join("");
+  const sorts = topicOrders(report).map(([key, name]) => `<button type="button" data-sort="${key}" ${pressed(false)}>${name}</button>`).join("");
   const head =
-    '<div class="th" aria-hidden="true"><span></span><span>Topic</span><span>Comments and votes</span>' +
+    '<div class="th" aria-hidden="true"><span>Topic</span><span>Comments and votes</span>' +
     (report.byImportance ? '<span class="imp">Important: share of votes</span>' : "") +
     (report.groups.length ? `<span class="cg-h">Group-informed consensus<i><u>← ${report.say.disagree}</u><u>${report.say.agree} →</u></i></span>` : "") +
     "<span></span></div>";
-  const key = report.byImportance ? `<p class="key"><span><i class="sw imp-sw"></i>share of votes that said important; the line is the whole conversation, ${pct(report.importance)}</span></p>` : "";
   const without = (report.byImportance ? "" : " noimp") + (report.groups.length ? "" : " nogroups");
-  return `<section class="table${without}" id="table"><div class="bar2"><h2>Topics</h2><div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}${report.groups.length ? stripLegend(report) : ""}<div class="trs">${report.topics.map((t) => row(report, t)).join("")}</div>${key}</section>`;
+  const legend = tableLegend(report);
+  const more = report.topics.length > TOPICS_AT_A_TIME ? `<div class="seg topics-next"><button type="button" data-more>Next ${TOPICS_AT_A_TIME}</button></div>` : "";
+  const all = [
+    report.generate.narrative && generate("narratives", "Generate all narrative reports", report.generate.narrative),
+    report.generate.statement && generate("statements", "Generate all collective statements", report.generate.statement),
+  ].filter(Boolean);
+  const heading = `<div class="tt"><h2>Topics</h2>${all.length ? `<div class="gen-all">${all.join("")}</div>` : ""}</div>`;
+  return `<section class="table${without}" id="table">${heading}${plot(report)}<div class="bar2">${legend ? `<div class="tl">${legend}</div>` : ""}<div class="seg sorts" role="group" aria-label="Order">${sorts}</div></div>${head}<div class="trs">${firstOrdered(report).map((t, i) => row(report, links, t, i < TOPICS_AT_A_TIME)).join("")}</div>${more}</section>`;
 }
 
-/* ---- topic by topic: how the groups divide and come together, then the statement, then the report ---- */
-export function topicByTopic(report) {
-  const one = (t) =>
-    `<article class="tp" id="u-${t.id}"><header><p class="label">${t.place}</p><h3>${esc(t.name)}</h3><p class="label">${plural(t.comments.length, "comment")}, ${plural(t.votes, "vote")}</p>` +
-    (report.byImportance && t.importance !== null ? `<p class="ishare">${shareBar(report, t)}<em>${pct(t.importance)}</em></p><p class="label imp">of votes said important</p>` : "") +
-    `</header><div><p class="f">${finding(report, t)}.</p>${swarmBox(report, t)}` +
-    (t.statement ? `<section class="st">${statementKind("p")}${words(report, t.statement.sentences)}${votesLegend()}</section>` : "") +
-    (t.narrative ? `<details class="rep"><summary>Narrative report</summary><div>${lead(report, t)}${prose(report, t)}</div></details>` : "") +
-    `${every(t, "")}</div></article>`;
-  return `<section class="tps"><h2>Topics, ${report.byImportance ? "most important" : "most consensus"} first</h2>${report.topics.map(one).join("")}</section>`;
-}
-
-/* ---- how to read it ---- */
-function reading(report) {
-  const c = example(report);
-  if (!c) return "";
-  const groups = report.groups.length > 1 ? "<p>People were put into groups <b>by how they voted</b>, and by nothing else: those who voted alike stand together. Each group counts the same here, whatever its size.</p>" : "";
-  const where = report.models.length ? "After a sentence stand the votes it rests on, one small picture for each comment." : "Beside a comment in a list stands a small picture of its votes.";
-  const pictures = report.groups.length ? `<p>${where} <b>Choose any of them to read the comment.</b></p>${votesLegend()}` : "";
-  const which = report.byImportance ? '<p><span class="imp">Violet is importance</span>: the people who ticked “important” as they voted. This is the comment important to the most people:</p>' : "<p>This is the comment the most people voted on:</p>";
-  const sw = (cls, text) => `<span><i class="sw ${cls}"></i>${text}</span>`;
-  return (
-    `<section class="text" id="read"><h2>How to read it</h2>${groups}${pictures}${which}<div class="ev is-open">${evidence(report, c)}</div>` +
-    '<p class="note">Each bar is drawn twice. Above, the whole group, with those who never saw the comment left empty. Below, the votes of those who did.</p>' +
-    `<p class="key votes">${sw("a", "Agree")}${sw("d", "Disagree")}${sw("p", "Pass")}${sw("u", "Did not see it")}</p></section>`
-  );
-}
-
-/* The comments the groups voted on most differently, of those enough people voted on. */
-function apart(report) {
-  if (report.groups.length < 2) return "";
-  const least = Math.min(100, report.people / 4);
-  const chosen = report.comments
-    .filter((c) => c.stand === "opposed" && c.voters >= least)
-    .sort((a, b) => b.distance - a.distance)
-    .slice(0, 6)
-    .sort((a, b) => b.share[0] - a.share[0]);
-  if (!chosen.length) return "";
-  const which = chosen.length === 1 ? "the comment" : `the ${chosen.length} comments`;
-  return `<section class="text" id="groups"><h2>The groups</h2></section><figure class="plate fig"><figcaption>What sets the groups apart: ${which} they voted on most differently</figcaption>${commentRows(report, chosen, false)}</figure>`;
-}
-
-/* The statements, most important topic first; then those that rest on a comment
-   all groups disagree with, which is consensus too, under a heading of their own. */
-function statements(report, links) {
+/* The statements as cards, most important topic first; then those that rest on a
+   comment all groups disagree with, which is consensus too, under a heading of
+   their own. On the page of the collective statements (statements.js), whose own
+   heading names them, the first part has no heading. */
+export function statementCards(report, links) {
   if (!report.statements.length) return "";
   const rejects = (t) => t.cites.some((id) => report.byId.get(id).kind === "no" && report.byId.get(id).sameSide);
   const second = report.statements.every(rejects) ? [] : report.statements.filter(rejects);
   const first = report.statements.filter((t) => !second.includes(t));
   return (
-    `<section id="statements"><h2>Collective statements</h2><div class="units">${cards(report, links, first)}</div></section>` +
+    `<section id="statements"><div class="units">${cards(report, links, first)}</div></section>` +
     (second.length
       ? `<section id="reject"><h2>When all groups disagree</h2><p>When all groups disagree with a comment, that is consensus too, and it can be in a statement. This conversation has ${spelled(second.length)}.</p><div class="units${second.length === 1 ? " single" : ""}">${cards(report, links, second)}</div></section>`
       : "")
   );
 }
 
-export function overviewPage(report, links) {
+/* ---- the contents, at the top: each part of the page that is there ---- */
+/* Beside an entry that opens in a new tab: a small arrow out. */
+const OUT = '<svg class="out" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 10.5 10 4M5 3.5h5.5V9"/></svg>';
+/* Under "Every topic" the contents list this many topics by name at first, in the order the topics stand in at first, and this many more at each "Show 10 more"; "Show all" lists the rest. */
+export const CONTENTS_TOPICS_AT_A_TIME = 10;
+
+function contents(report, links, has) {
+  const item = (href, words, sub = "") => `<li><a href="${href}">${words}</a>${sub}</li>`;
+  const list = (topics, prefix, atFirst = topics.length) =>
+    topics.length ? `<ul class="sub">${topics.map((t, i) => `<li${i < atFirst ? "" : " hidden"}><a href="#${prefix}${t.id}">${esc(t.name)}</a></li>`).join("")}</ul>` : "";
+  const N = CONTENTS_TOPICS_AT_A_TIME;
+  const more = (topics) => (topics.length > N ? `<div class="seg toc-more"><button type="button" data-toc-more>Show ${N} more</button><button type="button" data-toc-all>Show all</button></div>` : "");
+  const count = (n) => ` <small>${n}</small>`;
+  // In the order the topics stand in; a statement is inside its topic.
+  const topics = firstOrdered(report);
+  const narratives = topics.filter((t) => t.narrative);
+  const statements = topics.filter((t) => t.statement);
   return (
-    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${groupsSection(report)}` +
-    `<div data-view="first">${statements(report, links)}${plot(report)}${table(report)}</div><div data-view="topic" hidden></div>` +
-    `<div class="col">${reading(report)}${apart(report)}<section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>`
+    '<nav class="toc" id="contents" aria-label="Contents"><p class="label">Contents</p><ol>' +
+    item("#top", "Overview") +
+    `<li><a href="${links.how}" target="_blank" rel="noopener">How was this generated?${OUT}</a></li>` +
+    (has.differ ? item("#differ", `How the ${spelled(report.groups.length)} groups differed`) : "") +
+    (topics.length ? item("#table", "Every topic" + count(topics.length), list(topics, "t-", N) + more(topics)) : "") +
+    (narratives.length ? item(`#t-${narratives[0].id}`, "Narrative reports" + count(narratives.length), list(narratives, "t-")) : "") +
+    (statements.length ? item(`#t-${statements[0].id}`, "Collective statements" + count(statements.length), list(statements, "t-")) : "") +
+    "</ol></nav>"
+  );
+}
+
+/* On a phone, once the contents have scrolled away: back to the top, back to the start of the part being read, and the order of the topics (empty until one is chosen). */
+function phoneBar(report) {
+  const sort = report.topics.length
+    ? `<label><span>Sort</span><select data-sort-select><option value="" selected disabled hidden></option>${topicOrders(report)
+        .map(([key, name]) => `<option value="${key}">${name}</option>`)
+        .join("")}</select></label>`
+    : "";
+  return `<div class="pbar" hidden><button type="button" data-to="top">↑ Top</button><button type="button" data-to="section">↑ Section</button>${sort}</div>`;
+}
+
+export function overviewPage(report, links) {
+  const differ = groupsSection(report, example(report));
+  const has = { differ: !!differ };
+  return (
+    `<main class="stats vals">${header(report)}${freshnessNotice(report)}${contents(report, links, has)}${differ}${drawingChooser(report)}` +
+    `${table(report, links)}` +
+    `<div class="col"><section class="text" id="made"><h2><a href="${links.how}">How was this generated?</a></h2></section></div></main>${phoneBar(report)}`
   );
 }

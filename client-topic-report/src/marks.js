@@ -14,8 +14,6 @@ const line = (cls, x1, y1, x2, y2) => `<line class="${cls}" x1="${r2(x1)}" y1="$
 const rect = (cls, x, y, w, h) => `<rect class="${cls}" x="${r2(x)}" y="${r2(y)}" width="${r2(Math.max(0, w))}" height="${r2(h)}"/>`;
 const svg = (name, inner) => `<svg class="mg mg-${name}" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" aria-hidden="true">${inner.join("")}</svg>`;
 const scale = (pad) => (v) => pad + v * (WIDTH - 2 * pad);
-/* Fewer than five agrees and disagrees: drawn fainter. */
-const faint = (c, i) => (c.g[i][0] + c.g[i][1] < 5 ? " few" : "");
 function lanes(count, most) {
   const h = Math.min(most, (HEIGHT - (count - 1)) / count);
   const top = (HEIGHT - (count * h + (count - 1))) / 2;
@@ -75,11 +73,11 @@ const PICTURES = {
       const share = agreeShare(votes);
       if (share === null) return "";
       const split = x(share);
-      const agree = votes[0] ? rect("agr" + faint(c, i), x(0), L.y(i), split - x(0), L.h) : "";
-      const disagree = votes[1] ? rect("dis" + faint(c, i), split, L.y(i), x(1) - split, L.h) : "";
+      const agree = votes[0] ? rect("agr", x(0), L.y(i), split - x(0), L.h) : "";
+      const disagree = votes[1] ? rect("dis", split, L.y(i), x(1) - split, L.h) : "";
       return agree + disagree;
     });
-    return svg("rows", [...o, line("half", x(0.5), 0, x(0.5), HEIGHT)]);
+    return svg("rows", o);
   },
   // One lane for each group: a tick at its share of agree, on the band of its interval.
   lanes(c, tail) {
@@ -92,7 +90,7 @@ const PICTURES = {
     });
     const ticks = c.g.map((votes, i) => {
       const share = agreeShare(votes);
-      return share === null ? "" : rect("ink" + faint(c, i), x(share) - 1.5, L.y(i), 3, L.h);
+      return share === null ? "" : rect("ink", x(share) - 1.5, L.y(i), 3, L.h);
     });
     return svg("lanes", [...under, line("trk", x(0.5), 0, x(0.5), HEIGHT), ...ticks]);
   },
@@ -112,7 +110,7 @@ const PICTURES = {
       .map(([px, i]) => {
         const under = put.filter((q) => Math.abs(q - px) < w + 0.5).length;
         put.push(px);
-        return rect("ink" + faint(c, i), px - w / 2, base - 0.5 - (under + 1) * h + 1, w, h - 1);
+        return rect("ink", px - w / 2, base - 0.5 - (under + 1) * h + 1, w, h - 1);
       });
     return svg("pile", [line("trk", x(0), base, x(1), base), line("trk", x(0.5), base, x(0.5), base + 1.5), ...blocks]);
   },
@@ -123,6 +121,14 @@ export const DRAWINGS = [
   ["pile", "Pile"],
 ];
 export const picture = (report, c, drawing) => (c.g.length ? PICTURES[drawing](c, report.rule.side_tail) : "");
+
+/* A mark of the votes legend ("a" agree, "d" disagree) in a drawing: in Rows its colour;
+   in the others, that drawing of a comment one group all agreed with, or all disagreed with. */
+export function voteMark(report, which, drawing) {
+  if (drawing === "rows") return `<i class="sw ${which}" data-vote="${which}"></i>`;
+  const votes = which === "a" ? [100, 0, 0, 100] : [0, 100, 0, 100];
+  return `<span class="vm" data-vote="${which}">${PICTURES[drawing]({ g: [votes] }, report.rule.side_tail)}</span>`;
+}
 
 /* After a sentence and in a list: the picture, as the button that opens the comment. */
 export const pictureButton = (report, c, drawing = "rows") =>
@@ -169,23 +175,26 @@ function fan([agree, disagree, pass, voted], people, who) {
   return `<span class="fan" role="img" aria-label="${esc(said)}"><span class="bar">${bar(members, unseen)}</span>${lower}<span class="cap">${caption}</span></span>`;
 }
 
-export function bars(report, c) {
-  const column = (who, people, votes) => `<div><span class="gl">${who}<span> ${num(people)}</span></span>${fan(votes, people, who)}</div>`;
+/* `tag` is "span" where the bars stand inside a button: a row of the comments most representative of the groups, opened. */
+export function bars(report, c, tag = "div") {
+  const column = (who, people, votes) => `<${tag}><span class="gl">${who}<span> ${num(people)}</span></span>${fan(votes, people, who)}</${tag}>`;
   const groups = report.groups.map((g, i) => column(`Group ${esc(g.label)}`, g.members, c.g[i]));
   if (!groups.length) groups.push(column("Everyone", report.people, c.all));
   if (groups.length > 1) groups.unshift(column("All groups", report.grouped, [0, 1, 2, 3].map((j) => c.g.reduce((a, v) => a + v[j], 0))));
-  return `<div class="bars${groups.length > 3 ? " many" : ""}" style="--cols:${groups.length}">${groups.join("")}</div>`;
+  return `<${tag} class="bars${groups.length > 3 ? " many" : ""}" style="--cols:${groups.length}">${groups.join("")}</${tag}>`;
 }
 
-/* Where a comment stands, how many said important, and its id. */
-export function meta(report, c) {
+/* Where a comment stands and how many said important; never its id.
+   `withStatus: false` leaves out where it stands. */
+export function meta(report, c, { withStatus = true } = {}) {
   const important = !report.byImportance ? "" : c.important ? `<span class="imp">important to ${num(c.important)} of ${plural(c.voters, "voter")}</span>` : '<span class="dim">important to nobody who voted</span>';
-  const where = report.groups.length ? `<span class="km-t">${dotMark(c.kind)}${status(report, c)}</span>` : "";
-  return `<p class="meta">${where}${important}<span class="dim">comment ${c.id}</span></p>`;
+  const where = withStatus && report.groups.length ? `<span class="km-t">${dotMark(c.kind)}${status(report, c)}</span>` : "";
+  const parts = where + important;
+  return parts ? `<p class="meta">${parts}</p>` : "";
 }
 
-/* A comment opened in place. */
-export const evidence = (report, c) => `<p class="ev-t">${esc(c.text)}</p>${meta(report, c)}${bars(report, c)}`;
+/* A comment opened in place: its text, where it stands (unless `withStatus` is false) and its votes. */
+export const evidence = (report, c, withStatus = true) => `<p class="ev-t">${esc(c.text)}</p>${meta(report, c, { withStatus })}${bars(report, c)}`;
 /* A comment as a row of a list, with its place on the chart above it, if it has one. */
 export const commentRow = (report, c, label = "") => `<li class="cr"><span class="cn">${label}</span><div class="cb"><p class="ct">${esc(c.text)}</p>${meta(report, c)}</div>${bars(report, c)}</li>`;
 export const commentRows = (report, list, numbered) => `<ol class="crs">${list.map((c, i) => commentRow(report, c, numbered ? String(i + 1) : "")).join("")}</ol>`;

@@ -4,7 +4,7 @@ import { lane, lettersAt } from "../src/groups.js";
 import { interval } from "../src/marks.js";
 import { finding, method, notUsed, readDocument, status, votesAxis } from "../src/report.js";
 import { days, modelName, smart } from "../src/words.js";
-import { scatter, strip, swarm } from "../src/charts.js";
+import { MINI_HEIGHT, scatter, swarm } from "../src/charts.js";
 import { fixture, withGroups } from "./fixtures.mjs";
 
 const town = readDocument(fixture("three-groups.report"));
@@ -33,12 +33,20 @@ test("where a comment stands is said as the votes allow", () => {
 
 test("what had enough consensus, as one sentence", () => {
   const t = town.topicById.get("1_1");
-  assert.equal(finding(town, t), "4 of 5 comments on this topic had high enough consensus to include, 1 of them because all groups disagree");
-  assert.equal(finding(town, town.topicById.get("0_2")), "The one comment on this topic did not have high enough consensus to include");
+  assert.equal(finding(town, t), "4 of 5 comments on this topic had enough consensus amongst all groups to include, 1 of them because all groups disagree");
+  assert.equal(finding(town, town.topicById.get("0_2")), "The one comment on this topic did not have enough consensus amongst all groups to include");
   assert.deepEqual(notUsed(t).map((c) => c.id), [5]);
   const many = { ...t, statement: { ...t.statement, offered: [2, 1, 4] }, cites: [2, 1, 4] };
   assert.match(finding(town, many), /\. The 3 most important are in the statement$/);
   assert.match(finding(town, { ...many, cites: [2, 1] }), /\. The 3 most important could go in the statement$/);
+});
+
+test("with one group, what had enough consensus is said as before, never of all groups", () => {
+  const one = readDocument(withGroups(fixture("biodiversity.report"), 1));
+  for (const t of one.topics) {
+    assert.match(finding(one, t), /had high enough consensus to include|did not have high enough consensus to include/);
+    assert.doesNotMatch(finding(one, t), /amongst all groups/);
+  }
 });
 
 test("where nobody could say important, what chose is consensus", () => {
@@ -100,7 +108,8 @@ const dots = (svg) => (svg.match(/<circle class="pt2 /g) || []).length;
 test("every comment of a topic is one dot on its chart and one in the table, on its side of the threshold", () => {
   for (const report of [town, nature, readDocument(withGroups(fixture("biodiversity.report"), 1))]) {
     for (const t of report.topics) {
-      assert.equal(dots(strip(report, t)), t.comments.length);
+      const mini = swarm(report, t, 250, { cites: t.cites, mini: true });
+      assert.equal(dots(mini), t.comments.length);
       for (const W of [320, 900]) {
         const svg = swarm(report, t, W, { cites: t.cites, numbered: true });
         assert.equal(dots(svg), t.comments.length);
@@ -111,6 +120,30 @@ test("every comment of a topic is one dot on its chart and one in the table, on 
       }
     }
   }
+});
+
+test("the mini version in the table is the topic's own chart, small: its dots, threshold and scale, and no words and no line along its bottom", () => {
+  for (const report of [town, nature]) {
+    for (const t of report.topics) {
+      const full = swarm(report, t, 250, { cites: t.cites });
+      const mini = swarm(report, t, 250, { cites: t.cites, mini: true });
+      assert.equal(dots(mini), dots(full));
+      assert.equal(mini.split('class="th2"').length, 3, "both inclusion threshold lines");
+      assert.equal(mini.split('class="tk"').length, full.split('class="tk"').length, "the same votes scale");
+      assert.doesNotMatch(mini, /<text|data-dot|class="ar"/, "no words, no arrows, and its dots open nothing");
+      assert.doesNotMatch(mini, /class="ax"/, "no line along its bottom");
+      assert.match(full, /class="ax"/, "the full chart keeps its line");
+      assert.match(mini, new RegExp(`^<svg viewBox="0 0 250 ${MINI_HEIGHT}" height="${MINI_HEIGHT}"`));
+      assert.match(full, /data-dot=/);
+    }
+  }
+});
+
+test("the mini version has the full height of its row for every topic, few comments or many: 63 px, the row's cell of comments and votes", () => {
+  assert.equal(MINI_HEIGHT, 63);
+  const heights = new Set();
+  for (const report of [town, nature]) for (const t of report.topics) heights.add(+/height="(\d+)"/.exec(swarm(report, t, 250, { cites: t.cites, mini: true }))[1]);
+  assert.deepEqual([...heights], [63]);
 });
 
 test("the plot has every topic once, and its names do not lie on one another", () => {
@@ -130,4 +163,21 @@ test("words", () => {
   assert.equal(days(Date.UTC(2026, 9, 27), Date.UTC(2026, 10, 22)), "27 October to 22 November 2026");
   assert.equal(days(Date.UTC(2025, 11, 30), Date.UTC(2026, 0, 2)), "30 December 2025 to 2 January 2026");
   assert.equal(days(null, null), "");
+});
+
+test("every comment's dot on a chart, full or mini, is one size: importance sets no dot's size, and the chart does not speak of it", () => {
+  let checked = 0;
+  for (const report of [town, nature]) {
+    for (const t of report.topics) {
+      for (const [W, mini] of [[250, true], [320, false], [900, false]]) {
+        const svg = swarm(report, t, W, { cites: t.cites, mini });
+        const sizes = new Set([...svg.matchAll(/<circle class="pt2 (?:yes|no|not)" cx="[^"]+" cy="[^"]+" r="([0-9.]+)"/g)].map((m) => m[1]));
+        assert.ok(sizes.size <= 1, `${t.id} at ${W}: ${[...sizes]}`);
+        checked += sizes.size;
+        assert.doesNotMatch(svg, /larger|important/);
+      }
+    }
+  }
+  assert.ok(checked > 10);
+  assert.ok([town, nature].some((r) => r.byImportance && r.comments.some((c) => c.importance > 0)), "a fixture where importance is known");
 });
