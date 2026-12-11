@@ -60,6 +60,16 @@ def hook_comment_lines():
     return hook_env_lines("COMMENT_WRITER_ENVIRONMENT")
 
 
+def readiness_switches():
+    """Every non-writer switch named in validate_service.sh's polis_api_ready() table."""
+    script = (ROOT / "scripts/validate_service.sh").read_text()
+    section = script.split("polis_api_ready() {", 1)[1].split("writers_ready() {", 1)[0]
+    table = section.split("const switchFor = new Map([", 1)[1].split("]);", 1)[0]
+    names = sorted(set(re.findall(r'\["[^"]+",\s*"(POLIS_API_[A-Z0-9_]+)"\]', table)))
+    assert len(names) >= 60, f"expected >= 60 switches in polis_api_ready(), found {len(names)}"
+    return names
+
+
 def pca_cache_default():
     """polis-api's PCA cache bound when POLIS_API_PCA_CACHE_BYTES is unset (pca.rs)."""
     source = (ROOT / "queue-rs/polis-api/src/pca.rs").read_text()
@@ -142,9 +152,59 @@ class VoteWriterCompose(unittest.TestCase):
                 self.assertEqual(writers[WRITER_URL], BOX_DATABASE_URL)
                 self.assertEqual(writers[COMMENT_URL], BOX_DATABASE_URL)
                 self.assertEqual(writers[WRITER_URL], services[SHADOW]["environment"][WRITER_URL])
-                self.assertEqual(writers[CACHE], str(128 * MIB))
+                self.assertEqual(writers[CACHE], str(64 * MIB))
                 self.assertEqual(writers["POLIS_API_POST_VOTES"], "1")
                 self.assertEqual(writers["POLIS_API_POST_COMMENTS"], "1")
+
+    def test_writers_service_never_inherits_any_non_writer_readiness_switch(self):
+        # Pull the canonical non-writer switch list directly from validate_service.sh
+        # so adding a future read or administrative route never leaves this test stale.
+        non_writer = sorted(
+            set(readiness_switches())
+            | {
+                "POLIS_API_DELPHI_TOPIC_MAP_DERIVED_READS",
+                "POLIS_API_PARTICIPANT_READS",
+                "POLIS_API_POST_TREEVITE_WAVES",
+                "POLIS_API_TREEVITE_WRITE",
+                "POLIS_API_TOPIC_SELECTION_WRITES",
+                "POLIS_API_MODERATION_COMMENTS_READS",
+                "POLIS_API_PARTICIPANT_COMMENTS_READS",
+                "POLIS_API_FUTURE_UNLISTED_READS",
+            }
+        )
+        all_set = "".join(f"{name}=1\n" for name in non_writer)
+        # Verify both .env and a separate SERVER_ENV_FILE cannot leak any switch.
+        alt = self.project / "alt.env"
+        alt.write_text(all_set)
+        extra = (
+            all_set
+            + "POLIS_API_POST_VOTES=1\n"
+            + "POLIS_API_POST_VOTES_CONVERSATIONS=2demo1\n"
+            + "POLIS_API_POST_COMMENTS=1\n"
+            + "MATH_ENV=python\n"
+            + "TOPICAL_COMMENT_RATIO=0\n"
+            + "SHOULD_USE_TRANSLATION_API=false\n"
+            + "POLIS_JWT_ISSUER=test-issuer\n"
+            + "POLIS_JWT_AUDIENCE=test-audience\n"
+            + "JWT_PUBLIC_KEY=test-pub-key\n"
+            + f"SERVER_ENV_FILE={alt}\n"
+        )
+        services = self.compose(extra)
+        writers_svc = services[WRITERS]
+        writers = writers_svc["environment"]
+        self.assertNotIn("env_file", writers_svc)
+        leaked = {name: writers[name] for name in non_writer if writers.get(name, "") != ""}
+        self.assertEqual(leaked, {}, f"non-writer switches leaked into {WRITERS}: {leaked}")
+        # Required writer switches and runtime settings still arrive cleanly.
+        self.assertEqual(writers["POLIS_API_POST_VOTES"], "1")
+        self.assertEqual(writers["POLIS_API_POST_VOTES_CONVERSATIONS"], "2demo1")
+        self.assertEqual(writers["POLIS_API_POST_COMMENTS"], "1")
+        self.assertEqual(writers["MATH_ENV"], "python")
+        self.assertEqual(writers["ADMIN_UIDS"], "[]")
+        self.assertEqual(writers["POLIS_API_REVOCATION_DATABASE_URL"], BOX_DATABASE_URL)
+        self.assertEqual(writers["POLIS_JWT_ISSUER"], "test-issuer")
+        self.assertEqual(writers["POLIS_JWT_AUDIENCE"], "test-audience")
+        self.assertEqual(writers["JWT_PUBLIC_KEY"], "test-pub-key")
 
     def test_the_writer_cache_bound_fits_the_dedicated_writers_container(self):
         services = self.compose(
@@ -157,9 +217,10 @@ class VoteWriterCompose(unittest.TestCase):
         pca_cap = int(writers["environment"]["POLIS_API_PCA_CACHE_BYTES"])
         headroom = memory_bytes(writers["mem_limit"]) - writer - pca_cap
         self.assertEqual(memory_bytes(writers["mem_limit"]), 256 * MIB)
-        self.assertGreaterEqual(headroom, 127 * MIB)
+        self.assertEqual(writer, 64 * MIB)
+        self.assertGreaterEqual(headroom, 191 * MIB)
         self.assertLess(writer, 256 * MIB)
-        self.assertGreaterEqual(writer, shadow_writer)
+        self.assertLessEqual(writer, shadow_writer)
 
 
 if __name__ == "__main__":

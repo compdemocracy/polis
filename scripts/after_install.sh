@@ -574,7 +574,7 @@ fi
 # bound, so a priority map the shadow's writer admits, this one admits.
 # scripts/tests/test_vote_writer_compose.py resolves these lines with Compose.
 # shellcheck disable=SC2016
-VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=134217728\n'
+VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=67108864\n'
 # shellcheck disable=SC2016
 COMMENT_WRITER_ENVIRONMENT='      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n'
 
