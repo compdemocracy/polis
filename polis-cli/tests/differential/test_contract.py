@@ -1,5 +1,6 @@
 import unittest
-from run import differences, census, check_census, route_lines, route_contracts, routing_counts, rust_only_checks, serving_matches, RUST_ONLY
+from run import (differences, census, check_census, has_rust_upstream, route_contracts,
+                 route_lines, route_ports, routing_counts, rust_only_checks, serving_matches, RUST_ONLY)
 
 class ComparatorTests(unittest.TestCase):
     def test_exact_route_log_matching_does_not_accept_neighbors(self):
@@ -26,6 +27,42 @@ class ComparatorTests(unittest.TestCase):
     def test_single_rust_response_is_counted_separately_from_node(self):
         counts = routing_counts(['GET /api/v3/reports 127.0.0.1:5100 200', 'GET /api/v3/reports 127.0.0.1:5000 200', 'GET /api/v3/reports 127.0.0.1:5100 403'])
         self.assertEqual(counts, {'requests':3,'rust_200':1,'rust_fallbacks':0})
+    def test_writers_service_port_counts_handbacks_sole_serves_and_off_switch_refusal(self):
+        vote_hb = 'POST /api/v3/votes 127.0.0.1:5103 : 127.0.0.1:5000 502 : 200'
+        comment_hb = 'POST /api/v3/comments 127.0.0.1:5103 : 127.0.0.1:5000 502 : 200'
+        vote_ok = 'POST /api/v3/votes 127.0.0.1:5103 200'
+        wrong_port_hb = 'POST /api/v3/votes 127.0.0.1:5100 : 127.0.0.1:5000 502 : 200'
+        self.assertEqual(
+            routing_counts([vote_hb], ports=route_ports('postVotes')),
+            {'requests': 1, 'rust_200': 0, 'rust_fallbacks': 1},
+        )
+        self.assertEqual(
+            routing_counts([comment_hb], ports=route_ports('postComments')),
+            {'requests': 1, 'rust_200': 0, 'rust_fallbacks': 1},
+        )
+        self.assertEqual(
+            routing_counts([vote_ok], ports=route_ports('postVotes')),
+            {'requests': 1, 'rust_200': 1, 'rust_fallbacks': 0},
+        )
+        # Writer selectors require :5103; read-only selectors require :5100.
+        self.assertEqual(
+            routing_counts([wrong_port_hb], ports=route_ports('postVotes')),
+            {'requests': 1, 'rust_200': 0, 'rust_fallbacks': 0},
+        )
+        self.assertEqual(
+            routing_counts(['GET /api/v3/math/pca2 127.0.0.1:5103 200'], ports=route_ports('pca2')),
+            {'requests': 1, 'rust_200': 0, 'rust_fallbacks': 0},
+        )
+        # Shared-path read+write routes count both :5100 reads and :5103 write hand-backs.
+        shared = ['GET /api/v3/votes 127.0.0.1:5100 200', vote_hb]
+        self.assertEqual(
+            routing_counts(shared, ports=route_ports('votesRead:/api/v3/votes')),
+            {'requests': 2, 'rust_200': 1, 'rust_fallbacks': 1},
+        )
+        # Off-switch Node phase rejects traffic to either Rust port.
+        self.assertTrue(has_rust_upstream(vote_hb))
+        self.assertTrue(has_rust_upstream('GET /api/v3/math/pca2 127.0.0.1:5100 200'))
+        self.assertFalse(has_rust_upstream('POST /api/v3/votes 127.0.0.1:5000 200'))
     def test_object_order_only_is_ignored(self):
         self.assertEqual(differences({'a':1,'b':2},{'b':2,'a':1}),[])
     def test_nested_mutation_is_not_masked(self):
