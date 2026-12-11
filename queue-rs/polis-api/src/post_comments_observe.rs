@@ -200,9 +200,14 @@ impl Observer {
             verifier: &self.verifier,
             reads: &self.reads,
             admins: &self.admins,
+            deadline: super::ADMISSION_DEADLINE,
             // Seed copies are observed, never handed back at their shape:
             // admission says whose seed it is, as Node's handler does.
             seeds: true,
+            // Identity is observed only by the vote shadow: a copy with no
+            // token, or a member whose row is gone, is recorded as before.
+            identity: false,
+            first_contact: false,
         }
     }
 
@@ -608,6 +613,7 @@ pub(super) async fn handle(observer: &Observer, req: &Request, res: Res) -> Outg
         text,
         vote,
         seed,
+        person: _,
         admission,
     } = match check(observer.admission(), req).await {
         Ok(checked) => checked,

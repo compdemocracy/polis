@@ -10,7 +10,7 @@ const CID: &str = "2p027generated";
 /// request body: "not known".
 const NO_PID: i32 = -1;
 
-fn req(body: &str) -> Request {
+pub(crate) fn req(body: &str) -> Request {
     typed(body, Some("application/json"))
 }
 
@@ -605,6 +605,7 @@ fn nothing_the_handler_holds_formats_the_text() {
         printed.push_str(&format!("{decision:?} {decision:#?}"));
         let prepared = Prepared {
             decision: decision.clone(),
+            person: Some(NewPerson::Anonymous),
             admission: Duration::ZERO,
         };
         printed.push_str(&format!("{prepared:?} {:?}", decision.live()));
@@ -801,6 +802,7 @@ pub(crate) mod database {
     ) -> Writer {
         let connector = || Connector::Plain(Box::new(config.clone()));
         Writer {
+            wait: false,
             budget: insert_limits.statement_timeout,
             pool: db::Pool::writer(connector(), insert_limits),
             reads: db::Pool::new(connector(), read_limits()),
@@ -809,8 +811,21 @@ pub(crate) mod database {
             admins,
             seeds: false,
             email: None,
+            identity: false,
+            first_contact: None,
             reasons: Mutex::default(),
         }
+    }
+
+    pub(crate) fn waiting_writer_on(config: &postgres::Config, public_pem: &[u8]) -> Writer {
+        Writer::new(
+            |_| Ok(Connector::Plain(Box::new(config.clone()))),
+            participant::Verifier::new(public_pem, "fixture", "fixture").unwrap(),
+            vec![],
+            true,
+            false,
+        )
+        .unwrap()
     }
 
     /// The insert pool's bounds with a statement bound no test reaches, for
@@ -2106,6 +2121,161 @@ pub(crate) mod database {
         drop(rt);
     }
 
+    /// With the wait switch, a comment whose admission pool and insert pool
+    /// are both full waits for its connections, past the bounds that hand it
+    /// back without the switch, and is stored and answered: nothing is
+    /// handed back.
+    #[test]
+    fn with_the_wait_switch_full_pools_wait_and_the_comment_is_stored() {
+        // Configuration runs in its own process so the real environment
+        // switches cannot race another test. The parent owns the database
+        // and generated keys, including cleanup if the child fails.
+        const CHILD: &str = "POLIS_COMMENT_WAIT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let db = Database::new("wait_full");
+            let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+            let dir = std::env::temp_dir().join(format!("comment-wait-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let public = dir.join("public.pem");
+            let private = dir.join("private.pem");
+            std::fs::write(&public, rsa.public_key_to_pem().unwrap()).unwrap();
+            std::fs::write(&private, rsa.private_key_to_pem().unwrap()).unwrap();
+            let mut dsn =
+                url::Url::parse(&std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap()).unwrap();
+            dsn.set_path(db.config.get_dbname().unwrap());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "post_comments::tests::database::with_the_wait_switch_full_pools_wait_and_the_comment_is_stored",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, &private)
+                .env("POLIS_API_POST_COMMENTS", "1")
+                .env(WAIT_SWITCH, "1")
+                .env("POLIS_API_POST_COMMENTS_DATABASE_URL", dsn.as_str())
+                .env("POLIS_API_DB_TRANSPORT", "loopback")
+                .env("SHOULD_USE_TRANSLATION_API", "false")
+                .env("POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE", &public)
+                .env("POLIS_JWT_ISSUER", "fixture")
+                .env("POLIS_JWT_AUDIENCE", "fixture")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let config: postgres::Config = std::env::var("POLIS_API_POST_COMMENTS_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut c = config.connect(NoTls).unwrap();
+        let rt = runtime();
+        let Configured::Live(waiting) = configure(crate::shadow::Role::Main, None).unwrap() else {
+            panic!("the wait switch must build the live writer");
+        };
+        let mut app = App::new(
+            &app_config(),
+            db::Pool::new(Connector::Plain(Box::new(config)), read_limits()),
+        );
+        app.post_comments = Some(*waiting);
+        let fixture = Fixture {
+            app: Arc::new(app),
+            key: EncodingKey::from_rsa_pem(
+                &std::fs::read(std::env::var_os(CHILD).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        };
+        let writer = fixture.app.post_comments.as_ref().unwrap();
+        let pools: Vec<Arc<db::Pool>> = (0..writer_limits().size)
+            .map(|_| writer.pool.clone())
+            .chain((0..read_limits().size).map(|_| writer.reads.clone()))
+            .collect();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let mut insert_releases = Vec::new();
+        let mut admission_releases = Vec::new();
+        let mut held = Vec::new();
+        for (i, pool) in pools.iter().enumerate() {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            if i < writer_limits().size {
+                insert_releases.push(release_tx);
+            } else {
+                admission_releases.push(release_tx);
+            }
+            let entered_tx = entered_tx.clone();
+            let pool = pool.clone();
+            held.push(rt.spawn(async move {
+                pool.with(move |_| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for _ in &pools {
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let before = count(&mut c, "select count(*) from comments");
+        let started = Instant::now();
+        let request = rt.spawn(route::handle(
+            fixture.app.clone(),
+            signed(
+                &fixture.key,
+                &member(),
+                &comment(json!({"txt": "Generated waited for a slot"})),
+            ),
+        ));
+        let wait_pending = |pool: &Arc<db::Pool>| {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while pool.evidence.pending.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the request must wait on the occupied pool");
+            });
+        };
+        wait_pending(&writer.reads);
+        std::thread::sleep(Duration::from_millis(600));
+        let waited_for_admission = !request.is_finished();
+        drop(admission_releases);
+        // An insert acquisition proves admission finished. Keep every insert
+        // connection held for another 600 ms from here, beyond its ordinary
+        // 100 ms bound, independently of the admission wait above.
+        wait_pending(&writer.pool);
+        std::thread::sleep(Duration::from_millis(600));
+        let waited_for_insert = !request.is_finished();
+        drop(insert_releases);
+        let out = rt.block_on(request).unwrap();
+        for task in held {
+            rt.block_on(task).unwrap().unwrap();
+        }
+        assert!(waited_for_admission, "admission must keep waiting");
+        assert!(
+            waited_for_insert,
+            "the insert must keep waiting after admission"
+        );
+        assert_eq!(out.status, 200);
+        assert!(started.elapsed() >= Duration::from_millis(1200));
+        for reason in [
+            "writer_unavailable",
+            "admission_unavailable",
+            "admission_timeout",
+        ] {
+            assert_eq!(writer.counted(reason), 0, "{reason}");
+        }
+        assert_eq!(count(&mut c, "select count(*) from comments"), before + 1);
+        drop(fixture);
+        drop(rt);
+    }
+
     /// An insert that outlives the reply deadline is answered 500, never a
     /// hand-back, and is not cancelled: the comment is stored when the
     /// database lets it through.
@@ -2717,3 +2887,128 @@ pub(crate) mod database {
 #[cfg(feature = "db-tests")]
 #[path = "post_comments_replay.rs"]
 mod replay;
+
+/// The two identity switches are the live handler's: two values each, the
+/// first contact only beside the identity switch, and observe mode refuses
+/// either rather than ignore it.
+#[test]
+fn the_identity_switches_are_the_live_handlers_and_first_contact_needs_identity() {
+    for value in [None, Some(""), Some("0")] {
+        assert!(!parse_flag("generated", value).unwrap());
+    }
+    assert!(parse_flag("generated", Some("1")).unwrap());
+    for value in ["yes", "true", "2", " 1"] {
+        assert!(parse_flag("generated", Some(value)).is_err(), "{value}");
+    }
+    assert_eq!(
+        identity_modes(Switch::Live, false, false).unwrap(),
+        (false, false)
+    );
+    assert_eq!(
+        identity_modes(Switch::Live, true, false).unwrap(),
+        (true, false)
+    );
+    assert_eq!(
+        identity_modes(Switch::Live, true, true).unwrap(),
+        (true, true)
+    );
+    assert!(identity_modes(Switch::Live, false, true).is_err());
+    assert!(identity_modes(Switch::Observe, true, false).is_err());
+    assert!(identity_modes(Switch::Observe, false, true).is_err());
+    assert_eq!(
+        identity_modes(Switch::Observe, false, false).unwrap(),
+        (false, false)
+    );
+}
+
+#[test]
+fn health_reports_first_contact_counters_only_with_switch_on() {
+    use polis_queue_adapter::jobs::transport::Connector;
+
+    let pg: postgres::Config = "postgresql://u@127.0.0.1:1/d".parse().unwrap();
+    let make_connector = || Connector::Plain(Box::new(pg.clone()));
+    let cfg = config::Config {
+        listen: String::new(),
+        math_env: "python".into(),
+        cache_size: 1,
+        pca_cache_size: 1,
+        pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+        dev_mode: false,
+        use_network_host: false,
+        production: true,
+        pool: db::Limits {
+            size: 8,
+            acquire_timeout: Duration::from_millis(2000),
+            statement_timeout: Duration::from_millis(3000),
+            max_lifetime: Duration::from_millis(300000),
+        },
+    };
+    let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+    let private = String::from_utf8(rsa.private_key_to_pem().unwrap()).unwrap();
+    let public = String::from_utf8(rsa.public_key_to_pem().unwrap()).unwrap();
+    let keys = polis_auth::keys::Keys::from_environment(|name| match name {
+        "JWT_PRIVATE_KEY" => Some(private.clone().into()),
+        "JWT_PUBLIC_KEY" => Some(public.clone().into()),
+        _ => None,
+    })
+    .unwrap();
+    let first_contact_keys = [
+        "firstContactAbandoned",
+        "firstContactCommitUnknown",
+        "firstContactCommitConfirmed",
+        "firstContactCommitUnresolved",
+    ];
+    let has_keys = |app: &App| {
+        let Js::Obj(body) = health(app) else {
+            unreachable!()
+        };
+        first_contact_keys.map(|key| body.get(key).is_some())
+    };
+
+    // Handler off: none of the four first-contact keys appear, and the object
+    // keeps the exact nine keys of the released edge health body.
+    let mut app = App::new(&cfg, db::Pool::new(make_connector(), cfg.pool.clone()));
+    assert_eq!(has_keys(&app), [false; 4]);
+    let off_json: serde_json::Value = serde_json::from_str(&js::stringify(&health(&app))).unwrap();
+    let mut off_keys: Vec<&str> = off_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    off_keys.sort_unstable();
+    assert_eq!(
+        off_keys,
+        vec![
+            "enabled",
+            "handBackReasons",
+            "handedBack",
+            "inFlight",
+            "mode",
+            "notificationDropped",
+            "notificationsInFlight",
+            "served",
+            "unknown",
+        ]
+    );
+
+    // Handler live without first contact: still none of the four keys appear.
+    let verifier = keys.verifier("fixture", "fixture").unwrap();
+    let mut writer = Writer::new(|_| Ok(make_connector()), verifier, vec![], false, false).unwrap();
+    app.post_comments = Some(writer);
+    assert_eq!(has_keys(&app), [false; 4]);
+
+    // Handler live with first contact on: all four counters appear.
+    let verifier = keys.verifier("fixture", "fixture").unwrap();
+    writer = Writer::new(|_| Ok(make_connector()), verifier, vec![], false, false).unwrap();
+    writer.identity = true;
+    writer.first_contact = Some(FirstContact {
+        pool: db::Pool::writer(make_connector(), post_votes::first_contact_limits()),
+        looks: db::Pool::new(make_connector(), post_votes::commit_look_limits()),
+        keys: Arc::new(keys),
+        issuer: "fixture".into(),
+        audience: "fixture".into(),
+    });
+    app.post_comments = Some(writer);
+    assert_eq!(has_keys(&app), [true; 4]);
+}

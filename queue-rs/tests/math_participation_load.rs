@@ -240,13 +240,40 @@ const VOTE_INSERT: &str = "insert into votes(pid,zid,tid,vote,weight_x_32767,hig
 /// polis-api db.rs: the conversation by its code.
 const NEXT_ZID: &str = "select zid from zinvites where zinvite = ($1)";
 /// next_comment.rs, read_until.
-const NEXT_STRICT: &str = "select strict_moderation from conversations where zid=$1";
+const NEXT_STRICT: &str = "select strict_moderation, (select math_tick from math_main
+                where zid=$1 and math_env=$2 and math_tick>=0)
+             from conversations where zid=$1";
 const NEXT_TIDS: &str = "select tid from comments where zid=$1 AND active=true AND velocity>0 AND (($2::boolean AND mod=1) OR (NOT $2::boolean AND mod != {REJECTED_COMMENT_MOD})) AND NOT(tid=ANY($3::integer[])) AND ($4::integer IS NULL OR (tid=$4 AND tid NOT IN (select tid from votes_latest_unique where zid=$1 AND pid=$5))) AND ($6::integer IS NULL OR tid NOT IN (select tid from votes_latest_unique where zid=$1 AND pid=$6)) order by created";
 const NEXT_COUNTS: &str = "WITH v AS (select * from votes_latest_unique where zid=$1 AND pid=$2), c AS (select * from get_visible_comments($1)), remaining AS (select count(*) AS n from c LEFT JOIN v ON c.tid=v.tid WHERE v.vote IS NULL), total AS (select count(*) AS n from c) SELECT remaining.n::integer,total.n::integer FROM remaining,total";
 const NEXT_ROW: &str = "select * from comments where zid=$1 and tid=$2";
-/// next_priorities.rs: the weights, read whole (no cached tick), as a
-/// request that misses the cache reads them.
-const NEXT_PRIORITIES: &str = "select math_tick, case when math_tick = $3 then null else case pg_typeof(data) when 'pg_catalog.jsonb'::regtype then jsonb_typeof(data::jsonb) when 'pg_catalog.json'::regtype then json_typeof(data::json) end end, case when math_tick = $3 then null else (data->'comment-priorities')::text end from math_main where zid=$1 and math_env=$2 and math_tick>=0";
+/// next_priorities.rs: refresh the weights for the observed generation.
+const NEXT_PRIORITIES: &str = "with projection as materialized (
+           select math_tick,
+             case when $4 is not null and math_tick <> $4 then 'changed'
+                  when math_tick = $5 then 'deferred'
+                  when math_tick = $3 then 'cached'
+                  when pg_column_size(data) > case coalesce(pg_column_compression(data), 'plain')
+                         when 'plain' then $6
+                         when 'pglz' then $8
+                         else $9 end then 'oversize'
+                  else 'read' end as action, data
+           from math_main where zid=$1 and math_env=$2 and math_tick>=0
+         ), weights as materialized (
+           select math_tick, action,
+             case when action='read' then
+               case pg_typeof(data)
+                 when 'pg_catalog.jsonb'::regtype then jsonb_typeof(data::jsonb)
+                 when 'pg_catalog.json'::regtype then json_typeof(data::json)
+               end end as shape,
+             case when action='read' then (data->'comment-priorities')::text end as weights
+           from projection
+         )
+         select math_tick, action, shape, octet_length(weights) > $7,
+                case when octet_length(weights) <= $7 then weights end from weights";
+const MAX_DOCUMENT_BYTES: i32 = 1024 * 1024;
+const MAX_PGLZ_BYTES: i32 = 48 * 1024;
+const MAX_COMPRESSED_BYTES: i32 = 16 * 1024;
+const MAX_PRIORITY_TEXT_BYTES: i32 = MAX_DOCUMENT_BYTES;
 /// next_comment.rs's REJECTED_COMMENT_MOD (a moderation state, not a vote),
 /// read from the route's own source so that there is one statement of it.
 fn rejected_comment_mod() -> String {
@@ -289,23 +316,22 @@ struct Shape {
     readers: usize,
     /// One request per `PERIOD` per connection, or closed loop.
     paced: bool,
-    /// The math tick whose weights the next-comment requests hold already, or
-    /// -2: every request reads them.
-    known_tick: i64,
+    /// The math tick whose weights the next-comment requests already hold.
+    known_tick: Option<i64>,
 }
 const PACED: Shape = Shape {
     name: "paced",
     voters: VOTERS,
     readers: READERS,
     paced: true,
-    known_tick: -2,
+    known_tick: None,
 };
 const SURGE: Shape = Shape {
     name: "surge",
     voters: SURGE_VOTERS,
     readers: SURGE_READERS,
     paced: false,
-    known_tick: -2,
+    known_tick: None,
 };
 
 /// The public export, pinned: the openData commit and each file's sha256.
@@ -1427,31 +1453,56 @@ fn vote(
 /// One next comment for an existing participant, as the route reads it.
 /// `tids_sql` is `NEXT_TIDS` with the route's moderation constant in place.
 /// `known` is the math tick whose weights the request already holds (the
-/// route's cache), or -2 for none.
+/// route's cache), if any.
 fn next(
     c: &mut Client,
     tids_sql: &str,
     pid: i32,
-    known: i64,
+    known: Option<i64>,
     rng: &mut Rng,
-) -> Result<(), postgres::Error> {
+) -> anyhow::Result<()> {
     let zid: i32 = c.query_one(NEXT_ZID, &[&CODE])?.get(0);
-    let strict = c
-        .query_one(NEXT_STRICT, &[&zid])?
-        .try_get::<_, Option<bool>>(0)?
-        .unwrap_or(false);
-    let without: Vec<i32> = vec![];
-    let tids = c.query(
-        tids_sql,
-        &[&zid, &strict, &without, &None::<i32>, &pid, &Some(pid)],
-    )?;
-    c.query_typed(
+    let conv = c.query_one(NEXT_STRICT, &[&zid, &LABEL])?;
+    let strict = conv.try_get::<_, Option<bool>>(0)?.unwrap_or(false);
+    let observed_tick: Option<i64> = conv.try_get(1)?;
+    if let Some(row) = c.query_typed_opt(
         NEXT_PRIORITIES,
         &[
             (&zid, Type::INT4),
             (&LABEL, Type::TEXT),
             (&known, Type::INT8),
+            (&observed_tick, Type::INT8),
+            (&None::<i64>, Type::INT8),
+            (&MAX_DOCUMENT_BYTES, Type::INT4),
+            (&MAX_PRIORITY_TEXT_BYTES, Type::INT4),
+            (&MAX_PGLZ_BYTES, Type::INT4),
+            (&MAX_COMPRESSED_BYTES, Type::INT4),
         ],
+    )? {
+        let _tick: i64 = row.try_get(0)?;
+        match row.try_get::<_, &str>(1)? {
+            "cached" => {}
+            "read" => {
+                if row.try_get::<_, Option<bool>>(3)? == Some(true) {
+                    anyhow::bail!("priority_text_oversize");
+                }
+                if row.try_get::<_, Option<&str>>(2)? != Some("object") {
+                    anyhow::bail!("priority_read");
+                }
+                if let Some(text) = row.try_get::<_, Option<&str>>(4)? {
+                    serde_json::from_str::<Value>(text)?;
+                }
+            }
+            "changed" => anyhow::bail!("priority_changed"),
+            "deferred" => anyhow::bail!("priority_deferred"),
+            "oversize" => anyhow::bail!("priority_oversize"),
+            action => anyhow::bail!("unexpected priority action: {action}"),
+        }
+    }
+    let without: Vec<i32> = vec![];
+    let tids = c.query(
+        tids_sql,
+        &[&zid, &strict, &without, &None::<i32>, &pid, &Some(pid)],
     )?;
     c.query_one(NEXT_COUNTS, &[&zid, &Some(pid)])?;
     if !tids.is_empty() {
@@ -2282,7 +2333,7 @@ fn small_database(backlog: bool) {
     // Participation alone with the backlog present, then with the worker running.
     let shape = Shape {
         name: "small database",
-        known_tick: 1,
+        known_tick: Some(1),
         ..PACED
     };
     warm_up(&db, &loaded, shape);

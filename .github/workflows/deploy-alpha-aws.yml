@@ -110,7 +110,8 @@ jobs:
           git rev-parse HEAD > scripts/deploy-revision.txt
           printf '%s\n' "$IMAGE_MANIFEST" > scripts/deploy-images.txt
           grep -qx "revision=$(cat scripts/deploy-revision.txt)" scripts/deploy-images.txt
-          zip -r deployment-us.zip appspec.yml scripts/* docker-compose.yml
+          zip -r deployment-us.zip appspec.yml scripts/* docker-compose.yml \
+            file-server/nginx/render-rust-api.sh file-server/nginx/rust-api
 
       # Each deploy's bundle under its own key, named by its commit, and both
       # deployments below name exactly the object this step wrote: its eTag,

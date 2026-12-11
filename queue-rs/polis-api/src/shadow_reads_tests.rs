@@ -125,6 +125,11 @@ const REASONS: &[&str] = &[
     "token_refused",
     "account_token",
     "initial_voted",
+    "priority_oversize",
+    "priority_text_oversize",
+    "priority_read",
+    "priority_deferred",
+    "priority_changed",
     // The stop: a copy still in its handler at the stop's bound.
     "in_handler",
 ];
@@ -2116,5 +2121,19 @@ fn a_read_stopped_in_flight_gets_the_lane_line_with_nothing_else() {
         }) {
             assert!(line[*key].is_null(), "{key}: {printed}");
         }
+    }
+}
+
+#[test]
+fn next_comment_priority_refusals_are_shadow_reasons() {
+    use crate::next_priorities::Refusal;
+    for reason in [
+        Refusal::Oversize,
+        Refusal::ProjectionOversize,
+        Refusal::Read,
+        Refusal::Deferred,
+        Refusal::Changed,
+    ] {
+        assert!(REASONS.contains(&reason.label()), "{reason}");
     }
 }

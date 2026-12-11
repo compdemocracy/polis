@@ -236,11 +236,7 @@ fn unlisted_keys<'a>(keys: impl Iterator<Item = &'a str>) -> &'static str {
         "pid_parameter"
     }
 }
-pub(crate) fn eligible(app: &App, req: &Request) -> bool {
-    ineligible(app, req).is_none()
-}
-/// Why the route prelude hands a request back before the handler: `eligible`
-/// with its reason. The checks and their results are the same.
+/// Why the route prelude hands a request back before the handler.
 pub(crate) fn ineligible(app: &App, req: &Request) -> Option<&'static str> {
     if req.headers.get("authorization").is_some() && app.participant_verifier.is_none() {
         return Some("participant_reads_off");
@@ -381,11 +377,27 @@ fn read_until(
     let Some(zid) = db::zid_for_conversation_id(c, &q.cid)? else {
         return Ok(Read::Handback("unknown_conversation", None));
     };
-    let Some(conv) = c.query_opt(
-        "select strict_moderation from conversations where zid=$1",
-        &[&zid],
-    )?
-    else {
+    let fresh = if q.initial.is_none() {
+        cache.fresh(zid, math_env)?
+    } else {
+        None
+    };
+    let conv = if q.initial.is_none() && fresh.is_none() {
+        // Fetch just the generation beside the required conversation read.
+        // A failed projection can then be attributed even if it returns no row.
+        c.query_opt(
+            "select strict_moderation, (select math_tick from math_main
+                where zid=$1 and math_env=$2 and math_tick>=0)
+             from conversations where zid=$1",
+            &[&zid, &math_env],
+        )?
+    } else {
+        c.query_opt(
+            "select strict_moderation from conversations where zid=$1",
+            &[&zid],
+        )?
+    };
+    let Some(conv) = conv else {
         return Ok(Read::Handback("unknown_conversation", None));
     };
     let strict = conv.try_get::<_, Option<bool>>(0)?.unwrap_or(false);
@@ -415,6 +427,32 @@ fn read_until(
     {
         return Ok(Read::Handback("initial_voted", Some(zid)));
     }
+    // Node awaits its parallel math/count reads even when the candidate list
+    // is empty. Preserve failure handoff instead of manufacturing an empty 200.
+    let (data, weights_tick) = if let Some((data, tick)) = fresh {
+        (Some(data), Some(tick))
+    } else if q.initial.is_none() {
+        let tick = conv.try_get(1)?;
+        match cache.read_with_tick_until(c, zid, math_env, deadline, tick) {
+            Err(error) => {
+                if let Some(reason) = error.downcast_ref::<crate::next_priorities::Refusal>() {
+                    if *reason == crate::next_priorities::Refusal::Read {
+                        reads::record(|record| record.database_failed = true);
+                    }
+                    return Ok(Read::Handback(reason.label(), Some(zid)));
+                }
+                return Err(error);
+            }
+            // The refresh belongs in the cache, but an expired caller needs no scan.
+            Ok(_) if Instant::now() >= deadline => {
+                return Ok(Read::Handback("deadline", Some(zid)));
+            }
+            Ok(Some((data, tick))) => (Some(data), Some(tick)),
+            Ok(None) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let without = if q.initial.is_some() {
         vec![]
     } else {
@@ -430,16 +468,6 @@ fn read_until(
         .iter()
         .map(|r| r.try_get::<_, i32>(0))
         .collect::<Result<Vec<_>, _>>()?;
-    // Node awaits its parallel math/count reads even when the candidate list
-    // is empty. Preserve failure handoff instead of manufacturing an empty 200.
-    let (data, weights_tick) = if q.initial.is_none() {
-        match cache.read_with_tick_until(c, zid, math_env, deadline)? {
-            Some((data, tick)) => (Some(data), Some(tick)),
-            None => (None, None),
-        }
-    } else {
-        (None, None)
-    };
     let counts = if q.initial.is_none() || !tids.is_empty() {
         let counts = c.query_one("WITH v AS (select * from votes_latest_unique where zid=$1 AND pid=$2), c AS (select * from get_visible_comments($1)), remaining AS (select count(*) AS n from c LEFT JOIN v ON c.tid=v.tid WHERE v.vote IS NULL), total AS (select count(*) AS n from c) SELECT remaining.n::integer,total.n::integer FROM remaining,total", &[&zid,&pid.or_else(|| q.initial.map(|_| ANONYMOUS_PARTICIPANT_ID))])?;
         Some((counts.try_get::<_, i32>(0)?, counts.try_get::<_, i32>(1)?))
@@ -530,13 +558,17 @@ fn refused_token(raw: &str, cid: &str) -> &'static str {
         class => class,
     }
 }
+pub(crate) fn handback(reason: &'static str) -> Outgoing {
+    let _ = crate::db_connect::OBSERVATION.try_with(|o| o.next_comment_handback.set(reason));
+    reads::handback(reason)
+}
 pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let Some(pool) = &app.next_comment_db else {
-        return reads::handback("unconfigured");
+        return handback("unconfigured");
     };
     let q = match Query::parse_reasoned(req, translation_off()) {
         Ok(q) => q,
-        Err(reason) => return reads::handback(reason),
+        Err(reason) => return handback(reason),
     };
     let identity = match req.headers.get("authorization") {
         None => None,
@@ -546,7 +578,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
                 .as_ref()
                 .and_then(|v| v.verify(raw, &q.cid, (crate::clock::now_ms() / 1000.0) as u64))
             else {
-                return reads::handback(refused_token(raw, &q.cid));
+                return handback(refused_token(raw, &q.cid));
             };
             Some(identity)
         }
@@ -573,15 +605,15 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         }
         Ok(Ok(Read::Handback(reason, zid))) => {
             reads::record(|record| record.zid = zid);
-            reads::handback(reason)
+            handback(reason)
         }
-        Ok(Err(error)) => reads::handback(reads::database_reason(&error)),
+        Ok(Err(error)) => handback(reads::database_reason(&error)),
         Err(_) => {
             #[cfg(all(test, feature = "db-tests"))]
             pool.evidence
                 .deadlines
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            reads::handback("deadline")
+            handback("deadline")
         }
     }
 }
@@ -1480,15 +1512,18 @@ mod tests {
         }
         let mut disabled = App::new(&cfg, make());
         disabled.next_comment_db = Some(make());
-        assert!(!eligible(&disabled, &request("conversation_id=empty")));
-        assert!(eligible(
-            &disabled,
-            &request("conversation_id=empty&initial_tid=0")
-        ));
-        assert!(!eligible(
-            &App::new(&cfg, make()),
-            &request("conversation_id=empty&initial_tid=0")
-        ));
+        assert_eq!(
+            ineligible(&disabled, &request("conversation_id=empty")),
+            Some("plain_off")
+        );
+        assert!(ineligible(&disabled, &request("conversation_id=empty&initial_tid=0")).is_none());
+        assert!(
+            ineligible(
+                &App::new(&cfg, make()),
+                &request("conversation_id=empty&initial_tid=0")
+            )
+            .is_some()
+        );
         tokio::task::spawn_blocking(move || {
             drop(app);
             drop(control);

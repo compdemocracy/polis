@@ -291,3 +291,176 @@ fn a_callback_that_swallows_a_statement_error_is_not_reported_as_committed() {
     assert_eq!(result, Err(ThenError::Unavailable));
     f.assert_clean();
 }
+
+#[test]
+fn the_claim_comes_after_the_transaction_id_read() {
+    let _serial = serial();
+    let mut f = Fixture::new();
+    // A callback that leaves the transaction aborted: the transaction id read
+    // that follows it fails, so the claim is never called and nothing commits.
+    let mut claimed = false;
+    let result = admit_then_claimed(
+        &mut f.db,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |tx, _| {
+            let _ = tx.execute("SELECT 1/0", &[]);
+            Ok::<_, &str>(())
+        },
+        |_| {
+            claimed = true;
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(ThenError::Unavailable)), "{result:?}");
+    assert!(!claimed);
+    assert_eq!(count(&mut f, "participants"), 0);
+}
+
+#[test]
+fn a_refused_claim_rolls_everything_back_and_an_accepted_one_commits() {
+    let _serial = serial();
+    let mut f = Fixture::new();
+    with_callback_rows(&mut f);
+    let refused = admit_then_claimed(
+        &mut f.db,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |tx, a| write_row(tx, a).map_err(|_| "write"),
+        |_| Err("abandoned"),
+    );
+    assert_eq!(refused, Err(ThenError::Callback("abandoned")));
+    assert_eq!(count(&mut f, "participants"), 0);
+    assert_eq!(count(&mut f, "callback_rows"), 0);
+
+    let mut seen = None;
+    let accepted = admit_then_claimed(
+        &mut f.db,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |tx, a| write_row(tx, a).map(|()| a.pid.0).map_err(|_| "write"),
+        |pid| {
+            seen = Some(*pid);
+            Ok(())
+        },
+    );
+    let Ok(Then::Created { admitted, value }) = accepted else {
+        panic!("expected a created person, got {accepted:?}");
+    };
+    assert_eq!(seen, Some(value));
+    assert_eq!(value, admitted.pid.0);
+    assert_eq!(count(&mut f, "participants"), 1);
+    assert_eq!(count(&mut f, "callback_rows"), 1);
+}
+
+#[test]
+fn a_commit_killed_by_idle_in_transaction_timeout_closes_the_client() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let _serial = serial();
+    let mut f = Fixture::new();
+    let search_path: String = f.db.query_one("SHOW search_path", &[]).unwrap().get(0);
+    let cfg: postgres::Config = std::env::var("POLIS_AUTH_TEST_DATABASE_URL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let upstream_port = cfg.get_ports()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = listener.accept() else {
+            return;
+        };
+        let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream_port)) else {
+            return;
+        };
+        let mut len_buf = [0u8; 4];
+        if client.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len - 4];
+        if client.read_exact(&mut body).is_err() {
+            return;
+        }
+        if server.write_all(&len_buf).is_err() || server.write_all(&body).is_err() {
+            return;
+        }
+        let mut cw = client.try_clone().unwrap();
+        let mut sr = server.try_clone().unwrap();
+        let back = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sr.read(&mut buf) {
+                if n == 0 || cw.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = cw.shutdown(std::net::Shutdown::Both);
+        });
+        let mut hdr = [0u8; 5];
+        while !stop_bg.load(Ordering::Relaxed) && client.read_exact(&mut hdr).is_ok() {
+            let plen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut payload = vec![0u8; plen - 4];
+            if client.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if hdr[0] == b'Q'
+                && payload
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap_or(&[])
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"COMMIT")
+            {
+                // Hold COMMIT past the 200 ms idle_in_transaction_session_timeout.
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            if server.write_all(&hdr).is_err() || server.write_all(&payload).is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(std::net::Shutdown::Both);
+        let _ = back.join();
+    });
+
+    let dbname = cfg.get_dbname().unwrap_or("postgres");
+    let proxy_cfg: postgres::Config =
+        format!("postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable")
+            .parse()
+            .unwrap();
+    let mut proxied = proxy_cfg.connect(postgres::NoTls).unwrap();
+    proxied
+        .batch_execute(&format!("SET search_path TO {search_path}"))
+        .unwrap();
+    let short_bounds = Bounds {
+        statement: Duration::from_secs(1),
+        lock: Duration::from_millis(100),
+        idle: Duration::from_millis(200),
+        transaction: Duration::from_secs(2),
+    };
+    let result = admit_then_claimed(
+        &mut proxied,
+        &request(Identity::Anonymous),
+        &short_bounds,
+        |_, _| Ok::<_, &str>(()),
+        |_| Ok(()),
+    );
+    stop.store(true, Ordering::Relaxed);
+    drop(f);
+    assert!(
+        matches!(result, Err(ThenError::CommitUnknown { .. })),
+        "expected CommitUnknown after FATAL 25P03, got {result:?}"
+    );
+    assert!(
+        proxied.is_closed(),
+        "failed COMMIT after FATAL 25P03 must leave client.is_closed() == true so pools evict it"
+    );
+}

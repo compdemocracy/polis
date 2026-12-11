@@ -277,6 +277,8 @@ fn writer_settings(db: &Database, writer_url: &str, keys: &Keys) -> Vec<(&'stati
         ("NODE_ENV", "production".into()),
         ("TZ", "UTC".into()),
         ("POLIS_API_POST_VOTES", "1".into()),
+        // The live writer answers only the conversations it lists: this one.
+        ("POLIS_API_POST_VOTES_CONVERSATIONS", "2fixture".into()),
         ("POLIS_API_POST_VOTES_DATABASE_URL", writer_url.into()),
         ("TOPICAL_COMMENT_RATIO", "0".into()),
         ("SHOULD_USE_TRANSLATION_API", "false".into()),
