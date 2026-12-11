@@ -23,12 +23,19 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 API = "polis-api"
+WRITERS = "polis-api-writers"
 SHADOW = "polis-api-shadow"
 READS_SHADOW = "polis-api-shadow-reads"
 WRITER_URL = "POLIS_API_POST_VOTES_DATABASE_URL"
+COMMENT_URL = "POLIS_API_POST_COMMENTS_DATABASE_URL"
 CACHE = "POLIS_API_WRITER_PRIORITIES_CACHE_BYTES"
 SWITCHES = ("POLIS_API_POST_VOTES", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE",
             "POLIS_API_POST_VOTES_FIRST_CONTACT", "POLIS_API_POST_VOTES_WAIT")
+COMMENT_SWITCHES = ("POLIS_API_POST_COMMENTS", "POLIS_API_POST_COMMENTS_SEEDS",
+                    "POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE",
+                    "POLIS_API_POST_COMMENTS_FIRST_CONTACT",
+                    "POLIS_API_POST_COMMENTS_WAIT",
+                    "POLIS_API_POST_COMMENTS_MODERATION_EMAIL")
 # Made-up addresses: what the deploy appends to the project .env, and one the
 # env document must not carry (the settings script refuses it there).
 BOX_DATABASE_URL = "postgres://box:generated@db.invalid:5432/polis?sslmode=require"
@@ -36,13 +43,21 @@ DOCUMENT_WRITER_URL = "postgres://other@elsewhere.invalid/db"
 MIB = 1024 * 1024
 
 
-def hook_writer_lines():
-    """The environment lines the hook writes for the main polis-api with the writer on."""
+def hook_env_lines(var_name):
+    """The environment lines the hook writes for polis-api-writers when a writer is on."""
     hook = (ROOT / "scripts/after_install.sh").read_text()
-    (line,) = [line for line in hook.splitlines() if line.startswith("VOTE_WRITER_ENVIRONMENT='")]
+    (line,) = [line for line in hook.splitlines() if line.startswith(f"{var_name}='")]
     value = line.split("'", 2)[1]
-    assert line == f"VOTE_WRITER_ENVIRONMENT='{value}'", "one single-quoted value on one line"
+    assert line == f"{var_name}='{value}'", "one single-quoted value on one line"
     return value.replace("\\n", "\n")
+
+
+def hook_writer_lines():
+    return hook_env_lines("VOTE_WRITER_ENVIRONMENT")
+
+
+def hook_comment_lines():
+    return hook_env_lines("COMMENT_WRITER_ENVIRONMENT")
 
 
 def pca_cache_default():
@@ -88,51 +103,61 @@ class VoteWriterCompose(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["services"]
 
-    def writer_override(self):
-        return f"services:\n  {API}:\n    environment:\n" + hook_writer_lines()
+    def writer_override(self, votes=True, comments=False):
+        lines = ""
+        if votes:
+            lines += hook_writer_lines()
+        if comments:
+            lines += hook_comment_lines()
+        return f"services:\n  {WRITERS}:\n    environment:\n" + lines
 
-    def test_the_compose_file_gives_the_main_api_none_of_the_writer_settings(self):
-        for extra in ("", "".join(f"{name}=1\n" for name in SWITCHES)):
+    def test_the_compose_file_gives_the_writers_service_none_of_the_writer_db_settings(self):
+        all_switches = (*SWITCHES, *COMMENT_SWITCHES)
+        for extra in ("", "".join(f"{name}=1\n" for name in all_switches)):
             with self.subTest(switches=bool(extra)):
-                api = self.compose(extra)[API]["environment"]
-                self.assertNotIn(WRITER_URL, api)
-                self.assertNotIn(CACHE, api)
+                writers = self.compose(extra)[WRITERS]["environment"]
+                self.assertNotIn(WRITER_URL, writers)
+                self.assertNotIn(COMMENT_URL, writers)
+                self.assertNotIn(CACHE, writers)
 
-    def test_the_writer_switches_reach_the_main_api_from_the_env_document(self):
-        services = self.compose("".join(f"{name}=1\n" for name in SWITCHES))
-        api = services[API]["environment"]
-        self.assertEqual({name: api.get(name) for name in SWITCHES}, dict.fromkeys(SWITCHES, "1"))
-        # The shadows keep their own: observe, and off.
+    def test_the_writer_switches_reach_only_polis_api_writers_and_never_main_api(self):
+        all_switches = (*SWITCHES, *COMMENT_SWITCHES)
+        services = self.compose("".join(f"{name}=1\n" for name in all_switches))
+        writers = services[WRITERS]["environment"]
+        main_api = services[API]["environment"]
+        self.assertEqual({name: writers.get(name) for name in all_switches}, dict.fromkeys(all_switches, "1"))
+        for name in all_switches:
+            self.assertEqual(main_api.get(name, ""), "")
         self.assertEqual(services[SHADOW]["environment"]["POLIS_API_POST_VOTES"], "observe")
         self.assertEqual(services[READS_SHADOW]["environment"]["POLIS_API_POST_VOTES"], "")
 
-    def test_the_hook_lines_resolve_the_writer_primary_from_the_box_database_url(self):
-        for extra in ("POLIS_API_POST_VOTES=1\n",
-                      f"POLIS_API_POST_VOTES=1\n{WRITER_URL}={DOCUMENT_WRITER_URL}\n{CACHE}=999\n"):
-            with self.subTest(document_carries_writer_settings=extra.count("\n") > 1):
-                services = self.compose(extra, self.writer_override())
-                api = services[API]["environment"]
-                self.assertEqual(api[WRITER_URL], BOX_DATABASE_URL)
-                self.assertEqual(api[WRITER_URL], services[SHADOW]["environment"][WRITER_URL])
-                self.assertEqual(api[CACHE], str(128 * MIB))
-                self.assertEqual(api["POLIS_API_POST_VOTES"], "1")
+    def test_the_hook_lines_resolve_both_writer_primaries_from_the_box_database_url(self):
+        for extra in (
+            "POLIS_API_POST_VOTES=1\nPOLIS_API_POST_COMMENTS=1\n",
+            f"POLIS_API_POST_VOTES=1\nPOLIS_API_POST_COMMENTS=1\n{WRITER_URL}={DOCUMENT_WRITER_URL}\n{COMMENT_URL}={DOCUMENT_WRITER_URL}\n{CACHE}=999\n",
+        ):
+            with self.subTest(document_carries_writer_settings=extra.count("\n") > 2):
+                services = self.compose(extra, self.writer_override(votes=True, comments=True))
+                writers = services[WRITERS]["environment"]
+                self.assertEqual(writers[WRITER_URL], BOX_DATABASE_URL)
+                self.assertEqual(writers[COMMENT_URL], BOX_DATABASE_URL)
+                self.assertEqual(writers[WRITER_URL], services[SHADOW]["environment"][WRITER_URL])
+                self.assertEqual(writers[CACHE], str(128 * MIB))
+                self.assertEqual(writers["POLIS_API_POST_VOTES"], "1")
+                self.assertEqual(writers["POLIS_API_POST_COMMENTS"], "1")
 
-    def test_the_writer_cache_bound_fits_the_main_api_container(self):
-        services = self.compose("POLIS_API_POST_VOTES=1\n", self.writer_override())
-        api, shadow = services[API], services[SHADOW]
-        writer = int(api["environment"][CACHE])
+    def test_the_writer_cache_bound_fits_the_dedicated_writers_container(self):
+        services = self.compose(
+            "POLIS_API_POST_VOTES=1\nPOLIS_API_POST_COMMENTS=1\n",
+            self.writer_override(votes=True, comments=True),
+        )
+        writers, shadow = services[WRITERS], services[SHADOW]
+        writer = int(writers["environment"][CACHE])
         shadow_writer = int(shadow["environment"][CACHE])
-        plan = int(shadow["environment"]["POLIS_API_ROUTING_PLAN_CACHE_BYTES"])
-        # The main container holds the PCA cache (192 MiB unless the env
-        # document says otherwise) and the writer's cache; what is left is at
-        # least what the shadow's container leaves beside its own two caches.
-        main_headroom = memory_bytes(api["mem_limit"]) - pca_cache_default() - writer
-        shadow_headroom = memory_bytes(shadow["mem_limit"]) - shadow_writer - plan
-        self.assertEqual(memory_bytes(api["mem_limit"]), 512 * MIB)
-        self.assertGreaterEqual(main_headroom, shadow_headroom)
-        self.assertGreaterEqual(main_headroom, 192 * MIB)
-        # Below the writer's own default (256 MiB), and no smaller than the
-        # shadow's: a priority map the shadow's writer admits, this one admits.
+        pca_cap = int(writers["environment"]["POLIS_API_PCA_CACHE_BYTES"])
+        headroom = memory_bytes(writers["mem_limit"]) - writer - pca_cap
+        self.assertEqual(memory_bytes(writers["mem_limit"]), 256 * MIB)
+        self.assertGreaterEqual(headroom, 127 * MIB)
         self.assertLess(writer, 256 * MIB)
         self.assertGreaterEqual(writer, shadow_writer)
 
