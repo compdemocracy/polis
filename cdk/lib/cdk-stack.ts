@@ -48,6 +48,7 @@ import { ImportWorkerService } from './import-worker-service';
 import { CertificationCiEc2 } from '../ciEc2';
 import { configureAlbIngress, originHeader } from '../originAccess';
 import { BuildBox } from '../buildBox';
+import { NarrativeBox, NARRATIVE_LOGIN_SECRET_DEFAULT, narrativeBoxEnabled } from '../narrativeBox';
 import { CoordinatorInactiveService, coordinatorInactiveEnabled } from '../coordinator';
 
 interface PolisStackProps extends cdk.StackProps {
@@ -349,6 +350,21 @@ export class CdkStack extends cdk.Stack {
         // Must equal the `environment:` and branch of the deploy workflow's jobs.
         githubEnvironment: 'production',
         githubRefs: ['refs/heads/stable'],
+      });
+    }
+
+    // --- Narrative box (OFF unless `-c enableNarrativeBox=true`): the KMS key
+    // that seals owners' model API keys, and the one small box allowed to open
+    // them, sized 0 or 1 by the Delphi box's job daemon. See cdk/narrativeBox.ts.
+    if (narrativeBoxEnabled(this)) {
+      new NarrativeBox(this, 'NarrativeBox', {
+        vpc,
+        database: db,
+        databaseName: 'polisdb',
+        delphiRole,
+        loginSecretName: (this.node.tryGetContext('narrativeLoginSecretName') as string | undefined)
+          ?? NARRATIVE_LOGIN_SECRET_DEFAULT,
+        imageDigest: this.node.tryGetContext('narrativeBoxImageDigest') as string | undefined,
       });
     }
 
