@@ -36,18 +36,17 @@ fn public() -> &'static str {
 }
 
 fn verify(keys: &Keys) {
-    assert_eq!(
-        keys.fingerprint(),
-        fixture()["fingerprint"].as_str().unwrap()
+    assert!(
+        Some(keys.fingerprint()) == fixture()["fingerprint"].as_str(),
+        "JWT_PUBLIC_KEY fingerprint"
     );
     let verifier = keys.verifier("https://pol.is/", "participants").unwrap();
     let token = format!("Bearer {}", fixture()["token"].as_str().unwrap());
-    assert_eq!(
+    assert!(
         verifier
             .verify(&token, "2jwt-test", 1800000000)
-            .unwrap()
-            .uid(),
-        Uid(3)
+            .is_some_and(|participant| participant.uid() == Uid(3)),
+        "JWT_PUBLIC_KEY verification"
     );
     let _future_signer = keys.private_key();
 }
@@ -231,5 +230,85 @@ fn bad_pairs_name_only_the_settings_and_never_fall_back_from_bad_values() {
             assert!(!message.contains(secret));
         }
         assert!(!message.contains('\n'));
+    }
+}
+
+#[test]
+fn public_key_sources_keep_their_read_order_and_verify_the_same_token() {
+    use polis_auth::keys::LEGACY_PUBLIC_KEY_FILE;
+    use std::cell::RefCell;
+    let files = Files::new();
+    let path = files.write("public.pem", public());
+    let inline = "JWT_PUBLIC_KEY";
+    let canonical = "JWT_PUBLIC_KEY_PATH";
+    let legacy = LEGACY_PUBLIC_KEY_FILE;
+    for (settings, expected) in [
+        (
+            vec![
+                (inline, public()),
+                (canonical, "unused"),
+                (legacy, "unused"),
+            ],
+            vec![inline],
+        ),
+        (
+            vec![(canonical, path.as_str()), (legacy, "unused")],
+            vec![inline, canonical, canonical],
+        ),
+        (
+            vec![(legacy, path.as_str())],
+            vec![inline, canonical, legacy, legacy],
+        ),
+        (vec![], vec![inline, canonical, legacy, canonical]),
+    ] {
+        let reads = RefCell::new(Vec::new());
+        let keys = Keys::from_environment(|name| {
+            reads.borrow_mut().push(name.to_owned());
+            if name == "JWT_PRIVATE_KEY" {
+                return Some(private().into());
+            }
+            settings
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).into())
+        });
+        let expected = ["JWT_PRIVATE_KEY", "JWT_PRIVATE_KEY"]
+            .into_iter()
+            .chain(expected);
+        assert!(
+            reads.borrow().iter().map(String::as_str).eq(expected),
+            "JWT_PUBLIC_KEY lookup order"
+        );
+        if settings.is_empty() {
+            assert!(keys.is_err(), "JWT_PUBLIC_KEY_PATH");
+        } else {
+            let Ok(keys) = keys else {
+                panic!("JWT_PUBLIC_KEY");
+            };
+            verify(&keys);
+        }
+    }
+}
+
+#[test]
+fn public_key_path_alias_keeps_both_error_renderings() {
+    let files = Files::new();
+    let missing = files.0.join("absent");
+    for name in [
+        "JWT_PUBLIC_KEY_PATH",
+        polis_auth::keys::LEGACY_PUBLIC_KEY_FILE,
+    ] {
+        let Err(error) = load(&[
+            ("JWT_PRIVATE_KEY", private()),
+            (name, missing.to_str().unwrap()),
+        ]) else {
+            panic!("{name}");
+        };
+        let message = "JWT_PUBLIC_KEY_PATH could not be read; set JWT_PUBLIC_KEY or JWT_PUBLIC_KEY_PATH to a readable key file";
+        assert!(format!("{error}") == message, "{name} Display");
+        assert!(
+            format!("{error:?}") == format!("LoadError({message:?})"),
+            "{name} Debug"
+        );
     }
 }

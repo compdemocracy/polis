@@ -19,6 +19,9 @@ inputs=(
   scripts/validate_service.sh
   scripts/topic-report-environment.py
   scripts/check-shadow-graph.py
+  scripts/vote-writer-probe.py
+  file-server/nginx/render-rust-api.sh
+  file-server/nginx/rust-api/.
   deploy/build-images.sh
   deploy/build-on-box.sh
   docker-compose.yml
@@ -40,7 +43,7 @@ tests=(
 # Fail before copying anything if the source checkout is incomplete. Missing
 # inputs must not turn these deployment controls into a green skipped suite.
 for rel in "${inputs[@]}" "${tests[@]/#/delphi/tests/}"; do
-  if [ ! -f "$rel" ]; then
+  if [ ! -f "$rel" ] && ! [[ "$rel" == */. && -d "$rel" ]]; then
     echo "Missing deploy-hook test input: $rel" >&2
     exit 1
   fi
@@ -58,6 +61,7 @@ if [ -n "${DEPLOY_HOOKS_COPY_ONLY:-}" ]; then
   exit 0
 fi
 python3 scripts/tests/test_topic_report_compose.py
+python3 scripts/tests/test_vote_writer_compose.py
 # The hook's jq programs are tested with the real jq; without it those tests
 # would skip and the suite would still read green.
 if ! "${compose[@]}" exec -T delphi sh -c 'command -v jq' > /dev/null; then

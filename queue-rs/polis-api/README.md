@@ -1957,6 +1957,65 @@ off, `1` is live (it serves `POST /api/v3/votes`), and `observe` is observe
 mode. Any other value stops the process at startup; before observe existed,
 every value but `1` meant off.
 
+`POLIS_API_POST_VOTES_CONVERSATIONS` names the conversations whose votes the
+live writer answers: conversation codes (ASCII letters and digits, as the
+request's `conversation_id` names them) separated by commas, for example
+`2demo1,7samplecode`. Unset or empty, the live writer answers no conversation.
+It takes individual codes only: no value answers every conversation, and a
+word that is not a supported code stops startup. The list limits which votes Rust writes, not which
+requests Rust answers: the route checks a
+session's revocation (the Treevite revocation snapshot) on every vote before
+writer admission, and again before it returns a 502, so once the route is on
+a revoked session is refused by Rust with its 401 for any conversation, listed
+or not, and that vote never reaches Node. An otherwise eligible vote for any
+other conversation (another code of a listed conversation included) is handed
+back, marked `X-Polis-Vote-Dispatch: not-started`, right after its body is
+read: before the writer verifies its token or membership and before it takes
+any connection. nginx then gives it to Node, as every hand-back. Its access
+line records the unlisted classification as `"handback":"conversation_unlisted"`
+without the code. A value
+that is not one of these (a space, an empty item, a repeated code, a code over
+100 characters) stops the process at startup with a message that names the
+setting and not its value. The list is read only by the main role with
+`POLIS_API_POST_VOTES=1`: with the writer off, or in observe mode, it is never
+read. The cost of an unlisted vote is one more hop inside the box: nginx to
+polis-api, which parses the body and answers 502, then nginx to Node. Any
+harness or fixture that starts the live writer and expects votes to be written
+(a fault harness, a load run, a local stack) must set the list too, to the
+fixture's code (or codes). An empty list permits no Rust vote writes.
+
+The main process checks each enabled vote writer pool before serving requests.
+Startup refuses an invalid writer setting, a pool that cannot connect, a writing
+pool on a standby or in a read-only transaction, or a login missing a required
+right. The check reads privileges on the writer's login and calls
+`now_as_millis()` in a read-only transaction. It takes no participant lock
+and spends no sequence value. One 20-second deadline covers runtime setup,
+key, password and CA file reads, all pool checkouts and cleanup before the
+check-only command exits.
+
+Run `polis-api --check-vote-writer` with the service's settings and mounts to
+check the writer without starting a listener. It prints one line on standard
+output and leaves standard error empty.
+
+| Output | Exit code | Meaning |
+| --- | --- | --- |
+| `vote writer check: off` | 0 | This role would start without a live vote writer. |
+| `vote writer check: ok` | 0 | All enabled writer pools passed. |
+| `vote writer check: refused: <name>` | 3 | The name identifies a setting, pool or missing right. A check that runs out of time names `deadline`. |
+
+With the live writer, `/health`'s `postVotes` also carries `switches`
+(`identityNoWrite`, `firstContact`, `wait`, each true or false),
+`conversations` (`{"mode":"none","count":0}` or `{"mode":"list","count":N}`;
+never a code), `startupCheck` (`passed`) and
+`handedBackUnlisted`, the final Rust 502 responses for unlisted conversations
+(also counted in `handedBack`). A response rewritten to 401 contributes to
+neither counter. These counts do not measure receipt by Node or identify
+listed votes by subtraction. Off or in observe mode, none of
+these keys is there. With `postVotes` selected, the deploy check
+(`scripts/validate_service.sh`) reads the same switches and the list's mode and
+count from the composed settings of the main polis-api and refuses a box whose
+`/health` says anything else, or whose startup check has not passed.
+
 `POLIS_API_ROLE` selects the process: `main` (the default) or `shadow`. The main
 role refuses `observe`. The shadow role is its own process, run as its own
 Compose service with its own CPU and memory limits, and listens only on

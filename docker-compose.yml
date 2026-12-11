@@ -1019,6 +1019,17 @@ services:
   # Off unless started with `--profile rust-api`; nginx-proxy sends it traffic
   # only when RUST_API_ROUTES names the route. It reads the server's env file
   # so MATH_ENV, DEV_MODE, NODE_ENV and the domain settings match Node's.
+  # The live vote writer (queue-rs/polis-api/README.md) is built here only when
+  # that env file sets POLIS_API_POST_VOTES=1; its other switches reach it the
+  # same way. This file gives the service none of the writer's own settings, so
+  # with the switch off it is configured exactly as before the writer existed.
+  # With the switch on, the web deploy's image override (scripts/after_install.sh,
+  # VOTE_WRITER_ENVIRONMENT) adds two, for this service alone: the writer's
+  # primary, POLIS_API_POST_VOTES_DATABASE_URL, interpolated from the box's own
+  # DATABASE_URL as polis-api-shadow's is below, and a 128 MiB bound on its
+  # priorities cache, POLIS_API_WRITER_PRIORITIES_CACHE_BYTES, which fits the
+  # memory limit below beside the PCA cache. A local stack that turns the
+  # writer on sets both in its .env.
   polis-api:
     profiles: [rust-api]
     image: polis/polis-api:local

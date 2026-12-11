@@ -89,6 +89,7 @@ mod post_comments;
 #[rustfmt::skip]
 #[path = "../../polis-contracts/src/post_comments.rs"]
 mod post_comments_contract;
+mod first_contact_claim;
 mod post_comments_decision;
 mod post_comments_text;
 mod post_treevite_waves;
@@ -825,18 +826,180 @@ struct Startup {
     refresh_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-// Keep startup construction in one place so tests observe the same pools as main.
-async fn startup() -> Result<Startup> {
-    // The participant signing keys are required whenever a route that verifies
-    // participant tokens is selected; otherwise their absence is reported on
-    // the health document rather than refusing to boot (a box that routes
-    // nothing to this service must still start it).
+/// The participant signing keys, as startup loads them. They are required
+/// whenever a route that verifies participant tokens is selected; otherwise
+/// their absence is reported on the health document rather than refusing to
+/// boot (a box that routes nothing to this service must still start it).
+fn participant_keys() -> Result<Option<polis_auth::keys::Keys>> {
     let participant_reads =
         std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1");
-    let participant_keys = if participant_reads {
+    Ok(if participant_reads {
         Some(polis_auth::keys::Keys::from_env()?)
     } else {
         polis_auth::keys::Keys::from_env_optional()?
+    })
+}
+
+/// The main role's live vote writer as startup builds it from the settings,
+/// before any pool connects: None when it is off. The writer's participant key
+/// falls back to `keys`. Startup and `--check-vote-writer` both build it here.
+fn configured_vote_writer(
+    keys: Option<&polis_auth::keys::Keys>,
+    diagnostics: config::Diagnostics,
+) -> Result<Option<post_votes::Writer>> {
+    match post_votes::configure_with(shadow::Role::Main, keys, diagnostics)? {
+        post_votes::Configured::Off => Ok(None),
+        post_votes::Configured::Live(writer) => Ok(Some(writer)),
+        post_votes::Configured::Observe(_) => {
+            anyhow::bail!("observe mode is built only by the shadow role")
+        }
+    }
+}
+
+/// The live vote writer this process starts with, checked: it proves, before
+/// anything is served, that each of its pools connects on its login, that a
+/// pool that writes is on a database it can write, and that the login holds
+/// what a vote needs, all within `deadline`, and refuses to start otherwise
+/// (`post_votes::write_check`). It writes nothing. Off, nothing is checked and
+/// nothing connects.
+async fn vote_writer(
+    keys: Option<&polis_auth::keys::Keys>,
+    deadline: tokio::time::Instant,
+    diagnostics: config::Diagnostics,
+) -> Result<Option<post_votes::Writer>> {
+    let Some(writer) = configured_vote_writer(keys, diagnostics)? else {
+        return Ok(None);
+    };
+    writer.check_can_write_until(deadline).await?;
+    Ok(Some(writer))
+}
+
+/// What `polis-api --check-vote-writer` found: its one line and exit status.
+#[derive(Debug, PartialEq, Eq)]
+enum VoteWriterCheck {
+    /// The main role would build no live vote writer.
+    Off,
+    /// It would, and its startup check passed.
+    Ok,
+    /// It would refuse to start: a pool's name, a setting's name, a right, or
+    /// `deadline`. Never a value.
+    Refused(String),
+}
+
+impl VoteWriterCheck {
+    fn line(&self) -> String {
+        match self {
+            Self::Off => "vote writer check: off".to_owned(),
+            Self::Ok => "vote writer check: ok".to_owned(),
+            Self::Refused(name) => format!("vote writer check: refused: {name}"),
+        }
+    }
+
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Off | Self::Ok => 0,
+            Self::Refused(_) => 3,
+        }
+    }
+}
+
+struct CheckedWriter {
+    keys: Option<polis_auth::keys::Keys>,
+    writer: Option<post_votes::Writer>,
+}
+
+fn live_writer_selected() -> bool {
+    std::env::var("POLIS_API_POST_VOTES").as_deref() == Ok("1")
+}
+
+// Load exactly the keys the service needs for a live writer. An off writer
+// still validates its switches, but needs no key mount or database.
+async fn check_writer(deadline: std::time::Instant) -> Result<CheckedWriter> {
+    let keys = if live_writer_selected() {
+        participant_keys()?
+    } else {
+        None
+    };
+    let writer = vote_writer(keys.as_ref(), deadline.into(), config::Diagnostics::Writer).await?;
+    Ok(CheckedWriter { keys, writer })
+}
+
+fn writer_config_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<post_votes::write_check::Refused>() {
+        return error;
+    }
+    anyhow::anyhow!(
+        "{}: {}",
+        post_votes::write_check::REFUSED_PREFIX,
+        post_votes::write_check::refusal_name(&error)
+    )
+}
+
+fn deadline_error() -> anyhow::Error {
+    post_votes::write_check::Refused(vec![post_votes::write_check::Refusal::Deadline]).into()
+}
+
+// The waiting thread owns neither a Tokio runtime nor a database client.
+// It can return even if opening a file or closing a client never completes.
+fn within_writer_deadline<T: Send + 'static>(
+    until: std::time::Instant,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let result = work();
+        if std::time::Instant::now() < until {
+            let _ = send.send(result);
+        }
+    })?;
+    recv.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+        .map_err(|_| deadline_error())?
+}
+
+fn writer_runtime(mut builder: tokio::runtime::Builder) -> Result<tokio::runtime::Runtime> {
+    if let Some(value) = std::env::var_os("TOKIO_WORKER_THREADS") {
+        let count = value
+            .to_str()
+            .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
+            .context(config::Setting("TOKIO_WORKER_THREADS"))?;
+        builder.worker_threads(count.get());
+    }
+    Ok(builder.enable_all().build()?)
+}
+
+fn check_vote_writer_main(deadline: std::time::Instant) -> i32 {
+    // The process only reports the public verdict, including when a
+    // dependency panics in a worker before returning its error.
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = within_writer_deadline(deadline, move || {
+        // The check visits one pool at a time. A valid service worker count
+        // needs no corresponding allocation in this short-lived process.
+        let runtime = writer_runtime(tokio::runtime::Builder::new_current_thread())?;
+        let verdict = match shadow::role().context(config::Setting("POLIS_API_ROLE"))? {
+            shadow::Role::Shadow => Ok(VoteWriterCheck::Off),
+            shadow::Role::Main => runtime.block_on(check_writer(deadline)).map(|checked| {
+                if checked.writer.is_some() {
+                    VoteWriterCheck::Ok
+                } else {
+                    VoteWriterCheck::Off
+                }
+            }),
+        };
+        runtime.shutdown_background();
+        verdict
+    });
+    let verdict = result.unwrap_or_else(|error| {
+        VoteWriterCheck::Refused(post_votes::write_check::refusal_name(&error))
+    });
+    println!("{}", verdict.line());
+    verdict.exit_code()
+}
+
+// Keep startup construction in one place so tests observe the same pools as main.
+async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
+    let (participant_keys, checked_writer) = match checked {
+        Some(checked) => (checked.keys, Some(checked.writer)),
+        None => (participant_keys()?, None),
     };
     if participant_keys.is_none() {
         eprintln!(
@@ -866,15 +1029,18 @@ async fn startup() -> Result<Startup> {
             state.conversation_pages[i] = conversation_pages::Client::from_env_for(switch).await?;
         }
     }
-    // The writer's participant key falls back to the keys loaded above.
-    state.post_votes =
-        match post_votes::configure(shadow::Role::Main, state.participant_keys.as_ref())? {
-            post_votes::Configured::Off => None,
-            post_votes::Configured::Live(writer) => Some(writer),
-            post_votes::Configured::Observe(_) => {
-                anyhow::bail!("observe mode is built only by the shadow role")
-            }
-        };
+    // The live vote writer, checked before anything is served (`vote_writer`);
+    // its participant key falls back to the keys loaded above.
+    state.post_votes = if let Some(writer) = checked_writer {
+        writer
+    } else {
+        vote_writer(
+            state.participant_keys.as_ref(),
+            tokio::time::Instant::now() + post_votes::write_check::DEADLINE,
+            config::Diagnostics::Service,
+        )
+        .await?
+    };
     // The comment handler: off unless its own switch is set. Observe is the
     // shadow role's, and is refused here.
     state.post_comments =
@@ -2110,22 +2276,37 @@ fn blocs_reader() -> Result<(String, polis_queue_adapter::jobs::transport::Conne
 }
 
 fn main() -> Result<()> {
+    let deadline = std::time::Instant::now() + post_votes::write_check::DEADLINE;
     match std::env::args().nth(1).as_deref() {
         Some("check-topic-report-reader") => return topic_report_reader().map(|_| ()),
         Some("check-blocs-reader") => return blocs_reader().map(|_| ()),
+        Some("--check-vote-writer") => std::process::exit(check_vote_writer_main(deadline)),
         _ => {}
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(run());
+    let (runtime, checked) =
+        if matches!(shadow::role(), Ok(shadow::Role::Main)) && live_writer_selected() {
+            within_writer_deadline(deadline, move || {
+                let runtime = writer_runtime(tokio::runtime::Builder::new_multi_thread())?;
+                let checked = runtime.block_on(check_writer(deadline))?;
+                Ok((runtime, Some(checked)))
+            })
+            .map_err(writer_config_error)?
+        } else {
+            (
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?,
+                None,
+            )
+        };
+    let result = runtime.block_on(run(checked));
     // Tasks still running are dropped; blocking work still running (a write
     // the drain left) is not waited for past this bound (see `shutdown`).
     runtime.shutdown_timeout(shutdown::RUNTIME_BOUND);
     result
 }
 
-async fn run() -> Result<()> {
+async fn run(checked: Option<CheckedWriter>) -> Result<()> {
     // The shadow role is its own process with its own listener; it shares
     // nothing below with the main role.
     if shadow::role()? == shadow::Role::Shadow {
@@ -2137,7 +2318,7 @@ async fn run() -> Result<()> {
         app,
         owner,
         refresh_task,
-    } = startup().await?;
+    } = startup(checked).await?;
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
@@ -2346,3 +2527,6 @@ mod startup_wiring_tests;
 
 #[cfg(all(test, feature = "db-tests"))]
 mod older_database_shape_tests;
+
+#[cfg(test)]
+mod writer_reply_bounds_tests;

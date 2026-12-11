@@ -579,7 +579,7 @@ async fn refuse_head(
         let mut response = crate::route::bad_gateway();
         if method == Some("POST") && path == Some(crate::post_votes::PATH) {
             crate::post_votes::mark_handback(&mut response);
-            crate::post_votes::observe(&response);
+            crate::post_votes::observe(&response, None);
         }
         if method == Some("POST") && path == Some(crate::post_comments::PATH) {
             crate::post_comments::mark_handback(&mut response);
@@ -682,7 +682,7 @@ where
                 && head.target.split('?').next() == Some(crate::post_votes::PATH)
             {
                 crate::post_votes::mark_handback(&mut response);
-                crate::post_votes::observe(&response);
+                crate::post_votes::observe(&response, None);
             }
             if head.method == "POST"
                 && head.target.split('?').next() == Some(crate::post_comments::PATH)

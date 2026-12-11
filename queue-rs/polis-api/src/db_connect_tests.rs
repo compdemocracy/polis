@@ -12,6 +12,18 @@ tokio::task_local! {
 pub(super) fn record(line: &str) {
     let _ = LINES.try_with(|lines| lines.borrow_mut().push(line.into()));
 }
+/// Runs `work` and returns it with the access lines it printed, for the tests
+/// of other modules.
+pub(crate) async fn access_lines<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, Vec<String>) {
+    LINES
+        .scope(RefCell::new(Vec::new()), async {
+            let value = work.await;
+            (value, LINES.with(|lines| lines.borrow().clone()))
+        })
+        .await
+}
 fn app(pool: Arc<Pool>) -> Arc<App> {
     let cfg = Config {
         listen: String::new(),
@@ -315,4 +327,64 @@ async fn db_connect_pca_miss_hit_and_warm_and_expired_revalidation() {
     assert_eq!(expired["db_connect"]["failed"], 0);
     assert_eq!(expired["db_connect"]["in_flight"], 0);
     assert!(expired["db_connect"]["ms"].as_f64().unwrap() > 0.0);
+}
+
+#[cfg(feature = "db-tests")]
+#[tokio::test]
+async fn next_comment_priority_handbacks_are_early_scoped_and_countable() {
+    for kind in ["json", "jsonb"] {
+        let f = Fixture::new(&format!("next_{kind}")).await;
+        let setup = |sql: String| {
+            let cfg = f.config.clone();
+            tokio::task::spawn_blocking(move || {
+                cfg.connect(postgres::NoTls)
+                    .unwrap()
+                    .batch_execute(&sql)
+                    .unwrap()
+            })
+        };
+        setup(format!("CREATE TABLE conversations(zid integer,strict_moderation boolean);
+            INSERT INTO conversations VALUES (1,false),(2,false);
+            ALTER TABLE math_main ALTER COLUMN data TYPE {kind} USING data::{kind};
+            ALTER TABLE math_main ALTER COLUMN data SET STORAGE EXTERNAL;
+            UPDATE math_main SET data=json_build_object('padding', repeat('x', 7*1024*1024))::{kind} WHERE zid=1;
+            UPDATE math_main SET data='[]' WHERE zid=2;")).await.unwrap();
+        let db = pool(f.config.clone(), Duration::from_secs(60));
+        assert!(db.ping().await);
+        let state = app(db);
+        // The candidate schema is deliberately incomplete. A refusal must
+        // happen before that scan, even if another conversation is refused.
+        for (cid, reason) in [
+            ("a", "priority_oversize"),
+            ("b", "priority_read"),
+            ("a", "priority_deferred"),
+            ("b", "priority_deferred"),
+        ] {
+            let (out, line) = logged(
+                state.clone(),
+                &format!("/api/v3/nextComment?conversation_id={cid}"),
+            )
+            .await;
+            assert_eq!(out.status, 502);
+            assert_eq!(line["handback"], reason);
+            assert!(line.get("zid").is_none());
+        }
+        setup(
+            "UPDATE math_main SET data='{}', math_tick=1 WHERE zid=1;
+            ALTER TABLE comments ADD active boolean, ADD velocity real, ADD created bigint;
+            CREATE TABLE votes_latest_unique(zid integer,pid integer,tid integer,vote integer);
+            CREATE FUNCTION get_visible_comments(integer) RETURNS TABLE(tid integer)
+            LANGUAGE SQL AS 'SELECT tid FROM comments WHERE false'"
+                .into(),
+        )
+        .await
+        .unwrap();
+        let (out, line) = logged(state.clone(), NEXT).await;
+        assert_eq!(out.status, 200);
+        assert!(line.get("handback").is_none());
+        let (out, line) = logged(state, "/api/v3/nextComment?unknown=opaque").await;
+        assert_eq!(out.status, 502);
+        assert_eq!(line["handback"], "query_key");
+        assert!(!line.to_string().contains("opaque"));
+    }
 }

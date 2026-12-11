@@ -213,6 +213,15 @@ impl Drop for Pool {
 }
 
 impl Pool {
+    /// Keep all connections occupied until a test releases the permit.
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn hold_all_slots(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(self
+            .permits
+            .clone()
+            .try_acquire_many_owned(self.limits.size as u32)?)
+    }
+
     pub(crate) fn refresh_timeout(&self) -> Duration {
         self.limits
             .acquire_timeout
@@ -265,7 +274,10 @@ impl Pool {
     }
 
     fn connect(&self) -> Result<Client> {
-        let deadline = Instant::now() + self.bounds.setup;
+        self.connect_until(Instant::now() + self.bounds.setup)
+    }
+
+    fn connect_until(&self, deadline: Instant) -> Result<Client> {
         let mut client = self.connector.connect_bounded(deadline, self.bounds.io)?;
         // Read pools retain their session guard. The writer has independent
         // slots and bounds lock waits as well as statement execution.
@@ -283,6 +295,294 @@ impl Pool {
         Ok(client)
     }
 
+    async fn acquire_writer_permit(
+        self: &Arc<Self>,
+        alarm: Option<(Duration, Box<dyn FnOnce() + Send>)>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let acquire = self.permits.clone().acquire_owned();
+        #[cfg(all(test, feature = "db-tests"))]
+        let acquire = {
+            use std::{future::Future, sync::atomic::Ordering::SeqCst, task::Poll};
+            let mut acquire = Box::pin(acquire);
+            let mut observed_pending = false;
+            std::future::poll_fn(move |cx| {
+                let result = acquire.as_mut().poll(cx);
+                if matches!(result, Poll::Pending) && !observed_pending {
+                    observed_pending = true;
+                    self.evidence.pending.fetch_add(1, SeqCst);
+                }
+                result
+            })
+        };
+        let permit = if let Some((alarm_after, alarm)) = alarm {
+            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + self.bounds.dispatched_acquire;
+            tokio::pin!(acquire);
+            tokio::time::timeout_at(deadline, async {
+                match tokio::time::timeout(alarm_after, &mut acquire).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        alarm();
+                        acquire.await
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                anyhow::Error::new(DispatchedAcquireTimeout {
+                    waited: started.elapsed(),
+                })
+                .context(Unavailable("dispatched pool acquire timeout".into()))
+            })?
+        } else {
+            tokio::time::timeout(self.limits.acquire_timeout, acquire)
+                .await
+                .map_err(|_| {
+                    #[cfg(all(test, feature = "db-tests"))]
+                    self.evidence
+                        .acquire_timeouts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    unavailable(ACQUIRE_TIMEOUT)
+                })?
+        }
+        .map_err(unavailable)?;
+        #[cfg(all(test, feature = "db-tests"))]
+        self.evidence
+            .acquired
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(permit)
+    }
+
+    fn pop_writer_cached(&self, setup_deadline: Instant) -> Result<Option<(Client, Instant)>> {
+        let cached = self
+            .idle
+            .lock()
+            .map_err(|_| unavailable("pool lock"))?
+            .pop();
+        Ok(match cached {
+            Some((mut client, born, returned))
+                if born.elapsed() < self.limits.max_lifetime && !client.is_closed() =>
+            {
+                if returned.elapsed() > IDLE_CHECK_AFTER {
+                    client.set_deadline(Some(setup_deadline));
+                    let alive = client.check_connection().is_ok();
+                    client.set_deadline(None);
+                    if alive {
+                        Some((client, born))
+                    } else {
+                        drop(client);
+                        None
+                    }
+                } else {
+                    Some((client, born))
+                }
+            }
+            Some((client, _, _)) => {
+                drop(client);
+                None
+            }
+            None => None,
+        })
+    }
+
+    fn connect_observed(
+        &self,
+        setup_deadline: Instant,
+        observation: &Option<Arc<crate::db_connect::Observation>>,
+    ) -> Result<(Client, Instant)> {
+        let mut scope = observation.as_ref().map(|o| o.begin());
+        let client = self.connect_until(setup_deadline).map_err(unavailable)?;
+        if let Some(scope) = scope.as_mut() {
+            scope.succeeded();
+        }
+        drop(scope);
+        Ok((client, Instant::now()))
+    }
+
+    /// Run a transactional writer operation on a writer pool, recovering at most
+    /// once from a stale cached idle socket strictly before any write statement
+    /// is sent, and ending any failed `COMMIT` so a dead backend is discarded.
+    ///
+    /// Phase 1 (`BEGIN ISOLATION LEVEL READ COMMITTED` + `set_local`) runs
+    /// before `write` is invoked and modifies no table data. If Phase 1 fails on
+    /// a cached idle connection, that connection is discarded and one fresh
+    /// connection is opened within the pool's single `setup` bound.
+    ///
+    /// Phase 2 (`write`) is `FnOnce` and consumed only after Phase 1 succeeds:
+    /// it can execute at most once and is never retried regardless of failure.
+    ///
+    /// Confined to writer pools (`self.writable`); read routes stay on `with`.
+    pub(crate) async fn with_writer_transaction<T, W>(
+        self: &Arc<Self>,
+        alarm: Option<(Duration, Box<dyn FnOnce() + Send>)>,
+        set_local: &'static str,
+        write: W,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>> + Send + 'static,
+    {
+        debug_assert!(self.writable);
+        let permit = self.acquire_writer_permit(alarm).await?;
+        let pool = self.clone();
+        let observation = crate::db_connect::OBSERVATION.try_with(Arc::clone).ok();
+        tokio::task::spawn_blocking(move || -> Result<T> {
+            let _permit = permit;
+            let setup_deadline = Instant::now() + pool.bounds.setup;
+            #[cfg(all(test, feature = "db-tests"))]
+            struct Completion<'a>(&'a PoolEvidence, bool);
+            #[cfg(all(test, feature = "db-tests"))]
+            impl Drop for Completion<'_> {
+                fn drop(&mut self) {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    if !self.1 {
+                        self.0.errors.fetch_add(1, SeqCst);
+                    }
+                    self.0.completed.fetch_add(1, SeqCst);
+                }
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            let mut completion = Completion(&pool.evidence, false);
+            let mut write = Some(write);
+            let cached = pool.pop_writer_cached(setup_deadline)?;
+            let (client, born, out) = match cached {
+                Some((mut client, born)) => {
+                    match run_writer_tx(&mut client, set_local, true, &mut write) {
+                        WriterAttempt::Done(res) => (client, born, res.map_err(unavailable)),
+                        WriterAttempt::RetryCached(first_err) => {
+                            // Dead cached idle socket failed at BEGIN / SET LOCAL before
+                            // any write statement ran. Discard it and open at most one
+                            // fresh connection within the remaining setup bound.
+                            drop(client);
+                            if Instant::now() >= setup_deadline {
+                                return Err(unavailable(first_err));
+                            }
+                            let (mut fresh, fresh_born) =
+                                pool.connect_observed(setup_deadline, &observation)?;
+                            let res = match run_writer_tx(&mut fresh, set_local, false, &mut write)
+                            {
+                                WriterAttempt::Done(res) => res,
+                                WriterAttempt::RetryCached(e) => Err(e),
+                            };
+                            (fresh, fresh_born, res.map_err(unavailable))
+                        }
+                    }
+                }
+                None => {
+                    let (mut fresh, fresh_born) =
+                        pool.connect_observed(setup_deadline, &observation)?;
+                    let res = match run_writer_tx(&mut fresh, set_local, false, &mut write) {
+                        WriterAttempt::Done(res) => res,
+                        WriterAttempt::RetryCached(e) => Err(e),
+                    };
+                    (fresh, fresh_born, res.map_err(unavailable))
+                }
+            };
+            if !client.is_closed() && born.elapsed() < pool.limits.max_lifetime {
+                let mut idle = pool.idle.lock().map_err(|_| unavailable("pool lock"))?;
+                if idle.len() < pool.limits.size {
+                    idle.push((client, born, Instant::now()));
+                }
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            {
+                completion.1 = out.is_ok();
+            }
+            out
+        })
+        .await
+        .map_err(unavailable)?
+    }
+
+    /// Run a two-phase writer operation whose Phase 1 (`prepare`) is a pure
+    /// read/pre-write step (e.g. reading `zinvites`) and whose Phase 2 (`write`)
+    /// is `FnOnce` and runs at most once after Phase 1 proves the connection
+    /// live. If Phase 1 fails on a cached idle connection, that dead client is
+    /// discarded and one fresh connection is opened within the pool's single
+    /// `setup` bound.
+    ///
+    /// Confined to writer pools (`self.writable`); read routes stay on `with`.
+    pub(crate) async fn with_writer_prepared<S, T, P, W>(
+        self: &Arc<Self>,
+        alarm: Option<(Duration, Box<dyn FnOnce() + Send>)>,
+        prepare: P,
+        write: W,
+    ) -> Result<T>
+    where
+        S: Send + 'static,
+        T: Send + 'static,
+        P: Fn(&mut Client) -> Result<S> + Send + 'static,
+        W: FnOnce(&mut Client, S) -> Result<T> + Send + 'static,
+    {
+        debug_assert!(self.writable);
+        let permit = self.acquire_writer_permit(alarm).await?;
+        let pool = self.clone();
+        let observation = crate::db_connect::OBSERVATION.try_with(Arc::clone).ok();
+        tokio::task::spawn_blocking(move || -> Result<T> {
+            let _permit = permit;
+            let setup_deadline = Instant::now() + pool.bounds.setup;
+            #[cfg(all(test, feature = "db-tests"))]
+            struct Completion<'a>(&'a PoolEvidence, bool);
+            #[cfg(all(test, feature = "db-tests"))]
+            impl Drop for Completion<'_> {
+                fn drop(&mut self) {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    if !self.1 {
+                        self.0.errors.fetch_add(1, SeqCst);
+                    }
+                    self.0.completed.fetch_add(1, SeqCst);
+                }
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            let mut completion = Completion(&pool.evidence, false);
+            let cached = pool.pop_writer_cached(setup_deadline)?;
+            let (mut client, born, prepared) = match cached {
+                Some((mut client, born)) => {
+                    client.set_deadline(Some(setup_deadline));
+                    let prep = prepare(&mut client);
+                    client.set_deadline(None);
+                    match prep {
+                        Ok(state) => (client, born, state),
+                        Err(first_err) => {
+                            drop(client);
+                            if Instant::now() >= setup_deadline {
+                                return Err(unavailable(first_err));
+                            }
+                            let (mut fresh, fresh_born) =
+                                pool.connect_observed(setup_deadline, &observation)?;
+                            fresh.set_deadline(Some(setup_deadline));
+                            let prep = prepare(&mut fresh).map_err(unavailable)?;
+                            fresh.set_deadline(None);
+                            (fresh, fresh_born, prep)
+                        }
+                    }
+                }
+                None => {
+                    let (mut fresh, fresh_born) =
+                        pool.connect_observed(setup_deadline, &observation)?;
+                    fresh.set_deadline(Some(setup_deadline));
+                    let prep = prepare(&mut fresh).map_err(unavailable)?;
+                    fresh.set_deadline(None);
+                    (fresh, fresh_born, prep)
+                }
+            };
+            let out = write(&mut client, prepared).map_err(unavailable);
+            if !client.is_closed() && born.elapsed() < pool.limits.max_lifetime {
+                let mut idle = pool.idle.lock().map_err(|_| unavailable("pool lock"))?;
+                if idle.len() < pool.limits.size {
+                    idle.push((client, born, Instant::now()));
+                }
+            }
+            #[cfg(all(test, feature = "db-tests"))]
+            {
+                completion.1 = out.is_ok();
+            }
+            out
+        })
+        .await
+        .map_err(unavailable)?
+    }
+
     /// Runs `f` on a pooled connection on the blocking thread pool. Any
     /// failure is [`Unavailable`]. A client whose connection broke, or that
     /// has outlived `max_lifetime`, is discarded; the next call opens a fresh one.
@@ -296,7 +596,7 @@ impl Pool {
         T: Send + 'static,
         F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
     {
-        self.with_acquire_policy(None, f).await
+        self.with_acquire_policy(None, None, f).await
     }
 
     /// Wait for an already dispatched write within its pool's acquisition
@@ -313,13 +613,28 @@ impl Pool {
         T: Send + 'static,
         F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
     {
-        self.with_acquire_policy(Some((alarm_after, Box::new(alarm))), f)
+        self.with_acquire_policy(Some((alarm_after, Box::new(alarm))), None, f)
             .await
+    }
+
+    /// Do not open a startup-check connection after its blocking-queue wait
+    /// has consumed the whole process deadline.
+    pub(crate) async fn with_startup_deadline<T, F>(
+        self: &Arc<Self>,
+        deadline: Instant,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Client) -> Result<T> + Send + 'static,
+    {
+        self.with_acquire_policy(None, Some(deadline), f).await
     }
 
     async fn with_acquire_policy<T, F>(
         self: &Arc<Self>,
         alarm: Option<(Duration, Box<dyn FnOnce() + Send>)>,
+        startup_deadline: Option<Instant>,
         f: F,
     ) -> Result<T>
     where
@@ -393,6 +708,9 @@ impl Pool {
         let observation = crate::db_connect::OBSERVATION.try_with(Arc::clone).ok();
         tokio::task::spawn_blocking(move || -> Result<T> {
             let _permit = permit;
+            if startup_deadline.is_some_and(|until| Instant::now() >= until) {
+                return Err(unavailable("startup deadline"));
+            }
             #[cfg(all(test, feature = "db-tests"))]
             struct Completion<'a>(&'a PoolEvidence, bool);
             #[cfg(all(test, feature = "db-tests"))]
@@ -492,6 +810,86 @@ impl Pool {
             .await
             .unwrap_or(false)
     }
+}
+
+/// Outcome returned by the single write-phase closure of
+/// [`Pool::with_writer_transaction`].
+pub(crate) enum WriterTx<T> {
+    /// Commit the transaction; on a failed `COMMIT`, [`end_failed_commit`] runs
+    /// so a dead backend is evicted from the pool and an aborted transaction is
+    /// ended.
+    Commit(T),
+    /// Roll back the transaction (without committing) and return `T` as `Ok(T)`.
+    Abort(T),
+}
+
+enum WriterAttempt<T> {
+    Done(Result<T>),
+    RetryCached(anyhow::Error),
+}
+
+fn run_writer_tx<T, W>(
+    client: &mut Client,
+    set_local: &str,
+    cached: bool,
+    write: &mut Option<W>,
+) -> WriterAttempt<T>
+where
+    W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>>,
+{
+    let mut tx = match client
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
+    {
+        Ok(tx) => tx,
+        Err(error) if cached => return WriterAttempt::RetryCached(error.into()),
+        Err(error) => return WriterAttempt::Done(Err(error.into())),
+    };
+    if let Err(error) = tx.batch_execute(set_local) {
+        drop(tx);
+        return if cached {
+            WriterAttempt::RetryCached(error.into())
+        } else {
+            WriterAttempt::Done(Err(error.into()))
+        };
+    }
+    let Some(write) = write.take() else {
+        return WriterAttempt::Done(Err(anyhow::anyhow!("writer closure already consumed")));
+    };
+    match write(&mut tx) {
+        Ok(WriterTx::Commit(value)) => match tx.commit() {
+            Ok(()) => WriterAttempt::Done(Ok(value)),
+            Err(error) => {
+                end_failed_commit(client);
+                WriterAttempt::Done(Err(anyhow::anyhow!(
+                    "commit acknowledgement unavailable: {error}"
+                )))
+            }
+        },
+        Ok(WriterTx::Abort(value)) => {
+            drop(tx);
+            WriterAttempt::Done(Ok(value))
+        }
+        Err(error) => {
+            drop(tx);
+            WriterAttempt::Done(Err(error))
+        }
+    }
+}
+
+/// After a `COMMIT` that failed. The driver counts a transaction as finished
+/// from the moment it sends `COMMIT`, so `Transaction::drop` sends no
+/// `ROLLBACK`. If PostgreSQL ended the session with a `FATAL` error (for
+/// example `idle_in_transaction_session_timeout`, `25P03`) and closed the
+/// socket, `client.is_closed()` can still be `false` until the next I/O reads
+/// EOF; the pool would otherwise hand the dead socket to the next caller. If
+/// PostgreSQL instead refused `COMMIT` with a non-fatal `ERROR`, the session
+/// remains in an aborted transaction and the next caller's `BEGIN` would fail.
+/// Sending `ROLLBACK` handles both without changing what the failed `COMMIT`
+/// stored.
+pub(crate) fn end_failed_commit(c: &mut Client) {
+    let _ = c.batch_execute("ROLLBACK");
 }
 
 #[cfg(test)]

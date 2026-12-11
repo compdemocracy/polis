@@ -79,6 +79,11 @@ def logical_lines(script):
                 and not line.lstrip().startswith('#')):
             pending += line[:-1]
             continue
+        # Keep a single-quoted assignment together. Lines of an embedded
+        # program can start with words such as "else" that belong to its data.
+        if quote == "'" and re.match(r"^\s*[a-zA-Z_][a-zA-Z_0-9]*='", pending or line):
+            pending += line + '\n'
+            continue
         yield start, pending + line
         pending, start = '', None
     require(start is None, f'incomplete shell continuation at line {start}: {pending}')
@@ -285,6 +290,11 @@ def web_services(script, compose):
         if compose_at is None:
             continue
         command = words[compose_at + 1:]
+        # Capturing the final Compose model starts no service.
+        if (compose_at == 2 and re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*=\$', words[0])
+                and words[1:3] == ['(', 'report_compose']
+                and command == ['--profile', 'rust-api', 'config', '--format', 'json', ')']):
+            continue
         # A disposable connector preflight starts no serving process. Only the
         # two known commands, including the hook's quiet conditional, qualify.
         if (command[:5] == ['run', '--rm', '--no-deps', '-T', 'polis-api']

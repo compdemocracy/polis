@@ -179,6 +179,8 @@ impl Observer {
             identity: false,
             identity_reads: None,
             first_contact: false,
+            conversations: None,
+            deadline: super::ADMISSION_DEADLINE,
         }
     }
 
@@ -399,6 +401,7 @@ pub(super) async fn handle(app: &App, observer: &Observer, req: &Request, res: R
         fields,
         res: _,
         admission,
+        started: _,
         first_contact: _,
     } = prepared;
     let tid = fields.tid as i32;

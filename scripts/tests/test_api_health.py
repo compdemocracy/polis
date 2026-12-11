@@ -319,13 +319,29 @@ class DeployHealthCheck(unittest.TestCase):
                        'writerAcquireAlarmHits', 'inFlight', 'notificationsInFlight',
                        'notificationDropped')
 
-    def writer_health(self, enabled):
-        return dict(enabled=enabled, **{key: 0 for key in self.WRITER_COUNTERS})
+    # What the box's settings ask of the vote writer, as validate_service.sh
+    # reads them from Compose and passes them, with postVotes selected, as the
+    # health check's fourth argument; and what the live writer reports of them.
+    ASKED = dict(identityNoWrite=False, firstContact=False, wait=False,
+                 conversations=dict(mode='list', count=2))
+
+    def writer_health(self, enabled, asked=None):
+        health = dict(enabled=enabled, **{key: 0 for key in self.WRITER_COUNTERS})
+        if enabled:
+            asked = asked or self.ASKED
+            health.update(
+                switches={key: asked[key] for key in ('identityNoWrite', 'firstContact', 'wait')},
+                conversations=dict(asked['conversations']), startupCheck='passed',
+                handedBackUnlisted=0)
+        return health
 
     def check_vote_health(self, selected, switches, accepted, writer='switch', mutation=None,
-                          comments='switch'):
+                          comments='switch', asked='settings'):
         # writer='switch': the process reports its writer enabled exactly when
         # the writer's switch is on, as polis-api does; None omits the section.
+        # asked='settings': the fourth argument the shell passes, only when
+        # postVotes is selected (ASKED); None passes none; any other value is
+        # passed as it is.
         source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
         script = source.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]
         pool = dict(readOnly=True, reachable=True, limit=8, acquireTimeoutMs=2000,
@@ -366,9 +382,82 @@ class DeployHealthCheck(unittest.TestCase):
         '''
         node = shutil.which('node')
         self.assertIsNotNone(node, 'Node is required for the deploy health predicate')
-        result = subprocess.run([node, '-e', fake + script, selected, 'a'*40, '2.0.0'],
+        if asked == 'settings':
+            # The shell splits the list as nginx's renderer does.
+            asked = (json.dumps(self.ASKED)
+                     if 'postVotes' in selected.replace(',', ' ').split() else None)
+        extra = [] if asked is None else [asked]
+        result = subprocess.run([node, '-e', fake + script, selected, 'a'*40, '2.0.0', *extra],
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+
+    def test_health_uses_the_shell_route_separators(self):
+        self.check_vote_health("postVotes\r", [], True, asked=None)
+        self.check_vote_health("pca2,\tpostVotes\n", ["POLIS_API_POST_VOTES"], True)
+
+    def test_vote_writer_must_report_what_the_settings_ask(self):
+        # Selected, the writer must say it runs exactly the switches and the
+        # conversation list the box's settings give it, and that its startup
+        # check passed. Every combination that agrees is accepted.
+        from itertools import product
+        post = ['POLIS_API_POST_VOTES']
+        lists = (dict(mode='none', count=0), dict(mode='list', count=1),
+                 dict(mode='list', count=3))
+        for identity, first, wait in product((False, True), repeat=3):
+            for conversations in lists:
+                asked = dict(identityNoWrite=identity, firstContact=first, wait=wait,
+                             conversations=conversations)
+                with self.subTest(asked=asked):
+                    self.check_vote_health('postVotes', post, True,
+                                           writer=self.writer_health(True, asked),
+                                           asked=json.dumps(asked))
+        # Each way the writer can disagree with the settings, or fail to say,
+        # is refused.
+        refused = {}
+        for key in ('identityNoWrite', 'firstContact', 'wait'):
+            refused[f'{key} differs'] = lambda h, key=key: h['switches'].update({key: True})
+            refused[f'{key} as text'] = lambda h, key=key: h['switches'].update({key: 'false'})
+            refused[f'{key} missing'] = lambda h, key=key: h['switches'].pop(key)
+        refused.update({
+            'switches missing': lambda h: h.pop('switches'),
+            'mode differs': lambda h: h['conversations'].update(mode='every'),
+            'none for a list': lambda h: h['conversations'].update(mode='none', count=0),
+            'count differs': lambda h: h['conversations'].update(count=3),
+            'count as text': lambda h: h['conversations'].update(count='2'),
+            'count missing': lambda h: h['conversations'].pop('count'),
+            'conversations missing': lambda h: h.pop('conversations'),
+            'check not run': lambda h: h.update(startupCheck='not run'),
+            'check missing': lambda h: h.pop('startupCheck'),
+            'check true': lambda h: h.update(startupCheck=True),
+        })
+        for name, change in refused.items():
+            writer = self.writer_health(True)
+            change(writer)
+            with self.subTest(change=name):
+                self.check_vote_health('postVotes', post, False, writer=writer)
+        # The settings argument itself: absent, not JSON, or not a settings
+        # object, the check cannot compare, and refuses.
+        # No list asks for every conversation: a writer and settings that both
+        # say so are refused, as is a list asked with no count.
+        every = dict(self.ASKED, conversations=dict(mode='every'))
+        with self.subTest(asked='every'):
+            self.check_vote_health('postVotes', post, False,
+                                   writer=self.writer_health(True, every),
+                                   asked=json.dumps(every))
+        for asked in (None, '', 'not json', '{}', '[]', 'null',
+                      json.dumps(dict(self.ASKED, wait='false')),
+                      json.dumps(dict(self.ASKED, conversations=dict(mode='list'))),
+                      json.dumps(dict(self.ASKED, conversations=dict(mode='list', count='2')))):
+            with self.subTest(asked=asked):
+                self.check_vote_health('postVotes', post, False, asked=asked)
+        # Not selected: the argument is never passed and never read, and the
+        # writer must still not report itself enabled, as before.
+        for selected in ('', 'pca2', 'pca2,comments', 'postVotesX'):
+            switches = ['POLIS_API_COMMENT_READS'] if 'comments' in selected else []
+            with self.subTest(selected=selected):
+                self.check_vote_health(selected, switches, True, writer=None)
+                self.check_vote_health(selected, switches, True,
+                                       writer=self.writer_health(False))
 
     def test_vote_writer_selection_switch_matrix(self):
         from itertools import product
