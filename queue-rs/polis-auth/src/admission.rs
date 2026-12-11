@@ -286,8 +286,8 @@ where
                     return Err(ThenError::Callback(error));
                 }
                 // Nothing but COMMIT after the claim.
-                if tx.commit().is_err() {
-                    crate::transaction::end_failed_commit(client);
+                if let Err(error) = tx.commit() {
+                    crate::transaction::end_failed_commit(client, &error);
                     return Err(ThenError::CommitUnknown { transaction });
                 }
                 return Ok(Then::Created { admitted, value });
@@ -301,8 +301,8 @@ where
                     let _ = tx.rollback();
                     return Err(ThenError::Unavailable);
                 };
-                if tx.commit().is_err() {
-                    crate::transaction::end_failed_commit(client);
+                if let Err(error) = tx.commit() {
+                    crate::transaction::end_failed_commit(client, &error);
                     return Err(ThenError::CommitUnknown { transaction });
                 }
                 return Err(ThenError::Refused(reason));
@@ -368,15 +368,15 @@ fn admit_in(
         let result = run(&mut tx, request);
         match result {
             Ok(admitted) => {
-                if tx.commit().is_err() {
-                    crate::transaction::end_failed_commit(client);
+                if let Err(error) = tx.commit() {
+                    crate::transaction::end_failed_commit(client, &error);
                     return Err(Error::CommitUnknown);
                 }
                 return Ok(admitted);
             }
             Err(Failure::Burned(reason)) => {
-                if tx.commit().is_err() {
-                    crate::transaction::end_failed_commit(client);
+                if let Err(error) = tx.commit() {
+                    crate::transaction::end_failed_commit(client, &error);
                     return Err(Error::CommitUnknown);
                 }
                 return Err(Error::Refused(reason));
