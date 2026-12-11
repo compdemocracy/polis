@@ -31,6 +31,13 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// Bound subsequent operations on this transaction by an absolute wall-clock
+    /// deadline. `None` removes the absolute deadline while keeping any per-I/O
+    /// timeout configured on the client.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.connection.deadline(deadline);
+    }
+
     /// Consumes the transaction, committing all changes made within it.
     pub fn commit(mut self) -> Result<(), Error> {
         self.connection

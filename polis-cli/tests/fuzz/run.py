@@ -39,8 +39,8 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / 'polis-cli/tests/differential'))
-from harness import (Cli, Stack, differences, load_routes, route_lines, routing_counts,  # noqa: E402
-                     run_phases, rust_only_checks)
+from harness import (Cli, Stack, differences, has_rust_upstream, load_routes, route_lines,  # noqa: E402
+                     route_ports, routing_counts, run_phases, rust_only_checks)
 import generator  # noqa: E402
 
 DEFAULT_STEPS = 40
@@ -106,10 +106,11 @@ def classify(lines, routes):
         matched = route_lines('\n'.join(lines), contract)
         if not matched:
             continue
-        sole = [ln for ln in matched if len(ln.split()) == 4 and ln.split()[2].endswith(':5100')]
+        ports = route_ports(route)
+        sole = [ln for ln in matched if len(ln.split()) == 4 and any(ln.split()[2].endswith(port) for port in ports)]
         out[route] = {'requests': len(matched), 'rust_answered': len(sole),
                       'rust_200': sum(ln.split()[3] == '200' for ln in sole),
-                      'handoffs': sum(':5100' in ln for ln in matched) - len(sole)}
+                      'handoffs': sum(has_rust_upstream(ln, ports) for ln in matched) - len(sole)}
     return out
 
 
@@ -237,9 +238,12 @@ def main():
                 captured[phase] = values
                 report[phase + '_seconds'] = round(time.monotonic() - phase_start, 3)
                 log = stack.nginx_log()
-                report[phase + '_routing'] = {route: routing_counts(route_lines(log, c)) for route, c in routes.items()}
+                report[phase + '_routing'] = {
+                    route: routing_counts(route_lines(log, c), ports=route_ports(route))
+                    for route, c in routes.items()
+                }
                 if phase != 'B':
-                    if any(':5100' in ' '.join(ln.split()[2:]) for ln in log.splitlines()):
+                    if any(has_rust_upstream(' '.join(ln.split()[2:])) for ln in log.splitlines()):
                         raise RuntimeError('off switch still reached Rust in phase ' + phase)
                 else:
                     rust = per_step

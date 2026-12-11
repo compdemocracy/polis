@@ -109,6 +109,20 @@
      /// A convenience function which parses a configuration string into a `Config` and then connects to the database.
      ///
      /// See the documentation for [`Config`] for information about the connection syntax.
+@@ -692,6 +704,13 @@
+         self.client.is_closed()
+     }
+ 
++    /// Immediately drops the underlying socket and closes the client channel
++    /// without sending further protocol messages or waiting for peer I/O.
++    pub fn close_now(&mut self) {
++        self.client.__private_api_close();
++        self.connection.close_now();
++    }
++
+     /// Closes the client's connection to the server.
+     ///
+     /// This is equivalent to `Client`'s `Drop` implementation, except that it returns any error encountered to the
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -132,6 +132,7 @@
@@ -181,7 +195,7 @@
      connection: Pin<Box<dyn Stream<Item = Result<AsyncMessage, Error>> + Send>>,
      notifications: VecDeque<Notification>,
      notice_callback: Arc<dyn Fn(DbError) + Sync + Send>,
-@@ -30,10 +32,20 @@
+@@ -30,10 +32,24 @@
      {
          Connection {
              runtime,
@@ -199,10 +213,14 @@
 +
 +    pub fn deadline(&mut self, deadline: Option<std::time::Instant>) {
 +        self.deadline = deadline;
++    }
++
++    pub fn close_now(&mut self) {
++        self.connection = Box::pin(futures_util::stream::empty());
      }
  
      pub fn as_ref(&mut self) -> ConnectionRef<'_> {
-@@ -60,29 +72,47 @@
+@@ -60,29 +76,47 @@
      where
          F: FnMut(&mut Context<'_>, &mut VecDeque<Notification>, bool) -> Poll<Result<T, Error>>,
      {
@@ -268,3 +286,19 @@
      }
  
      pub fn notifications(&self) -> &VecDeque<Notification> {
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -31,6 +31,13 @@
+         }
+     }
+ 
++    /// Bound subsequent operations on this transaction by an absolute wall-clock
++    /// deadline. `None` removes the absolute deadline while keeping any per-I/O
++    /// timeout configured on the client.
++    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
++        self.connection.deadline(deadline);
++    }
++
+     /// Consumes the transaction, committing all changes made within it.
+     pub fn commit(mut self) -> Result<(), Error> {
+         self.connection
