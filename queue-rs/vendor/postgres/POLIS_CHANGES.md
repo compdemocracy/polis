@@ -6,12 +6,14 @@ and Apache licence files unchanged. The crates.io archive has SHA-256
 The published manifest is retained except for the unused benchmark and its
 development dependency. The crate is excluded from workspace membership.
 
-Three opt-in methods preserve the synchronous client and transaction types used
-by the route and authentication code:
+Opt-in methods preserve the synchronous client and transaction types used by the
+route and authentication code:
 
 - `Config::setup_deadline` covers resolution, TCP, TLS, startup and authentication.
 - `Client::set_deadline` carries that same absolute deadline through session setup.
+- `Transaction::set_deadline` carries or clears that absolute deadline while a transaction borrows the client.
 - `Client::set_io_timeout` bounds each protocol operation on established clients.
+- `Client::close_now` (backed by `Connection::close_now`) immediately closes the client channel and drops the connection stream without sending further protocol messages or waiting for peer I/O.
 
 On expiry the connection stream is dropped, closing its socket and request
 receiver before returning the driver's existing timeout error. Transaction,

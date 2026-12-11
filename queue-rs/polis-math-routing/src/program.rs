@@ -33,6 +33,7 @@ use polis_queue_adapter::jobs::math::{self, AfterCommit, Program, Said, Steps, W
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_queue_adapter::math::named;
 use polis_routing_draw::chain::{ChainKey, NOTIFY_CHANNEL, Notice};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -144,6 +145,9 @@ pub struct Routing {
     pool: ReadPool,
     notices: Arc<Notices>,
     said: Said,
+    unavailable: BTreeSet<String>,
+    repairs: admission::Repairs,
+    deferred: BTreeSet<(i32, math::store::ChainKey, uuid::Uuid)>,
 }
 
 impl Routing {
@@ -153,6 +157,9 @@ impl Routing {
             pool,
             notices: Arc::default(),
             said: Said::default(),
+            unavailable: BTreeSet::new(),
+            repairs: admission::Repairs::default(),
+            deferred: BTreeSet::new(),
         }
     }
 
@@ -175,7 +182,7 @@ impl Routing {
 
 impl Program for Routing {
     fn steps(&self) -> Steps {
-        Steps::new().with(Box::new(RoutingStep::new(self.settings.source_limits)))
+        Steps::routing(Box::new(RoutingStep::new(self.settings.source_limits)))
     }
 
     /// The settings were read before the worker started (`load`).
@@ -194,12 +201,47 @@ impl Program for Routing {
     }
 
     fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()> {
-        let report = admission::pass_paced(worker.db()?, &mut self.pool, &self.settings, pace);
+        let report = admission::pass_with_repairs(
+            worker.db()?,
+            &mut self.pool,
+            &self.settings,
+            pace,
+            &mut self.repairs,
+        );
         // What failed, also when the pass itself did.
         for (about, e) in self.said.new_ones(pace.failing()) {
             line(&format!("admission of {about} failed this pass: {e}"));
         }
         let report = report?;
+        if self.repairs.observed.is_some() {
+            let missing = report.unavailable.iter().map(|(zid, key, root)| {
+                format!("dead job disposition unavailable in environment {} for conversation {zid} (chain key {}, root {root})",
+                    self.settings.env, key.as_str())
+            }).collect::<BTreeSet<_>>();
+            for message in missing.difference(&self.unavailable) {
+                line(message);
+            }
+            self.unavailable = missing;
+        }
+        if let Some(observed) = &self.repairs.observed
+            && report.database.is_none()
+        {
+            self.deferred.retain(|key| observed.contains(key));
+            for d in &self.repairs.pending {
+                if let Some(chain) = &d.view.chain {
+                    let zid = d.view.zid;
+                    let key = &d.view.chain_key;
+                    let root = chain.root_job_id;
+                    if self.deferred.insert((zid, key.clone(), root)) {
+                        line(&format!(
+                            "terminal reason pending in environment {} for conversation {zid} (chain key {}, root {root})",
+                            self.settings.env,
+                            key.as_str()
+                        ));
+                    }
+                }
+            }
+        }
         for text in lines(&report) {
             line(&text);
         }

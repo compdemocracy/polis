@@ -191,7 +191,10 @@ pub trait Step: Send + Sync {
 
 /// The steps a worker can run, one per kind.
 #[derive(Default)]
-pub struct Steps(BTreeMap<MathKind, Arc<dyn Step>>);
+pub struct Steps {
+    by_kind: BTreeMap<MathKind, Arc<dyn Step>>,
+    routing_failures: bool,
+}
 
 impl Steps {
     pub fn new() -> Self {
@@ -199,8 +202,19 @@ impl Steps {
     }
 
     pub fn with(mut self, step: Box<dyn Step>) -> Self {
-        self.0.insert(step.kind(), Arc::from(step));
+        self.by_kind.insert(step.kind(), Arc::from(step));
         self
+    }
+
+    /// The routing program owns the queue disposition and its chain update
+    /// in one transaction, including when no job context could be decoded.
+    pub fn routing(step: Box<dyn Step>) -> Self {
+        assert_eq!(step.kind(), MathKind::RoutingWeights);
+        Self {
+            routing_failures: true,
+            ..Self::new()
+        }
+        .with(step)
     }
 
     /// The steps built into `polis-jobs`: the PCA, k-means and
@@ -212,7 +226,7 @@ impl Steps {
     }
 
     fn get(&self, kind: MathKind) -> Option<Arc<dyn Step>> {
-        self.0.get(&kind).cloned()
+        self.by_kind.get(&kind).cloned()
     }
 }
 
@@ -646,6 +660,9 @@ impl Worker {
                     .downcast_ref::<ContextRefused>()
                     .map_or("math_context_refused", |r| r.0);
                 line(&format!("job {} context refused: {code}", lease.job_id));
+                if self.steps.routing_failures {
+                    return self.fail_routing(lease, None, &StepFailure::permanent(code));
+                }
                 let env = lease.env.clone();
                 let root = self
                     .db()
@@ -909,6 +926,9 @@ impl Worker {
         ctx: Option<&JobContext>,
         failure: &StepFailure,
     ) -> Result<Outcome> {
+        if self.steps.routing_failures {
+            return self.fail_routing(lease, ctx, failure);
+        }
         self.fail_in_chain(lease, ctx.map(|c| c.root_job_id), failure)
     }
 
@@ -956,6 +976,177 @@ impl Worker {
         {
             line(&format!(
                 "dead-chain sweep failed; the next reap tick sweeps again: {}",
+                described(&e)
+            ));
+        }
+        Ok(Outcome::Failed { code, state })
+    }
+
+    fn fail_routing(
+        &mut self,
+        lease: &Lease,
+        ctx: Option<&JobContext>,
+        failure: &StepFailure,
+    ) -> Result<Outcome> {
+        // One initial decision and two fresh transactions let a competing
+        // queue operation finish without tying the worker to a busy run.
+        const TRIES: usize = 3;
+        for attempt in 1..=TRIES {
+            let err = match self.try_routing_failure(lease, ctx, failure) {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) => err,
+            };
+            let state = err
+                .downcast_ref::<postgres::Error>()
+                .and_then(crate::math::sql_state);
+            if !matches!(state, Some("40P01" | "55P03")) {
+                return Err(err);
+            }
+            // The synchronous transaction has rolled back before this point.
+            if attempt < TRIES {
+                let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % 61;
+                std::thread::sleep(Duration::from_millis(20 + jitter));
+            }
+        }
+        let key = match ctx {
+            Some(c) => Some((c.zid, c.chain_key.as_str().to_owned())),
+            None => self
+                .db()
+                .ok()
+                .and_then(|db| {
+                    db.query_opt(
+                        "SELECT c.zid,c.chain_key FROM public.math_job_admissions a
+                 JOIN public.math_job_chains c USING (env,root_job_id)
+                 WHERE a.env=$1 AND a.job_id=$2",
+                        &[&lease.env, &lease.job_id],
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .map(|row| (row.get(0), row.get(1))),
+        };
+        let location = key.map_or_else(
+            || "conversation and chain key unavailable".to_owned(),
+            |(zid, key)| format!("conversation {zid} (chain key {key})"),
+        );
+        line(&format!(
+            "routing failure undecided after {TRIES} attempts in environment {} for {location}, job {}; leaving lease for reaping",
+            lease.env, lease.job_id
+        ));
+        Ok(Outcome::Uncertain)
+    }
+
+    fn try_routing_failure(
+        &mut self,
+        lease: &Lease,
+        ctx: Option<&JobContext>,
+        failure: &StepFailure,
+    ) -> Result<Outcome> {
+        let _phase = phase::enter(phase::Phase::Write);
+        let code = failure.checked_code();
+        let action = if failure.permanent {
+            "permanent"
+        } else {
+            "retry"
+        };
+        let mut tx = self.db()?.transaction()?;
+        tx.batch_execute(store::BOUNDS)?;
+        // Give the released cancel RPC, which takes run before job, the
+        // chance to finish even when its deadlock detector has not fired.
+        tx.batch_execute("SET LOCAL lock_timeout='400ms'")?;
+        // Retention locks the job, its chain, then the queue run. Take the
+        // job before either of the other rows: end_attempt takes the run
+        // before it revisits the job. A pruned job still gets a queue fence.
+        let root = if store::lock_routing_job(&mut tx, &lease.env, lease.job_id)? {
+            match ctx {
+                Some(ctx) => Some(ctx.root_job_id),
+                None => store::admission(&mut tx, &lease.env, lease.job_id)?.map(|a| a.root_job_id),
+            }
+        } else {
+            None
+        };
+        if let Some(root) = root {
+            tx.query_one(
+                "SELECT root_job_id FROM public.math_job_chains WHERE env=$1 AND root_job_id=$2 FOR NO KEY UPDATE",
+                &[&lease.env, &root],
+            )?;
+        }
+        let epoch: i64 = lease.lease_epoch.parse()?;
+        let reply: Value = tx
+            .query_one(
+                "SELECT public.pq_end_attempt($1,$2,$3,$4,$5,$6,$7,true)",
+                &[
+                    &lease.env,
+                    &lease.job_id,
+                    &lease.owner_id,
+                    &lease.attempt_id,
+                    &epoch,
+                    &action,
+                    &code,
+                ],
+            )?
+            .try_get(0)?;
+        if reply["outcome"] == "fenced" {
+            // The queue may still acknowledge exit for this old attempt.
+            // Commit that acknowledgement without touching the chain.
+            tx.commit()?;
+            Counters::bump(&self.counters.fenced);
+            self.transition(lease, "running", "fenced", Some("failure_fenced".into()));
+            return Ok(Outcome::Fenced);
+        }
+        let state = reply["outcome"]
+            .as_str()
+            .ok_or_else(|| anyhow!("math_failure_reply"))?
+            .to_owned();
+        anyhow::ensure!(
+            matches!(state.as_str(), "dead" | "retry_wait" | "parked") && reply["state"] == state,
+            "math_failure_reply"
+        );
+        let code = reply["last_error_code"]
+            .as_str()
+            .ok_or_else(|| anyhow!("math_failure_without_reason"))?
+            .to_owned();
+        if let Some(root) = root {
+            store::record_failure(&mut tx, &lease.env, root, &code)?;
+            if state == "dead" {
+                // Retention can delete a resultless successor as soon as the
+                // queue commit is visible. Keep its identity on the chain.
+                store::end_chain(
+                    &mut tx,
+                    &lease.env,
+                    root,
+                    ChainEnd::Stopped,
+                    &format!("job {} is dead: {code}", lease.job_id),
+                )?;
+            }
+        }
+        if let Err(err) = tx.commit() {
+            if err.as_db_error().is_some() {
+                return Err(err.into());
+            }
+            // Read after the committing transaction releases its queue row.
+            // Its reason committed with the attempt or neither write landed.
+            let wait = self.settle_wait;
+            let settled = self
+                .db()
+                .and_then(|db| store::settle_attempt(db, lease, wait, &state, Some(&code)));
+            if !matches!(settled, Ok(Settled::Committed)) {
+                self.transition(
+                    lease,
+                    "running",
+                    "uncertain",
+                    Some("failure_commit_unconfirmed".into()),
+                );
+                return Ok(Outcome::Uncertain);
+            }
+        }
+        Counters::bump(&self.counters.failed);
+        self.transition(lease, "running", &state, Some(code.clone()));
+        if state == "dead"
+            && let Err(e) = self.sweep_ended_chains()
+        {
+            line(&format!(
+                "ended-chain sweep failed; the next reap tick sweeps again: {}",
                 described(&e)
             ));
         }

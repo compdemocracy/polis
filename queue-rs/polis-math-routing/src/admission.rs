@@ -41,8 +41,9 @@ use polis_queue_adapter::math::{
     TIMED_OUT, described, of_the_database, of_the_document, sql_state,
 };
 use polis_routing_plan::RuleConfig;
-use postgres::Client;
+use postgres::{Client, GenericClient, IsolationLevel, Transaction};
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -52,8 +53,7 @@ pub const ADMISSION_SCHEMA: &str = "polis-math.routing-admission/1";
 /// The queue priority of a routing weights job.
 pub const PRIORITY: i16 = 1;
 
-/// One attempt: a failure is answered by the next change of an input, never
-/// by the queue's backoff.
+/// A terminal step failure stops the chain. Lost jobs have separate bounded recovery.
 pub const MAX_ATTEMPTS: i32 = 1;
 
 /// A job admitted (or found already admitted) for one update.
@@ -121,6 +121,8 @@ pub struct Acted {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
     pub acted: Vec<Acted>,
+    /// Selected roots whose dead job has no readable queue disposition.
+    pub unavailable: Vec<(i32, ChainKey, Uuid)>,
     /// Chains whose action failed, with the error; the next pass reads them
     /// again.
     pub failed: Vec<(i32, ChainKey, String)>,
@@ -186,23 +188,41 @@ pub fn pass_paced(
     settings: &RoutingSettings,
     pace: &mut Pace,
 ) -> Result<PassReport> {
+    pass_with_repairs(db, pool, settings, pace, &mut Repairs::default())
+}
+
+#[derive(Default)]
+pub(crate) struct Repairs {
+    pub pending: VecDeque<Due>,
+    /// The retained terminal roots from a complete survey. A continuation
+    /// pass does not observe the other keys.
+    pub observed: Option<BTreeSet<(i32, ChainKey, Uuid)>>,
+}
+
+/// Deferred repairs are scheduling hints only. Begin a fresh pass with the
+/// guarded writer read, before spending its budget surveying every key again.
+pub(crate) fn pass_with_repairs(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    pace: &mut Pace,
+    repairs: &mut Repairs,
+) -> Result<PassReport> {
     pace.begin_pass();
-    let started = Instant::now();
-    // One statement for the whole list; a list that cannot be read is asked
-    // for again by the next pass, after the loop's longer wait.
-    let due = pool
-        .session(Session::Due)
-        .and_then(|read| due::due(read, settings));
-    let go_on = pace.after(started.elapsed());
-    let due = due?;
+    repairs.observed = None;
     let mut report = PassReport::default();
-    if !go_on {
+    let mut work = if repairs.pending.is_empty() {
+        discover(db, pool, settings, pace, repairs, &mut report)?.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    if report.database.is_some() {
         return Ok(report);
     }
-    for d in due {
-        if pace.pass_is_over() {
+    while !pace.pass_is_over() {
+        let Some(d) = repairs.pending.pop_front().or_else(|| work.next()) else {
             break;
-        }
+        };
         let about = about(d.view.zid, &d.view.chain_key);
         if pace.is_aside(&about) {
             continue;
@@ -214,7 +234,9 @@ pub fn pass_paced(
             Ok(acted) => {
                 pace.is_well(&about);
                 let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
-                report.acted.push(acted);
+                if d.end.is_some() || d.start.is_some() {
+                    report.acted.push(acted);
+                }
                 if slow {
                     // Refused as any other, and not tried again; but the next
                     // document would most likely run out of its time too.
@@ -241,6 +263,75 @@ pub fn pass_paced(
     Ok(report)
 }
 
+fn discover(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    pace: &mut Pace,
+    repairs: &mut Repairs,
+    report: &mut PassReport,
+) -> Result<Vec<Due>> {
+    let started = Instant::now();
+    // One statement for the whole list; a list that cannot be read is asked
+    // for again by the next pass, after the loop's longer wait.
+    let views = pool
+        .session(Session::Due)
+        .and_then(|read| due::read_views(read, settings));
+    let go_on = pace.after(started.elapsed());
+    let views = views?;
+    if !go_on {
+        return Ok(Vec::new());
+    }
+    let jobs: Vec<_> = views
+        .iter()
+        .filter_map(unresolved_tail)
+        .map(|(_, tail)| tail.job_id)
+        .collect();
+    let mut errors = HashMap::new();
+    if !jobs.is_empty() {
+        let started = Instant::now();
+        let result = queue_dispositions(db, &settings.env, &jobs);
+        if !pace.after(started.elapsed()) {
+            return Ok(Vec::new());
+        }
+        match result {
+            Ok(found) => errors = found,
+            Err(e) => report.database = Some(described(&e)),
+        }
+    }
+    let mut work = Vec::new();
+    let mut observed = BTreeSet::new();
+    for view in views {
+        let unresolved = unresolved_tail(&view);
+        let code = unresolved.and_then(|(_, tail)| errors.get(&tail.job_id));
+        if let Some(chain) = &view.chain
+            && (chain.missing_dead_tail || (unresolved.is_some() && code.is_none()))
+        {
+            report
+                .unavailable
+                .push((view.zid, view.chain_key, chain.root_job_id));
+            continue;
+        }
+        if let Some((chain, _)) = unresolved
+            && code.is_some_and(|c| !recoverable(c))
+        {
+            // Repair under the same lock used before a rewind or root.
+            observed.insert((view.zid, view.chain_key.clone(), chain.root_job_id));
+            repairs.pending.push_back(Due {
+                view,
+                end: None,
+                start: None,
+            });
+        } else if let Decision::Act { end, start } =
+            due::decide(&view, settings.every_updates, CODE_DIGEST)
+        {
+            work.push(Due { view, end, start });
+        }
+    }
+    repairs.observed = Some(observed);
+    Ok(work)
+}
+
 /// Acts on one due chain: ends it first if the rule says so, then captures,
 /// decodes and admits (or stores the refusal).
 pub fn act(
@@ -256,13 +347,16 @@ pub fn act(
         ended,
         outcome,
     };
-    if let Some(end) = &due.end
-        && !end_chain(db, &settings.env, end)?
-    {
-        return Ok(acted(
-            None,
-            Outcome::Skipped("the chain moved since the due query".into()),
-        ));
+    if due.end.is_some() || unresolved_tail(view).is_some() {
+        let Some(mut tx) = checked_transaction(db, settings, due, None)? else {
+            return Ok(acted(None, moved()));
+        };
+        if let Some(end) = &due.end
+            && !end_chain(&mut tx, &settings.env, end)?
+        {
+            return Ok(acted(None, moved()));
+        }
+        tx.commit()?;
     }
     let ended = due.end.clone();
     let Some(start) = &due.start else {
@@ -399,12 +493,151 @@ pub fn still_due(due: &Due, captured_tick: i64, settings: &RoutingSettings) -> b
     }
 }
 
+fn moved() -> Outcome {
+    Outcome::Skipped("the chain moved since the due query".into())
+}
+
+fn unresolved_tail(view: &ChainView) -> Option<(&due::ChainRead, &due::Tail)> {
+    let chain = view.chain.as_ref()?;
+    let tail = chain.tail.as_ref()?;
+    (chain.state != ChainState::Superseded
+        && !chain.missing_dead_tail
+        && chain.last_failure_reason.is_none()
+        && tail.state.as_deref() == Some("dead"))
+    .then_some((chain, tail))
+}
+
+/// The due session has only the math reader grants. Look up unresolved
+/// dispositions together on the executor connection, without locking rows.
+fn queue_dispositions(db: &mut Client, env: &str, jobs: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+    let rows = db.query(
+        "SELECT job, v->>'last_error_code' FROM unnest($2::uuid[]) job
+         CROSS JOIN LATERAL public.pd_job_view($1,job) v
+         WHERE v->>'state'='dead' AND nullif(v->>'last_error_code','') IS NOT NULL",
+        &[&env, &jobs],
+    )?;
+    let mut errors = HashMap::new();
+    for row in rows {
+        errors.insert(row.try_get(0)?, row.try_get(1)?);
+    }
+    Ok(errors)
+}
+
+fn recoverable(code: &str) -> bool {
+    code == "lease_expired" || due::LOST_REASONS.contains(&code)
+}
+
+/// The queue may have been written by an older worker in a separate
+/// transaction. A missing or unreadable answer cannot authorize a repeat.
+fn reconcile_dead(tx: &mut Transaction<'_>, env: &str, view: &ChainView) -> Result<bool> {
+    let Some((chain, tail)) = unresolved_tail(view) else {
+        return Ok(false);
+    };
+    let code: Option<String> = tx.query_one(
+        "SELECT v->>'last_error_code' FROM public.pd_job_view($1,$2) v WHERE v->>'state'='dead'",
+        &[&env, &tail.job_id],
+    )?.try_get(0)?;
+    let code = code
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("routing_dead_job_without_disposition"))?;
+    if recoverable(&code) {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE public.math_job_chains SET state='stopped', last_failure_reason=$3,
+         state_reason=$4, updated_at=clock_timestamp() WHERE env=$1 AND root_job_id=$2",
+        &[
+            &env,
+            &chain.root_job_id,
+            &code,
+            &format!("job {} is dead: {code}", tail.job_id),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Validate the original decision before ending its predecessor, or validate
+/// a captured root after that end. Serialize even an absent predecessor:
+/// a row lock alone cannot protect the first root. The lock ends with this
+/// transaction and covers only this environment, conversation and rule.
+fn checked_transaction<'a>(
+    db: &'a mut Client,
+    settings: &RoutingSettings,
+    due: &Due,
+    captured: Option<i64>,
+) -> Result<Option<Transaction<'a>>> {
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
+    tx.batch_execute(store::BOUNDS)?;
+    let key = due.view.chain_key.as_str();
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+         'routing_weights', $1::text, $2::integer, $3::text)::text, 0))",
+        &[&settings.env, &due.view.zid, &key],
+    )?;
+    let mut expected = due.view.chain.clone();
+    if let Some(chain) = &mut expected {
+        if let Some(tail) = &chain.tail {
+            store::lock_routing_job(&mut tx, &settings.env, tail.job_id)?;
+        }
+        // A failure, sweep or operator re-arm can change this row without
+        // taking the admission lock. Read it in a fresh snapshot after locking.
+        tx.query_opt(
+            "SELECT root_job_id FROM public.math_job_chains
+            WHERE env=$1 AND root_job_id=$2 FOR NO KEY UPDATE",
+            &[&settings.env, &chain.root_job_id],
+        )?;
+        if captured.is_some() {
+            match &due.end {
+                Some(End::Stop { .. }) => chain.state = ChainState::Stopped,
+                Some(End::Supersede { .. }) => chain.state = ChainState::Superseded,
+                None => {}
+            }
+        }
+    }
+    let mut view = due::read_chains(
+        &mut tx,
+        settings,
+        &[(due.view.zid, due.view.chain_key.clone())],
+    )?
+    .pop()
+    .ok_or_else(|| anyhow!("routing_key_missing"))?;
+    if view.chain != expected {
+        return Ok(None);
+    }
+    if reconcile_dead(&mut tx, &settings.env, &view)? {
+        tx.commit()?;
+        return Ok(None);
+    }
+    let decision = |v: &ChainView| due::decide(v, settings.every_updates, CODE_DIGEST);
+    let wanted = Decision::Act {
+        end: if captured.is_some() {
+            None
+        } else {
+            due.end.clone()
+        },
+        start: due.start.clone(),
+    };
+    if decision(&view) != wanted {
+        return Ok(None);
+    }
+    if let Some(tick) = captured {
+        view.math_tick = Some(tick);
+        if decision(&view) != wanted {
+            return Ok(None);
+        }
+    }
+    Ok(Some(tx))
+}
+
 /// Ends a chain as the due query saw it: only if it is still active and
 /// its newest job is still the one the query read (and, for a stop, that job
 /// is still dead or cancelled). The chain's queued jobs are then cancelled
 /// by the math worker's ended-chain sweep; the claim never starts a job of a
 /// chain that is not active.
-pub fn end_chain(db: &mut Client, env: &str, end: &End) -> Result<bool> {
+pub fn end_chain(db: &mut impl GenericClient, env: &str, end: &End) -> Result<bool> {
     let (root, tail, state, reason, extra) = match end {
         End::Stop {
             root_job_id,
@@ -422,7 +655,9 @@ pub fn end_chain(db: &mut Client, env: &str, end: &End) -> Result<bool> {
             root_job_id,
             tail_job_id,
             reason,
-        } => (root_job_id, tail_job_id, "superseded", reason, ""),
+        } => (root_job_id, tail_job_id, "superseded", reason,
+            " AND NOT EXISTS (SELECT 1 FROM public.polis_queue_jobs q WHERE q.env=$1 AND q.job_id=$4
+                              AND q.state IN ('dead','cancelled'))"),
     };
     let reason: String = reason.chars().take(256).collect();
     let n = db.execute(
@@ -526,8 +761,17 @@ fn admit(
         inputs: &inputs,
         refused: None,
     };
-    Ok(match store::admit(db, &settings.env, &req)? {
-        Admit::Admitted(a) => Outcome::Admitted(Admitted {
+    let admitted = match start {
+        Start::After(_) => store::admit(db, &settings.env, &req)?.admitted(),
+        Start::Root => {
+            let Some(tx) = checked_transaction(db, settings, due, Some(tick))? else {
+                return Ok(moved());
+            };
+            admit_root(tx, &settings.env, &req)?
+        }
+    };
+    Ok(match admitted {
+        Some(a) => Outcome::Admitted(Admitted {
             zid: view.zid,
             chain_key: view.chain_key.clone(),
             job_id: a.job_id,
@@ -541,8 +785,26 @@ fn admit(
             after_a_lost_job,
             new: a.new,
         }),
-        Admit::Stale(_) => Outcome::Skipped("the chain moved since the due query".into()),
+        None => moved(),
     })
+}
+
+/// A contending admission invalidates this decision. The next poll starts
+/// from the committed predecessor and no part of this transaction survives.
+fn admit_root(
+    mut tx: Transaction<'_>,
+    env: &str,
+    req: &AdmitRequest<'_>,
+) -> Result<Option<store::Admitted>> {
+    match store::admit_in_transaction(&mut tx, env, req) {
+        Ok(Admit::Admitted(a)) => {
+            tx.commit()?;
+            Ok(Some(a))
+        }
+        Ok(Admit::Stale(_)) => Ok(None),
+        Err(e) if store::is_admission_retry(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Stores a refused update: on the active chain's record when the job
@@ -603,6 +865,9 @@ fn refuse(
             })
         }
         Start::Root => {
+            let Some(mut tx) = checked_transaction(db, settings, due, Some(tick))? else {
+                return Ok(moved());
+            };
             if let Some((root, state)) =
                 due::refusal_home(due, tick, settings.every_updates, CODE_DIGEST)
             {
@@ -614,7 +879,7 @@ fn refuse(
                     ChainState::Superseded => "superseded",
                     ChainState::Active => return Err(anyhow!("routing_refusal_home_active")),
                 };
-                let n = db.execute(
+                let n = tx.execute(
                     "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
                      refused_reason = $5, updated_at = clock_timestamp() \
                      WHERE env = $1 AND root_job_id = $2 AND state = $6 \
@@ -633,6 +898,7 @@ fn refuse(
                         &view.chain_key.as_str(),
                     ],
                 )?;
+                tx.commit()?;
                 return Ok(if n == 1 {
                     refused(root)
                 } else {
@@ -666,11 +932,9 @@ fn refuse(
                     reason: &reason,
                 }),
             };
-            Ok(match store::admit(db, &settings.env, &req)? {
-                Admit::Admitted(a) => refused(a.root_job_id),
-                Admit::Stale(_) => {
-                    Outcome::Skipped("a chain became active since the due query".into())
-                }
+            Ok(match admit_root(tx, &settings.env, &req)? {
+                Some(a) => refused(a.root_job_id),
+                None => moved(),
             })
         }
     }

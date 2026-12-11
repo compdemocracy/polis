@@ -704,6 +704,13 @@ impl Client {
         self.client.is_closed()
     }
 
+    /// Immediately drops the underlying socket and closes the client channel
+    /// without sending further protocol messages or waiting for peer I/O.
+    pub fn close_now(&mut self) {
+        self.client.__private_api_close();
+        self.connection.close_now();
+    }
+
     /// Closes the client's connection to the server.
     ///
     /// This is equivalent to `Client`'s `Drop` implementation, except that it returns any error encountered to the
