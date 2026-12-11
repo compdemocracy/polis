@@ -33,7 +33,22 @@ class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
 ThreadingHTTPServer(('0.0.0.0',5100),Handler).serve_forever()
 """
+writers_code = """from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+class Handler(BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path=='/health' and os.environ.get('FAIL_WRITERS_HEALTH')=='1':
+   self.send_response(503); self.end_headers(); return
+  self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
+ def do_POST(self):
+  n=int(self.headers.get('Content-Length','0') or '0')
+  if n: self.rfile.read(n)
+  self.send_response(200); self.send_header('Content-Length','7'); self.end_headers(); self.wfile.write(b'writers')
+ def log_message(self,*args): pass
+ThreadingHTTPServer(('0.0.0.0',5103),Handler).serve_forever()
+"""
 config['services']['polis-api']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',rust_code],'environment':{'FAIL_HEALTH':'${FAIL_HEALTH:-0}'}}
+config['services']['polis-api-writers']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',writers_code],'environment':{'FAIL_WRITERS_HEALTH':'${FAIL_WRITERS_HEALTH:-0}'}}
 (work/'compose.json').write_text(json.dumps(config))
 PY
 if ! docker image inspect python:3.12-alpine >/dev/null 2>&1; then
@@ -179,6 +194,27 @@ assert req()==(200,'node') and persisted()==''
 assert run(dc+['ps','--status','running','-q','polis-api']).stdout.strip()
 flip('')
 print('ok 10 failed Rust health leaves map on Node and recreates no dependency',flush=True)
+# Selecting postVotes/postComments starts and checks polis-api-writers; deselecting stops it.
+assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
+flip('pca2,postVotes,postComments')
+assert run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
+assert req('/api/v3/math/pca2','GET')==(200,'rust')
+assert req('/api/v3/votes','POST')==(200,'writers')
+assert req('/api/v3/comments','POST')==(200,'writers')
+flip('pca2')
+assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
+assert req('/api/v3/math/pca2','GET')==(200,'rust')
+assert req('/api/v3/votes','POST')==(200,'node')
+assert req('/api/v3/comments','POST')==(200,'node')
+before=dependencies()
+failed=run(['bash',str(root/'scripts/rust-api-switch.sh'),'postVotes',*opts],False,env=dict(os.environ,FAIL_WRITERS_HEALTH='1'))
+assert failed.returncode!=0 and 'Writers health failed; selection remains on Node' in failed.stderr
+assert dependencies()==before
+assert req('/api/v3/votes','POST')==(200,'node') and persisted()==''
+flip('')
+assert not run(dc+['ps','--status','running','-q','polis-api']).stdout.strip()
+assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
+print('ok 11 writer routes start/check/stop polis-api-writers without recreating nginx',flush=True)
 
-print('PASS: 10 reload groups',flush=True)
+print('PASS: 11 reload groups',flush=True)
 PY
