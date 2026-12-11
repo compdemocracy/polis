@@ -76,6 +76,10 @@ rust_api_shadows=""
 rust_api_read_shadows=""
 rust_api_unknown=""
 export RUST_API_UPSTREAM=${RUST_API_UPSTREAM:-polis-api:5100}
+if [ -z "${RUST_API_WRITERS_UPSTREAM:-}" ]; then
+  RUST_API_WRITERS_UPSTREAM="polis-api-writers:5103"
+fi
+export RUST_API_WRITERS_UPSTREAM
 set -f
 for route in $(printf '%s' "${RUST_API_ROUTES:-}" | tr ',' ' '); do
   case "$route" in
@@ -184,7 +188,7 @@ for route in $(printf '%s' "${RUST_API_ROUTES:-}" | tr ',' ' '); do
       ;;
     postVotes)
       case " $rust_api_locations " in *" postVotes "*) continue ;; esac
-      RUST_API_VOTE_MAP_ENTRIES="    /api/v3/votes ${RUST_API_UPSTREAM};
+      RUST_API_VOTE_MAP_ENTRIES="    /api/v3/votes ${RUST_API_WRITERS_UPSTREAM};
 "
       rust_api_locations="${rust_api_locations} postVotes"
       ;;
@@ -525,6 +529,10 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ] &&
   ! echo "$RUST_API_UPSTREAM" | grep -Eqx '[A-Za-z0-9._-]+:[0-9]{1,5}'; then
   echo "ERROR RUST_API_UPSTREAM: '${RUST_API_UPSTREAM}' is not host:port. Selection rejected." >&2
   exit 1
+elif case " $rust_api_locations " in *" postVotes "*|*" postComments "*) true ;; *) false ;; esac &&
+  ! echo "$RUST_API_WRITERS_UPSTREAM" | grep -Eqx '[A-Za-z0-9._-]+:[0-9]{1,5}'; then
+  echo "ERROR RUST_API_WRITERS_UPSTREAM: '${RUST_API_WRITERS_UPSTREAM}' is not host:port. Selection rejected." >&2
+  exit 1
 elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ] &&
   ! echo "$RUST_API_RESOLVER" | grep -Eqx '[][A-Za-z0-9.:_-]+( [][A-Za-z0-9.:_=-]+)*'; then
   echo "ERROR RUST_API_RESOLVER: '${RUST_API_RESOLVER}' is not a list of resolver addresses. Selection rejected." >&2
@@ -557,7 +565,7 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in
     *" postComments "*)
-      envsubst '${RUST_API_UPSTREAM}' \
+      envsubst '${RUST_API_WRITERS_UPSTREAM}' \
         <"${templates}postComments-target.conf.template" >>"$upstreams" ;;
   esac
   # A read route's own location, with its shadow's diversion first (a POST

@@ -81,14 +81,14 @@ FAKES = {
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
     "docker-compose": RECORD
-                      + 'case "$*" in *" -f - up -d --no-deps --no-build --force-recreate polis-api") cat > "$HOME/api-start.json";; *" -f - run --rm --no-deps -T --name "*" polis-api --check-vote-writer") cat > "$HOME/api-check.json";; *" -f - "*) cat >/dev/null;; esac\n'
+                      + 'case "$*" in *" -f - up -d --no-deps --no-build --force-recreate polis-api") cat > "$HOME/api-start.json";; *" -f - run --rm --no-deps -T --name "*" polis-api-writers --check-vote-writer") cat > "$HOME/api-check.json";; *" -f - "*) cat >/dev/null;; esac\n'
                       # The candidate image's vote writer check, a stand-in that
                       # follows its interface: one line, "vote writer check: ok"
                       # unless a test says otherwise, with its exit status; or it
                       # never ends. It also writes a login to both of its streams,
                       # which the hook must never print.
                       + r'''
-if [[ "$*" == *" polis-api --check-vote-writer" ]]; then
+if [[ "$*" == *" polis-api-writers --check-vote-writer" ]]; then
   for arg do
     if [[ "$arg" == */network.json ]]; then cp "$arg" "$HOME/probe-model.json"; fi
   done
@@ -152,10 +152,9 @@ fi
           + '  if [ "$FAKE_READER_MERGE_FAILURE" = 1 ]; then cat >&2; echo partial; exit 1; fi\n'
           + '  PATH=/usr/bin:/bin exec jq "$@"\n'
           + 'fi\nstdin=$(cat)\n'
-          # The vote writer's plan is run by real jq, with the hook's own
-          # program, on a composed model holding the routes and the main
-          # polis-api's environment a test gives (_deploy builds it).
-          + 'case "$*" in *POLIS_API_POST_VOTES_FIRST_CONTACT*) printf "%s\\n" "$stdin" | PATH=/usr/bin:/bin jq "$@"; exit;; esac\n'
+          # Both writer plans (VOTE_WRITER_PLAN and COMMENT_WRITER_PLAN) run
+          # through real jq on the composed model built by _deploy.
+          + 'case "$*" in *POLIS_API_POST_VOTES_FIRST_CONTACT*|*"refused POLIS_API_POST_COMMENTS"*) printf "%s\\n" "$stdin" | PATH=/usr/bin:/bin jq "$@"; exit;; esac\n'
           + 'case "$*" in *POLIS_API_DELPHI_BLOCS_READS*) echo "${FAKE_BLOCS_READS:-0}";; *POLIS_API_DELPHI_TOPIC_REPORT_READS*) echo "${FAKE_REPORT_READS:-0}";; *"or .POLIS_JOBS_TOPIC_REPORT_TEXT"*) echo "${FAKE_REPORT_JOBS:-false}";; *POLIS_API_ROUTING_WEIGHTS_DATABASE_URL*) printf "%s\\n" "${FAKE_ROUTING_SETTINGS_ELSEWHERE-}";; *\'"scores-worker." + \'*) [ "${FAKE_SCORES_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_SCORES_WORKER_WRONG-}";; *math-worker*) [ "${FAKE_MATH_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_MATH_WORKER_WRONG-}";; *AUTH_ISSUER*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_MISSING-}";; *POLIS_API_TREEVITE_CODE_WRITES*) printf "%s\\n" "${FAKE_JWKS_SWITCHES_ON-}";; *environment.JWKS_URI*) printf "%s\\n" "${FAKE_JWKS_URI-https://tenant.example.invalid/.well-known/jwks.json}";; *read-jwks.json*) printf "%s\\n" "${FAKE_JWKS_SETTINGS_WRONG-}";; *.kid*) [ "${FAKE_JWKS_INVALID:-0}" != 1 ] || exit 1; case "$stdin" in *kid*) echo true;; *) exit 1;; esac;; "-r .name // empty") printf "%s\\n" "${FAKE_PROJECT-polis}";; *delphi-derived-worker.QUEUE_DATABASE_URL*) [ "${FAKE_DERIVED_WORKER_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DERIVED_WORKER_WRONG-}";; *delphi-shadow-scheduler.DELPHI_SHADOW_ENV*) [ "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}" != __fail__ ] || exit 3; printf "%s\\n" "${FAKE_DELPHI_SHADOW_SETTINGS_WRONG-}";; *polis-api-shadow-reads*POLIS_API_ROLE*) printf "%s\\n" "${FAKE_READS_SETTINGS_WRONG-}";; *polis-api-shadow-reads*_COMMENT_READS*) printf "%s\\n" "${FAKE_READS_SWITCHES_WRONG-}";; *POLIS_API_ROLE*) printf "%s\\n" "${FAKE_SHADOW_SETTINGS_WRONG-}";; *POLIS_API_DB_TRANSPORT*) printf "%s\\n" "${FAKE_POLIS_API_TRANSPORT:-tls}";; *POLIS_API_START*) printf "%s\\n" "${FAKE_POLIS_API_START-0}";; *RUST_API_ROUTES*) printf "%s\\n" "$FAKE_RUST_API_ROUTES";; *POLIS_API_POST_COMMENTS*) if [ -n "${FAKE_SHADOW_COMMENTS_SWITCH+set}" ]; then printf "%s\\n" "$FAKE_SHADOW_COMMENTS_SWITCH"; elif grep -qx "      - POLIS_API_POST_COMMENTS=observe" docker-compose.images.yml 2>/dev/null; then echo observe; else echo; fi;; *environment.DELPHI_SHADOW_GRAPH_CONVERSATIONS*) [ "${FAKE_GRAPH_LIST_COMPOSED-}" != __fail__ ] || exit 3; if [ -n "${FAKE_GRAPH_LIST_COMPOSED+set}" ]; then printf "%s\\n" "$FAKE_GRAPH_LIST_COMPOSED"; elif grep -qx "      - DELPHI_SHADOW_GRAPH_CONVERSATIONS=" docker-compose.shadow-graph-off.yml 2>/dev/null; then echo; else echo zzgraphlist9; fi;; *) echo value;; esac\n',
     "git": RECORD + ('case "$1" in clone) mkdir -p "${!#}";; rev-parse) echo 0123456789abcdef0123456789abcdef01234567;;\n'
                      '  merge-base) [ -z "$FAKE_NOT_ON_BRANCH" ] || exit 1;; esac\n'),
@@ -362,23 +361,30 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
             jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None,
-            routing_settings_elsewhere=None, previous_env=None, writer_env=None, nginx_env=None, **kw):
+            routing_settings_elsewhere=None, previous_env=None, writer_env=None, main_writer_env=None, nginx_env=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
     env.update(fakes or {})
-    # The composed model the vote writer's plan is read from: the routes, and
-    # the main polis-api's environment (writer_env, with POLIS_API_POST_VOTES
-    # from FAKE_POST_VOTES_SWITCH when a test gives one).
-    api_env = dict(writer_env or {})
+    # The composed model both writer plans read from: routes on nginx-proxy,
+    # writer settings on polis-api-writers, and main_writer_env (normally empty)
+    # on polis-api so main-service refusal can be exercised directly.
+    writers_env = dict(writer_env or {})
     if "FAKE_POST_VOTES_SWITCH" in env:
-        api_env["POLIS_API_POST_VOTES"] = env["FAKE_POST_VOTES_SWITCH"]
+        writers_env["POLIS_API_POST_VOTES"] = env["FAKE_POST_VOTES_SWITCH"]
+    if "FAKE_POST_COMMENTS_SWITCH" in env:
+        writers_env["POLIS_API_POST_COMMENTS"] = env["FAKE_POST_COMMENTS_SWITCH"]
+    main_env = dict(main_writer_env or {})
     proxy_env = {"RUST_API_ROUTES": rust_api_routes, **(nginx_env or {})}
     env["FAKE_WRITER_MODEL"] = json.dumps({"services": {
-        "polis-api": {"environment": api_env},
+        "polis-api": {"environment": main_env},
+        "polis-api-writers": {"environment": writers_env},
         "nginx-proxy": {"environment": proxy_env}}})
     final = json.loads(env["FAKE_WRITER_MODEL"])
     if "FAKE_FINAL_SWITCH" in env:
-        final["services"]["polis-api"]["environment"]["POLIS_API_POST_VOTES"] = env["FAKE_FINAL_SWITCH"]
-    final["services"]["polis-api"]["image"] = env.get("FAKE_FINAL_IMAGE", IMAGES["polis-api"])
+        final["services"]["polis-api-writers"]["environment"]["POLIS_API_POST_VOTES"] = env["FAKE_FINAL_SWITCH"]
+    if "FAKE_FINAL_COMMENT_SWITCH" in env:
+        final["services"]["polis-api-writers"]["environment"]["POLIS_API_POST_COMMENTS"] = env["FAKE_FINAL_COMMENT_SWITCH"]
+    final["services"]["polis-api"]["image"] = IMAGES["polis-api"]
+    final["services"]["polis-api-writers"]["image"] = env.get("FAKE_FINAL_IMAGE", IMAGES["polis-api"])
     final["services"]["nginx-proxy"]["environment"]["RUST_API_ROUTES"] = env.get("FAKE_FINAL_ROUTES", rust_api_routes)
     final["networks"] = {"polis-net": {"name": "polis_polis-net"}}
     env["FAKE_FINAL_MODEL"] = json.dumps(final)
@@ -483,8 +489,14 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
 
 
 def _writer_on(routes):
-    """The vote writer's switch at 1 when postVotes is selected, as the deploy requires."""
-    return {"FAKE_POST_VOTES_SWITCH": "1"} if "postVotes" in routes.replace(",", " ").split() else {}
+    """Each writer's switch at 1 when its route is selected, as the deploy requires."""
+    words = routes.replace(",", " ").split()
+    out = {}
+    if "postVotes" in words:
+        out["FAKE_POST_VOTES_SWITCH"] = "1"
+    if "postComments" in words:
+        out["FAKE_POST_COMMENTS_SWITCH"] = "1"
+    return out
 
 
 def _calls(log, tool):
@@ -802,6 +814,7 @@ def test_disabling_the_warm_start_removes_the_previous_profile_container(tmp_pat
 # already pulls. The route list is split on commas and blanks, as nginx's
 # renderer splits it.
 POLIS_API_UP = "up -d --no-deps --no-build --force-recreate polis-api"
+WRITERS_UP = "up -d --no-deps --no-build --force-recreate polis-api-writers"
 SHADOW_UP = "up -d --no-deps --no-build --force-recreate polis-api-shadow"
 SHADOW_TRANSPORT = '-r .services["polis-api-shadow"].environment.POLIS_API_DB_TRANSPORT // "tls"'
 
@@ -912,7 +925,9 @@ def test_the_shadow_service_starts_with_the_comment_observer_when_selected(tmp_p
     proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes=_writer_on(routes))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     calls = _compose(log)
-    assert [c for c in calls if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP, SHADOW_UP]
+    has_writer = "postVotes" in routes.replace(",", " ").split()
+    assert [c for c in calls if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP] + (
+        [WRITERS_UP] if has_writer else []) + [SHADOW_UP]
     assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
     # One service, started once, on the polis-api digest; nothing else is pulled.
     assert calls.count(SHADOW_UP) == 1
@@ -936,15 +951,20 @@ def test_the_shadow_service_starts_with_the_comment_observer_when_selected(tmp_p
 @pytest.mark.parametrize("routes", ["votesShadow", "pca2,votesShadow", " pca2 , votesShadow ",
                                     "pca2 votesShadow", "votesRead,votesShadow", "votesShadow,postComments"])
 def test_the_vote_shadow_alone_leaves_the_comment_observer_off(tmp_path, routes):
-    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes)
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes=_writer_on(routes))
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert [c for c in _compose(log) if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP, SHADOW_UP]
-    # The override is what it was before the comment shadow existed: images only.
+    has_comment = "postComments" in routes.replace(",", " ").split()
+    assert [c for c in _compose(log) if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP] + (
+        [WRITERS_UP] if has_comment else []) + [SHADOW_UP]
     override = _override(tmp_path)
+    writers_block = (WRITERS_IMAGE_LINES + "    environment:\n" + COMMENT_WRITER_LINES) if has_comment else ""
     expected = "services:\n" + "".join(f"  {name}:\n    image: {IMAGES[name]}\n"
-                                       for name in ROLE_IMAGES["server"]) + SHADOW_IMAGE_LINES
+                                       for name in ROLE_IMAGES["server"]) + writers_block + SHADOW_IMAGE_LINES
     assert override == expected
-    assert "environment" not in override and "POLIS_API_POST_COMMENTS" not in override
+    if not has_comment:
+        assert "environment" not in override and "POLIS_API_POST_COMMENTS" not in override
+    else:
+        assert "POLIS_API_POST_COMMENTS" not in _service_block(override, "polis-api-shadow")
     # The composed switch is still read back, and must be empty.
     assert SHADOW_COMMENTS_SWITCH in _calls(log, "jq")
 
@@ -953,7 +973,7 @@ def test_the_vote_shadow_alone_leaves_the_comment_observer_off(tmp_path, routes)
                                     "commentsShadows", "xcommentsShadow", "commentsshadow", "CommentsShadow",
                                     "commentShadow", "postComments"])
 def test_no_shadow_selected_starts_no_shadow_service_and_writes_no_switch(tmp_path, routes):
-    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes)
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes=_writer_on(routes))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     calls = _compose(log)
     assert SHADOW_UP not in calls
@@ -961,7 +981,10 @@ def test_no_shadow_selected_starts_no_shadow_service_and_writes_no_switch(tmp_pa
     assert SHADOW_COMMENTS_SWITCH not in _calls(log, "jq")
     override = _override(tmp_path)
     assert override.endswith(SHADOW_IMAGE_LINES)
-    assert "environment" not in override and "POLIS_API_POST_COMMENTS" not in override
+    if "postComments" not in routes.replace(",", " ").split():
+        assert "environment" not in override and "POLIS_API_POST_COMMENTS" not in override
+    else:
+        assert "POLIS_API_POST_COMMENTS" not in _service_block(override, "polis-api-shadow")
     assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
 
 
@@ -1046,14 +1069,17 @@ def test_the_shadow_service_carries_the_comment_observers_settings_with_its_swit
     # The vote observer's settings are untouched.
     assert "- POLIS_API_POST_VOTES=observe" in lines
     assert "- POLIS_API_SHADOW_MAX_PER_SECOND=8" in lines
-    # Nothing else in the file names the comment handler's switch but the read
-    # shadow service, where it is empty too: the main polis-api takes it from
-    # the env document, as it takes the vote switch.
+    # The main read service, shadow service and read shadow all blank the
+    # comment writer switch; only polis-api-writers reads it from .env.
     main = compose.split("\n  polis-api:\n", 1)[1].split("\n\n", 1)[0]
-    assert "POLIS_API_POST_COMMENTS" not in main
+    assert [line.strip() for line in main.splitlines() if "POLIS_API_POST_COMMENTS=" in line] == ["- POLIS_API_POST_COMMENTS="]
+    writers = compose.split("\n  polis-api-writers:\n", 1)[1].split("\n\n", 1)[0]
+    assert [line.strip() for line in writers.splitlines() if "POLIS_API_POST_COMMENTS=" in line] == [
+        "- POLIS_API_POST_COMMENTS=${POLIS_API_POST_COMMENTS:-}"
+    ]
     reads = compose.split("\n  polis-api-shadow-reads:\n", 1)[1].split("\n\n", 1)[0]
     assert [line.strip() for line in reads.splitlines() if "POLIS_API_POST_COMMENTS=" in line] == ["- POLIS_API_POST_COMMENTS="]
-    assert compose.count("POLIS_API_POST_COMMENTS=") == 2
+    assert compose.count("POLIS_API_POST_COMMENTS=") == 4
 
 
 # The read-back also covers what makes the service the shadow service at all:
@@ -1132,7 +1158,8 @@ def test_a_wrong_comment_switch_is_still_refused_first(tmp_path, routes):
 def test_no_shadow_selected_reads_back_no_shadow_setting(tmp_path, routes):
     # Even a composition that would be refused is not read when no shadow
     # starts: the deploy is what it was.
-    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, shadow_settings_wrong="POLIS_API_ROLE")
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, shadow_settings_wrong="POLIS_API_ROLE",
+                        fakes=_writer_on(routes))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _settings_call() not in _calls(log, "jq")
     assert SHADOW_UP not in _compose(log)
@@ -1343,8 +1370,9 @@ def test_the_read_shadow_starts_last_when_selected(tmp_path, routes):
     calls = _compose(log)
     words = routes.replace(",", " ").split()
     write = "votesShadow" in words or "commentsShadow" in words
+    writers = "postVotes" in words or "postComments" in words
     assert [c for c in calls if c.startswith("up")] == UNCHANGED["server"] + [POLIS_API_UP] + (
-        [SHADOW_UP] if write else []) + [READS_UP]
+        [WRITERS_UP] if writers else []) + ([SHADOW_UP] if write else []) + [READS_UP]
     assert calls.count(READS_UP) == 1
     # The shared teardown removes the previous read shadow container too.
     assert calls.index("--profile rust-api down") < calls.index(UNCHANGED["server"][0])
@@ -1385,7 +1413,7 @@ def test_no_read_shadow_selected_starts_no_read_shadow_and_writes_nothing_of_it(
     override = _override(tmp_path)
     assert "polis-api-shadow-reads" not in override and "_READS=" not in override
     words = routes.replace(",", " ").split()
-    writer = "    environment:\n" + WRITER_LINES if "postVotes" in words else ""
+    writer = (WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES) if "postVotes" in words else ""
     expected = "services:\n" + "".join(f"  {name}:\n    image: {IMAGES[name]}\n" for name in ROLE_IMAGES["server"]) + \
         writer + SHADOW_IMAGE_LINES + (SHADOW_OBSERVE_LINES if "commentsShadow" in words else "")
     assert override == expected
@@ -2959,10 +2987,12 @@ def test_mismatched_blocs_switch_withdraws_only_blocs(tmp_path, routes, reads):
 # the hook wrote before the writer existed: polis-api's image and nothing more.
 
 API_IMAGE_LINES = f"  polis-api:\n    image: {IMAGES['polis-api']}\n"
+WRITERS_IMAGE_LINES = f"  polis-api-writers:\n    image: {IMAGES['polis-api']}\n"
 WRITER_LINES = ("      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n"
-                "      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=134217728\n")
+                "      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=67108864\n")
+COMMENT_WRITER_LINES = "      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n"
 CHECK_CALL = re.compile(r"-f docker-compose\.yml -f docker-compose\.images\.yml -f \S+/network\.json (-f - )?run --rm --no-deps -T "
-                        r"--name polis-vote-writer-check-[0-9]+ polis-api --check-vote-writer")
+                        r"--name polis-vote-writer-check-[0-9]+ polis-api-writers --check-vote-writer")
 # What the stand-in check writes to both of its streams, never printed.
 CHECK_LOGIN = "postgres://writer:secret@db.invalid/polis"
 
@@ -2977,7 +3007,20 @@ def _service_block(override, name):
 
 def _plan_calls(log):
     """The jq calls that read the vote writer's plan (VOTE_WRITER_PLAN)."""
-    return [c for c in _calls(log, "jq") if c.startswith("-r def switch: if . == null")]
+    return [
+        log[i][3:]
+        for i in range(len(log) - 1)
+        if log[i].startswith("jq -r def switch: if . == null") and "def code:" in log[i + 1]
+    ]
+
+
+def _comment_plan_calls(log):
+    """The jq calls that read the comment writer's plan (COMMENT_WRITER_PLAN)."""
+    return [
+        log[i][3:]
+        for i in range(len(log) - 1)
+        if log[i].startswith("jq -r def switch: if . == null") and "polis-api-writers" in log[i + 1]
+    ]
 
 
 def _check_calls(log):
@@ -3146,14 +3189,16 @@ def test_valid_further_switches_go_on_to_the_check(tmp_path, writer_env):
 
 
 @pytest.mark.parametrize("routes", ["pca2,postVotes", "postVotes", "pca2,postVotes,commentsShadow"])
-def test_with_the_vote_writer_on_the_main_api_gets_its_primary_and_cache_bound(tmp_path, routes):
+def test_with_the_vote_writer_on_the_writers_service_gets_its_primary_and_cache_bound(tmp_path, routes):
     proc, log = _writer_deploy(tmp_path, routes=routes)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     override = _override(tmp_path)
-    assert _service_block(override, "polis-api") == API_IMAGE_LINES + "    environment:\n" + WRITER_LINES
-    # For the main polis-api alone: the shadow's part is what it was.
+    assert _service_block(override, "polis-api") == API_IMAGE_LINES
+    assert _service_block(override, "polis-api-writers") == WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES
+    # For polis-api-writers alone: polis-api and polis-api-shadow stay untouched.
     assert override.count("POLIS_API_POST_VOTES_DATABASE_URL") == 1
     assert override.count("POLIS_API_WRITER_PRIORITIES_CACHE_BYTES") == 1
+    assert "POLIS_API_POST_VOTES" not in _service_block(override, "polis-api")
     assert "POLIS_API_POST_VOTES" not in _service_block(override, "polis-api-shadow")
     # The file names the interpolation, never an address: Compose resolves it.
     assert "postgres://" not in override
@@ -3162,16 +3207,20 @@ def test_with_the_vote_writer_on_the_main_api_gets_its_primary_and_cache_bound(t
     plans = _plan_calls(log)
     assert len(plans) == 2
     assert log.index(f"jq {plans[0]}") < log.index(f"docker pull {IMAGES['migrate']}")
+    assert WRITERS_UP in _compose(log)
     assert "postgres://" not in proc.stdout + proc.stderr
 
 
-def test_with_the_vote_writer_and_the_signing_keys_on_the_main_api_has_one_environment(tmp_path):
+def test_with_the_vote_writer_and_the_signing_keys_on_the_main_api_keeps_keys_only(tmp_path):
     proc, log = _writer_deploy(tmp_path, routes="pca2,postVotes,delphiEntitlements",
                                jwks_switches_on="POLIS_API_DELPHI_ENTITLEMENT_WRITES")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    block = _service_block(_override(tmp_path), "polis-api")
-    assert block == API_IMAGE_LINES + JWKS_MOUNT_LINES + WRITER_LINES
-    assert block.count("environment:") == 1
+    main_block = _service_block(_override(tmp_path), "polis-api")
+    writers_block = _service_block(_override(tmp_path), "polis-api-writers")
+    assert main_block == API_IMAGE_LINES + JWKS_MOUNT_LINES
+    assert writers_block == WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES
+    assert main_block.count("environment:") == 1
+    assert writers_block.count("environment:") == 1
 
 
 def test_the_delphi_box_override_never_names_the_vote_writer(tmp_path):
@@ -3199,7 +3248,7 @@ def test_the_check_runs_once_before_the_web_stack_is_stopped(tmp_path):
     assert CHECK_CALL.fullmatch(check), check
     name = check.split("--name ")[1].split()[0]
     model = json.loads((tmp_path / "probe-model.json").read_text())
-    assert model["services"]["polis-api"] == {"image": IMAGES["polis-api"], "labels": {"org.pol.is.writer-check-owner": name}}
+    assert model["services"]["polis-api-writers"] == {"image": IMAGES["polis-api"], "labels": {"org.pol.is.writer-check-owner": name}}
     assert model["networks"] == {"polis-net": {"name": "polis_polis-net", "external": True}}
     down = log.index(f"docker-compose {COMPOSE_FILES}--profile rust-api down")
     assert log.index(f"docker-compose {check}") < down
@@ -3539,3 +3588,106 @@ def test_the_hook_prints_no_secret_identifier_or_database_host(tmp_path, failure
     assert SENTINEL not in proc.stderr
     if failure == "db-secret":
         assert "Could not retrieve DB Secret" in proc.stdout
+
+
+# --- Writers' service off-state and comment writer plan (after_install.sh) ---
+
+@pytest.mark.parametrize("vote_switch", [None, "", "0"])
+@pytest.mark.parametrize("comment_switch", [None, "", "0"])
+@pytest.mark.parametrize("routes", ["", "pca2", "pca2,votesShadow,commentsShadow"])
+def test_both_writers_off_omits_writers_service_from_override_and_startup(
+    tmp_path, vote_switch, comment_switch, routes
+):
+    fakes = {}
+    if vote_switch is not None:
+        fakes["FAKE_POST_VOTES_SWITCH"] = vote_switch
+    if comment_switch is not None:
+        fakes["FAKE_POST_COMMENTS_SWITCH"] = comment_switch
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes=fakes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    override = _override(tmp_path)
+    assert "polis-api-writers:" not in override
+    assert "POLIS_API_POST_VOTES_DATABASE_URL" not in override
+    assert "POLIS_API_POST_COMMENTS_DATABASE_URL" not in override
+    assert "POLIS_API_WRITER_PRIORITIES_CACHE_BYTES" not in override
+    assert WRITERS_UP not in _compose(log)
+    assert _check_calls(log) == []
+    assert len(_comment_plan_calls(log)) == 2
+
+
+@pytest.mark.parametrize("switch", ["observe", "true", "yes", " 1", "1 ", "01", "1\n"])
+@pytest.mark.parametrize("routes", ["pca2,postComments", "pca2"])
+def test_a_malformed_comment_writer_switch_refuses_before_replacement(tmp_path, switch, routes):
+    proc, log = _deploy(
+        tmp_path, "server", rust_api_routes=routes,
+        fakes={"FAKE_POST_COMMENTS_SWITCH": switch},
+    )
+    assert proc.returncode != 0
+    assert "The comment writer's setting POLIS_API_POST_COMMENTS is malformed" in proc.stderr
+    _replaced_nothing(log)
+    assert not [c for c in _calls(log, "docker") if c.startswith(("pull", "run"))]
+
+
+@pytest.mark.parametrize("routes,switch", [
+    ("postComments", None), ("pca2,postComments", ""), (" postComments ", "0"),
+])
+def test_post_comments_route_without_switch_refuses_before_replacement(tmp_path, routes, switch):
+    fakes = {} if switch is None else {"FAKE_POST_COMMENTS_SWITCH": switch}
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, fakes=fakes)
+    assert proc.returncode != 0
+    assert "postComments is selected in RUST_API_ROUTES but POLIS_API_POST_COMMENTS is not 1" in proc.stderr
+    _replaced_nothing(log)
+
+
+@pytest.mark.parametrize("routes", ["", " , ", "pca2", "pca2,votesShadow", "postCommentsX", "PostComments"])
+def test_post_comments_switch_without_route_refuses_before_replacement(tmp_path, routes):
+    proc, log = _deploy(
+        tmp_path, "server", rust_api_routes=routes,
+        fakes={"FAKE_POST_COMMENTS_SWITCH": "1"},
+    )
+    assert proc.returncode != 0
+    assert "POLIS_API_POST_COMMENTS is 1 but postComments is not selected in RUST_API_ROUTES" in proc.stderr
+    _replaced_nothing(log)
+    assert "POLIS_API_POST_COMMENTS_DATABASE_URL" not in str(log)
+
+
+@pytest.mark.parametrize("main_env,expected", [
+    ({"POLIS_API_POST_VOTES": "1"}, "The vote writer's setting POLIS_API_POST_VOTES is malformed"),
+    ({"POLIS_API_POST_COMMENTS": "1"}, "The comment writer's setting POLIS_API_POST_COMMENTS is malformed"),
+])
+def test_writer_enabled_on_main_polis_api_refuses_before_replacement(tmp_path, main_env, expected):
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="pca2", main_writer_env=main_env)
+    assert proc.returncode != 0
+    assert expected in proc.stderr
+    _replaced_nothing(log)
+
+
+def test_comment_writer_on_alone_starts_writers_service_with_comment_url_only(tmp_path):
+    proc, log = _deploy(
+        tmp_path, "server", rust_api_routes="pca2,postComments",
+        fakes={"FAKE_POST_COMMENTS_SWITCH": "1"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    override = _override(tmp_path)
+    assert _service_block(override, "polis-api") == API_IMAGE_LINES
+    assert _service_block(override, "polis-api-writers") == (
+        WRITERS_IMAGE_LINES + "    environment:\n" + COMMENT_WRITER_LINES
+    )
+    assert "POLIS_API_POST_VOTES_DATABASE_URL" not in override
+    assert WRITERS_UP in _compose(log)
+    assert _check_calls(log) == []
+
+
+def test_both_writers_on_share_one_writers_service_override_block(tmp_path):
+    proc, log = _deploy(
+        tmp_path, "server", rust_api_routes="pca2,postVotes,postComments",
+        fakes={"FAKE_POST_VOTES_SWITCH": "1", "FAKE_POST_COMMENTS_SWITCH": "1"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    override = _override(tmp_path)
+    assert _service_block(override, "polis-api") == API_IMAGE_LINES
+    assert _service_block(override, "polis-api-writers") == (
+        WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES + COMMENT_WRITER_LINES
+    )
+    assert WRITERS_UP in _compose(log)
+    assert len(_check_calls(log)) == 1

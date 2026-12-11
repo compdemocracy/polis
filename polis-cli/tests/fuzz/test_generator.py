@@ -117,14 +117,24 @@ class GeneratorTests(unittest.TestCase):
 
 class DriverTests(unittest.TestCase):
     def test_classify_separates_rust_answers_from_handoffs(self):
-        routes = {'comments': {'path': '/api/v3/comments'}, 'pca2': {'path': '/api/v3/math/pca2'}}
+        routes = {
+            'comments': {'path': '/api/v3/comments'},
+            'postComments': {'path': '/api/v3/comments', 'method': 'POST'},
+            'postVotes': {'path': '/api/v3/votes', 'method': 'POST'},
+            'pca2': {'path': '/api/v3/math/pca2'},
+        }
         lines = ['GET /api/v3/comments 172.18.0.5:5100 200',
                  'GET /api/v3/comments 172.18.0.5:5100 304',
                  'GET /api/v3/comments 172.18.0.5:5100 : 172.18.0.4:5000 502 : 200',
+                 'POST /api/v3/comments 172.18.0.6:5103 : 172.18.0.4:5000 502 : 200',
                  'GET /api/v3/comments 172.18.0.4:5000 200',
+                 'POST /api/v3/votes 172.18.0.6:5103 200',
                  'POST /api/v3/votes 172.18.0.4:5000 200']
-        self.assertEqual(run.classify(lines, routes),
-                         {'comments': {'requests': 4, 'rust_answered': 2, 'rust_200': 1, 'handoffs': 1}})
+        self.assertEqual(run.classify(lines, routes), {
+            'comments': {'requests': 5, 'rust_answered': 2, 'rust_200': 1, 'handoffs': 2},
+            'postComments': {'requests': 1, 'rust_answered': 0, 'rust_200': 0, 'handoffs': 1},
+            'postVotes': {'requests': 2, 'rust_answered': 1, 'rust_200': 1, 'handoffs': 0},
+        })
 
     def test_known_difference_needs_command_and_every_path(self):
         registry = json.loads((Path(__file__).resolve().parent / 'known-differences.json').read_text())

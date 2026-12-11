@@ -56,7 +56,27 @@ def route_lines(log, contract):
     return [line for line in log.splitlines() if matches(line)]
 
 
-def routing_counts(lines):
+READ_PORT = ':5100'
+WRITERS_PORT = ':5103'
+RUST_PORTS = (READ_PORT, WRITERS_PORT)
+WRITER_ROUTES = frozenset({'postVotes', 'postComments'})
+SHARED_WRITER_PATH_ROUTES = frozenset({'comments', 'votesRead', 'votesRead:/api/v3/votes'})
+
+
+def route_ports(route):
+    """Expected Rust upstream port(s) for a differential route entry."""
+    if route in WRITER_ROUTES:
+        return (WRITERS_PORT,)
+    if route in SHARED_WRITER_PATH_ROUTES:
+        return RUST_PORTS
+    return (READ_PORT,)
+
+
+def has_rust_upstream(text, ports=RUST_PORTS):
+    return any(port in text for port in ports)
+
+
+def routing_counts(lines, *, ports=RUST_PORTS):
     served = fallback = 0
     for line in lines:
         fields = line.split()
@@ -64,9 +84,9 @@ def routing_counts(lines):
             continue
         # A named-location handoff separates upstream groups with a colon;
         # within-group retries use commas. Neither is a Rust success.
-        sole_rust = len(fields) == 4 and fields[2].endswith(':5100')
+        sole_rust = len(fields) == 4 and any(fields[2].endswith(port) for port in ports)
         served += sole_rust and fields[3] == '200'
-        fallback += ':5100' in line and not sole_rust
+        fallback += has_rust_upstream(line, ports) and not sole_rust
     return {'requests': len(lines), 'rust_200': served, 'rust_fallbacks': fallback}
 
 
@@ -173,7 +193,7 @@ class Stack:
         """Start every service; return the control port's generated tokens."""
         self.dc('up','-d','--pull','never','postgres','dynamodb','oidc-simulator','server','file-server')
         self.publish_keys()
-        self.dc('up','-d','--pull','never','polis-api','proxy','gateway')
+        self.dc('up','-d','--pull','never','polis-api','polis-api-writers','proxy','gateway')
         self.ready();self.tokens=self.get('/tokens')
         return self.tokens
 
@@ -182,7 +202,7 @@ class Stack:
         Fresh backend processes clear process caches between phases."""
         self.env['RUST_API_ROUTES']=switch
         if fresh_backends:
-            self.dc('restart','-t','1','server','dynamodb');self.ready();self.publish_keys();self.dc('restart','-t','1','polis-api')
+            self.dc('restart','-t','1','server','dynamodb');self.ready();self.publish_keys();self.dc('restart','-t','1','polis-api','polis-api-writers')
         self.dc('exec','-T','-e','RUST_API_ROUTES='+switch,
                 'proxy','/usr/local/bin/polis-rust-routes','--reload')
         # The proxy survives phase changes. After old workers drain, clear

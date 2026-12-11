@@ -337,14 +337,11 @@ class DeployHealthCheck(unittest.TestCase):
 
     def check_vote_health(self, selected, switches, accepted, writer='switch', mutation=None,
                           comments='switch', asked='settings'):
-        # writer='switch': the process reports its writer enabled exactly when
-        # the writer's switch is on, as polis-api does; None omits the section.
-        # asked='settings': the fourth argument the shell passes, only when
-        # postVotes is selected (ASKED); None passes none; any other value is
-        # passed as it is.
+        # Writers run in polis-api-writers (writers_ready, pool limit=1).
         source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
-        script = source.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]
-        pool = dict(readOnly=True, reachable=True, limit=8, acquireTimeoutMs=2000,
+        writers_body = source.split('writers_ready() {')[1]
+        script = writers_body.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]
+        pool = dict(readOnly=True, reachable=True, limit=1, acquireTimeoutMs=2000,
                     statementTimeoutMs=3000, maxLifetimeMs=300000)
         health = dict(status='ok', mathEnv='python', version='2.0.0', commit='a'*40,
                       pools=dict(common=pool),
@@ -453,18 +450,17 @@ class DeployHealthCheck(unittest.TestCase):
         # Not selected: the argument is never passed and never read, and the
         # writer must still not report itself enabled, as before.
         for selected in ('', 'pca2', 'pca2,comments', 'postVotesX'):
-            switches = ['POLIS_API_COMMENT_READS'] if 'comments' in selected else []
             with self.subTest(selected=selected):
-                self.check_vote_health(selected, switches, True, writer=None)
-                self.check_vote_health(selected, switches, True,
+                self.check_vote_health(selected, [], True, writer=None)
+                self.check_vote_health(selected, [], True,
                                        writer=self.writer_health(False))
 
     def test_vote_writer_selection_switch_matrix(self):
         from itertools import product
 
-        # Every combination of the write selector with comments, pca2 and the
-        # vote read selector: each switch is accepted exactly when its own
-        # selector is named.
+        # Every combination of write selectors with read switches on the writers
+        # service: only writer switches belong in polis-api-writers, never read
+        # switches (which belong in polis-api).
         names = ('POLIS_API_POST_VOTES', 'POLIS_API_COMMENT_READS', 'POLIS_API_VOTES_READS')
         for pca, comments, post, reads in product((False, True), repeat=4):
             selected = ','.join(name for name, enabled in zip(
@@ -473,7 +469,7 @@ class DeployHealthCheck(unittest.TestCase):
             for flags in product((False, True), repeat=3):
                 switches = [name for name, enabled in zip(names, flags) if enabled]
                 post_on, comment_on, reads_on = flags
-                accepted = post_on == post and comment_on == comments and reads_on == reads
+                accepted = post_on == post and not comment_on and not reads_on
                 with self.subTest(selected=selected, switches=switches):
                     self.check_vote_health(selected, switches, accepted)
 
@@ -498,11 +494,10 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_vote_health('postVotes', post, False, writer=writer)
         # Unselected, the writer must not report itself enabled.
         for selected in ('', 'pca2', 'pca2,comments'):
-            switches = ['POLIS_API_COMMENT_READS'] if 'comments' in selected else []
             for writer, accepted in ((None, True), (self.writer_health(False), True),
                                      (self.writer_health(True), False)):
                 with self.subTest(selected=selected, writer=writer):
-                    self.check_vote_health(selected, switches, accepted, writer=writer)
+                    self.check_vote_health(selected, [], accepted, writer=writer)
 
     def test_vote_writer_exact_selector_and_unrelated_switches(self):
         post = 'POLIS_API_POST_VOTES'
@@ -524,9 +519,8 @@ class DeployHealthCheck(unittest.TestCase):
         mutations = (None, 'statusCode', 'status', 'mathEnv', 'commit', 'version',
                      'routes', 'readOnly', 'reachable', 'limit', 'acquireTimeoutMs',
                      'statementTimeoutMs', 'maxLifetimeMs', 'unreachable',
-                     'missing-switches', 'missing-pool', 'bad-version-status',
-                     'cacheable-version', 'different-version')
-        switches = ['POLIS_API_COMMENT_READS', 'POLIS_API_POST_VOTES', 'POLIS_API_VERSION_READS']
+                     'missing-switches', 'missing-pool')
+        switches = ['POLIS_API_POST_VOTES']
         for mutation in mutations:
             with self.subTest(mutation=mutation):
                 self.check_vote_health('pca2,version,comments,postVotes', switches,
@@ -557,7 +551,7 @@ class DeployHealthCheck(unittest.TestCase):
         on = [self.COMMENT_HANDLER]
         busy = dict(self.comment_handler_health(True), served=7, handedBack=3)
         self.check_vote_health('postComments', on, True, comments=busy)
-        self.check_vote_health('comments,postComments', ['POLIS_API_COMMENT_READS', self.COMMENT_HANDLER], True)
+        self.check_vote_health('comments,postComments', [self.COMMENT_HANDLER], True)
         refused = [None, self.comment_handler_health(False),
                    dict(self.comment_handler_health(True), enabled='true'),
                    dict(self.comment_handler_health(True), enabled=1)]
@@ -611,13 +605,17 @@ class DeployHealthCheck(unittest.TestCase):
     def switch_table(self):
         import re
         source = (Path(__file__).resolve().parents[1] / 'validate_service.sh').read_text()
-        script = source.split("compose exec -T server node -e '")[1].split("\n    ' \"$RUST_API_ROUTES\"")[0]
-        body = script.split('const switchFor = new Map([')[1].split(']);')[0]
-        pairs = re.findall(r'\["([A-Za-z-]+)", "([A-Z_]+)"\]', body)
-        self.assertEqual(len(pairs), body.count('['), 'every line of the table must parse')
-        names = [name for name, _ in pairs]
+        all_pairs = []
+        for fn_name in ('polis_api_ready() {', 'writers_ready() {'):
+            section = source.split(fn_name, 1)[1]
+            script = section.split("compose exec -T server node -e '", 1)[1].split("\n    ' \"$RUST_API_ROUTES\"", 1)[0]
+            body = script.split('const switchFor = new Map([', 1)[1].split(']);', 1)[0]
+            pairs = re.findall(r'\["([A-Za-z-]+)", "([A-Z_]+)"\]', body)
+            self.assertEqual(len(pairs), body.count('['), 'every line of the table must parse')
+            all_pairs.extend(pairs)
+        names = [name for name, _ in all_pairs]
         self.assertEqual(len(names), len(set(names)), 'a route name may have one line')
-        return dict(pairs)
+        return dict(all_pairs)
 
     def templates(self):
         folder = self.REPO / 'file-server' / 'nginx' / 'rust-api'
@@ -688,14 +686,18 @@ class DeployHealthCheck(unittest.TestCase):
                     self.assertIn(('pattern', None), mine)
 
     def test_every_line_accepts_its_switch_exactly_when_its_name_is_selected(self):
+        writer_routes = {'postVotes', 'postComments'}
         for name, switch in self.switch_table().items():
             for selected, switches, accepted in (
                     (name, [switch], True), (name, [], False), ('', [switch], False),
                     ('pca2,' + name, [switch], True), (name + 'x', [switch], False)):
                 with self.subTest(selected=selected, switches=switches):
-                    self.check_vote_health(selected, switches, accepted,
-                                           writer=None if switch != 'POLIS_API_POST_VOTES' else 'switch',
-                                           comments='switch')
+                    if name in writer_routes:
+                        self.check_vote_health(selected, switches, accepted,
+                                               writer=None if switch != 'POLIS_API_POST_VOTES' else 'switch',
+                                               comments='switch')
+                    else:
+                        self.check_comments_health(selected, switches, accepted)
 
     def test_unrouted_switches_are_refused_whatever_is_selected(self):
         everything = ','.join(name for name in self.switch_table()
