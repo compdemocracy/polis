@@ -1378,3 +1378,494 @@ fn phase1_query_canceled_does_not_drop_healthy_socket_or_reconnect() {
     stop.store(true, Ordering::Relaxed);
     let _ = proxy_thread.join();
 }
+
+/// Starts a TCP proxy for `upstream_port` that intercepts the first matching
+/// frontend message on connection #1 (`conn_id == 1`), terminates matching PG
+/// backends with `pg_terminate_backend` (`FATAL 57P01`), forwards the server's
+/// `ErrorResponse(57P01)` without TCP `FIN`, and counts any subsequent frontend
+/// frames sent on connection #1 after `FATAL`.
+use std::sync::atomic::AtomicUsize;
+
+struct FatalProxy {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    accepted: Arc<AtomicUsize>,
+    post_fatal_frames: Arc<AtomicUsize>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn spawn_fatal_withheld_fin_proxy(
+    upstream_port: u16,
+    admin_cfg: postgres::Config,
+    app_name: &'static str,
+    trigger_on: fn(u8, &[u8]) -> bool,
+) -> FatalProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let post_fatal_frames = Arc::new(AtomicUsize::new(0));
+
+    let stop_bg = stop.clone();
+    let armed_bg = armed.clone();
+    let accepted_bg = accepted.clone();
+    let post_fatal_bg = post_fatal_frames.clone();
+    listener.set_nonblocking(true).unwrap();
+
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let conn_id = accepted_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_nodelay(true);
+                    let stop_c = stop_bg.clone();
+                    let armed_c = armed_bg.clone();
+                    let post_fatal_c = post_fatal_bg.clone();
+                    let admin_c = admin_cfg.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream_port))
+                        else {
+                            return;
+                        };
+                        let _ = server.set_nodelay(true);
+                        let mut len_buf = [0u8; 4];
+                        if client.read_exact(&mut len_buf).is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len - 4];
+                        if client.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        if server.write_all(&len_buf).is_err() || server.write_all(&body).is_err() {
+                            return;
+                        }
+                        let saw_fatal = Arc::new(AtomicBool::new(false));
+                        let saw_fatal_back = saw_fatal.clone();
+                        let stop_back = stop_c.clone();
+                        let mut cw = client.try_clone().unwrap();
+                        let mut sr = server.try_clone().unwrap();
+                        let back = std::thread::spawn(move || {
+                            let mut hdr = [0u8; 5];
+                            while sr.read_exact(&mut hdr).is_ok() {
+                                let plen =
+                                    u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                                if plen < 4 {
+                                    break;
+                                }
+                                let mut payload = vec![0u8; plen - 4];
+                                if sr.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                let is_57p01 =
+                                    hdr[0] == b'E' && payload.windows(5).any(|w| w == b"57P01");
+                                if cw.write_all(&hdr).is_err() || cw.write_all(&payload).is_err() {
+                                    break;
+                                }
+                                if is_57p01 {
+                                    saw_fatal_back.store(true, Ordering::SeqCst);
+                                    // Withhold TCP FIN while this connection stays open.
+                                    while !stop_back.load(Ordering::Relaxed) {
+                                        std::thread::sleep(Duration::from_millis(25));
+                                    }
+                                    return;
+                                }
+                            }
+                            if !saw_fatal_back.load(Ordering::SeqCst) {
+                                let _ = cw.shutdown(std::net::Shutdown::Both);
+                            }
+                        });
+                        let mut hdr = [0u8; 5];
+                        while client.read_exact(&mut hdr).is_ok() {
+                            let plen =
+                                u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                            if plen < 4 {
+                                break;
+                            }
+                            let mut payload = vec![0u8; plen - 4];
+                            if client.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            if saw_fatal.load(Ordering::SeqCst) {
+                                if hdr[0] != b'X' {
+                                    post_fatal_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                                while !stop_c.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                break;
+                            }
+                            if conn_id == 1
+                                && armed_c.load(Ordering::SeqCst)
+                                && trigger_on(hdr[0], &payload)
+                            {
+                                let mut admin = admin_c.connect(postgres::NoTls).unwrap();
+                                let killed = terminate_app_backends(&mut admin, app_name);
+                                assert!(killed >= 1, "expected backend {app_name} to terminate");
+                                // Wait briefly for PG's FATAL 57P01 frame to reach the client
+                                // before reading further frontend traffic.
+                                let wait_until = std::time::Instant::now() + Duration::from_secs(2);
+                                while !saw_fatal.load(Ordering::SeqCst)
+                                    && std::time::Instant::now() < wait_until
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                continue;
+                            }
+                            if server.write_all(&hdr).is_err()
+                                || server.write_all(&payload).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = server.shutdown(std::net::Shutdown::Both);
+                        let _ = back.join();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    FatalProxy {
+        port: proxy_port,
+        stop,
+        armed,
+        accepted,
+        post_fatal_frames,
+        handle,
+    }
+}
+
+#[test]
+fn prepared_phase1_fatal_at_deadline_does_not_return_dead_client_to_idle() {
+    let f = Fixture::new("lv_b2_prepared_fatal_deadline");
+    let upstream_port = f.db.config.get_ports()[0];
+    let FatalProxy {
+        port: proxy_port,
+        stop,
+        armed,
+        accepted,
+        post_fatal_frames,
+        handle: proxy_thread,
+    } = spawn_fatal_withheld_fin_proxy(
+        upstream_port,
+        f.db.config.clone(),
+        "polis-api-b2-fatal/1",
+        |tag, payload| {
+            tag == b'Q'
+                && payload
+                    .windows(12)
+                    .any(|w| w.eq_ignore_ascii_case(b"select 12345"))
+        },
+    );
+
+    let dbname = f.db.config.get_dbname().unwrap_or("postgres");
+    let proxy_cfg: postgres::Config = format!(
+        "postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable&application_name=polis-api-b2-fatal/1"
+    )
+    .parse()
+    .unwrap();
+    let rt = runtime();
+    rt.block_on(async {
+        let pool = db::Pool::writer(
+            Connector::Plain(Box::new(proxy_cfg)),
+            db::Limits {
+                size: 1,
+                acquire_timeout: Duration::from_millis(200),
+                statement_timeout: Duration::from_secs(1),
+                max_lifetime: Duration::from_secs(300),
+            },
+        );
+        // Warm one idle connection on conn #1.
+        let warm: i32 = pool
+            .with_writer_prepared(
+                None,
+                |c| Ok(c.query_one("SELECT 1", &[])?.get::<_, i32>(0)),
+                |_c, v| Ok(v),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm, 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Arm conn #1: Phase 1 receives real PG FATAL 57P01 with withheld FIN,
+        // and the setup deadline (5 s) expires before prepare returns Err.
+        armed.store(true, Ordering::SeqCst);
+        let failed: Result<()> = pool
+            .with_writer_prepared(
+                None,
+                |c| {
+                    let err = c.simple_query("SELECT 12345").unwrap_err();
+                    assert!(
+                        !c.is_closed(),
+                        "withheld FIN after FATAL 57P01 leaves is_closed() false"
+                    );
+                    std::thread::sleep(Duration::from_millis(5050));
+                    Err(err.into())
+                },
+                |_c, ()| Ok(()),
+            )
+            .await;
+        assert!(
+            failed.is_err(),
+            "expired setup deadline must fail without retry"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "expired setup deadline must not open a reconnect in the failed call"
+        );
+
+        // Immediately issue a follow-up writer call (well inside the 5 s idle-check
+        // window): the pool MUST NOT reuse the dead FATAL-classified conn #1.
+        let t0 = std::time::Instant::now();
+        let next: i32 = pool
+            .with_writer_prepared(
+                None,
+                |c| Ok(c.query_one("SELECT 42", &[])?.get::<_, i32>(0)),
+                |_c, v| Ok(v),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(next, 42);
+        assert_eq!(
+            post_fatal_frames.load(Ordering::SeqCst),
+            0,
+            "dead FATAL-classified connection must never receive a follow-up query"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "follow-up call must open a fresh connection instead of reusing dead conn #1"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "follow-up call must succeed promptly on fresh conn #2, took {elapsed:?}"
+        );
+    });
+    stop.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
+}
+
+#[test]
+fn phase1_fatal_with_withheld_fin_drops_dead_client_without_five_second_hang() {
+    let f = Fixture::new("lv_f1_drop_withheld_fin");
+    let upstream_port = f.db.config.get_ports()[0];
+    let dbname = f.db.config.get_dbname().unwrap_or("postgres");
+    let rt = runtime();
+
+    // Case 1: `with_writer_transaction` Phase 1 BEGIN receives FATAL 57P01 with withheld FIN.
+    {
+        let FatalProxy {
+            port: proxy_port,
+            stop,
+            armed,
+            accepted,
+            post_fatal_frames: _,
+            handle: proxy_thread,
+        } = spawn_fatal_withheld_fin_proxy(
+            upstream_port,
+            f.db.config.clone(),
+            "polis-api-f1-tx/1",
+            |tag, payload| {
+                tag == b'Q'
+                    && payload
+                        .windows(17)
+                        .any(|w| w.eq_ignore_ascii_case(b"START TRANSACTION"))
+            },
+        );
+        let proxy_cfg: postgres::Config = format!(
+            "postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable&application_name=polis-api-f1-tx/1"
+        )
+        .parse()
+        .unwrap();
+        rt.block_on(async {
+            let pool = db::Pool::writer(
+                Connector::Plain(Box::new(proxy_cfg)),
+                db::Limits {
+                    size: 1,
+                    acquire_timeout: Duration::from_millis(200),
+                    statement_timeout: Duration::from_secs(1),
+                    max_lifetime: Duration::from_secs(300),
+                },
+            );
+            let _: i32 = pool
+                .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |tx| {
+                    Ok(db::WriterTx::Commit(
+                        tx.query_one("SELECT 1", &[])?.get::<_, i32>(0),
+                    ))
+                })
+                .await
+                .unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            armed.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            let res: Result<i32> = pool
+                .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |tx| {
+                    Ok(db::WriterTx::Commit(
+                        tx.query_one("SELECT 7", &[])?.get::<_, i32>(0),
+                    ))
+                })
+                .await;
+            let elapsed = t0.elapsed();
+            assert_eq!(
+                res.expect("with_writer_transaction must recover on fresh conn #2"),
+                7
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "dropping FATAL conn #1 in with_writer_transaction must not hang for 5 s io timeout: took {elapsed:?}"
+            );
+        });
+        stop.store(true, Ordering::Relaxed);
+        let _ = proxy_thread.join();
+    }
+
+    // Case 2: `with_writer_prepared` Phase 1 prepare receives FATAL 57P01 with withheld FIN.
+    {
+        let FatalProxy {
+            port: proxy_port,
+            stop,
+            armed,
+            accepted,
+            post_fatal_frames: _,
+            handle: proxy_thread,
+        } = spawn_fatal_withheld_fin_proxy(
+            upstream_port,
+            f.db.config.clone(),
+            "polis-api-f1-prep/1",
+            |tag, payload| {
+                tag == b'Q'
+                    && payload
+                        .windows(12)
+                        .any(|w| w.eq_ignore_ascii_case(b"select 23456"))
+            },
+        );
+        let proxy_cfg: postgres::Config = format!(
+            "postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable&application_name=polis-api-f1-prep/1"
+        )
+        .parse()
+        .unwrap();
+        rt.block_on(async {
+            let pool = db::Pool::writer(
+                Connector::Plain(Box::new(proxy_cfg)),
+                db::Limits {
+                    size: 1,
+                    acquire_timeout: Duration::from_millis(200),
+                    statement_timeout: Duration::from_secs(1),
+                    max_lifetime: Duration::from_secs(300),
+                },
+            );
+            let _: i32 = pool
+                .with_writer_prepared(
+                    None,
+                    |c| Ok(c.query_one("SELECT 1", &[])?.get::<_, i32>(0)),
+                    |_c, v| Ok(v),
+                )
+                .await
+                .unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            armed.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            let res: Result<usize> = pool
+                .with_writer_prepared(
+                    None,
+                    |c| Ok(c.simple_query("SELECT 23456")?.len()),
+                    |_c, n| Ok(n),
+                )
+                .await;
+            let elapsed = t0.elapsed();
+            assert!(
+                res.expect("with_writer_prepared must recover on fresh conn #2") >= 1
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "dropping FATAL conn #1 in with_writer_prepared must not hang for 5 s io timeout: took {elapsed:?}"
+            );
+        });
+        stop.store(true, Ordering::Relaxed);
+        let _ = proxy_thread.join();
+    }
+
+    // Case 3: `pop_writer_cached` idle check_connection receives FATAL 57P01 with withheld FIN.
+    {
+        let FatalProxy {
+            port: proxy_port,
+            stop,
+            armed,
+            accepted,
+            post_fatal_frames: _,
+            handle: proxy_thread,
+        } = spawn_fatal_withheld_fin_proxy(
+            upstream_port,
+            f.db.config.clone(),
+            "polis-api-f1-idle/1",
+            |tag, _| tag == b'S',
+        );
+        let proxy_cfg: postgres::Config = format!(
+            "postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable&application_name=polis-api-f1-idle/1"
+        )
+        .parse()
+        .unwrap();
+        rt.block_on(async {
+            let pool = db::Pool::writer(
+                Connector::Plain(Box::new(proxy_cfg)),
+                db::Limits {
+                    size: 1,
+                    acquire_timeout: Duration::from_millis(200),
+                    statement_timeout: Duration::from_secs(1),
+                    max_lifetime: Duration::from_secs(300),
+                },
+            );
+            let _: i32 = pool
+                .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |tx| {
+                    Ok(db::WriterTx::Commit(
+                        tx.query_one("SELECT 1", &[])?.get::<_, i32>(0),
+                    ))
+                })
+                .await
+                .unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            // Wait past the 5 s idle-check threshold so pop_writer_cached runs check_connection().
+            tokio::time::sleep(Duration::from_millis(5100)).await;
+            armed.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            let res: Result<i32> = pool
+                .with_writer_transaction(None, "SET LOCAL lock_timeout='100ms'", |tx| {
+                    Ok(db::WriterTx::Commit(
+                        tx.query_one("SELECT 9", &[])?.get::<_, i32>(0),
+                    ))
+                })
+                .await;
+            let elapsed = t0.elapsed();
+            assert_eq!(
+                res.expect("pop_writer_cached must recover on fresh conn #2"),
+                9
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "dropping FATAL conn #1 in pop_writer_cached must not hang for 5 s io timeout: took {elapsed:?}"
+            );
+        });
+        stop.store(true, Ordering::Relaxed);
+        let _ = proxy_thread.join();
+    }
+}

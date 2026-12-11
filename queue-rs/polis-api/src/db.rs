@@ -370,6 +370,7 @@ impl Pool {
                     match check {
                         Ok(()) => Some((client, born)),
                         Err(error) => {
+                            client.close_now();
                             drop(client);
                             if Instant::now() >= setup_deadline {
                                 return Err(unavailable(error));
@@ -455,8 +456,10 @@ impl Pool {
                         WriterAttempt::Done(res) => (client, born, res.map_err(unavailable)),
                         WriterAttempt::RetryCached(first_err) => {
                             // Dead cached idle socket failed at BEGIN / SET LOCAL before
-                            // any write statement ran. Discard it and open at most one
-                            // fresh connection within the remaining setup bound.
+                            // any write statement ran. Discard it immediately without
+                            // waiting for peer FIN and open at most one fresh connection
+                            // within the remaining setup bound.
+                            client.close_now();
                             drop(client);
                             if Instant::now() >= setup_deadline {
                                 return Err(unavailable(first_err));
@@ -562,18 +565,21 @@ impl Pool {
                     match prep {
                         Ok(state) => (client, born, state),
                         Err(first_err) => {
-                            if !is_retryable_phase1_anyhow(&client, &first_err)
-                                || Instant::now() >= setup_deadline
-                            {
-                                if !client.is_closed()
+                            let retryable = is_retryable_phase1_anyhow(&client, &first_err);
+                            if !retryable || Instant::now() >= setup_deadline {
+                                if !retryable
+                                    && !client.is_closed()
                                     && born.elapsed() < pool.limits.max_lifetime
                                     && let Ok(mut idle) = pool.idle.lock()
                                     && idle.len() < pool.limits.size
                                 {
                                     idle.push((client, born, Instant::now()));
+                                } else {
+                                    client.close_now();
                                 }
                                 return Err(unavailable(first_err));
                             }
+                            client.close_now();
                             drop(client);
                             let (mut fresh, fresh_born) =
                                 pool.connect_observed(setup_deadline, &observation)?;
@@ -954,8 +960,13 @@ where
     match outcome {
         Ok(res) => WriterAttempt::Done(res),
         Err(WriterTxFail::Phase1(error)) => {
-            if cached && is_retryable_phase1_error(client, &error) {
-                WriterAttempt::RetryCached(error.into())
+            if is_retryable_phase1_error(client, &error) {
+                client.close_now();
+                if cached {
+                    WriterAttempt::RetryCached(error.into())
+                } else {
+                    WriterAttempt::Done(Err(error.into()))
+                }
             } else {
                 WriterAttempt::Done(Err(error.into()))
             }
