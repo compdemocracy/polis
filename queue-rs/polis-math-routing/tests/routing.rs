@@ -150,7 +150,7 @@ impl Db {
 
     /// The math worker mode, running routing weights jobs with `step`.
     fn worker(&self, step: impl Step + 'static) -> math::Worker {
-        let steps = Steps::new().with(Box::new(step));
+        let steps = Steps::routing(Box::new(step));
         math::start(&self.config(), steps).unwrap_or_else(|e| panic!("{e:?}"))
     }
 
@@ -634,8 +634,53 @@ fn a_superseded_chains_queued_job_is_never_started() {
     assert_eq!(db.job_state(old.job_id), "cancelled");
 }
 
+fn saved_start_after_stop(oversized: bool) {
+    let mut db = Db::new();
+    let mut s = one();
+    db.tick(1, 1);
+    let saved = due::due(db.pool().session(Session::Due).unwrap(), &s)
+        .unwrap()
+        .remove(0);
+    let first = the_one_admitted(&pass(&db, &s));
+    finish_all(
+        &db,
+        Fixed {
+            fail: Some(StepFailure::permanent("routing_plan_refused")),
+            code: CODE,
+        },
+    );
+    db.tick(1, 2);
+    if oversized {
+        s.max_capture_bytes = 1;
+    }
+    let acted = admission::act(&mut db.login(), &mut db.pool(), &s, &saved).unwrap();
+    assert!(matches!(acted.outcome, Outcome::Skipped(_)), "{acted:?}");
+    let current = due::read_views(&mut db.login(), &s)
+        .unwrap()
+        .remove(0)
+        .chain
+        .unwrap();
+    assert_eq!(current.root_job_id, first.root_job_id);
+    assert_eq!(current.state, ChainState::Stopped);
+    assert_eq!(
+        db.scalar::<i64>("SELECT count(*) FROM math_job_chains", &[]),
+        1
+    );
+    assert_eq!(db.jobs(), 1);
+}
+
 #[test]
-fn failed_routing_job_starts_a_new_chain_at_the_next_input_change() {
+fn stale_root_after_terminal_stop() {
+    saved_start_after_stop(false);
+}
+
+#[test]
+fn stale_refusal_after_terminal_stop() {
+    saved_start_after_stop(true);
+}
+
+#[test]
+fn failed_routing_job_stays_stopped_on_a_new_or_rewound_input() {
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -653,22 +698,11 @@ fn failed_routing_job_starts_a_new_chain_at_the_next_input_change() {
     for _ in 0..3 {
         assert!(pass(&db, &s).acted.is_empty());
     }
-    // The next update starts a new chain.
-    db.tick(1, 2);
-    let next = the_one_admitted(&pass(&db, &s));
-    assert_eq!((next.math_tick, next.previous_job_id), (2, None));
-    assert_ne!(next.root_job_id, first.root_job_id);
-    // And once again after another failure: no count of failures holds it back.
-    finish_all(
-        &db,
-        Fixed {
-            fail: Some(StepFailure::permanent("routing_plan_refused")),
-            code: CODE,
-        },
-    );
-    db.tick(1, 3);
-    let third = the_one_admitted(&pass(&db, &s));
-    assert_ne!(third.root_job_id, next.root_job_id);
+    for tick in [2, 0] {
+        db.tick(1, tick);
+        assert!(pass(&db, &s).acted.is_empty());
+    }
+    assert_eq!(db.jobs(), 1);
 }
 
 #[test]
@@ -755,16 +789,16 @@ fn the_due_query_reads_only_the_newest_chain_of_a_key() {
     // due query never reads past the newest chain of a key.
     let mut db = Db::new();
     let s = one();
-    let fail = || Fixed {
-        fail: Some(StepFailure::permanent("routing_plan_refused")),
+    let fail = |failure| Fixed {
+        fail: Some(failure),
         code: CODE,
     };
     db.tick(1, 4);
     let older = the_one_admitted(&pass(&db, &s));
-    finish_all(&db, fail());
+    finish_all(&db, fail(StepFailure::retry("routing_reads_failed")));
     db.tick(1, 5);
     let newer = the_one_admitted(&pass(&db, &s));
-    finish_all(&db, fail());
+    finish_all(&db, fail(StepFailure::permanent("routing_plan_refused")));
     assert_eq!(db.chain(older.root_job_id).state, ChainState::Stopped);
     assert_eq!(db.chain(newer.root_job_id).state, ChainState::Stopped);
     // Tick 5: due by the older stopped chain (4), not by the newer (5).
@@ -798,7 +832,8 @@ fn no_stop_ends_because_time_passed() {
         .unwrap();
     assert!(pass(&db, &s).acted.is_empty());
     assert_eq!(db.chain(first.root_job_id).state, ChainState::Stopped);
-    // An in-flight job, a day old, still holds its chain.
+    // An in-flight job on the other rule still holds its chain a day later.
+    let s = settings(&[1], &[RuleConfig::Uniform1], 1);
     db.tick(1, 2);
     let second = the_one_admitted(&pass(&db, &s));
     db.su
@@ -1228,7 +1263,7 @@ fn repeated_refusals_after_an_ended_chain_add_no_chain_and_no_queue_job() {
         assert!(pass(&db, &s).acted.is_empty());
     }
     assert_eq!(db.chain(root).state, ChainState::Stopped);
-    // After a chain whose job died, the same.
+    // After a chain whose job was lost, the same.
     s.max_capture_bytes = 4 * 1024 * 1024;
     db.tick(1, 5);
     let second = the_one_admitted(&pass(&db, &s));
@@ -1236,7 +1271,7 @@ fn repeated_refusals_after_an_ended_chain_add_no_chain_and_no_queue_job() {
     finish_all(
         &db,
         Fixed {
-            fail: Some(StepFailure::permanent("routing_plan_refused")),
+            fail: Some(StepFailure::retry("routing_reads_failed")),
             code: CODE,
         },
     );

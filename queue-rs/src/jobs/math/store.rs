@@ -36,8 +36,20 @@ pub const ADMISSION_SCHEMA: &str = "polis-math.admission/1";
 pub const MANIFEST_SCHEMA: &str = "polis-jobs.output-manifest/1";
 
 /// Bounds on every transaction of the math worker's connection.
-pub(crate) const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
+pub const BOUNDS: &str = "SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'; \
      SET LOCAL idle_in_transaction_session_timeout='30s'; SET LOCAL TimeZone='UTC'";
+
+/// Lock the routing job before its chain, as retention does. The executor
+/// can call the heartbeat but cannot lock the jobs table directly. A null
+/// owner cannot own any lease, so this takes the job lock without extending
+/// a lease or changing the queue version. False means the job was pruned.
+pub fn lock_routing_job(tx: &mut postgres::Transaction<'_>, env: &str, job: Uuid) -> Result<bool> {
+    let row = tx.query_one(
+        "SELECT (public.pq_heartbeat($1,$2,NULL::uuid,NULL::uuid,NULL::bigint)->>'job_id') IS NOT NULL",
+        &[&env, &job],
+    )?;
+    Ok(row.try_get(0)?)
+}
 
 /// The same bounds for the whole session of the math worker's own
 /// connection (the startup `options`), so a statement outside a transaction
@@ -1183,6 +1195,19 @@ pub const SETTLE_WAIT: Duration = Duration::from_secs(35);
 /// and the statement ends 5 s after that whatever it waits for; then the answer
 /// is `Open`.
 pub fn settle(db: &mut Client, lease: &Lease, wait: Duration) -> Result<Settled> {
+    settle_attempt(db, lease, wait, "succeeded", None)
+}
+
+/// Both failure and success commit while holding the queue row. The queue's
+/// terminal attempt ID identifies the accepted owner and epoch. For a
+/// failure, also require the accepted queue state and its recorded error.
+pub(super) fn settle_attempt(
+    db: &mut Client,
+    lease: &Lease,
+    wait: Duration,
+    state: &str,
+    error: Option<&str>,
+) -> Result<Settled> {
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
@@ -1220,7 +1245,8 @@ pub fn settle(db: &mut Client, lease: &Lease, wait: Duration) -> Result<Settled>
     // server undoes the call.
     let _ = tx.rollback();
     let mine = reply["attempt_id"].as_str() == Some(lease.attempt_id.to_string().as_str());
-    Ok(if mine && reply["state"] == "succeeded" {
+    let matches_error = error.is_none_or(|code| reply["last_error_code"].as_str() == Some(code));
+    Ok(if mine && reply["state"] == state && matches_error {
         Settled::Committed
     } else {
         Settled::NotCommitted
