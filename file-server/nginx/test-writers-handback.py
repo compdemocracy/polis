@@ -158,7 +158,7 @@ def main():
                  "polis-api", "polis-api-writers", "nginx-proxy"])
             port = int(run([*compose, "port", "nginx-proxy", "80"]).stdout.strip().rsplit(":", 1)[1])
 
-            vote_probe = '{"conversation_id":"2ready","tid":0,"vote":-1}'
+            vote_probe = '{"conversation_id":"2ready","tid":0,"vote":0}'
             for _ in range(80):
                 try:
                     st1, b1 = request(port, "GET", "/api/v3/math/pca2")
@@ -176,9 +176,9 @@ def main():
             else:
                 raise AssertionError("nginx-proxy and stub upstreams did not become ready")
 
-            vote_body = '{"conversation_id":"2demo1","tid":0,"vote":-1}'
+            vote_body = '{"conversation_id":"2demo1","tid":0,"vote":0}'
             comment_body = '{"conversation_id":"2demo1","txt":"hello"}'
-            vote_hb = '{"conversation_id":"2demo2","tid":0,"vote":-1,"handback":true}'
+            vote_hb = '{"conversation_id":"2demo2","tid":0,"vote":0,"handback":true}'
             comment_hb = '{"conversation_id":"2demo2","txt":"hello","handback":true}'
 
             # 1. With polis-api-writers up: reads -> polis-api:5100, writes -> polis-api-writers:5103.
