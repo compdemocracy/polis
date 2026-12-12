@@ -61,7 +61,7 @@
     "eslint-plugin-react-hooks": "^5.2.0",
     "event-hooks-webpack-plugin": "~2.3.0",
     "file-loader": "~6.2.0",
-    "glob": "~8.1.0",
+    "glob": "~15.0.0",
     "handlebars-loader": "~1.7.3",
     "html-webpack-plugin": "~5.6.3",
     "imports-loader": "~4.0.1",
@@ -74,6 +74,6 @@
     "webpack": "~5.99.9",
     "webpack-cli": "~4.10.0",
     "webpack-dev-middleware": "~4.3.0",
-    "webpack-dev-server": "~4.15.2"
+    "webpack-dev-server": "~6.1.0"
   }
 }
