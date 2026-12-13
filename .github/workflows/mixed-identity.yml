@@ -1,23 +1,34 @@
 name: Mixed participant admission
 on:
   pull_request:
-    paths:
-      - 'ci/host_ports.py'
-      - 'ci/test_host_ports.py'
-      - 'ci/local/**'
-      - 'Makefile'
-      - "server/src/auth/**"
-      - "server/src/invites/**"
-      - "server/src/participant.ts"
-      - "server/postgres/migrations/**"
-      - "queue-rs/polis-auth/**"
-      - "queue-rs/polis-api/conformance/mixed-identity*"
-      - ".github/workflows/mixed-identity.yml"
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  small:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether mixed-identity paths changed
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 ci/workflow_path_filter.py match \
+            --workflow mixed-identity \
+            --event "$EVENT" \
+            --base-sha "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  small-run:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -46,3 +57,19 @@ jobs:
         with:
           name: mixed-identity-results
           path: mixed-identity-artifacts/
+
+  small:
+    needs: [changes, small-run]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify required mixed-identity status
+        run: |
+          python3 ci/workflow_path_filter.py check-result \
+            --name small \
+            --changes-result "${{ needs.changes.result }}" \
+            --changed "${{ needs.changes.outputs.run }}" \
+            --result "${{ needs.small-run.result }}"

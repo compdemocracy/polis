@@ -1,0 +1,13 @@
+# Narrow root context to client-participation-alpha and build identity inputs.
+**
+!VERSION
+!VERSION_STABLE_COMMIT
+!scripts/
+!scripts/build_identity.py
+!scripts/build-identity.cjs
+!client-participation-alpha/
+!client-participation-alpha/**
+client-participation-alpha/node_modules
+client-participation-alpha/dist
+**/.env
+**/.env.*

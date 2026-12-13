@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.4
 # ---- Stage 0: polis-jobs, the queue worker daemon (queue-rs) ----
 # Built from the named build context `queue-rs` (the repository's queue-rs/
 # directory): compose passes it as additional_contexts; a plain build passes
@@ -20,7 +21,9 @@ COPY --from=queue-rs . .
 # worker (docker-compose.yml: scores-worker), is built by a command of its own:
 # in one command cargo gives a shared dependency every package's features, and
 # polis-math-routing's would change how the other four are compiled.
-RUN --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
+    --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
     cargo build --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
       --bin polis-jobs --bin polis-delphi-shadow --bin polis-topic-map --bin polis-topic-names \
  && cp target/release/polis-jobs /polis-jobs \
@@ -38,7 +41,9 @@ RUN --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
 
 # Explicit reference binary; never copied into the final image.
 FROM polis-jobs AS polis-jobs-test
-RUN --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
+    --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
     cargo build --release --locked --features graph-test-models --bin polis-jobs --bin polis-delphi-shadow \
  && cp target/release/polis-jobs /polis-jobs-test \
  && cp target/release/polis-delphi-shadow /polis-delphi-shadow-test
@@ -138,8 +143,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       (ls -lhR /usr/local/lib/python3.12/site-packages/nvidia || echo "NVIDIA directory not found.") && \
       (ls -lhR /usr/local/lib/python3.12/site-packages/torch/lib/*cuda* || echo "No CUDA libs in torch/lib.")
 
-# ---- Stage 2: Final ----
-FROM trust AS final
+# ---- Stage 2a: Runtime base (OS packages + RDS CA; independent of app & Rust edits) ----
+FROM trust AS runtime-deps
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -159,6 +164,9 @@ RUN mkdir -p /etc/polis \
 
 WORKDIR /app
 
+# ---- Stage 2b: Final ----
+FROM runtime-deps AS final
+
 # The embedding model's pinned files and their lock (read when
 # DELPHI_EMBED_MODEL_PATH names them; the lock is also the one a by-name load of
 # the default model is checked against; see the embedding-model stage).
@@ -167,25 +175,6 @@ COPY --from=embedding-model /opt/polis/embedding /opt/polis/embedding
 # Copy installed packages from builder stage
 COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
-
-# The queue worker daemon. polis-jobs.service on a worker box runs this image
-# with the command `polis-jobs` (cdk/launchTemplates.ts); every other service
-# keeps the CMD below and never starts it. It exits 0 at once unless
-# POLIS_JOBS_ENABLED=1.
-COPY --from=polis-jobs /polis-jobs /usr/local/bin/polis-jobs
-# The Delphi shadow's scheduler (queue-rs/src/shadow). Nothing starts it but
-# the profile-gated delphi-shadow-scheduler service; it exits 0 at once unless
-# DELPHI_SHADOW_ENABLED=1.
-COPY --from=polis-jobs /polis-delphi-shadow /usr/local/bin/polis-delphi-shadow
-# The topic map's generator. Nothing runs it unless a run's daemon sets
-# DELPHI_TOPIC_MAP_DOCUMENT=1.
-COPY --from=polis-jobs /polis-topic-map /usr/local/bin/polis-topic-map
-# The topic namer. Nothing runs it unless a run is given --namer, and no
-# admission gives one yet.
-COPY --from=polis-jobs /polis-topic-names /usr/local/bin/polis-topic-names
-# The comment scores worker. Nothing starts it but the profile-gated
-# scores-worker service; it exits 0 at once unless POLIS_JOBS_ROUTING_WORKER=1.
-COPY --from=polis-jobs /polis-routing-jobs /usr/local/bin/polis-routing-jobs
 
 # Copy source code from builder stage (already built into the package)
 COPY --from=builder /app/polismath/ ./polismath/
@@ -204,6 +193,25 @@ RUN chmod +x run_delphi.py scripts/setup_ollama.sh
 # non-served label (P-078 PR-H): polismath/tools/engine_rebuild.py.
 RUN install -d /opt/polis-unflip && \
     install -m 0755 scripts/engine-rebuild /opt/polis-unflip/engine-rebuild
+
+# The queue worker daemon. polis-jobs.service on a worker box runs this image
+# with the command `polis-jobs` (cdk/launchTemplates.ts); every other service
+# keeps the CMD below and never starts it. It exits 0 at once unless
+# POLIS_JOBS_ENABLED=1.
+COPY --from=polis-jobs /polis-jobs /usr/local/bin/polis-jobs
+# The Delphi shadow's scheduler (queue-rs/src/shadow). Nothing starts it but
+# the profile-enabled delphi-shadow-scheduler service; it exits 0 at once unless
+# DELPHI_SHADOW_ENABLED=1.
+COPY --from=polis-jobs /polis-delphi-shadow /usr/local/bin/polis-delphi-shadow
+# The topic map's generator. Nothing runs it unless a run's daemon sets
+# DELPHI_TOPIC_MAP_DOCUMENT=1.
+COPY --from=polis-jobs /polis-topic-map /usr/local/bin/polis-topic-map
+# The topic namer. Nothing runs it unless a run is given --namer, and no
+# admission gives one yet.
+COPY --from=polis-jobs /polis-topic-names /usr/local/bin/polis-topic-names
+# The comment scores worker. Nothing starts it but the profile-enabled
+# scores-worker service; it exits 0 at once unless POLIS_JOBS_ROUTING_WORKER=1.
+COPY --from=polis-jobs /polis-routing-jobs /usr/local/bin/polis-routing-jobs
 
 # The Datadog tracer (the ddtrace package stays installed) wraps the job poller
 # only when DD_TRACE_ENABLED=true. With no Datadog agent listening, ddtrace-run
@@ -233,12 +241,8 @@ CMD ["bash", "-c", "\
   fi \
 "]
 
-# ---- Stage 3: Test ----
-# Extends final stage with dev dependencies for CI/testing
-FROM final AS test
-COPY --from=polis-jobs-test /polis-jobs-test /usr/local/bin/polis-jobs
-COPY --from=polis-jobs-test /polis-delphi-shadow-test /usr/local/bin/polis-delphi-shadow
-COPY tests/job_graph/graph_test_models.py tests/job_graph/job-test-models.json /app/scripts/
+# ---- Stage 3a: Test build tools (immune to both queue-rs/ and delphi/ source edits) ----
+FROM runtime-deps AS test-tools
 
 # Install build tools needed for dev dependencies (e.g., line-profiler), and
 # jq: the deploy-hook tests run the hook's jq programs with the real jq.
@@ -251,14 +255,36 @@ RUN apt-get update && \
     && apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Copy uv from builder for faster package installation
-COPY --from=builder /opt/uv/uv /usr/local/bin/uv
+# Copy uv from official image so builder source edits do not invalidate this layer
+COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /usr/local/bin/uv
 ENV UV_SYSTEM_PYTHON=1
+
+# ---- Stage 3b: Test ----
+FROM test-tools AS test
+COPY --from=embedding-model /opt/polis/embedding /opt/polis/embedding
+COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=builder /usr/local/bin /usr/local/bin
+COPY --from=builder /app/polismath/ ./polismath/
+COPY --from=builder /app/scripts/ ./scripts/
+COPY --from=builder /app/umap_narrative/ ./umap_narrative/
+COPY --from=builder /app/*.py ./
+RUN mkdir -p data && chmod +x run_delphi.py scripts/setup_ollama.sh && \
+    install -d /opt/polis-unflip && \
+    install -m 0755 scripts/engine-rebuild /opt/polis-unflip/engine-rebuild
+EXPOSE 8080
+
 COPY pyproject.toml .
 
-# Install dev dependencies (pytest, etc.) using caching
+# Install dev dependencies (pytest, etc.) using caching; never invalidated by queue-rs/ edits.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install ".[dev]"
+
+COPY --from=polis-jobs /polis-topic-map /usr/local/bin/polis-topic-map
+COPY --from=polis-jobs /polis-topic-names /usr/local/bin/polis-topic-names
+COPY --from=polis-jobs /polis-routing-jobs /usr/local/bin/polis-routing-jobs
+COPY --from=polis-jobs-test /polis-jobs-test /usr/local/bin/polis-jobs
+COPY --from=polis-jobs-test /polis-delphi-shadow-test /usr/local/bin/polis-delphi-shadow
+COPY tests/job_graph/graph_test_models.py tests/job_graph/job-test-models.json /app/scripts/
 
 # Default command for test container (can be overridden)
 CMD ["tail", "-f", "/dev/null"]

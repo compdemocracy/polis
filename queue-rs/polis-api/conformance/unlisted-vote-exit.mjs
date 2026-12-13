@@ -69,7 +69,8 @@ http {
   }
   const test = "post_votes::tests::first_contact::unlisted_exit_revocation_counts_final_handbacks";
   process.env.POLIS_TEST_UNLISTED_PROXY_DIR = dir;
-  const child = spawn("cargo", ["test", "--locked", "-p", "polis-api", "--features", "db-tests",
+  const features = process.env.POLIS_API_TEST_FEATURES || "db-tests";
+  const child = spawn("cargo", ["test", "--locked", "-p", "polis-api", "--features", features,
     "--bin", "polis-api", test, "--", "--exact"], {
     stdio: "inherit",
   });

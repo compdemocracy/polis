@@ -38,18 +38,13 @@ jobs:
         id: paths
         env:
           EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          set -euo pipefail
-          if [ "$EVENT" != pull_request ]; then echo "run=true" >> "$GITHUB_OUTPUT"; echo "full campaign: $EVENT"; exit 0; fi
-          # --no-renames: a rename lists both the removed and the added path, so moving a
-          # file out of a campaign directory still counts as touching that directory.
-          changed=$(git diff --name-only --no-renames HEAD^1...HEAD)
-          printf '%s\n' "$changed" | sed 's/^/changed: /'
-          if printf '%s\n' "$changed" | grep -Eq '^(ci/host_ports\.py$|ci/test_host_ports\.py$|coordinator-rs/|delphi/|math/|server/|\.github/workflows/coordinator-ci\.yml$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; echo "campaign paths changed: running"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"; echo "no campaign path changed: the required check passes without replay"
-          fi
+          python3 ci/workflow_path_filter.py match \
+            --workflow coordinator \
+            --event "$EVENT" \
+            --base-sha "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.paths.outputs.run == 'true'
         with:

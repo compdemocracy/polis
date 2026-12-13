@@ -214,7 +214,7 @@ impl Drop for Pool {
 
 impl Pool {
     /// Keep all connections occupied until a test releases the permit.
-    #[cfg(all(test, feature = "db-tests"))]
+    #[cfg(all(test, feature = "db-tests", feature = "paused-clock-tests"))]
     pub(crate) fn hold_all_slots(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         Ok(self
             .permits

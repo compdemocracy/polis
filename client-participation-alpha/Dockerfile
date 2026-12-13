@@ -3,6 +3,14 @@ FROM node:24.22.1-alpine
 RUN apk add --no-cache 'ca-certificates>=20261020-r0'
 WORKDIR /app
 
+COPY client-participation-alpha/package*.json ./
+RUN apk add --no-cache python3
+RUN npm config set fetch-retries 5 && \
+    npm config set fetch-retry-mintimeout 20000 && \
+    npm config set fetch-retry-maxtimeout 120000
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+COPY client-participation-alpha/. .
+
 ARG PUBLIC_SERVICE_URL
 ARG INTERNAL_SERVICE_URL
 ARG OIDC_CACHE_KEY_PREFIX
@@ -14,14 +22,6 @@ ENV INTERNAL_SERVICE_URL=$INTERNAL_SERVICE_URL
 ENV PUBLIC_OIDC_CACHE_KEY_PREFIX=$OIDC_CACHE_KEY_PREFIX
 ENV PUBLIC_OIDC_CACHE_KEY_ID_TOKEN_SUFFIX=$OIDC_CACHE_KEY_ID_TOKEN_SUFFIX
 ENV PUBLIC_AUTH_NAMESPACE=$PUBLIC_AUTH_NAMESPACE
-
-COPY client-participation-alpha/package*.json ./
-RUN apk add --no-cache python3
-RUN npm config set fetch-retries 5 && \
-    npm config set fetch-retry-mintimeout 20000 && \
-    npm config set fetch-retry-maxtimeout 120000
-RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
-COPY client-participation-alpha/. .
 
 ARG GIT_HASH=unknown
 ARG POLIS_BUILD_DISTANCE=unknown

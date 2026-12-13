@@ -107,3 +107,7 @@ releases/
 
 # Public templates are runtime inputs of the importer source-binding check.
 !delphi/example.env
+
+# Rust build outputs (excluded from repository-root image contexts)
+queue-rs/target
+polis-cli/target

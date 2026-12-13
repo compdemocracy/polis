@@ -34,7 +34,31 @@ jobs:
     - name: The vote-path golden never changes together with server code
       run: sh ci/vote_path_golden_guard.sh "origin/${{ github.base_ref }}"
 
-  server-integration-tests:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Decide whether server-integration paths changed
+      id: filter
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        python3 ci/workflow_path_filter.py match \
+          --workflow server-integration \
+          --event "$EVENT" \
+          --base-sha "$BASE_SHA" \
+          --github-output "$GITHUB_OUTPUT"
+
+  server-integration-run:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     
     steps:
@@ -82,3 +106,19 @@ jobs:
         path: server/coverage
         if-no-files-found: ignore
 
+  server-integration-tests:
+    needs: [changes, server-integration-run]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify required server-integration status
+      run: |
+        python3 ci/workflow_path_filter.py check-result \
+          --name server-integration \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.run }}" \
+          --result "${{ needs.server-integration-run.result }}"

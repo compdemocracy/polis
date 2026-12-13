@@ -817,6 +817,7 @@ pub(crate) mod database {
         }
     }
 
+    #[cfg(feature = "paused-clock-tests")]
     pub(crate) fn waiting_writer_on(config: &postgres::Config, public_pem: &[u8]) -> Writer {
         Writer::new(
             |_| Ok(Connector::Plain(Box::new(config.clone()))),

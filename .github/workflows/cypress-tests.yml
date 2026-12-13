@@ -24,7 +24,31 @@ jobs:
   # splits the specs into shards that each run the whole stack from those
   # images, and the `cypress-run` job puts the shards back together: it proves
   # every spec ran in exactly one shard and adds up the counts per suite.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Decide whether E2E paths changed
+      id: filter
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        python3 ci/workflow_path_filter.py match \
+          --workflow cypress-tests \
+          --event "$EVENT" \
+          --base-sha "$BASE_SHA" \
+          --github-output "$GITHUB_OUTPUT"
+
   images:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     uses: ./.github/workflows/test-images.yml
     with:
       # This workflow runs on every push, so it is the one that keeps the cache.
@@ -32,7 +56,8 @@ jobs:
 
   cypress:
     name: cypress shard ${{ matrix.shard }}
-    needs: images
+    needs: [changes, images]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -90,23 +115,35 @@ jobs:
         if-no-files-found: ignore
 
   cypress-run:
-    needs: cypress
+    needs: [changes, images, cypress]
     if: always()
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Verify required E2E status
+      run: |
+        python3 ci/workflow_path_filter.py check-result \
+          --name images \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.run }}" \
+          --result "${{ needs.images.result }}"
+        python3 ci/workflow_path_filter.py check-result \
+          --name cypress \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.run }}" \
+          --result "${{ needs.cypress.result }}"
 
     - name: Download shard results
+      if: needs.changes.outputs.run == 'true'
       uses: actions/download-artifact@v4
       with:
         pattern: e2e-shard-*
         path: e2e-results
 
     - name: Combine shards (every spec exactly once, counts per suite)
+      if: needs.changes.outputs.run == 'true'
       run: bash ci/local/e2e.sh combine e2e-results/e2e-shard-*
-
-    - name: Every shard passed
-      run: |
-        echo "shards: ${{ needs.cypress.result }}"
-        test "${{ needs.cypress.result }}" = success

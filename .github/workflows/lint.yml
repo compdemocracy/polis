@@ -9,7 +9,30 @@ on:
     types: ["opened", "reopened", "synchronize"]
 
 jobs:
-  eslint:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Decide whether lint paths changed
+      id: filter
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        python3 ci/workflow_path_filter.py match \
+          --workflow lint \
+          --event "$EVENT" \
+          --base-sha "$BASE_SHA" \
+          --github-output "$GITHUB_OUTPUT"
+
+  eslint-run:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -35,3 +58,18 @@ jobs:
     - name: Run lint checks
       run: make check-lint
 
+  eslint:
+    needs: [changes, eslint-run]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify required lint status
+      run: |
+        python3 ci/workflow_path_filter.py check-result \
+          --name eslint \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.run }}" \
+          --result "${{ needs.eslint-run.result }}"

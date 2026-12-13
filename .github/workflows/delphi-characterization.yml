@@ -23,7 +23,30 @@ permissions:
   contents: read
 
 jobs:
-  replay:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether delphi-characterization paths changed
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 ci/workflow_path_filter.py match \
+            --workflow delphi-characterization \
+            --event "$EVENT" \
+            --base-sha "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  replay-run:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -58,3 +81,19 @@ jobs:
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  replay:
+    needs: [changes, replay-run]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify required delphi-characterization status
+        run: |
+          python3 ci/workflow_path_filter.py check-result \
+            --name replay \
+            --changes-result "${{ needs.changes.result }}" \
+            --changed "${{ needs.changes.outputs.run }}" \
+            --result "${{ needs.replay-run.result }}"

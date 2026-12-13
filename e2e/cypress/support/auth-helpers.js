@@ -18,6 +18,17 @@ export { expectVoteBody }
  * @param {object} options - Configuration options
  * @param {number} options.timeout - Max time to wait for auth (default: 15000ms)
  */
+/**
+ * Decode a base64url-encoded JWT payload segment into a parsed JSON object.
+ * JWT segments use RFC 7515 base64url ('-' and '_', unpadded), which
+ * window.atob() rejects with InvalidCharacterError unless normalized.
+ */
+export function decodeJwtSegment(segment, atobFn = atob) {
+  const base64 = segment.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+  return JSON.parse(atobFn(padded))
+}
+
 export function loginStandardUser(email, password, options = {}) {
   const { timeout = 15000 } = options
   cy.log(`🔐 Logging in via UI: ${email}`)
@@ -328,7 +339,7 @@ export function verifyJWTClaims(tokenKey, expectedClaims) {
 
       // Decode JWT payload using window.atob from browser context
       return cy.window().then((win) => {
-        const payload = JSON.parse(win.atob(token.split('.')[1]))
+        const payload = decodeJwtSegment(token.split('.')[1], win.atob.bind(win))
         cy.log('🔍 verifyJWTClaims::payload', payload)
 
         const namespace = Cypress.env('AUTH_NAMESPACE')
@@ -355,7 +366,7 @@ export function verifyJWTClaims(tokenKey, expectedClaims) {
       expect(token).to.exist
 
       // Decode JWT payload using window.atob
-      const payload = JSON.parse(win.atob(token.split('.')[1]))
+      const payload = decodeJwtSegment(token.split('.')[1], win.atob.bind(win))
 
       // Verify expected claims
       Object.keys(expectedClaims).forEach((claim) => {
@@ -415,7 +426,7 @@ export function verifyCustomNamespaceClaims(tokenKey, expectedClaims, options = 
 
           // Decode JWT payload using window.atob from browser context
           return cy.window().then((win) => {
-            const payload = JSON.parse(win.atob(token.split('.')[1]))
+            const payload = decodeJwtSegment(token.split('.')[1], win.atob.bind(win))
             const namespace = Cypress.env('AUTH_NAMESPACE')
 
             // Verify custom namespace claims
@@ -438,7 +449,7 @@ export function verifyCustomNamespaceClaims(tokenKey, expectedClaims, options = 
       expect(token).to.exist
 
       // Decode JWT payload using window.atob
-      const payload = JSON.parse(win.atob(token.split('.')[1]))
+      const payload = decodeJwtSegment(token.split('.')[1], win.atob.bind(win))
       const namespace = Cypress.env('AUTH_NAMESPACE')
 
       // Verify custom namespace claims
@@ -500,7 +511,7 @@ export function verifyIDTokenClaims(expectedClaims, options = {}) {
       cy.log('✅ ID token found, verifying claims...')
 
       // Decode JWT payload using window.atob
-      const payload = JSON.parse(win.atob(token.split('.')[1]))
+      const payload = decodeJwtSegment(token.split('.')[1], win.atob.bind(win))
 
       // Verify standard claims
       Object.keys(expectedClaims).forEach((claim) => {
@@ -617,7 +628,7 @@ export function verifyJWTExists(tokenKey = 'participant_token', expectedClaims =
     expect(parts).to.have.length(3)
 
     // Decode and verify payload using window.atob
-    const payload = JSON.parse(win.atob(parts[1]))
+    const payload = decodeJwtSegment(parts[1], win.atob.bind(win))
 
     // Verify expected claims
     Object.keys(expectedClaims).forEach((claim) => {

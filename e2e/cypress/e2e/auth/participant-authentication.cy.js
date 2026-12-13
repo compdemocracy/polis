@@ -1,4 +1,4 @@
-import {
+import { decodeJwtSegment,
   logout,
   voteOnComment,
   verifyJWTExists,
@@ -216,7 +216,7 @@ describe('Participant Authentication (Anonymous & XID)', () => {
         const token = win.localStorage.getItem(
           `participant_token_${testConversation.conversationId}`,
         )
-        const payload = JSON.parse(atob(token.split('.')[1]))
+        const payload = decodeJwtSegment(token.split('.')[1])
         const firstSessionPid = payload.pid
 
         // Clear storage to simulate new session
@@ -232,7 +232,7 @@ describe('Participant Authentication (Anonymous & XID)', () => {
           // If a JWT is issued in the response, verify it has the same participant ID
           if (response.body.auth && response.body.auth.token) {
             const secondSessionToken = response.body.auth.token
-            const secondSessionPayload = JSON.parse(atob(secondSessionToken.split('.')[1]))
+            const secondSessionPayload = decodeJwtSegment(secondSessionToken.split('.')[1])
 
             expect(secondSessionPayload.xid).to.equal(testXid)
             expect(secondSessionPayload.pid).to.equal(firstSessionPid)
@@ -334,7 +334,7 @@ describe('Participant Authentication (Anonymous & XID)', () => {
         expect(parts).to.have.length(3)
 
         // Decode and verify conversation scoping
-        const payload = JSON.parse(atob(parts[1]))
+        const payload = decodeJwtSegment(parts[1])
         expect(payload.conversation_id).to.equal(testConversation.conversationId)
         expect(payload.conversation_id).to.be.a('string')
         expect(payload.conversation_id).to.not.be.empty

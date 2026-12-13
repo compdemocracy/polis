@@ -125,7 +125,7 @@ cleanup() {
   if [ -n "${E2E_CHECK_KEEP:-}" ]; then
     log "E2E_CHECK_KEEP set: leaving $PROJECT running"
   else
-    compose down -v --remove-orphans >/dev/null 2>&1
+    compose down -v --remove-orphans --timeout 1 >/dev/null 2>&1
   fi
   if [ "$rc" = 0 ]; then log "PASS"; else log "FAIL (exit $rc)"; fi
   exit "$rc"

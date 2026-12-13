@@ -1,0 +1,10 @@
+# Narrow the repository-root build context to the inputs queue-rs/polis-api/Dockerfile reads.
+**
+!queue-rs/
+!queue-rs/**
+queue-rs/target/
+queue-rs/**/target/
+!VERSION
+!VERSION_STABLE_COMMIT
+!scripts/
+!scripts/build_identity.py
