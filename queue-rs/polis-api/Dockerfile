@@ -25,8 +25,8 @@ RUN GIT_HASH="$GIT_HASH" POLIS_BUILD_DISTANCE="$POLIS_BUILD_DISTANCE" \
     POLIS_BUILD_TAG="$POLIS_BUILD_TAG" POLIS_BUILD_SOURCE="$POLIS_BUILD_SOURCE" \
     python3 /src/scripts/build_identity.py --output /src/build-info.json
 ENV POLIS_BUILD_INFO=/src/build-info.json
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-api-cargo-registry-${FEATURES:-default},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=polis-api-cargo-git-${FEATURES:-default},sharing=locked \
     --mount=type=cache,target=/src/queue-rs/target,id=polis-api-target-${FEATURES:-default},sharing=locked \
     cargo build --release --locked -p polis-api ${FEATURES:+--features "$FEATURES"} \
  && cp target/release/polis-api /polis-api

@@ -3,9 +3,9 @@ FROM rust:1.98.1-bookworm AS migrate-build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY queue-rs/ .
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
-    --mount=type=cache,target=/src/target,id=polis-migrate-bookworm-target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=server-char-cargo-registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=server-char-cargo-git,sharing=locked \
+    --mount=type=cache,target=/src/target,id=server-char-target,sharing=locked \
     cargo build --locked --release -p polis-migrate \
  && cp /src/target/release/polis-migrate /polis-migrate
 
