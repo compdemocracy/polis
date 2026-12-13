@@ -29,7 +29,7 @@ for c in "$pg" "$dynamo" "$runner" "$embrunner"; do
  if docker inspect "$c" >/dev/null 2>&1; then echo 'owned name already exists' >&2; exit 2; fi
 done
 if [[ -z ${IMPORT_PROOF_BASE:-} ]]; then
- docker build --build-context queue-rs=queue-rs --target test -t "$base" delphi > "$proof/base-build.log" 2>&1
+ docker build --build-context queue-rs=queue-rs --target test --build-arg USE_CPU_TORCH=true -t "$base" delphi > "$proof/base-build.log" 2>&1
 fi
 if [[ -z ${IMPORT_PROOF_POSTGRES_IMAGE:-} ]]; then
  docker build --build-context queue-rs=queue-rs -f server/Dockerfile-db -t "$pgimage" server > "$proof/postgres-build.log" 2>&1

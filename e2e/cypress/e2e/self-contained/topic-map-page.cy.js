@@ -39,6 +39,7 @@ describe('Topic map page', () => {
     // test sets textAnswer.
     cy.intercept({ method: 'GET', url: /\/api\/v3\/(reports|comments)\?/ }, (req) => {
       textRequests.push(req.url)
+      if (new URL(req.url).pathname === '/api/v3/comments') req.alias = 'commentText'
       if (textAnswer) req.reply(textAnswer(new URL(req.url)))
     })
     cy.intercept({ url: NON_LOCAL_URL }, (req) => {
@@ -294,6 +295,7 @@ describe('Topic map page', () => {
       expect(places.length, 'grey places on the map').to.be.greaterThan(10)
       // The first move over the map asks for the text, once.
       cy.get('.polis-topic-map-canvas canvas').trigger('pointermove', 5, 5, { pointerId: 1, force: true })
+      cy.wait('@commentText')
       cy.wrap(null).should(() => expect(textRequests).to.have.length(2))
       cy.then(() => {
         const [report, comments] = textRequests.map((u) => new URL(u))
@@ -315,17 +317,22 @@ describe('Topic map page', () => {
       const canvas = $c[0]
       const scale = canvas.width / canvas.getBoundingClientRect().width
       const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height)
+      const seen = new Set()
       const places = []
-      for (let y = 0; y < canvas.height; y += 3) {
-        for (let x = 0; x < canvas.width; x += 3) {
+      for (let y = 0; y < canvas.height; y += 2) {
+        for (let x = 0; x < canvas.width; x += 2) {
           const i = (y * canvas.width + x) * 4
           const [r, g, b] = [data[i], data[i + 1], data[i + 2]]
-          if (Math.max(r, g, b) - Math.min(r, g, b) > 60) places.push([x / scale, y / scale])
+          const cell = `${Math.floor(x / (6 * scale))},${Math.floor(y / (6 * scale))}`
+          if (Math.max(r, g, b) - Math.min(r, g, b) > 60 && !seen.has(cell)) {
+            seen.add(cell)
+            places.push([x / scale, y / scale])
+          }
         }
       }
-      const tried = places.filter((_, k) => k % 7 === 0)
+      const tried = places
       const tryNext = (k) => {
-        if (k >= Math.min(tried.length, 120)) throw new Error('no coloured point shows its text')
+        if (k >= Math.min(tried.length, 160)) throw new Error('no coloured point shows its text')
         cy.get('.polis-topic-map-canvas canvas').trigger('pointermove', tried[k][0], tried[k][1], { pointerId: 1, force: true })
         return cy.get('.polis-topic-map-canvas > div').then(($t) => {
           if ($t.css('display') === 'block' && /^Comment \d+$/.test($t.text())) return
