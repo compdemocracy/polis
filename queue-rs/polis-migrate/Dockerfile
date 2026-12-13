@@ -8,9 +8,9 @@ RUN curl --fail --location --proto '=https' --tlsv1.2 https://truststore.pki.rds
  && echo '90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b  /rds-ca.pem' | sha256sum --check
 WORKDIR /src
 COPY queue-rs/ ./
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
-    --mount=type=cache,target=/src/target,id=polis-migrate-bookworm-target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-migrate-bookworm-cargo-registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=polis-migrate-bookworm-cargo-git,sharing=locked \
+    --mount=type=cache,target=/src/target,id=polis-migrate-bookworm-target,sharing=locked \
     cargo build --release --locked -p polis-migrate \
  && cp /src/target/release/polis-migrate /polis-migrate
 FROM docker.io/library/debian:bookworm-slim

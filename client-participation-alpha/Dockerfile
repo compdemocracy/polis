@@ -8,7 +8,7 @@ RUN apk add --no-cache python3
 RUN npm config set fetch-retries 5 && \
     npm config set fetch-retry-mintimeout 20000 && \
     npm config set fetch-retry-maxtimeout 120000
-RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+RUN --mount=type=cache,target=/root/.npm,id=client-participation-alpha-npm,sharing=locked npm ci --ignore-scripts
 COPY client-participation-alpha/. .
 
 ARG PUBLIC_SERVICE_URL

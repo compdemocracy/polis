@@ -21,9 +21,9 @@ COPY --from=queue-rs . .
 # worker (docker-compose.yml: scores-worker), is built by a command of its own:
 # in one command cargo gives a shared dependency every package's features, and
 # polis-math-routing's would change how the other four are compiled.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
-    --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=delphi-polis-jobs-cargo-registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=delphi-polis-jobs-cargo-git,sharing=locked \
+    --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target,sharing=locked \
     cargo build --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
       --bin polis-jobs --bin polis-delphi-shadow --bin polis-topic-map --bin polis-topic-names \
  && cp target/release/polis-jobs /polis-jobs \
@@ -41,9 +41,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry 
 
 # Explicit reference binary; never copied into the final image.
 FROM polis-jobs AS polis-jobs-test
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=polis-cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=polis-cargo-git \
-    --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=delphi-polis-jobs-test-cargo-registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=delphi-polis-jobs-test-cargo-git,sharing=locked \
+    --mount=type=cache,target=/src/target,id=delphi-polis-jobs-test-target,sharing=locked \
     cargo build --release --locked --features graph-test-models --bin polis-jobs --bin polis-delphi-shadow \
  && cp target/release/polis-jobs /polis-jobs-test \
  && cp target/release/polis-delphi-shadow /polis-delphi-shadow-test
@@ -84,7 +84,7 @@ RUN python /tmp/embedding_model.py fetch \
   # Install uv for faster package installation (~2x faster than pip)
   # Placed in /opt/uv (not /usr/local/bin) to avoid leaking into the final/prod image
   # via the blanket COPY --from=builder /usr/local/bin in Stage 2.
-  COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /opt/uv/uv
+  COPY --from=ghcr.io/astral-sh/uv:0.13.4@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b /uv /opt/uv/uv
   ENV PATH="/opt/uv:$PATH"
 
   RUN apt-get update && \
@@ -256,7 +256,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy uv from official image so builder source edits do not invalidate this layer
-COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.4@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b /uv /usr/local/bin/uv
 ENV UV_SYSTEM_PYTHON=1
 
 # ---- Stage 3b: Test ----
