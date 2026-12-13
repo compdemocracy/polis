@@ -26,13 +26,19 @@ jobs:
   changes:
     runs-on: ubuntu-24.04
     outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
       run: ${{ steps.filter.outputs.run }}
+      run_action: ${{ steps.filter.outputs.run_action }}
+      run_rule: ${{ steps.filter.outputs.run_rule }}
+      run_reason: ${{ steps.filter.outputs.run_reason }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Decide whether delphi-characterization paths changed
+      - name: Observe whether delphi-characterization paths changed (skips off)
         id: filter
         env:
           EVENT: ${{ github.event_name }}
@@ -40,13 +46,13 @@ jobs:
         run: |
           python3 ci/workflow_path_filter.py match \
             --workflow delphi-characterization \
+            --mode observe \
             --event "$EVENT" \
             --base-sha "$BASE_SHA" \
             --github-output "$GITHUB_OUTPUT"
 
   replay-run:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -90,10 +96,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify required delphi-characterization status
+      - name: Verify required delphi-characterization status (observation mode; skips off)
         run: |
           python3 ci/workflow_path_filter.py check-result \
+            --mode observe \
             --name replay \
             --changes-result "${{ needs.changes.result }}" \
             --changed "${{ needs.changes.outputs.run }}" \
-            --result "${{ needs.replay-run.result }}"
+            --result "${{ needs.replay-run.result }}" \
+            --proposed-action "${{ needs.changes.outputs.run_action }}" \
+            --matched-rule "${{ needs.changes.outputs.run_rule }}" \
+            --reason "${{ needs.changes.outputs.run_reason }}"

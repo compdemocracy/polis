@@ -27,14 +27,19 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
       run: ${{ steps.filter.outputs.run }}
+      run_action: ${{ steps.filter.outputs.run_action }}
+      run_rule: ${{ steps.filter.outputs.run_rule }}
+      run_reason: ${{ steps.filter.outputs.run_reason }}
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         fetch-depth: 2
         persist-credentials: false
-    - name: Decide whether E2E paths changed
+    - name: Observe whether E2E paths changed (skips off)
       id: filter
       env:
         EVENT: ${{ github.event_name }}
@@ -42,13 +47,13 @@ jobs:
       run: |
         python3 ci/workflow_path_filter.py match \
           --workflow cypress-tests \
+          --mode observe \
           --event "$EVENT" \
           --base-sha "$BASE_SHA" \
           --github-output "$GITHUB_OUTPUT"
 
   images:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
     uses: ./.github/workflows/test-images.yml
     with:
       # This workflow runs on every push, so it is the one that keeps the cache.
@@ -57,7 +62,6 @@ jobs:
   cypress:
     name: cypress shard ${{ matrix.shard }}
     needs: [changes, images]
-    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -124,26 +128,32 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Verify required E2E status
+    - name: Verify required E2E status (observation mode; skips off)
       run: |
         python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
           --name images \
           --changes-result "${{ needs.changes.result }}" \
           --changed "${{ needs.changes.outputs.run }}" \
-          --result "${{ needs.images.result }}"
+          --result "${{ needs.images.result }}" \
+          --proposed-action "${{ needs.changes.outputs.run_action }}" \
+          --matched-rule "${{ needs.changes.outputs.run_rule }}" \
+          --reason "${{ needs.changes.outputs.run_reason }}"
         python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
           --name cypress \
           --changes-result "${{ needs.changes.result }}" \
           --changed "${{ needs.changes.outputs.run }}" \
-          --result "${{ needs.cypress.result }}"
+          --result "${{ needs.cypress.result }}" \
+          --proposed-action "${{ needs.changes.outputs.run_action }}" \
+          --matched-rule "${{ needs.changes.outputs.run_rule }}" \
+          --reason "${{ needs.changes.outputs.run_reason }}"
 
     - name: Download shard results
-      if: needs.changes.outputs.run == 'true'
       uses: actions/download-artifact@v4
       with:
         pattern: e2e-shard-*
         path: e2e-results
 
     - name: Combine shards (every spec exactly once, counts per suite)
-      if: needs.changes.outputs.run == 'true'
       run: bash ci/local/e2e.sh combine e2e-results/e2e-shard-*

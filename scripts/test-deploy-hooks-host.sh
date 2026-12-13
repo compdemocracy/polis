@@ -59,4 +59,6 @@ python3 scripts/tests/test_vote_writer_compose.py
 
 POLIS_CHECKOUT_DIR="$ROOT" \
 PYTHONPATH="$ROOT/delphi${PYTHONPATH:+:$PYTHONPATH}" \
-  python3 -m pytest --noconftest -o addopts= -q "${tests[@]}"
+  python3 -m pytest --noconftest -o addopts= \
+    $(python3 -c "import importlib.util; print('-n auto' if importlib.util.find_spec('xdist') else '')") \
+    -q "${tests[@]}"

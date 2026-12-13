@@ -30,15 +30,23 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
       delphi: ${{ steps.filter.outputs.delphi }}
+      delphi_action: ${{ steps.filter.outputs.delphi_action }}
+      delphi_rule: ${{ steps.filter.outputs.delphi_rule }}
+      delphi_reason: ${{ steps.filter.outputs.delphi_reason }}
       deploy_hooks: ${{ steps.filter.outputs.deploy_hooks }}
+      deploy_hooks_action: ${{ steps.filter.outputs.deploy_hooks_action }}
+      deploy_hooks_rule: ${{ steps.filter.outputs.deploy_hooks_rule }}
+      deploy_hooks_reason: ${{ steps.filter.outputs.deploy_hooks_reason }}
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         fetch-depth: 2
         persist-credentials: false
-    - name: Decide whether Delphi or deploy-hook paths changed
+    - name: Observe whether Delphi or deploy-hook paths changed (skips off)
       id: filter
       env:
         EVENT: ${{ github.event_name }}
@@ -46,13 +54,13 @@ jobs:
       run: |
         python3 ci/workflow_path_filter.py match \
           --workflow python-ci \
+          --mode observe \
           --event "$EVENT" \
           --base-sha "$BASE_SHA" \
           --github-output "$GITHUB_OUTPUT"
 
   deploy-hooks:
     needs: changes
-    if: needs.changes.outputs.deploy_hooks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -65,13 +73,23 @@ jobs:
       with:
         python-version: '3.12'
     - name: Install host test dependencies
-      run: python3 -m pip install --quiet pytest==9.1.1 pyyaml==6.0.3
+      run: >-
+        python3 -m pip install --quiet
+        pytest==9.1.1
+        pytest-xdist==3.8.0
+        pyyaml==6.0.3
+        'numpy>=1.26.4,<2.0'
+        'pandas>=2.1.4'
+        'scikit-learn>=1.4.2'
+        'scipy>=1.12.0'
+        psycopg2-binary==2.9.10
+        'sqlalchemy>=2.0.36'
+        'python-dotenv>=0.21.0'
     - name: Run standalone deploy-hook and Compose tests
       run: bash scripts/test-deploy-hooks-host.sh
 
   images:
     needs: changes
-    if: needs.changes.outputs.delphi == 'true'
     uses: ./.github/workflows/test-images.yml
     with:
       # The suite runs against Postgres and the delphi image (math-python runs it too).
@@ -80,7 +98,6 @@ jobs:
   shard:
     name: test shard ${{ matrix.shard }}
     needs: [changes, images]
-    if: needs.changes.outputs.delphi == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -132,37 +149,46 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Verify required Delphi and deploy-hook status
+    - name: Verify required Delphi and deploy-hook status (observation mode; skips off)
       run: |
         python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
           --name deploy-hooks \
           --changes-result "${{ needs.changes.result }}" \
           --changed "${{ needs.changes.outputs.deploy_hooks }}" \
-          --result "${{ needs.deploy-hooks.result }}"
+          --result "${{ needs.deploy-hooks.result }}" \
+          --proposed-action "${{ needs.changes.outputs.deploy_hooks_action }}" \
+          --matched-rule "${{ needs.changes.outputs.deploy_hooks_rule }}" \
+          --reason "${{ needs.changes.outputs.deploy_hooks_reason }}"
         python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
           --name images \
           --changes-result "${{ needs.changes.result }}" \
           --changed "${{ needs.changes.outputs.delphi }}" \
-          --result "${{ needs.images.result }}"
+          --result "${{ needs.images.result }}" \
+          --proposed-action "${{ needs.changes.outputs.delphi_action }}" \
+          --matched-rule "${{ needs.changes.outputs.delphi_rule }}" \
+          --reason "${{ needs.changes.outputs.delphi_reason }}"
         python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
           --name shard \
           --changes-result "${{ needs.changes.result }}" \
           --changed "${{ needs.changes.outputs.delphi }}" \
-          --result "${{ needs.shard.result }}"
+          --result "${{ needs.shard.result }}" \
+          --proposed-action "${{ needs.changes.outputs.delphi_action }}" \
+          --matched-rule "${{ needs.changes.outputs.delphi_rule }}" \
+          --reason "${{ needs.changes.outputs.delphi_reason }}"
 
     - name: Download shard results
-      if: needs.changes.outputs.delphi == 'true'
       uses: actions/download-artifact@v4
       with:
         pattern: delphi-shard-*
         path: delphi-results
 
     - name: Test the shard combine (latest attempt of a re-run shard)
-      if: needs.changes.outputs.delphi == 'true'
       run: python3 ci/tests/test_delphi_python_results.py
 
     - name: Combine shards (counts, coverage)
-      if: needs.changes.outputs.delphi == 'true'
       env:
         DELPHI_CHECK_OUT: ${{ github.workspace }}/delphi-results/combined
       run: |
@@ -170,14 +196,13 @@ jobs:
         cp delphi-results/combined/coverage-comment.md coverage-comment.md
 
     - name: Upload Coverage Report
-      if: needs.changes.outputs.delphi == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: coverage-report
         path: coverage-comment.md
 
     - name: Post Coverage Comment
-      if: github.event_name == 'pull_request' && needs.changes.outputs.delphi == 'true'
+      if: github.event_name == 'pull_request'
       uses: actions/github-script@v6
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -8,13 +8,19 @@ jobs:
   changes:
     runs-on: ubuntu-24.04
     outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
       run: ${{ steps.filter.outputs.run }}
+      run_action: ${{ steps.filter.outputs.run_action }}
+      run_rule: ${{ steps.filter.outputs.run_rule }}
+      run_reason: ${{ steps.filter.outputs.run_reason }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Decide whether mixed-identity paths changed
+      - name: Observe whether mixed-identity paths changed (skips off)
         id: filter
         env:
           EVENT: ${{ github.event_name }}
@@ -22,13 +28,13 @@ jobs:
         run: |
           python3 ci/workflow_path_filter.py match \
             --workflow mixed-identity \
+            --mode observe \
             --event "$EVENT" \
             --base-sha "$BASE_SHA" \
             --github-output "$GITHUB_OUTPUT"
 
   small-run:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -66,10 +72,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify required mixed-identity status
+      - name: Verify required mixed-identity status (observation mode; skips off)
         run: |
           python3 ci/workflow_path_filter.py check-result \
+            --mode observe \
             --name small \
             --changes-result "${{ needs.changes.result }}" \
             --changed "${{ needs.changes.outputs.run }}" \
-            --result "${{ needs.small-run.result }}"
+            --result "${{ needs.small-run.result }}" \
+            --proposed-action "${{ needs.changes.outputs.run_action }}" \
+            --matched-rule "${{ needs.changes.outputs.run_rule }}" \
+            --reason "${{ needs.changes.outputs.run_reason }}"
