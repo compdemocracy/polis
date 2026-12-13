@@ -29,26 +29,19 @@
 //! - an active chain: due when the stored tick has moved at least k updates
 //!   past the newest tick it admitted or refused; the job continues from the
 //!   newest one, and a surge takes the newest tick;
-//! - a chain that ended (stopped or superseded): a new root is due when the
+//! - a stopped chain with a recorded terminal step failure: no new root until
+//!   the operator marks the chain superseded;
+//! - any other ended chain: a new root is due when the
 //!   stored tick has moved at least k updates past the newest tick it
 //!   admitted or refused, or went below it, or when its newest result names
 //!   another code identity.
 //!
-//! A lost job is one whose input was never refused: its process died, its
-//! lease ended, or the database went away under it. Two stored facts say so,
-//! and no clock does: the queue's state of the job is `dead`, and the chain's
-//! `last_failure_reason` is empty (nobody lived to record a failure: the
-//! reaper ended the job) or one of `LOST_REASONS` (the worker's own names for
-//! a read or a finish the database did not answer, or a step that was never
-//! started). Any other recorded reason is the step's answer to this input (a
-//! refusal, a panic, a step past its maximum) and waits for the next input (or
-//! another build, when the job was itself a repeat: below). A
-//! chain has one such reason to hold, its newest job's: a job has one attempt,
-//! so the first failure ends the chain. When the reason is absent because its own write was lost (the
-//! process died between ending the attempt and recording why), the job counts
-//! as lost: a refused input is then run once more for nothing, never more.
-//! When the queue no longer holds the job there is no `dead` to read, and the
-//! chain waits for the next input.
+//! The queue records a reaped lease as `lease_expired`. A dead tail with
+//! no chain reason is only a candidate for recovery: admission checks its
+//! committed queue error before acting. The five transient worker errors
+//! also permit bounded recovery. A terminal step failure holds the key
+//! across ticks and builds until the operator supersedes the stopped root.
+//! Capture refusals use a separate watermark.
 //!
 //! What bounds it is stored too: the new root's source id names the same
 //! update and, after `;again:`, the first characters of the code identity
@@ -56,11 +49,6 @@
 //! A build that a lost job's source id names does not do it again, so a job
 //! that is lost every time ends after one repeat for each build, also while
 //! two builds run side by side.
-//!
-//! A repeat that is refused has no result, so no stored code identity says
-//! which build made it; its source id does. A build not named there does it
-//! again, as a new build does a refused job whose chain has a result, and is
-//! then named too. So the bound is the same one, however each repeat ends.
 //!
 //! The code identity compared is the one this build carries
 //! (`crate::CODE_DIGEST`), the same constant the admission records and the
@@ -81,13 +69,17 @@ pub const DUE_SQL: &str = "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
 SELECT w.zid, w.chain_key, m.math_tick::int8 AS math_tick, m.modified::int8 AS modified, \
        c.root_job_id, c.state, c.refused_order_key, c.last_failure_reason, \
+       (c.state = 'stopped' AND c.last_failure_reason IS NULL \
+        AND c.state_reason LIKE 'job % is dead%' AND (q.state IS DISTINCT FROM 'dead' \
+             OR split_part(c.state_reason,' ',2) IS DISTINCT FROM t.job_id::text)) \
+        IS TRUE AS missing_dead_tail, \
        t.job_id AS tail_job_id, t.source_id AS tail_source_id, q.state AS tail_state, \
        tr.output_sha256 AS tail_output_sha256, tr.code_digest AS tail_code_digest, \
        nr.code_digest AS newest_code_digest \
 FROM want w \
 LEFT JOIN public.math_main m ON m.zid = w.zid AND m.math_env = $4::text \
 LEFT JOIN LATERAL ( \
-  SELECT c.root_job_id, c.state, c.refused_order_key, c.last_failure_reason, c.chain_key \
+  SELECT c.root_job_id, c.state, c.refused_order_key, c.last_failure_reason, c.state_reason, c.chain_key \
   FROM public.math_job_chains c \
   WHERE c.env = $1::text AND c.zid = w.zid AND c.kind = 'routing_weights' \
     AND c.chain_key = w.chain_key \
@@ -161,19 +153,23 @@ pub struct ChainRead {
     pub refused_order_key: Option<i64>,
     /// The reason its newest failed attempt recorded; none when none was.
     pub last_failure_reason: Option<String>,
+    /// A legacy stop names a dead job whose queue record is no longer the tail.
+    pub missing_dead_tail: bool,
     pub tail: Option<Tail>,
     pub newest_code_digest: Option<String>,
 }
 
 impl ChainRead {
-    /// Whether the newest job ended without its input being refused (see the
-    /// module's account of the two facts read here).
+    fn has_terminal_failure(&self) -> bool {
+        self.last_failure_reason
+            .as_deref()
+            .is_some_and(|reason| !LOST_REASONS.contains(&reason))
+    }
+
+    /// Whether the newest job died before it could answer its input.
     fn lost(&self) -> bool {
         self.tail.as_ref().and_then(|t| t.state.as_deref()) == Some("dead")
-            && self
-                .last_failure_reason
-                .as_deref()
-                .is_none_or(|r| LOST_REASONS.contains(&r))
+            && !self.has_terminal_failure()
     }
 
     /// The builds a root that does the newest job again names: those its
@@ -218,6 +214,8 @@ pub enum NotDue {
     Uncommitted,
     /// The chain's newest job has not finished.
     InFlight { job_id: Uuid },
+    /// A terminal step failure holds this chain until it is superseded.
+    Stopped,
     /// The stored tick has moved `advanced` updates (fewer than k).
     Waiting { advanced: i64 },
     /// A stored row the rule cannot read.
@@ -304,7 +302,14 @@ pub fn read_views(
     read: &mut impl GenericClient,
     settings: &RoutingSettings,
 ) -> Result<Vec<ChainView>> {
-    let chains = settings.chains();
+    read_chains(read, settings, &settings.chains())
+}
+
+pub(crate) fn read_chains(
+    read: &mut impl GenericClient,
+    settings: &RoutingSettings,
+    chains: &[(i32, ChainKey)],
+) -> Result<Vec<ChainView>> {
     let zids: Vec<i32> = chains.iter().map(|(z, _)| *z).collect();
     let keys: Vec<String> = chains.iter().map(|(_, k)| k.as_str().to_owned()).collect();
     let rows = read.query(DUE_SQL, &[&settings.env, &zids, &keys, &settings.math_env])?;
@@ -337,6 +342,7 @@ pub fn read_views(
                     state: chain_state(&state)?,
                     refused_order_key: row.try_get("refused_order_key")?,
                     last_failure_reason: row.try_get("last_failure_reason")?,
+                    missing_dead_tail: row.try_get("missing_dead_tail")?,
                     tail,
                     newest_code_digest: row.try_get("newest_code_digest")?,
                 })
@@ -441,6 +447,12 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
             start: Some(Start::Root),
         };
     };
+    if chain.missing_dead_tail {
+        return Decision::NotDue(NotDue::Broken("dead job disposition unavailable".into()));
+    }
+    if chain.state == ChainState::Stopped && chain.has_terminal_failure() {
+        return Decision::NotDue(NotDue::Stopped);
+    }
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
     let newest_code = chain.newest_code_digest.as_deref();
     let new_root =
@@ -471,7 +483,7 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
             tail_job_id: tail.job_id,
             reason: format!("job {} is {state}", tail.job_id),
         };
-        let start = new_root().then_some(Start::Root);
+        let start = (!chain.has_terminal_failure() && new_root()).then_some(Start::Root);
         return Decision::Act {
             end: Some(end),
             start,
@@ -543,6 +555,7 @@ mod tests {
             root_job_id: Uuid::from_u128(1),
             state,
             refused_order_key: refused,
+            missing_dead_tail: false,
             last_failure_reason: tail
                 .is_some_and(|(_, s)| s == "dead")
                 .then(|| "routing_plan_refused".into()),
@@ -586,7 +599,7 @@ mod tests {
     #[test]
     fn a_refusal_after_an_ended_chain_is_recorded_on_it_only_when_the_tick_moved_on() {
         let root = Uuid::from_u128(1);
-        let stopped = || Some(chain(ChainState::Stopped, Some((5, "dead")), Some(6)));
+        let stopped = || Some(chain(ChainState::Stopped, Some((5, "cancelled")), Some(6)));
         // Moved past the newest refused tick: recorded on the stopped chain.
         let d = due_of(view(Some(7), stopped()), CODE);
         assert_eq!(
@@ -601,12 +614,9 @@ mod tests {
         // No chain at all: a stopped root.
         let d = due_of(view(Some(1), None), CODE);
         assert_eq!(refusal_home(&d, 1, 1, CODE), None);
-        // A chain this action stops (its job dead) and that moved on: on it.
+        // A chain this action stops (its job lost) and that moved on: on it.
         let d = due_of(
-            view(
-                Some(6),
-                Some(chain(ChainState::Active, Some((5, "dead")), None)),
-            ),
+            view(Some(6), Some(lost(ChainState::Active, SOURCE, None))),
             CODE,
         );
         assert_eq!(
@@ -735,52 +745,28 @@ mod tests {
         }
     }
 
-    /// Its repeat has no result to name the build that was refused, so the
-    /// repeat's source id does.
     #[test]
-    fn a_refusal_after_a_loss_is_redone_by_a_new_build() {
-        const REFUSED: Option<&str> = Some("routing_plan_refused");
+    fn a_terminal_failure_stops_even_a_repeat_and_survives_queue_cleanup() {
         let repeat = format!("{SOURCE};again:{}", &CODE[..BUILD_LEN]);
-        for state in [
-            ChainState::Active,
-            ChainState::Stopped,
-            ChainState::Superseded,
-        ] {
-            let v = view(Some(5), Some(lost(state, &repeat, REFUSED)));
-            assert_eq!(starts(&decide(&v, 1, CODE)), None, "{state:?}");
-            let d = decide(&v, 1, OTHER);
-            assert_eq!(starts(&d), Some(&Start::Root), "{state:?}");
-            assert_eq!(ends(&d).is_some(), state == ChainState::Active);
-            assert_eq!(
-                again(&due_of(v, OTHER), 5, 1, OTHER).as_deref(),
-                Some(";again:0123456789ab,fedcba987654")
-            );
-        }
-        // The stored update was refused since; the repeat was cancelled, or
-        // the queue no longer holds it.
-        let mut c = lost(ChainState::Stopped, &repeat, REFUSED);
-        c.refused_order_key = Some(5);
-        assert_eq!(starts(&decide(&view(Some(5), Some(c)), 1, OTHER)), None);
-        for state in [None, Some("cancelled")] {
-            let mut c = lost(ChainState::Stopped, &repeat, REFUSED);
-            if let Some(t) = c.tail.as_mut() {
-                t.state = state.map(Into::into);
-            }
-            assert_eq!(starts(&decide(&view(Some(5), Some(c)), 1, OTHER)), None);
-        }
-        // Refused by every build, two side by side: each does it once.
-        let mut source = repeat;
-        let mut started = 0;
-        for turn in 0..200 {
-            let code = [CODE, OTHER][turn % 2];
-            let v = view(Some(5), Some(lost(ChainState::Stopped, &source, REFUSED)));
-            if starts(&decide(&v, 1, code)).is_some() {
-                started += 1;
-                let mark = again(&due_of(v, code), 5, 1, code);
-                source = format!("{SOURCE}{}", mark.unwrap_or_default());
+        for source in [SOURCE, repeat.as_str()] {
+            for code in [CODE, OTHER] {
+                let mut c = lost(ChainState::Stopped, source, Some("routing_plan_refused"));
+                for state in [Some("dead"), None] {
+                    if let Some(tail) = &mut c.tail {
+                        tail.state = state.map(Into::into);
+                    }
+                    for tick in [1, 5, 6] {
+                        assert!(
+                            matches!(
+                                decide(&view(Some(tick), Some(c.clone())), 1, code),
+                                Decision::NotDue(_)
+                            ),
+                            "{state:?} at {tick}"
+                        );
+                    }
+                }
             }
         }
-        assert_eq!(started, 1);
     }
 
     #[test]
@@ -891,7 +877,7 @@ mod tests {
 
     #[test]
     fn the_rule_ends_chains_on_stored_facts_only() {
-        // A refused (dead) or cancelled newest job stops the chain; a new root waits for the next update.
+        // A refused (dead) or cancelled newest job stops the chain; only the cancellation can restart on the next update.
         for s in ["dead", "cancelled"] {
             let d = decide(
                 &view(Some(5), Some(chain(ChainState::Active, Some((5, s)), None))),
@@ -908,7 +894,8 @@ mod tests {
                 1,
                 CODE,
             );
-            assert_eq!(starts(&d), Some(&Start::Root));
+            assert!(matches!(ends(&d), Some(End::Stop { .. })));
+            assert_eq!(starts(&d), (s == "cancelled").then_some(&Start::Root));
         }
         // The tick went down: superseded, a new root.
         let d = decide(
@@ -934,22 +921,22 @@ mod tests {
         );
         assert!(matches!(ends(&d), Some(End::Supersede { reason, .. }) if reason.contains("code")));
         assert_eq!(starts(&d), Some(&Start::Root));
-        // An ended chain: a new root at the next update, below its tick, or on a new code identity.
-        let stopped = || Some(chain(ChainState::Stopped, Some((5, "dead")), None));
+        // An explicitly superseded chain: a new root at the next update, below its tick, or on a new code identity.
+        let superseded = || Some(chain(ChainState::Superseded, Some((5, "dead")), None));
         assert!(matches!(
-            decide(&view(Some(5), stopped()), 1, CODE),
+            decide(&view(Some(5), superseded()), 1, CODE),
             Decision::NotDue(_)
         ));
         assert_eq!(
-            starts(&decide(&view(Some(6), stopped()), 1, CODE)),
+            starts(&decide(&view(Some(6), superseded()), 1, CODE)),
             Some(&Start::Root)
         );
         assert_eq!(
-            starts(&decide(&view(Some(1), stopped()), 1, CODE)),
+            starts(&decide(&view(Some(1), superseded()), 1, CODE)),
             Some(&Start::Root)
         );
         assert_eq!(
-            starts(&decide(&view(Some(5), stopped()), 1, OTHER)),
+            starts(&decide(&view(Some(5), superseded()), 1, OTHER)),
             Some(&Start::Root)
         );
         // An ended chain whose refusal was its last word waits for the next update.

@@ -2115,7 +2115,14 @@ fn a_lost_connection_is_not_a_refusal() {
     });
     let r = admission::pass(&mut db.login(), &s).unwrap();
     killer.join().unwrap();
-    assert_eq!(r.database.as_deref(), Some("SQLSTATE 57P01"), "{r:?}");
+    // The driver can observe EOF before the query consumes the shutdown response.
+    assert!(
+        matches!(
+            r.database.as_deref(),
+            Some("SQLSTATE 57P01" | "connection closed")
+        ),
+        "{r:?}"
+    );
     assert!(r.acted.is_empty() && r.failed.is_empty(), "{r:?}");
     assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 0);
     // Nor is a wait for a lock (a migration's) that ran out.

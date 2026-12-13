@@ -26,7 +26,7 @@ EXCEPTIONS = {}
 # once and its Compose override names the same digest for both. The shadow of
 # the vote writer, and the read shadow, run the polis-api image with their own
 # role and settings.
-SHARED_IMAGES = {'polis-api-shadow': 'polis-api', 'polis-api-shadow-reads': 'polis-api'}
+SHARED_IMAGES = {'polis-api-writers': 'polis-api', 'polis-api-shadow': 'polis-api', 'polis-api-shadow-reads': 'polis-api'}
 
 # A shadow selection is refused together with the route that writes what it
 # observes, so the checker renders the shadows in a selection of their own.

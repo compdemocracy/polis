@@ -15,8 +15,9 @@ import sys
 import tempfile
 import time
 
-from harness import (HERE, RUST_ONLY, Cli, Stack, differences, load_routes, route_lines,  # noqa: F401
-                     route_contracts, routing_counts, run_phases, rust_only_checks, serving_matches)
+from harness import (HERE, RUST_ONLY, Cli, Stack, differences, has_rust_upstream, load_routes,  # noqa: F401
+                     route_contracts, route_lines, route_ports, routing_counts, run_phases,
+                     rust_only_checks, serving_matches)
 from cases import cases
 from reads import add_read_cases, capture_reads, compare_reads
 from pages import capture_pages, compare_pages
@@ -193,12 +194,12 @@ def main():
                 serving_failures=[]
                 for route,contract in route_contracts(routes):
                     matched_lines=route_lines(log,contract)
-                    counts=routing_counts(matched_lines)
+                    counts=routing_counts(matched_lines, ports=route_ports(route))
                     served=counts['rust_200'];fallback=counts['rust_fallbacks']
                     report[phase+'_routing'][route]=counts
                     if phase=='rust' and not serving_matches(counts, contract):serving_failures.append(route)
                     if phase=='node' and (counts['requests'] != contract['expected_requests']
-                            or any(':5100' in line for line in matched_lines)):
+                            or any(has_rust_upstream(line) for line in matched_lines)):
                         raise RuntimeError('off-switch routing contract failed: '+route)
                 if serving_failures:report['serving_failures']=serving_failures
             for row,a,b in zip(rows,captured['node'],captured['rust']):

@@ -195,7 +195,7 @@ impl Db {
             Load::Ready(cfg, _) => cfg,
             Load::Disabled => panic!("off"),
         };
-        math::start(&cfg, Steps::new().with(step)).unwrap_or_else(|e| panic!("{e:?}"))
+        math::start(&cfg, Steps::routing(step)).unwrap_or_else(|e| panic!("{e:?}"))
     }
 
     /// `polis-jobs`' configuration for the math kinds given.
@@ -632,7 +632,7 @@ fn a_lost_lease_write_writes_nothing() {
 #[test]
 fn permanent_failure_stops_the_chain_with_a_reason() {
     let mut db = Db::new();
-    let (mut program, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     db.python(1, &document(1));
     let first = admit_one(&db);
     run_queued(&mut w);
@@ -668,18 +668,100 @@ fn permanent_failure_stops_the_chain_with_a_reason() {
     );
     assert_eq!(c.consecutive_failures, 1);
     assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 1);
-    // Nothing on the same update; the next one starts a new chain, which a
-    // tick that goes down supersedes while its job waits: the sweep cancels it.
-    program.admit(&mut w, &mut Pace::none()).unwrap();
-    assert_eq!(w.pass().unwrap(), Pass::Idle);
+    nothing_due(&db);
     db.python(3, &document(3));
-    let third = admit_one(&db);
-    assert_eq!(third.previous_job_id, None);
+    nothing_due(&db);
+}
+
+#[test]
+fn a_failed_rule_stays_stopped_across_updates_and_worker_restarts_until_rearmed() {
+    let mut db = Db::new();
     db.python(1, &document(1));
-    let fourth = admit_one(&db);
-    w.reap().unwrap();
-    assert_eq!(db.job_state(third.job_id), "cancelled");
-    assert_eq!(run_queued(&mut w), [fourth.job_id]);
+    let first = admit_one(&db);
+    let mut failing = db.worker_with(during(|_| {
+        Some(StepFailure::permanent("routing_plan_refused"))
+    }));
+    assert_eq!(
+        failing.pass().unwrap(),
+        Pass::Ran {
+            job_id: first.job_id,
+            outcome: Outcome::Failed {
+                code: "routing_plan_refused".into(),
+                state: "dead".into()
+            },
+        }
+    );
+    drop(failing);
+    assert_eq!(db.chain(first.root_job_id).state, ChainState::Stopped);
+
+    let stopped = settings(&[RuleConfig::StoredWeights1]);
+    let environment = db.environment(&[RuleConfig::StoredWeights1, RuleConfig::Uniform1], &[]);
+    let healthy = routing_chain_key(ZID, LABEL, &RuleConfig::Uniform1.digest()).to_hex();
+    let url = url_for(&db.name, LOGIN);
+    let mut no_capture = ReadPool::new(
+        move || Ok(Client::connect(&url, NoTls)?),
+        || panic!("a stopped rule asked for a capture"),
+    );
+    // Four process lifetimes, with three restarts between them.
+    for ticks in [2..=4, 5..=7, 8..=9, 10..=11] {
+        let worker = Running::start(&environment);
+        for tick in ticks {
+            db.python(tick, &document(tick));
+            let report = admission::pass(&mut db.login(), &mut no_capture, &stopped).unwrap();
+            assert_eq!(report, PassReport::default());
+            let until = Instant::now() + Duration::from_secs(30);
+            while !db.scalar::<bool>(
+                "SELECT EXISTS (SELECT FROM math_job_results WHERE chain_key=$1 AND order_key=$2)",
+                &[&healthy, &tick],
+            ) {
+                assert!(
+                    Instant::now() < until,
+                    "other rule did not finish update {tick}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let (status, log) = worker.stop();
+        assert_eq!(status, Some(0), "{log}");
+    }
+    assert_eq!(
+        db.scalar::<i64>(
+            "SELECT count(*) FROM math_job_chains WHERE chain_key=$1",
+            &[&first.chain_key.as_str()]
+        ),
+        1
+    );
+    assert_eq!(db.scalar::<i64>("SELECT count(*) FROM math_job_results WHERE chain_key=$1 AND order_key BETWEEN 2 AND 11",
+        &[&healthy]), 10);
+
+    // The queue login supersedes precisely the stopped root it inspected.
+    let mut operator = db.login();
+    let rearm = "UPDATE public.math_job_chains SET state='superseded', updated_at=clock_timestamp()
+                 WHERE env=$1 AND root_job_id=$2 AND zid=$3 AND kind='routing_weights'
+                   AND chain_key=$4 AND state='stopped' AND last_failure_reason=$5";
+    let mut rearm_for = |key: &str| {
+        operator
+            .execute(
+                rearm,
+                &[
+                    &ENV,
+                    &first.root_job_id,
+                    &ZID,
+                    &key,
+                    &"routing_plan_refused",
+                ],
+            )
+            .unwrap()
+    };
+    assert_eq!(rearm_for(&healthy), 0);
+    assert_eq!(rearm_for(first.chain_key.as_str()), 1);
+    assert_eq!(rearm_for(first.chain_key.as_str()), 0);
+    let next = admit_one(&db);
+    assert_ne!(next.root_job_id, first.root_job_id);
+    assert_eq!((next.math_tick, next.previous_job_id), (11, None));
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(run_queued(&mut worker), [next.job_id]);
+    assert_eq!(db.result(next.job_id).order_key, 11);
 }
 
 #[test]
@@ -1127,6 +1209,373 @@ fn decided_by(db: &Db, code: &str) -> Decision {
 }
 
 #[test]
+fn late_timeout_after_reaping_preserves_recovery() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let first = admit_one(&db);
+    let url = url_for(&db.name, "postgres");
+    let mut late = db.worker_of(
+        during(move |ctx| {
+            expire(&mut Client::connect(&url, NoTls).unwrap(), ctx.job_id);
+            std::thread::sleep(Duration::from_secs(2));
+            None
+        }),
+        &[("POLIS_JOBS_MATH_STEP_MAX_SECONDS", "routing_weights=1")],
+    );
+    assert_eq!(
+        late.pass().unwrap(),
+        Pass::Ran {
+            job_id: first.job_id,
+            outcome: Outcome::Fenced
+        }
+    );
+    assert_eq!(db.chain(first.root_job_id).last_failure_reason, None);
+    assert!(db.scalar::<bool>(
+        "SELECT outcome='expired' AND error_code='lease_expired'
+         AND process_exit_confirmed_at IS NOT NULL FROM polis_queue_attempts WHERE env=$1 AND job_id=$2",
+        &[&ENV, &first.job_id],
+    ));
+    let repeat = admit_one(&db);
+    assert!(repeat.after_a_lost_job);
+    let (_, mut healthy) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(run_queued(&mut healthy), [repeat.job_id]);
+    assert_eq!(db.result(repeat.job_id).order_key, 1);
+    nothing_due(&db);
+}
+
+#[test]
+fn pruning_a_reaped_successor_while_its_former_owner_reports_failure() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let root = admit_one(&db);
+    let (_, mut healthy) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(run_queued(&mut healthy), [root.job_id]);
+    db.python(2, &document(2));
+    let tail = admit_one(&db);
+    assert_eq!(tail.previous_job_id, Some(root.job_id));
+    let mut late = db.worker_with(during(|_| Some(StepFailure::permanent("late_failure"))));
+    let lease = late.claim().unwrap().unwrap();
+    assert_eq!(lease.job_id, tail.job_id);
+    expire(&mut db.su, tail.job_id);
+    assert_eq!(db.job_state(tail.job_id), "dead");
+    let writer: i32 = late
+        .db()
+        .unwrap()
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+
+    let mut prune = db.su.transaction().unwrap();
+    prune
+        .query_one(
+            "SELECT job_id FROM polis_queue_jobs WHERE env=$1 AND job_id=$2 FOR UPDATE",
+            &[&ENV, &tail.job_id],
+        )
+        .unwrap();
+    let owner = std::thread::spawn(move || late.run_claimed(&lease));
+    let until = Instant::now() + Duration::from_secs(4);
+    while !prune
+        .query_one(
+            "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))",
+            &[&writer],
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        assert!(
+            Instant::now() < until,
+            "the former owner never waited for the pruner"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deleted: String = prune
+        .query_one("SELECT math_job_delete($1,$2)", &[&ENV, &tail.job_id])
+        .unwrap()
+        .get(0);
+    assert_eq!(deleted, "deleted");
+    prune.commit().unwrap();
+    assert_eq!(owner.join().unwrap().unwrap(), Outcome::Fenced);
+    let chain = db.chain(root.job_id);
+    assert_eq!(chain.last_failure_reason, None);
+    assert_eq!(chain.consecutive_failures, 0);
+}
+
+// Hold the run, let the real failure transaction lock its job and ask for
+// that run, then enter the released cancellation RPC from the run holder.
+fn cancel_during_failure(rounds: usize, detector: &str, current_version: bool) {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let job = admit_one(&db);
+    let old_version: i64 = db.scalar(
+        "SELECT mgmt_version FROM polis_queue_jobs WHERE job_id=$1",
+        &[&job.job_id],
+    );
+    db.su
+        .batch_execute(&format!(
+            "ALTER DATABASE {} SET deadlock_timeout='{detector}'",
+            db.name
+        ))
+        .unwrap();
+    let mut worker = db.worker_with(during(|_| {
+        Some(StepFailure::permanent("routing_plan_refused"))
+    }));
+    let lease = worker.claim().unwrap().unwrap();
+    let version = if current_version {
+        db.scalar(
+            "SELECT mgmt_version FROM polis_queue_jobs WHERE job_id=$1",
+            &[&job.job_id],
+        )
+    } else {
+        old_version
+    };
+    let before = queue_row(&mut db.su, job.job_id);
+    let pid: i32 = worker
+        .db()
+        .unwrap()
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut peer = db.su.transaction().unwrap();
+    peer.batch_execute("SET LOCAL deadlock_timeout='4s'; SET LOCAL statement_timeout='8s'")
+        .unwrap();
+    peer.query_one(
+        "SELECT run_id FROM polis_queue_runs WHERE env=$1 AND run_id=$2 FOR UPDATE",
+        &[&ENV, &lease.run_id],
+    )
+    .unwrap();
+    let owner = std::thread::spawn(move || worker.run_claimed(&lease));
+    for round in 1..=rounds {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !peer
+            .query_one("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))", &[&pid])
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            assert!(
+                !owner.is_finished() && Instant::now() < until,
+                "failure did not request the run again"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut cancel = peer.transaction().unwrap();
+        let answer: Value = cancel
+            .query_one("SELECT pq_cancel($1,$2,$3)", &[&ENV, &job.job_id, &version])
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            answer["outcome"],
+            if current_version {
+                "cancelled"
+            } else {
+                "conflict"
+            }
+        );
+        // Release the job acquired by the stale check. Keep the outer run
+        // lock if another cycle is to be forced.
+        if round < rounds {
+            cancel.rollback().unwrap();
+        } else {
+            cancel.commit().unwrap();
+        }
+    }
+    peer.commit().unwrap();
+    let outcome = owner.join().unwrap().unwrap();
+    if current_version {
+        assert_eq!(outcome, Outcome::Fenced);
+        assert_eq!(db.job_state(job.job_id), "cancelled");
+        let chain = db.chain(job.root_job_id);
+        assert_eq!(chain.consecutive_failures, 0);
+        assert_eq!(chain.last_failure_reason, None);
+    } else if rounds == 1 {
+        assert_eq!(
+            outcome,
+            Outcome::Failed {
+                code: "routing_plan_refused".into(),
+                state: "dead".into()
+            }
+        );
+        let chain = db.chain(job.root_job_id);
+        assert_eq!(chain.state, ChainState::Stopped);
+        assert_eq!(chain.consecutive_failures, 1);
+        assert_eq!(
+            chain.last_failure_reason.as_deref(),
+            Some("routing_plan_refused")
+        );
+        assert_eq!(
+            chain.state_reason,
+            Some(format!("job {} is dead: routing_plan_refused", job.job_id))
+        );
+        assert!(db.scalar::<bool>("SELECT state='dead' AND last_error_code='routing_plan_refused' FROM polis_queue_jobs WHERE job_id=$1", &[&job.job_id]));
+    } else {
+        assert_eq!(outcome, Outcome::Uncertain);
+        assert_eq!(queue_row(&mut db.su, job.job_id), before);
+        let chain = db.chain(job.root_job_id);
+        assert_eq!(chain.state, ChainState::Active);
+        assert_eq!(chain.consecutive_failures, 0);
+        assert_eq!(chain.last_failure_reason, None);
+        assert!(db.scalar::<bool>("SELECT outcome='running' AND ended_at IS NULL AND process_exit_confirmed_at IS NULL FROM polis_queue_attempts WHERE job_id=$1", &[&job.job_id]));
+        expire(&mut db.su, job.job_id);
+        assert!(admit_one(&db).after_a_lost_job);
+    }
+    let expected = if detector == "5s" { 0 } else { rounds as i64 };
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let count: i64 = db.scalar(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()",
+            &[],
+        );
+        if count == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "observed {count} deadlocks, expected {expected}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn routing_failure_retries_a_cancellation_deadlock() {
+    cancel_during_failure(1, "40ms", false);
+}
+
+#[test]
+fn routing_failure_retries_its_own_lock_timeout() {
+    cancel_during_failure(1, "5s", false);
+}
+
+#[test]
+fn repeated_cancellation_deadlocks_leave_the_running_attempt_for_reaping() {
+    cancel_during_failure(3, "40ms", false);
+}
+
+#[test]
+fn routing_failure_retries_and_fences_after_a_current_cancellation() {
+    cancel_during_failure(1, "40ms", true);
+}
+
+#[test]
+fn chain_write_failure_rolls_back_the_queue_failure() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let first = admit_one(&db);
+    let mut w = db.worker_with(during(|_| {
+        Some(StepFailure::permanent("routing_plan_refused"))
+    }));
+    let lease = w.claim().unwrap().unwrap();
+    // Force the increment to fail after the queue accepts the attempt.
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET consecutive_failures=2147483647 WHERE root_job_id=$1",
+            &[&first.root_job_id],
+        )
+        .unwrap();
+    let failed = w.run_claimed(&lease);
+    assert_eq!(db.job_state(first.job_id), "running");
+    assert!(failed.is_err());
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET consecutive_failures=0 WHERE root_job_id=$1",
+            &[&first.root_job_id],
+        )
+        .unwrap();
+    assert!(matches!(
+        w.run_claimed(&lease).unwrap(),
+        Outcome::Failed { .. }
+    ));
+    assert_eq!(
+        db.chain(first.root_job_id).last_failure_reason.as_deref(),
+        Some("routing_plan_refused")
+    );
+    nothing_due(&db);
+}
+
+#[test]
+fn a_refused_context_uses_the_routing_programs_atomic_failure() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let root = admit_one(&db);
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    let lease = worker.claim().unwrap().unwrap();
+    db.su
+        .execute(
+            "UPDATE math_job_admissions SET source_id='different' WHERE job_id=$1",
+            &[&root.job_id],
+        )
+        .unwrap();
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET consecutive_failures=2147483647 WHERE root_job_id=$1",
+            &[&root.root_job_id],
+        )
+        .unwrap();
+    assert!(worker.run_claimed(&lease).is_err());
+    assert_eq!(db.job_state(root.job_id), "running");
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET consecutive_failures=0 WHERE root_job_id=$1",
+            &[&root.root_job_id],
+        )
+        .unwrap();
+    assert_eq!(
+        worker.run_claimed(&lease).unwrap(),
+        Outcome::Failed {
+            code: "math_admission_frame_mismatch".into(),
+            state: "dead".into(),
+        }
+    );
+    let chain = db.chain(root.root_job_id);
+    assert_eq!(chain.consecutive_failures, 1);
+    assert_eq!(
+        chain.last_failure_reason.as_deref(),
+        Some("math_admission_frame_mismatch")
+    );
+}
+
+#[test]
+fn stale_rewind_after_queue_failure_keeps_the_failed_root() {
+    let mut db = Db::new();
+    let s = settings(&[RuleConfig::StoredWeights1]);
+    db.python(2, &document(2));
+    let first = admit_one(&db);
+    db.python(1, &document(1));
+    let saved = due::due(&mut db.login(), &s).unwrap().remove(0);
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    let lease = w.claim().unwrap().unwrap();
+    let epoch: i64 = lease.lease_epoch.parse().unwrap();
+    let reply: Value = db.scalar(
+        "SELECT pq_end_attempt($1,$2,$3,$4,$5,'permanent','routing_plan_refused',true)",
+        &[
+            &ENV,
+            &first.job_id,
+            &lease.owner_id,
+            &lease.attempt_id,
+            &epoch,
+        ],
+    );
+    assert_eq!(reply["outcome"], "dead");
+    let url = url_for(&db.name, LOGIN);
+    let capture_url = url.clone();
+    let mut pool = ReadPool::new(
+        move || Ok(Client::connect(&url, NoTls)?),
+        move || Ok(Client::connect(&capture_url, NoTls)?),
+    );
+    let acted = admission::act(&mut db.login(), &mut pool, &s, &saved).unwrap();
+    assert!(
+        matches!(acted.outcome, admission::Outcome::Skipped(_)),
+        "{acted:?}"
+    );
+    admit(&db, &s);
+    assert_eq!(db.chain(first.root_job_id).state, ChainState::Stopped);
+    assert_eq!(
+        db.chain(first.root_job_id).last_failure_reason.as_deref(),
+        Some("routing_plan_refused")
+    );
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);
+}
+
+#[test]
 fn a_job_lost_at_the_last_update_is_done_again_once() {
     // The chain's first job, and a later one; stopped by the sweep first, or
     // by the due query itself.
@@ -1232,15 +1681,18 @@ fn a_refused_update_is_not_done_again() {
             Some(code.unwrap_or("math_step_panicked"))
         );
         nothing_due(&db);
-        // Without the recorded reason it cannot be told from a lost job: it
-        // is run once more, and then the reason is there.
+        // A previous worker may have committed the queue error alone.
         db.su
             .batch_execute("UPDATE math_job_chains SET last_failure_reason=NULL")
             .unwrap();
-        assert!(admit_one(&db).after_a_lost_job);
-        assert!(matches!(w.pass().unwrap(), Pass::Ran { .. }));
+        let report = admit(&db, &settings(&[RuleConfig::StoredWeights1]));
+        assert!(report.admitted().is_empty(), "{report:?}");
+        assert_eq!(
+            db.chain(job.root_job_id).last_failure_reason.as_deref(),
+            Some(code.unwrap_or("math_step_panicked"))
+        );
         nothing_due(&db);
-        assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
+        assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 1);
     }
 }
 
@@ -1293,10 +1745,9 @@ fn a_new_build_redoes_a_lost_root() {
     assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
 }
 
-/// A job refused at once, or lost and then refused on its repeat: a new build
-/// is due either way, and this one is not.
+/// Once the repeat has run and returned a terminal failure it is stopped too.
 #[test]
-fn a_refusal_after_a_loss_is_redone_by_a_new_build() {
+fn a_new_build_does_not_rearm_a_terminal_failure() {
     let other = "ab".repeat(32);
     for lost_first in [false, true] {
         let mut db = Db::new();
@@ -1321,17 +1772,9 @@ fn a_refusal_after_a_loss_is_redone_by_a_new_build() {
             Some("routing_plan_refused")
         );
         nothing_due(&db);
-        let d = decided_by(&db, &other);
-        assert!(
-            matches!(
-                d,
-                Decision::Act {
-                    start: Some(Start::Root),
-                    ..
-                }
-            ),
-            "{lost_first}: {d:?}"
-        );
+        assert!(matches!(decided_by(&db, &other), Decision::NotDue(_)));
+        db.python(3, &document(3));
+        assert!(matches!(decided_by(&db, &other), Decision::NotDue(_)));
     }
 }
 
@@ -1583,6 +2026,8 @@ enum Cut {
     /// The finishing COMMIT reaches the database; its answer does not reach
     /// the worker.
     CommitAnswer,
+    /// Lose the COMMIT answer and all further database access by this worker.
+    StopAfterCommit,
     /// The finishing COMMIT never reaches the database.
     Commit,
     /// The finishing COMMIT reaches the database, and the worker is cut off
@@ -1606,14 +2051,27 @@ fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) 
     let (quiet, left_alone) = (swallow.clone(), alone.clone());
     std::thread::spawn(move || {
         let mut buf = vec![0; 1 << 16];
+        // A close-statement reply can still be in flight when the worker
+        // sends COMMIT. Wait for the server's CommandComplete("COMMIT")
+        // before severing this connection, even across TCP read boundaries.
+        const COMMITTED: &[u8] = b"C\0\0\0\x0bCOMMIT\0";
+        let mut pending = Vec::new();
         while let Ok(n) = from.read(&mut buf) {
-            if quiet.load(Ordering::SeqCst) {
-                let _ = answered.send(());
+            if n == 0 {
                 break;
+            }
+            if quiet.load(Ordering::SeqCst) {
+                pending.extend_from_slice(&buf[..n]);
+                if has(&pending, COMMITTED) {
+                    let _ = answered.send(());
+                    break;
+                }
+                pending.drain(..pending.len().saturating_sub(COMMITTED.len() - 1));
+                continue;
             }
             // What was still on its way to a worker cut off is dropped: closing
             // the database's side for it would end the session.
-            if n == 0 || (to.write_all(&buf[..n]).is_err() && !left_alone.load(Ordering::SeqCst)) {
+            if to.write_all(&buf[..n]).is_err() && !left_alone.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -1625,17 +2083,19 @@ fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) 
         let mut finishing = false;
         while let Ok(n) = from.read(&mut buf) {
             let bytes = &buf[..n];
-            finishing |= has(bytes, b"public.pq_finalize");
+            finishing |= has(bytes, b"public.pq_finalize") || has(bytes, b"public.pq_end_attempt");
             let here = match cut {
                 Cut::Notify => has(bytes, b"pg_notify"),
                 _ => finishing && has(bytes, b"COMMIT\0"),
             };
             if here && !done.swap(true, Ordering::SeqCst) {
                 match cut {
-                    Cut::CommitAnswer => {
+                    Cut::CommitAnswer | Cut::StopAfterCommit => {
                         swallow.store(true, Ordering::SeqCst);
                         to.write_all(bytes).unwrap();
-                        answer.recv().unwrap();
+                        answer
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("database COMMIT completion");
                     }
                     Cut::DuringCommit => to.write_all(bytes).unwrap(),
                     Cut::Commit | Cut::Stranded | Cut::Notify => {}
@@ -1670,6 +2130,10 @@ fn cut_once(db: &Db, cut: Cut) -> (String, Arc<AtomicBool>) {
     let cutting = done.clone();
     std::thread::spawn(move || {
         for client in listener.incoming() {
+            if cut == Cut::StopAfterCommit && cutting.load(Ordering::SeqCst) {
+                drop(client);
+                continue;
+            }
             let (Ok(client), Ok(server)) = (client, TcpStream::connect(&address)) else {
                 break;
             };
@@ -1680,6 +2144,259 @@ fn cut_once(db: &Db, cut: Cut) -> (String, Arc<AtomicBool>) {
         format!("postgresql://{LOGIN}@127.0.0.1:{port}/{name}"),
         done,
     )
+}
+
+#[test]
+fn uncertain_failure_commit_leaves_only_the_accepted_reason() {
+    for (cut, committed) in [(Cut::Commit, false), (Cut::CommitAnswer, true)] {
+        let mut db = Db::new();
+        db.python(1, &document(1));
+        let job = admit_one(&db);
+        let (dsn, cut_made) = cut_once(&db, cut);
+        let mut w = db.worker_of(
+            during(|_| Some(StepFailure::permanent("routing_plan_refused"))),
+            &[("QUEUE_DATABASE_URL", &dsn)],
+        );
+        let Pass::Ran { outcome, .. } = w.pass().unwrap() else {
+            panic!("idle")
+        };
+        assert!(cut_made.load(Ordering::SeqCst));
+        let reason = db.chain(job.root_job_id).last_failure_reason;
+        if committed {
+            assert_eq!(
+                outcome,
+                Outcome::Failed {
+                    code: "routing_plan_refused".into(),
+                    state: "dead".into()
+                }
+            );
+            assert_eq!(reason.as_deref(), Some("routing_plan_refused"));
+            nothing_due(&db);
+        } else {
+            assert_eq!(reason, None);
+            assert_eq!(outcome, Outcome::Uncertain);
+            expire(&mut db.su, job.job_id);
+            assert!(admit_one(&db).after_a_lost_job);
+        }
+    }
+}
+
+#[test]
+fn pruning_a_terminal_successor_before_the_sweep_keeps_its_stop() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let first = admit_one(&db);
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(run_queued(&mut worker), [first.job_id]);
+    drop(worker);
+    db.python(2, &document(2));
+    let tail = admit_one(&db);
+    assert_eq!(tail.previous_job_id, Some(first.job_id));
+
+    let (dsn, stopped) = cut_once(&db, Cut::StopAfterCommit);
+    let mut writer = db.worker_of(
+        during(|_| Some(StepFailure::permanent("routing_plan_refused"))),
+        &[("QUEUE_DATABASE_URL", &dsn)],
+    );
+    assert!(matches!(
+        writer.pass().unwrap(),
+        Pass::Ran {
+            outcome: Outcome::Uncertain,
+            ..
+        }
+    ));
+    assert!(stopped.load(Ordering::SeqCst));
+    drop(writer);
+
+    assert_eq!(db.job_state(tail.job_id), "dead");
+    assert_eq!(
+        db.scalar::<String>("SELECT math_job_delete($1,$2)", &[&ENV, &tail.job_id]),
+        "deleted"
+    );
+    db.python(3, &document(3));
+    let (mut program, mut fresh) = db.program(&[RuleConfig::StoredWeights1]);
+    program.admit(&mut fresh, &mut Pace::none()).unwrap();
+    assert_eq!(fresh.pass().unwrap(), Pass::Idle);
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);
+    assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 1);
+    let chain = db.chain(first.root_job_id);
+    assert_eq!(chain.state, ChainState::Stopped);
+    assert_eq!(
+        chain.last_failure_reason.as_deref(),
+        Some("routing_plan_refused")
+    );
+    assert_eq!(
+        chain.state_reason.unwrap(),
+        format!("job {} is dead: routing_plan_refused", tail.job_id)
+    );
+}
+
+#[test]
+fn exhausted_repeat_repairs_its_retained_terminal_error_on_the_next_pass() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    let first = admit_one(&db);
+    assert_eq!(lose(&mut db, &mut worker), first.job_id);
+    let repeat = admit_one(&db);
+    assert!(repeat.after_a_lost_job);
+    let lease = worker.claim().unwrap().unwrap();
+    assert_eq!(lease.job_id, repeat.job_id);
+    let epoch: i64 = lease.lease_epoch.parse().unwrap();
+    let reply: Value = db.scalar(
+        "SELECT pq_end_attempt($1,$2,$3,$4,$5,'permanent','routing_plan_refused',true)",
+        &[
+            &ENV,
+            &lease.job_id,
+            &lease.owner_id,
+            &lease.attempt_id,
+            &epoch,
+        ],
+    );
+    assert_eq!(reply["outcome"], "dead");
+    assert_eq!(worker.sweep_dead_chains().unwrap(), 1);
+    let before = db.chain(repeat.root_job_id);
+    assert_eq!(before.state, ChainState::Stopped);
+    assert_eq!(before.last_failure_reason, None);
+    let report = admit(&db, &settings(&[RuleConfig::StoredWeights1]));
+    assert!(report.admitted().is_empty());
+    let after = db.chain(repeat.root_job_id);
+    assert_eq!(after.state, ChainState::Stopped);
+    assert_eq!(
+        after.last_failure_reason.as_deref(),
+        Some("routing_plan_refused")
+    );
+    assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
+}
+
+#[test]
+fn a_budget_deferred_reason_is_reported_and_repaired_on_a_fresh_pass() {
+    const TEST: &str = "a_budget_deferred_reason_is_reported_and_repaired_on_a_fresh_pass";
+    const FIXTURE: &str = "ROUTING_TEST_REPAIR_DATABASE";
+    if let Ok(name) = std::env::var(FIXTURE) {
+        // The parent owns this fixture and drops it after both processes.
+        let db = std::mem::ManuallyDrop::new(Db {
+            su: Client::connect(&url_for(&name, "postgres"), NoTls).unwrap(),
+            name,
+        });
+        let (mut program, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+        let mut pace = Pace::none().with_bounds(Duration::from_nanos(1), Duration::from_secs(60));
+        let key: String = db
+            .login()
+            .query_one("SELECT DISTINCT chain_key FROM math_job_chains", &[])
+            .unwrap()
+            .get(0);
+        let about = admission::about(ZID, &ChainKey::parse(&key).unwrap());
+        // Rediscover the same unresolved root across multiple passes. A
+        // failure backoff can keep it unresolved through another survey.
+        pace.set_aside(about.clone(), "fixture".into());
+        for _ in 0..2 {
+            program.admit(&mut worker, &mut pace).unwrap();
+            program.admit(&mut worker, &mut pace).unwrap();
+        }
+        pace.is_well(&about);
+        program.admit(&mut worker, &mut pace).unwrap();
+        if std::env::var_os("ROUTING_TEST_RESUME_REPAIR").is_some() {
+            program.admit(&mut worker, &mut pace).unwrap();
+        }
+        return;
+    }
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let first = admit_one(&db);
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(lose(&mut db, &mut worker), first.job_id);
+    let repeat = admit_one(&db);
+    let mut refusing = db.worker_with(during(|_| {
+        Some(StepFailure::permanent("routing_plan_refused"))
+    }));
+    refusing.pass().unwrap();
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET last_failure_reason=NULL WHERE root_job_id=$1",
+            &[&repeat.root_job_id],
+        )
+        .unwrap();
+    let signal = format!(
+        "terminal reason pending in environment {ENV} for conversation {ZID} (chain key {}, root {})",
+        repeat.chain_key.as_str(),
+        repeat.root_job_id
+    );
+    let mut observed = Vec::new();
+    for resume in [false, true] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", TEST, "--nocapture"])
+            .env(FIXTURE, &db.name);
+        if resume {
+            child.env("ROUTING_TEST_RESUME_REPAIR", "1");
+        }
+        let output = child.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        let chain = db.chain(repeat.root_job_id);
+        assert_eq!(chain.state, ChainState::Stopped);
+        observed.push((log.matches(&signal).count(), chain.last_failure_reason));
+        assert_eq!(db.count("SELECT count(*) FROM math_job_admissions"), 2);
+    }
+    assert_eq!(
+        observed,
+        [(1, None), (1, Some("routing_plan_refused".into()))]
+    );
+}
+
+#[test]
+fn an_unresolved_legacy_stop_defers_after_its_dead_tail_is_pruned() {
+    let mut db = Db::new();
+    db.python(1, &document(1));
+    let first = admit_one(&db);
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    run_queued(&mut w);
+    db.python(2, &document(2));
+    let tail = admit_one(&db);
+    let mut refusing = db.worker_with(during(|_| {
+        Some(StepFailure::permanent("routing_plan_refused"))
+    }));
+    refusing.pass().unwrap();
+    db.su.execute("UPDATE math_job_chains SET last_failure_reason=NULL, state_reason=$2 WHERE root_job_id=$1",
+        &[&first.root_job_id, &format!("job {} is dead", tail.job_id)]).unwrap();
+    assert_eq!(
+        db.scalar::<String>("SELECT math_job_delete($1,$2)", &[&ENV, &tail.job_id]),
+        "deleted"
+    );
+    db.python(3, &document(3));
+    let s = settings(&[RuleConfig::StoredWeights1]);
+    let report = admit(&db, &s);
+    assert!(report.admitted().is_empty(), "{report:?}");
+    assert_eq!(db.count("SELECT count(*) FROM math_job_chains"), 1);
+    assert_eq!(db.chain(first.root_job_id).state, ChainState::Stopped);
+
+    // A second rule completes two updates as a witness that each fresh
+    // process made repeated admission passes over the unresolved rule.
+    let environment = db.environment(&[RuleConfig::StoredWeights1, RuleConfig::Uniform1], &[]);
+    let signal = format!(
+        "dead job disposition unavailable in environment {ENV} for conversation {ZID} (chain key {}, root {})",
+        first.chain_key.as_str(),
+        first.root_job_id
+    );
+    for start in [4, 6] {
+        db.python(start, &document(start));
+        let running = Running::start(&environment);
+        for tick in [start, start + 1] {
+            db.python(tick, &document(tick));
+            let until = Instant::now() + Duration::from_secs(30);
+            while !db.scalar::<bool>("SELECT EXISTS (SELECT 1 FROM math_job_results WHERE order_key=$1 AND chain_key<>$2)",
+                &[&tick, &first.chain_key.as_str()]) {
+                assert!(Instant::now() < until, "the other rule did not advance");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let (status, log) = running.stop();
+        assert_eq!(status, Some(0));
+        assert_eq!(log.matches(&signal).count(), 1, "{log}");
+    }
+    assert_eq!(db.scalar::<i64>("SELECT count(*) FROM math_job_admissions JOIN math_job_chains USING (env, root_job_id) WHERE chain_key=$1",
+        &[&first.chain_key.as_str()]), 1);
 }
 
 #[test]

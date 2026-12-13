@@ -142,14 +142,14 @@ def probe(seconds, image, project_net, compose):
         with tempfile.TemporaryDirectory() as scratch:
             override = Path(scratch) / "network.json"
             override.write_text(json.dumps({
-                "services": {"polis-api": {"image": image, "labels": {owner_key: name}}},
+                "services": {"polis-api-writers": {"image": image, "labels": {owner_key: name}}},
                 "networks": {"polis-net": {"name": network, "external": True}},
             }))
             command = compose[:1] + ["-f", "docker-compose.yml", "-f", "docker-compose.images.yml",
                                      "-f", str(override)] + compose[1:]
             launched = True
             status, output = run([*command, "run", "--rm", "--no-deps", "-T", "--name", name,
-                                  "polis-api", "--check-vote-writer"], deadline, cleanup_deadline, stdin=sys.stdin.buffer)
+                                  "polis-api-writers", "--check-vote-writer"], deadline, cleanup_deadline, stdin=sys.stdin.buffer)
             # A failed Compose client can lose the daemon's create response.
             # A complete reply from the check proves its container ran, even
             # if the client subsequently failed. It does not authorize replacement.

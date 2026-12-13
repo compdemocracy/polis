@@ -464,3 +464,298 @@ fn a_commit_killed_by_idle_in_transaction_timeout_closes_the_client() {
         "failed COMMIT after FATAL 25P03 must leave client.is_closed() == true so pools evict it"
     );
 }
+
+#[test]
+fn a_commit_killed_by_idle_timeout_with_withheld_fin_does_not_hang_teardown() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _serial = serial();
+    let mut f = Fixture::new();
+    let search_path: String = f.db.query_one("SHOW search_path", &[]).unwrap().get(0);
+    let cfg: postgres::Config = std::env::var("POLIS_AUTH_TEST_DATABASE_URL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let upstream_port = cfg.get_ports()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = listener.accept() else {
+            return;
+        };
+        let _ = client.set_nodelay(true);
+        let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream_port)) else {
+            return;
+        };
+        let _ = server.set_nodelay(true);
+        let mut len_buf = [0u8; 4];
+        if client.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len - 4];
+        if client.read_exact(&mut body).is_err() {
+            return;
+        }
+        if server.write_all(&len_buf).is_err() || server.write_all(&body).is_err() {
+            return;
+        }
+        let mut cw = client.try_clone().unwrap();
+        let mut sr = server.try_clone().unwrap();
+        let saw_fatal = Arc::new(AtomicBool::new(false));
+        let saw_fatal_back = saw_fatal.clone();
+        let stop_back = stop_bg.clone();
+        let back = std::thread::spawn(move || {
+            let mut hdr = [0u8; 5];
+            while sr.read_exact(&mut hdr).is_ok() {
+                let plen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                if plen < 4 {
+                    break;
+                }
+                let mut payload = vec![0u8; plen - 4];
+                if sr.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let is_25p03 = hdr[0] == b'E' && payload.windows(5).any(|w| w == b"25P03");
+                if cw.write_all(&hdr).is_err() || cw.write_all(&payload).is_err() {
+                    break;
+                }
+                if is_25p03 {
+                    // Forward FATAL 25P03, then withhold TCP FIN to simulate a stalled peer.
+                    saw_fatal_back.store(true, Ordering::SeqCst);
+                    while !stop_back.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    return;
+                }
+            }
+            if !saw_fatal_back.load(Ordering::SeqCst) {
+                let _ = cw.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let mut hdr = [0u8; 5];
+        while !stop_bg.load(Ordering::Relaxed) && client.read_exact(&mut hdr).is_ok() {
+            let plen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            if plen < 4 {
+                break;
+            }
+            let mut payload = vec![0u8; plen - 4];
+            if client.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if saw_fatal.load(Ordering::SeqCst) {
+                // Silently ACK any follow-up ROLLBACK without answering or closing.
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                break;
+            }
+            if hdr[0] == b'Q'
+                && payload
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap_or(&[])
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"COMMIT")
+            {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if server.write_all(&hdr).is_err() || server.write_all(&payload).is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(std::net::Shutdown::Both);
+        let _ = back.join();
+    });
+
+    let dbname = cfg.get_dbname().unwrap_or("postgres");
+    let proxy_cfg: postgres::Config =
+        format!("postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable")
+            .parse()
+            .unwrap();
+    let mut proxied = proxy_cfg.connect(postgres::NoTls).unwrap();
+    proxied.set_io_timeout(Some(Duration::from_secs(5)));
+    proxied
+        .batch_execute(&format!("SET search_path TO {search_path}"))
+        .unwrap();
+    let short_bounds = Bounds {
+        statement: Duration::from_secs(1),
+        lock: Duration::from_millis(100),
+        idle: Duration::from_millis(200),
+        transaction: Duration::from_secs(2),
+    };
+    let started = Instant::now();
+    let result = admit_then_claimed(
+        &mut proxied,
+        &request(Identity::Anonymous),
+        &short_bounds,
+        |_, _| Ok::<_, &str>(()),
+        |_| Ok(()),
+    );
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    drop(f);
+    assert!(
+        matches!(result, Err(ThenError::CommitUnknown { .. })),
+        "expected CommitUnknown after FATAL 25P03, got {result:?}"
+    );
+    assert!(
+        proxied.is_closed(),
+        "client must be closed immediately after FATAL 25P03"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "teardown after FATAL 25P03 with withheld FIN must not hang for bounds.io (5 s): took {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_non_fatal_commit_error_with_stalled_rollback_bounds_teardown_and_closes_client() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _serial = serial();
+    let mut f = Fixture::new();
+    f.db.batch_execute(
+        "CREATE FUNCTION fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit fault'; END $$;
+         CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON participants
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_commit()",
+    )
+    .unwrap();
+    let search_path: String = f.db.query_one("SHOW search_path", &[]).unwrap().get(0);
+    let cfg: postgres::Config = std::env::var("POLIS_AUTH_TEST_DATABASE_URL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let upstream_port = cfg.get_ports()[0];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_rollback = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let saw_rollback_bg = saw_rollback.clone();
+    std::thread::spawn(move || {
+        let Ok((mut client, _)) = listener.accept() else {
+            return;
+        };
+        let _ = client.set_nodelay(true);
+        let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream_port)) else {
+            return;
+        };
+        let _ = server.set_nodelay(true);
+        let mut len_buf = [0u8; 4];
+        if client.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len - 4];
+        if client.read_exact(&mut body).is_err() {
+            return;
+        }
+        if server.write_all(&len_buf).is_err() || server.write_all(&body).is_err() {
+            return;
+        }
+        let mut cw = client.try_clone().unwrap();
+        let mut sr = server.try_clone().unwrap();
+        let stop_back = stop_bg.clone();
+        let saw_rollback_back = saw_rollback_bg.clone();
+        let back = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sr.read(&mut buf) {
+                if n == 0
+                    || saw_rollback_back.load(Ordering::SeqCst)
+                    || stop_back.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                if cw.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            if !saw_rollback_back.load(Ordering::SeqCst) {
+                let _ = cw.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let mut hdr = [0u8; 5];
+        while client.read_exact(&mut hdr).is_ok() {
+            let plen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            if plen < 4 {
+                break;
+            }
+            let mut payload = vec![0u8; plen - 4];
+            if client.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let is_rollback = hdr[0] == b'Q'
+                && payload
+                    .split(|&b| b == 0)
+                    .next()
+                    .unwrap_or(&[])
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"ROLLBACK");
+            if is_rollback {
+                saw_rollback_bg.store(true, Ordering::SeqCst);
+                // Hold the socket open silently without replying or closing so
+                // the 50 ms ROLLBACK deadline must cut teardown short.
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                break;
+            }
+            if server.write_all(&hdr).is_err() || server.write_all(&payload).is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(std::net::Shutdown::Both);
+        let _ = back.join();
+    });
+
+    let dbname = cfg.get_dbname().unwrap_or("postgres");
+    let proxy_cfg: postgres::Config =
+        format!("postgres://postgres@127.0.0.1:{proxy_port}/{dbname}?sslmode=disable")
+            .parse()
+            .unwrap();
+    let mut proxied = proxy_cfg.connect(postgres::NoTls).unwrap();
+    proxied.set_io_timeout(Some(Duration::from_secs(5)));
+    proxied
+        .batch_execute(&format!("SET search_path TO {search_path}"))
+        .unwrap();
+    let started = Instant::now();
+    let result = admit_then_claimed(
+        &mut proxied,
+        &request(Identity::Anonymous),
+        &BOUNDS,
+        |_, _| Ok::<_, &str>(()),
+        |_| Ok(()),
+    );
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    drop(f);
+    assert!(
+        matches!(result, Err(ThenError::CommitUnknown { .. })),
+        "expected CommitUnknown after deferred COMMIT error, got {result:?}"
+    );
+    assert!(
+        saw_rollback.load(Ordering::SeqCst),
+        "non-fatal COMMIT error must enter the bounded ROLLBACK branch"
+    );
+    assert!(
+        proxied.is_closed(),
+        "stalled ROLLBACK must close the client via close_now"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "non-fatal COMMIT error with stalled ROLLBACK must stay within 50 ms bound, not 5 s io timeout: took {elapsed:?}"
+    );
+}

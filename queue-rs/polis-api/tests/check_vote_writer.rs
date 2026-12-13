@@ -90,17 +90,58 @@ fn key_pair() -> (String, String) {
     )
 }
 
-/// A loopback port with nothing listening on it.
+/// A loopback port that immediately refuses TCP connections (`ECONNREFUSED`)
+/// without racing parallel tests for ephemeral ports.
 fn closed_port() -> u16 {
-    // Keep the address reserved without listening so both the service and
-    // the connection that supplies its expected error get the same refusal.
-    static SOCKET: OnceLock<tokio::net::TcpSocket> = OnceLock::new();
-    let socket = SOCKET.get_or_init(|| {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-        socket
-    });
-    socket.local_addr().unwrap().port()
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, a bound non-listening IPv4 socket reserves its ephemeral
+        // port exclusively and sends an immediate TCP RST (ECONNREFUSED) to
+        // both the service and the expected-error probe.
+        static SOCKET: OnceLock<tokio::net::TcpSocket> = OnceLock::new();
+        let socket = SOCKET.get_or_init(|| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+            socket
+        });
+        socket.local_addr().unwrap().port()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On macOS/BSD, XNU silently drops SYNs sent to a bound non-listening
+        // socket instead of sending RST, causing a bare TcpStream::connect to
+        // wait for the kernel SYN timeout while polis-api hits its own shorter
+        // connect timeout ("timeout waiting for server"). Privileged ports
+        // (< 1024) are outside the ephemeral range (49152..65535), so parallel
+        // tests binding port 0 cannot steal one and loopback connect refuses
+        // immediately with ECONNREFUSED.
+        static PORT: OnceLock<u16> = OnceLock::new();
+        *PORT.get_or_init(|| {
+            for candidate in [1_u16, 9, 7] {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], candidate));
+                if let Err(err) =
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                    && err.kind() == std::io::ErrorKind::ConnectionRefused
+                {
+                    return candidate;
+                }
+            }
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let err = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused,
+                "fallback closed port {port} did not refuse immediately: {err}"
+            );
+            port
+        })
+    }
 }
 
 fn url(port: u16, database: &str) -> String {
@@ -161,7 +202,11 @@ fn service_failure(settings: &[(&str, String)], name: &str, expected: &str) {
     let result = run(command);
     assert!(
         result.status == Some(1) && result.stdout.is_empty() && result.stderr == expected,
-        "{name}"
+        "{name}: status={:?} (expected Some(1))\nstdout={:?} (expected empty)\nstderr={:?}\nexpected={:?}",
+        result.status,
+        result.stdout,
+        result.stderr,
+        expected,
     );
 }
 
@@ -347,7 +392,16 @@ fn off_service_keeps_bad_setting_missing_key_and_unreachable_database_output() {
         "JWT_PUBLIC_KEY_PATH",
         "Error: JWT_PUBLIC_KEY_PATH could not be read; set JWT_PUBLIC_KEY or JWT_PUBLIC_KEY_PATH to a readable key file\n",
     );
-    let refused = std::net::TcpStream::connect(("127.0.0.1", closed_port())).unwrap_err();
+    let refused = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], closed_port())),
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "closed_port() must refuse immediately, got {refused}"
+    );
     service_failure(
         &with(settings, "POLIS_API_PARTICIPANT_READS", "1"),
         "POLIS_API_REVOCATION_DATABASE_URL",

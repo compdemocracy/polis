@@ -172,9 +172,8 @@ jobs:
   polis-api:
     name: polis-api build, clippy, tests, image and nginx routing
     runs-on: ubuntu-24.04
-    # Room for the shadow stack test and the comment shadow's behaviour
-    # series, which run in this job after the images are built.
-    timeout-minutes: 60
+    # Both database shapes and the image and routing checks run in sequence.
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:17-alpine

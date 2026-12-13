@@ -2,5 +2,5 @@
 # Rendered into upstreams.conf only when RUST_API_ROUTES contains postComments.
 map $uri $polis_api_comment_target {
     default "";
-    /api/v3/comments ${RUST_API_UPSTREAM};
+    /api/v3/comments ${RUST_API_WRITERS_UPSTREAM};
 }

@@ -48,6 +48,10 @@ impl Connection {
         self.deadline = deadline;
     }
 
+    pub fn close_now(&mut self) {
+        self.connection = Box::pin(futures_util::stream::empty());
+    }
+
     pub fn as_ref(&mut self) -> ConnectionRef<'_> {
         ConnectionRef { connection: self }
     }

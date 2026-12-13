@@ -166,14 +166,17 @@ VOTE_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" eli
     and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)));
   def codes: if . == null or . == "" then []
     else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c else null end end;
-  (.services["polis-api"].environment // {}) as $e
+  (.services["polis-api-writers"].environment // {}) as $e
+  | (.services["polis-api"].environment // {}) as $main
   | ([(.services["nginx-proxy"].environment.RUST_API_ROUTES // "") | splits("[,[:space:]]+") | select(. == "postVotes")]
      | length > 0) as $route
   | ($e.POLIS_API_POST_VOTES | switch) as $writer
+  | ($main.POLIS_API_POST_VOTES | switch) as $main_writer
   | ($e.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | switch) as $identity
   | ($e.POLIS_API_POST_VOTES_FIRST_CONTACT | switch) as $first
   | ($e.POLIS_API_POST_VOTES_WAIT | switch) as $wait
-  | if $writer == "malformed" then "refused POLIS_API_POST_VOTES"
+  | if $main_writer != "off" then "refused POLIS_API_POST_VOTES"
+    elif $writer == "malformed" then "refused POLIS_API_POST_VOTES"
     elif $writer == "off" and ($route | not) then "off"
     elif $identity == "malformed" then "refused POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"
     elif $first == "malformed" then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
@@ -196,6 +199,31 @@ vote_writer_refused() {
     "route without switch") echo "postVotes is selected in RUST_API_ROUTES but POLIS_API_POST_VOTES is not 1; refusing service replacement" >&2 ;;
     "switch without route") echo "POLIS_API_POST_VOTES is 1 but postVotes is not selected in RUST_API_ROUTES; refusing service replacement" >&2 ;;
     *) echo "The vote writer's settings could not be read; refusing service replacement" >&2 ;;
+  esac
+  return 0
+}
+# shellcheck disable=SC2016
+COMMENT_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" elif . == "1" then "on" else "malformed" end;
+  (.services["polis-api-writers"].environment // {}) as $e
+  | (.services["polis-api"].environment // {}) as $main
+  | ([(.services["nginx-proxy"].environment.RUST_API_ROUTES // "") | splits("[,[:space:]]+") | select(. == "postComments")]
+     | length > 0) as $route
+  | ($e.POLIS_API_POST_COMMENTS | switch) as $writer
+  | ($main.POLIS_API_POST_COMMENTS | switch) as $main_writer
+  | if $main_writer != "off" then "refused POLIS_API_POST_COMMENTS"
+    elif $writer == "malformed" then "refused POLIS_API_POST_COMMENTS"
+    elif $writer == "off" and ($route | not) then "off"
+    elif $writer == "on" and (($e.POLIS_API_ROLE // "") | . != "" and . != "main") then "refused POLIS_API_ROLE"
+    elif $route and $writer != "on" then "route without switch"
+    elif $writer == "on" and ($route | not) then "switch without route"
+    else $writer end'
+comment_writer_refused() {
+  case "$1" in
+    on|off) return 1 ;;
+    "refused POLIS_API_"*) echo "The comment writer's setting ${1#refused } is malformed or lacks what it requires; refusing service replacement" >&2 ;;
+    "route without switch") echo "postComments is selected in RUST_API_ROUTES but POLIS_API_POST_COMMENTS is not 1; refusing service replacement" >&2 ;;
+    "switch without route") echo "POLIS_API_POST_COMMENTS is 1 but postComments is not selected in RUST_API_ROUTES; refusing service replacement" >&2 ;;
+    *) echo "The comment writer's settings could not be read; refusing service replacement" >&2 ;;
   esac
   return 0
 }
@@ -272,6 +300,18 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   POST_VOTES_SWITCH=false
   if [ "$VOTE_WRITER_PLANNED" = on ]; then
     POST_VOTES_SWITCH=true
+  fi
+  COMMENT_WRITER_PLANNED=$(printf '%s\n' "$WEB_MODEL" | jq -r "$COMMENT_WRITER_PLAN" 2>/dev/null) || COMMENT_WRITER_PLANNED=unreadable
+  if comment_writer_refused "$COMMENT_WRITER_PLANNED"; then
+    exit 1
+  fi
+  POST_COMMENTS_SWITCH=false
+  if [ "$COMMENT_WRITER_PLANNED" = on ]; then
+    POST_COMMENTS_SWITCH=true
+  fi
+  WRITERS_SELECTED=0
+  if [ "$POST_VOTES_SELECTED" = 1 ] || [ "$POST_COMMENTS_SELECTED" = 1 ]; then
+    WRITERS_SELECTED=1
   fi
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
@@ -534,7 +574,9 @@ fi
 # bound, so a priority map the shadow's writer admits, this one admits.
 # scripts/tests/test_vote_writer_compose.py resolves these lines with Compose.
 # shellcheck disable=SC2016
-VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=134217728\n'
+VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=67108864\n'
+# shellcheck disable=SC2016
+COMMENT_WRITER_ENVIRONMENT='      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n'
 
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
@@ -551,13 +593,19 @@ if [ -n "$ROLE_IMAGES" ]; then
       if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
         printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
       fi
-      # The live vote writer's settings, for the main polis-api alone, only
-      # when its switch is 1; in the same environment as the keys' path.
-      if [ "$image" = polis-api ] && [ "${POST_VOTES_SWITCH:-}" = true ]; then
-        [ -n "$JWKS_SWITCHES_ON" ] || printf '    environment:\n'
+    done
+    # The unified writers' service runs the pulled polis-api image with primary
+    # writer settings written only for the writer(s) switched on. With both off,
+    # this override does not name polis-api-writers at all.
+    if [ "$SERVICE_FROM_FILE" == "server" ] && { [ "${POST_VOTES_SWITCH:-}" = true ] || [ "${POST_COMMENTS_SWITCH:-}" = true ]; }; then
+      printf '  polis-api-writers:\n    image: %s\n    environment:\n' "$(image_ref polis-api)"
+      if [ "${POST_VOTES_SWITCH:-}" = true ]; then
         printf '%b' "$VOTE_WRITER_ENVIRONMENT"
       fi
-    done
+      if [ "${POST_COMMENTS_SWITCH:-}" = true ]; then
+        printf '%b' "$COMMENT_WRITER_ENVIRONMENT"
+      fi
+    fi
     if [ "$DELPHI_SHADOW_SELECTED" = 1 ]; then
       SHADOW_IMAGES="delphi-shadow delphi-shadow-scheduler"
       if [ "$DELPHI_SHADOW_GRAPH_SELECTED" = 1 ]; then SHADOW_IMAGES="$SHADOW_IMAGES delphi-shadow-graph"; fi
@@ -905,7 +953,7 @@ vote_writer_check() {
   local -a private_file=()
   network=$(printf '%s' "$FINAL_WEB_MODEL" | jq -er '.networks["polis-net"].name') || return 1
   api_image=$(image_ref polis-api)
-  if ! printf '%s' "$FINAL_WEB_MODEL" | jq -e --arg image "$api_image" '.services["polis-api"].image == $image' >/dev/null; then
+  if ! printf '%s' "$FINAL_WEB_MODEL" | jq -e --arg image "$api_image" '.services["polis-api-writers"].image == $image' >/dev/null; then
     echo "RUST_API_ROUTES and POLIS_API_POST_VOTES require the pulled image; refusing service replacement" >&2
     return 1
   fi
@@ -933,16 +981,17 @@ vote_writer_check() {
 candidate_routes_match() {
   printf '%s' "$FINAL_WEB_MODEL" | jq -j '
     .services["nginx-proxy"].environment |
-    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // "")][] |
+    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_WRITERS_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // "")][] |
     if index("\u0000") then error("invalid environment") else ., "\u0000" end' | (
-      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
+      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
         IFS= read -r -d "" "$var" || exit 1
         export "$var"
       done
       bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --locations |
-        awk -v expected="$VOTE_WRITER_COMPOSED" '
-          $0 == "location @polis_api_vote_write {" { found=1 }
-          END { exit ((found ? "on" : "off") != expected) }'
+        awk -v expected_vote="$VOTE_WRITER_COMPOSED" -v expected_comment="$COMMENT_WRITER_COMPOSED" '
+          $0 == "location @polis_api_vote_write {" { found_vote=1 }
+          $0 == "location @polis_api_comment_write {" { found_comment=1 }
+          END { exit (((found_vote ? "on" : "off") != expected_vote) || ((found_comment ? "on" : "off") != expected_comment)) }'
     )
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
@@ -960,10 +1009,20 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # accepts the full route selection and emits the writer location. With the
   # writer off, nginx keeps its documented fallback-to-Node behavior on
   # startup for any invalid route, upstream or resolver.
+  COMMENT_WRITER_COMPOSED=$(printf '%s' "$FINAL_WEB_MODEL" | jq -r "$COMMENT_WRITER_PLAN" 2>/dev/null) || COMMENT_WRITER_COMPOSED=unreadable
+  if comment_writer_refused "$COMMENT_WRITER_COMPOSED"; then
+    exit 1
+  fi
+  if [ "$COMMENT_WRITER_COMPOSED" != "$COMMENT_WRITER_PLANNED" ]; then
+    echo "The comment writer's composed settings are not the ones the env document gave; refusing service replacement" >&2
+    exit 1
+  fi
   if [ "$VOTE_WRITER_COMPOSED" = on ]; then
     if ! vote_writer_check; then
       exit 1
     fi
+  fi
+  if [ "$VOTE_WRITER_COMPOSED" = on ] || [ "$COMMENT_WRITER_COMPOSED" = on ]; then
     if ! candidate_routes_match >/dev/null 2>&1; then
       echo "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" >&2
       exit 1
@@ -984,6 +1043,14 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
         exit 1
       fi
       echo "No Rust route is selected; continuing the Node deployment" >&2
+    fi
+  fi
+  # A live writer is selected (postVotes, postComments or both), so the unified
+  # writers' service is required for this deploy. With both off, it stays absent.
+  if [ "$WRITERS_SELECTED" = 1 ]; then
+    if ! "${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate polis-api-writers; then
+      echo "polis-api-writers start failed" >&2
+      exit 1
     fi
   fi
   # A shadow is selected (votesShadow, commentsShadow or both), so the shadow

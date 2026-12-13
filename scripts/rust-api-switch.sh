@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: bash scripts/rust-api-switch.sh ROUTES [docker compose global options...]
-# Pass '' to move every route to Node, drain nginx, then stop only polis-api.
-# Requires the reload-capable nginx image. Never recreates nginx or Node.
+# Pass '' to move every route to Node, drain nginx, then stop polis-api (and
+# polis-api-writers if running). Starts polis-api-writers only when postVotes
+# or postComments is selected. Never recreates nginx or Node.
 set -euo pipefail
 [[ $# -ge 1 ]] || { echo "Usage: $0 ROUTES [compose options...]" >&2; exit 2; }
 routes=$1
@@ -26,8 +27,23 @@ apply() {
 apply "$routes" --check
 # Old workers may have a Rust response in flight; do not stop Rust under them.
 apply '' --reload
+stop_writers_if_running() {
+  local wid
+  wid=$("${compose[@]}" ps -q polis-api-writers 2>/dev/null || true)
+  if [[ -n "$wid" ]]; then
+    "${compose[@]}" stop polis-api-writers
+  fi
+}
+writers_selected=0
+for route in ${routes//,/ }; do
+  if [[ "$route" = postVotes || "$route" = postComments ]]; then
+    writers_selected=1
+    break
+  fi
+done
 if [[ -z "${routes//[,$' \t\r\n']/}" ]]; then
   "${compose[@]}" stop polis-api
+  stop_writers_if_running
 else
   RUST_API_ROUTES="$routes" "${compose[@]}" up -d --no-deps --no-build polis-api
   # Probe from nginx's own network namespace. The diagnostic host is the same
@@ -41,6 +57,20 @@ else
     sleep 1
   done
   [[ "$ready" = 1 ]] || { echo 'Rust health failed; selection remains on Node' >&2; exit 1; }
+  if [[ "$writers_selected" = 1 ]]; then
+    RUST_API_ROUTES="$routes" "${compose[@]}" up -d --no-deps --no-build polis-api-writers
+    writers_ready=0
+    for ((attempt=0; attempt<30; attempt++)); do
+      if docker exec "$proxy" sh -c 'wget -q -T 2 -O /dev/null "http://${RUST_API_WRITERS_UPSTREAM:-polis-api-writers:5103}/health"'; then
+        writers_ready=1
+        break
+      fi
+      sleep 1
+    done
+    [[ "$writers_ready" = 1 ]] || { echo 'Writers health failed; selection remains on Node' >&2; exit 1; }
+  else
+    stop_writers_if_running
+  fi
   apply "$routes" --reload
 fi
 [[ "$proxy" = "$("${compose[@]}" ps -q nginx-proxy)" ]] || { echo 'nginx identity changed unexpectedly' >&2; exit 1; }

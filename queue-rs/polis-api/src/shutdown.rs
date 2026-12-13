@@ -250,9 +250,9 @@ mod tests {
 
     /// A vote dispatched just before the stop resolves on its writer inside
     /// the drain bound, by the writer's own limits: the dispatched
-    /// acquisition, the longer of a new connection's setup and an idle
-    /// connection's check (a failed check is not followed by a setup), and
-    /// each statement of the vote transaction that can wait, at the writer
+    /// acquisition, the writer's single setup bound (covering any idle
+    /// connection check, stale-socket replacement, and Phase 1 BEGIN/SET LOCAL),
+    /// and each statement of the vote transaction that can wait, at the writer
     /// pool's statement timeout.
     #[test]
     fn the_drain_bound_covers_a_dispatched_votes_worst_case() {

@@ -1509,3 +1509,84 @@ fn a_connection_ended_by_the_server_is_reconnected_and_the_worker_goes_on() {
     assert_eq!(w.reap().unwrap(), 0);
     assert_eq!(db.job_state(a.job_id), "succeeded");
 }
+
+#[test]
+fn built_in_failure_survives_a_rejected_chain_reason() {
+    use math::Program;
+    let mut db = Db::new();
+    let mut c = db.login();
+    let job = admit(
+        &mut c,
+        &request(MathKind::Pca, &key("bad-manifest"), "tick:1", 1, b"?", 3),
+    );
+    let program = math::Built::with(Steps::built, None);
+    let mut worker = db.worker("math_pca", program.steps());
+    db.su
+        .execute(
+            "UPDATE math_job_chains SET consecutive_failures=2147483647 WHERE root_job_id=$1",
+            &[&job.root_job_id],
+        )
+        .unwrap();
+    let pass = worker.pass();
+    assert_eq!(db.job_state(job.job_id), "dead");
+    assert_eq!(
+        pass.unwrap(),
+        Pass::Ran {
+            job_id: job.job_id,
+            outcome: Outcome::Failed {
+                state: "dead".into(),
+                code: "math_manifest_unreadable".into()
+            },
+        }
+    );
+    let chain = store::chain(&mut c, ENV, job.root_job_id).unwrap().unwrap();
+    assert_eq!(chain.state, store::ChainState::Stopped);
+    assert_eq!(chain.consecutive_failures, i32::MAX);
+    assert_eq!(chain.last_failure_reason, None);
+}
+
+#[test]
+fn built_in_failure_after_a_fence_records_the_local_reason() {
+    use math::Program;
+    let mut db = Db::new();
+    let mut c = db.login();
+    let job = admit(
+        &mut c,
+        &request(MathKind::Kmeans, &key("late-context"), "tick:1", 1, b"m", 3),
+    );
+    let program = math::Built::with(Steps::built, None);
+    let mut worker = db.worker("math_kmeans", program.steps());
+    let lease = worker.claim().unwrap().unwrap();
+    db.su.execute(
+        "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE job_id=$1",
+        &[&job.job_id],
+    ).unwrap();
+    db.su
+        .query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])
+        .unwrap();
+    // The former owner's frame is refused before a context can be decoded.
+    db.su
+        .execute(
+            "UPDATE math_job_admissions SET source_id='different' WHERE job_id=$1",
+            &[&job.job_id],
+        )
+        .unwrap();
+    let code = "math_admission_frame_mismatch";
+    assert_eq!(
+        worker.run_claimed(&lease).unwrap(),
+        Outcome::Failed {
+            state: "retry_wait".into(),
+            code: code.into(),
+        }
+    );
+    assert_eq!(db.job_state(job.job_id), "retry_wait");
+    assert!(db.scalar::<bool>(
+        "SELECT error_code='lease_expired' AND process_exit_confirmed_at IS NOT NULL
+         FROM polis_queue_attempts WHERE attempt_id=$1",
+        &[&lease.attempt_id],
+    ));
+    let chain = store::chain(&mut c, ENV, job.root_job_id).unwrap().unwrap();
+    assert_eq!(chain.state, store::ChainState::Active);
+    assert_eq!(chain.consecutive_failures, 1);
+    assert_eq!(chain.last_failure_reason.as_deref(), Some(code));
+}
