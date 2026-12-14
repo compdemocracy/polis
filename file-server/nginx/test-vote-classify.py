@@ -7,9 +7,11 @@ The only key pair is generated in memory for this test.
 """
 import base64
 from contextlib import ExitStack
+from email.utils import formatdate
 import hashlib
 import http.client
 import http.server
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -383,6 +385,8 @@ def observe_classify_attempt(trace, mode, classify_status, container, err_before
 def describe_expiry_observation(trace, write_summary, cls_status, cls_at, exp_ts, cls_outcome):
     if trace == 'CWN':
         return 'ok' if write_summary == [(502, True)] else 'cwn_bad_dispatch_marker'
+    if 'W' in trace:
+        return 'write_dispatched'
     if cls_status == 204 and cls_at and cls_at >= exp_ts:
         return 'classify_204_observed_after_exp_possible_early_token_expiry'
     if cls_status == 204:
@@ -390,6 +394,12 @@ def describe_expiry_observation(trace, write_summary, cls_status, cls_at, exp_ts
     if cls_status == 200:
         return 'classify_200_no_write_possible_deadline_or_nginx_reject'
     return cls_outcome
+
+
+def counter(record, name):
+    value = record.get(name)
+    assert type(value) is int and value >= 0, (name, 'invalid counter')
+    return value
 
 
 def request(mode, body, auth, expected, calls, ct='application/json', path=PATH, chunk=False, extra=(), retries=4, allow_classify_deadline=False):
@@ -677,28 +687,37 @@ def startup(member, listed):
         print('startup', mode)
 
 
+def only_date_tick(new, old, second):
+    # Mask only the value. Header order, spelling and every other byte must match.
+    def masked(replies):
+        return [(status, [(k, None if k.lower() == 'date' else v) for k, v in headers], body)
+                for status, headers, body in replies]
+
+    if masked(new) != masked(old):
+        return False
+    # All new replies precede all old replies. Require one canonical HTTP Date
+    # per reply and one forward tick ending at the local capture second.
+    dates = []
+    for _, headers, _ in new + old:
+        values = [v for k, v in headers if k.lower() == 'date']
+        if len(values) != 1:
+            return False
+        dates.append(values[0])
+    return [date for date, _ in groupby(dates)] == [
+        formatdate(second - 1, usegmt=True), formatdate(second, usegmt=True)
+    ]
+
+
 def compare_within_second(fetch_pair, calls, now_fn=None, sleep_fn=None):
     now_fn = time.time if now_fn is None else now_fn
     sleep_fn = time.sleep if sleep_fn is None else sleep_fn
-    def date_values(resps):
-        return [next((v for k, v in hdrs if k.lower() == 'date'), None) for _, hdrs, _ in resps]
     for attempt in range(6):
         if attempt:
             now = now_fn()
             sleep_fn(max(0.02, 1.02 - (now - int(now))))
-        second = int(now_fn())
         new_r, old_r = fetch_pair(calls)
-        same_clock = int(now_fn()) == second
-        dates_new, dates_old = date_values(new_r), date_values(old_r)
-        present_dates = [d for d in (dates_new + dates_old) if d is not None]
-        date_rolled = (
-            len(present_dates) == len(dates_new) + len(dates_old)
-            and len(set(present_dates)) > 1
-        )
-        # Return the first pair captured wholly within one second regardless of
-        # equality so a bad same-second reply fails immediately on attempt 1.
-        if same_clock and not date_rolled:
-            return new_r, old_r
+        if new_r == old_r or not only_date_tick(new_r, old_r, int(now_fn())):
+            break
     return new_r, old_r
 
 
@@ -720,25 +739,30 @@ def verify_off_same_second_no_retry():
         (502, [('Date', d0), ('X-Polis-Vote-Dispatch', 'not-started')], b''),
         (502, [('Date', d0)], b''),
     ]
-    bad_posts = [
-        (502, [('Date', d0)], b''),
-        (200, [('Date', d0)], b'bad'),
-        (502, [('Date', d0)], b''),
-    ]
-    attempts = [0]
-    def bad_then_good(_calls):
-        attempts[0] += 1
-        return (bad_posts if attempts[0] == 1 else good_posts), good_posts
-    got_new, got_old = compare_within_second(
-        bad_then_good, [], now_fn=lambda: 1700000000.1, sleep_fn=lambda _: None
-    )
-    assert attempts[0] == 1, ('retried same-second mismatch', attempts[0])
-    failed = False
-    try:
-        assert_off_pair_equal(good_health + got_new, good_health + got_old)
-    except AssertionError:
-        failed = True
-    assert failed, 'one-bad-reply same-second mismatch must fail on attempt 1'
+    for label, envelope in [
+        ('unmarked 200', (200, [('Date', d0)], b'bad')),
+        ('invalid Date', (502, [('Date', 'invalid'), ('X-Polis-Vote-Dispatch', 'not-started')], b'')),
+        ('unmarked 200 with later Date', (200, [('Date', d1)], b'')),
+        ('Date goes back', (502, [('Date', d1), ('X-Polis-Vote-Dispatch', 'not-started')], b'')),
+    ]:
+        bad_posts = good_posts.copy()
+        bad_posts[1] = envelope
+        attempts = 0
+
+        def bad_then_good(_calls):
+            nonlocal attempts
+            attempts += 1
+            return (bad_posts if attempts == 1 else good_posts), good_posts
+
+        got_new, got_old = compare_within_second(
+            bad_then_good, [], now_fn=lambda: 1700000000.1, sleep_fn=lambda _: None
+        )
+        assert attempts == 1, ('retried mismatch', label, attempts)
+        try:
+            assert_off_pair_equal(good_health + got_new, good_health + got_old)
+        except AssertionError:
+            continue
+        raise AssertionError(('accepted mismatch', label))
 
     roll_attempts = [0]
     def rollover_then_match(_calls):
@@ -859,7 +883,8 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     c.request('GET', '/health')
     h_rev = json.loads(c.getresponse().read())['postVotes']
     c.close()
-    assert h_rev['classifyRefused401'] >= 4, ('classifyRefused401', h_rev.get('classifyRefused401'))
+    refused = counter(h_rev, 'classifyRefused401')
+    assert refused >= 4, ('classifyRefused401', refused)
     rev_proc.terminate()
     rev_proc.wait(timeout=18)
     print('ok blocker 1: revoked listed and unlisted return canonical 401 (including damaged relay body) with 0 Node calls and 0 DB writes')
@@ -950,7 +975,8 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         ch.request('GET', '/health')
         pv = json.loads(ch.getresponse().read())['postVotes']
         ch.close()
-        assert pv['classifyYes'] >= 1, ('classifyYes did not advance', pv['classifyYes'])
+        yes = counter(pv, 'classifyYes')
+        assert yes >= 1, ('classifyYes did not advance', yes)
         assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', tid
 
     def wait_listener_closed(port, timeout=5.0):
@@ -1066,9 +1092,9 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             sp_adm.terminate()
             sp_adm.wait(timeout=18)
     adm_stopped = [json.loads(ln) for ln in adm_stderr.splitlines() if '"polis_api_stopped"' in ln]
-    assert adm_stopped and adm_stopped[-1]['handedBack'] >= 1, (
-        'admission stop did not record hand-back', len(adm_stopped), adm_stopped[-1].get('handedBack') if adm_stopped else None
-    )
+    assert adm_stopped, 'missing admission stop'
+    handed_back = counter(adm_stopped[-1], 'handedBack')
+    assert handed_back >= 1, ('admission stop did not record hand-back', len(adm_stopped), handed_back)
     adm_receipt = b'"followOn"' in adm_res['body']
     adm_trace = ''.join(x[0] for x in seen)
     assert unfinished_adm and adm_res['st'] == 200 and not adm_receipt and adm_trace == 'N', (
@@ -1082,7 +1108,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         st_aa, b'"followOn"' in rb_aa, ''.join(x[0] for x in seen)
     )
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={after_adm_tid}') == '1', after_adm_tid
-    print(f'ok shutdown in admission: tid={adm_tid} status=200 trace={adm_trace} receipt={adm_receipt} handedBack={adm_stopped[-1]["handedBack"]} rows=1')
+    print(f'ok shutdown in admission: tid={adm_tid} status=200 trace={adm_trace} receipt={adm_receipt} handedBack={handed_back} rows=1')
 
     # Case 2.2c: Separate clean-shutdown test — stop observed AFTER DISPATCH (polis-api-post-votes/1)
     sp_disp = sp.Popen(
@@ -1125,10 +1151,10 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             sp_disp.terminate()
             sp_disp.wait(timeout=18)
     disp_stopped = [json.loads(ln) for ln in disp_stderr.splitlines() if '"polis_api_stopped"' in ln]
-    assert disp_stopped and disp_stopped[-1]['drained'] is True and disp_stopped[-1]['dispatches'] == 0, (
-        len(disp_stopped),
-        disp_stopped[-1].get('drained') if disp_stopped else None,
-        disp_stopped[-1].get('dispatches') if disp_stopped else None,
+    assert disp_stopped, 'missing dispatch stop'
+    dispatches = counter(disp_stopped[-1], 'dispatches')
+    assert disp_stopped[-1]['drained'] is True and dispatches == 0, (
+        len(disp_stopped), disp_stopped[-1].get('drained') is True, dispatches
     )
     disp_receipt = b'"followOn"' in disp_res['body']
     disp_trace = ''.join(x[0] for x in seen)
@@ -1351,9 +1377,9 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     c.request('GET', '/health')
     h = json.loads(c.getresponse().read())['postVotes']
     c.close()
-    assert h['classifyYes'] > 0 and h['classifyFallback'] > 0, (
-        'classifyYes', h.get('classifyYes'), 'classifyFallback', h.get('classifyFallback')
-    )
+    yes = counter(h, 'classifyYes')
+    fallback = counter(h, 'classifyFallback')
+    assert yes > 0 and fallback > 0, ('classifyYes', yes, 'classifyFallback', fallback)
     ngx_err = sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
     assert 'vote classify fallback:' in ngx_err, ('missing classify fallback warning', len(ngx_err.splitlines()))
     assert '2testA' not in ngx_err and member not in ngx_err, ('sensitive value in nginx stderr', '2testA' in ngx_err, member in ngx_err)
