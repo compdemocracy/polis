@@ -393,6 +393,12 @@ rows cannot be read in time is skipped for that pass and reported, never the
 others; active chains admitted under another label are left alone. Tests:
 `tests/math_chains.rs`.
 
+The math worker keeps every result by default. Leaving
+`POLIS_JOBS_MATH_KEEP_RESULTS` unset, empty or `all` disables removal.
+Set it to a number from 1 to 100 to keep that many recent results per
+listed conversation and math kind. With `1`, the last successful result
+stays until its replacement succeeds. See [Math Worker](../docs/configuration.md#math-worker).
+
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its
 conversation forever. The daemon now releases it: after a terminal reply

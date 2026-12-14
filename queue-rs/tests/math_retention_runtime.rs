@@ -334,9 +334,16 @@ fn run_one_update(
     policy: Option<PassPolicy>,
     state: &mut RetentionState,
 ) {
-    for _ in 0..3 {
-        for _attempt in 0..50 {
-            let rep = worker.admit(settings).unwrap();
+    // Like the math worker, carry lock misses across passes so admission
+    // gets its bounded wait even when another remover keeps taking the lock.
+    let mut contention = Contention::default();
+    let mut pace = Pace::none();
+    for kind in [MathKind::Pca, MathKind::Kmeans, MathKind::Repness] {
+        let mut skips = 0;
+        let admitted = loop {
+            let rep = worker
+                .admit_paced_with_contention(settings, &mut pace, &mut contention)
+                .unwrap();
             assert!(
                 rep.failed.is_empty() && rep.database.is_none(),
                 "admit failed: {rep:?}"
@@ -345,16 +352,23 @@ fn run_one_update(
                 matches!(&a.outcome, admission::Outcome::Skipped(s) if s.starts_with(LOCK_HELD_PREFIX))
             });
             if !contended {
-                break;
+                let jobs = rep.admitted();
+                assert_eq!(jobs.len(), 1, "expected one {kind:?} admission: {rep:?}");
+                assert_eq!(jobs[0].kind, kind);
+                break jobs[0].job_id;
             }
-            thread::sleep(Duration::from_millis(5));
-        }
+            skips += 1;
+            assert!(
+                skips <= admission::LOCK_SKIPS_BEFORE_WAIT,
+                "{kind:?} admission still contended after the bounded wait: {rep:?}"
+            );
+        };
         match worker.pass().unwrap() {
             Pass::Ran {
+                job_id,
                 outcome: Outcome::Succeeded,
-                ..
-            } => {}
-            other => panic!("expected succeeded step, got {other:?}"),
+            } => assert_eq!(job_id, admitted),
+            other => panic!("expected {kind:?} job {admitted} to succeed, got {other:?}"),
         }
         if let Some(p) = policy {
             for &zid in &settings.conversations {
