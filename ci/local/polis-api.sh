@@ -5,17 +5,21 @@
 part=all
 if [ "$#" -ne 0 ]; then
   if [ "$#" -ne 2 ] || [ "$1" != --part ]; then
-    echo "Usage: $0 [--part native|images|routing|shadow]" >&2
+    echo "Usage: $0 [--part native|native-ordinary|native-older|native-release|images|routing|shadow]" >&2
     exit 2
   fi
   case "$2" in
-    native|images|routing|shadow) part="$2" ;;
+    native|native-ordinary|native-older|native-release|images|routing|shadow) part="$2" ;;
     *) echo "Unknown polis-api part" >&2; exit 2 ;;
   esac
 fi
-selected() { [ "$part" = all ] || [ "$part" = "$1" ]; }
+selected() {
+  [ "$part" = all ] || [ "$part" = "$1" ] || {
+    [ "$part" = native ] && case "$1" in native-*) true ;; *) false ;; esac
+  }
+}
 
-if selected native; then
+if selected native-release; then
 # polis-api draws from stored weights and never computes them: no crate that
 # evaluates a routing rule (polis-routing-equation, polis-routing-plan) may be
 # in its dependency tree, normal, build or dev, and no .rs or Cargo.toml file
@@ -47,7 +51,7 @@ fi
 python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
 GITHUB_SHA="${GITHUB_SHA:-$(git rev-parse --verify HEAD)}"
 export GITHUB_SHA
-if selected native; then
+if selected native-ordinary || selected native-older || selected native-release; then
  : "${POLIS_API_TEST_DATABASE_URL:?provide an isolated PostgreSQL 17 database}"
 : "${POLIS_AUTH_TEST_DATABASE_URL:?provide the authority test database}"
 fi
@@ -65,7 +69,7 @@ export SHADOW_STACK_PROJECT="${SHADOW_STACK_PROJECT:-shadow-stack-ci}"
 check_project "$SHADOW_STACK_PROJECT"
 fi
 
-if selected native; then
+if selected native-release; then
 (
   cd "$CHECK_ROOT/queue-rs"
   rustup show active-toolchain
@@ -81,12 +85,14 @@ if selected native; then
   cargo clippy --locked -p polis-api --all-targets -- -D warnings
   cargo clippy --locked -p polis-api --all-targets --features db-tests -- -D warnings
 )
+fi
 
+if selected native-ordinary; then
 (
   cd "$CHECK_ROOT/queue-rs"
   export POLIS_API_TEST_DATABASE_URL
   export POLIS_AUTH_TEST_DATABASE_URL
-  # Keep aggregate test pools below PostgreSQL's default connection limit.
+  # Keep combined test pools below PostgreSQL's default connection limit.
   # Pin this here so local and hosted checks use the same database budget.
   export RUST_TEST_THREADS=2
   # The first pass runs on test databases as PostgreSQL creates them. An
@@ -94,11 +100,22 @@ if selected native; then
   cargo run --locked -p polis-api --example older_database_shape -- remove
   cargo test --locked -p polis-api --features db-tests
   node polis-api/conformance/unlisted-vote-exit.mjs
+)
+fi
+
+if selected native-release; then
+(
+  cd "$CHECK_ROOT/queue-rs"
+  export POLIS_API_TEST_DATABASE_URL
+  export POLIS_AUTH_TEST_DATABASE_URL
+  export RUST_TEST_THREADS=2
   # Compare timely replies with full selections from the same run. Execute
   # the optimized queue test in both local and hosted CI.
   cargo test --release --locked -p polis-api --features db-tests sustained_votes_keep_delivering -- --nocapture
 )
+fi
 
+if selected native-older; then
 (
   cd "$CHECK_ROOT/queue-rs"
   export POLIS_API_TEST_DATABASE_URL
@@ -114,7 +131,9 @@ if selected native; then
   cargo run --locked -p polis-api --example older_database_shape -- install
   POLIS_API_TEST_DATABASE_SHAPE=older cargo test --locked -p polis-api --features db-tests
 )
+fi
 
+if selected native-release; then
 (
   cd "$CHECK_ROOT/queue-rs"
   cargo build --locked --release -p polis-api
