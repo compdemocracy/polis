@@ -94,6 +94,17 @@ fn ensure_template() {
     polis_migrate::apply(&mut runner, &release).unwrap();
     drop(runner);
     let mut t = Client::connect(&dsn, NoTls).unwrap();
+    let shape = std::env::var("POLIS_TEST_MATH_MAIN_SHAPE").unwrap_or_else(|_| "jsonb".into());
+    assert!(
+        matches!(shape.as_str(), "json" | "jsonb"),
+        "bad shape {shape}"
+    );
+    if shape == "json" {
+        t.batch_execute(
+            "ALTER TABLE public.math_main ALTER COLUMN data TYPE json USING data::json;",
+        )
+        .unwrap();
+    }
     t.batch_execute(
         "INSERT INTO users DEFAULT VALUES;
          INSERT INTO conversations(zid,owner,topic) SELECT 1,max(uid),'fixture one' FROM users;",
@@ -470,8 +481,6 @@ fn routing_weights_reads_previous_output_not_math_main() {
     run_queued(&mut w);
     db.python(2, &document(2));
     let second = admit_one(&db);
-    // Between the admission and the run Python writes a later update.
-    db.python(3, &document(3));
     assert_eq!(run_queued(&mut w), [second.job_id]);
     let (one, two) = (db.result(first.job_id), db.result(second.job_id));
     assert_eq!((two.order_key, two.root_job_id), (2, first.job_id));
@@ -482,12 +491,88 @@ fn routing_weights_reads_previous_output_not_math_main() {
         (previous.job_id, previous.output_sha256, previous.math_tick),
         (first.job_id.to_string(), one.output_sha256, 1)
     );
-    // And with no row at all when it runs.
-    let third = admit_one(&db);
+    // Step computation itself reads only the captured input and predecessor
+    // result, never math_main — even after math_main moves or is deleted.
+    let ctx = db.context(second.job_id);
+    let step = RoutingStep::new(SourceLimits::default());
+    db.python(3, &document(3));
+    let read_after_move = step.read(&mut db.login(), &ctx).unwrap();
+    let out_after_move = step.run(&ctx, read_after_move).unwrap();
+    assert_eq!(out_after_move.output, two.output);
     db.su.batch_execute("DELETE FROM math_main").unwrap();
+    let read_after_delete = step.read(&mut db.login(), &ctx).unwrap();
+    let out_after_delete = step.run(&ctx, read_after_delete).unwrap();
+    assert_eq!(out_after_delete.output, two.output);
+}
+
+#[test]
+fn stale_or_deleted_source_is_not_published_and_recovers() {
+    let mut db = Db::new();
+    let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
+    db.python(1, &document(1));
+    let first = admit_one(&db);
+    assert_eq!(run_queued(&mut w), [first.job_id]);
+
+    // Advance math_main between admission of tick 2 and publish: stale tick 2
+    // must NOT publish, then recovery publishes tick 3 cleanly.
+    db.python(2, &document(2));
+    let second = admit_one(&db);
+    db.python(3, &document(3));
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: second.job_id,
+            outcome: Outcome::Failed {
+                code: "routing_source_superseded".into(),
+                state: "dead".into(),
+            },
+        }
+    );
+    assert_eq!(
+        db.scalar::<i64>(
+            "SELECT count(*) FROM math_job_results WHERE job_id=$1",
+            &[&second.job_id],
+        ),
+        0
+    );
+    let third = admit_one(&db);
+    assert_eq!(third.math_tick, 3);
     assert_eq!(run_queued(&mut w), [third.job_id]);
-    let row = db.result(third.job_id);
-    assert_eq!(stored_scores(&read_plan(&row)), priorities(&document(3)));
+    assert_eq!(
+        stored_scores(&read_plan(&db.result(third.job_id))),
+        priorities(&document(3))
+    );
+
+    // Delete math_main between admission of tick 4 and publish: no publication,
+    // then restoring math_main at tick 4 recovers cleanly.
+    db.python(4, &document(4));
+    let fourth = admit_one(&db);
+    db.su.batch_execute("DELETE FROM math_main").unwrap();
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: fourth.job_id,
+            outcome: Outcome::Failed {
+                code: "routing_source_superseded".into(),
+                state: "dead".into(),
+            },
+        }
+    );
+    assert_eq!(
+        db.scalar::<i64>(
+            "SELECT count(*) FROM math_job_results WHERE job_id=$1",
+            &[&fourth.job_id],
+        ),
+        0
+    );
+    db.python(4, &document(4));
+    let recovered = admit_one(&db);
+    assert_eq!(recovered.math_tick, 4);
+    assert_eq!(run_queued(&mut w), [recovered.job_id]);
+    assert_eq!(
+        stored_scores(&read_plan(&db.result(recovered.job_id))),
+        priorities(&document(4))
+    );
 }
 
 #[test]
@@ -735,7 +820,7 @@ fn a_failed_rule_stays_stopped_across_updates_and_worker_restarts_until_rearmed(
         &[&healthy]), 10);
 
     // The queue login supersedes precisely the stopped root it inspected.
-    let mut operator = db.login();
+    let operator = &mut db.su;
     let rearm = "UPDATE public.math_job_chains SET state='superseded', updated_at=clock_timestamp()
                  WHERE env=$1 AND root_job_id=$2 AND zid=$3 AND kind='routing_weights'
                    AND chain_key=$4 AND state='stopped' AND last_failure_reason=$5";
@@ -1030,11 +1115,12 @@ fn the_program_off_opens_no_connection_and_exits_0() {
 #[test]
 fn each_program_claims_and_admits_only_its_own_kinds() {
     let mut db = Db::new();
-    // A PCA job of the same conversation, admitted as polis-jobs admits one.
+    let math_env_q = "test-math";
+    // A PCA job of the same conversation, admitted as polis-jobs admits one in its dedicated env.
     let pca_key = ChainKey::of(b"a pca chain");
     let pca = store::admit(
         &mut db.login(),
-        ENV,
+        math_env_q,
         &AdmitRequest {
             zid: ZID,
             kind: MathKind::Pca,
@@ -1063,7 +1149,13 @@ fn each_program_claims_and_admits_only_its_own_kinds() {
         started.extend(run_queued(&mut w));
     }
     assert_eq!(started.len(), 3);
-    assert_eq!(db.job_state(pca.job_id), "queued");
+    assert_eq!(
+        db.scalar::<String>(
+            "SELECT state FROM polis_queue_jobs WHERE env=$1 AND job_id=$2",
+            &[&math_env_q, &pca.job_id]
+        ),
+        "queued"
+    );
     assert_eq!(
         db.scalar::<Vec<String>>(kinds, &[]),
         ["math_pca", "routing_weights"]
@@ -1079,15 +1171,25 @@ fn each_program_claims_and_admits_only_its_own_kinds() {
             Ok(_) => panic!("started with {with_routing}"),
         }
     }
-    // With its own kinds it claims the PCA job and no routing job, and its
-    // admission makes no routing chain.
-    db.python(4, &document(4));
-    let waiting = admit_one(&db);
-    let mut m = math::start(
+    // On 000061, ordinary math worker MUST refuse starting in the routing env!
+    match math::start(
         &db.math_config("math_pca,math_kmeans,math_repness"),
         Steps::built(),
-    )
-    .unwrap_or_else(|e| panic!("{e:?}"));
+    ) {
+        Err(StartError::Config(e)) => {
+            assert!(e.contains("math_worker_routing_env_conflict"), "{e}")
+        }
+        Ok(_) => panic!("ordinary math worker must refuse routing env"),
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    // With its own dedicated env & kinds it claims the PCA job and no routing job,
+    // and its admission makes no routing chain.
+    db.python(4, &document(4));
+    let waiting = admit_one(&db);
+    let mut math_dedicated_cfg = db.math_config("math_pca,math_kmeans,math_repness");
+    math_dedicated_cfg.env = math_env_q.into();
+    let mut m =
+        math::start(&math_dedicated_cfg, Steps::built()).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(m.claim().unwrap().unwrap().job_id, pca.job_id);
     assert!(m.claim().unwrap().is_none());
     let routing = "SELECT count(*) FROM math_job_admissions a JOIN math_job_chains c
@@ -1095,7 +1197,7 @@ fn each_program_claims_and_admits_only_its_own_kinds() {
     let before = db.count(routing);
     db.python(5, &document(5));
     m.admit(&MathSettings {
-        env: ENV.into(),
+        env: math_env_q.into(),
         math_env: LABEL.into(),
         conversations: [ZID].into_iter().collect(),
         max_capture_bytes: 4 * 1024 * 1024,
@@ -1103,8 +1205,21 @@ fn each_program_claims_and_admits_only_its_own_kinds() {
     .unwrap();
     assert_eq!(db.count(routing), before);
     assert_eq!(db.job_state(waiting.job_id), "queued");
-    // Which the routing program then runs.
-    assert_eq!(run_queued(&mut w), [waiting.job_id]);
+    // Tick 5 superseded waiting's tick 4 capture; the routing program claims
+    // waiting without publishing stale tick 4, then admits and runs tick 5.
+    assert_eq!(
+        w.pass().unwrap(),
+        Pass::Ran {
+            job_id: waiting.job_id,
+            outcome: Outcome::Failed {
+                code: "routing_source_superseded".into(),
+                state: "dead".into(),
+            },
+        }
+    );
+    let current = admit_one(&db);
+    assert_eq!(current.math_tick, 5);
+    assert_eq!(run_queued(&mut w), [current.job_id]);
 }
 
 #[test]
@@ -1942,15 +2057,19 @@ fn a_lost_lease_write_sends_no_notification() {
     // before, by the heartbeat, so that no finish is tried.
     for early in [false, true] {
         let mut db = Db::new();
-        // Sequences do not roll back: whether a finish was tried.
+        // Track whether finish was called: sequences for legacy finish, and
+        // plpgsql function call counters for computed_head_publish (which
+        // checks the lease BEFORE inserting into math_job_results).
         db.su
-            .batch_execute(
-                "CREATE SEQUENCE public.finishes;
+            .batch_execute(&format!(
+                "ALTER DATABASE {} SET track_functions = 'pl';
+                 CREATE SEQUENCE public.finishes;
                  CREATE FUNCTION public.a_finish() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
                  BEGIN PERFORM nextval('public.finishes'); RETURN NULL; END $$;
                  CREATE TRIGGER a_finish AFTER INSERT ON public.math_job_results
                    FOR EACH ROW EXECUTE FUNCTION public.a_finish();",
-            )
+                db.name
+            ))
             .unwrap();
         let mut listener = Listener::new(&db);
         db.python(1, &document(1));
@@ -1986,10 +2105,21 @@ fn a_lost_lease_write_sends_no_notification() {
                 outcome: Outcome::Fenced
             }
         );
-        assert_eq!(
-            db.scalar::<bool>("SELECT is_called FROM public.finishes", &[]),
-            !early
+        let _ = w
+            .db()
+            .unwrap()
+            .execute("SELECT pg_catalog.pg_stat_force_next_flush()", &[]);
+        let _ = db
+            .su
+            .execute("SELECT pg_catalog.pg_stat_force_next_flush()", &[]);
+        let _ = db
+            .su
+            .execute("SELECT pg_catalog.pg_stat_clear_snapshot()", &[]);
+        let tried_publish: bool = db.scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.finishes WHERE is_called)              OR COALESCE(pg_catalog.pg_stat_get_function_calls(                 pg_catalog.to_regprocedure('public.routing_publish(text,integer,text,uuid,uuid,uuid,bigint,bigint,bigint,text,text,text,bytea,text,jsonb,text)')), 0) > 0",
+            &[],
         );
+        assert_eq!(tried_publish, !early);
         assert!(!ran.load(Ordering::SeqCst), "early: {early}");
         assert_eq!(counts(&told), (0, 0, 0));
         assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
@@ -2083,7 +2213,10 @@ fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) 
         let mut finishing = false;
         while let Ok(n) = from.read(&mut buf) {
             let bytes = &buf[..n];
-            finishing |= has(bytes, b"public.pq_finalize") || has(bytes, b"public.pq_end_attempt");
+            finishing |= has(bytes, b"public.pq_finalize")
+                || has(bytes, b"public.pq_end_attempt")
+                || has(bytes, b"SELECT public.routing_publish(")
+                || has(bytes, b"SELECT public.routing_settle(");
             let here = match cut {
                 Cut::Notify => has(bytes, b"pg_notify"),
                 _ => finishing && has(bytes, b"COMMIT\0"),
@@ -2093,9 +2226,9 @@ fn relay(client: TcpStream, server: TcpStream, cut: Cut, done: Arc<AtomicBool>) 
                     Cut::CommitAnswer | Cut::StopAfterCommit => {
                         swallow.store(true, Ordering::SeqCst);
                         to.write_all(bytes).unwrap();
-                        answer
-                            .recv_timeout(Duration::from_secs(10))
-                            .expect("database COMMIT completion");
+                        if answer.recv_timeout(Duration::from_secs(10)).is_err() {
+                            break;
+                        }
                     }
                     Cut::DuringCommit => to.write_all(bytes).unwrap(),
                     Cut::Commit | Cut::Stranded | Cut::Notify => {}

@@ -1633,3 +1633,7 @@ mod tests {
 #[cfg(all(test, feature = "db-tests"))]
 #[path = "next_priority_tests.rs"]
 mod priority_tests;
+
+#[cfg(all(test, feature = "db-tests"))]
+#[path = "next_comment_stored_weights_tests.rs"]
+pub(crate) mod stored_weights_tests;

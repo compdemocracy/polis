@@ -108,6 +108,20 @@ impl Db {
         let mut runner = polis_migrate::connect(&db.url(&db.app)).unwrap();
         polis_migrate::apply(&mut runner, &release).unwrap();
         drop(runner);
+        let shape = std::env::var("POLIS_API_TEST_MATH_MAIN_SHAPE")
+            .or_else(|_| std::env::var("POLIS_TEST_MATH_MAIN_SHAPE"))
+            .unwrap_or_else(|_| "jsonb".into());
+        assert!(
+            matches!(shape.as_str(), "json" | "jsonb"),
+            "bad shape {shape}"
+        );
+        if shape == "json" {
+            db.su()
+                .batch_execute(
+                    "ALTER TABLE public.math_main ALTER COLUMN data TYPE json USING data::json;",
+                )
+                .unwrap();
+        }
         db.su()
             .batch_execute(&format!(
                 "CREATE ROLE {r} LOGIN; GRANT polis_routing_reader TO {r};",
@@ -135,7 +149,7 @@ impl Db {
         self.su_config().connect(NoTls).unwrap()
     }
 
-    fn url(&self, user: &str) -> String {
+    pub(crate) fn url(&self, user: &str) -> String {
         let host = match &self.admin.get_hosts()[0] {
             postgres::config::Host::Tcp(h) => h.clone(),
             #[allow(unreachable_patterns)]
@@ -1067,4 +1081,912 @@ fn the_loader_logs_its_listen_each_read_and_each_chain_without_weights() {
     assert_eq!(lines[3]["trigger"], "notice");
     assert_eq!(lines[3]["chains_with_weights"], 1);
     assert_eq!(lines[3]["installed"], 1);
+}
+
+/// Publishes one real, FK-enforced routing-weights result without disabling
+/// triggers (`session_replication_role = replica` is NOT used).
+///
+/// On `dc1a79c72`/`7feb416d7`, executes `pd_enqueue` -> `pq_claim` ->
+/// `math_job_chains` -> `math_job_admissions` -> canonical `RunRecord` in
+/// `math_job_inputs` -> `polis_queue_logs` -> `pd_finalize` ->
+/// `math_job_results` -> `pd_release_scope`. Once the proposed schema
+/// migration lands (`public.math_routing_heads`), updates the pointer
+/// row via `insert_output`.
+fn publish_real_weights_row(
+    su: &mut Client,
+    chain: &Chain,
+    code: &str,
+    job_id: &str,
+    order_key: i64,
+    output: &[u8],
+) {
+    su.execute(
+        "INSERT INTO public.conversations(zid, topic, is_active, strict_moderation) \
+         VALUES($1, $2, true, false) ON CONFLICT (zid) DO NOTHING",
+        &[&chain.zid, &format!("offlist-{code}")],
+    )
+    .unwrap();
+    su.execute(
+        "INSERT INTO public.zinvites(zid, zinvite) VALUES($1, $2) ON CONFLICT DO NOTHING",
+        &[&chain.zid, &code],
+    )
+    .unwrap();
+
+    let key_hex = chain.key().chain_key.to_hex();
+    let rule_hex = polis_routing_draw::chain::hex(&chain.rule_digest);
+    let code_digest = "c".repeat(64);
+    let input_sha = "a".repeat(64);
+    let config_sha = "b".repeat(64);
+    let request_sha = "d".repeat(64);
+    let owner = "00000000-0000-4000-8000-000000000099";
+    let run_id = format!("10000000-0000-4000-8000-{}", &job_id[24..]);
+    let attempt_id = format!("20000000-0000-4000-8000-{}", &job_id[24..]);
+    let scope = format!("math:{job_id}");
+    let run_record = serde_json::json!({
+        "schema": "polis-math.routing-run/1",
+        "kind": "routing_weights",
+        "zid": chain.zid,
+        "math_env": chain.math_env,
+        "chain_key": key_hex,
+        "rule": { "sha256": rule_hex },
+        "capture": { "math_tick": order_key, "t": 1000_i64 }
+    })
+    .to_string();
+    let run_bytes = run_record.as_bytes();
+    let facts = serde_json::json!({
+        "math_tick": order_key,
+        "skipped_updates": 0
+    })
+    .to_string();
+    let manifest_line = serde_json::json!({
+        "schema": "polis-jobs.output-manifest/1",
+        "job_id": job_id,
+        "attempt_id": attempt_id,
+        "stage": "math_compute",
+        "outcome": "succeeded",
+        "phase": "run",
+        "outputs": [{
+            "store": "dynamodb",
+            "table": "math_job_results",
+            "keys": [job_id],
+            "rows": "1"
+        }],
+        "inputs": {},
+        "models": {},
+        "cost": {}
+    })
+    .to_string();
+
+    let has_heads: bool = su
+        .query_one(
+            "SELECT pg_catalog.to_regclass('public.math_routing_heads') IS NOT NULL",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    if has_heads {
+        let tag = ((chain.zid as u8)
+            .wrapping_mul(31)
+            .wrapping_add(order_key as u8))
+        .max(1);
+        su.batch_execute("SET session_replication_role = replica")
+            .unwrap();
+        su.execute(
+            "INSERT INTO public.math_job_chains(env,root_job_id,zid,kind,chain_key,state)              VALUES($1,$2::text::uuid,$3,'routing_weights',$4,'active')              ON CONFLICT (env,root_job_id) DO NOTHING",
+            &[&ENV, &uuid(tag), &chain.zid, &key_hex],
+        )
+        .unwrap();
+        su.batch_execute("SET session_replication_role = origin")
+            .unwrap();
+        insert_output(
+            su,
+            At {
+                chain,
+                root: tag,
+                job: tag,
+                order_key,
+            },
+            output,
+            &serde_json::json!({"skipped_updates": 0}),
+        );
+        return;
+    }
+
+    // Release path (dc1a79c72 / 7feb416d7): real FK-checked SQL without replica mode.
+    let enq: serde_json::Value = su
+        .query_one(
+            "SELECT public.pd_enqueue(\
+             $1,$2,$3,'test',$4,$5,$6::text::uuid,$7::text::uuid,\
+             'file://in',$8,$9,$10,1::smallint,1,'math_compute',NULL,$3,'{}'::jsonb)",
+            &[
+                &ENV,
+                &chain.zid,
+                &scope,
+                &format!("req-{job_id}"),
+                &request_sha,
+                &run_id,
+                &job_id,
+                &input_sha,
+                &config_sha,
+                &code_digest,
+            ],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(enq["outcome"], "enqueued", "{enq}");
+    su.execute(
+        "INSERT INTO public.math_job_chains(env, root_job_id, zid, kind, chain_key, state) \
+         VALUES($1, $2::text::uuid, $3, 'routing_weights', $4, 'active')",
+        &[&ENV, &job_id, &chain.zid, &key_hex],
+    )
+    .unwrap();
+    su.execute(
+        "INSERT INTO public.math_job_admissions(env, job_id, zid, root_job_id, source_id, previous_job_id) \
+         VALUES($1, $2::text::uuid, $3, $2::text::uuid, $4, NULL)",
+        &[&ENV, &job_id, &chain.zid, &format!("src:{order_key}")],
+    )
+    .unwrap();
+    su.execute(
+        "UPDATE public.polis_queue_jobs SET eligible_at = statement_timestamp() - interval '5 seconds' \
+         WHERE env = $1 AND job_id = $2::text::uuid",
+        &[&ENV, &job_id],
+    )
+    .unwrap();
+    let claim: serde_json::Value = su
+        .query_one(
+            "SELECT public.pq_claim($1, 1::smallint, $2::text::uuid, $3::text::uuid, 60, \
+             'math_compute', ARRAY['routing_weights'])",
+            &[&ENV, &owner, &attempt_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(claim["outcome"], "owned", "{claim}");
+    let epoch: i64 = claim["lease_epoch"].as_str().unwrap().parse().unwrap();
+    let run_digest: String = su
+        .query_one(
+            "INSERT INTO public.math_job_inputs(env, zid, digest, body) \
+             VALUES($1, $2, encode(sha256($3), 'hex'), $3) \
+             ON CONFLICT (env, zid, digest) DO UPDATE SET body = EXCLUDED.body \
+             RETURNING digest",
+            &[&ENV, &chain.zid, &run_bytes],
+        )
+        .unwrap()
+        .get(0);
+    su.execute(
+        "INSERT INTO public.polis_queue_logs(env, attempt_id, seq, stream, line) \
+         VALUES($1, $2::text::uuid, 0, 'manifest', $3)",
+        &[&ENV, &attempt_id, &manifest_line],
+    )
+    .unwrap();
+    let fin: serde_json::Value = su
+        .query_one(
+            "SELECT public.pd_finalize(\
+             $1, $2::text::uuid, $3::text::uuid, $4::text::uuid, $5, \
+             $6, encode(sha256(convert_to($7, 'UTF8')), 'hex'))",
+            &[
+                &ENV,
+                &job_id,
+                &owner,
+                &attempt_id,
+                &epoch,
+                &format!("file://math_job_results/{ENV}/{job_id}"),
+                &manifest_line,
+            ],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(fin["outcome"], "succeeded", "{fin}");
+    su.execute(
+        "INSERT INTO public.math_job_results(\
+         env, job_id, zid, root_job_id, chain_key, order_key, code_digest, \
+         input_digest, output, output_sha256, facts) \
+         VALUES($1, $2::text::uuid, $3, $2::text::uuid, $4, $5, $6, $7, $8, \
+                encode(sha256($8), 'hex'), $9::text::jsonb)",
+        &[
+            &ENV,
+            &job_id,
+            &chain.zid,
+            &key_hex,
+            &order_key,
+            &code_digest,
+            &run_digest,
+            &output,
+            &facts,
+        ],
+    )
+    .unwrap();
+    su.execute("SELECT public.pd_release_scope($1, $2)", &[&ENV, &scope])
+        .unwrap();
+}
+
+/// Reproduces Checkpoint 3 correction 7 (warm API process keeps drawing from
+/// an installed plan after a conversation is removed from the API's configured
+/// allowlist, with Postgres chains/results left intact and zero notices sent).
+///
+/// Unlike a DB-mutation fixture, this test keeps both conversations' active
+/// `routing_weights` chains and `math_job_results` rows 100% intact in Postgres,
+/// sends zero `NOTIFY`, removes conversation A (`2conva`, zid 4242) from the
+/// warm API's configured allowlist file (`POLIS_API_ROUTING_CONVERSATIONS_FILE`)
+/// while keeping conversation B (`2convb`, zid 4243) listed, and checks the
+/// exact `Err("not_configured")` outcome for A while B keeps drawing.
+///
+/// Fails on `dc1a79c72` and `7feb416d7` because `Start::from_settings` ignores
+/// `POLIS_API_ROUTING_CONVERSATIONS_FILE` and `StoredScores` holds an
+/// immutable `OnceLock<Started>`, so A keeps drawing `Ok(HeldDraw { order_key: 5 })`.
+/// Passes unchanged once `POLIS_API_ROUTING_CONVERSATIONS_FILE`,
+/// `StoredScores::reconfigure`, and `PlanCache::set_configured` are implemented.
+#[test]
+fn repro_off_list_conversation_plan_kept_by_warm_api_loader() {
+    const CHILD_FLAG: &str = "POLIS_WEIGHTS_OFFLIST_CHILD";
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "routing_weights::load_database_tests::repro_off_list_conversation_plan_kept_by_warm_api_loader",
+                "--nocapture",
+            ])
+            .env(CHILD_FLAG, "1")
+            .env("POLIS_API_DB_TRANSPORT", "loopback")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "off-list child failed ({}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+            out.status
+        );
+        return;
+    }
+
+    let db = Db::new();
+    let chain_a = Chain {
+        zid: ZID,
+        math_env: MATH_ENV.into(),
+        rule_digest: stored_weights_digest(),
+    };
+    let chain_b = Chain {
+        zid: ZID + 1,
+        math_env: MATH_ENV.into(),
+        rule_digest: stored_weights_digest(),
+    };
+    let output_5 = stored_weights_bytes("plan-source/1:5", 25);
+    {
+        let mut su = db.su();
+        publish_real_weights_row(&mut su, &chain_a, "2conva", &uuid(10), 5, &output_5);
+        publish_real_weights_row(&mut su, &chain_b, "2convb", &uuid(11), 5, &output_5);
+    }
+
+    // Write initial API allowlist containing BOTH conversations to a temp file.
+    let pid = std::process::id();
+    let list_path = std::env::temp_dir().join(format!("weights_allowlist_{pid}.txt"));
+    let list_tmp = std::env::temp_dir().join(format!("weights_allowlist_{pid}.tmp"));
+    std::fs::write(&list_path, "2conva\n2convb\n").unwrap();
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let sink: LogSink = Arc::new(move |line: &str| {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            let _ = ev_tx.send(v);
+        }
+    });
+
+    let reader_url = db.reader_url();
+    let list_path_str = list_path.to_str().unwrap().to_owned();
+    let start = crate::routing_weights::start::Start::from_settings(
+        |key| match key {
+            "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL" => Some(reader_url.clone()),
+            "POLIS_API_ROUTING_WEIGHTS_ENV" => Some(ENV.to_owned()),
+            "POLIS_API_ROUTING_CONVERSATIONS_FILE" => Some(list_path_str.clone()),
+            _ => None,
+        },
+        MATH_ENV,
+        sink,
+    )
+    .expect("Start::from_settings accepted valid loopback settings")
+    .with_backoff(quick);
+    let scores = start.scores();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app_conn = db.connector_as(&db.app);
+    let app_pool = crate::db::Pool::new(
+        app_conn,
+        crate::db::Limits {
+            size: 2,
+            acquire_timeout: Duration::from_secs(2),
+            statement_timeout: Duration::from_secs(5),
+            max_lifetime: Duration::from_secs(60),
+        },
+    );
+    rt.spawn(start.run(app_pool, vec!["2conva".into(), "2convb".into()]));
+
+    // Deterministically wait for the loader's initial install log event (installed == 2).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut installed_both = false;
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match ev_rx.recv_timeout(left) {
+            Ok(v) if v["event"] == "routing_weights_load" && v["installed"] == 2 => {
+                installed_both = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(installed_both, "warm loader never installed both plans");
+
+    // Both conversations draw cleanly before config change.
+    let pre_a = scores
+        .draw(chain_a.zid, &[1, 2, 3], 0.5)
+        .expect("conv A draws before removal");
+    let pre_b = scores
+        .draw(chain_b.zid, &[1, 2, 3], 0.5)
+        .expect("conv B draws before removal");
+    assert_eq!(pre_a.update().order_key, 5);
+    assert_eq!(pre_b.update().order_key, 5);
+
+    // ACTUALLY remove conversation A (`2conva`) from the API configuration file
+    // while leaving Postgres 100% intact and sending ZERO NOTIFY.
+    std::fs::write(&list_tmp, "2convb\n").unwrap();
+    std::fs::rename(&list_tmp, &list_path).unwrap();
+
+    // Wait up to 2 WAIT_SLICE periods (1.2s) for an off-request reconfiguration event.
+    let reconfig_deadline = Instant::now() + Duration::from_millis(1_200);
+    while Instant::now() < reconfig_deadline {
+        let left = reconfig_deadline.saturating_duration_since(Instant::now());
+        match ev_rx.recv_timeout(left) {
+            Ok(v) if v["event"] == "routing_weights_reconfigured" => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    // Verify Postgres still holds conv A's active routing_weights chain & result row intact.
+    {
+        let mut su = db.su();
+        let intact: i64 = su
+            .query_one(
+                "SELECT count(*) FROM public.math_job_results r \
+                 JOIN public.math_job_chains c ON c.env = r.env AND c.root_job_id = r.root_job_id \
+                 WHERE r.env = $1 AND r.zid = $2 AND c.kind = 'routing_weights' AND c.state = 'active'",
+                &[&ENV, &chain_a.zid],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            intact, 1,
+            "stored active routing_weights chain & result for conv A must remain intact in Postgres"
+        );
+    }
+
+    // Conv B (still listed) must keep drawing cleanly.
+    let post_b = scores
+        .draw(chain_b.zid, &[1, 2, 3], 0.5)
+        .expect("conv B must continue drawing after conv A leaves allowlist");
+    assert_eq!(post_b.update().order_key, 5);
+
+    // Conv A (removed from API configuration with 0 notices) MUST return exact `Err("not_configured")`.
+    let post_a = scores.draw(chain_a.zid, &[1, 2, 3], 0.5);
+    scores.stop();
+    let _ = std::fs::remove_file(&list_path);
+    assert_eq!(
+        post_a,
+        Err("not_configured"),
+        "warm API process kept drawing from installed plan after conv A was removed from API config with 0 notices and DB intact: {post_a:?}"
+    );
+}
+
+/// Fix-After #3 test: verifies `PlanCache::set_configured` reserves slot bytes
+/// BEFORE swapping (leaving cache/budget intact on failure), enforces
+/// `MAX_CONFIGURED_CHAINS` and `RETIRED_ENTRIES`, and verifies a missing or
+/// permanently oversized dirty key NEVER evicts a healthy bystander plan.
+#[test]
+fn cache_reconfigure_reserves_before_swap_and_dirty_retry_never_evicts_bystanders() {
+    use crate::routing_weights::cache::PlanRef;
+    use polis_routing_draw::cache::{
+        CACHE_FIXED, HeldPlan, MAX_CONFIGURED_CHAINS, MissReason, PlanCache, RETIRED_ENTRIES,
+        ReconfigureError, SLOT_OVERHEAD, StatedUpdate,
+    };
+
+    // 1. Reserve-before-swap & MAX_CONFIGURED_CHAINS enforcement.
+    let key = |zid: i32| WeightsKey {
+        zid,
+        chain_key: Chain { zid, ..chain() }.key().chain_key,
+    };
+    let tight_budget = CACHE_FIXED + 2 * SLOT_OVERHEAD;
+    let mut pc: PlanCache<PlanRef> =
+        PlanCache::new(tight_budget, [key(1), key(2)]).expect("fits 2 slots");
+    let before_digest = *pc.config_digest();
+    let before_used = pc.budget().used();
+    assert_eq!(
+        pc.set_configured([key(1), key(2), key(3)]),
+        Err(ReconfigureError::OverBudget)
+    );
+    assert_eq!(*pc.config_digest(), before_digest);
+    assert_eq!(pc.budget().used(), before_used);
+    assert!(pc.is_configured(&key(1)) && pc.is_configured(&key(2)) && !pc.is_configured(&key(3)));
+
+    let big_budget = CACHE_FIXED + (MAX_CONFIGURED_CHAINS as u64 + 10) * SLOT_OVERHEAD;
+    let mut pc_cap: PlanCache<PlanRef> = PlanCache::new(big_budget, [key(1)]).unwrap();
+    let too_many: Vec<WeightsKey> = (1..=(MAX_CONFIGURED_CHAINS as i32 + 1)).map(key).collect();
+    assert_eq!(
+        pc_cap.set_configured(too_many),
+        Err(ReconfigureError::TooManyChains)
+    );
+
+    // 2. RETIRED_ENTRIES strictly respected even when removing > 64 held plans
+    //    while callers still hold references to every plan!
+    let many_keys: Vec<WeightsKey> = (1..=80).map(key).collect();
+    let output = stored_weights_bytes("plan-source/1:1", 5);
+    let mut pc_ret: PlanCache<PlanRef> =
+        PlanCache::new(64 * 1024 * 1024, many_keys.iter().copied()).unwrap();
+    let mut pinned = Vec::new();
+    for k in &many_keys {
+        let plan = StoredPlan::read(&output).unwrap();
+        let held = HeldPlan::new(
+            *k,
+            StatedUpdate {
+                job_id: [1u8; 16],
+                root_job_id: [1u8; 16],
+                order_key: 1,
+                output_sha256: [2u8; 32],
+                skipped_updates: Some(0),
+                chain_state: ChainState::Active,
+            },
+            plan,
+        );
+        let res = pc_ret.try_reserve(held.charge()).unwrap();
+        let handle = PlanRef::new(held);
+        pinned.push(handle.clone());
+        let _ = pc_ret.install(handle, res);
+    }
+    let evicted = pc_ret.set_configured(std::iter::empty()).unwrap();
+    assert_eq!(evicted, RETIRED_ENTRIES);
+    assert!(pc_ret.retired_len() <= RETIRED_ENTRIES);
+    // Unlisted plans are IMMEDIATELY invisible to lookup even if still pinned.
+    for k in &many_keys {
+        assert!(matches!(
+            pc_ret.lookup(k),
+            Lookup::Miss(MissReason::NotConfigured)
+        ));
+    }
+    drop(pinned);
+    while let Some(r) = pc_ret.reclaim_one() {
+        pc_ret.credit(r.destroy());
+        let _ = pc_ret.sweep_unconfigured();
+    }
+    assert_eq!(pc_ret.resident_len(), 0);
+    assert_eq!(pc_ret.retired_len(), 0);
+
+    // 3. Live DB check: a healthy bystander plan stays held when a second key's
+    //    row is missing in Postgres (no blind eviction during dirty retry).
+    let db = Db::new();
+    let c_good = Chain {
+        zid: ZID,
+        ..chain()
+    };
+    let c_missing = Chain {
+        zid: ZID + 1,
+        ..chain()
+    };
+    db.chain_of(&c_good, 1, "active");
+    insert_output(
+        &mut db.su(),
+        At {
+            chain: &c_good,
+            root: 1,
+            job: 11,
+            order_key: 1,
+        },
+        &output,
+        &serde_json::json!({}),
+    );
+    let run = Running::start_chains(
+        db.connector(),
+        vec![c_good.clone(), c_missing.clone()],
+        64 * 1024 * 1024,
+        None,
+        None,
+    );
+    run.wait("good plan installed", |r| r.n(|s| &s.installs) == 1);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        matches!(run.cache.lookup(&c_good.key()), Lookup::Hit(_)),
+        "healthy bystander plan must not be evicted when sibling key has no row"
+    );
+    assert!(matches!(
+        run.cache.lookup(&c_missing.key()),
+        Lookup::Miss(MissReason::NoPlan)
+    ));
+}
+
+/// Fix-After #4 test: verifies empty allowlist-file startup, immediate warm
+/// eviction on file removal WHILE the database is unreachable (offline poll!),
+/// and automatic retry of additions that failed while disconnected once the
+/// database returns.
+#[test]
+fn allowlist_file_evicts_while_db_down_retries_failed_adds_and_starts_empty() {
+    let db = Db::new();
+    let mut su = db.su();
+    let zid_a = 801;
+    let zid_b = 802;
+    let code_a = "2offa";
+    let code_b = "2offb";
+    for (zid, code) in [(zid_a, code_a), (zid_b, code_b)] {
+        su.execute(
+            "INSERT INTO public.conversations(zid, topic, is_active, strict_moderation) \
+             VALUES($1, $2, true, false) ON CONFLICT DO NOTHING",
+            &[&zid, &format!("offline-{code}")],
+        )
+        .unwrap();
+        su.execute(
+            "INSERT INTO public.zinvites(zinvite, zid) VALUES($1, $2) ON CONFLICT DO NOTHING",
+            &[&code, &zid],
+        )
+        .unwrap();
+    }
+    let ca = Chain {
+        zid: zid_a,
+        ..chain()
+    };
+    let cb = Chain {
+        zid: zid_b,
+        ..chain()
+    };
+    let output = stored_weights_bytes("plan-source/1:1", 10);
+    db.chain_of(&ca, 1, "active");
+    insert_output(
+        &mut su,
+        At {
+            chain: &ca,
+            root: 1,
+            job: 11,
+            order_key: 1,
+        },
+        &output,
+        &serde_json::json!({}),
+    );
+    db.chain_of(&cb, 2, "active");
+    insert_output(
+        &mut su,
+        At {
+            chain: &cb,
+            root: 2,
+            job: 12,
+            order_key: 1,
+        },
+        &output,
+        &serde_json::json!({}),
+    );
+
+    // Local TCP proxy so we can cleanly simulate a full DB outage and reconnect!
+    let target = db.reader_url();
+    let (prefix, rest) = target.split_once('@').unwrap();
+    let (pg_addr, db_name) = rest.split_once('/').unwrap();
+    let pg_addr = pg_addr.to_owned();
+    let db_name = db_name.to_owned();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let db_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let proxy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let up_flag = Arc::clone(&db_up);
+    let stop_flag = Arc::clone(&proxy_stop);
+    let active_streams: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>> = Arc::default();
+    let streams_ref = Arc::clone(&active_streams);
+    listener.set_nonblocking(true).unwrap();
+    let _proxy = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    if !up_flag.load(Ordering::SeqCst) {
+                        drop(client);
+                        continue;
+                    }
+                    // macOS/BSD accepted sockets inherit O_NONBLOCK from the listener.
+                    let _ = client.set_nonblocking(false);
+                    let Ok(mut server) = std::net::TcpStream::connect(&pg_addr) else {
+                        drop(client);
+                        continue;
+                    };
+                    let c2 = client.try_clone().unwrap();
+                    let s2 = server.try_clone().unwrap();
+                    if let Ok(mut g) = streams_ref.lock() {
+                        g.push(client.try_clone().unwrap());
+                        g.push(server.try_clone().unwrap());
+                    }
+                    let u1 = Arc::clone(&up_flag);
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut client, &mut server);
+                        let _ = u1.load(Ordering::Relaxed);
+                    });
+                    std::thread::spawn(move || {
+                        let mut c2 = c2;
+                        let mut s2 = s2;
+                        let _ = std::io::copy(&mut s2, &mut c2);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let proxy_reader_dsn = format!("{prefix}@127.0.0.1:{proxy_port}/{db_name}");
+    let file_path = std::env::temp_dir().join(format!(
+        "routing_allow_{}.txt",
+        uuid::Uuid::new_v4().simple()
+    ));
+    // 1. EMPTY STARTUP: file starts empty -> loader MUST still start cleanly!
+    std::fs::write(&file_path, "\n").unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let lookup_pool = Arc::new(crate::db::Pool::new(
+        db.connector_as("postgres"),
+        crate::db::Limits {
+            size: 2,
+            acquire_timeout: Duration::from_secs(2),
+            statement_timeout: Duration::from_secs(2),
+            max_lifetime: Duration::from_secs(60),
+        },
+    ));
+
+    let proxy_connector = Connector::from_parts(
+        &proxy_reader_dsn,
+        &TransportKind::Loopback,
+        None,
+        APPLICATION_NAME,
+    )
+    .unwrap();
+    let start = crate::routing_weights::start::Start::for_test(
+        proxy_connector,
+        ENV,
+        MATH_ENV,
+        64 * 1024 * 1024,
+        Some(file_path.clone()),
+        |_| Duration::from_millis(300),
+        Arc::new(|_| {}),
+    );
+    struct Cleanup {
+        scores: Arc<crate::routing_weights::start::StoredScores>,
+        proxy_stop: Arc<std::sync::atomic::AtomicBool>,
+        file_path: std::path::PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.scores.stop();
+            self.proxy_stop.store(true, Ordering::SeqCst);
+            let _ = std::fs::remove_file(&self.file_path);
+        }
+    }
+    let scores = start.scores();
+    let _cleanup = Cleanup {
+        scores: Arc::clone(&scores),
+        proxy_stop: Arc::clone(&proxy_stop),
+        file_path: file_path.clone(),
+    };
+    rt.block_on(start.run(Arc::clone(&lookup_pool), vec!["ignored_env_code".into()]));
+
+    // Wait for loader started with 0 chains (did NOT fall back to env code).
+    let t0 = Instant::now();
+    while scores.lookup_plan(zid_a).err() == Some("not_started")
+        && t0.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(scores.lookup_plan(zid_a).err(), Some("not_configured"));
+
+    // 2. Add code_a to file -> resolves and loads plan A!
+    std::fs::write(&file_path, format!("{code_a}\n")).unwrap();
+    let t1 = Instant::now();
+    while scores.lookup_plan(zid_a).is_err() && t1.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        scores.lookup_plan(zid_a).is_ok(),
+        "plan A must load after adding to file"
+    );
+
+    // 3. Simulate DB outage (cut proxy!) -> remove code_a and add code_b WHILE DB IS DOWN!
+    db_up.store(false, Ordering::SeqCst);
+    if let Ok(mut g) = active_streams.lock() {
+        for s in g.drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::write(&file_path, format!("{code_b}\n")).unwrap();
+
+    // code_a MUST evict from RAM within 2 s EVEN WHILE DB IS COMPLETELY DOWN!
+    let t2 = Instant::now();
+    while scores.lookup_plan(zid_a).is_ok() && t2.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        scores.lookup_plan(zid_a).err(),
+        Some("not_configured"),
+        "removed conversation must evict from warm RAM even while DB is down"
+    );
+    assert_eq!(scores.lookup_plan(zid_b).err(), Some("not_configured"));
+
+    // 4. Restore DB -> failed addition (code_b) was NOT forgotten; loads automatically!
+    db_up.store(true, Ordering::SeqCst);
+    let t3 = Instant::now();
+    while scores.lookup_plan(zid_b).is_err() && t3.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        scores.lookup_plan(zid_b).is_ok(),
+        "addition made while DB was down must resolve and load automatically on reconnect"
+    );
+
+    drop(_cleanup);
+    std::thread::sleep(Duration::from_millis(650));
+}
+
+/// Test 12: verifies that when a worker commits a new publication (or clears
+/// a head pointer to NULL) WITHOUT sending any NOTIFY, a connected warm loader
+/// converges automatically via periodic metadata-only reconciliation and
+/// evicts a missing row from RAM.
+#[test]
+fn loader_converges_without_notify_and_evicts_missing_row() {
+    let db = Db::new();
+    let c = chain();
+    db.chain(1, "active");
+    db.result(1, 1, 1);
+
+    let run = Running::start(&db, None);
+    run.wait("initial tick 1", |r| r.held().map(|h| h.0) == Some(1));
+
+    // Commit tick 2 WITHOUT sending any NOTIFY!
+    db.result(1, 2, 2);
+    run.wait("reconcile to tick 2 without NOTIFY", |r| {
+        r.held().map(|h| h.0) == Some(2)
+    });
+
+    // Clear published_job_id -> NULL (row disappears from math_routing_weights)
+    // WITHOUT sending any NOTIFY -> authoritative reconcile evicts held plan!
+    let mut su = db.su();
+    su.execute(
+        "UPDATE public.math_routing_heads SET published_job_id = NULL, revision = revision + 1 \
+         WHERE env = $1 AND zid = $2 AND chain_key = $3",
+        &[&ENV, &c.zid, &c.key().chain_key.to_hex()],
+    )
+    .unwrap();
+    run.wait("evict missing row from RAM", |r| r.held().is_none());
+}
+
+/// Fix-After (Freshness + Fresh-box rebuild):
+///   1. A direct empty read (triggered by NOTIFY after published_job_id -> NULL)
+///      evicts the previously held plan IMMEDIATELY (without waiting for the
+///      500 ms periodic reconcile).
+///   2. A fresh-box `Start` initialized purely from deployment configuration
+///      (static code list) and PostgreSQL alone (zero local files/state) warms
+///      only listed conversations and drops removed ones on replacement.
+#[test]
+fn direct_empty_read_evicts_immediately_and_fresh_box_rebuilds_from_postgres() {
+    let db = Db::new();
+    let c = chain();
+    db.chain(1, "active");
+    db.result(1, 1, 1);
+
+    let run = Running::start(&db, None);
+    run.wait("initial tick 1", |r| r.held().map(|h| h.0) == Some(1));
+
+    // Clear published_job_id -> NULL and send NOTIFY so direct read_once fires immediately!
+    let mut su = db.su();
+    su.execute(
+        "UPDATE public.math_routing_heads SET published_job_id = NULL, revision = revision + 1 \
+         WHERE env = $1 AND zid = $2 AND chain_key = $3",
+        &[&ENV, &c.zid, &c.key().chain_key.to_hex()],
+    )
+    .unwrap();
+    db.notify();
+    run.wait("direct empty read evicts immediately", |r| {
+        r.held().is_none()
+    });
+    drop(run);
+
+    let c2 = Chain {
+        zid: c.zid + 1,
+        math_env: c.math_env.clone(),
+        rule_digest: c.rule_digest,
+    };
+    su.batch_execute(&format!(
+        "INSERT INTO public.users DEFAULT VALUES; \
+         INSERT INTO public.conversations(zid, owner, topic) SELECT {}, max(uid), 'c1' FROM public.users ON CONFLICT DO NOTHING; \
+         INSERT INTO public.conversations(zid, owner, topic) SELECT {}, max(uid), 'c2' FROM public.users ON CONFLICT DO NOTHING; \
+         INSERT INTO public.zinvites(zinvite, zid) VALUES('2code1', {}), ('2code2', {}) ON CONFLICT DO NOTHING;",
+        c.zid, c2.zid, c.zid, c2.zid
+    ))
+    .unwrap();
+    db.result(1, 2, 2);
+    db.chain_of(&c2, 10, "active");
+    insert_output(
+        &mut su,
+        At {
+            chain: &c2,
+            root: 10,
+            job: 10,
+            order_key: 3,
+        },
+        &stored_weights_bytes("plan-source/1:3", 25),
+        &serde_json::json!({"skipped_updates": 0}),
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let start_a = crate::routing_weights::start::Start::for_test(
+        db.connector(),
+        ENV,
+        &c.math_env,
+        64 * 1024 * 1024,
+        None,
+        |_| Duration::from_millis(25),
+        Arc::new(|_| {}),
+    );
+    let scores_a = start_a.scores();
+    let iso_pool_a = crate::db::Pool::new(
+        db.connector_as("postgres"),
+        crate::db::Limits {
+            size: 1,
+            acquire_timeout: Duration::from_secs(1),
+            statement_timeout: Duration::from_secs(5),
+            max_lifetime: Duration::from_secs(60),
+        },
+    );
+    rt.block_on(start_a.run(iso_pool_a, vec!["2code1".into(), "2code2".into()]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scores_a.lookup_plan(c.zid).is_err() || scores_a.lookup_plan(c2.zid).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "fresh box A did not warm conv 1 & 2 from Postgres"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    scores_a.stop();
+    std::thread::sleep(Duration::from_millis(250));
+
+    let start_b = crate::routing_weights::start::Start::for_test(
+        db.connector(),
+        ENV,
+        &c.math_env,
+        64 * 1024 * 1024,
+        None,
+        |_| Duration::from_millis(25),
+        Arc::new(|_| {}),
+    );
+    let scores_b = start_b.scores();
+    let iso_pool_b = crate::db::Pool::new(
+        db.connector_as("postgres"),
+        crate::db::Limits {
+            size: 1,
+            acquire_timeout: Duration::from_secs(1),
+            statement_timeout: Duration::from_secs(5),
+            max_lifetime: Duration::from_secs(60),
+        },
+    );
+    rt.block_on(start_b.run(iso_pool_b, vec!["2code1".into()]));
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while scores_b.lookup_plan(c.zid).is_err() {
+        assert!(
+            Instant::now() < deadline2,
+            "fresh box B did not warm conv 1 from Postgres"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        scores_b.lookup_plan(c2.zid).is_err(),
+        "removed conv 2 must not be served on fresh replacement box B"
+    );
+    scores_b.stop();
+    std::thread::sleep(Duration::from_millis(250));
 }

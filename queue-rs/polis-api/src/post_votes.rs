@@ -4085,3 +4085,7 @@ pub(crate) fn mark_handback(out: &mut Outgoing) {
     out.headers
         .push(("X-Polis-Vote-Dispatch".into(), "not-started".into()));
 }
+
+#[cfg(all(test, feature = "db-tests"))]
+#[path = "post_votes_stored_weights_tests.rs"]
+mod stored_weights_tests;
