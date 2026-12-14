@@ -749,7 +749,7 @@ async fn dispatch_at_clock(
             };
             return reader.answer(req).await;
         }
-        post_votes::PATH if post_votes::classify::is_envelope(&req) => {
+        votes_read::PATH if post_votes::classify::is_envelope(&req) => {
             let Some(vote) = post_votes::classify::Reader::new(&app)
                 .filter(|reader| reader.matches_generation(&req))
                 .and_then(|reader| reader.unpack(&req))

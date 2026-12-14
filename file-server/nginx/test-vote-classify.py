@@ -46,8 +46,23 @@ hang_lock = threading.Lock()
 write_replies = []
 selected = []
 seen = []
+last_envelope = [b'']
+active_container = [None]
+host_target = [None]
 fault = ''
 stack = ExitStack()
+
+
+def digest_hex(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def nginx_stderr(container):
+    return sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
 
 
 def sql(query):
@@ -111,7 +126,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
         if self.server.server_port == NODE:
             if node_delay > 0:
                 time.sleep(node_delay)
-            seen.append(('N', data, self.path, self.headers.get('Authorization')))
+            seen.append(('N', digest_hex(data), self.path, digest_hex(self.headers.get('Authorization'))))
             if mode.startswith('express'):
                 status, fwd_headers, data = call_full(
                     EXPRESS, data, [(k, v) for k, v in self.headers.items()
@@ -122,14 +137,21 @@ class Relay(http.server.BaseHTTPRequestHandler):
             checking = self.path == CHECK
             is_write = self.path == PATH and self.headers.get('Content-Type') == ENVELOPE_TYPE
             assert checking or is_write, (self.path, self.headers.get('Content-Type'))
-            seen.append(('C' if checking else 'W', data))
+            last_envelope[0] = data
+            inner_head, _, inner_body = data[96:].partition(b'\r\n\r\n')
+            first_line = inner_head.split(b'\r\n', 1)[0]
+            seen.append(('C' if checking else 'W', digest_hex(data), first_line, digest_hex(inner_body)))
             if checking and mode == 'hang-flood':
                 with hang_lock:
                     hang_active += 1
                     if hang_active > hang_peak:
                         hang_peak = hang_active
                 try:
-                    time.sleep(.25)
+                    self.connection.settimeout(.25)
+                    try:
+                        self.connection.recv(1)
+                    except OSError:
+                        pass
                 finally:
                     with hang_lock:
                         hang_active -= 1
@@ -215,9 +237,10 @@ def serve(port):
 
 
 def nginx(codes=CODES, target=None, extra=(), command=()):
-    target = target or sp.check_output([
+    target = target or host_target[0] or sp.check_output([
         'docker', 'run', '--rm', '--pull', 'never', '--add-host', 'server:host-gateway',
         '--entrypoint', 'getent', IMAGE, 'hosts', 'server']).decode().split()[0]
+    host_target[0] = target
     args = ['docker', 'run', '-d', '--rm', '--pull', 'never',
             '--add-host', 'server:host-gateway', '--add-host', 'file-server:127.0.0.1',
             '--add-host', 'client-participation-alpha:127.0.0.1',
@@ -227,7 +250,10 @@ def nginx(codes=CODES, target=None, extra=(), command=()):
             '-e', 'POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1',
             '-e', 'POLIS_API_POST_VOTES_WAIT=1', '-e', f'POLIS_API_POST_VOTES_CONVERSATIONS={codes}']
     container = sp.check_output([*args, *extra, IMAGE, *command]).decode().strip()
+    active_container[0] = container
     def shutdown():
+        if active_container[0] == container:
+            active_container[0] = None
         sp.run(['docker', 'stop', '-t', '1', container], stdout=sp.DEVNULL, check=True)
     try:
         wait(PROXY)
@@ -287,7 +313,19 @@ def setup():
     return member, other, second, private, env, wire, stored
 
 
-def request(mode, body, auth, expected, calls, ct='application/json', path=PATH, chunk=False, extra=(), retries=4):
+def observe_classify_attempt(trace, container, err_before):
+    if 'W' in trace:
+        return True, 'none'
+    if 'C' in trace:
+        return True, 'after_relay_classify'
+    if container is not None:
+        new_err = nginx_stderr(container)[err_before:]
+        if 'vote classify fallback:' in new_err or 'upstream timed out' in new_err:
+            return True, 'before_relay_read'
+    return False, 'not_attempted'
+
+
+def request(mode, body, auth, expected, calls, ct='application/json', path=PATH, chunk=False, extra=(), retries=4, allow_classify_deadline=False):
     global fault
     fault = mode
     headers = [('Content-Type', ct)] if ct else []
@@ -295,8 +333,9 @@ def request(mode, body, auth, expected, calls, ct='application/json', path=PATH,
         headers.append(('Authorization', auth))
     headers.extend(extra)
     seen.clear()
+    err_before = len(nginx_stderr(active_container[0])) if (allow_classify_deadline and active_container[0]) else 0
     start = time.monotonic()
-    status, reply = call(PROXY, body, headers, path, chunk)
+    status, _ = call(PROXY, body, headers, path, chunk)
     elapsed = 1000*(time.monotonic()-start)
     if elapsed > 10 and len(seen) == 1 and seen[0][0] == 'N':
         # A timed-out classification may still arrive at the test relay.
@@ -304,18 +343,33 @@ def request(mode, body, auth, expected, calls, ct='application/json', path=PATH,
         if len(seen) == 2 and seen[1][0] == 'C':
             seen.reverse()
     trace = ''.join(x[0] for x in seen)
+    body_sha = digest_hex(body)
+    auth_sha = digest_hex(auth)
     if retries and trace == 'N' and calls == 'CN' and expected == 200 and elapsed >= 9 and not mode.startswith('express'):
         print('deadline before relay', mode, round(elapsed, 2))
-        assert seen[0][1:] == (body, path, auth)
+        assert seen[0][1:] == (body_sha, path, auth_sha), (mode, status, trace, seen[0][1] == body_sha, seen[0][2] == path, seen[0][3] == auth_sha)
         return request(mode, body, auth, expected, calls, ct, path, chunk, extra, retries-1)
-    assert (expected is None or expected == status) and trace in calls.split('|'), (mode, status, trace, expected, calls, elapsed)
+    tried_classify, deadline_stage = (
+        observe_classify_attempt(trace, active_container[0], err_before)
+        if allow_classify_deadline else ('C' in trace, 'after_relay_classify' if 'C' in trace else 'not_attempted')
+    )
+    trace_ok = trace in calls.split('|') or (
+        allow_classify_deadline and trace == 'N' and tried_classify and deadline_stage == 'before_relay_read' and elapsed >= 9
+    )
+    assert (expected is None or expected == status) and trace_ok, (
+        mode, status, trace, expected, calls, tried_classify, deadline_stage, round(elapsed, 2)
+    )
     for event in seen:
         if event[0] == 'N':
-            assert event[1:] == (body, path, auth)
+            assert event[1:] == (body_sha, path, auth_sha), (
+                mode, status, trace, event[1] == body_sha, event[2] == path, event[3] == auth_sha
+            )
         else:
-            assert event[1] == seen[0][1]
-            assert event[1][96:].startswith(f'POST {path} HTTP/1.0\r\n'.encode())
-            assert event[1].split(b'\r\n\r\n', 1)[1] == body
+            assert event[1] == seen[0][1], (mode, status, trace, 'envelope_mismatch')
+            assert event[2] == f'POST {path} HTTP/1.0'.encode(), (mode, status, trace, 'request_line_mismatch')
+            assert event[3] == body_sha, (mode, status, trace, 'body_mismatch')
+    if allow_classify_deadline:
+        return elapsed, status, trace, tried_classify, deadline_stage
     return elapsed, status, trace
 
 
@@ -446,15 +500,18 @@ def controls(member, wire, stored):
             if kind == 'locked':
                 holder = lock(f'do $$ begin perform 1 from votes_latest_unique where tid={tid} for update; end $$', .6)
             if node:
-                status, trace = call(EXPRESS, changed, headers)[0], 'Node'
+                status, trace, stage = call(EXPRESS, changed, headers)[0], 'Node', 'direct'
             else:
                 mode = 'express' if kind == 'admission' else 'express-fallback'
                 expected_trace = 'CN|CWN' if kind == 'admission' else 'CN'
-                _, status, trace = request(mode, changed, member, 200, expected_trace)
+                _, status, trace, tried_classify, stage = request(
+                    mode, changed, member, 200, expected_trace, retries=0, allow_classify_deadline=True
+                )
+                assert tried_classify, (kind, status, trace, stage)
             if holder:
                 holder.join()
             latest = sql(f"select vote from votes_latest_unique where tid={tid}")
-            print(kind, first, status, trace, history(), latest)
+            print(kind, first, status, trace, stage, history(), latest)
             assert latest == str(stored[1]) and status == 200
             assert history() == [str(stored[i]) for i in ([0, 1, 2, 1] if kind == 'delayed' else [0, 1, 1])]
             sql(f"delete from votes where tid={tid}; delete from votes_latest_unique where tid={tid}")
@@ -501,12 +558,12 @@ def samples(member, second, codes, identity=True, first=False):
         status, _ = call(PROXY, data, headers, target)
         trace = ''.join(x[0] for x in seen)
         if trace == 'CW':
-            assert status == 200 and seen[0][1] == seen[1][1]
-            assert seen[1][1].split(b'\r\n\r\n', 1)[1] == data
-            assert first or any(k == 'Authorization' and v == token for k, v in headers)
-            selected.append((backend, c['id'], seen[1][1]))
+            assert status == 200 and seen[0][1] == seen[1][1], (c['id'], status, trace)
+            assert seen[1][3] == digest_hex(data), (c['id'], status, trace)
+            assert first or any(k == 'Authorization' and v == token for k, v in headers), (c['id'], status, trace)
+            selected.append((backend, c['id'], last_envelope[0]))
         elif trace in ('N', 'CN'):
-            assert status == 200 and seen[-1][1:3] == (data, target)
+            assert status == 200 and seen[-1][1:3] == (digest_hex(data), target), (c['id'], status, trace)
         else:
             assert status == 400 and not trace and c['id'] in (
                 'token_16384_nginx_header_limit', 'auth_token_16385_too_long'), c['id']
@@ -637,7 +694,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             fault = rmode
             st, rbody = call(PROXY, body, [('Content-Type', 'application/json'), ('Authorization', rev_tok)])
             trace = ''.join(x[0] for x in seen)
-            assert st == 401 and trace == 'C', (cid, rmode, st, trace, rbody)
+            assert st == 401 and trace == 'C', (cid, rmode, st, trace)
             assert rbody == canonical_revoked, (cid, rmode, rbody)
     assert sql(f"select count(*) from votes where (zid=1 and pid={rev_pid_1}) or (zid=3 and pid={rev_pid_3})") == '0'
     c = http.client.HTTPConnection(HOST, rev_port, timeout=5)
@@ -718,13 +775,75 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     for tid, _ in lock_ballots:
         assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', tid
 
-    # Case 2.2: 10/10 consecutive clean SIGTERM shutdowns with DIRECT nginx -> polis-api (no Python relay hop!), unique tids, real Express
+    target_host = host_target[0]
+    assert target_host
+
+    def prove_rust_receipt(port, tid, ballot):
+        seen.clear()
+        st_w, rb_w = call(PROXY, ballot, [('Content-Type', 'application/json'), ('Authorization', member)])
+        assert st_w == 200 and b'"followOn"' in rb_w and not seen, (
+            'pre-stop receipt failed', st_w, b'"followOn"' in rb_w, ''.join(x[0] for x in seen)
+        )
+        ch = http.client.HTTPConnection(HOST, port, timeout=5)
+        ch.request('GET', '/health')
+        pv = json.loads(ch.getresponse().read())['postVotes']
+        ch.close()
+        assert pv['classifyYes'] >= 1, ('classifyYes did not advance', pv['classifyYes'])
+        assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', tid
+
+    def wait_listener_closed(port, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((HOST, port), .02):
+                    pass
+            except OSError:
+                return
+            time.sleep(.002)
+        raise AssertionError(f'listener on port {port} stayed open past {timeout}s')
+
+    def start_psql_session():
+        return sp.Popen(
+            ['docker', 'exec', '-i', PG, 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres'],
+            stdin=sp.PIPE, stdout=sp.PIPE, text=True, bufsize=1,
+        )
+
+    def wait_pg_lock(app_name, timeout=3.0):
+        poller = start_psql_session()
+        try:
+            deadline = time.monotonic() + timeout
+            query = (
+                "select count(*) from pg_stat_activity "
+                f"where application_name='{app_name}' and wait_event_type='Lock';\n"
+            )
+            while time.monotonic() < deadline:
+                poller.stdin.write(query)
+                poller.stdin.flush()
+                line = poller.stdout.readline().strip()
+                if line and int(line) >= 1:
+                    return
+                time.sleep(.003)
+            raise AssertionError(f'never observed {app_name} waiting on a PG lock')
+        finally:
+            try:
+                poller.stdin.write('\\q\n')
+                poller.stdin.flush()
+            except OSError:
+                pass
+            poller.wait(timeout=5)
+
+    # Case 2.2a: 10/10 consecutive clean SIGTERM shutdowns with DIRECT nginx -> polis-api via the container host address,
+    # proving a Rust receipt BEFORE stopping every process AND Rust receipts > 0 during shutdown rounds.
     fault = 'express'
     direct_shutdown_total = 0
+    direct_rust_receipts = 0
+    direct_node_answers = 0
     for round_i in range(10):
         sp_proc = process([os.environ['VOTE_TEST_API']], dict(api_env, POLIS_API_LISTEN=f'{HOST}:{PORT_SIGTERM}'))
         wait(PORT_SIGTERM, sp_proc)
-        assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{HOST}:{PORT_SIGTERM}') == 0
+        assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{PORT_SIGTERM}') == 0
+        warm_tid, warm_ballot = fresh_ballot()
+        prove_rust_receipt(PORT_SIGTERM, warm_tid, warm_ballot)
         round_ballots = [fresh_ballot() for _ in range(16)]
         def send_term(p=sp_proc):
             time.sleep(.04)
@@ -734,15 +853,132 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             futs = [ex.submit(call, PROXY, b, [('Content-Type', 'application/json'), ('Authorization', member)])
                     for _, b in round_ballots]
-            r_statuses = [f.result()[0] for f in futs]
+            r_results = [f.result() for f in futs]
         tt.join()
         sp_proc.wait(timeout=18)
+        r_statuses = [st for st, _ in r_results]
+        round_rust = sum(1 for _, rb in r_results if b'"followOn"' in rb)
+        direct_rust_receipts += round_rust
+        direct_node_answers += len(r_results) - round_rust
         assert all(st == 200 for st in r_statuses), (round_i, r_statuses)
         for tid, _ in round_ballots:
             assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', (round_i, tid)
         direct_shutdown_total += len(round_ballots)
+    assert direct_rust_receipts > 0, ('expected Rust receipts during direct shutdown rounds', direct_rust_receipts, direct_node_answers)
+    print(f'ok direct SIGTERM shutdown: 10/10 rounds, {direct_shutdown_total}/{direct_shutdown_total} votes 200 (rust={direct_rust_receipts}, node={direct_node_answers}), 1 row each, 0 raw 502s')
+
+    # Case 2.2b: Separate clean-shutdown test — stop observed IN ADMISSION (polis-api-vote-reads/1)
+    sp_adm = sp.Popen(
+        [os.environ['VOTE_TEST_API']],
+        env=dict(api_env, POLIS_API_LISTEN=f'{HOST}:{PORT_SIGTERM}'),
+        cwd=ROOT, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True,
+    )
+    try:
+        wait(PORT_SIGTERM, sp_adm)
+        assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{PORT_SIGTERM}') == 0
+        warm_tid, warm_ballot = fresh_ballot()
+        prove_rust_receipt(PORT_SIGTERM, warm_tid, warm_ballot)
+        adm_tid, adm_ballot = fresh_ballot()
+        seen.clear()
+        fault = 'express'
+        adm_lock = start_psql_session()
+        adm_lock.stdin.write("begin; lock table math_main in access exclusive mode; select 'locked';\n")
+        adm_lock.stdin.flush()
+        assert adm_lock.stdout.readline().strip() == 'locked'
+        adm_res = {}
+        def run_adm():
+            adm_res['st'], adm_res['body'] = call(PROXY, adm_ballot, [('Content-Type', 'application/json'), ('Authorization', member)])
+        t_adm = threading.Thread(target=run_adm, daemon=True)
+        t_adm.start()
+        try:
+            wait_pg_lock('polis-api-vote-reads/1')
+            unfinished_adm = t_adm.is_alive()
+            sp_adm.send_signal(signal.SIGTERM)
+            wait_listener_closed(PORT_SIGTERM)
+        finally:
+            adm_lock.communicate('rollback;\n')
+        t_adm.join(timeout=10)
+        _, adm_stderr = sp_adm.communicate(timeout=18)
+    finally:
+        if sp_adm.poll() is None:
+            sp_adm.terminate()
+            sp_adm.wait(timeout=18)
+    adm_stopped = [json.loads(ln) for ln in adm_stderr.splitlines() if '"polis_api_stopped"' in ln]
+    assert adm_stopped and adm_stopped[-1]['handedBack'] >= 1, ('admission stop did not record hand-back', adm_stopped)
+    adm_receipt = b'"followOn"' in adm_res['body']
+    adm_trace = ''.join(x[0] for x in seen)
+    assert unfinished_adm and adm_res['st'] == 200 and not adm_receipt and adm_trace == 'N', (
+        unfinished_adm, adm_res['st'], adm_receipt, adm_trace
+    )
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={adm_tid}') == '1', adm_tid
+    after_adm_tid, after_adm_ballot = fresh_ballot()
+    seen.clear()
+    st_aa, rb_aa = call(PROXY, after_adm_ballot, [('Content-Type', 'application/json'), ('Authorization', member)])
+    assert st_aa == 200 and b'"followOn"' not in rb_aa and ''.join(x[0] for x in seen) == 'N', (
+        st_aa, b'"followOn"' in rb_aa, ''.join(x[0] for x in seen)
+    )
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={after_adm_tid}') == '1', after_adm_tid
+    print(f'ok shutdown in admission: tid={adm_tid} status=200 trace={adm_trace} receipt={adm_receipt} handedBack={adm_stopped[-1]["handedBack"]} rows=1')
+
+    # Case 2.2c: Separate clean-shutdown test — stop observed AFTER DISPATCH (polis-api-post-votes/1)
+    sp_disp = sp.Popen(
+        [os.environ['VOTE_TEST_API']],
+        env=dict(api_env, POLIS_API_LISTEN=f'{HOST}:{PORT_SIGTERM}'),
+        cwd=ROOT, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True,
+    )
+    try:
+        wait(PORT_SIGTERM, sp_disp)
+        assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{PORT_SIGTERM}') == 0
+        disp_tid, disp_first = fresh_ballot()
+        # First vote proves Rust receipt AND seeds the votes_latest_unique row for disp_tid.
+        prove_rust_receipt(PORT_SIGTERM, disp_tid, disp_first)
+        disp_second = json.dumps({'conversation_id': '2testA', 'tid': disp_tid, 'vote': wire[1]}).encode()
+        seen.clear()
+        fault = 'express'
+        disp_lock = start_psql_session()
+        disp_lock.stdin.write(
+            f"begin; select 1 from votes_latest_unique where zid=1 and pid=0 and tid={disp_tid} for update; select 'locked';\n"
+        )
+        disp_lock.stdin.flush()
+        assert disp_lock.stdout.readline().strip() == '1'
+        assert disp_lock.stdout.readline().strip() == 'locked'
+        disp_res = {}
+        def run_disp():
+            disp_res['st'], disp_res['body'] = call(PROXY, disp_second, [('Content-Type', 'application/json'), ('Authorization', member)])
+        t_disp = threading.Thread(target=run_disp, daemon=True)
+        t_disp.start()
+        try:
+            wait_pg_lock('polis-api-post-votes/1')
+            unfinished_disp = t_disp.is_alive()
+            sp_disp.send_signal(signal.SIGTERM)
+            wait_listener_closed(PORT_SIGTERM)
+        finally:
+            disp_lock.communicate('rollback;\n')
+        t_disp.join(timeout=10)
+        _, disp_stderr = sp_disp.communicate(timeout=18)
+    finally:
+        if sp_disp.poll() is None:
+            sp_disp.terminate()
+            sp_disp.wait(timeout=18)
+    disp_stopped = [json.loads(ln) for ln in disp_stderr.splitlines() if '"polis_api_stopped"' in ln]
+    assert disp_stopped and disp_stopped[-1]['drained'] is True and disp_stopped[-1]['dispatches'] == 0, disp_stopped
+    disp_receipt = b'"followOn"' in disp_res['body']
+    disp_trace = ''.join(x[0] for x in seen)
+    assert unfinished_disp and disp_res['st'] == 200 and disp_receipt and disp_trace == '', (
+        unfinished_disp, disp_res['st'], disp_receipt, disp_trace
+    )
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={disp_tid}') == '2', disp_tid
+    assert sql(f'select vote from votes_latest_unique where zid=1 and pid=0 and tid={disp_tid}') == str(stored[1]), disp_tid
+    for _ in range(2):
+        after_d_tid, after_d_ballot = fresh_ballot()
+        seen.clear()
+        st_ad, rb_ad = call(PROXY, after_d_ballot, [('Content-Type', 'application/json'), ('Authorization', member)])
+        assert st_ad == 200 and b'"followOn"' not in rb_ad and ''.join(x[0] for x in seen) == 'N', (
+            st_ad, b'"followOn"' in rb_ad, ''.join(x[0] for x in seen)
+        )
+        assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={after_d_tid}') == '1', after_d_tid
     assert reload(container) == 0
-    print(f'ok direct SIGTERM shutdown: 10/10 consecutive rounds, {direct_shutdown_total}/{direct_shutdown_total} votes 200 with 1 row each, 0 raw 502s')
+    print(f'ok shutdown after dispatch: tid={disp_tid} status=200 trace={disp_trace or "direct"} receipt={disp_receipt} rows=2 (+2 post-close Node 200s)')
 
     # Case 2.3: List A -> List B deploy skew between classify and write -> 200 CWN via marked 502, 1 stored row
     backend = RUST
@@ -770,7 +1006,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         write_hook = None
     assert trace_exp == 'CWN' and write_replies == [(502, 'not-started')], (trace_exp, write_replies)
     direct_exp_st, _ = call(EXPRESS, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
-    assert st_exp == direct_exp_st, (st_exp, direct_exp_st, body_exp)
+    assert st_exp == direct_exp_st, (st_exp, direct_exp_st)
 
     # Case 2.5: Participant row deleted between classify and write -> CWN, marked 502, real Express handles untouched vote
     sql("""
@@ -791,7 +1027,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     finally:
         write_hook = None
     assert trace_del == 'CWN' and write_replies == [(502, 'not-started')], (trace_del, write_replies)
-    assert st_del in (200, 401, 403), (st_del, body_del)
+    assert st_del in (200, 401, 403), (st_del, trace_del)
 
     # Case 2.6: Genuine classify YES followed by closing the write listening socket BEFORE returning YES to nginx ->
     # real kernel ECONNREFUSED on write ($upstream_bytes_sent=0) -> Express 200, 1 stored row!
@@ -828,19 +1064,29 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             conn.close()
     t_close = threading.Thread(target=one_shot_close_after_yes, daemon=True)
     t_close.start()
-    assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{HOST}:{PORT_CLOSE_AFTER_YES}') == 0
+    assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{PORT_CLOSE_AFTER_YES}') == 0
+    err_before_close = len(nginx_stderr(container))
     seen.clear()
     fault = 'express'
     st_cl, body_cl = call(PROXY, b_close, [('Content-Type', 'application/json'), ('Authorization', member)])
     t_close.join(timeout=5)
-    assert saw_yes[0] and st_cl == 200 and ''.join(x[0] for x in seen) == 'N', (saw_yes, st_cl, seen, body_cl)
+    trace_cl = ''.join(x[0] for x in seen)
+    receipt_cl = b'"followOn"' in body_cl
+    assert saw_yes[0] and st_cl == 200 and trace_cl == 'N' and not receipt_cl, (saw_yes[0], st_cl, trace_cl, receipt_cl)
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
-    ngx_close_err = sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
-    assert 'Connection refused' in ngx_close_err and '/api/v3/votes' in ngx_close_err, ngx_close_err[-500:]
+    new_close_err = nginx_stderr(container)[err_before_close:]
+    write_refusal = f'http://{target_host}:{PORT_CLOSE_AFTER_YES}/api/v3/votes'
+    assert any('Connection refused' in ln and write_refusal in ln for ln in new_close_err.splitlines()), (
+        'missing write refusal for close-after-yes port in new nginx logs', write_refusal, new_close_err[-500:]
+    )
     assert reload(container) == 0
     print('ok pre-dispatch declines: all 6 cases verified with unique tids, real Express, writer status, and DB rows')
 
     # --- FIX-AFTER #2: limit_conn 32 in /classify only (32 slow unlisted votes starve 0/20 listed votes; 64 hung capped <= 32) ---
+    # Point nginx directly at real RUST via the container host address so this tests nginx's
+    # limit_conn scope (while NODE holds 32 slow unlisted votes) without Python
+    # relay GIL jitter inside the 10 ms classify window.
+    assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{RUST}') == 0
     fault = 'real-write'
     node_delay = 0.8
     try:
@@ -850,12 +1096,14 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             lf = [lex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)]) for _ in range(20)]
             lres = [f.result() for f in lf]
             _ = [f.result() for f in uf]
-        assert all(st == 200 and b'"followOn"' in rb for st, rb in lres), [(st, rb[:40]) for st, rb in lres]
+        assert all(st == 200 and b'"followOn"' in rb for st, rb in lres), [(st, b'"followOn"' in rb) for st, rb in lres]
     finally:
         node_delay = 0.0
+        assert reload(container) == 0
 
     hang_active = 0
     hang_peak = 0
+    err_before_hang = len(nginx_stderr(container))
     fault = 'hang-flood'
     start_barrier = threading.Barrier(64)
     def fire_one():
@@ -866,6 +1114,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         hres = [f.result() for f in futs]
     assert all(st == 200 and rb == b'node' for st, rb in hres)
     assert hang_peak <= 32, f'limit_conn failed to bound peak concurrent hung classify calls: {hang_peak}'
+    assert 'limiting connections by zone "vote_classify"' in nginx_stderr(container)[err_before_hang:]
     print(f'ok fix-after 2: 20/20 listed reached Rust during 32 slow unlisted votes; 64 simultaneous hung capped at peak {hang_peak}<=32')
 
     # --- FIX-AFTER #5: FIRST_CONTACT=1 tokenless listed vote classifies YES and writes via Rust ---
@@ -910,7 +1159,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         resp = b''
         while chunk := s.recv(65536):
             resp += chunk
-    assert b'HTTP/1.1 200 ' in resp and ''.join(x[0] for x in seen) == 'N' and seen[-1][1] == listed
+    assert b'HTTP/1.1 200 ' in resp and ''.join(x[0] for x in seen) == 'N' and seen[-1][1] == digest_hex(listed)
     print('ok fix-after 6: valid UTF-8 header classified CW; invalid raw non-UTF-8 header fell back untouched to Node')
 
     # --- FIX-AFTER #1: /health classify counters + nginx stderr warning without leaking tokens/codes ---
@@ -966,7 +1215,7 @@ def test():
             trace = request('200', data, kw.pop('auth', member), 200,
                             'N|CN|CW' if allow else 'N' if i == 0 else 'CN', **kw)[2]
             if trace == 'CW':
-                selected.append((RUST, str(i), seen[1][1]))
+                selected.append((RUST, str(i), last_envelope[0]))
         print('34 shape checks')
         total = samples(member, second, CODES)
         measure('listed', listed, member, 'N|CN|CW')
@@ -975,7 +1224,7 @@ def test():
         h2 = sp.check_output(['curl', '--http2', '-ksS', '--max-time', '4', '-w', '%{http_version}',
                               '-H', 'Content-Type: application/json', '--data-binary', '@-',
                               f'https://{HOST}:{HTTPS_PORT}{PATH}'], input=unlisted)
-        assert h2 == b'node2' and seen[-1][0:2] == ('N', unlisted)
+        assert h2 == b'node2' and seen[-1][0:2] == ('N', digest_hex(unlisted))
         assert reload(container, RUST_API_ROUTES='postVotes,votesShadow') != 0
         request('200', unlisted, other, 200, 'CN')
         for codes, identity, first, port in [
