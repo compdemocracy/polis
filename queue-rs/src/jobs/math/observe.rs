@@ -17,7 +17,8 @@
 //! `math_job_inputs`: no vote, no `math_main`, nothing a vote, a comment or a
 //! next-comment request uses) and it ends before anything is compared. It
 //! writes nothing to the database and keeps nothing: what a chain did before
-//! is read again each time. The comparison is of stored results the jobs
+//! is read each time from the facts its results carry ([`carried`], written
+//! with each result by the finish). The comparison is of stored results the jobs
 //! themselves just read or wrote, with no votes, so it is less work than any
 //! of the three steps.
 //!
@@ -48,7 +49,13 @@
 //! admission) and its first result's facts (`comments`, `in_conv`), the last
 //! five results' facts (`skipped_updates`, `row_order`, `reseed`, `in_conv`),
 //! how many results the chain has, and a new PCA chain's admission manifest
-//! (`pca_start`).
+//! (`pca_start`). Each PCA and k-means result carries these for its own chain
+//! in its facts ([`carried`]), so they are taken from the two rows the
+//! comparison reads anyway, and no older row is read. A row whose history
+//! is not whole (absent, as on a result stored before histories were carried;
+//! present but unreadable; or carrying a mark) is read as inside its window
+//! (`history_incomplete`), and the line's two counts since the seed are then
+//! null: unknown, never counted from the rows.
 //!
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
@@ -89,6 +96,7 @@ use polis_pca_kmeans::kmeans::IN_CONV_GREEDY_N;
 use polis_pca_kmeans::smoother::GROUP_K_BUFFER;
 use polis_pca_kmeans::state::{read_kmeans, read_pca, read_repness};
 use postgres::{Client, IsolationLevel, Transaction};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -194,8 +202,10 @@ pub const VERDICTS: [&str; 5] = [
     "not_compared",
 ];
 
-/// One of a chain's last results, as its facts tell it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One of a chain's last results, as its facts tell it. Also the form an
+/// entry of the carried history takes in a result's facts ([`carried`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PastUpdate {
     /// The chain's first job.
     pub root: bool,
@@ -207,6 +217,21 @@ pub struct PastUpdate {
     pub reseed: Option<Reseed>,
     /// k-means: the size of its in-conversation set.
     pub in_conv: Option<i64>,
+}
+
+impl PastUpdate {
+    /// A result's entry from the facts its step wrote; `root`: it is its
+    /// chain's first job. The one reading of those facts, for the rows read
+    /// back and for the carried history alike.
+    pub fn of_facts(root: bool, facts: &Value) -> Self {
+        PastUpdate {
+            root,
+            skipped: facts["skipped_updates"].as_i64().unwrap_or(0),
+            row_order_differs: facts["row_order"] == "differs",
+            reseed: facts["reseed"].as_str().and_then(Reseed::parse),
+            in_conv: facts["in_conv"].as_i64(),
+        }
+    }
 }
 
 /// What Postgres holds of a chain up to the update compared.
@@ -225,6 +250,11 @@ pub struct ChainPast {
     /// PCA: the chain began in the window and its first job's start vectors
     /// are older than the update before it (`Manifest::pca_start`).
     pub started_from_an_older_update: bool,
+    /// The carried history could not be built whole (`carried::Incomplete`):
+    /// the counts since the seed and the root's facts are not known, and
+    /// `recent` holds only the updates since. The chain is then read as
+    /// inside its window (`Reason::HistoryIncomplete`).
+    pub history_incomplete: bool,
 }
 
 /// The reasons the stored rows give for this update, each with the fields it
@@ -269,6 +299,12 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     {
         let reason = Reason::RestartSmallConversation;
         hold(reason, reason.covers(Chain::Kmeans, can_move));
+    }
+    for (chain, past) in [(Chain::Pca, pca), (Chain::Kmeans, kmeans)] {
+        if past.history_incomplete {
+            let reason = Reason::HistoryIncomplete;
+            hold(reason, reason.covers(chain, can_move));
+        }
     }
     if pca.started_from_an_older_update {
         // Only where the new chain's power iteration began: what a seed of the
@@ -349,11 +385,15 @@ impl Reading<'_, '_> {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
-    /// A chain up to `tick`: its last results' facts (an index range), the
-    /// count of its results (the chain's own, so it grows with the updates
-    /// since its seed and never with other chains), its first result's facts
-    /// and its root's tick.
-    fn past(&mut self, key: &ChainKey, root: Uuid, tick: i64) -> Result<ChainPast, NotCompared> {
+    /// A chain up to `tick` as the comparison read it before histories were
+    /// carried: its last results' facts (an index range), the count of its
+    /// results (the chain's own, so it grows with the updates since its seed
+    /// and never with other chains), its first result's facts and its root's
+    /// tick. It cannot tell a result removed from the middle of a chain from
+    /// an update the chain passed over, so it is no longer what the
+    /// comparison reads (each row's carried history is); it is kept as the
+    /// reference the tests hold the carried histories to, on whole chains.
+    fn counted(&mut self, key: &ChainKey, root: Uuid, tick: i64) -> Result<Counted, NotCompared> {
         self.in_time()?;
         let limit = i64::try_from(WINDOW + 1).unwrap_or(i64::MAX);
         let rows = self.tx.query(
@@ -397,13 +437,7 @@ impl Reading<'_, '_> {
         for row in &rows {
             let (job, digest, facts): (Uuid, Option<String>, Value) =
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
-            let update = PastUpdate {
-                root: job == root,
-                skipped: facts["skipped_updates"].as_i64().unwrap_or(0),
-                row_order_differs: facts["row_order"] == "differs",
-                reseed: facts["reseed"].as_str().and_then(Reseed::parse),
-                in_conv: facts["in_conv"].as_i64(),
-            };
+            let update = PastUpdate::of_facts(job == root, &facts);
             if update.root && update.reseed.is_some() {
                 let record = self.run_record(digest.as_deref())?;
                 let manifest = self
@@ -416,8 +450,71 @@ impl Reading<'_, '_> {
             }
             past.recent.push(update);
         }
-        Ok(past)
+        Ok(Counted { past, root_tick })
     }
+}
+
+/// The history the comparison reads for one of the two results it reads: the
+/// one the row carries, from the row alone. A row that carries none (stored
+/// before histories were carried) or one that does not parse is a history not
+/// known: read as incomplete, never counted from older rows.
+fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
+    match carried::Stored::of(&row.facts) {
+        carried::Stored::Present(c) => c.past(tick),
+        stored => {
+            let why = match stored {
+                carried::Stored::Absent => carried::Incomplete::NotCarried,
+                _ => carried::Incomplete::Unreadable,
+            };
+            let own = PastUpdate::of_facts(row.job_id == row.root_job_id, &row.facts);
+            carried::Carried::incomplete(why, None, own).past(tick)
+        }
+    }
+}
+
+/// What the rows of a chain say of it up to one update, and its root's tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub past: ChainPast,
+    pub root_tick: i64,
+}
+
+/// One bounded read-only transaction of the comparison's own (the same
+/// bounds as [`read`]) around `f`.
+fn reading<T>(
+    db: &mut Client,
+    env: &str,
+    zid: i32,
+    f: impl FnOnce(&mut Reading) -> Result<T, NotCompared>,
+) -> Result<T, NotCompared> {
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()?;
+    tx.batch_execute(BOUNDS)?;
+    let got = f(&mut Reading {
+        tx: &mut tx,
+        env,
+        zid,
+        began: Instant::now(),
+    })?;
+    tx.commit()?;
+    Ok(got)
+}
+
+/// A chain's history up to `tick` as the comparison read it before
+/// histories were carried (`Reading::counted`): the reference the tests hold
+/// the carried histories to. Nothing in the worker reads it.
+pub fn counted(
+    db: &mut Client,
+    env: &str,
+    zid: i32,
+    key: &ChainKey,
+    root: Uuid,
+    tick: i64,
+) -> Result<Counted, NotCompared> {
+    reading(db, env, zid, |r| r.counted(key, root, tick))
 }
 
 /// Reads what a succeeded representativeness job's update and its chains are,
@@ -469,8 +566,9 @@ pub fn read(
     let capture = reading
         .input(&manifest.capture.sha256)?
         .ok_or(NotCompared::CaptureMissing)?;
-    let pca_past = reading.past(&pca.chain_key, pca.root_job_id, tick)?;
-    let kmeans_past = reading.past(&kmeans.chain_key, kmeans.root_job_id, tick)?;
+    // Each chain's history as its row carries it, and nothing older.
+    let pca_past = chain_past(&pca, tick);
+    let kmeans_past = chain_past(&kmeans, tick);
     tx.commit()?;
     Ok(Material {
         capture,
@@ -482,6 +580,18 @@ pub fn read(
         pca_past,
         kmeans_past,
     })
+}
+
+impl Material {
+    /// The PCA and k-means results the update was compared with, each with
+    /// the history its chain was read to have: what the comparison selected,
+    /// for the tests that hold that selection to the rows.
+    pub fn chains(&self) -> [(&ResultRow, &ChainPast); 2] {
+        [
+            (&self.pca, &self.pca_past),
+            (&self.kmeans, &self.kmeans_past),
+        ]
+    }
 }
 
 /// One update judged.
@@ -502,6 +612,9 @@ pub struct Judged {
     pub skipped_updates: i64,
     /// Python updates passed over since the seed, by either chain.
     pub skipped_since_seed: i64,
+    /// Either chain's carried history is incomplete: the two counts since
+    /// the seed are not known, and the line says null for them.
+    pub history_incomplete: bool,
 }
 
 impl Judged {
@@ -561,6 +674,7 @@ pub fn judge(m: &Material) -> Result<Judged, NotCompared> {
         updates_since_seed: pca.updates_since_seed.min(kmeans.updates_since_seed),
         skipped_updates: just_before(pca).max(just_before(kmeans)),
         skipped_since_seed: pca.skipped_since_seed.max(kmeans.skipped_since_seed),
+        history_incomplete: pca.history_incomplete || kmeans.history_incomplete,
     })
 }
 
@@ -611,9 +725,17 @@ pub fn line(
     put("verdict", json!(j.map_or(VERDICTS[4], Judged::verdict)));
     put("judged", json!(i32::from(j.is_some_and(Judged::is_judged))));
     put("reason", json!(judged.as_ref().err().map(|r| r.name())));
-    put("updates_since_seed", json!(j.map(|j| j.updates_since_seed)));
+    // Not known while a chain's carried history is incomplete.
+    let known = j.filter(|j| !j.history_incomplete);
+    put(
+        "updates_since_seed",
+        json!(known.map(|j| j.updates_since_seed)),
+    );
     put("skipped_updates", json!(j.map(|j| j.skipped_updates)));
-    put("skipped_since_seed", json!(j.map(|j| j.skipped_since_seed)));
+    put(
+        "skipped_since_seed",
+        json!(known.map(|j| j.skipped_since_seed)),
+    );
     put(
         "window_reasons",
         json!(j.map(|j| names(j.reasons.keys().map(|r| r.name())))),
@@ -696,6 +818,8 @@ fn observed(
     let judged = material.and_then(|m| caught(|| judge(&m)));
     line(ctx, first_chain, &judged, read_ms, ms(began))
 }
+
+pub mod carried;
 
 #[cfg(test)]
 mod tests;

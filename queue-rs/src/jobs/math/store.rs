@@ -15,6 +15,7 @@
 //! the finish begins only after it returns. These tables are read by no
 //! vote, comment or next-comment request.
 use super::MathKind;
+use super::observe::carried;
 use crate::jobs::sha256_hex;
 use anyhow::{Result, anyhow, bail, ensure};
 use postgres::{Client, GenericClient, IsolationLevel, error::SqlState};
@@ -876,6 +877,11 @@ pub fn result(c: &mut impl GenericClient, env: &str, job: Uuid) -> Result<Option
         })
     })
     .transpose()
+    .inspect(|row| {
+        if let Some(row) = row {
+            keep(row);
+        }
+    })
 }
 
 /// The newest result of a chain key (the index `math_job_results_newest`).
@@ -1074,6 +1080,10 @@ pub fn output_uri(lease: &Lease) -> String {
 /// other answer it rolls back, so an attempt that lost its lease writes no
 /// row. A COMMIT without an answer is `Uncertain`: the caller asks `settle`
 /// which way it went.
+///
+/// The facts are stored as given: for a PCA or k-means result the worker has
+/// already added the chain's history for the comparison ([`carried_facts`]),
+/// in memory, with no statement.
 pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) -> Result<Finish> {
     check_code_digest(&out.code_digest)?;
     ensure!(out.facts.is_object(), "math_facts_not_an_object");
@@ -1083,16 +1093,44 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
     );
     let env = ctx.env.as_str();
     let output_sha256 = sha256_hex(&out.output);
+    let epoch = lease.epoch()?;
+    for attempt in 1..=prune::DEADLOCK_RETRIES {
+        match finish_once(db, lease, ctx, out, env, &output_sha256, epoch) {
+            Ok(done) => return Ok(done),
+            Err(err) if prune::is_deadlock(&err) && attempt < prune::DEADLOCK_RETRIES => {
+                prune::deadlock_backoff(attempt);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+fn finish_once(
+    db: &mut Client,
+    lease: &Lease,
+    ctx: &JobContext,
+    out: &Output,
+    env: &str,
+    output_sha256: &str,
+    epoch: i64,
+) -> Result<Finish> {
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()?;
     tx.batch_execute(BOUNDS)?;
+    prune::lock_job(&mut tx, env, lease.job_id)?;
+    if !prune::lease_currently_owned(&mut tx, lease)? {
+        tx.rollback()?;
+        return Ok(Finish::Fenced);
+    }
     let input_digest = match &out.input {
         Some(body) => Some(put_input(&mut tx, env, ctx.zid, body)?),
         None => None,
     };
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT INTO public.math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,\
          code_digest,input_digest,output,output_sha256,facts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         &[
@@ -1108,20 +1146,38 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
             &output_sha256,
             &out.facts,
         ],
-    )?;
+    );
+    if let Err(err) = inserted {
+        if prune::is_pruned_job_fk_violation(&err) {
+            let _ = tx.rollback();
+            if !prune::lease_currently_owned(db, lease)? {
+                return Ok(Finish::Fenced);
+            }
+        }
+        return Err(err.into());
+    }
     let manifest = output_manifest(
         lease,
         ctx,
-        &output_sha256,
+        output_sha256,
         input_digest.as_deref(),
         &out.code_digest,
     );
     let manifest_sha = sha256_hex(manifest.as_bytes());
-    tx.execute(
+    let logged = tx.execute(
         "INSERT INTO public.polis_queue_logs(env,attempt_id,seq,stream,line) \
          VALUES($1,$2,0,'manifest',$3) ON CONFLICT DO NOTHING",
         &[&env, &lease.attempt_id, &manifest],
-    )?;
+    );
+    if let Err(err) = logged {
+        if prune::is_pruned_job_fk_violation(&err) {
+            let _ = tx.rollback();
+            if !prune::lease_currently_owned(db, lease)? {
+                return Ok(Finish::Fenced);
+            }
+        }
+        return Err(err.into());
+    }
     let reply: Value = tx
         .query_one(
             "SELECT public.pq_finalize($1::text,$2::uuid,$3::uuid,$4::uuid,$5::bigint,$6::text,$7::text)",
@@ -1130,7 +1186,7 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
                 &lease.job_id,
                 &lease.owner_id,
                 &lease.attempt_id,
-                &lease.epoch()?,
+                &epoch,
                 &output_uri(lease),
                 &manifest_sha,
             ],
@@ -1144,7 +1200,9 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
                 &[&env, &ctx.root_job_id],
             )?;
             match tx.commit() {
-                Ok(()) => Ok(Finish::Succeeded { output_sha256 }),
+                Ok(()) => Ok(Finish::Succeeded {
+                    output_sha256: output_sha256.to_owned(),
+                }),
                 Err(_) => Ok(Finish::Uncertain),
             }
         }
@@ -1158,6 +1216,101 @@ pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) ->
             Ok(Finish::Refused(outcome))
         }
     }
+}
+
+/// Whether a kind's results carry their chain's history for the comparison.
+pub fn carries(kind: MathKind) -> bool {
+    matches!(kind, MathKind::Pca | MathKind::Kmeans)
+}
+
+/// A PCA or k-means step's facts with the chain's history for the comparison
+/// with Python added under its key (`observe::carried`), and the mark it
+/// carries when that mark is new; any other kind's as they are. `previous` is
+/// the facts of the result the job continued from, as its step bound them
+/// ([`keeping_the_bound`]); none for a chain's first job. In memory: no
+/// statement, never a failure. The steps' facts themselves are kept as they
+/// were given.
+pub fn carried_facts(ctx: &JobContext, previous: Option<&Value>, facts: Value) -> CarriedFacts {
+    if !carries(ctx.kind) || !facts.is_object() {
+        return CarriedFacts {
+            facts,
+            new_mark: None,
+        };
+    }
+    let (history, new_mark) = carried::build(ctx, previous, &facts);
+    let mut facts = facts;
+    if let (Some(object), Ok(value)) = (facts.as_object_mut(), serde_json::to_value(&history)) {
+        object.insert(carried::KEY.to_owned(), value);
+    }
+    CarriedFacts { facts, new_mark }
+}
+
+/// A step's facts as they are stored ([`carried_facts`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedFacts {
+    pub facts: Value,
+    /// The mark the chain's history newly carries here: what the worker
+    /// reports once the result is stored.
+    pub new_mark: Option<carried::Incomplete>,
+}
+
+/// A result a step read, as [`result`] returned it: what the finish needs of
+/// the one a job continued from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    pub job_id: Uuid,
+    pub root_job_id: Uuid,
+    pub order_key: i64,
+    pub facts: Value,
+}
+
+thread_local! {
+    /// While a step binds its inputs on this thread ([`keeping_the_bound`]):
+    /// the job whose result [`result`] keeps, and that result once read.
+    static KEEPING: std::cell::RefCell<Option<(Uuid, Option<Kept>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `bind` (a step reading what its admission bound, on this thread)
+/// while every result [`result`] returns for the job `wanted` is kept, and
+/// hands back what `bind` returned with that result. Nothing is read for
+/// it: it is the row the step itself read. The caller keeps it only when the
+/// bind succeeded, so only after the step checked it (the job its manifest
+/// names, its output's digest as stored and as computed again). With no
+/// `wanted`, nothing is kept.
+pub fn keeping_the_bound<T>(wanted: Option<Uuid>, bind: impl FnOnce() -> T) -> (T, Option<Kept>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KEEPING.with(|k| k.borrow_mut().take());
+        }
+    }
+    let Some(job) = wanted else {
+        return (bind(), None);
+    };
+    KEEPING.with(|k| *k.borrow_mut() = Some((job, None)));
+    let reset = Reset;
+    let got = bind();
+    let kept = KEEPING
+        .with(|k| k.borrow_mut().take())
+        .and_then(|(_, kept)| kept);
+    drop(reset);
+    (got, kept)
+}
+
+fn keep(row: &ResultRow) {
+    KEEPING.with(|k| {
+        if let Some((job, kept)) = k.borrow_mut().as_mut()
+            && *job == row.job_id
+        {
+            *kept = Some(Kept {
+                job_id: row.job_id,
+                root_job_id: row.root_job_id,
+                order_key: row.order_key,
+                facts: row.facts.clone(),
+            });
+        }
+    });
 }
 
 /// How the transaction of a finish whose COMMIT went unanswered ended.
@@ -1358,3 +1511,5 @@ pub fn check_database(db: &mut Client) -> Result<String> {
         .transpose()?;
     contract.ok_or_else(|| anyhow!("math_contract_missing: no installed queue contract"))
 }
+
+pub mod prune;
