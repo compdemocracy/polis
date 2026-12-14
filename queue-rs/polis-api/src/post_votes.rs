@@ -1705,6 +1705,109 @@ async fn prepare(
     .await
 }
 
+struct ClassifiedCaller {
+    caller: Caller,
+    account: Option<(Uid, String)>,
+    rejoin: Option<NewParticipant>,
+}
+
+/// Pure in-memory caller classification shared by the private classify path
+/// and `prepare_read_only`. Performs zero SQL and borrows no database pool.
+#[allow(clippy::too_many_arguments)]
+fn classify_caller(
+    verifier: &participant::Verifier,
+    admins: &[i32],
+    identity: bool,
+    first_contact: bool,
+    auth: Option<&str>,
+    cid: &str,
+    named: Option<String>,
+    now: u64,
+) -> Result<ClassifiedCaller, &'static str> {
+    let mut account = None;
+    let mut rejoin = None;
+    let caller = match auth {
+        None if first_contact && named.is_none() => Caller::FirstContact { other: None },
+        None if identity => Caller::Tokenless(named),
+        None => return Err("no_token"),
+        Some(auth) if identity => 'caller: {
+            let mut deferred =
+                |_: Uid| Ok::<Option<xid_account::Account>, polis_auth::Unavailable>(None);
+            let scoped = verifier
+                .verify_for_request(
+                    auth,
+                    cid,
+                    named.as_deref(),
+                    now,
+                    &mut xid_account::Check {
+                        db: &mut deferred,
+                        admin_uids: &[],
+                    },
+                )
+                .ok()
+                .flatten();
+            if first_contact
+                && named.is_none()
+                && let Some(scoped) = scoped.as_ref().filter(|s| !s.same_conversation())
+            {
+                let other = scoped.token_conversation().to_owned();
+                match (scoped.kind, scoped.uid(), scoped.subject()) {
+                    (participant::Kind::Anonymous, None, _) => {
+                        break 'caller Caller::FirstContact { other: Some(other) };
+                    }
+                    (participant::Kind::StandardUser, Some(uid), Some(subject)) => {
+                        if admins.contains(&uid.0) {
+                            return Err("admin");
+                        }
+                        account = Some((uid, subject.to_owned()));
+                        break 'caller Caller::Account { uid, other };
+                    }
+                    _ => {}
+                }
+            }
+            let Some((member, xid)) = scoped
+                .as_ref()
+                .and_then(|scoped| Some((scoped.member()?, scoped.xid().map(str::to_owned))))
+            else {
+                return Err("token_refused");
+            };
+            match (member.kind, xid) {
+                (participant::Kind::Xid, Some(xid)) => Caller::Xid { member, xid },
+                (participant::Kind::Xid, None) => return Err("token_refused"),
+                _ => {
+                    let subject = scoped.as_ref().and_then(|s| s.subject());
+                    rejoin = match (member.kind, subject) {
+                        (participant::Kind::Anonymous, _) => Some(NewParticipant {
+                            account: None,
+                            user: Some(member.uid()),
+                        }),
+                        (participant::Kind::StandardUser, Some(subject)) => Some(NewParticipant {
+                            account: Some((member.uid(), subject.to_owned())),
+                            user: Some(member.uid()),
+                        }),
+                        _ => None,
+                    };
+                    Caller::Member(member)
+                }
+            }
+        }
+        Some(auth) => match verifier.verify(auth, cid, now) {
+            Some(identity) => Caller::Member(identity),
+            None => return Err("token_refused"),
+        },
+    };
+    if let Caller::Member(identity) = &caller
+        && admins.contains(&identity.uid().0)
+    {
+        return Err("admin");
+    }
+    Ok(ClassifiedCaller {
+        caller,
+        account,
+        rejoin,
+    })
+}
+
 async fn prepare_read_only(
     math_env: &str,
     writer: Admission<'_>,
@@ -1730,98 +1833,22 @@ async fn prepare_read_only(
     {
         return Err(Refused::handback(UNLISTED));
     }
-    let auth = req.headers.get("authorization");
     let now = (crate::clock::now_ms() / 1000.0) as u64;
-    let mut account = None;
-    // A member token's user and subject, should its row be gone (`Rejoin`).
-    let mut rejoin = None;
-    let caller = match auth {
-        None if writer.first_contact && named.is_none() => Caller::FirstContact { other: None },
-        None if writer.identity => Caller::Tokenless(named),
-        None => return Err(Refused::handback("no_token")),
-        Some(auth) if writer.identity => 'caller: {
-            // The account check of an external-id token runs with
-            // admission's reads (`xid_member`), on the signed user.
-            let mut deferred =
-                |_: Uid| Ok::<Option<xid_account::Account>, polis_auth::Unavailable>(None);
-            let scoped = writer
-                .verifier
-                .verify_for_request(
-                    auth,
-                    &cid,
-                    named.as_deref(),
-                    now,
-                    &mut xid_account::Check {
-                        db: &mut deferred,
-                        admin_uids: &[],
-                    },
-                )
-                .ok()
-                .flatten();
-            // A token for another conversation code, with the first-contact
-            // switch on and no external id named: an anonymous token is a
-            // new person, a signed-in account's keeps its user. Whether the
-            // code is another conversation is decided in admission, by
-            // resolved conversation.
-            if writer.first_contact
-                && named.is_none()
-                && let Some(scoped) = scoped.as_ref().filter(|s| !s.same_conversation())
-            {
-                let other = scoped.token_conversation().to_owned();
-                match (scoped.kind, scoped.uid(), scoped.subject()) {
-                    (participant::Kind::Anonymous, None, _) => {
-                        break 'caller Caller::FirstContact { other: Some(other) };
-                    }
-                    (participant::Kind::StandardUser, Some(uid), Some(subject)) => {
-                        if writer.admins.contains(&uid.0) {
-                            return Err(Refused::handback("admin"));
-                        }
-                        account = Some((uid, subject.to_owned()));
-                        break 'caller Caller::Account { uid, other };
-                    }
-                    _ => {}
-                }
-            }
-            let Some((member, xid)) = scoped
-                .as_ref()
-                .and_then(|scoped| Some((scoped.member()?, scoped.xid().map(str::to_owned))))
-            else {
-                return Err(Refused::handback("token_refused"));
-            };
-            match (member.kind, xid) {
-                // Node's hybrid auth refuses an administrator's external-id
-                // token before it reads the conversation. Here that refusal
-                // (`xid_member`) waits for the token's membership: one whose
-                // row is gone, or an unknown conversation, is handed back.
-                (participant::Kind::Xid, Some(xid)) => Caller::Xid { member, xid },
-                (participant::Kind::Xid, None) => return Err(Refused::handback("token_refused")),
-                _ => {
-                    let subject = scoped.as_ref().and_then(|s| s.subject());
-                    rejoin = match (member.kind, subject) {
-                        (participant::Kind::Anonymous, _) => Some(NewParticipant {
-                            account: None,
-                            user: Some(member.uid()),
-                        }),
-                        (participant::Kind::StandardUser, Some(subject)) => Some(NewParticipant {
-                            account: Some((member.uid(), subject.to_owned())),
-                            user: Some(member.uid()),
-                        }),
-                        _ => None,
-                    };
-                    Caller::Member(member)
-                }
-            }
-        }
-        Some(auth) => match writer.verifier.verify(auth, &cid, now) {
-            Some(identity) => Caller::Member(identity),
-            None => return Err(Refused::handback("token_refused")),
-        },
-    };
-    if let Caller::Member(identity) = &caller
-        && writer.admins.contains(&identity.uid().0)
-    {
-        return Err(Refused::handback("admin"));
-    }
+    let ClassifiedCaller {
+        caller,
+        mut account,
+        mut rejoin,
+    } = classify_caller(
+        writer.verifier,
+        writer.admins,
+        writer.identity,
+        writer.first_contact,
+        req.headers.get("authorization"),
+        &cid,
+        named,
+        now,
+    )
+    .map_err(Refused::handback)?;
     // An ordinary member token's admission reads on the members' pool, as
     // before the identity switch existed. Every other caller reads on the
     // identity pool, whose work, finished or cut by the deadline, can never
@@ -3912,6 +3939,7 @@ pub(crate) fn health(app: &App) -> Js {
             "handedBackUnlisted",
             Js::Num(UNLISTED_HANDED_BACK.load(Ordering::Relaxed) as f64),
         );
+        classify::write_health(&mut body);
     }
     for (key, value) in [
         ("served", &SERVED),

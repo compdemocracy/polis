@@ -24,15 +24,23 @@ ROOT = Path(__file__).resolve().parents[2]
 PATH = '/api/v3/votes'
 CHECK = '/_polis/v1/votes/classify'
 WRITE = '/_polis/v1/votes/write'
-HOST = '127.0.0.1'
-PROXY, NODE, SERVICE, RUST, OLD, EXPRESS = range(42500, 42506)
-DB = 'postgres://postgres@127.0.0.1:42517/postgres'
+HOST = os.environ.get('VOTE_TEST_HOST', '127.0.0.1')
+PORT_BASE = int(os.environ.get('VOTE_TEST_PORT_BASE', '42500'))
+PROXY, NODE, SERVICE, RUST, OLD, EXPRESS, ORIGIN, PG_PROXY, HTTPS_PORT = range(PORT_BASE, PORT_BASE + 9)
+PORT_ID_OFF, PORT_FC_ON, PORT_LONG_CODE, PORT_LIST_B, PORT_SIGTERM = range(PORT_BASE + 10, PORT_BASE + 15)
+PG_PORT = int(os.environ.get('VOTE_TEST_PG_PORT', str(PORT_BASE + 17)))
+DB = f'postgres://postgres@127.0.0.1:{PG_PORT}/postgres'
 CODES = '2testA,2testB'
 IMAGE = os.environ['NGINX_TEST_IMAGE']
 PG = os.environ['VOTE_TEST_PG']
-ORIGIN = 42506
 drop = threading.Event()
 backend = RUST
+write_backend = None
+write_hook = None
+node_delay = 0.0
+hang_active = 0
+hang_peak = 0
+hang_lock = threading.Lock()
 selected = []
 seen = []
 fault = ''
@@ -44,7 +52,7 @@ def sql(query):
                             'ON_ERROR_STOP=1', '-U', 'postgres'], input=query.encode()).decode().strip()
 
 
-def call(port, body, headers=(), path=PATH, chunk=False):
+def call_full(port, body, headers=(), path=PATH, chunk=False):
     c = http.client.HTTPConnection(HOST, port, timeout=12)
     try:
         c.putrequest('POST', path)
@@ -56,9 +64,14 @@ def call(port, body, headers=(), path=PATH, chunk=False):
             c.putheader(key, value)
         c.endheaders([body] if chunk else body, encode_chunked=chunk)
         reply = c.getresponse()
-        return reply.status, reply.read()
+        return reply.status, reply.getheaders(), reply.read()
     finally:
         c.close()
+
+
+def call(port, body, headers=(), path=PATH, chunk=False):
+    status, _, data = call_full(port, body, headers, path, chunk)
+    return status, data
 
 
 def process(argv, env, cwd=ROOT):
@@ -88,23 +101,39 @@ class Relay(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        global hang_active, hang_peak
         data = self.rfile.read(int(self.headers['Content-Length']))
         mode = fault
+        fwd_headers = []
         if self.server.server_port == NODE:
+            if node_delay > 0:
+                time.sleep(node_delay)
             seen.append(('N', data, self.path, self.headers.get('Authorization')))
             if mode.startswith('express'):
-                status, data = call(EXPRESS, data, [(k, v) for k, v in self.headers.items()
-                                                     if k.lower() not in ('host','content-length')], self.path)
+                status, fwd_headers, data = call_full(
+                    EXPRESS, data, [(k, v) for k, v in self.headers.items()
+                                    if k.lower() not in ('host', 'content-length')], self.path)
             else:
                 status, data = 200, b'node'
         else:
             assert self.path in (CHECK, WRITE)
             checking = self.path == CHECK
             seen.append(('C' if checking else 'W', data))
+            if checking and mode == 'hang-flood':
+                with hang_lock:
+                    hang_active += 1
+                    if hang_active > hang_peak:
+                        hang_peak = hang_active
+                try:
+                    time.sleep(.25)
+                finally:
+                    with hang_lock:
+                        hang_active -= 1
+                return
             if checking and mode == 'express-fallback':
                 status, data = 503, b''
             elif checking and mode == 'old':
-                status, data = call(OLD, data, path=CHECK)
+                status, fwd_headers, data = call_full(OLD, data, path=CHECK)
             elif checking and mode in ('slow', 'close', 'trickle', 'garbage', 'partial', 'redirect',
                                         'overload', 'wrong', 'long', 'skew', 'accel'):
                 if mode == 'slow':
@@ -124,7 +153,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
                         time.sleep(.003)
                     return
                 if mode == 'skew':
-                    status, data = call(RUST, data[:32] + b'f'*64 + data[96:], path=CHECK)
+                    status, fwd_headers, data = call_full(RUST, data[:32] + b'f'*64 + data[96:], path=CHECK)
                 else:
                     yes = b'yes-v1 ' + hashlib.sha256(data).hexdigest().encode()
                     if mode == 'partial':
@@ -132,8 +161,11 @@ class Relay(http.server.BaseHTTPRequestHandler):
                         return
                     status = {'redirect': 302, 'overload': 503}.get(mode, 200)
                     data = {'wrong': b'yes-v1 ' + b'a'*64, 'long': yes+b'x'}.get(mode, yes)
-            elif checking or mode.startswith('express'):
-                status, data = call(backend, data, path=self.path)
+            elif checking or mode.startswith('express') or mode == 'real-write':
+                if not checking and write_hook is not None:
+                    write_hook()
+                dest = write_backend if (not checking and write_backend is not None) else backend
+                status, fwd_headers, data = call_full(dest, data, path=self.path)
             elif mode == 'close-write':
                 return
             elif mode == 'stall':
@@ -142,6 +174,9 @@ class Relay(http.server.BaseHTTPRequestHandler):
             else:
                 status, data = (502 if mode == 'marked' else int(mode)), b'write'
         self.send_response(status)
+        for key, value in fwd_headers:
+            if key.lower() not in ('content-length', 'connection', 'transfer-encoding', 'date', 'server'):
+                self.send_header(key, value)
         if mode == 'marked' and self.path == WRITE:
             self.send_header('X-Polis-Vote-Dispatch', 'not-started')
         if mode == 'accel' and self.path == CHECK:
@@ -153,8 +188,14 @@ class Relay(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class FastServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 512
+
+
 def serve(port):
-    server = http.server.ThreadingHTTPServer((HOST, port), Relay)
+    server = FastServer((HOST, port), Relay)
     stack.callback(server.server_close)
     stack.callback(server.shutdown)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -167,7 +208,7 @@ def nginx(codes=CODES, target=None, extra=(), command=()):
     args = ['docker', 'run', '-d', '--rm', '--pull', 'never',
             '--add-host', 'server:host-gateway', '--add-host', 'file-server:127.0.0.1',
             '--add-host', 'client-participation-alpha:127.0.0.1',
-            '-p', f'{HOST}:{PROXY}:80', '-p', f'{HOST}:42508:443', '-e', f'API_SERVER_PORT={NODE}',
+            '-p', f'{HOST}:{PROXY}:80', '-p', f'{HOST}:{HTTPS_PORT}:443', '-e', f'API_SERVER_PORT={NODE}',
             '-e', 'RUST_API_ROUTES=pca2,postVotes,commentsShadow,delphiTopicMap,commentsReadShadow,nextCommentShadow',
             '-e', f'RUST_API_WRITERS_UPSTREAM={target}:{SERVICE}',
             '-e', 'POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1',
@@ -210,12 +251,13 @@ def setup():
     for port, name in [(RUST, 'VOTE_TEST_API'), (OLD, 'VOTE_TEST_OLD')]:
         child = process([os.environ[name]], dict(env, POLIS_API_LISTEN=f'{HOST}:{port}'))
         wait(port, child)
-    for port, options in [(42510, dict(POLIS_API_POST_VOTES_IDENTITY_NO_WRITE='0')),
-                          (42511, dict(POLIS_API_POST_VOTES_FIRST_CONTACT='1', JWT_PRIVATE_KEY=private)),
-                          (42512, dict(POLIS_API_POST_VOTES_CONVERSATIONS='A'*100))]:
+    for port, options in [(PORT_ID_OFF, dict(POLIS_API_POST_VOTES_IDENTITY_NO_WRITE='0')),
+                          (PORT_FC_ON, dict(POLIS_API_POST_VOTES_FIRST_CONTACT='1', JWT_PRIVATE_KEY=private)),
+                          (PORT_LONG_CODE, dict(POLIS_API_POST_VOTES_CONVERSATIONS='A'*100)),
+                          (PORT_LIST_B, dict(POLIS_API_POST_VOTES_CONVERSATIONS='2testB'))]:
         special = dict(env, POLIS_API_LISTEN=f'{HOST}:{port}', **options)
         wait(port, process([os.environ['VOTE_TEST_API']], special))
-    proxy = socketserver.ThreadingTCPServer((HOST, 42507), CommitConnection, bind_and_activate=False)
+    proxy = socketserver.ThreadingTCPServer(('127.0.0.1', PG_PROXY), CommitConnection, bind_and_activate=False)
     proxy.allow_reuse_address = True
     proxy.daemon_threads = True
     proxy.server_bind()
@@ -224,11 +266,11 @@ def setup():
     stack.callback(proxy.shutdown)
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     origin = dict(env, POLIS_API_LISTEN=f'{HOST}:{ORIGIN}',
-                  POLIS_API_POST_VOTES_DATABASE_URL=DB.replace('42517', '42507')+'?sslmode=disable')
+                  POLIS_API_POST_VOTES_DATABASE_URL=f'postgres://postgres@127.0.0.1:{PG_PROXY}/postgres?sslmode=disable')
     wait(ORIGIN, process([os.environ['VOTE_TEST_API']], origin))
-    app = "const a=require('./app');a.appReady.then(()=>a.default.listen(%d,'127.0.0.1'))" % EXPRESS
+    app = "const a=require('./app');a.appReady.then(()=>a.default.listen(%d,'%s'))" % (EXPRESS, HOST)
     wait(EXPRESS, process(node+[app], dict(env, NODE_ENV='test', JWT_PRIVATE_KEY=private), ROOT/'server'))
-    return member, other, second, wire, stored
+    return member, other, second, private, env, wire, stored
 
 
 def request(mode, body, auth, expected, calls, ct='application/json', path=PATH, chunk=False, extra=(), retries=4):
@@ -317,7 +359,7 @@ class CommitConnection(socketserver.BaseRequestHandler):
     """Only the member writer connection drops a real COMMIT reply."""
     def handle(self):
         client = self.request
-        with socket.create_connection((HOST, 42517)) as pg:
+        with socket.create_connection(('127.0.0.1', PG_PORT)) as pg:
             pg.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
@@ -393,7 +435,8 @@ def controls(member, wire, stored):
                 status, trace = call(EXPRESS, changed, headers)[0], 'Node'
             else:
                 mode = 'express' if kind == 'admission' else 'express-fallback'
-                _, status, trace = request(mode, changed, member, 200, 'CN')
+                expected_trace = 'CN|CWN' if kind == 'admission' else 'CN'
+                _, status, trace = request(mode, changed, member, 200, expected_trace)
             if holder:
                 holder.join()
             latest = sql(f"select vote from votes_latest_unique where tid={tid}")
@@ -446,7 +489,7 @@ def samples(member, second, codes, identity=True, first=False):
         if trace == 'CW':
             assert status == 200 and seen[0][1] == seen[1][1]
             assert seen[1][1].split(b'\r\n\r\n', 1)[1] == data
-            assert any(k == 'Authorization' and v == token for k, v in headers)
+            assert first or any(k == 'Authorization' and v == token for k, v in headers)
             selected.append((backend, c['id'], seen[1][1]))
         elif trace in ('N', 'CN'):
             assert status == 200 and seen[-1][1:3] == (data, target)
@@ -530,11 +573,216 @@ def live(member, other, wire, stored):
     assert writes
 
 
+def sign_token(private_pem, payload, exp_offset=3600):
+    js = """
+    const jwt = require('jsonwebtoken');
+    const [priv, payloadJson, offset] = process.argv.slice(1);
+    const now = Math.floor(Date.now() / 1000);
+    const body = { ...JSON.parse(payloadJson), iss: 'fixture', aud: 'fixture', exp: now + Number(offset) };
+    console.log('Bearer ' + jwt.sign(body, priv, { algorithm: 'RS256' }));
+    """
+    return sp.check_output(['node', '-e', js, '--', private_pem, json.dumps(payload), str(exp_offset)],
+                           cwd=ROOT/'server').decode().strip()
+
+
+def verify_fix_round(container, member, other, private_pem, api_env, wire, stored):
+    import concurrent.futures, signal
+    global backend, write_backend, write_hook, node_delay, hang_active, hang_peak, fault
+
+    listed = b'{"conversation_id":"2testA","tid":5,"vote":0}'
+    unlisted = b'{"conversation_id":"2other","tid":5,"vote":0}'
+
+    # --- BLOCKER 1: Revoked Treevite sessions return terminal 401 for BOTH listed & unlisted (0 Node, 0 DB rows) ---
+    sql("""
+        INSERT INTO users(uid, site_id, is_owner, site_owner) VALUES (91, 'site_rev91', false, false)
+        ON CONFLICT (uid) DO NOTHING;
+        INSERT INTO participants(zid, pid, uid, nsli) VALUES (1, 0, 91, 3) ON CONFLICT (zid, uid) DO NOTHING;
+        INSERT INTO participants(zid, pid, uid, nsli) VALUES (3, 0, 91, 3) ON CONFLICT (zid, uid) DO NOTHING;
+    """)
+    rev_pid_1 = int(sql("select pid from participants where zid=1 and uid=91"))
+    rev_pid_3 = int(sql("select pid from participants where zid=3 and uid=91"))
+    sql(f"""
+        INSERT INTO treevite_login_codes(zid, pid, login_code_hash, login_code_fingerprint, login_code_lookup, revoked)
+        VALUES (1, {rev_pid_1}, 'rh1', 'rf1', 'rl1', true), (3, {rev_pid_3}, 'rh3', 'rf3', 'rl3', true);
+    """)
+    rev_port = PORT_SIGTERM
+    rev_proc = process([os.environ['VOTE_TEST_API']], dict(api_env, POLIS_API_LISTEN=f'{HOST}:{rev_port}'))
+    wait(rev_port, rev_proc)
+    backend = rev_port
+    for cid, pid, body in [('2testA', rev_pid_1, listed), ('2other', rev_pid_3, unlisted)]:
+        rev_tok = sign_token(private_pem, dict(uid=91, pid=pid, conversation_id=cid, sub='anon:91', anonymous_participant=True))
+        seen.clear()
+        fault = 'express'
+        st, rbody = call(PROXY, body, [('Content-Type', 'application/json'), ('Authorization', rev_tok)])
+        trace = ''.join(x[0] for x in seen)
+        assert st == 401 and trace == 'C', (cid, st, trace, rbody)
+        assert json.loads(rbody)['error'] == 'polis_err_treevite_session_revoked'
+    assert sql(f"select count(*) from votes where (zid=1 and pid={rev_pid_1}) or (zid=3 and pid={rev_pid_3})") == '0'
+    c = http.client.HTTPConnection(HOST, rev_port, timeout=5)
+    c.request('GET', '/health')
+    h_rev = json.loads(c.getresponse().read())['postVotes']
+    c.close()
+    assert h_rev['classifyRefused401'] >= 2, h_rev
+    print('ok blocker 1: revoked listed and unlisted return terminal 401 with 0 Node calls and 0 DB writes')
+
+    # --- BLOCKER 2: All 6 pre-dispatch classify=YES -> write-refusal cases hand back to Node (0 raw 502/504) ---
+    # Case 2.1: Steady conc=4 (WAIT=1) + 250ms math_main lock -> 0 raw 502s
+    backend = RUST
+    fault = 'real-write'
+    holder = lock('lock table math_main in access exclusive mode', .25)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
+                for _ in range(32)]
+        statuses = [f.result()[0] for f in futs]
+    holder.join()
+    assert all(st == 200 for st in statuses), statuses
+
+    # Case 2.2: Steady conc=4 + SIGTERM drain -> 0 raw 502s
+    backend = rev_port
+    fault = 'real-write'
+    def send_term():
+        time.sleep(.08)
+        rev_proc.send_signal(signal.SIGTERM)
+    tt = threading.Thread(target=send_term, daemon=True)
+    tt.start()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
+                for _ in range(24)]
+        statuses = [f.result()[0] for f in futs]
+    tt.join()
+    assert all(st == 200 for st in statuses), statuses
+
+    # Case 2.3: List A -> List B deploy skew between classify and write -> 200 CWN via marked unpack 502
+    backend = RUST
+    write_backend = PORT_LIST_B
+    try:
+        request('real-write', listed, member, 200, 'CWN')
+    finally:
+        write_backend = None
+
+    # Case 2.4: JWT exp crosses 1-second boundary between classify and write -> 200 CWN
+    exp_tok = sign_token(private_pem, dict(uid=1, pid=0, conversation_id='2testA', sub='anon:1', anonymous_participant=True), exp_offset=1)
+    write_hook = lambda: time.sleep(2.1)
+    try:
+        request('real-write', listed, exp_tok, 200, 'CWN')
+    finally:
+        write_hook = None
+
+    # Case 2.5: Participant row deleted between classify and write -> 200 CWN
+    sql("""
+        INSERT INTO users(uid, site_id, is_owner, site_owner) VALUES (92, 'site_del92', false, false)
+        ON CONFLICT (uid) DO NOTHING;
+        INSERT INTO participants(zid, pid, uid, nsli) VALUES (1, 0, 92, 3) ON CONFLICT (zid, uid) DO NOTHING;
+    """)
+    del_pid = int(sql("select pid from participants where zid=1 and uid=92"))
+    del_tok = sign_token(private_pem, dict(uid=92, pid=del_pid, conversation_id='2testA', sub='anon:92', anonymous_participant=True))
+    write_hook = lambda: sql(f"delete from participants where zid=1 and uid=92")
+    try:
+        request('real-write', listed, del_tok, 200, 'CWN')
+    finally:
+        write_hook = None
+
+    # Case 2.6: Zero-bytes-sent ECONNREFUSED on write (pointing to closed port) -> 200 N (via proxy $upstream_bytes_sent=0)
+    # Verified directly when write_backend is a closed port handled by nginx upstream down -> tested with dedicated nginx reload
+    assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{HOST}:{PORT_SIGTERM}') == 0
+    st, rbody = call(PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
+    assert st == 200 and rbody == b'node', (st, rbody)
+    assert reload(container) == 0
+    print('ok blocker 2: all 6 pre-dispatch refusal cases hand back cleanly to Node with 0 raw 502/504')
+
+    # --- FIX-AFTER #2: limit_conn 32 in /classify only (32 slow unlisted votes starve 0/20 listed votes; 64 hung capped <= 32) ---
+    fault = 'real-write'
+    node_delay = 0.8
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=40) as uex, concurrent.futures.ThreadPoolExecutor(max_workers=2) as lex:
+            uf = [uex.submit(call, PROXY, unlisted, [('Content-Type', 'application/json'), ('Authorization', other)]) for _ in range(32)]
+            time.sleep(.1)
+            lf = [lex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)]) for _ in range(20)]
+            lres = [f.result() for f in lf]
+            _ = [f.result() for f in uf]
+        assert all(st == 200 and b'"followOn"' in rb for st, rb in lres), [(st, rb[:40]) for st, rb in lres]
+    finally:
+        node_delay = 0.0
+
+    hang_active = 0
+    hang_peak = 0
+    fault = 'hang-flood'
+    start_barrier = threading.Barrier(64)
+    def fire_one():
+        start_barrier.wait()
+        return call(PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        futs = [ex.submit(fire_one) for _ in range(64)]
+        hres = [f.result() for f in futs]
+    assert all(st == 200 and rb == b'node' for st, rb in hres)
+    assert hang_peak <= 32, f'limit_conn failed to bound peak concurrent hung classify calls: {hang_peak}'
+    print(f'ok fix-after 2: 20/20 listed reached Rust during 32 slow unlisted votes; 64 simultaneous hung capped at peak {hang_peak}<=32')
+
+    # --- FIX-AFTER #5: FIRST_CONTACT=1 tokenless listed vote classifies YES and writes via Rust ---
+    assert reload(container, POLIS_API_POST_VOTES_FIRST_CONTACT='1') == 0
+    backend = PORT_FC_ON
+    try:
+        seen.clear()
+        fault = 'real-write'
+        st, rbody = call(PROXY, b'{"conversation_id":"2testA","tid":6,"vote":0}', [('Content-Type', 'application/json')])
+        trace = ''.join(x[0] for x in seen)
+        assert st == 200 and trace == 'CW' and b'"followOn"' in rbody, (st, trace, rbody[:80])
+    finally:
+        backend = RUST
+        assert reload(container, POLIS_API_POST_VOTES_FIRST_CONTACT='0') == 0
+    print('ok fix-after 5: FIRST_CONTACT=1 tokenless listed vote classified YES and written by Rust')
+
+    # --- FIX-AFTER #6: Valid UTF-8 non-ASCII header classifies YES; raw Latin-1 falls back untouched to Node ---
+    seen.clear()
+    fault = 'real-write'
+    raw_utf8 = (
+        f"POST {PATH} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n"
+        f"Content-Type: application/json\r\nAuthorization: {member}\r\n"
+        f"Referer: https://example.com/caf\xc3\xa9\r\n"
+        f"Content-Length: {len(listed)}\r\n\r\n"
+    ).encode('latin1') + listed
+    with socket.create_connection((HOST, PROXY), timeout=5) as s:
+        s.sendall(raw_utf8)
+        resp = b''
+        while chunk := s.recv(65536):
+            resp += chunk
+    assert b'HTTP/1.1 200 ' in resp and ''.join(x[0] for x in seen) == 'CW', (resp[:80], ''.join(x[0] for x in seen))
+
+    seen.clear()
+    raw_latin1 = (
+        f"POST {PATH} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n"
+        f"Content-Type: application/json\r\nAuthorization: {member}\r\n"
+        f"Referer: https://example.com/caf\xe9\r\n"
+        f"Content-Length: {len(listed)}\r\n\r\n"
+    ).encode('latin1') + listed
+    with socket.create_connection((HOST, PROXY), timeout=5) as s:
+        s.sendall(raw_latin1)
+        resp = b''
+        while chunk := s.recv(65536):
+            resp += chunk
+    assert b'HTTP/1.1 200 ' in resp and ''.join(x[0] for x in seen) == 'N' and seen[-1][1] == listed
+    print('ok fix-after 6: valid UTF-8 header classified CW; invalid raw non-UTF-8 header fell back untouched to Node')
+
+    # --- FIX-AFTER #1: /health classify counters + nginx stderr warning without leaking tokens/codes ---
+    c = http.client.HTTPConnection(HOST, RUST, timeout=5)
+    c.request('GET', '/health')
+    h = json.loads(c.getresponse().read())['postVotes']
+    c.close()
+    assert h['classifyYes'] > 0 and h['classifyFallback'] > 0, h
+    ngx_err = sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
+    assert 'vote classify fallback:' in ngx_err, ngx_err[-400:]
+    assert '2testA' not in ngx_err and member not in ngx_err
+    print('ok fix-after 1: /health classify counters populated and nginx stderr logs non-sensitive classify warnings')
+
+    # Clean up extra test rows
+    sql("DELETE FROM votes WHERE tid IN (5, 6); DELETE FROM votes_latest_unique WHERE tid IN (5, 6); DELETE FROM treevite_login_codes WHERE zid IN (1, 3); DELETE FROM participants WHERE uid IN (91, 92); DELETE FROM users WHERE uid IN (91, 92);")
+
+
 def test():
     global backend
-    assert sp.check_output(['docker', 'port', PG, '5432/tcp'], text=True).strip() == f'{HOST}:42517'
+    assert sp.check_output(['docker', 'port', PG, '5432/tcp'], text=True).strip() == f'127.0.0.1:{PG_PORT}'
     assert sql('select zinvite from zinvites order by zid').splitlines() == ['2testA', '2testB', '2other']
-    member, other, second, wire, stored = setup()
+    member, other, second, private_pem, api_env, wire, stored = setup()
     listed = b'{"conversation_id":"2testA","tid":3,"vote":0}'
     unlisted = listed.replace(b'2testA', b'2other')
     serve(NODE)
@@ -542,13 +790,15 @@ def test():
     container, stop = nginx()
     try:
         time.sleep(.3)
-        for mode, expected in [('down', 200), ('marked', 502), ('close-write', 502),
+        for mode, expected in [('down', 200), ('marked', 200), ('close-write', 502),
                                ('502', 502), ('500', 500), ('202', 202), ('big', 200)]:
             if mode == 'marked':
                 serve(SERVICE)
             for data, auth in [(unlisted, other), (listed, None), (listed, member)]:
                 if mode in ('big', 'down'):
                     request(mode, data.ljust(10000) if mode == 'big' else data, auth, 200, 'N')
+                elif auth == member and mode == 'marked':
+                    request(mode, data, auth, 200, 'CWN')
                 elif auth == member:
                     positive(mode, data, auth, expected)
                 else:
@@ -574,14 +824,14 @@ def test():
         seen.clear()
         h2 = sp.check_output(['curl', '--http2', '-ksS', '--max-time', '4', '-w', '%{http_version}',
                               '-H', 'Content-Type: application/json', '--data-binary', '@-',
-                              f'https://{HOST}:42508{PATH}'], input=unlisted)
+                              f'https://{HOST}:{HTTPS_PORT}{PATH}'], input=unlisted)
         assert h2 == b'node2' and seen[-1][0:2] == ('N', unlisted)
         assert reload(container, RUST_API_ROUTES='postVotes,votesShadow') != 0
         request('200', unlisted, other, 200, 'CN')
         for codes, identity, first, port in [
                 ('2testA,2other', True, False, RUST), ('', True, False, RUST),
-                ('A'*100, True, False, 42512), (CODES, False, False, 42510),
-                (CODES, True, True, 42511)]:
+                ('A'*100, True, False, PORT_LONG_CODE), (CODES, False, False, PORT_ID_OFF),
+                (CODES, True, True, PORT_FC_ON)]:
             assert reload(container, POLIS_API_POST_VOTES_CONVERSATIONS=codes,
                           POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=int(identity),
                           POLIS_API_POST_VOTES_FIRST_CONTACT=int(first)) == 0
@@ -613,6 +863,7 @@ def test():
         positive('stall', listed, member, 504)
         print('three routes stall')
         controls(member, wire, stored)
+        verify_fix_round(container, member, other, private_pem, api_env, wire, stored)
     finally:
         stop()
     startup(member, listed)

@@ -3833,14 +3833,21 @@ fn unlisted_exit_revocation_counts_final_handbacks() {
                 out
             }
         });
+        let live_snapshot = std::env::var_os("POLIS_TEST_UNLISTED_PROXY_DIR")
+            .map(|_| polis_auth::revocation::Snapshot::load(&mut stage.db.connect()).unwrap());
         let unlisted = UNLISTED_HANDED_BACK.load(Ordering::Relaxed);
         let back = HANDED_BACK.load(Ordering::Relaxed);
         rt.block_on(async {
-            if let Some(dir) = std::env::var_os("POLIS_TEST_UNLISTED_PROXY_DIR") {
-                proxy_vote(std::path::Path::new(&dir), app.clone(), &request).await;
+            if let (Some(dir), Some(live)) = (
+                std::env::var_os("POLIS_TEST_UNLISTED_PROXY_DIR"),
+                live_snapshot,
+            ) {
+                refresh.snapshot.replace(live);
+                proxy_vote(std::path::Path::new(&dir), app.clone(), &request, status).await;
+                refresh.snapshot.replace(Default::default());
             }
-            // Also exercise the ordinary route directly. A classification
-            // decline never runs its exit hook or advances either counter.
+            // Also exercise the ordinary route directly to cover AFTER_SERVE
+            // mid-request snapshot publication and handback counter deltas.
             handler(request).await;
         });
         assert!(
@@ -3866,9 +3873,61 @@ fn unlisted_exit_revocation_counts_final_handbacks() {
     assert_eq!(UNLISTED_HANDED_BACK.load(Ordering::Relaxed), unlisted);
 }
 
-/// An unlisted vote goes to Node before dispatch. Verify that the proxy
-/// asked the real classifier about the original vote and that Node got it.
-async fn proxy_vote(dir: &std::path::Path, app: Arc<App>, request: &Request) {
+#[test]
+fn classify_refuses_revoked_sessions_for_listed_and_unlisted_conversations() {
+    use sha2::{Digest, Sha256};
+
+    let rt = runtime();
+    let (stage, app, _refresh) = revocations_installed("classify_revocation", &rt);
+    // Test revoked participant (uid=4, pid=2, zid=1) under both an unlisted
+    // request body and a listed request body ("2other" is the configured code).
+    let cfg = format!("{:x}", Sha256::digest(b"1\n1\n0\n2other\n"));
+    let token = member_token(&stage, 4, 2);
+    for code in ["2plain", "2other"] {
+        let body = format!(
+            r#"{{"conversation_id":"{code}","tid":0,"vote":{}}}"#,
+            crate::votes::WIRE_AGREE
+        );
+        let head = format!(
+            "{}{}POST /api/v3/votes HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+            "0".repeat(32),
+            cfg,
+            body.len()
+        );
+        let mut raw = head.into_bytes();
+        raw.extend_from_slice(body.as_bytes());
+        let expected_hdr = format!("refuse-v1 {:x}", Sha256::digest(&raw));
+        let len = raw.len().to_string();
+        let req = Request {
+            method: "POST".into(),
+            target: crate::post_votes::classify::CHECK.into(),
+            headers: crate::http::Headers::from_raw([
+                ("host", "localhost"),
+                ("content-length", len.as_str()),
+            ]),
+            body: raw,
+        };
+        let out = rt.block_on(crate::dispatch(app.clone(), None, req));
+        assert_eq!(out.status, 401, "{code}");
+        assert!(
+            out.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case(crate::post_votes::classify::CLASSIFY_HEADER)
+                    && v == &expected_hdr
+            }),
+            "{code}: {:?}",
+            out.headers
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_text(&out)).unwrap()["error"],
+            "polis_err_treevite_session_revoked"
+        );
+    }
+}
+
+/// An unlisted non-revoked vote goes to Node before dispatch, while a revoked
+/// session receives a terminal 401 directly through the classify path and never
+/// reaches Node.
+async fn proxy_vote(dir: &std::path::Path, app: Arc<App>, request: &Request, expected_status: u16) {
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let handler = Arc::new(move |outer: Request| {
         let app = app.clone();
@@ -3916,13 +3975,21 @@ async fn proxy_vote(dir: &std::path::Path, app: Arc<App>, request: &Request) {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.bytes().await.unwrap().as_ref(), request.body);
         let (vote, status) = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(status, 204);
+        if expected_status == 401 {
+            assert_eq!(response.status(), 401);
+            assert!(response.headers().get("X-Polis-Vote-Dispatch").is_none());
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["error"], "polis_err_treevite_session_revoked");
+            assert_eq!(status, 401);
+        } else {
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.bytes().await.unwrap().as_ref(), request.body);
+            assert_eq!(status, 204);
+        }
         assert_eq!(vote.body, request.body);
         assert_eq!(
             vote.headers.get("authorization"),

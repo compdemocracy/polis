@@ -1,6 +1,6 @@
 
 js_import vote_classify from /etc/nginx/rust-api-templates/vote-classify.js;
-js_var $polis_vote_packet;
+js_var $polis_vote_envelope;
 map $request_method $polis_vote_config {
     default "${VOTE_CONFIG}";
 }
@@ -8,11 +8,16 @@ limit_conn_zone $server_name zone=vote_classify:64k;
 
 # One fixed loopback peer for ngx.fetch. Its single read timer starts at
 # connect and covers even Docker DNS, multiple addresses and a trickling
-# writer. No public listener, redirects, retries or write destination.
+# writer. The connection limit applies only to active classify calls, never
+# to upstream Node responses. No public listener, redirects, retries or write
+# destination.
 server {
     listen 127.0.0.1:5191;
+    server_name vote-classify;
     access_log off;
     location = /classify {
+        limit_conn vote_classify 32;
+        limit_conn_status 429;
         set $vote_service ${RUST_API_WRITERS_UPSTREAM};
         proxy_pass http://$vote_service/_polis/v1/votes/classify;
         proxy_next_upstream off;

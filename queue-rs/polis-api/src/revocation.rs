@@ -126,6 +126,30 @@ pub(crate) async fn configure(app: &mut App) -> Result<Option<tokio::task::JoinH
     Ok(Some(tokio::spawn(refresh.run())))
 }
 
+/// Read-only view of the participant verifiers that carry the revocation
+/// snapshot, without borrowing any writable service handle or database pool.
+pub(crate) struct Checker<'a> {
+    verifiers: [Option<&'a polis_auth::participant::Verifier>; 2],
+}
+
+impl<'a> Checker<'a> {
+    pub(crate) fn for_vote_writer(
+        app: &'a App,
+        writer: &'a polis_auth::participant::Verifier,
+    ) -> Self {
+        Self {
+            verifiers: [app.participant_verifier.as_deref(), Some(writer)],
+        }
+    }
+
+    pub(crate) fn refusal(&self, raw: &str, now: u64) -> Option<polis_auth::Refusal> {
+        self.verifiers
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.check_revocation(raw, now).err())
+    }
+}
+
 pub(crate) fn refusal(app: &App, raw: &str, now: u64) -> Option<polis_auth::Refusal> {
     app.participant_verifier
         .as_ref()

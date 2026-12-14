@@ -753,7 +753,11 @@ async fn dispatch_at_clock(
             let Some(vote) =
                 post_votes::classify::Reader::new(&app).and_then(|reader| reader.unpack(&req))
             else {
-                return route::bad_gateway();
+                // Nothing was dispatched: mark so nginx can hand the original
+                // request to Node (for example, a list change between calls).
+                let mut out = route::bad_gateway();
+                post_votes::mark_handback(&mut out);
+                return out;
             };
             // Re-run the ordinary route, including revocation and admission.
             vote

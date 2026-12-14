@@ -14,7 +14,13 @@ function reply(r) {
         stub = match ? match[1] : '';
         if (r.uri === '/_polis/v1/votes/classify') {
             if (stub === 'decline') return r.return(204);
-            return r.return(200, 'yes-v1 ' + crypto.createHash('sha256').update(bytes).digest('hex'));
+            const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+            if (stub === 'revoked') {
+                r.headersOut['Content-Type'] = 'application/json; charset=utf-8';
+                r.headersOut['X-Polis-Vote-Classify'] = 'refuse-v1 ' + digest;
+                return r.return(401, '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}');
+            }
+            return r.return(200, 'yes-v1 ' + digest);
         }
         if (stub === 'stall') {
             setTimeout(() => r.return(200, 'late'), 15000);

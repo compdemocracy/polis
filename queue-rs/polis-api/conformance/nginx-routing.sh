@@ -1333,8 +1333,9 @@ expect /api/v3/votes/me node "personal reads handoff"
 echo "ok vote read routes: off/on/deduplicated, methods/body, fallback"
 
 # A small POST with a configured list can reach the writer only after
-# classification. A decline keeps the original bytes for Node. All replies
-# after a positive decision are final, even a marked 502.
+# classification. A decline keeps the original bytes for Node. A marked
+# pre-dispatch 502 or zero-bytes-sent failure hands back to Node; post-dispatch
+# failures are final and never replayed.
 echo_node() {
   docker rm -f "$p-node" >/dev/null 2>&1 || true
   docker run -d --name "$p-node" --network "$net" --network-alias server --entrypoint sh nginx:1.21.5-alpine -c '
@@ -1447,11 +1448,15 @@ expect_vote "classification decline of a body that arrives in two parts" 200 ser
 vote_split=0
 [[ $(node_posts) == $((before + 3)) ]] || fail "classification decline: Node saw $(( $(node_posts) - before )) of 3 POSTs"
 before=$(node_posts)
-expect_vote "marked write 502" 502 polis-api-writers marked POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
-expect_vote "unmarked 502" 502 polis-api-writers '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
+expect_vote "revoked session 401" 401 "" '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}' POST "$vote_json"$'X-Stub: revoked\r\n' "$vote_body"
+[[ $(node_posts) == "$before" ]] || fail "a revoked session reached Node"
+expect_vote "marked write 502 hands back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+[[ $(node_posts) == $((before + 1)) ]] || fail "marked pre-dispatch 502 did not hand back to Node"
+before=$(node_posts)
+expect_vote "unmarked 502" 502 "" '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
 expect_vote "closed without a reply" 502 "" '*' POST "$vote_json"$'X-Stub: closed\r\n' "$vote_body"
 [[ $(node_posts) == "$before" ]] || fail "a possibly written vote was replayed to Node"
-echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, classification decline preserves the whole body, other failures are not replayed"
+echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, revoked 401 terminal, marked pre-dispatch 502 hands back, post-dispatch failures are not replayed"
 
 for routes in votesRead,postVotes postVotes,votesRead; do
   vote_proxy "$routes"
@@ -1473,8 +1478,10 @@ for routes in votesRead,postVotes postVotes,votesRead; do
   expect_upstream server GET /api/v3/votes $'X-Stub: unmarked\r\n'
   expect_upstream server GET /api/v3/votes/me $'X-Stub: unmarked\r\n'
   before=$(node_posts)
-  expect_vote "$routes: marked write 502" 502 polis-api-writers marked POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
-  expect_vote "$routes: unmarked 502" 502 polis-api-writers '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
+  expect_vote "$routes: marked write 502 hands back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+  [[ $(node_posts) == $((before + 1)) ]] || fail "$routes: marked pre-dispatch 502 did not hand back to Node"
+  before=$(node_posts)
+  expect_vote "$routes: unmarked 502" 502 "" '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
   [[ $(node_posts) == "$before" ]] || fail "$routes: a possibly written vote was replayed to Node"
 done
 echo "ok vote read and write together: one vote location, reads keep their directives and hand-back, the write keeps its own"
@@ -2088,7 +2095,7 @@ for routes in postVotes,votesReadShadow votesReadShadow,postVotes; do
   [[ $(included | grep -c '^location = /api/v3/votes {$') == 1 ]] || fail "$routes: vote path not rendered once"
   [[ $(block '= \/api\/v3\/votes') == "$(with_first "$(read_diversion_lines votesReadShadow)" <<<"$vote_writer")" ]] \
     || fail "$routes: the vote writer's location is not its own with the GET diversion first"
-  for name in '@polis_api_vote_write' '@polis_api_vote_classify'; do
+  for name in '@polis_api_vote_write' '@polis_api_vote_classify' '@polis_api_vote_handback'; do
     [[ -n $(block "$name") && $(block "$name") == "$(sed -n "/^location $name {\$/,/^}\$/p" <<<"$vote_writer_all")" ]] || fail "$routes: $name changed"
   done
   [[ $(block '= \/_polis_shadow\/votesReadShadow') == "$(alone votesReadShadow mirror)" ]] || fail "$routes: the read copy location changed"

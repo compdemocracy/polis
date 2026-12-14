@@ -32,8 +32,9 @@ location = /api/v3/votes {
     proxy_request_buffering off;
 }
 
-# Never depend on the classification service for overload handling. The
-# connection limit includes the selected upstream until the request ends.
+# Classification runs in-memory on the writers' service via the loopback relay,
+# which bounds active classify concurrency without holding slots across Node
+# responses.
 location @polis_api_vote_classify {
     recursive_error_pages on;
     error_page 418 429 500 503 = @polis_node_api;
@@ -44,18 +45,21 @@ location @polis_api_vote_classify {
         return 418;
     }
     client_body_buffer_size 16k;
-    limit_conn vote_classify 32;
-    limit_conn_status 429;
     js_fetch_timeout 10ms;
     js_content vote_classify.choose;
 }
 
-# Only a complete positive classification reaches this location. There is
-# no retry, even on a marked refusal. Keep the writer's 9 s response window.
+# Only a complete positive classification reaches this location. A pre-dispatch
+# refusal (marked X-Polis-Vote-Dispatch: not-started, or zero bytes sent to the
+# writer) hands the untouched original request to Node. Any failure after bytes
+# reached the writer is final and never replayed. Keep the writer's 9 s window.
 location @polis_api_vote_write {
+    recursive_error_pages on;
     proxy_pass http://$polis_api_vote_target/_polis/v1/votes/write;
     proxy_pass_request_headers off;
-    proxy_set_body $polis_vote_packet;
+    proxy_set_body $polis_vote_envelope;
+    proxy_intercept_errors on;
+    error_page 502 504 = @polis_api_vote_handback;
     proxy_next_upstream off;
     proxy_ignore_headers X-Accel-Redirect;
     proxy_set_header Connection close;
@@ -64,4 +68,28 @@ location @polis_api_vote_write {
     proxy_read_timeout 9s;
     proxy_buffering off;
     proxy_request_buffering on;
+}
+
+# Node takes a vote back only when polis-api explicitly marked the refusal
+# X-Polis-Vote-Dispatch: not-started (before write dispatch began) or no byte
+# of the request reached polis-api (connection refused, connect timeout, DNS
+# failure). Any other failure after bytes were sent can follow a committed
+# vote, so nginx returns 502 or 504 directly without calling Node.
+location @polis_api_vote_handback {
+    recursive_error_pages on;
+    error_page 418 = @polis_node_api;
+    set $polis_api_vote_dispatch unknown;
+    if ($upstream_http_x_polis_vote_dispatch = "not-started") {
+        set $polis_api_vote_dispatch not-started;
+    }
+    if ($upstream_bytes_sent ~ "^[0, ]*$") {
+        set $polis_api_vote_dispatch not-started;
+    }
+    if ($polis_api_vote_dispatch = not-started) {
+        return 418;
+    }
+    if ($upstream_status ~ "504$") {
+        return 504;
+    }
+    return 502;
 }

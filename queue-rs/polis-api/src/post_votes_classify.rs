@@ -1,24 +1,54 @@
 //! Two private paths. Older services recognize neither. Both read the same
-//! envelope (request nonce, configuration digest, HTTP message). A positive
-//! reply identifies those bytes, never an authorization to skip admission.
-use super::{Admission, Conversations, eligible_request, prepare_read_only};
+//! envelope (request nonce, configuration digest, HTTP message). Classification
+//! is purely in-memory with zero database access: it checks revocation first
+//! (returning an explicit signed 401 refusal for withdrawn sessions on both
+//! listed and unlisted conversations), then request shape, configured allowlist,
+//! field codec, and participant token eligibility. A positive reply identifies
+//! those bytes, never an authorization to skip admission on the write path.
+use super::{Caller, Conversations, classify_caller, request_identity, request_reasoned};
 use crate::{
     http::{self, Body, Outgoing, Request},
-    params, route, shutdown,
+    js::{self, Js},
+    params, revocation, route, shutdown,
 };
+use polis_auth::participant;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const CHECK: &str = "/_polis/v1/votes/classify";
 pub(crate) const WRITE: &str = "/_polis/v1/votes/write";
 
-// No dispatcher, writer, signing key, notification pool or writable
-// connection. Admission reads only from the existing read-only pools.
+/// Header binding a terminal 401 revocation refusal to the exact envelope bytes.
+pub(crate) const CLASSIFY_HEADER: &str = "X-Polis-Vote-Classify";
+
+static CLASSIFY_YES: AtomicU64 = AtomicU64::new(0);
+static CLASSIFY_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static CLASSIFY_REFUSED_401: AtomicU64 = AtomicU64::new(0);
+static CLASSIFY_SHED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn write_health(body: &mut js::Obj) {
+    for (key, counter) in [
+        ("classifyYes", &CLASSIFY_YES),
+        ("classifyFallback", &CLASSIFY_FALLBACK),
+        ("classifyRefused401", &CLASSIFY_REFUSED_401),
+        ("classifyShed", &CLASSIFY_SHED),
+    ] {
+        body.set(key, Js::Num(counter.load(Ordering::Relaxed) as f64));
+    }
+}
+
+// No dispatcher, writer, signing key, notification pool or database pool of any
+// kind: classification cannot touch PostgreSQL or hold a connection permit.
 pub(crate) struct Reader<'a> {
-    admission: Admission<'a>,
+    verifier: &'a participant::Verifier,
+    admins: &'a [i32],
+    identity: bool,
+    first_contact: bool,
+    conversations: &'a Conversations,
+    revocations: revocation::Checker<'a>,
+    cors: &'a crate::cors::Cors,
     production: bool,
     local: bool,
-    math_env: &'a str,
     config: String,
 }
 
@@ -39,10 +69,15 @@ impl<'a> Reader<'a> {
             hash.update(b"\n");
         }
         Some(Self {
-            admission: writer.admission(),
+            verifier: &writer.verifier,
+            admins: &writer.admins,
+            identity: writer.identity_no_write,
+            first_contact: writer.first_contact.is_some(),
+            conversations: &writer.conversations,
+            revocations: revocation::Checker::for_vote_writer(app, &writer.verifier),
+            cors: &app.cors,
             production: app.production,
             local: app.dev_mode || app.use_network_host,
-            math_env: &app.math_env,
             config: format!("{:x}", hash.finalize()),
         })
     }
@@ -63,18 +98,33 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) async fn answer(self, outer: Request) -> Outgoing {
-        // Shed before queuing. The proxy owns the total timeout. Dropping
-        // admission cannot turn a late read into a write.
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        // Pure in-memory work; shed only above a generous concurrent bound.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
         let Ok(_slot) = SLOTS.try_acquire() else {
+            CLASSIFY_SHED.fetch_add(1, Ordering::Relaxed);
             return no();
         };
         let Some(req) = self.unpack(&outer) else {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
             return no();
         };
-        if outer.target != CHECK
-            || shutdown::is_stopping()
-            || !eligible_request(&req, self.admission.identity, self.production, self.local)
+        if outer.target != CHECK {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            return no();
+        }
+        // Terminal before shape, allowlist and shutdown hand-back branches: a
+        // withdrawn session must receive 401 for both listed and unlisted
+        // conversations and must never fall back to Node.
+        let now = (crate::clock::now_ms() / 1000.0) as u64;
+        if let Some(auth) = req.headers.get("authorization")
+            && self.revocations.refusal(auth, now).is_some()
+        {
+            CLASSIFY_REFUSED_401.fetch_add(1, Ordering::Relaxed);
+            return self.revoked_refusal(&outer.body, &req);
+        }
+        if shutdown::is_stopping()
+            || !self.production
+            || !(self.local || req.headers.get("x-forwarded-proto") == Some("https"))
             || !params::body_is_modelled(
                 req.headers.get("content-type"),
                 req.headers.get("content-encoding"),
@@ -84,31 +134,50 @@ impl<'a> Reader<'a> {
                 params::Body::Invalid
             )
         {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
             return no();
         }
-        let Some(auth) = req.headers.get("authorization") else {
+        let Ok((cid, raw, named)) = (if self.identity {
+            request_identity(&req)
+        } else {
+            request_reasoned(&req).map(|(cid, raw)| (cid, raw, None))
+        }) else {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
             return no();
         };
-        if self
-            .admission
-            .verifier
-            .check_revocation(auth, (crate::clock::now_ms() / 1000.0) as u64)
-            .is_err()
-        {
+        if !self.conversations.answers(&cid) {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
             return no();
         }
-        let prepared = prepare_read_only(
-            self.math_env,
-            self.admission,
-            &req,
-            route::default_head(false),
-            |_| no(),
-        );
-        if !matches!(tokio::time::timeout(Duration::from_millis(8), prepared).await, Ok(Ok(p)) if p.first_contact.is_none())
-            || shutdown::is_stopping()
-        {
+        let Ok(fields) = raw.parse_fields() else {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            return no();
+        };
+        if !(i32::MIN as f64..=i32::MAX as f64).contains(&fields.tid) {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
             return no();
         }
+        let Ok(classified) = classify_caller(
+            self.verifier,
+            self.admins,
+            self.identity,
+            self.first_contact,
+            req.headers.get("authorization"),
+            &cid,
+            named,
+            now,
+        ) else {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            return no();
+        };
+        // A tokenless vote without first-contact enabled (or naming an xid) can
+        // only produce Node's own refusal or hand back, so send it straight to
+        // Node without a second hop.
+        if matches!(classified.caller, Caller::Tokenless(_)) || shutdown::is_stopping() {
+            CLASSIFY_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            return no();
+        }
+        CLASSIFY_YES.fetch_add(1, Ordering::Relaxed);
         let bytes = format!("yes-v1 {:x}", Sha256::digest(&outer.body)).into_bytes();
         Outgoing {
             status: 200,
@@ -116,6 +185,19 @@ impl<'a> Reader<'a> {
             body: Body::Fixed(bytes),
             close: true,
         }
+    }
+
+    fn revoked_refusal(&self, outer_body: &[u8], req: &Request) -> Outgoing {
+        let mut out = crate::treevite_codes::session_revoked(
+            req,
+            route::default_head(self.cors.applies(&req.headers)),
+        );
+        out.headers.push((
+            CLASSIFY_HEADER.into(),
+            format!("refuse-v1 {:x}", Sha256::digest(outer_body)),
+        ));
+        out.close = true;
+        out
     }
 }
 

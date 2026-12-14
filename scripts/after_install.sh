@@ -988,17 +988,28 @@ vote_writer_check() {
 candidate_routes_match() {
   printf '%s' "$FINAL_WEB_MODEL" | jq -j '
     .services["nginx-proxy"].environment |
-    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_WRITERS_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // "")][] |
+    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_WRITERS_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // ""),
+     (.POLIS_API_POST_VOTES_CONVERSATIONS // ""), (.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE // ""), (.POLIS_API_POST_VOTES_FIRST_CONTACT // ""), (.POLIS_API_POST_VOTES_WAIT // "")][] |
     if index("\u0000") then error("invalid environment") else ., "\u0000" end' | (
-      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
+      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT \
+        POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT POLIS_API_POST_VOTES_WAIT; do
         IFS= read -r -d "" "$var" || exit 1
         export "$var"
       done
       bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --locations |
         awk -v expected_vote="$VOTE_WRITER_COMPOSED" -v expected_comment="$COMMENT_WRITER_COMPOSED" '
           $0 == "location @polis_api_vote_write {" { found_vote=1 }
+          $0 == "location @polis_api_vote_handback {" { found_handback=1 }
           $0 == "location @polis_api_comment_write {" { found_comment=1 }
-          END { exit (((found_vote ? "on" : "off") != expected_vote) || ((found_comment ? "on" : "off") != expected_comment)) }'
+          END {
+            vote_ok = (expected_vote == "on") ? (found_vote && found_handback) : (!found_vote && !found_handback)
+            comment_ok = ((found_comment ? "on" : "off") == expected_comment)
+            exit (!vote_ok || !comment_ok)
+          }' || exit 1
+      if [ "$VOTE_WRITER_COMPOSED" = on ] && [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ]; then
+        bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --upstreams |
+          grep -Eq 'default "[0-9a-f]{64}";' || exit 1
+      fi
     )
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then

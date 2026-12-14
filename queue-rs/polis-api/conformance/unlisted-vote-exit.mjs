@@ -100,7 +100,7 @@ http {
   });
   assert.equal((await once(child, "exit"))[0], 0);
   assert.equal(checks, 2);
-  assert.deepEqual(calls, [["POST", "/api/v3/votes"], ["POST", "/api/v3/votes"]]);
+  assert.deepEqual(calls, [["POST", "/api/v3/votes"]]);
 } finally {
   if (container) execFileSync("docker", ["rm", "-f", container], { stdio: "ignore" });
   if (port) bridge.close();

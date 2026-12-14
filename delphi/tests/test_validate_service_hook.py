@@ -22,7 +22,7 @@ def _validate_service_path():
 
 VALIDATE_SERVICE_PATH = _validate_service_path()
 
-def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', writers_http=0, writers_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0", writer_settings='{"writer":"settings"}', writer_settings_status=0, writer_model='{}', running_env='[]', real_writer_jq=False):
+def probe(tmp_path, role='server', state='running false none', http=0, missing=False, drain=0, start='0', routes='', rust_http=0, rust_state='running false none', writers_http=0, writers_state='running false none', config_status=0, shadow_http=0, shadow_state='running false none', reads_http=0, reads_state='running false none', hook=None, absent='', derived_leftover=False, derived_inventory_status=0, derived_inventory_failures=0, derived_ids="owned", running_scope="0", requested_scope="0", writer_settings='{"writer":"settings"}', writer_settings_status=0, writer_model='{}', running_env='[]', proxy_env=None, real_writer_jq=False):
     bin_dir=tmp_path/'bin';bin_dir.mkdir()
     (tmp_path/'service_type.txt').write_text(role)
     (tmp_path/'VERSION').write_text('2.0.0\n')
@@ -67,12 +67,12 @@ cat >/dev/null
 case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";;
   *POLIS_API_POST_VOTES_CONVERSATIONS*) echo writer >> "$CALLS.jq"; [ "$WRITER_SETTINGS_STATUS" = 0 ] || exit "$WRITER_SETTINGS_STATUS"; echo "$WRITER_SETTINGS";;
   *) echo "$ROUTES";; esac''',
-        'docker':'''case "$*" in *"json .Config.Env"*) echo "$RUNNING_ENV";; *POLIS_JOBS_DERIVED_REPORT_ONLY*) echo "$RUNNING_SCOPE";; *' rust') echo "$RUST_STATE";; *' writers') echo "$WRITERS_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
+        'docker':'''case "$*" in *"json .Config.Env"*" owned") echo "$PROXY_ENV";; *"json .Config.Env"*) echo "$RUNNING_ENV";; *POLIS_JOBS_DERIVED_REPORT_ONLY*) echo "$RUNNING_SCOPE";; *' rust') echo "$RUST_STATE";; *' writers') echo "$WRITERS_STATE";; *' shadow') echo "$SHADOW_STATE";; *' reads') echo "$READS_STATE";; *Health*) echo "$STATE";; *) echo 'running false';; esac''',
         'systemctl':'''n=0; [ ! -f "$COUNT" ] || n=$(cat "$COUNT"); n=$((n+1)); echo "$n" > "$COUNT"; [ "$n" -gt "$DRAIN" ]''',
     }
     for name,body in fakes.items():
         f=bin_dir/name;f.write_text('#!/bin/bash\n'+body+'\n');f.chmod(0o755)
-    env=dict(os.environ,WRITER_MODEL=writer_model,RUNNING_ENV=running_env,REAL_WRITER_JQ=str(int(real_writer_jq)),WRITER_SETTINGS=writer_settings,WRITER_SETTINGS_STATUS=str(writer_settings_status),REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,WRITERS_HTTP=str(writers_http),WRITERS_STATE=writers_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
+    env=dict(os.environ,WRITER_MODEL=writer_model,RUNNING_ENV=running_env,PROXY_ENV=running_env if proxy_env is None else proxy_env,REAL_WRITER_JQ=str(int(real_writer_jq)),WRITER_SETTINGS=writer_settings,WRITER_SETTINGS_STATUS=str(writer_settings_status),REQUESTED_SCOPE=requested_scope,RUNNING_SCOPE=running_scope,DERIVED_IDS=derived_ids,PATH=str(bin_dir)+':/usr/bin:/bin',STATE=state,HTTP_STATUS=str(http),START=start,ROUTES=routes,RUST_HTTP=str(rust_http),RUST_STATE=rust_state,WRITERS_HTTP=str(writers_http),WRITERS_STATE=writers_state,CONFIG_STATUS=str(config_status),SHADOW_HTTP=str(shadow_http),SHADOW_STATE=shadow_state,READS_HTTP=str(reads_http),READS_STATE=reads_state,MISSING=str(int(missing)),ABSENT=absent,DERIVED_LEFTOVER=str(int(derived_leftover)),DERIVED_INVENTORY_STATUS=str(derived_inventory_status),DERIVED_INVENTORY_FAILURES=str(derived_inventory_failures),DRAIN=str(drain),COUNT=str(tmp_path/'count'),CALLS=str(tmp_path/'calls'))
     return subprocess.run(['bash',str(script)],env=env,text=True,capture_output=True,timeout=30)
 
 def test_healthy_server_requires_three_http_successes(tmp_path):
@@ -437,6 +437,31 @@ def test_the_running_list_must_be_the_requested_set(tmp_path, asked, running, sa
         assert code not in p.stdout + p.stderr
         assert code not in "".join(rust_arguments(tmp_path))
         assert code not in "".join(writers_arguments(tmp_path))
+
+
+@pytest.mark.parametrize("asked_env,proxy_env_extra,same", [
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1"}, ["POLIS_API_POST_VOTES_CONVERSATIONS=2demo1"], True),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1"}, ["POLIS_API_POST_VOTES_CONVERSATIONS=7sample"], False),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1"}, [], False),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1", "POLIS_API_POST_VOTES_WAIT": "1"},
+     ["POLIS_API_POST_VOTES_CONVERSATIONS=2demo1", "POLIS_API_POST_VOTES_WAIT=1"], True),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1", "POLIS_API_POST_VOTES_WAIT": "1"},
+     ["POLIS_API_POST_VOTES_CONVERSATIONS=2demo1"], False),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1"},
+     ["POLIS_API_POST_VOTES_CONVERSATIONS=2demo1", "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=0"], False),
+    ({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1", "POLIS_API_POST_VOTES_FIRST_CONTACT": "1"},
+     ["POLIS_API_POST_VOTES_CONVERSATIONS=2demo1"], False),
+])
+def test_proxy_vote_settings_must_match_writers_service(tmp_path, asked_env, proxy_env_extra, same):
+    writer_running = json.dumps(["PATH=/usr/bin", *[f"{k}={v}" for k, v in asked_env.items()]])
+    proxy_running = json.dumps(["PATH=/usr/bin", *proxy_env_extra])
+    p = probe(tmp_path, routes='postVotes', writer_model=_model(asked_env),
+              running_env=writer_running, proxy_env=proxy_running)
+    assert (p.returncode == 0) == same, p.stderr
+    if not same:
+        assert "POLIS_API_POST_VOTES_* on nginx-proxy do not match polis-api-writers" in p.stderr
+    for code in ("2demo1", "7sample"):
+        assert code not in p.stdout + p.stderr
 
 
 def test_the_list_is_compared_only_with_the_vote_writer_selected(tmp_path):
