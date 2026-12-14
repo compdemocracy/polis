@@ -15,6 +15,7 @@ for selection in ${TLS_IMAGE_SELECTION:-server python nginx postgres api migrate
       ;;
     python)
       docker build --pull --target final --build-context queue-rs=queue-rs \
+        --build-arg POLIS_VERSION="$(cat VERSION)" \
         --build-arg USE_CPU_TORCH=true -t "$tag-python" delphi
       python3 ci/tls/check_image.py "$tag-python" --python --rds --jobs
       ;;

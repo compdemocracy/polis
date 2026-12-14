@@ -135,6 +135,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -240,6 +243,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -449,6 +455,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -578,6 +587,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -654,6 +666,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -779,6 +794,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -846,6 +864,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -924,6 +945,9 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
+      args:
+        POLIS_VERSION: ${POLIS_VERSION:-}
       target: final
     labels:
       polis_tag: ${TAG:-dev}
@@ -943,8 +967,8 @@ services:
       - POLIS_JOBS_DATABASE_PACE=${POLIS_JOBS_DATABASE_PACE:-}
       # The label whose updates it follows: the one math-python writes.
       - POLIS_JOBS_ROUTING_MATH_ENV=${MATH_PYTHON_ENV:-python}
-      # The math worker's two.
-      - QUEUE_ENV=${POLIS_MATH_QUEUE_ENV:-math-1}
+      # Dedicated routing queue environment (never shared with math-worker).
+      - QUEUE_ENV=${POLIS_ROUTING_QUEUE_ENV:-routing-1}
       - QUEUE_DATABASE_URL=${POLIS_MATH_QUEUE_DATABASE_URL:-}
       - POLIS_JOBS_TRANSPORT=${POLIS_JOBS_TRANSPORT:-tls}
       - POLIS_JOBS_CA_FILE=${POLIS_JOBS_CA_FILE:-}

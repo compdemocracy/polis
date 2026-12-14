@@ -5,12 +5,20 @@
 # Built on Debian 12 so the binary also runs on an older cached
 # python:3.12-slim (Debian 12); glibc is forward compatible to Debian 13.
 # The toolchain matches queue-rs/rust-toolchain.toml (1.98.1).
+# Empty default stage so standalone `docker build --build-context queue-rs=queue-rs`
+# without `--build-arg POLIS_VERSION=...` fails closed in polis-math-routing/build.rs,
+# while Compose passes `version-context: .` so `./VERSION` flows automatically.
+FROM scratch AS version-context
+
 FROM docker.io/library/rust:1.98.1-slim-bookworm AS polis-jobs
 RUN apt-get update \
  && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates=20250419~deb12u2 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY --from=queue-rs . .
+ARG POLIS_VERSION
+ENV POLIS_VERSION=${POLIS_VERSION}
+ENV POLIS_VERSION_FILE=/repo-version/VERSION
 # polis-topic-map, the topic map's generator, is built beside them: a run
 # whose daemon sets DELPHI_TOPIC_MAP_DOCUMENT=1 calls it to store its map
 # (polismath/delphi_storage/topic_map.py); `polis-topic-map from-run` makes
@@ -21,6 +29,7 @@ COPY --from=queue-rs . .
 # in one command cargo gives a shared dependency every package's features, and
 # polis-math-routing's would change how the other four are compiled.
 RUN --mount=type=cache,target=/src/target,id=delphi-polis-jobs-target \
+    --mount=type=bind,from=version-context,source=.,target=/repo-version,readonly \
     cargo build --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
       --bin polis-jobs --bin polis-delphi-shadow --bin polis-topic-map --bin polis-topic-names \
  && cp target/release/polis-jobs /polis-jobs \

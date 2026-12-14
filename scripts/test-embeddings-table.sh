@@ -45,7 +45,7 @@ trap cleanup EXIT
 
 # Only dependency layers may be reused. Candidate source + daemon are rebuilt.
 if [[ -z "${EMB_PROOF_BASE:-}" ]]; then
- docker build --build-context queue-rs=queue-rs -t "$base" delphi > "$proof/dependencies-build.log" 2>&1
+ docker build --build-context queue-rs=queue-rs --build-arg POLIS_VERSION="$(cat VERSION)" -t "$base" delphi > "$proof/dependencies-build.log" 2>&1
 fi
 mkdir -p "$proof/binary" "$proof/target-linux"
 (cd queue-rs && cargo fmt --check && cargo test --locked --lib && cargo build --locked -p polis-migrate) > "$proof/rust-unit.log" 2>&1

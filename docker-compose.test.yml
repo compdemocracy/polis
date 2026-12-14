@@ -107,9 +107,11 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
       target: test
       args:
         USE_CPU_TORCH: "true"
+        POLIS_VERSION: ${POLIS_VERSION:-}
     command: ["python", "scripts/math_poller.py"]
     labels:
       polis_tag: test
@@ -257,9 +259,11 @@ services:
       context: ./delphi
       additional_contexts:
         queue-rs: ./queue-rs  # the polis-jobs stage (delphi/Dockerfile)
+        version-context: .
       target: test
       args:
         USE_CPU_TORCH: "true"
+        POLIS_VERSION: ${POLIS_VERSION:-}
     labels:
       polis_tag: test
     environment:

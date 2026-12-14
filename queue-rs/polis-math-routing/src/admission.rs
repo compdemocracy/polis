@@ -49,6 +49,9 @@ use uuid::Uuid;
 
 /// The schema of the admission manifest of a routing weights job.
 pub const ADMISSION_SCHEMA: &str = "polis-math.routing-admission/1";
+/// Version 2 admission manifest carrying nullable `modified` alongside `t`.
+pub const ADMISSION_SCHEMA_V1: &str = "polis-math.routing-admission/1";
+pub const ADMISSION_SCHEMA_V2: &str = "polis-math.routing-admission/2";
 
 /// The queue priority of a routing weights job.
 pub const PRIORITY: i16 = 1;
@@ -188,11 +191,20 @@ pub fn pass_paced(
     settings: &RoutingSettings,
     pace: &mut Pace,
 ) -> Result<PassReport> {
-    pass_with_repairs(db, pool, settings, pace, &mut Repairs::default())
+    let mode = store::detect_routing_schema_mode(db)?;
+    pass_with_mode(
+        db,
+        pool,
+        settings,
+        pace,
+        &mut Repairs::default(),
+        mode,
+        &crate::HeadRuntime::default(),
+    )
 }
 
 #[derive(Default)]
-pub(crate) struct Repairs {
+pub struct Repairs {
     pub pending: VecDeque<Due>,
     /// The retained terminal roots from a complete survey. A continuation
     /// pass does not observe the other keys.
@@ -937,5 +949,1210 @@ fn refuse(
                 None => moved(),
             })
         }
+    }
+}
+
+/// Explicit-mode admission pass: dispatches `Legacy` (`000060`) to
+/// `pass_with_repairs` unchanged and `ComputedHeads` (`000061`) to the
+/// `math_routing_heads` protocol (`routing_admit` + `routing_settle` +
+/// `pd_job_view`). All failure, backoff, refusal, rearm, and build-handover
+/// decisions run purely in Rust.
+pub fn pass_with_mode(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    pace: &mut Pace,
+    repairs: &mut Repairs,
+    mode: store::RoutingSchemaMode,
+    runtime: &crate::HeadRuntime,
+) -> Result<PassReport> {
+    match mode {
+        store::RoutingSchemaMode::Legacy => pass_with_repairs(db, pool, settings, pace, repairs),
+        store::RoutingSchemaMode::ComputedHeads => {
+            pass_heads(db, pool, settings, pace, repairs, runtime)
+        }
+    }
+}
+
+fn manifest_v2(
+    settings: &RoutingSettings,
+    view: &ChainView,
+    rule: &RuleConfig,
+    previous: Value,
+    capture: Value,
+    refused: Value,
+    skipped_updates: i64,
+) -> Vec<u8> {
+    canonical_json(&json!({
+        "schema": ADMISSION_SCHEMA_V2,
+        "kind": crate::KIND.name(),
+        "zid": view.zid,
+        "math_env": settings.math_env,
+        "chain_key": view.chain_key.as_str(),
+        "rule": {"text": rule.to_plain(), "sha256": rule_hex(rule)},
+        "capture": capture,
+        "refused": refused,
+        "previous": previous,
+        "skipped_updates": skipped_updates,
+        "every_updates": settings.every_updates,
+        "code_digest": CODE_DIGEST,
+        "storage_agree": StorageConvention::CURRENT.agree,
+    }))
+}
+
+fn source_limits_digest(
+    max_capture_bytes: i32,
+    limits: polis_routing_plan::SourceLimits,
+) -> String {
+    let bytes = canonical_json(&json!({
+        "max_capture_bytes": max_capture_bytes,
+        "max_bytes": limits.max_bytes,
+        "max_depth": limits.max_depth,
+        "max_comments": limits.max_comments,
+        "max_groups": limits.max_groups,
+        "max_cells": limits.max_cells,
+        "max_memberships": limits.max_memberships,
+    }));
+    polis_queue_adapter::math::sha256_hex(&bytes)
+}
+
+fn pass_heads(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    pace: &mut Pace,
+    repairs: &mut Repairs,
+    runtime: &crate::HeadRuntime,
+) -> Result<PassReport> {
+    pace.begin_pass();
+    repairs.observed = None;
+    let mut report = PassReport::default();
+    let chains = settings.chains();
+    if chains.is_empty() {
+        return Ok(report);
+    }
+
+    let limits_digest = source_limits_digest(settings.max_capture_bytes, settings.source_limits);
+
+    // Continuation pass: finish deferred repairs from prior survey FIRST.
+    let mut work: Vec<due::HeadChainView> = if repairs.pending.is_empty() {
+        let survey_started = Instant::now();
+        let views = match pool
+            .session(Session::Due)
+            .and_then(|read| due::read_head_chains(read, settings, &chains))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(theirs) = of_the_database(&e) {
+                    report.database = Some(theirs);
+                    return Ok(report);
+                }
+                return Err(e);
+            }
+        };
+        let _ = pace.after(survey_started.elapsed());
+
+        // Inspect unresolved dead tails together on the executor connection
+        // (matching discover() so deferred repairs and unavailable signals are
+        // tracked identically across passes!).
+        let unresolved_jobs: Vec<Uuid> = views
+            .iter()
+            .filter_map(|hv| unresolved_tail(&hv.view).map(|(_, t)| t.job_id))
+            .collect();
+        let errors = if unresolved_jobs.is_empty() {
+            HashMap::new()
+        } else {
+            let disp_started = Instant::now();
+            let res = queue_dispositions(db, &settings.env, &unresolved_jobs);
+            let _ = pace.after(disp_started.elapsed());
+            match res {
+                Ok(e) => e,
+                Err(e) => {
+                    if let Some(theirs) = of_the_database(&e) {
+                        report.database = Some(theirs);
+                        return Ok(report);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+
+        let mut observed = BTreeSet::new();
+        let mut normal = Vec::new();
+        for hv in views {
+            if let Some(chain) = &hv.view.chain
+                && chain.missing_dead_tail
+            {
+                report.unavailable.push((
+                    hv.view.zid,
+                    hv.view.chain_key.clone(),
+                    chain.root_job_id,
+                ));
+                continue;
+            }
+            if let Some((chain, tail)) = unresolved_tail(&hv.view) {
+                match errors.get(&tail.job_id) {
+                    None => {
+                        report.unavailable.push((
+                            hv.view.zid,
+                            hv.view.chain_key.clone(),
+                            chain.root_job_id,
+                        ));
+                        continue;
+                    }
+                    Some(code) if !recoverable(code) => {
+                        observed.insert((
+                            hv.view.zid,
+                            hv.view.chain_key.clone(),
+                            chain.root_job_id,
+                        ));
+                        repairs.pending.push_back(Due {
+                            view: hv.view.clone(),
+                            end: None,
+                            start: None,
+                        });
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            normal.push(hv);
+        }
+        repairs.observed = Some(observed);
+        normal
+    } else {
+        Vec::new()
+    };
+
+    let mut work_iter = work.drain(..);
+    while !pace.pass_is_over() {
+        let next_hv = if let Some(d) = repairs.pending.pop_front() {
+            let about = about(d.view.zid, &d.view.chain_key);
+            if pace.is_aside(&about) {
+                continue;
+            }
+            let fresh = due::read_head_chains(db, settings, &[(d.view.zid, d.view.chain_key)])?
+                .into_iter()
+                .next();
+            match fresh {
+                Some(hv) => hv,
+                None => continue,
+            }
+        } else if let Some(hv) = work_iter.next() {
+            hv
+        } else {
+            break;
+        };
+
+        let about = about(next_hv.view.zid, &next_hv.view.chain_key);
+        if pace.is_aside(&about) {
+            continue;
+        }
+        let started = Instant::now();
+        let res = act_head(
+            db,
+            pool,
+            settings,
+            &next_hv,
+            runtime,
+            &limits_digest,
+            &mut report,
+        );
+        let go_on = pace.after(started.elapsed());
+        match res {
+            Ok(Some(acted)) => {
+                pace.is_well(&about);
+                let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
+                report.acted.push(acted);
+                if slow {
+                    report.database = Some(format!("SQLSTATE {TIMED_OUT}"));
+                    break;
+                }
+            }
+            Ok(None) => {
+                pace.is_well(&about);
+            }
+            Err(e) => {
+                let why = described(&e);
+                pace.set_aside(about, why.clone());
+                if let Some(theirs) = of_the_database(&e) {
+                    report.database = Some(theirs);
+                    break;
+                }
+                report
+                    .failed
+                    .push((next_hv.view.zid, next_hv.view.chain_key.clone(), why));
+            }
+        }
+        if !go_on {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn act_head(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    hv: &due::HeadChainView,
+    runtime: &crate::HeadRuntime,
+    limits_digest: &str,
+    report: &mut PassReport,
+) -> Result<Option<Acted>> {
+    let view = &hv.view;
+    let zid = view.zid;
+    let ck = &view.chain_key;
+    let acted = |ended: Option<End>, outcome: Outcome| {
+        Some(Acted {
+            zid,
+            chain_key: ck.clone(),
+            ended,
+            outcome,
+        })
+    };
+
+    // 1. Check build rank & digest fence FIRST (even if no math row yet).
+    let head_rank = hv.head.as_ref().map_or(0, |h| h.build_rank);
+    let head_digest = hv.head.as_ref().and_then(|h| h.build_digest.as_deref());
+    let fence =
+        crate::policy::check_build_fence(head_rank, head_digest, runtime.build_rank, CODE_DIGEST);
+    match fence {
+        crate::policy::BuildFenceStatus::LowerRankFenced => return Ok(None),
+        crate::policy::BuildFenceStatus::SameRankDigestConflict => {
+            return Err(anyhow!(
+                "routing_same_rank_digest_conflict: head rank {} pinned to {} but worker digest is {}",
+                head_rank,
+                head_digest.unwrap_or("none"),
+                CODE_DIGEST
+            ));
+        }
+        crate::policy::BuildFenceStatus::Unclaimed
+        | crate::policy::BuildFenceStatus::SameBuild
+        | crate::policy::BuildFenceStatus::HigherRank => {}
+    }
+
+    // 2. Reconcile any unsettled dead/cancelled tail on an active chain or a
+    //    stopped chain missing its winning terminal failure reason using
+    //    existing `pd_job_view` + `routing_settle` BEFORE deciding new work.
+    if let Some(chain) = &view.chain {
+        if chain.missing_dead_tail {
+            report
+                .unavailable
+                .push((zid, ck.clone(), chain.root_job_id));
+            return Ok(None);
+        }
+        if let Some(tail) = &chain.tail {
+            let needs_active_settle = chain.state == ChainState::Active
+                && matches!(tail.state.as_deref(), Some("dead" | "cancelled"));
+            let needs_stopped_reason = chain.state == ChainState::Stopped
+                && chain.last_failure_reason.is_none()
+                && tail.state.as_deref() == Some("dead");
+            if needs_active_settle || needs_stopped_reason {
+                let Some(head) = &hv.head else {
+                    return Ok(None);
+                };
+                let Some(obs) = store::observe_job_via_pd_view(db, &settings.env, tail.job_id)?
+                else {
+                    report
+                        .unavailable
+                        .push((zid, ck.clone(), chain.root_job_id));
+                    return Ok(None);
+                };
+                let code = match obs.error_code.as_deref() {
+                    Some(c) => c,
+                    None if obs.state == "cancelled" => "cancelled",
+                    None => {
+                        report
+                            .unavailable
+                            .push((zid, ck.clone(), chain.root_job_id));
+                        return Ok(None);
+                    }
+                };
+                let (target_state, target_state_reason, target_failure_reason) =
+                    if obs.state == "cancelled" {
+                        ("stopped", format!("job {} is cancelled", tail.job_id), None)
+                    } else {
+                        match crate::policy::classify_failure(code) {
+                            crate::policy::FailureClass::SourceSuperseded => (
+                                "superseded",
+                                crate::policy::SOURCE_SUPERSEDED.to_owned(),
+                                None,
+                            ),
+                            crate::policy::FailureClass::Lost { record_reason } => (
+                                "stopped",
+                                format!("job {} is dead: {code}", tail.job_id),
+                                record_reason.then(|| code.to_owned()),
+                            ),
+                            crate::policy::FailureClass::Permanent => (
+                                "stopped",
+                                format!("job {} is dead: {code}", tail.job_id),
+                                Some(code.to_owned()),
+                            ),
+                        }
+                    };
+                if !needs_active_settle && target_failure_reason.is_none() {
+                    // Already stopped without a permanent failure reason (e.g. lease_expired).
+                } else {
+                    let mut tx = db
+                        .build_transaction()
+                        .isolation_level(IsolationLevel::ReadCommitted)
+                        .start()?;
+                    tx.batch_execute(store::BOUNDS)?;
+                    let chain_state_str = match chain.state {
+                        ChainState::Active => "active",
+                        ChainState::Stopped => "stopped",
+                        ChainState::Superseded => "superseded",
+                    };
+                    let reply = store::call_routing_settle(
+                        &mut tx,
+                        &store::RoutingSettleParams {
+                            env: &settings.env,
+                            zid,
+                            chain_key: ck.as_str(),
+                            expected_revision: head.revision,
+                            build_rank: runtime.build_rank,
+                            build_digest: CODE_DIGEST,
+                            action: "settle_chain",
+                            root_job_id: Some(chain.root_job_id),
+                            job_id: Some(tail.job_id),
+                            expected_chain_state: Some(chain_state_str),
+                            expected_chain_failure: chain.last_failure_reason.as_deref(),
+                            expected_job_state: Some(&obs.state),
+                            expected_job_version: Some(obs.version),
+                            expected_mgmt_version: Some(obs.mgmt_version),
+                            expected_attempt_id: obs.attempt_id,
+                            expected_error_code: obs.error_code.as_deref(),
+                            expected_has_attempts: Some(obs.has_attempts),
+                            owner: None,
+                            attempt: None,
+                            lease_epoch: None,
+                            end_action: None,
+                            end_error: None,
+                            target_chain_state: Some(target_state),
+                            target_state_reason: Some(&target_state_reason),
+                            target_failure_reason: target_failure_reason.as_deref(),
+                            advance_fence: false,
+                        },
+                    )?;
+                    if reply["outcome"] == "ok" {
+                        tx.commit()?;
+                        // Re-read fresh view next pass (or immediately) so settled state drives decision.
+                        let fresh = due::read_head_chains(db, settings, &[(zid, ck.clone())])?
+                            .into_iter()
+                            .next();
+                        if let Some(fresh_hv) = fresh {
+                            return act_head(
+                                db,
+                                pool,
+                                settings,
+                                &fresh_hv,
+                                runtime,
+                                limits_digest,
+                                report,
+                            );
+                        }
+                        return Ok(None);
+                    } else {
+                        tx.rollback()?;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Higher-rank upgrade handover over in-flight work on an active chain:
+    //    - NEVER steal a running/attempted lease (wait until it finishes or expires & is reaped).
+    //    - Cancel an UNSTARTED queued/retry_wait job (0 attempts) atomically and advance fence!
+    if let Some(chain) = &view.chain
+        && chain.state == ChainState::Active
+        && let Some(tail) = &chain.tail
+        && matches!(
+            tail.state.as_deref(),
+            Some("queued" | "retry_wait" | "running" | "parked")
+        )
+    {
+        if fence == crate::policy::BuildFenceStatus::HigherRank
+            && matches!(tail.state.as_deref(), Some("queued" | "retry_wait"))
+            && let Some(head) = &hv.head
+            && let Some(obs) = store::observe_job_via_pd_view(db, &settings.env, tail.job_id)?
+            && !obs.has_attempts
+        {
+            let mut tx = db
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()?;
+            tx.batch_execute(store::BOUNDS)?;
+            let reply = store::call_routing_settle(
+                &mut tx,
+                &store::RoutingSettleParams {
+                    env: &settings.env,
+                    zid,
+                    chain_key: ck.as_str(),
+                    expected_revision: head.revision,
+                    build_rank: runtime.build_rank,
+                    build_digest: CODE_DIGEST,
+                    action: "cancel_unstarted_and_supersede",
+                    root_job_id: Some(chain.root_job_id),
+                    job_id: Some(tail.job_id),
+                    expected_chain_state: Some("active"),
+                    expected_chain_failure: chain.last_failure_reason.as_deref(),
+                    expected_job_state: Some(&obs.state),
+                    expected_job_version: Some(obs.version),
+                    expected_mgmt_version: Some(obs.mgmt_version),
+                    expected_attempt_id: obs.attempt_id,
+                    expected_error_code: obs.error_code.as_deref(),
+                    expected_has_attempts: Some(false),
+                    owner: None,
+                    attempt: None,
+                    lease_epoch: None,
+                    end_action: None,
+                    end_error: None,
+                    target_chain_state: Some("superseded"),
+                    target_state_reason: Some("replaced_by_higher_rank_build"),
+                    target_failure_reason: None,
+                    advance_fence: true,
+                },
+            )?;
+            if reply["outcome"] == "ok" {
+                tx.commit()?;
+                let fresh = due::read_head_chains(db, settings, &[(zid, ck.clone())])?
+                    .into_iter()
+                    .next();
+                if let Some(fresh_hv) = fresh {
+                    return act_head(
+                        db,
+                        pool,
+                        settings,
+                        &fresh_hv,
+                        runtime,
+                        limits_digest,
+                        report,
+                    );
+                }
+            } else {
+                tx.rollback()?;
+            }
+        }
+        // In-flight work still owns this scope; never admit a second concurrent job.
+        return Ok(None);
+    }
+
+    // 4. Permanent terminal stop stays stopped across ticks, restarts, and new builds
+    //    until an explicit operator rearm supersedes the stopped root.
+    if let Some(chain) = &view.chain
+        && chain.state == ChainState::Stopped
+        && crate::policy::is_permanent_failure_reason(chain.last_failure_reason.as_deref())
+    {
+        return Ok(None);
+    }
+
+    // 5. Check live source metadata (NULL-preserving; no row or tick < 0 -> no work).
+    let Some(tick) = view.math_tick else {
+        return Ok(None);
+    };
+    if tick < 0 {
+        return Ok(None);
+    }
+    let live_source = crate::policy::SourceTuple {
+        tick,
+        modified: view.modified,
+        vote_ts: hv.last_vote_timestamp,
+    };
+
+    // 6. Check whether explicit operator rearm or source-superseded retry applies.
+    let explicitly_rearmed = view.chain.as_ref().is_some_and(|c| {
+        c.state == ChainState::Superseded
+            && hv.chain_state_reason.as_deref() == Some(crate::policy::OPERATOR_REARM_REASON)
+    });
+    let after_source_superseded = view.chain.as_ref().is_some_and(|c| {
+        c.state == ChainState::Superseded
+            && matches!(
+                hv.chain_state_reason.as_deref(),
+                Some(crate::policy::SOURCE_SUPERSEDED | "replaced_by_higher_rank_build")
+            )
+    });
+
+    // 7. Determine whether a new job is due AND exact transition (continue vs new_root).
+    let k = i64::from(settings.every_updates.max(1));
+    let mut after_lost_again: Option<String> = None;
+    let mut is_continue_chain = false;
+    let mut end_active_state: Option<(&str, String)> = None;
+
+    let mut code_changed_flag = false;
+    let mut legacy_v2_flag = false;
+
+    if let Some(chain) = &view.chain {
+        // Check over_limit capture refusal BEFORE opening math_main.data!
+        let has_over_limit_refusal = hv.refused_source_id.as_deref().is_some_and(|raw| {
+            crate::policy::decode_refusal_source_id(raw).is_some_and(|d| d.kind == "over_limit")
+        });
+        if !explicitly_rearmed
+            && !after_source_superseded
+            && crate::policy::should_skip_over_limit_refusal(
+                &runtime.policy,
+                hv.refused_source_id.as_deref(),
+                live_source,
+                limits_digest,
+                hv.chain_age_secs,
+            )
+        {
+            return Ok(None);
+        }
+        // When an over_limit refusal is eligible for recheck (limit raised or
+        // changed generation past the recheck interval), that eligibility is
+        // an INDEPENDENT reason to capture even if refused_tick == current_tick!
+        let refusal_recheck_due = has_over_limit_refusal;
+
+        // Check same-tick changed metadata or once-only legacy /1 manifest upgrade!
+        let tail_source_matches = chain.tail.as_ref().is_some_and(|t| {
+            t.tick == live_source.tick
+                && hv.tail_manifest_schema.as_deref() == Some(ADMISSION_SCHEMA_V2)
+                && hv.tail_has_manifest_modified
+                && hv.tail_manifest_modified == live_source.modified
+                && hv.tail_manifest_vote_ts == live_source.vote_ts
+        });
+        let legacy_manifest_needs_v2 = chain.state == ChainState::Active
+            && chain.tail.as_ref().is_some_and(|t| {
+                t.state.as_deref() == Some("succeeded")
+                    && hv.tail_manifest_schema.as_deref() == Some(ADMISSION_SCHEMA_V1)
+            });
+        legacy_v2_flag = legacy_manifest_needs_v2;
+        let base = match (chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let newest_code = chain.newest_code_digest.as_deref();
+        let code_changed = newest_code.is_some_and(|c| c != CODE_DIGEST);
+
+        let tail_succeeded_at_tick = chain
+            .tail
+            .as_ref()
+            .is_some_and(|t| t.tick == tick && t.state.as_deref() == Some("succeeded"));
+        let tick_moved = match base {
+            None => true,
+            Some(b) => {
+                tick < b
+                    || tick >= b.saturating_add(k)
+                    || (tick == b
+                        && tail_succeeded_at_tick
+                        && !tail_source_matches
+                        && !legacy_manifest_needs_v2
+                        && chain.refused_order_key != Some(tick))
+            }
+        };
+
+        // Check bounded lost-job retry when tick did not move!
+        let lost_again =
+            if !tick_moved && !code_changed && !explicitly_rearmed && !after_source_superseded {
+                let dummy_due = due::Due {
+                    view: view.clone(),
+                    end: None,
+                    start: Some(due::Start::Root),
+                };
+                due::again(&dummy_due, tick, settings.every_updates, CODE_DIGEST)
+            } else {
+                None
+            };
+
+        if let Some(ref ag) = lost_again {
+            // Derive prior repeat count from `;again:b1,b2` on the dead tail,
+            // and skip BEFORE opening math_main.data while in transient backoff!
+            let prior_repeats = chain
+                .tail
+                .as_ref()
+                .and_then(|t| due::split_again(&t.source_id))
+                .map_or(0, |(_, builds)| builds.len());
+            if crate::policy::lost_job_backoff_remaining(
+                &runtime.policy,
+                prior_repeats,
+                hv.tail_age_secs,
+            )
+            .is_some()
+            {
+                return Ok(None);
+            }
+            let _ = ag;
+        }
+
+        code_changed_flag = code_changed;
+        let work_needed = explicitly_rearmed
+            || after_source_superseded
+            || refusal_recheck_due
+            || tick_moved
+            || code_changed
+            || legacy_manifest_needs_v2
+            || lost_again.is_some();
+
+        if !work_needed {
+            // Rank bump alone with same code digest & unchanged input advances
+            // the durable fence without requiring a redundant second result!
+            if (fence == crate::policy::BuildFenceStatus::HigherRank
+                || fence == crate::policy::BuildFenceStatus::Unclaimed)
+                && let Some(head) = &hv.head
+                && (head.build_rank == 0 || runtime.build_rank > head.build_rank)
+                && !code_changed
+            {
+                let mut tx = db
+                    .build_transaction()
+                    .isolation_level(IsolationLevel::ReadCommitted)
+                    .start()?;
+                tx.batch_execute(store::BOUNDS)?;
+                let reply = store::call_routing_settle(
+                    &mut tx,
+                    &store::RoutingSettleParams {
+                        env: &settings.env,
+                        zid,
+                        chain_key: ck.as_str(),
+                        expected_revision: head.revision,
+                        build_rank: runtime.build_rank,
+                        build_digest: CODE_DIGEST,
+                        action: "advance_fence",
+                        root_job_id: None,
+                        job_id: None,
+                        expected_chain_state: None,
+                        expected_chain_failure: None,
+                        expected_job_state: None,
+                        expected_job_version: None,
+                        expected_mgmt_version: None,
+                        expected_attempt_id: None,
+                        expected_error_code: None,
+                        expected_has_attempts: None,
+                        owner: None,
+                        attempt: None,
+                        lease_epoch: None,
+                        end_action: None,
+                        end_error: None,
+                        target_chain_state: None,
+                        target_state_reason: None,
+                        target_failure_reason: None,
+                        advance_fence: true,
+                    },
+                )?;
+                if reply["outcome"] == "ok" {
+                    tx.commit()?;
+                } else {
+                    tx.rollback()?;
+                }
+            }
+            return Ok(None);
+        }
+
+        after_lost_again = lost_again;
+
+        // Rust chooses exact chain transition (`continue_chain` vs `new_root`).
+        if chain.state == ChainState::Active {
+            let can_continue = chain.tail.as_ref().is_some_and(|t| {
+                t.state.as_deref() == Some("succeeded")
+                    && t.output_sha256.is_some()
+                    && tick > t.tick
+                    && chain.refused_order_key.is_none_or(|r| tick > r)
+                    && !code_changed
+                    && after_lost_again.is_none()
+            });
+            if can_continue {
+                is_continue_chain = true;
+            } else {
+                let reason = if code_changed {
+                    format!("build changed to {CODE_DIGEST}")
+                } else if base.is_some_and(|b| tick < b) {
+                    format!("math_tick reset to {tick}")
+                } else if legacy_manifest_needs_v2 {
+                    "upgrading_manifest_v2".to_owned()
+                } else {
+                    format!("restarting at math_tick {tick}")
+                };
+                end_active_state = Some(("superseded", reason));
+            }
+        }
+    }
+
+    // 8. Capture math_main.data ONCE on the read pool and release connection.
+    let rule = *settings
+        .rule_of(zid, ck)
+        .ok_or_else(|| anyhow!("routing_rule_missing {}", ck.as_str()))?;
+    let cap_session = pool.session(Session::Capture)?;
+    let captured = RoutingCapture::read(
+        cap_session,
+        zid,
+        &settings.math_env,
+        settings.max_capture_bytes,
+    );
+    let capture = match captured {
+        Ok(c) => c,
+        Err(CaptureError::Absent | CaptureError::Uncommitted { .. }) => {
+            return Ok(None);
+        }
+        Err(CaptureError::TooLarge {
+            bytes,
+            limit,
+            math_tick,
+        }) => {
+            let ref_src = crate::policy::encode_refusal_source_id(
+                crate::policy::SourceTuple {
+                    tick: math_tick,
+                    modified: view.modified,
+                    vote_ts: hv.last_vote_timestamp,
+                },
+                limits_digest,
+                "over_limit",
+            );
+            let reason = format!("routing_capture_too_large: {bytes} bytes, limit {limit}");
+            return record_head_refusal(
+                db,
+                settings,
+                hv,
+                runtime,
+                &rule,
+                math_tick,
+                &ref_src,
+                &reason,
+                end_active_state,
+            )
+            .map(|o| acted(None, o));
+        }
+        Err(CaptureError::Shape { field, math_tick }) => {
+            let ref_src = crate::policy::encode_refusal_source_id(
+                crate::policy::SourceTuple {
+                    tick: math_tick,
+                    modified: view.modified,
+                    vote_ts: hv.last_vote_timestamp,
+                },
+                limits_digest,
+                "refused",
+            );
+            let reason = format!("routing_capture_shape: {field}");
+            return record_head_refusal(
+                db,
+                settings,
+                hv,
+                runtime,
+                &rule,
+                math_tick,
+                &ref_src,
+                &reason,
+                end_active_state,
+            )
+            .map(|o| acted(None, o));
+        }
+        Err(CaptureError::Database(e)) => {
+            if e.code().is_some_and(|c| c.code() == TIMED_OUT) {
+                let ref_src =
+                    crate::policy::encode_refusal_source_id(live_source, limits_digest, "refused");
+                let reason = format!("routing_capture_database: SQLSTATE {TIMED_OUT}");
+                return record_head_refusal(
+                    db,
+                    settings,
+                    hv,
+                    runtime,
+                    &rule,
+                    live_source.tick,
+                    &ref_src,
+                    &reason,
+                    end_active_state,
+                )
+                .map(|o| acted(None, o));
+            }
+            return Err(e.into());
+        }
+    };
+
+    let stored = capture.canonical_bytes();
+    let capture_digest = polis_queue_adapter::math::sha256_hex(&stored);
+    if let Err(refused_err) = decode::frames(&capture, &rule, &settings.source_limits) {
+        let ref_src = crate::policy::encode_refusal_source_id(
+            crate::policy::SourceTuple {
+                tick: capture.math_tick(),
+                modified: capture.modified(),
+                vote_ts: Some(capture.t()),
+            },
+            limits_digest,
+            "refused",
+        );
+        let reason = format!("routing_capture_refused: {refused_err:?}");
+        return record_head_refusal(
+            db,
+            settings,
+            hv,
+            runtime,
+            &rule,
+            capture.math_tick(),
+            &ref_src,
+            &reason,
+            end_active_state,
+        )
+        .map(|o| acted(None, o));
+    }
+
+    // Recheck the captured source tuple BEFORE applying the chain transition:
+    // if math_main reset or changed between discovery and capture, recompute
+    // continue_chain vs new_root strictly from cap_tick / cap_source so a
+    // continuation decision from a higher tick can NEVER be carried across a reset!
+    let cap_tick = capture.math_tick();
+    let cap_source = crate::policy::SourceTuple {
+        tick: cap_tick,
+        modified: capture.modified(),
+        vote_ts: Some(capture.t()),
+    };
+    if let Some(chain) = &view.chain
+        && chain.state == ChainState::Active
+    {
+        let cap_base = match (chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let can_continue_cap = chain.tail.as_ref().is_some_and(|t| {
+            t.state.as_deref() == Some("succeeded")
+                && t.output_sha256.is_some()
+                && cap_tick > t.tick
+                && chain.refused_order_key.is_none_or(|r| cap_tick > r)
+                && !code_changed_flag
+                && !legacy_v2_flag
+                && after_lost_again.is_none()
+        });
+        if can_continue_cap {
+            is_continue_chain = true;
+            end_active_state = None;
+        } else {
+            is_continue_chain = false;
+            let reason = if code_changed_flag {
+                format!("build changed to {CODE_DIGEST}")
+            } else if cap_base.is_some_and(|b| cap_tick < b) {
+                format!("math_tick reset to {cap_tick}")
+            } else if legacy_v2_flag {
+                "upgrading_manifest_v2".to_owned()
+            } else {
+                format!("restarting at math_tick {cap_tick}")
+            };
+            end_active_state = Some(("superseded", reason));
+        }
+    }
+    let (prev_val, manifest_prev, prev_out_sha, skipped) = if is_continue_chain {
+        let tail = view
+            .chain
+            .as_ref()
+            .and_then(|c| c.tail.as_ref())
+            .ok_or_else(|| anyhow!("missing tail for continue_chain"))?;
+        let psha = tail
+            .output_sha256
+            .as_deref()
+            .ok_or_else(|| anyhow!("missing output_sha256 for continue_chain"))?;
+        (
+            json!({
+                "job_id": tail.job_id.to_string(),
+                "output_sha256": psha,
+                "math_tick": tail.tick,
+            }),
+            Some(tail.job_id),
+            Some(psha.to_owned()),
+            (cap_tick - tail.tick - 1).max(0),
+        )
+    } else {
+        (Value::Null, None, None, 0)
+    };
+
+    let after_a_lost_job = after_lost_again.is_some();
+    let source_id = format!(
+        "tick:{cap_tick};capture:{capture_digest}{}",
+        after_lost_again.unwrap_or_default()
+    );
+    let manifest_bytes = manifest_v2(
+        settings,
+        view,
+        &rule,
+        prev_val,
+        json!({
+            "sha256": capture_digest,
+            "schema": ROUTING_CAPTURE_SCHEMA,
+            "math_tick": cap_tick,
+            "modified": capture.modified(),
+            "t": capture.t(),
+        }),
+        Value::Null,
+        skipped,
+    );
+    let manifest_digest = polis_queue_adapter::math::sha256_hex(&manifest_bytes);
+    let inputs_slice: [&[u8]; 1] = [&stored];
+    let req = AdmitRequest {
+        zid,
+        kind: crate::KIND,
+        chain_key: ck,
+        source_id: &source_id,
+        order_key: cap_tick,
+        code_digest: CODE_DIGEST,
+        priority: PRIORITY,
+        max_attempts: MAX_ATTEMPTS,
+        manifest: &manifest_bytes,
+        expected_previous: manifest_prev,
+        inputs: &inputs_slice,
+        refused: None,
+    };
+    let frame = store::AdmissionFrame::of(&req);
+    let frame_bytes = serde_json::to_vec(&frame)?;
+    let frame_json = serde_json::to_value(&frame)?;
+    let frame_digest = polis_queue_adapter::math::sha256_hex(&frame_bytes);
+    let job_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+
+    let exp_chain_state = view.chain.as_ref().map(|c| match c.state {
+        ChainState::Active => "active",
+        ChainState::Stopped => "stopped",
+        ChainState::Superseded => "superseded",
+    });
+    let exp_tail = view.chain.as_ref().and_then(|c| c.tail.as_ref());
+    let exp_prev_sha = exp_tail.and_then(|t| t.output_sha256.as_deref());
+
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
+    tx.batch_execute(store::BOUNDS)?;
+    store::put_input(&mut tx, &settings.env, zid, &stored)?;
+    store::put_input(&mut tx, &settings.env, zid, &manifest_bytes)?;
+    store::put_input(&mut tx, &settings.env, zid, &frame_bytes)?;
+
+    let action_str = if is_continue_chain {
+        "continue_chain"
+    } else {
+        "new_root"
+    };
+    let reply = store::call_routing_admit(
+        &mut tx,
+        &store::RoutingAdmitParams {
+            env: &settings.env,
+            zid,
+            chain_key: ck.as_str(),
+            math_env: &settings.math_env,
+            expected_revision: hv.head.as_ref().map(|h| h.revision),
+            build_rank: runtime.build_rank,
+            build_digest: CODE_DIGEST,
+            expected_root_job_id: view.chain.as_ref().map(|c| c.root_job_id),
+            expected_chain_state: exp_chain_state,
+            expected_tail_job_id: exp_tail.map(|t| t.job_id),
+            expected_tail_state: exp_tail.and_then(|t| t.state.as_deref()),
+            expected_prev_output_sha: exp_prev_sha,
+            expected_source: cap_source,
+            action: action_str,
+            end_state: end_active_state.as_ref().map(|(s, _)| *s),
+            end_reason: end_active_state.as_ref().map(|(_, r)| r.as_str()),
+            refused_order_key: None,
+            refused_source_id: None,
+            refused_reason: None,
+            job_id: Some(job_id),
+            run_id: Some(run_id),
+            source_id: Some(&source_id),
+            priority: Some(PRIORITY),
+            max_attempts: Some(MAX_ATTEMPTS),
+            manifest_sha: Some(&manifest_digest),
+            frame_sha: Some(&frame_digest),
+            frame_json: Some(&frame_json),
+        },
+    )?;
+
+    let _ = prev_out_sha;
+    match reply["outcome"].as_str() {
+        Some("ok") => {
+            tx.commit()?;
+            let root_job_id = Uuid::parse_str(
+                reply["root_job_id"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("routing_admit missing root_job_id"))?,
+            )?;
+            let previous_job_id = reply["previous_job_id"]
+                .as_str()
+                .map(Uuid::parse_str)
+                .transpose()?;
+            Ok(acted(
+                None,
+                Outcome::Admitted(Admitted {
+                    zid,
+                    chain_key: ck.clone(),
+                    job_id,
+                    root_job_id,
+                    previous_job_id,
+                    math_tick: cap_tick,
+                    source_id,
+                    capture_digest,
+                    manifest_digest,
+                    skipped_updates: skipped,
+                    after_a_lost_job,
+                    new: true,
+                }),
+            ))
+        }
+        other => {
+            tx.rollback()?;
+            Ok(acted(
+                None,
+                Outcome::Skipped(other.unwrap_or("skipped").to_owned()),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_head_refusal(
+    db: &mut Client,
+    settings: &RoutingSettings,
+    hv: &due::HeadChainView,
+    runtime: &crate::HeadRuntime,
+    rule: &RuleConfig,
+    tick: i64,
+    refused_source_id: &str,
+    reason: &str,
+    end_active_state: Option<(&str, String)>,
+) -> Result<Outcome> {
+    let view = &hv.view;
+    let zid = view.zid;
+    let ck = &view.chain_key;
+    let exp_chain_state = view.chain.as_ref().map(|c| match c.state {
+        ChainState::Active => "active",
+        ChainState::Stopped => "stopped",
+        ChainState::Superseded => "superseded",
+    });
+    let exp_tail = view.chain.as_ref().and_then(|c| c.tail.as_ref());
+    let exp_prev_sha = exp_tail.and_then(|t| t.output_sha256.as_deref());
+    let expected_source = crate::policy::SourceTuple {
+        tick,
+        modified: view.modified,
+        vote_ts: hv.last_vote_timestamp,
+    };
+
+    // Record on existing chain when one exists and is not being superseded;
+    // otherwise create a refused root with its unstarted job cancelled atomically.
+    let on_existing = view.chain.is_some() && end_active_state.is_none();
+
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
+    tx.batch_execute(store::BOUNDS)?;
+
+    let reply = if on_existing {
+        store::call_routing_admit(
+            &mut tx,
+            &store::RoutingAdmitParams {
+                env: &settings.env,
+                zid,
+                chain_key: ck.as_str(),
+                math_env: &settings.math_env,
+                expected_revision: hv.head.as_ref().map(|h| h.revision),
+                build_rank: runtime.build_rank,
+                build_digest: CODE_DIGEST,
+                expected_root_job_id: view.chain.as_ref().map(|c| c.root_job_id),
+                expected_chain_state: exp_chain_state,
+                expected_tail_job_id: exp_tail.map(|t| t.job_id),
+                expected_tail_state: exp_tail.and_then(|t| t.state.as_deref()),
+                expected_prev_output_sha: exp_prev_sha,
+                expected_source,
+                action: "record_refusal_on_chain",
+                end_state: None,
+                end_reason: None,
+                refused_order_key: Some(tick),
+                refused_source_id: Some(refused_source_id),
+                refused_reason: Some(reason),
+                job_id: None,
+                run_id: None,
+                source_id: None,
+                priority: None,
+                max_attempts: None,
+                manifest_sha: None,
+                frame_sha: None,
+                frame_json: None,
+            },
+        )?
+    } else {
+        let manifest_bytes = manifest_v2(
+            settings,
+            view,
+            rule,
+            Value::Null,
+            Value::Null,
+            json!({"math_tick": tick, "source_id": refused_source_id, "reason": reason}),
+            0,
+        );
+        let manifest_digest = polis_queue_adapter::math::sha256_hex(&manifest_bytes);
+        let req = AdmitRequest {
+            zid,
+            kind: crate::KIND,
+            chain_key: ck,
+            source_id: refused_source_id,
+            order_key: tick,
+            code_digest: CODE_DIGEST,
+            priority: PRIORITY,
+            max_attempts: MAX_ATTEMPTS,
+            manifest: &manifest_bytes,
+            expected_previous: None,
+            inputs: &[],
+            refused: Some(store::RefusedInput {
+                order_key: tick,
+                source_id: refused_source_id,
+                reason,
+            }),
+        };
+        let frame = store::AdmissionFrame::of(&req);
+        let frame_bytes = serde_json::to_vec(&frame)?;
+        let frame_json = serde_json::to_value(&frame)?;
+        let frame_digest = polis_queue_adapter::math::sha256_hex(&frame_bytes);
+        let job_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        store::put_input(&mut tx, &settings.env, zid, &manifest_bytes)?;
+        store::put_input(&mut tx, &settings.env, zid, &frame_bytes)?;
+        store::call_routing_admit(
+            &mut tx,
+            &store::RoutingAdmitParams {
+                env: &settings.env,
+                zid,
+                chain_key: ck.as_str(),
+                math_env: &settings.math_env,
+                expected_revision: hv.head.as_ref().map(|h| h.revision),
+                build_rank: runtime.build_rank,
+                build_digest: CODE_DIGEST,
+                expected_root_job_id: view.chain.as_ref().map(|c| c.root_job_id),
+                expected_chain_state: exp_chain_state,
+                expected_tail_job_id: exp_tail.map(|t| t.job_id),
+                expected_tail_state: exp_tail.and_then(|t| t.state.as_deref()),
+                expected_prev_output_sha: exp_prev_sha,
+                expected_source,
+                action: "record_refusal_new_root",
+                end_state: end_active_state.as_ref().map(|(s, _)| *s),
+                end_reason: end_active_state.as_ref().map(|(_, r)| r.as_str()),
+                refused_order_key: Some(tick),
+                refused_source_id: Some(refused_source_id),
+                refused_reason: Some(reason),
+                job_id: Some(job_id),
+                run_id: Some(run_id),
+                source_id: Some(refused_source_id),
+                priority: Some(PRIORITY),
+                max_attempts: Some(MAX_ATTEMPTS),
+                manifest_sha: Some(&manifest_digest),
+                frame_sha: Some(&frame_digest),
+                frame_json: Some(&frame_json),
+            },
+        )?
+    };
+
+    if reply["outcome"] == "ok" {
+        tx.commit()?;
+        let root_job_id = Uuid::parse_str(
+            reply["root_job_id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("refusal missing root_job_id"))?,
+        )?;
+        Ok(Outcome::Refused(Refused {
+            zid,
+            chain_key: ck.clone(),
+            math_tick: tick,
+            source_id: refused_source_id.to_owned(),
+            reason: reason.to_owned(),
+            root_job_id,
+        }))
+    } else {
+        tx.rollback()?;
+        Ok(Outcome::Skipped(
+            reply["outcome"].as_str().unwrap_or("skipped").to_owned(),
+        ))
     }
 }

@@ -562,7 +562,7 @@ pub struct AdmissionFrame {
 }
 
 impl AdmissionFrame {
-    fn of(req: &AdmitRequest<'_>) -> Self {
+    pub fn of(req: &AdmitRequest<'_>) -> Self {
         Self {
             schema: ADMISSION_SCHEMA.into(),
             kind: req.kind.name().into(),
@@ -957,7 +957,7 @@ impl Lease {
         ]
     }
 
-    fn epoch(&self) -> Result<i64> {
+    pub(crate) fn epoch(&self) -> Result<i64> {
         Ok(self.lease_epoch.parse()?)
     }
 }
@@ -1357,4 +1357,805 @@ pub fn check_database(db: &mut Client) -> Result<String> {
         .map(|r| r.try_get(0))
         .transpose()?;
     contract.ok_or_else(|| anyhow!("math_contract_missing: no installed queue contract"))
+}
+
+/// Explicit startup schema mode for `routing_weights`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingSchemaMode {
+    /// Pre-`000061` (`000051`..`000060`) schema without `math_routing_heads`.
+    Legacy,
+    /// Post-`000061` schema with `math_routing_heads`, `math_routing_source`,
+    /// write-fence triggers, and the four CAS routines.
+    ComputedHeads,
+}
+
+/// Detects whether migration `000061` is completely absent (`Legacy`) or
+/// completely installed (`ComputedHeads`). Verifies exact relation shapes,
+/// replaced security-barrier reader view, exact function signatures and
+/// `SECURITY DEFINER`/`INVOKER` flags, enabled write-fence triggers on the
+/// three exact math tables, and 7-arg `pq_claim` refusal. Refuses any partial,
+/// disabled, or altered installation.
+pub fn detect_routing_schema_mode(db: &mut impl GenericClient) -> Result<RoutingSchemaMode> {
+    let rels: [&str; 2] = ["math_routing_heads", "math_routing_source"];
+    let procs: [&str; 5] = [
+        "routing_write_fence",
+        "routing_admit",
+        "routing_claim",
+        "routing_settle",
+        "routing_publish",
+    ];
+    let triggers: [&str; 3] = [
+        "math_job_chains_routing_write_fence",
+        "math_job_admissions_routing_write_fence",
+        "math_job_results_routing_write_fence",
+    ];
+    let rel_count: i64 = db
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])",
+            &[&rels.as_slice()],
+        )?
+        .try_get(0)?;
+    let proc_count: i64 = db
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'public' AND p.proname = ANY($1::text[])",
+            &[&procs.as_slice()],
+        )?
+        .try_get(0)?;
+    let trig_count: i64 = db
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_trigger t \
+             JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname = ANY($1::text[])",
+            &[&triggers.as_slice()],
+        )?
+        .try_get(0)?;
+
+    // Check replaced reader view & replaced 7-arg pq_claim refusal as part of the protocol!
+    let reader_uses_heads: bool = db
+        .query_opt(
+            "SELECT pg_catalog.pg_get_viewdef(c.oid, true) LIKE '%math_routing_heads%' \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND c.relname = 'math_routing_weights' AND c.relkind = 'v'",
+            &[],
+        )?
+        .and_then(|r| r.try_get::<_, Option<bool>>(0).ok().flatten())
+        .unwrap_or(false);
+    let claim7_fenced: bool = db
+        .query_opt(
+            "SELECT p.prosrc LIKE '%routing_weights%' AND p.prosrc LIKE '%routing_claim%' \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'public' AND p.proname = 'pq_claim' \
+               AND pg_catalog.oidvectortypes(p.proargtypes) = \
+                   'text, smallint, uuid, uuid, integer, text, text[]'",
+            &[],
+        )?
+        .map(|r| r.try_get::<_, bool>(0))
+        .transpose()?
+        .unwrap_or(false);
+
+    if rel_count == 0 && proc_count == 0 && trig_count == 0 && !reader_uses_heads && !claim7_fenced
+    {
+        return Ok(RoutingSchemaMode::Legacy);
+    }
+
+    // Any 000061 trace requires EVERY protocol element to verify cleanly!
+    let heads_ok: bool = db
+        .query_one(
+            "SELECT EXISTS( \
+               SELECT 1 FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = 'public' AND c.relname = 'math_routing_heads' \
+                 AND c.relkind = 'r' AND c.relpersistence = 'p' \
+                 AND (SELECT array_agg(a.attname ORDER BY a.attnum) \
+                      FROM pg_catalog.pg_attribute a \
+                      WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) \
+                     = ARRAY['env','zid','chain_key','published_job_id','revision','build_rank','build_digest']::name[] \
+             )",
+            &[],
+        )?
+        .try_get(0)?;
+    if !heads_ok {
+        return Err(anyhow!(
+            "routing_weights_partial_schema: public.math_routing_heads missing or wrong shape"
+        ));
+    }
+
+    let source_ok: bool = db
+        .query_one(
+            "SELECT EXISTS( \
+               SELECT 1 FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = 'public' AND c.relname = 'math_routing_source' \
+                 AND c.relkind = 'v' \
+                 AND (SELECT array_agg(a.attname ORDER BY a.attnum) \
+                      FROM pg_catalog.pg_attribute a \
+                      WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) \
+                     = ARRAY['zid','math_env','math_tick','modified','last_vote_timestamp']::name[] \
+             )",
+            &[],
+        )?
+        .try_get(0)?;
+    if !source_ok {
+        return Err(anyhow!(
+            "routing_weights_partial_schema: public.math_routing_source missing or wrong shape"
+        ));
+    }
+
+    let reader_ok: bool = db
+        .query_one(
+            "SELECT EXISTS( \
+               SELECT 1 FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = 'public' AND c.relname = 'math_routing_weights' \
+                 AND c.relkind = 'v' \
+                 AND COALESCE('security_barrier=true' = ANY(c.reloptions), false) \
+                 AND pg_catalog.pg_get_viewdef(c.oid, true) LIKE '%math_routing_heads%' \
+                 AND (SELECT array_agg(a.attname ORDER BY a.attnum) \
+                      FROM pg_catalog.pg_attribute a \
+                      WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) \
+                     = ARRAY['env','zid','chain_key','root_job_id','job_id','order_key','code_digest','output','output_sha256','facts','created_at','chain_state','chain_state_reason']::name[] \
+             )",
+            &[],
+        )?
+        .try_get(0)?;
+    if !reader_ok {
+        return Err(anyhow!(
+            "routing_weights_partial_schema: public.math_routing_weights view not replaced with 13-col security_barrier head view"
+        ));
+    }
+
+    if !claim7_fenced {
+        return Err(anyhow!(
+            "routing_weights_partial_schema: 7-argument public.pq_claim lacks routing_weights refusal"
+        ));
+    }
+
+    // Verify exact signatures, return types, and SECURITY DEFINER/INVOKER on all 5 functions.
+    let expected_procs: [(&str, &str, &str, bool); 5] = [
+        ("routing_write_fence", "", "trigger", false),
+        (
+            "routing_admit",
+            "text, integer, text, text, bigint, bigint, text, uuid, text, uuid, text, text, bigint, bigint, bigint, text, text, text, bigint, text, text, uuid, uuid, text, smallint, integer, text, text, jsonb",
+            "jsonb",
+            true,
+        ),
+        (
+            "routing_claim",
+            "text, smallint, uuid, uuid, integer, integer[], text[], bigint, text",
+            "jsonb",
+            true,
+        ),
+        (
+            "routing_settle",
+            "text, integer, text, bigint, bigint, text, text, uuid, uuid, text, text, text, bigint, bigint, uuid, text, boolean, uuid, uuid, bigint, text, text, text, text, text, boolean",
+            "jsonb",
+            true,
+        ),
+        (
+            "routing_publish",
+            "text, integer, text, uuid, uuid, uuid, bigint, bigint, bigint, text, text, text, bytea, text, jsonb, text",
+            "jsonb",
+            true,
+        ),
+    ];
+    for (pname, args, ret, secdef) in expected_procs {
+        let ok: bool = db
+            .query_one(
+                "SELECT count(*) = 1 FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = 'public' AND p.proname = $1 \
+                   AND pg_catalog.oidvectortypes(p.proargtypes) = $2 \
+                   AND pg_catalog.pg_get_function_result(p.oid) = $3 \
+                   AND p.prosecdef = $4",
+                &[&pname, &args, &ret, &secdef],
+            )?
+            .try_get(0)?;
+        if !ok {
+            return Err(anyhow!(
+                "routing_weights_partial_schema: function public.{pname} missing or signature/security mismatch"
+            ));
+        }
+    }
+
+    // Verify all 3 BEFORE INSERT OR UPDATE triggers are ENABLED ('O' or 'A') on the exact 3 tables
+    // and bound to public.routing_write_fence().
+    let expected_trigs: [(&str, &str); 3] = [
+        ("math_job_chains", "math_job_chains_routing_write_fence"),
+        (
+            "math_job_admissions",
+            "math_job_admissions_routing_write_fence",
+        ),
+        ("math_job_results", "math_job_results_routing_write_fence"),
+    ];
+    for (tbl, tgname) in expected_trigs {
+        let ok: bool = db
+            .query_one(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM pg_catalog.pg_trigger t \
+                   JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                   JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
+                   JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace \
+                   WHERE n.nspname = 'public' AND c.relname = $1 \
+                     AND t.tgname = $2 AND NOT t.tgisinternal \
+                     AND t.tgenabled IN ('O', 'A') \
+                     AND pn.nspname = 'public' AND p.proname = 'routing_write_fence' \
+                     AND (t.tgtype & 2) <> 0 AND (t.tgtype & 4) <> 0 AND (t.tgtype & 16) <> 0 \
+                 )",
+                &[&tbl, &tgname],
+            )?
+            .try_get(0)?;
+        if !ok {
+            return Err(anyhow!(
+                "routing_weights_partial_schema: enabled trigger {tgname} missing on public.{tbl}"
+            ));
+        }
+    }
+
+    Ok(RoutingSchemaMode::ComputedHeads)
+}
+
+/// Returns true if `env` already holds any `routing_weights` chains or
+/// `math_routing_heads` rows (used to keep the ordinary math worker out of
+/// dedicated routing environments on startup and across restarts).
+pub fn has_routing_weights_chains_or_heads(db: &mut impl GenericClient, env: &str) -> Result<bool> {
+    let found: bool = db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM public.math_job_chains \
+               WHERE env = $1 AND kind = 'routing_weights') \
+             OR (pg_catalog.to_regclass('public.math_routing_heads') IS NOT NULL \
+                 AND EXISTS(SELECT 1 FROM public.math_routing_heads WHERE env = $1))",
+            &[&env],
+        )?
+        .try_get(0)?;
+    Ok(found)
+}
+
+/// Returns true if `env` already holds any non-`routing_weights` math chains.
+pub fn has_non_routing_chains(db: &mut impl GenericClient, env: &str) -> Result<bool> {
+    let found: bool = db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM public.math_job_chains \
+             WHERE env = $1 AND kind <> 'routing_weights')",
+            &[&env],
+        )?
+        .try_get(0)?;
+    Ok(found)
+}
+
+/// Snapshot of one `public.math_routing_heads` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingHead {
+    pub published_job_id: Option<Uuid>,
+    pub revision: i64,
+    pub build_rank: i64,
+    pub build_digest: Option<String>,
+}
+
+pub fn read_routing_head(
+    db: &mut impl GenericClient,
+    env: &str,
+    zid: i32,
+    chain_key: &str,
+) -> Result<Option<RoutingHead>> {
+    let row = db.query_opt(
+        "SELECT published_job_id, revision, build_rank, build_digest \
+         FROM public.math_routing_heads \
+         WHERE env = $1 AND zid = $2 AND chain_key = $3",
+        &[&env, &zid, &chain_key],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(RoutingHead {
+        published_job_id: row.try_get(0)?,
+        revision: row.try_get(1)?,
+        build_rank: row.try_get(2)?,
+        build_digest: row.try_get(3)?,
+    }))
+}
+
+/// Queue observation read solely through existing `public.pd_job_view`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobObservation {
+    pub job_id: Uuid,
+    pub state: String,
+    pub version: i64,
+    pub mgmt_version: i64,
+    pub attempt_id: Option<Uuid>,
+    pub error_code: Option<String>,
+    pub has_attempts: bool,
+}
+
+pub fn observe_job_via_pd_view(
+    db: &mut impl GenericClient,
+    env: &str,
+    job_id: Uuid,
+) -> Result<Option<JobObservation>> {
+    let row = db.query_opt(
+        "SELECT public.pd_job_view($1::text, $2::uuid)",
+        &[&env, &job_id],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let v: Option<Value> = row.try_get(0)?;
+    let Some(v) = v else {
+        return Ok(None);
+    };
+    let Some(state) = v["state"].as_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    let version = v["version"]
+        .as_i64()
+        .or_else(|| v["version"].as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| anyhow!("pd_job_view missing version for {job_id}"))?;
+    let mgmt_version = v["mgmt_version"]
+        .as_i64()
+        .or_else(|| v["mgmt_version"].as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| anyhow!("pd_job_view missing mgmt_version for {job_id}"))?;
+    let attempt_id = v["attempt_id"]
+        .as_str()
+        .or_else(|| v["last_attempt"]["attempt_id"].as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let attempt_count = v["attempt_count"]
+        .as_i64()
+        .or_else(|| v["attempt_count"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
+    let has_attempts = attempt_id.is_some() || attempt_count > 0;
+    let error_code = v["last_error_code"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Some(JobObservation {
+        job_id,
+        state,
+        version,
+        mgmt_version,
+        attempt_id,
+        error_code,
+        has_attempts,
+    }))
+}
+
+/// Parameters for `public.routing_admit`.
+#[derive(Clone, Debug)]
+pub struct RoutingAdmitParams<'a> {
+    pub env: &'a str,
+    pub zid: i32,
+    pub chain_key: &'a str,
+    pub math_env: &'a str,
+    pub expected_revision: Option<i64>,
+    pub build_rank: i64,
+    pub build_digest: &'a str,
+    pub expected_root_job_id: Option<Uuid>,
+    pub expected_chain_state: Option<&'a str>,
+    pub expected_tail_job_id: Option<Uuid>,
+    pub expected_tail_state: Option<&'a str>,
+    pub expected_prev_output_sha: Option<&'a str>,
+    pub expected_source: super::routing_policy::SourceTuple,
+    pub action: &'a str,
+    pub end_state: Option<&'a str>,
+    pub end_reason: Option<&'a str>,
+    pub refused_order_key: Option<i64>,
+    pub refused_source_id: Option<&'a str>,
+    pub refused_reason: Option<&'a str>,
+    pub job_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub source_id: Option<&'a str>,
+    pub priority: Option<i16>,
+    pub max_attempts: Option<i32>,
+    pub manifest_sha: Option<&'a str>,
+    pub frame_sha: Option<&'a str>,
+    pub frame_json: Option<&'a Value>,
+}
+
+pub fn call_routing_admit(c: &mut impl GenericClient, p: &RoutingAdmitParams<'_>) -> Result<Value> {
+    let reply: Value = c
+        .query_one(
+            "SELECT public.routing_admit(\
+             $1::text, $2::integer, $3::text, $4::text, $5::bigint, $6::bigint, $7::text, \
+             $8::uuid, $9::text, $10::uuid, $11::text, $12::text, \
+             $13::bigint, $14::bigint, $15::bigint, \
+             $16::text, $17::text, $18::text, $19::bigint, $20::text, $21::text, \
+             $22::uuid, $23::uuid, $24::text, $25::smallint, $26::integer, \
+             $27::text, $28::text, $29::jsonb)",
+            &[
+                &p.env,
+                &p.zid,
+                &p.chain_key,
+                &p.math_env,
+                &p.expected_revision,
+                &p.build_rank,
+                &p.build_digest,
+                &p.expected_root_job_id,
+                &p.expected_chain_state,
+                &p.expected_tail_job_id,
+                &p.expected_tail_state,
+                &p.expected_prev_output_sha,
+                &p.expected_source.tick,
+                &p.expected_source.modified,
+                &p.expected_source.vote_ts,
+                &p.action,
+                &p.end_state,
+                &p.end_reason,
+                &p.refused_order_key,
+                &p.refused_source_id,
+                &p.refused_reason,
+                &p.job_id,
+                &p.run_id,
+                &p.source_id,
+                &p.priority,
+                &p.max_attempts,
+                &p.manifest_sha,
+                &p.frame_sha,
+                &p.frame_json,
+            ],
+        )?
+        .try_get(0)?;
+    Ok(reply)
+}
+
+/// Parameters for `public.routing_settle`.
+#[derive(Clone, Debug)]
+pub struct RoutingSettleParams<'a> {
+    pub env: &'a str,
+    pub zid: i32,
+    pub chain_key: &'a str,
+    pub expected_revision: i64,
+    pub build_rank: i64,
+    pub build_digest: &'a str,
+    pub action: &'a str,
+    pub root_job_id: Option<Uuid>,
+    pub job_id: Option<Uuid>,
+    pub expected_chain_state: Option<&'a str>,
+    pub expected_chain_failure: Option<&'a str>,
+    pub expected_job_state: Option<&'a str>,
+    pub expected_job_version: Option<i64>,
+    pub expected_mgmt_version: Option<i64>,
+    pub expected_attempt_id: Option<Uuid>,
+    pub expected_error_code: Option<&'a str>,
+    pub expected_has_attempts: Option<bool>,
+    pub owner: Option<Uuid>,
+    pub attempt: Option<Uuid>,
+    pub lease_epoch: Option<i64>,
+    pub end_action: Option<&'a str>,
+    pub end_error: Option<&'a str>,
+    pub target_chain_state: Option<&'a str>,
+    pub target_state_reason: Option<&'a str>,
+    pub target_failure_reason: Option<&'a str>,
+    pub advance_fence: bool,
+}
+
+pub fn call_routing_settle(
+    c: &mut impl GenericClient,
+    p: &RoutingSettleParams<'_>,
+) -> Result<Value> {
+    let reply: Value = c
+        .query_one(
+            "SELECT public.routing_settle(\
+             $1::text, $2::integer, $3::text, $4::bigint, $5::bigint, $6::text, \
+             $7::text, $8::uuid, $9::uuid, $10::text, $11::text, \
+             $12::text, $13::bigint, $14::bigint, $15::uuid, $16::text, $17::boolean, \
+             $18::uuid, $19::uuid, $20::bigint, $21::text, $22::text, \
+             $23::text, $24::text, $25::text, $26::boolean)",
+            &[
+                &p.env,
+                &p.zid,
+                &p.chain_key,
+                &p.expected_revision,
+                &p.build_rank,
+                &p.build_digest,
+                &p.action,
+                &p.root_job_id,
+                &p.job_id,
+                &p.expected_chain_state,
+                &p.expected_chain_failure,
+                &p.expected_job_state,
+                &p.expected_job_version,
+                &p.expected_mgmt_version,
+                &p.expected_attempt_id,
+                &p.expected_error_code,
+                &p.expected_has_attempts,
+                &p.owner,
+                &p.attempt,
+                &p.lease_epoch,
+                &p.end_action,
+                &p.end_error,
+                &p.target_chain_state,
+                &p.target_state_reason,
+                &p.target_failure_reason,
+                &p.advance_fence,
+            ],
+        )?
+        .try_get(0)?;
+    Ok(reply)
+}
+
+/// Outcome of `finish_routing_head` (`public.routing_publish`).
+#[derive(Debug)]
+pub enum RoutingFinish {
+    Succeeded { output_sha256: String },
+    SourceSuperseded,
+    Fenced,
+    Uncertain,
+    Refused(String),
+}
+
+/// Atomically publishes a finished `routing_weights` job through
+/// `public.routing_publish` (checking lease, head revision, build rank/digest,
+/// predecessor digest, and bound manifest source against live
+/// `math_routing_source`). Retries transient `55P03` lock contention with
+/// bounded jitter while the lease still holds.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_routing_head(
+    db: &mut Client,
+    lease: &Lease,
+    ctx: &JobContext,
+    out: &Output,
+    build_rank: i64,
+    build_digest: &str,
+    lease_deadline: std::time::Instant,
+) -> Result<RoutingFinish> {
+    check_code_digest(&out.code_digest)?;
+    ensure!(out.facts.is_object(), "math_facts_not_an_object");
+    ensure!(
+        lease.env == ctx.env && lease.job_id == ctx.job_id,
+        "math_finish_identity"
+    );
+    let output_sha256 = sha256_hex(&out.output);
+    let run_digest = out.input.as_deref().map(sha256_hex);
+    let manifest_line = output_manifest(
+        lease,
+        ctx,
+        &output_sha256,
+        run_digest.as_deref(),
+        &out.code_digest,
+    );
+    let epoch = lease.epoch()?;
+
+    for attempt in 0..5u32 {
+        let mut tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()?;
+        tx.batch_execute(BOUNDS)?;
+
+        let Some(head) = read_routing_head(&mut tx, &ctx.env, ctx.zid, ctx.chain_key.as_str())?
+        else {
+            tx.rollback()?;
+            return Ok(RoutingFinish::Fenced);
+        };
+        if let Some(body) = out.input.as_deref() {
+            put_input(&mut tx, &ctx.env, ctx.zid, body)?;
+        }
+
+        let asked = tx.query_one(
+            "SELECT public.routing_publish(\
+             $1::text, $2::integer, $3::text, $4::uuid, $5::uuid, $6::uuid, $7::bigint, \
+             $8::bigint, $9::bigint, $10::text, $11::text, $12::text, \
+             $13::bytea, $14::text, $15::jsonb, $16::text)",
+            &[
+                &ctx.env,
+                &ctx.zid,
+                &ctx.chain_key.as_str(),
+                &ctx.job_id,
+                &lease.owner_id,
+                &lease.attempt_id,
+                &epoch,
+                &head.revision,
+                &build_rank,
+                &build_digest,
+                &out.code_digest,
+                &run_digest,
+                &out.output,
+                &output_sha256,
+                &out.facts,
+                &manifest_line,
+            ],
+        );
+        let reply: Value = match asked {
+            Ok(row) => row.try_get(0)?,
+            Err(e) => {
+                let code = e.code().map(|c| c.code().to_owned());
+                let _ = tx.rollback();
+                if matches!(code.as_deref(), Some("55P03" | "40P01"))
+                    && attempt < 4
+                    && std::time::Instant::now() + std::time::Duration::from_millis(250)
+                        < lease_deadline
+                {
+                    let jitter_ms = 25u64
+                        + ((u64::from(attempt) + 1) * 40)
+                        + (u64::from(ctx.job_id.as_bytes()[0]) % 35);
+                    std::thread::sleep(std::time::Duration::from_millis(jitter_ms));
+                    continue;
+                }
+                return Err(e.into());
+            }
+        };
+
+        match reply["outcome"].as_str() {
+            Some("published") => {
+                return match tx.commit() {
+                    Ok(()) => Ok(RoutingFinish::Succeeded { output_sha256 }),
+                    Err(_) => Ok(RoutingFinish::Uncertain),
+                };
+            }
+            Some("source_superseded") => {
+                tx.rollback()?;
+                return Ok(RoutingFinish::SourceSuperseded);
+            }
+            Some("fenced") => {
+                let reason = reply["reason"].as_str().unwrap_or("fenced");
+                tx.rollback()?;
+                if reason == "revision_mismatch" && attempt < 4 {
+                    continue;
+                }
+                return Ok(RoutingFinish::Fenced);
+            }
+            other => {
+                let label = other.unwrap_or("none").to_owned();
+                tx.rollback()?;
+                return Ok(RoutingFinish::Refused(label));
+            }
+        }
+    }
+    Ok(RoutingFinish::Fenced)
+}
+
+/// Reaps up to `limit` due `routing_weights` jobs in `env` ONLY by calling
+/// existing `public.pq_reap_one(env, job_id)` on jobs joined through
+/// `math_job_admissions` and `math_job_chains`. Never touches another kind or
+/// environment.
+pub fn reap_routing_weights_jobs(db: &mut Client, env: &str, limit: i64) -> Result<usize> {
+    let target = usize::try_from(limit.max(0)).unwrap_or(0);
+    if target == 0 {
+        return Ok(0);
+    }
+    const PAGE_SIZE: i64 = 100;
+    const MAX_SCANNED_PER_PHASE: usize = 10_000;
+
+    let mut reaped = 0usize;
+    // Phase 1 scans running & parked jobs FIRST with a keyset cursor so any
+    // prefix of queued/retry_wait jobs with remaining attempt budget can NEVER
+    // hide an expired running lease. Phase 2 then scans queued/retry_wait with
+    // a keyset cursor until `target` eligible jobs are reaped or exhausted.
+    for states in [&["running", "parked"][..], &["queued", "retry_wait"][..]] {
+        let mut cursor_ts: Option<std::time::SystemTime> = None;
+        let mut cursor_id: Option<Uuid> = None;
+        let mut scanned = 0usize;
+        while reaped < target && scanned < MAX_SCANNED_PER_PHASE {
+            let rows = if let (Some(ts), Some(id)) = (cursor_ts, cursor_id) {
+                db.query(
+                    "SELECT q.updated_at, q.job_id \
+                     FROM public.polis_queue_jobs q \
+                     JOIN public.math_job_admissions a ON a.env = q.env AND a.job_id = q.job_id \
+                     JOIN public.math_job_chains c ON c.env = a.env AND c.root_job_id = a.root_job_id \
+                     WHERE q.env = $1 \
+                       AND q.stage = 'math_compute' \
+                       AND c.kind = 'routing_weights' \
+                       AND q.state = ANY($2::text[]) \
+                       AND (q.updated_at, q.job_id) > ($3, $4) \
+                     ORDER BY q.updated_at ASC, q.job_id ASC \
+                     LIMIT $5",
+                    &[&env, &states, &ts, &id, &PAGE_SIZE],
+                )?
+            } else {
+                db.query(
+                    "SELECT q.updated_at, q.job_id \
+                     FROM public.polis_queue_jobs q \
+                     JOIN public.math_job_admissions a ON a.env = q.env AND a.job_id = q.job_id \
+                     JOIN public.math_job_chains c ON c.env = a.env AND c.root_job_id = a.root_job_id \
+                     WHERE q.env = $1 \
+                       AND q.stage = 'math_compute' \
+                       AND c.kind = 'routing_weights' \
+                       AND q.state = ANY($2::text[]) \
+                     ORDER BY q.updated_at ASC, q.job_id ASC \
+                     LIMIT $3",
+                    &[&env, &states, &PAGE_SIZE],
+                )?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let ts: std::time::SystemTime = row.try_get(0)?;
+                let job_id: Uuid = row.try_get(1)?;
+                cursor_ts = Some(ts);
+                cursor_id = Some(job_id);
+                scanned += 1;
+                let res: Option<Value> = db
+                    .query_one(
+                        "SELECT public.pq_reap_one($1::text, $2::uuid)",
+                        &[&env, &job_id],
+                    )?
+                    .try_get(0)?;
+                if res.is_some() {
+                    reaped += 1;
+                    if reaped >= target {
+                        break;
+                    }
+                }
+            }
+            if i64::try_from(rows.len()).unwrap_or(0) < PAGE_SIZE {
+                break;
+            }
+        }
+    }
+    Ok(reaped)
+}
+
+/// Active `routing_weights` chains in `env` whose tail job is dead or cancelled.
+pub fn active_routing_chains_with_terminal_tail(
+    db: &mut impl GenericClient,
+    env: &str,
+) -> Result<Vec<(i32, String, Uuid, Uuid)>> {
+    let rows = db.query(
+        "SELECT c.zid, c.chain_key, c.root_job_id, t.job_id \
+         FROM public.math_job_chains c \
+         JOIN LATERAL ( \
+           SELECT a.job_id FROM public.math_job_admissions a \
+           WHERE a.env = c.env AND a.root_job_id = c.root_job_id \
+             AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+               WHERE b.env = a.env AND b.root_job_id = a.root_job_id AND b.previous_job_id = a.job_id) \
+           ORDER BY a.created_at DESC, a.job_id DESC LIMIT 1 \
+         ) t ON true \
+         JOIN public.polis_queue_jobs q ON q.env = c.env AND q.job_id = t.job_id \
+         WHERE c.env = $1 AND c.kind = 'routing_weights' AND c.state = 'active' \
+           AND q.state IN ('dead', 'cancelled') \
+         ORDER BY c.created_at, c.root_job_id",
+        &[&env],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?));
+    }
+    Ok(out)
+}
+
+/// One unstarted queued job belonging to an ended `routing_weights` chain.
+#[derive(Clone, Debug)]
+pub struct EndedQueuedJob {
+    pub zid: i32,
+    pub chain_key: String,
+    pub root_job_id: Uuid,
+    pub job_id: Uuid,
+    pub chain_state: String,
+    pub chain_failure: Option<String>,
+}
+
+/// Unstarted queued jobs belonging to ended `routing_weights` chains in `env`.
+pub fn ended_routing_chains_queued_jobs(
+    db: &mut impl GenericClient,
+    env: &str,
+) -> Result<Vec<EndedQueuedJob>> {
+    let rows = db.query(
+        "SELECT c.zid, c.chain_key, c.root_job_id, a.job_id, c.state, c.last_failure_reason \
+         FROM public.math_job_chains c \
+         JOIN public.math_job_admissions a ON a.env = c.env AND a.root_job_id = c.root_job_id \
+         JOIN public.polis_queue_jobs q ON q.env = a.env AND q.job_id = a.job_id \
+         WHERE c.env = $1 AND c.kind = 'routing_weights' AND c.state <> 'active' \
+           AND q.state IN ('queued', 'retry_wait') \
+         ORDER BY c.created_at, a.job_id",
+        &[&env],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(EndedQueuedJob {
+            zid: r.try_get(0)?,
+            chain_key: r.try_get(1)?,
+            root_job_id: r.try_get(2)?,
+            job_id: r.try_get(3)?,
+            chain_state: r.try_get(4)?,
+            chain_failure: r.try_get(5)?,
+        });
+    }
+    Ok(out)
 }

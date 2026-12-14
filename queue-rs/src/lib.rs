@@ -112,6 +112,7 @@ pub fn signature_v2(name: &str) -> Result<&'static [&'static str]> {
             "timestamptz",
         ],
         "pq_reap" => &["text", "uuid", "integer", "text"],
+        "routing_claim" => &ROUTING_CLAIM_ARGS,
         "pq_cancel" => &["text", "uuid", "bigint"],
         "pq_job_status" | "pd_job_view" => &["text", "uuid"],
         "pd_release_scope" => &["text", "text"],
@@ -132,6 +133,22 @@ pub fn signature_v2(name: &str) -> Result<&'static [&'static str]> {
 /// `Rpc::call_typed`.
 pub const PQ_CLAIM_KINDS: [&str; 7] = [
     "text", "smallint", "uuid", "uuid", "integer", "text", "text[]",
+];
+
+/// The nine-argument `routing_claim` (migration 000061): matches exact
+/// permitted `(zid, chain_key)` pairs, active routing tail, admitted code
+/// digest, and head `(build_rank, build_digest)` equality before locking a
+/// queue row.
+pub const ROUTING_CLAIM_ARGS: [&str; 9] = [
+    "text",
+    "smallint",
+    "uuid",
+    "uuid",
+    "integer",
+    "integer[]",
+    "text[]",
+    "bigint",
+    "text",
 ];
 
 /// Decode an even-length lowercase/uppercase hex string to bytes, refusing any

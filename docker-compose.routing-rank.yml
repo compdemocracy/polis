@@ -1,0 +1,7 @@
+# Explicit optional override for intentional scores-worker build-rank rollback.
+# Never loaded during ordinary deploys; compose with:
+#   docker compose -f docker-compose.yml -f docker-compose.routing-rank.yml --profile scores-worker up -d
+services:
+  scores-worker:
+    environment:
+      - POLIS_JOBS_ROUTING_BUILD_RANK=${POLIS_JOBS_ROUTING_BUILD_RANK:?set POLIS_JOBS_ROUTING_BUILD_RANK to a strictly higher integer for rollback}

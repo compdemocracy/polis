@@ -81,5 +81,64 @@ fn main() -> Result<(), Box<dyn Error>> {
         write!(hex, "{b:02x}")?;
     }
     println!("cargo::rustc-env=POLIS_MATH_ROUTING_CODE_DIGEST={hex}");
+    println!("cargo::rerun-if-env-changed=POLIS_VERSION");
+    println!("cargo::rerun-if-env-changed=POLIS_VERSION_FILE");
+    let repo_version = here.join("../../VERSION");
+    println!("cargo::rerun-if-changed={}", repo_version.display());
+    let env_file = std::env::var("POLIS_VERSION_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    if let Some(ref f) = env_file {
+        println!("cargo::rerun-if-changed={f}");
+    }
+    let (source_name, raw_version) = match std::env::var("POLIS_VERSION") {
+        Ok(v) if !v.trim().is_empty() => ("POLIS_VERSION".to_owned(), v),
+        _ => match env_file
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .filter(|v| !v.trim().is_empty())
+        {
+            Some(v) => (env_file.unwrap_or_else(|| "POLIS_VERSION_FILE".into()), v),
+            None => match std::fs::read_to_string(&repo_version)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                Some(v) => (repo_version.display().to_string(), v),
+                None => {
+                    return Err(
+                        "polis-math-routing requires release version metadata: pass --build-arg POLIS_VERSION=$(cat VERSION) or build inside a checkout containing VERSION"
+                            .into(),
+                    );
+                }
+            },
+        },
+    };
+    let release_rank = parse_release_rank(&raw_version).ok_or_else(|| {
+        format!(
+            "invalid release version {:?} from {source_name}: expected <major.minor.patch>",
+            raw_version.trim()
+        )
+    })?;
+    println!("cargo::rustc-env=POLIS_MATH_ROUTING_RELEASE_RANK={release_rank}");
     Ok(())
+}
+
+fn parse_release_rank(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim().split('-').next()?;
+    let mut parts = trimmed.split('.');
+    let major: i64 = parts.next()?.parse().ok()?;
+    let minor: i64 = parts.next()?.parse().ok()?;
+    let patch: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || major < 0
+        || !(0..1000).contains(&minor)
+        || !(0..1000).contains(&patch)
+    {
+        return None;
+    }
+    major
+        .checked_mul(1_000_000)?
+        .checked_add(minor.checked_mul(1_000)?)?
+        .checked_add(patch)
+        .filter(|r| *r >= 1)
 }

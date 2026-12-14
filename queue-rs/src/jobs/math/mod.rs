@@ -51,11 +51,12 @@ pub mod due;
 pub mod observe;
 pub mod pace;
 pub mod phase;
+pub mod routing_policy;
 pub mod steps;
 pub mod store;
 
 use super::{
-    config::{Config, WorkerClass},
+    config::{Config, RoutingHeadsConfig, WorkerClass},
     lease::Heartbeat,
     readiness::{self, Counters, Transition},
     reaper::Reaper,
@@ -73,7 +74,10 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use store::{ChainEnd, ContextRefused, Finish, JobContext, Lease, Output, Settled};
+use store::{
+    ChainEnd, ContextRefused, Finish, JobContext, Lease, Output, RoutingFinish, RoutingSchemaMode,
+    RoutingSettleParams, Settled,
+};
 use uuid::Uuid;
 
 /// The kinds of math job, checked here: a new kind is a new variant, never a
@@ -363,6 +367,8 @@ pub struct Worker {
     after_commit: Option<AfterCommit>,
     /// How long an unanswered COMMIT is waited for (`store::SETTLE_WAIT`).
     settle_wait: Duration,
+    /// Opt-in routing weights head scope (`None` for legacy schema or other workers).
+    routing_heads: Option<RoutingHeadsConfig>,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -413,6 +419,35 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
             cfg.worker_class.contracts().join(" or ")
         )));
     }
+    let schema_mode = store::detect_routing_schema_mode(&mut db)
+        .map_err(|e| StartError::Config(e.to_string()))?;
+    let routing_heads = if let Some(rh) = cfg.routing_heads.as_ref() {
+        match schema_mode {
+            RoutingSchemaMode::ComputedHeads => {
+                if store::has_non_routing_chains(&mut db, &cfg.env)
+                    .map_err(|e| StartError::Unreachable(e.to_string()))?
+                {
+                    return Err(StartError::Config(format!(
+                        "routing_weights_shared_env: env {:?} already contains non-routing math chains; routing_weights requires a dedicated queue environment",
+                        cfg.env
+                    )));
+                }
+                Some(rh.clone())
+            }
+            RoutingSchemaMode::Legacy => None,
+        }
+    } else {
+        if schema_mode == RoutingSchemaMode::ComputedHeads
+            && store::has_routing_weights_chains_or_heads(&mut db, &cfg.env)
+                .map_err(|e| StartError::Unreachable(e.to_string()))?
+        {
+            return Err(StartError::Config(format!(
+                "math_worker_routing_env_conflict: env {:?} holds routing_weights state; the ordinary math worker must not share a routing queue environment",
+                cfg.env
+            )));
+        }
+        None
+    };
     Ok(Worker {
         rpc: Rpc::new(connector.clone(), &cfg.env),
         connector,
@@ -429,6 +464,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         observations: Box::new(readiness::emit),
         after_commit: None,
         settle_wait: store::SETTLE_WAIT,
+        routing_heads,
         cfg: cfg.clone(),
     })
 }
@@ -436,6 +472,14 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
 impl Worker {
     pub fn owner(&self) -> Uuid {
         self.owner
+    }
+
+    pub fn routing_schema_mode(&self) -> RoutingSchemaMode {
+        if self.routing_heads.is_some() {
+            RoutingSchemaMode::ComputedHeads
+        } else {
+            RoutingSchemaMode::Legacy
+        }
     }
 
     fn env(&self) -> &str {
@@ -493,7 +537,24 @@ impl Worker {
         for priority in 0..=2i16 {
             loop {
                 let attempt = Uuid::new_v4();
-                let claimed = if let Some(conversations) = conversations.as_deref() {
+                let claimed = if let Some(rh) = &self.routing_heads {
+                    if rh.allowed_zids.is_empty() {
+                        break;
+                    }
+                    let args = [
+                        json!(self.cfg.env),
+                        json!(priority),
+                        json!(self.owner.to_string()),
+                        json!(attempt.to_string()),
+                        json!(self.cfg.lease_seconds),
+                        json!(rh.allowed_zids),
+                        json!(rh.allowed_chain_keys),
+                        json!(rh.build_rank.to_string()),
+                        json!(rh.code_digest),
+                    ];
+                    self.rpc
+                        .call_typed("routing_claim", &crate::ROUTING_CLAIM_ARGS, &args)?
+                } else if let Some(conversations) = conversations.as_deref() {
                     self.claim_listed(priority, attempt, conversations)?
                 } else {
                     let args = [
@@ -742,41 +803,102 @@ impl Worker {
         }
         let outcome = match ran {
             Ok(out) => {
-                let finished = store::finish(self.db()?, lease, &ctx, &out);
-                heartbeat.stop();
-                match finished {
-                    Ok(Finish::Succeeded { .. }) => self.succeeded(lease),
-                    Ok(Finish::Uncertain) => self.resolve_uncertain(lease)?,
-                    Ok(Finish::Fenced) => {
-                        Counters::bump(&self.counters.fenced);
-                        self.transition(lease, "running", "fenced", Some("finish_fenced".into()));
-                        Outcome::Fenced
+                if let Some(rh) = self.routing_heads.clone() {
+                    let lease_deadline = Instant::now()
+                        + Duration::from_secs(u64::from(self.cfg.lease_seconds).max(10));
+                    let finished = store::finish_routing_head(
+                        self.db()?,
+                        lease,
+                        &ctx,
+                        &out,
+                        rh.build_rank,
+                        &rh.code_digest,
+                        lease_deadline,
+                    );
+                    heartbeat.stop();
+                    match finished {
+                        Ok(RoutingFinish::Succeeded { .. }) => self.succeeded(lease),
+                        Ok(RoutingFinish::Uncertain) => self.resolve_uncertain(lease)?,
+                        Ok(RoutingFinish::Fenced) => {
+                            Counters::bump(&self.counters.fenced);
+                            self.transition(
+                                lease,
+                                "running",
+                                "fenced",
+                                Some("finish_fenced".into()),
+                            );
+                            Outcome::Fenced
+                        }
+                        Ok(RoutingFinish::SourceSuperseded) => {
+                            return self.fail(
+                                lease,
+                                Some(&ctx),
+                                &StepFailure::permanent(routing_policy::SOURCE_SUPERSEDED),
+                            );
+                        }
+                        Ok(RoutingFinish::Refused(o)) => {
+                            line(&format!("job {} routing finish refused: {o}", lease.job_id));
+                            return self.fail(
+                                lease,
+                                Some(&ctx),
+                                &StepFailure::permanent("math_finish_refused"),
+                            );
+                        }
+                        Err(e) => {
+                            line(&format!(
+                                "job {} routing finish failed: {}",
+                                lease.job_id,
+                                described(&e)
+                            ));
+                            return self.fail(
+                                lease,
+                                Some(&ctx),
+                                &StepFailure::retry("math_finish_failed"),
+                            );
+                        }
                     }
-                    Ok(Finish::Refused(o)) => {
-                        // The attempt still holds its lease: end it now
-                        // rather than at the lease's end. A refusal is the
-                        // queue's answer to this output, so it ends for good.
-                        line(&format!(
-                            "job {} finish refused by the queue: {o}",
-                            lease.job_id
-                        ));
-                        return self.fail(
-                            lease,
-                            Some(&ctx),
-                            &StepFailure::permanent("math_finish_refused"),
-                        );
-                    }
-                    Err(e) => {
-                        line(&format!(
-                            "job {} finish failed: {}",
-                            lease.job_id,
-                            described(&e)
-                        ));
-                        return self.fail(
-                            lease,
-                            Some(&ctx),
-                            &StepFailure::retry("math_finish_failed"),
-                        );
+                } else {
+                    let finished = store::finish(self.db()?, lease, &ctx, &out);
+                    heartbeat.stop();
+                    match finished {
+                        Ok(Finish::Succeeded { .. }) => self.succeeded(lease),
+                        Ok(Finish::Uncertain) => self.resolve_uncertain(lease)?,
+                        Ok(Finish::Fenced) => {
+                            Counters::bump(&self.counters.fenced);
+                            self.transition(
+                                lease,
+                                "running",
+                                "fenced",
+                                Some("finish_fenced".into()),
+                            );
+                            Outcome::Fenced
+                        }
+                        Ok(Finish::Refused(o)) => {
+                            // The attempt still holds its lease: end it now
+                            // rather than at the lease's end. A refusal is the
+                            // queue's answer to this output, so it ends for good.
+                            line(&format!(
+                                "job {} finish refused by the queue: {o}",
+                                lease.job_id
+                            ));
+                            return self.fail(
+                                lease,
+                                Some(&ctx),
+                                &StepFailure::permanent("math_finish_refused"),
+                            );
+                        }
+                        Err(e) => {
+                            line(&format!(
+                                "job {} finish failed: {}",
+                                lease.job_id,
+                                described(&e)
+                            ));
+                            return self.fail(
+                                lease,
+                                Some(&ctx),
+                                &StepFailure::retry("math_finish_failed"),
+                            );
+                        }
                     }
                 }
             }
@@ -926,7 +1048,7 @@ impl Worker {
         ctx: Option<&JobContext>,
         failure: &StepFailure,
     ) -> Result<Outcome> {
-        if self.steps.routing_failures {
+        if self.routing_heads.is_some() || self.steps.routing_failures {
             return self.fail_routing(lease, ctx, failure);
         }
         self.fail_in_chain(lease, ctx.map(|c| c.root_job_id), failure)
@@ -1042,6 +1164,9 @@ impl Worker {
         ctx: Option<&JobContext>,
         failure: &StepFailure,
     ) -> Result<Outcome> {
+        if let Some(rh) = self.routing_heads.clone() {
+            return self.try_routing_head_failure(lease, ctx, failure, &rh);
+        }
         let _phase = phase::enter(phase::Phase::Write);
         let code = failure.checked_code();
         let action = if failure.permanent {
@@ -1153,10 +1278,176 @@ impl Worker {
         Ok(Outcome::Failed { code, state })
     }
 
+    /// Atomic `routing_settle('fail_attempt_and_chain')` failure handler for
+    /// migration 000061 (`math_routing_heads`). Classifies the error purely in
+    /// Rust (`routing_policy::classify_failure`) and ends the attempt + updates
+    /// the chain + bumps head revision in one transaction.
+    fn try_routing_head_failure(
+        &mut self,
+        lease: &Lease,
+        ctx: Option<&JobContext>,
+        failure: &StepFailure,
+        rh: &RoutingHeadsConfig,
+    ) -> Result<Outcome> {
+        let _phase = phase::enter(phase::Phase::Write);
+        let code = failure.checked_code();
+        let class = routing_policy::classify_failure(&code);
+        let end_action = if failure.permanent
+            || matches!(class, routing_policy::FailureClass::SourceSuperseded)
+        {
+            "permanent"
+        } else {
+            "retry"
+        };
+        let (zid, chain_key, root) = if let Some(c) = ctx {
+            (c.zid, c.chain_key.as_str().to_owned(), c.root_job_id)
+        } else {
+            let row = self.db()?.query_opt(
+                "SELECT c.zid, c.chain_key, c.root_job_id \
+                 FROM public.math_job_admissions a \
+                 JOIN public.math_job_chains c ON c.env = a.env AND c.root_job_id = a.root_job_id \
+                 WHERE a.env = $1 AND a.job_id = $2",
+                &[&lease.env, &lease.job_id],
+            )?;
+            let Some(row) = row else {
+                return self.fail_in_chain(lease, None, failure);
+            };
+            (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)
+        };
+        let epoch = lease.epoch()?;
+        let Some(head) = store::read_routing_head(self.db()?, &lease.env, zid, &chain_key)? else {
+            return Ok(Outcome::Fenced);
+        };
+        let chain_row = self.db()?.query_opt(
+            "SELECT state, last_failure_reason FROM public.math_job_chains \
+             WHERE env = $1 AND root_job_id = $2",
+            &[&lease.env, &root],
+        )?;
+        let Some(chain_row) = chain_row else {
+            return Ok(Outcome::Fenced);
+        };
+        let chain_state: String = chain_row.try_get(0)?;
+        let chain_failure: Option<String> = chain_row.try_get(1)?;
+        let (target_state, target_state_reason, target_failure_reason) = if chain_state == "active"
+        {
+            match class {
+                routing_policy::FailureClass::SourceSuperseded => (
+                    Some("superseded"),
+                    Some(routing_policy::SOURCE_SUPERSEDED.to_owned()),
+                    None,
+                ),
+                routing_policy::FailureClass::Lost { record_reason } => (
+                    Some("stopped"),
+                    Some(format!("job {} is dead: {code}", lease.job_id)),
+                    record_reason.then(|| code.clone()),
+                ),
+                routing_policy::FailureClass::Permanent => (
+                    Some("stopped"),
+                    Some(format!("job {} is dead: {code}", lease.job_id)),
+                    Some(code.clone()),
+                ),
+            }
+        } else {
+            (None, None, None)
+        };
+        let mut tx = self
+            .db()?
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::ReadCommitted)
+            .start()?;
+        tx.batch_execute(store::BOUNDS)?;
+        tx.batch_execute("SET LOCAL lock_timeout='400ms'")?;
+        let reply = store::call_routing_settle(
+            &mut tx,
+            &RoutingSettleParams {
+                env: &lease.env,
+                zid,
+                chain_key: &chain_key,
+                expected_revision: head.revision,
+                build_rank: rh.build_rank,
+                build_digest: &rh.code_digest,
+                action: "fail_attempt_and_chain",
+                root_job_id: Some(root),
+                job_id: Some(lease.job_id),
+                expected_chain_state: Some(&chain_state),
+                expected_chain_failure: chain_failure.as_deref(),
+                expected_job_state: None,
+                expected_job_version: None,
+                expected_mgmt_version: None,
+                expected_attempt_id: None,
+                expected_error_code: None,
+                expected_has_attempts: None,
+                owner: Some(lease.owner_id),
+                attempt: Some(lease.attempt_id),
+                lease_epoch: Some(epoch),
+                end_action: Some(end_action),
+                end_error: Some(&code),
+                target_chain_state: target_state,
+                target_state_reason: target_state_reason.as_deref(),
+                target_failure_reason: target_failure_reason.as_deref(),
+                advance_fence: false,
+            },
+        )?;
+        match reply["outcome"].as_str() {
+            Some("ok") => {
+                let qstate = reply["queue"]["state"]
+                    .as_str()
+                    .or(reply["queue"]["outcome"].as_str())
+                    .unwrap_or("dead")
+                    .to_owned();
+                if let Err(err) = tx.commit() {
+                    if err.as_db_error().is_some() {
+                        return Err(err.into());
+                    }
+                    let wait = self.settle_wait;
+                    let settled = self.db().and_then(|db| {
+                        store::settle_attempt(db, lease, wait, &qstate, Some(&code))
+                    });
+                    if !matches!(settled, Ok(Settled::Committed)) {
+                        self.transition(
+                            lease,
+                            "running",
+                            "uncertain",
+                            Some("failure_commit_unconfirmed".into()),
+                        );
+                        return Ok(Outcome::Uncertain);
+                    }
+                }
+                Counters::bump(&self.counters.failed);
+                self.transition(lease, "running", &qstate, Some(code.clone()));
+                Ok(Outcome::Failed {
+                    code,
+                    state: qstate,
+                })
+            }
+            Some("fenced") => {
+                // Commit so pq_end_attempt's process_exit_confirmed_at persists!
+                let _ = tx.commit();
+                Counters::bump(&self.counters.fenced);
+                self.transition(lease, "running", "fenced", Some("failure_fenced".into()));
+                Ok(Outcome::Fenced)
+            }
+            Some("build_fenced" | "same_rank_digest_conflict" | "job_missing") => {
+                tx.rollback()?;
+                Counters::bump(&self.counters.fenced);
+                self.transition(lease, "running", "fenced", Some("failure_fenced".into()));
+                Ok(Outcome::Fenced)
+            }
+            other => {
+                let label = other.unwrap_or("conflict").to_owned();
+                tx.rollback()?;
+                Err(anyhow!("routing_settle_retryable {label}"))
+            }
+        }
+    }
+
     /// Stops every active chain that has a dead job, with the reason, and
     /// cancels its queued jobs. Read from the queue's state each time, so a
     /// chain is stopped even when the worker that saw its job die is gone.
     pub fn sweep_dead_chains(&mut self) -> Result<usize> {
+        if let Some(rh) = self.routing_heads.clone() {
+            return self.sweep_dead_routing_chains(&rh);
+        }
         let env = self.env().to_owned();
         let dead = store::active_chains_with_a_dead_job(self.db()?, &env)?;
         let mut stopped = 0;
@@ -1218,6 +1509,9 @@ impl Worker {
     /// logged and the sweep goes on, unless it is the database that failed:
     /// then the sweep ends with that error. Returns how many it cancelled.
     pub fn sweep_ended_chains(&mut self) -> Result<usize> {
+        if let Some(rh) = self.routing_heads.clone() {
+            return self.sweep_ended_routing_chains(&rh);
+        }
         let env = self.env().to_owned();
         let jobs = store::ended_chains_with_unstarted_jobs(self.db()?, &env)?;
         let mut cancelled = 0;
@@ -1234,6 +1528,172 @@ impl Worker {
                         return Err(e);
                     }
                 }
+            }
+        }
+        Ok(cancelled)
+    }
+
+    fn reap_routing_weights(&mut self, rh: &RoutingHeadsConfig) -> Result<usize> {
+        let env = self.env().to_owned();
+        let reaped = store::reap_routing_weights_jobs(self.db()?, &env, 100)?;
+        for (what, swept) in [
+            ("dead-chain", self.sweep_dead_routing_chains(rh)),
+            ("ended-chain", self.sweep_ended_routing_chains(rh)),
+        ] {
+            if let Err(e) = swept {
+                if of_the_database(&e).is_some() {
+                    return Err(e);
+                }
+                line(&format!("{what} sweep failed: {}", described(&e)));
+            }
+        }
+        Ok(reaped)
+    }
+
+    fn sweep_dead_routing_chains(&mut self, rh: &RoutingHeadsConfig) -> Result<usize> {
+        let env = self.env().to_owned();
+        let active_dead = store::active_routing_chains_with_terminal_tail(self.db()?, &env)?;
+        let mut settled = 0usize;
+        for (zid, chain_key, root, job_id) in active_dead {
+            let Some(head) = store::read_routing_head(self.db()?, &env, zid, &chain_key)? else {
+                continue;
+            };
+            let Some(obs) = store::observe_job_via_pd_view(self.db()?, &env, job_id)? else {
+                continue;
+            };
+            if obs.state != "dead" && obs.state != "cancelled" {
+                continue;
+            }
+            let code = obs.error_code.as_deref().unwrap_or("dead");
+            let (target_state, target_state_reason, target_failure_reason): (
+                &str,
+                String,
+                Option<String>,
+            ) = if obs.state == "cancelled" {
+                ("stopped", format!("job {job_id} is cancelled"), None)
+            } else if matches!(
+                routing_policy::classify_failure(code),
+                routing_policy::FailureClass::SourceSuperseded
+            ) {
+                (
+                    "superseded",
+                    routing_policy::SOURCE_SUPERSEDED.to_owned(),
+                    None,
+                )
+            } else {
+                ("stopped", format!("job {job_id} is dead: {code}"), None)
+            };
+            let mut tx = self
+                .db()?
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::ReadCommitted)
+                .start()?;
+            tx.batch_execute(store::BOUNDS)?;
+            let reply = store::call_routing_settle(
+                &mut tx,
+                &RoutingSettleParams {
+                    env: &env,
+                    zid,
+                    chain_key: &chain_key,
+                    expected_revision: head.revision,
+                    build_rank: rh.build_rank,
+                    build_digest: &rh.code_digest,
+                    action: "settle_chain",
+                    root_job_id: Some(root),
+                    job_id: Some(job_id),
+                    expected_chain_state: Some("active"),
+                    expected_chain_failure: None,
+                    expected_job_state: Some(&obs.state),
+                    expected_job_version: Some(obs.version),
+                    expected_mgmt_version: Some(obs.mgmt_version),
+                    expected_attempt_id: obs.attempt_id,
+                    expected_error_code: obs.error_code.as_deref(),
+                    expected_has_attempts: Some(obs.has_attempts),
+                    owner: None,
+                    attempt: None,
+                    lease_epoch: None,
+                    end_action: None,
+                    end_error: None,
+                    target_chain_state: Some(target_state),
+                    target_state_reason: Some(&target_state_reason),
+                    target_failure_reason: target_failure_reason.as_deref(),
+                    advance_fence: false,
+                },
+            )?;
+            if reply["outcome"] == "ok" {
+                tx.commit()?;
+                settled += 1;
+            } else {
+                tx.rollback()?;
+            }
+        }
+        Ok(settled)
+    }
+
+    fn sweep_ended_routing_chains(&mut self, rh: &RoutingHeadsConfig) -> Result<usize> {
+        let env = self.env().to_owned();
+        let queued = store::ended_routing_chains_queued_jobs(self.db()?, &env)?;
+        let mut cancelled = 0usize;
+        for store::EndedQueuedJob {
+            zid,
+            chain_key,
+            root_job_id: root,
+            job_id,
+            chain_state,
+            chain_failure,
+        } in queued
+        {
+            let Some(head) = store::read_routing_head(self.db()?, &env, zid, &chain_key)? else {
+                continue;
+            };
+            let Some(obs) = store::observe_job_via_pd_view(self.db()?, &env, job_id)? else {
+                continue;
+            };
+            if (obs.state != "queued" && obs.state != "retry_wait") || obs.has_attempts {
+                continue;
+            }
+            let mut tx = self
+                .db()?
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::ReadCommitted)
+                .start()?;
+            tx.batch_execute(store::BOUNDS)?;
+            let reply = store::call_routing_settle(
+                &mut tx,
+                &RoutingSettleParams {
+                    env: &env,
+                    zid,
+                    chain_key: &chain_key,
+                    expected_revision: head.revision,
+                    build_rank: rh.build_rank,
+                    build_digest: &rh.code_digest,
+                    action: "cancel_unstarted_and_supersede",
+                    root_job_id: Some(root),
+                    job_id: Some(job_id),
+                    expected_chain_state: Some(&chain_state),
+                    expected_chain_failure: chain_failure.as_deref(),
+                    expected_job_state: Some(&obs.state),
+                    expected_job_version: Some(obs.version),
+                    expected_mgmt_version: Some(obs.mgmt_version),
+                    expected_attempt_id: obs.attempt_id,
+                    expected_error_code: obs.error_code.as_deref(),
+                    expected_has_attempts: Some(obs.has_attempts),
+                    owner: None,
+                    attempt: None,
+                    lease_epoch: None,
+                    end_action: None,
+                    end_error: None,
+                    target_chain_state: None,
+                    target_state_reason: None,
+                    target_failure_reason: None,
+                    advance_fence: false,
+                },
+            )?;
+            if reply["outcome"] == "ok" {
+                tx.commit()?;
+                cancelled += 1;
+            } else {
+                tx.rollback()?;
             }
         }
         Ok(cancelled)
@@ -1284,6 +1744,9 @@ impl Worker {
     /// the tick ends there with that error. Else the reaper's count or error is
     /// returned.
     pub fn reap(&mut self) -> Result<usize> {
+        if let Some(rh) = self.routing_heads.clone() {
+            return self.reap_routing_weights(&rh);
+        }
         let owner = self.owner.to_string();
         let reaped = self.reaper.tick(
             &mut self.rpc,

@@ -69,3 +69,124 @@ pub const KIND: MathKind = MathKind::RoutingWeights;
 pub const CODE_DIGEST: &str = env!("POLIS_MATH_ROUTING_CODE_DIGEST");
 
 const _: () = assert!(CODE_DIGEST.len() == 64);
+
+pub use polis_queue_adapter::jobs::math::routing_policy as policy;
+
+/// Environment override for the monotonic worker build rank (defaults to
+/// [`RELEASE_RANK`] derived from `VERSION`). Setting a strictly higher rank on
+/// a rolled-back image enables intentional rollback without manual SQL.
+pub const ENV_BUILD_RANK: &str = "POLIS_JOBS_ROUTING_BUILD_RANK";
+/// Optional comma-separated transient retry backoff delays in seconds (for
+/// example `60,120`; default `0` for immediate repeat).
+pub const ENV_RETRY_BACKOFF_SECONDS: &str = "POLIS_JOBS_ROUTING_RETRY_BACKOFF_SECONDS";
+/// Optional minimum age in seconds before rechecking an `over_limit` capture
+/// refusal on a changed source generation (default 300).
+pub const ENV_OVER_LIMIT_RECHECK_SECONDS: &str = "POLIS_JOBS_ROUTING_OVER_LIMIT_RECHECK_SECONDS";
+/// When set to `1`, refuse startup if `QUEUE_ENV` already holds non-routing
+/// math chains.
+pub const ENV_REQUIRE_DEDICATED_ENV: &str = "POLIS_JOBS_ROUTING_REQUIRE_DEDICATED_ENV";
+
+/// Monotonic release rank derived from `VERSION` at build time
+/// (`major * 1_000_000 + minor * 1_000 + patch`).
+pub const RELEASE_RANK: i64 = parse_const_rank(env!("POLIS_MATH_ROUTING_RELEASE_RANK"));
+
+const fn parse_const_rank(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    let mut acc: i64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            panic!("invalid POLIS_MATH_ROUTING_RELEASE_RANK");
+        }
+        acc = acc * 10 + (b - b'0') as i64;
+        i += 1;
+    }
+    if acc < 1 {
+        panic!("POLIS_MATH_ROUTING_RELEASE_RANK must be positive");
+    }
+    acc
+}
+
+/// Typed runtime settings for `math_routing_heads` mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadRuntime {
+    pub build_rank: i64,
+    pub policy: policy::RoutingHeadPolicy,
+    pub require_dedicated_env: bool,
+}
+
+impl Default for HeadRuntime {
+    fn default() -> Self {
+        Self {
+            build_rank: RELEASE_RANK,
+            policy: policy::RoutingHeadPolicy::default(),
+            require_dedicated_env: true,
+        }
+    }
+}
+
+impl HeadRuntime {
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let build_rank = match get(ENV_BUILD_RANK).filter(|v| !v.trim().is_empty()) {
+            None => RELEASE_RANK,
+            Some(v) => {
+                let parsed: i64 = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{ENV_BUILD_RANK}: must be a positive integer"))?;
+                anyhow::ensure!(parsed >= 1, "{ENV_BUILD_RANK}: must be at least 1");
+                parsed
+            }
+        };
+        let transient_backoff_secs = match get(ENV_RETRY_BACKOFF_SECONDS) {
+            None => policy::RoutingHeadPolicy::default().transient_backoff_secs,
+            Some(raw) if raw.trim().is_empty() => Vec::new(),
+            Some(raw) => {
+                let mut out = Vec::new();
+                for part in raw.split(',') {
+                    let s = part.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let secs: u64 = s.parse().map_err(|_| {
+                        anyhow::anyhow!("{ENV_RETRY_BACKOFF_SECONDS}: invalid seconds value")
+                    })?;
+                    anyhow::ensure!(
+                        secs <= 86_400,
+                        "{ENV_RETRY_BACKOFF_SECONDS}: delay exceeds 86400s"
+                    );
+                    out.push(secs);
+                }
+                anyhow::ensure!(
+                    out.len() <= 8,
+                    "{ENV_RETRY_BACKOFF_SECONDS}: at most 8 retry delays supported"
+                );
+                out
+            }
+        };
+        let over_limit_recheck_secs =
+            match get(ENV_OVER_LIMIT_RECHECK_SECONDS).filter(|v| !v.trim().is_empty()) {
+                None => policy::DEFAULT_OVER_LIMIT_RECHECK_SECS,
+                Some(v) => v.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("{ENV_OVER_LIMIT_RECHECK_SECONDS}: invalid seconds value")
+                })?,
+            };
+        // Dedicated routing queue environment is unconditionally required on 000061.
+        if let Some(v) = get(ENV_REQUIRE_DEDICATED_ENV).filter(|s| !s.trim().is_empty()) {
+            anyhow::ensure!(
+                v.trim() == "1",
+                "{ENV_REQUIRE_DEDICATED_ENV}: shared routing environments are refused"
+            );
+        }
+        let require_dedicated_env = true;
+        Ok(Self {
+            build_rank,
+            policy: policy::RoutingHeadPolicy {
+                transient_backoff_secs,
+                over_limit_recheck_secs,
+            },
+            require_dedicated_env,
+        })
+    }
+}

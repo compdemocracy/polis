@@ -53,6 +53,7 @@ if [ -z "${SHADOW_GRAPH_RECOVERY_IMAGE:-}" ]; then
   SHADOW_GRAPH_RECOVERY_IMAGE="polis-test-delphi-graph-recovery:$COMPOSE_PROJECT_NAME"
   built="$SHADOW_GRAPH_RECOVERY_IMAGE"
   docker build --build-context queue-rs=queue-rs --target test --build-arg USE_CPU_TORCH=true \
+    --build-arg POLIS_VERSION="$(cat VERSION)" \
     -t "$SHADOW_GRAPH_RECOVERY_IMAGE" delphi > "$run/image-build.log" 2>&1
 fi
 started=1
