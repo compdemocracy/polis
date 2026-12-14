@@ -167,6 +167,11 @@ pub(crate) fn stopping() {
     PROCESS.stop();
 }
 
+/// True once the current stop has begun (non-mutating read for retry loops).
+pub(crate) fn is_stopping() -> bool {
+    current().stopping.load(SeqCst)
+}
+
 /// A write whose dispatch has begun: held from just before the write is
 /// spawned until it ends, however its caller fares.
 pub(crate) struct Dispatched(&'static Stop);
@@ -176,6 +181,11 @@ impl Dispatched {
     /// instead of dispatching it (see `Stop::begin`).
     pub(crate) fn begin() -> Option<Self> {
         current().begin()
+    }
+
+    /// True once the stop that owns this dispatch has begun.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.0.stopping.load(SeqCst)
     }
 }
 

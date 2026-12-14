@@ -98,6 +98,7 @@ fn app_built(
         admins,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
         identity_no_write,
         conversations: crate::post_votes::Conversations::of(&[
             "2plain",

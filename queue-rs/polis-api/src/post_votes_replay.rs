@@ -341,6 +341,7 @@ fn recorded_votes_pin_node_differences_or_pre_mutation_handoff() {
         first_contact: None,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
     });
     let mut c = db.connect();
     let app = Arc::new(app);

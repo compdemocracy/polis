@@ -305,6 +305,7 @@ impl Fixture {
             admins: vec![],
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
+            ballots: Arc::new(BallotLocks::default()),
             identity_no_write: true,
             conversations: Conversations::of(&["2fixture"]),
             identity_reads: Some(db::Pool::new(

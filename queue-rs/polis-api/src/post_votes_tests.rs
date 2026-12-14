@@ -442,6 +442,10 @@ mod first_contact_load;
 #[path = "post_votes_lost_vote_tests.rs"]
 mod lost_vote;
 
+#[cfg(feature = "db-tests")]
+#[path = "post_votes_lock_abort_tests.rs"]
+mod lock_abort;
+
 // The route observer installs a caller's state for exactly one synchronous
 // poll. Dispatch creation captures it; the detached task retains it to Drop.
 // Other callers and blocking SQL workers cannot borrow this thread-local state.

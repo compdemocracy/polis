@@ -908,6 +908,7 @@ fn is_retryable_phase1_anyhow(client: &Client, error: &anyhow::Error) -> bool {
 enum WriterTxFail {
     Phase1(postgres::Error),
     Commit(postgres::Error),
+    Rollback(postgres::Error),
 }
 
 fn run_writer_tx<T, W>(
@@ -943,10 +944,10 @@ where
                             Ok(()) => Ok(Ok(value)),
                             Err(error) => Err(WriterTxFail::Commit(error)),
                         },
-                        Ok(WriterTx::Abort(value)) => {
-                            drop(tx);
-                            Ok(Ok(value))
-                        }
+                        Ok(WriterTx::Abort(value)) => match tx.rollback() {
+                            Ok(()) => Ok(Ok(value)),
+                            Err(error) => Err(WriterTxFail::Rollback(error)),
+                        },
                         Err(error) => {
                             drop(tx);
                             Ok(Err(error))
@@ -977,6 +978,15 @@ where
             client.close_now();
             WriterAttempt::Done(Err(anyhow::anyhow!(
                 "commit acknowledgement unavailable: {error}"
+            )))
+        }
+        Err(WriterTxFail::Rollback(error)) => {
+            // A failed ROLLBACK leaves socket state uncertain; evict the
+            // connection immediately instead of returning it to `pool.idle`
+            // and fail closed rather than claiming a verified rollback reply.
+            client.close_now();
+            WriterAttempt::Done(Err(anyhow::anyhow!(
+                "rollback acknowledgement unavailable: {error}"
             )))
         }
     }
