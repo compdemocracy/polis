@@ -61,5 +61,9 @@ node "$root/queue-rs/polis-api/conformance/mixed-identity-driver.cjs" prepare
 worker=$(cd "$root/queue-rs" && cargo test --locked -p polis-auth --features db-tests --test mixed_writer --no-run --message-format=json | python3 -c 'import json,sys; print(next(x["executable"] for line in sys.stdin if (x:=json.loads(line)).get("executable")))')
 cp "$worker" "$MIXED_ARTIFACTS/bin/admission-worker"
 ("$MIXED_ARTIFACTS/bin/admission-worker" --nocapture) >"$MIXED_ARTIFACTS/rust.log" 2>&1 & pids+=("$!")
-POLIS_API_LISTEN="127.0.0.1:$MIXED_API_PORT" POLIS_API_DB_TRANSPORT=loopback POLIS_API_PARTICIPANT_READS=1 POLIS_API_VOTES_READS=1 POLIS_API_VOTES_READ_DATABASE_URL="$DATABASE_URL" "$MIXED_ARTIFACTS/bin/polis-api" >"$MIXED_ARTIFACTS/api.log" 2>&1 & pids+=("$!")
+POLIS_API_LISTEN="127.0.0.1:$MIXED_API_PORT" POLIS_API_DB_TRANSPORT=loopback \
+  POLIS_API_PARTICIPANT_READS=1 \
+  POLIS_API_COMMENT_READS=1 POLIS_API_COMMENTS_DATABASE_URL="$DATABASE_URL" \
+  POLIS_API_VOTES_READS=1 POLIS_API_VOTES_READ_DATABASE_URL="$DATABASE_URL" \
+  "$MIXED_ARTIFACTS/bin/polis-api" >"$MIXED_ARTIFACTS/api.log" 2>&1 & pids+=("$!")
 (cd "$root/server" && exec node ../queue-rs/polis-api/conformance/mixed-identity-driver.cjs run)
