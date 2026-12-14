@@ -1,0 +1,27 @@
+# Pre-routes POST /api/v3/votes before contacting polis-api-writers:5103.
+# Definitively unlisted, malformed, unsupported, and (when first contact is off)
+# tokenless requests go straight to @polis_node_api with zero writer calls;
+# only eligible listed requests proceed to @polis_api_vote_write, whose
+# no-replay rule stays unchanged.
+location @polis_api_vote_pre_route {
+    recursive_error_pages on;
+    error_page 418 = @polis_node_api;
+    if ($polis_vote_conversations = "") {
+        return 418;
+    }
+    if ($http_content_length !~ "^[1-9][0-9]{0,3}$") {
+        return 418;
+    }
+    if ($http_transfer_encoding != "") {
+        return 418;
+    }
+    if ($args != "") {
+        return 418;
+    }
+    if ($http_content_encoding != "") {
+        return 418;
+    }
+    client_body_buffer_size 16k;
+    client_body_in_single_buffer on;
+    js_content polis_vote_pre_route.route;
+}

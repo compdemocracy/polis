@@ -1,0 +1,13 @@
+# In-process pre-router for POST /api/v3/votes. Rendered into upstreams.conf
+# only when RUST_API_ROUTES selects postVotes and
+# POLIS_API_POST_VOTES_CONVERSATIONS is set.
+js_import polis_vote_pre_route from /etc/nginx/vote-pre-route.js;
+map $uri $polis_vote_conversations {
+    default "${POLIS_API_POST_VOTES_CONVERSATIONS}";
+}
+map $uri $polis_vote_identity_no_write {
+    default "${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM}";
+}
+map $uri $polis_vote_first_contact {
+    default "${POLIS_API_POST_VOTES_FIRST_CONTACT_NORM}";
+}

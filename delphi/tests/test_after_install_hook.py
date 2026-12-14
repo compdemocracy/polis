@@ -373,7 +373,20 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if "FAKE_POST_COMMENTS_SWITCH" in env:
         writers_env["POLIS_API_POST_COMMENTS"] = env["FAKE_POST_COMMENTS_SWITCH"]
     main_env = dict(main_writer_env or {})
-    proxy_env = {"RUST_API_ROUTES": rust_api_routes, **(nginx_env or {})}
+    # Mirror docker-compose.yml, which passes the vote pre-router settings to
+    # nginx-proxy from the same env document. Explicit nginx_env keys override;
+    # a None value omits a key so missing-key refusals can be tested directly.
+    proxy_env = {
+        "RUST_API_ROUTES": rust_api_routes,
+        "POLIS_API_POST_VOTES_CONVERSATIONS": writers_env.get("POLIS_API_POST_VOTES_CONVERSATIONS", ""),
+        "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": writers_env.get("POLIS_API_POST_VOTES_IDENTITY_NO_WRITE", ""),
+        "POLIS_API_POST_VOTES_FIRST_CONTACT": writers_env.get("POLIS_API_POST_VOTES_FIRST_CONTACT", ""),
+    }
+    for k, v in (nginx_env or {}).items():
+        if v is None:
+            proxy_env.pop(k, None)
+        else:
+            proxy_env[k] = v
     env["FAKE_WRITER_MODEL"] = json.dumps({"services": {
         "polis-api": {"environment": main_env},
         "polis-api-writers": {"environment": writers_env},
@@ -3221,6 +3234,29 @@ def test_with_the_vote_writer_and_the_signing_keys_on_the_main_api_keeps_keys_on
     assert writers_block == WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES
     assert main_block.count("environment:") == 1
     assert writers_block.count("environment:") == 1
+
+
+@pytest.mark.parametrize("nginx_env,expected", [
+    ({"POLIS_API_POST_VOTES_CONVERSATIONS": None}, "POLIS_API_POST_VOTES_CONVERSATIONS"),
+    ({"POLIS_API_POST_VOTES_CONVERSATIONS": "7other"}, "POLIS_API_POST_VOTES_CONVERSATIONS"),
+    ({"POLIS_API_POST_VOTES_CONVERSATIONS": ""}, "POLIS_API_POST_VOTES_CONVERSATIONS"),
+    ({"POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "0"}, "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"),
+    ({"POLIS_API_POST_VOTES_FIRST_CONTACT": "1"}, "POLIS_API_POST_VOTES_FIRST_CONTACT"),
+])
+def test_nginx_proxy_vote_pre_route_mismatch_refuses_the_deploy(tmp_path, nginx_env, expected):
+    proc, log = _writer_deploy(
+        tmp_path,
+        writer_env={
+            "POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1",
+            "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1",
+            "POLIS_API_POST_VOTES_FIRST_CONTACT": "0",
+        },
+        nginx_env=nginx_env,
+    )
+    assert proc.returncode != 0
+    assert f"The vote writer's setting {expected} is malformed or lacks what it requires" in proc.stderr
+    _replaced_nothing(log)
+    assert _check_calls(log) == []
 
 
 def test_the_delphi_box_override_never_names_the_vote_writer(tmp_path):

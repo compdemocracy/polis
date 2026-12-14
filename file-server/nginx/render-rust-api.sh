@@ -538,6 +538,47 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ] &&
   echo "ERROR RUST_API_RESOLVER: '${RUST_API_RESOLVER}' is not a list of resolver addresses. Selection rejected." >&2
   exit 1
 elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
+  rust_api_vote_pre_route=0
+  case " $rust_api_locations " in
+    *" postVotes "*)
+      if [ "${POLIS_API_POST_VOTES_CONVERSATIONS+set}" = set ]; then
+        if [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ] && ! awk '
+          BEGIN {
+            v = ENVIRON["POLIS_API_POST_VOTES_CONVERSATIONS"]
+            if (index(v, "\n") || index(v, "\r")) exit 1
+            n = split(v, a, ",")
+            for (i = 1; i <= n; i++) {
+              c = a[i]
+              if (length(c) < 1 || length(c) > 100 || c !~ /^[A-Za-z0-9]+$/ || seen[c]++) exit 1
+            }
+          }'; then
+          echo "ERROR POLIS_API_POST_VOTES_CONVERSATIONS: must be empty or unique ASCII alphanumeric conversation codes separated by commas. Selection rejected." >&2
+          exit 1
+        fi
+        case "${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-}" in
+          ""|0) POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM=0 ;;
+          1) POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM=1 ;;
+          *)
+            echo "ERROR POLIS_API_POST_VOTES_IDENTITY_NO_WRITE: must be empty, 0 or 1. Selection rejected." >&2
+            exit 1 ;;
+        esac
+        case "${POLIS_API_POST_VOTES_FIRST_CONTACT:-}" in
+          ""|0) POLIS_API_POST_VOTES_FIRST_CONTACT_NORM=0 ;;
+          1)
+            if [ "$POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM" != 1 ]; then
+              echo "ERROR POLIS_API_POST_VOTES_FIRST_CONTACT: requires POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1. Selection rejected." >&2
+              exit 1
+            fi
+            POLIS_API_POST_VOTES_FIRST_CONTACT_NORM=1 ;;
+          *)
+            echo "ERROR POLIS_API_POST_VOTES_FIRST_CONTACT: must be empty, 0 or 1. Selection rejected." >&2
+            exit 1 ;;
+        esac
+        export POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM POLIS_API_POST_VOTES_FIRST_CONTACT_NORM
+        rust_api_vote_pre_route=1
+      fi
+      ;;
+  esac
   export RUST_API_MAP_ENTRIES RUST_API_VOTE_MAP_ENTRIES
   envsubst '${RUST_API_RESOLVER} ${RUST_API_MAP_ENTRIES} ${RUST_API_VOTE_MAP_ENTRIES}' \
     <"${templates}upstreams.conf.template" >"$upstreams"
@@ -562,6 +603,11 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
     *" delphiBlocs "*)
       cat "${templates}delphiBlocs-rate.conf.template" >>"$upstreams" ;;
   esac
+  # In-process pre-router for postVotes when the conversation list is set.
+  if [ "$rust_api_vote_pre_route" = 1 ]; then
+    envsubst '${POLIS_API_POST_VOTES_CONVERSATIONS} ${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM} ${POLIS_API_POST_VOTES_FIRST_CONTACT_NORM}' \
+      <"${templates}postVotes-pre-route-http.conf.template" >>"$upstreams"
+  fi
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in
     *" postComments "*)
@@ -602,8 +648,20 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
         shadow_diverted commentsShadow /api/v3/comments \
           "${templates}comments.location.conf.template" >>"$locations" ;;
       postVotes:*)
-        read_shadow_first /api/v3/votes \
-          <"${templates}postVotes.location.conf.template" >>"$locations" ;;
+        if [ "$rust_api_vote_pre_route" = 1 ]; then
+          awk '{
+            if ($0 == "    error_page 419 = @polis_api_vote_write;") {
+              print "    error_page 419 = @polis_api_vote_pre_route;"
+            } else {
+              print
+            }
+          }' "${templates}postVotes.location.conf.template" |
+            read_shadow_first /api/v3/votes >>"$locations"
+          cat "${templates}postVotes-pre-route.conf.template" >>"$locations"
+        else
+          read_shadow_first /api/v3/votes \
+            <"${templates}postVotes.location.conf.template" >>"$locations"
+        fi ;;
       postComments:*)
         read_shadow_first /api/v3/comments \
           <"${templates}postComments.location.conf.template" >>"$locations" ;;

@@ -10,6 +10,7 @@ RUN apk add --no-cache ca-certificates \
 # upstream request; no application runtime or extra package is needed.
 RUN sed -i '1i load_module /usr/lib/nginx/modules/ngx_http_js_module.so;' /etc/nginx/nginx.conf
 COPY nginx/edge-errors.js /etc/nginx/edge-errors.js
+COPY nginx/vote-pre-route.js /etc/nginx/vote-pre-route.js
 COPY nginx/static-proxy.conf.template /etc/nginx/static-proxy.conf.template
 COPY nginx/node-proxy.conf.template /etc/nginx/node-proxy.conf.template
 

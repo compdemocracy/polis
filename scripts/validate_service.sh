@@ -159,18 +159,39 @@ containers_ready() {
 # container is the one polis-api container, whose /health has just matched
 # this revision, and it must still be the one afterwards.
 writers_list_as_asked() {
-  local id after
+  local id proxy_id after proxy_after
   id=$(ready_container_ids polis-api-writers) || return 1
   case "$id" in ""|*$'\n'*) return 1 ;; esac
+  proxy_id=$(ready_container_ids nginx-proxy) || return 1
+  case "$proxy_id" in ""|*$'\n'*) return 1 ;; esac
   { compose --profile rust-api config --format json &&
-    sudo docker inspect --format '{{json .Config.Env}}' "$id"; } |
+    sudo docker inspect --format '{{json .Config.Env}}' "$id" &&
+    sudo docker inspect --format '{{json .Config.Env}}' "$proxy_id"; } |
     jq -se "$VOTE_WRITER_CODES"'
-      "POLIS_API_POST_VOTES_CONVERSATIONS=" as $name
-      | (.[0].services["polis-api-writers"].environment.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked
-      | ([(.[1] // [])[] | select(startswith($name)) | .[($name | length):]] | last | codes) as $running
-      | $asked != null and $running != null and $asked == $running' > /dev/null 2>&1 || return 1
+      def sw: if . == null or . == "" or . == "0" then false elif . == "1" then true else null end;
+      def envval($arr; $k): [($arr // [])[] | select(startswith($k + "=")) | .[($k | length) + 1:]] | last;
+      def envhas($arr; $k): [($arr // [])[] | select(startswith($k + "="))] | length > 0;
+      (.[0].services["polis-api-writers"].environment // {}) as $we
+      | (.[0].services["nginx-proxy"].environment // {}) as $pe
+      | ($we.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked
+      | ($we.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw) as $asked_id
+      | ($we.POLIS_API_POST_VOTES_FIRST_CONTACT | sw) as $asked_fc
+      | (envval(.[1]; "POLIS_API_POST_VOTES_CONVERSATIONS") | codes) as $running
+      | (envval(.[2]; "POLIS_API_POST_VOTES_CONVERSATIONS") | codes) as $proxy_running
+      | (envval(.[2]; "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE") | sw) as $proxy_id
+      | (envval(.[2]; "POLIS_API_POST_VOTES_FIRST_CONTACT") | sw) as $proxy_fc
+      | $asked != null and $running != null and $proxy_running != null
+        and $asked_id != null and $asked_fc != null
+        and ($pe | has("POLIS_API_POST_VOTES_CONVERSATIONS"))
+        and ($pe.POLIS_API_POST_VOTES_CONVERSATIONS | codes) == $asked
+        and ($pe.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw) == $asked_id
+        and ($pe.POLIS_API_POST_VOTES_FIRST_CONTACT | sw) == $asked_fc
+        and envhas(.[2]; "POLIS_API_POST_VOTES_CONVERSATIONS")
+        and $asked == $running and $asked == $proxy_running
+        and $proxy_id == $asked_id and $proxy_fc == $asked_fc' > /dev/null 2>&1 || return 1
   after=$(ready_container_ids polis-api-writers) || return 1
-  [ "$after" = "$id" ]
+  proxy_after=$(ready_container_ids nginx-proxy) || return 1
+  [ "$after" = "$id" ] && [ "$proxy_after" = "$proxy_id" ]
 }
 polis_api_ready() {
     if ! containers_ready polis-api; then

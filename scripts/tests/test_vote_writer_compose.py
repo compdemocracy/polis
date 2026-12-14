@@ -198,6 +198,12 @@ class VoteWriterCompose(unittest.TestCase):
         # Required writer switches and runtime settings still arrive cleanly.
         self.assertEqual(writers["POLIS_API_POST_VOTES"], "1")
         self.assertEqual(writers["POLIS_API_POST_VOTES_CONVERSATIONS"], "2demo1")
+        proxy = services["nginx-proxy"]["environment"]
+        self.assertEqual(proxy["POLIS_API_POST_VOTES_CONVERSATIONS"], "2demo1")
+        self.assertEqual(proxy["POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"], "")
+        self.assertEqual(proxy["POLIS_API_POST_VOTES_FIRST_CONTACT"], "")
+        for secret_key in ("DATABASE_URL", "JWT_PUBLIC_KEY", "JWT_PRIVATE_KEY", "POLIS_API_POST_VOTES_DATABASE_URL"):
+            self.assertNotIn(secret_key, proxy)
         self.assertEqual(writers["POLIS_API_POST_COMMENTS"], "1")
         self.assertEqual(writers["MATH_ENV"], "python")
         self.assertEqual(writers["ADMIN_UIDS"], "[]")

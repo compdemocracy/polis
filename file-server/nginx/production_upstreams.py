@@ -436,6 +436,7 @@ def check(root):
     for path in paths:
         if path in (folder / 'rust-api/upstreams.conf.template',
                     folder / 'rust-api/postComments-target.conf.template',
+                    folder / 'rust-api/postVotes-pre-route-http.conf.template',
                     folder / 'rust-api/shadow-mirror.conf.template',
                     folder / 'rust-api/shadow-read-mirror.conf.template'):
             continue  # Their placeholders are checked after the real renderer.
@@ -460,13 +461,17 @@ def check(root):
         # Every route together; then every shadow the renderer knows, with every
         # route that is not refused beside it.
         shadows = sorted(re.findall(r'^    ([A-Za-z0-9]+Shadow)\)$', renderer, re.M))
-        selections = [('rendered', routes)]
+        selections = [('rendered', routes), ('rendered-vote-pre-route', routes)]
         if shadows:
             refused = {SHADOW_CONFLICTS.get(name) for name in shadows}
             selections.append(('rendered-shadow', [r for r in routes if r not in refused] + shadows))
         for label, selection in selections:
             env = {'PATH': os.environ['PATH'], 'RUST_API_ROUTES': ','.join(selection),
                    'RUST_API_UPSTREAM': upstreams[0], **defaults}
+            if label == 'rendered-vote-pre-route':
+                env['POLIS_API_POST_VOTES_CONVERSATIONS'] = '2demo1'
+                env['POLIS_API_POST_VOTES_IDENTITY_NO_WRITE'] = '1'
+                env['POLIS_API_POST_VOTES_FIRST_CONTACT'] = '0'
             result = subprocess.run(['sh', str(script), str(temp / label)], env=env,
                                     capture_output=True, text=True)
             require(result.returncode == 0,
@@ -484,4 +489,4 @@ def check(root):
     require(not missing, f'nginx upstreams absent from production web role: {sorted(missing)}; configs: {details}')
     return {'hosts': sorted(hosts), 'web_services': sorted(services),
             'source_configs': len(paths), 'rendered_routes': len(routes),
-            'shadow_selections': len(selections) - 1, 'shadows': shadows}
+            'shadow_selections': sum(1 for label, _ in selections if label.startswith('rendered-shadow')), 'shadows': shadows}
