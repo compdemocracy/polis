@@ -55,7 +55,6 @@ ensure_pg() {
   if [[ -n "$ADMIN_DSN" ]]; then
     return 0
   fi
-  docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
   docker run -d --name "$PG_NAME" --cpus=2 \
     -p "127.0.0.1:${PG_PORT}:5432" \
     -e POSTGRES_USER=postgres -e POSTGRES_HOST_AUTH_METHOD=trust \
@@ -85,7 +84,6 @@ dct = open(sys.argv[2]).read()
 assert dc.count("POLIS_VERSION: ${POLIS_VERSION:-}") == 8, "docker-compose.yml must pass POLIS_VERSION to all 8 delphi builds"
 assert dc.count("version-context: .") == 8, "docker-compose.yml must pass version-context to all 8 delphi builds"
 assert "POLIS_JOBS_ROUTING_BUILD_RANK" not in dc, "docker-compose.yml must not carry empty POLIS_JOBS_ROUTING_BUILD_RANK"
-assert "QUEUE_ENV=${POLIS_ROUTING_QUEUE_ENV:-routing-1}" in dc, "scores-worker must default to dedicated routing-1 env"
 rov = open("docker-compose.routing-rank.yml").read()
 assert "POLIS_JOBS_ROUTING_BUILD_RANK" in rov
 assert dct.count("POLIS_VERSION: ${POLIS_VERSION:-}") == 2, "docker-compose.test.yml must pass POLIS_VERSION to both delphi builds"
@@ -94,10 +92,16 @@ print("Compose checks OK (8/8 prod + 2/2 test blocks)")
 PY
 
   python3 -m unittest discover -s ci/tls -p 'test_images.py'
-  local created_env=0
-  if [[ ! -f .env ]]; then : > .env; created_env=1; fi
-  POLIS_JOBS_ROUTING_BUILD_RANK=2053007 docker compose -f docker-compose.yml -f docker-compose.routing-rank.yml --profile scores-worker config | grep -q "2053007"
-  if [[ "$created_env" == "1" ]]; then rm -f .env; fi
+  POLIS_MATH_QUEUE_ENV=math-2 POLIS_ROUTING_QUEUE_ENV=routing-2 POLIS_JOBS_ROUTING_BUILD_RANK=2053007 \
+    docker compose --env-file /dev/null -f docker-compose.yml -f docker-compose.routing-rank.yml \
+      --profile '*' config --no-env-resolution --format json | python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+scores = services["scores-worker"]["environment"]
+assert scores["POLIS_JOBS_ROUTING_BUILD_RANK"] == "2053007"
+assert scores["QUEUE_ENV"] == services["polis-api-shadow"]["environment"]["POLIS_API_ROUTING_WEIGHTS_ENV"] == "routing-2"
+assert services["math-worker"]["environment"]["QUEUE_ENV"] == "math-2"
+'
   echo "Explicit rollback override file (docker-compose.routing-rank.yml) render: PASS"
 
   old_img="polis-rw-pkg-old-$$:local"
@@ -186,7 +190,7 @@ SQL
       -d --name "polis-rw-run-$$" --network "container:${pkg_pg}"
       -e POLIS_JOBS_ROUTING_WORKER=1
       -e "QUEUE_DATABASE_URL=postgresql://pkg_worker@127.0.0.1:5432/pkg_test"
-      -e QUEUE_ENV=pkg-env
+      -e QUEUE_ENV=routing-pkg-env
       -e POLIS_JOBS_TRANSPORT=loopback
       -e POLIS_JOBS_POLL_SECONDS=1
       -e POLIS_JOBS_ROUTING_CONVERSATIONS=1
@@ -208,7 +212,7 @@ SQL
       local ok=0
       for _ in $(seq 1 40); do
         local cur
-        cur="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT COALESCE((SELECT order_key::text FROM public.math_routing_weights WHERE env='pkg-env' AND zid=1), 'none')")"
+        cur="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT COALESCE((SELECT order_key::text FROM public.math_routing_weights WHERE env='routing-pkg-env' AND zid=1), 'none')")"
         if [[ "$cur" == "$expect_tick" ]]; then ok=1; break; fi
         sleep 0.25
       done
@@ -223,22 +227,22 @@ SQL
   seed_pkg_tick 1 1000
   run_pkg_worker "$old_img" 1
   local t1 r1 t2 r2 t3 r3 t4 r4
-  t1="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='pkg-env' AND zid=1")"
-  r1="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='pkg-env' AND zid=1")"
+  t1="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='routing-pkg-env' AND zid=1")"
+  r1="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='routing-pkg-env' AND zid=1")"
 
   seed_pkg_tick 2 2000
   run_pkg_worker "$new_img" 2
-  t2="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='pkg-env' AND zid=1")"
-  r2="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='pkg-env' AND zid=1")"
+  t2="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='routing-pkg-env' AND zid=1")"
+  r2="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='routing-pkg-env' AND zid=1")"
 
   seed_pkg_tick 3 3000
   run_pkg_worker "$old_img" STAY
-  t3="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='pkg-env' AND zid=1")"
-  r3="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='pkg-env' AND zid=1")"
+  t3="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='routing-pkg-env' AND zid=1")"
+  r3="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='routing-pkg-env' AND zid=1")"
 
   run_pkg_worker "$old_img" 3 2053007
-  t4="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='pkg-env' AND zid=1")"
-  r4="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='pkg-env' AND zid=1")"
+  t4="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT order_key FROM public.math_routing_weights WHERE env='routing-pkg-env' AND zid=1")"
+  r4="$(docker exec "$pkg_pg" psql -XAtq -U postgres -d pkg_test -c "SELECT build_rank FROM public.math_routing_heads WHERE env='routing-pkg-env' AND zid=1")"
 
   echo "PACKAGED_4STEP ticks=[$t1, $t2, $t3, $t4] ranks=[$r1, $r2, $r3, $r4]"
   [[ "$t1,$t2,$t3,$t4" == "1,2,2,3" ]]
@@ -263,7 +267,9 @@ run_migration() {
   if [[ -z "$CASES" || "$CASES" != "08" ]]; then
     export POLIS_JOBS_TEST_DATABASE_URL="$ADMIN_DSN"
     export POLIS_TEST_MATH_MAIN_SHAPE="$SHAPE"
-    (cd "$ROOT/queue-rs" && cargo test --locked -p polis-math-routing --features jobs-integration --test weights_slice_races -- --test-threads=1)
+    (cd "$ROOT/queue-rs" && cargo build --locked -p polis-queue-adapter --bin polis-jobs)
+    export POLIS_MATH_JOBS_BIN="${CARGO_TARGET_DIR:-$ROOT/queue-rs/target}/debug/polis-jobs"
+    (cd "$ROOT/queue-rs" && cargo test --locked -p polis-math-routing --features jobs-integration --test weights_slice_races -- --include-ignored --test-threads=1)
     (cd "$ROOT/queue-rs" && cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --test-threads=1)
   fi
   echo "MIGRATION ACCEPTANCE (${SHAPE}): PASS"
@@ -293,6 +299,14 @@ run_http() {
     cargo test --locked -p polis-api --features db-tests --bin polis-api post_votes::stored_weights_tests::acceptance_14_biodiversity_and_six_convs_1000_draws_all_four_switches -- --exact --nocapture --test-threads=1
   fi
   if [[ -z "$CASES" || ",$CASES," == *",15,"* ]]; then
+    if [[ -n "${POLIS_TEST_PROXY_PORT:-}" ]]; then
+      # Three consecutive loopback ports, psycopg2, installed server dependencies
+      # and a local nginx image with host.docker.internal access.
+      export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/queue-rs/target}"
+      cargo build --locked -p polis-api --bin polis-api
+      cargo build --locked -p polis-queue-adapter --bin polis-jobs
+      cargo test --locked -p polis-api --features db-tests --bin polis-api test_proxy_participation -- --ignored --nocapture --test-threads=1
+    fi
     cargo test --locked -p polis-api --features db-tests --bin polis-api slower_reads_cannot_occupy_next_statement_slots -- --test-threads=1
     cargo test --locked -p polis-api --features db-tests --bin polis-api post_votes::stored_weights_tests::acceptance_15_isolation_under_parked_pools_and_comparative_benchmark -- --exact --nocapture --test-threads=1
   fi

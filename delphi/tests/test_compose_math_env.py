@@ -79,6 +79,9 @@ def _interpolate(value: str, env: dict) -> str:
             return raw
         return match["arg"] if match["op"] in (":-", "-") else ""
 
+    # The routing queue has a nested default while the worker is disabled.
+    if value == "${POLIS_ROUTING_QUEUE_ENV:-${POLIS_MATH_QUEUE_ENV:-math-1}}":
+        return env.get("POLIS_ROUTING_QUEUE_ENV") or env.get("POLIS_MATH_QUEUE_ENV") or "math-1"
     return _INTERPOLATION.sub(replace, value)
 
 
@@ -812,7 +815,7 @@ def test_the_math_worker_is_off_in_an_environment_without_its_settings():
         "POLIS_JOBS_ENABLED": "1", "POLIS_JOBS_MATH_WORKER": "0", "POLIS_JOBS_WORKER_CLASS": "math_compute",
         "POLIS_JOBS_MATH_KINDS": "math_pca,math_kmeans,math_repness", "POLIS_JOBS_MATH_CONVERSATIONS": "",
         "POLIS_JOBS_MATH_ENV": "python", "POLIS_JOBS_MATH_STEP_MAX_SECONDS": "", "POLIS_JOBS_DATABASE_PACE": "",
-        "QUEUE_ENV": "routing-1",
+        "QUEUE_ENV": "math-1",
         "QUEUE_DATABASE_URL": "", "POLIS_JOBS_TRANSPORT": "tls", "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem",
         "POLIS_JOBS_HOST_ALLOWLIST": "db.internal"}
     # No env_file: a key that is not listed never reaches it. The largest
@@ -903,7 +906,9 @@ def _math_worker_composed(document, changes=None) -> dict:
     """What the hook reads: every service the read-back's profiles compose
     that names a job queue login or env, with this document."""
     names = ("delphi", "math-python", "delphi-shadow", "delphi-shadow-graph", "delphi-shadow-scheduler",
-             "delphi-derived-worker", MATH_WORKER, SCORES_WORKER)
+             "delphi-derived-worker", MATH_WORKER)
+    if "POLIS_JOBS_ROUTING_WORKER" in document:
+        names += (SCORES_WORKER,)
     services = {name: {"environment": _environment("docker-compose.yml", name, document)} for name in names}
     # The server takes the whole document (env_file).
     services["server"] = {"environment": dict(document)}
@@ -964,7 +969,7 @@ def test_the_hooks_math_worker_read_back_passes_settings_that_can_work(extra):
     ({}, {"POLIS_JOBS_MATH_ENV": "prod"}, "POLIS_JOBS_MATH_ENV"),
     # An env of another service, or one the shadow's storage budget counts.
     *[({"POLIS_MATH_QUEUE_ENV": bad}, None, "QUEUE_ENV") for bad in (
-        "served-1", "capacity-1", "shadow-delphi-1", "shadow-graph-1", "shadow-math-1", "Math 1", "m" * 65)],
+        "routing-x", "served-1", "capacity-1", "shadow-delphi-1", "shadow-graph-1", "shadow-math-1", "Math 1", "m" * 65)],
     # No login, or one another service has (whatever the rest of the URL says).
     *[({"POLIS_MATH_QUEUE_DATABASE_URL": bad}, None, "QUEUE_DATABASE_URL") for bad in (
         "", "  ", MATH_WORKER_DOCUMENT["QUEUE_DATABASE_URL"], MATH_WORKER_DOCUMENT["DATABASE_URL"],
@@ -1003,6 +1008,7 @@ def test_the_hooks_math_worker_read_back_names_several_and_survives_a_missing_se
 
 STORED_WEIGHTS = '{"rule":"stored-weights/1","params":{},"terms":[]}'
 SCORES_WORKER_DOCUMENT = {
+    "POLIS_ROUTING_QUEUE_ENV": "routing-1",
     **{k: v for k, v in MATH_WORKER_DOCUMENT.items() if not k.startswith("POLIS_JOBS_MATH")},
     "POLIS_JOBS_ROUTING_WORKER": "1",
     "POLIS_JOBS_ROUTING_CONVERSATIONS": "101, 303",
@@ -1031,7 +1037,17 @@ def test_the_scores_worker_is_off_in_an_environment_without_its_settings():
 
 
 @requires_checkout
-def test_the_scores_worker_and_the_math_worker_have_one_login_env_and_label():
+@pytest.mark.parametrize("overrides,expected", [
+    ({}, "math-1"), ({"POLIS_MATH_QUEUE_ENV": "math-2"}, "math-2"),
+    ({"POLIS_MATH_QUEUE_ENV":"math-2", "POLIS_ROUTING_QUEUE_ENV":"routing-2"}, "routing-2"),
+])
+def test_scores_and_shadow_share_scope(overrides, expected):
+    assert _environment("docker-compose.yml", SCORES_WORKER, overrides)["QUEUE_ENV"] == expected
+    assert _environment("docker-compose.yml", "polis-api-shadow", overrides)["POLIS_API_ROUTING_WEIGHTS_ENV"] == expected
+
+
+@requires_checkout
+def test_the_scores_worker_and_the_math_worker_share_login_and_label_only():
     document = dict(SCORES_WORKER_DOCUMENT, MATH_PYTHON_ENV=PROBE, POLIS_MATH_QUEUE_ENV="math-2", POLIS_ROUTING_QUEUE_ENV="routing-2")
     scores, math = (_environment("docker-compose.yml", name, document) for name in (SCORES_WORKER, MATH_WORKER))
     assert scores["POLIS_JOBS_ROUTING_WORKER"] == "1" and math["POLIS_JOBS_MATH_WORKER"] == "0"
@@ -1144,7 +1160,7 @@ def test_the_hooks_scores_worker_read_back_passes_settings_that_can_work(extra):
     ({"MATH_ENV": ""}, None, "POLIS_JOBS_ROUTING_MATH_ENV"),
     ({"MATH_PYTHON_ENV": PROBE}, None, "POLIS_JOBS_ROUTING_MATH_ENV"),
     *[({"POLIS_ROUTING_QUEUE_ENV": bad}, None, "QUEUE_ENV") for bad in (
-        "math-1", "served-1", "capacity-1", "shadow-math-1", "Math 1", "m" * 65)],
+        "", "routing-", "dedicated", "math-1", "served-1", "capacity-1", "shadow-math-1", "Math 1", "m" * 65)],
     # The math worker alone may have its login.
     *[({"POLIS_MATH_QUEUE_DATABASE_URL": bad}, None, "QUEUE_DATABASE_URL") for bad in (
         "", "  ", MATH_WORKER_DOCUMENT["QUEUE_DATABASE_URL"], MATH_WORKER_DOCUMENT["DATABASE_URL"],
@@ -1164,7 +1180,7 @@ def test_the_hooks_scores_worker_read_back_names_each_wrong_setting_and_no_value
 @requires_after_install
 @requires_jq
 @pytest.mark.parametrize("worker", [MATH_WORKER, SCORES_WORKER])
-def test_only_the_two_workers_may_share_the_login_and_the_env(worker):
+def test_neither_worker_may_share_its_environment_with_another_service(worker):
     # The same login and env on any third service is still refused, for both.
     document = {**SCORES_WORKER_DOCUMENT, "POLIS_JOBS_MATH_WORKER": "1", "POLIS_JOBS_MATH_CONVERSATIONS": "101"}
     composed = _math_worker_composed(document)

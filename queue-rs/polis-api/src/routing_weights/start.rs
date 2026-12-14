@@ -278,46 +278,16 @@ impl Start {
         }
     }
 
-    /// Reads the numbers of the conversations `codes` on `pool`, then starts
-    /// the loader for them. When `POLIS_API_ROUTING_CONVERSATIONS_FILE` is set,
-    /// the file is authoritative (no silent fallback to env codes on read error,
-    /// empty startup is permitted, and removals evict warm plans even while the
-    /// database is down).
+    /// Only the deployment can grant membership. A local file can remove
+    /// entries from that set. An unreadable or oversized filter admits none.
     pub(crate) async fn run(self, pool: Arc<db::Pool>, codes: Vec<String>) {
+        if codes.len() > MAX_CONFIGURED_CHAINS {
+            return not_started(&self.log, "too_many_conversations");
+        }
+        let allowed: BTreeSet<_> = codes.into_iter().collect();
         let initial_codes = match &self.conversations_file {
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(raw) => {
-                    let parsed = parse_conversation_codes(&raw);
-                    if parsed.len() > MAX_CONFIGURED_CHAINS {
-                        (self.log)(
-                            &serde_json::json!({
-                                "event": "routing_weights_allowlist_over_cap",
-                                "listed": parsed.len(),
-                                "max": MAX_CONFIGURED_CHAINS,
-                            })
-                            .to_string(),
-                        );
-                        Vec::new()
-                    } else {
-                        parsed
-                    }
-                }
-                Err(_) => {
-                    (self.log)(
-                        &serde_json::json!({
-                            "event": "routing_weights_allowlist_unreadable",
-                        })
-                        .to_string(),
-                    );
-                    Vec::new()
-                }
-            },
-            None => {
-                if codes.len() > MAX_CONFIGURED_CHAINS {
-                    return not_started(&self.log, "too_many_conversations");
-                }
-                codes
-            }
+            Some(path) => filtered_codes(path, &allowed, &self.log),
+            None => allowed.iter().cloned().collect(),
         };
         let resolved: BTreeMap<String, i32> = if initial_codes.is_empty() {
             BTreeMap::new()
@@ -361,11 +331,17 @@ impl Start {
                 tokio::time::sleep(wait).await;
             }
         };
-        self.begin(resolved, initial_codes.len(), pool);
+        self.begin(resolved, initial_codes.len(), pool, allowed);
     }
 
     /// Starts the loader for the resolved conversations.
-    fn begin(self, resolved: BTreeMap<String, i32>, listed: usize, pool: Arc<db::Pool>) {
+    fn begin(
+        self,
+        resolved: BTreeMap<String, i32>,
+        listed: usize,
+        pool: Arc<db::Pool>,
+        allowed: BTreeSet<String>,
+    ) {
         let found: BTreeSet<i32> = resolved.values().copied().collect();
         if found.is_empty() && self.conversations_file.is_none() {
             return not_started(&self.log, "no_listed_conversation_exists");
@@ -409,20 +385,9 @@ impl Start {
             let log_ref = Arc::clone(&self.log);
             let rt_handle = tokio::runtime::Handle::try_current().ok();
             loader = loader.with_reloader(Box::new(move |connected: bool| {
-                let raw = std::fs::read_to_string(&path).ok()?;
-                let parsed = parse_conversation_codes(&raw);
-                if parsed.len() > MAX_CONFIGURED_CHAINS {
-                    (log_ref)(
-                        &serde_json::json!({
-                            "event": "routing_weights_allowlist_over_cap",
-                            "listed": parsed.len(),
-                            "max": MAX_CONFIGURED_CHAINS,
-                        })
-                        .to_string(),
-                    );
-                    return None;
-                }
-                let desired_codes: BTreeSet<String> = parsed.into_iter().collect();
+                let desired_codes: BTreeSet<_> = filtered_codes(&path, &allowed, &log_ref)
+                    .into_iter()
+                    .collect();
                 // Prune removed code mappings immediately (bounded memory!).
                 known_codes.retain(|c, _| desired_codes.contains(c));
                 let missing: Vec<String> = desired_codes
@@ -505,6 +470,26 @@ impl Start {
     }
 }
 
+fn filtered_codes(
+    path: &std::path::Path,
+    allowed: &BTreeSet<String>,
+    log: &LogSink,
+) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        log(r#"{"event":"routing_weights_allowlist_unreadable"}"#);
+        return Vec::new();
+    };
+    let parsed = parse_conversation_codes(&raw);
+    if parsed.len() > MAX_CONFIGURED_CHAINS {
+        log(r#"{"event":"routing_weights_allowlist_over_cap"}"#);
+        return Vec::new();
+    }
+    parsed
+        .into_iter()
+        .filter(|code| allowed.contains(code))
+        .collect()
+}
+
 fn not_started(log: &LogSink, reason: &str) {
     log(&serde_json::json!({"event": "routing_weights_not_started", "reason": reason}).to_string());
 }
@@ -517,3 +502,23 @@ pub(crate) fn log() -> LogSink {
 #[cfg(test)]
 #[path = "start_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[test]
+fn file_only_narrows_deployed_membership() {
+    let allowed = BTreeSet::from(["listed".to_owned()]);
+    let path = std::env::temp_dir().join(format!("routing-list-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&path, "listed,unlisted").unwrap();
+    assert_eq!(filtered_codes(&path, &allowed, &log()), ["listed"]);
+    std::fs::write(
+        &path,
+        (0..=MAX_CONFIGURED_CHAINS)
+            .map(|i| format!("extra{i}\n"))
+            .collect::<String>()
+            + "listed",
+    )
+    .unwrap();
+    assert!(filtered_codes(&path, &allowed, &log()).is_empty());
+    std::fs::remove_file(&path).unwrap();
+    assert!(filtered_codes(&path, &allowed, &log()).is_empty());
+}

@@ -39,8 +39,8 @@ BEGIN
   FROM public.migrations
   WHERE name = '000061_add_math_routing_heads.sql';
 
-  IF NOT FOUND OR v_checksum IS DISTINCT FROM '0741abf3f1987d6d3fe0a942e37427ed32c9115a8850c7a90f383c04fe9107f8' OR v_status NOT IN ('APPLIED', 'ADOPTED') THEN
-    RAISE EXCEPTION 'cannot reverse 000061: public.migrations row for 000061_add_math_routing_heads.sql is missing or checksum mismatch (found %, expected 0741abf3f1987d6d3fe0a942e37427ed32c9115a8850c7a90f383c04fe9107f8)', COALESCE(v_checksum, '<null>');
+  IF NOT FOUND OR v_checksum IS DISTINCT FROM '8640f2a278d4e5f80654c0e6b3853c490ef2e74eea3b0efd05935ef9f306412a' OR v_status NOT IN ('APPLIED', 'ADOPTED') THEN
+    RAISE EXCEPTION 'cannot reverse 000061: public.migrations row for 000061_add_math_routing_heads.sql is missing or checksum mismatch (found %, expected 8640f2a278d4e5f80654c0e6b3853c490ef2e74eea3b0efd05935ef9f306412a)', COALESCE(v_checksum, '<null>');
   END IF;
 
   SELECT count(*) INTO v_later
@@ -121,6 +121,19 @@ BEGIN
 
   IF v_bad_tails > 0 THEN
     RAISE EXCEPTION 'cannot reverse 000061: % active routing_weights chain(s) have unsettled or ambiguous tails', v_bad_tails;
+  END IF;
+
+  -- Match the selector's effective root, including its tie break. An older
+  -- operator transition remains as history after the replacement is admitted.
+  IF EXISTS (
+    SELECT FROM (
+      SELECT DISTINCT ON (env,zid,chain_key) state, state_reason
+      FROM public.math_job_chains WHERE kind = 'routing_weights'
+      ORDER BY env,zid,chain_key,(state = 'active') DESC,created_at DESC,root_job_id DESC
+    ) effective
+    WHERE state = 'superseded' AND state_reason = 'operator_rearmed'
+  ) THEN
+    RAISE EXCEPTION 'cannot reverse 000061: unconsumed operator rearm';
   END IF;
 
   -- Legacy 000060 recoverability check: refuse reversal if any retained stop,
@@ -387,7 +400,7 @@ DECLARE
 BEGIN
   DELETE FROM public.migrations
   WHERE name = '000061_add_math_routing_heads.sql'
-    AND checksum = '0741abf3f1987d6d3fe0a942e37427ed32c9115a8850c7a90f383c04fe9107f8';
+    AND checksum = '8640f2a278d4e5f80654c0e6b3853c490ef2e74eea3b0efd05935ef9f306412a';
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
   IF v_deleted <> 1 THEN
     RAISE EXCEPTION 'cannot reverse 000061: expected 1 deleted public.migrations row, got %', v_deleted;

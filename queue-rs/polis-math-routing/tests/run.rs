@@ -52,7 +52,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const ENV: &str = "test";
+const ENV: &str = "routing-test";
 const LABEL: &str = "prod";
 const ZID: i32 = 1;
 const LOGIN: &str = "polis_routing_run_test";
@@ -680,7 +680,7 @@ fn a_lost_lease_write_writes_nothing() {
             &[&ENV, &job.job_id],
         )
         .unwrap();
-        su.query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])
+        su.query_one("SELECT public.pq_reap('routing-test',NULL,100,'math_compute')", &[])
             .unwrap();
         None
     }));
@@ -1296,8 +1296,11 @@ fn expire(su: &mut Client, job: Uuid) {
         &[&ENV, &job],
     )
     .unwrap();
-    su.query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])
-        .unwrap();
+    su.query_one(
+        "SELECT public.pq_reap('routing-test',NULL,100,'math_compute')",
+        &[],
+    )
+    .unwrap();
 }
 
 /// Claims the one waiting job and loses it.

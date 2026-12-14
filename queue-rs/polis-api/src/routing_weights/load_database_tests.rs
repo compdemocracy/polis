@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) const ENV: &str = "test";
+pub(crate) const ENV: &str = "routing-test";
 const MATH_ENV: &str = "prod";
 const ZID: i32 = 4242;
 
@@ -1774,7 +1774,7 @@ fn allowlist_file_evicts_while_db_down_retries_failed_adds_and_starts_empty() {
         proxy_stop: Arc::clone(&proxy_stop),
         file_path: file_path.clone(),
     };
-    rt.block_on(start.run(Arc::clone(&lookup_pool), vec!["ignored_env_code".into()]));
+    rt.block_on(start.run(Arc::clone(&lookup_pool), vec![code_a.into(), code_b.into()]));
 
     // Wait for loader started with 0 chains (did NOT fall back to env code).
     let t0 = Instant::now();
@@ -1804,7 +1804,7 @@ fn allowlist_file_evicts_while_db_down_retries_failed_adds_and_starts_empty() {
         }
     }
     std::thread::sleep(Duration::from_millis(150));
-    std::fs::write(&file_path, format!("{code_b}\n")).unwrap();
+    std::fs::remove_file(&file_path).unwrap();
 
     // code_a MUST evict from RAM within 2 s EVEN WHILE DB IS COMPLETELY DOWN!
     let t2 = Instant::now();
@@ -1814,8 +1814,9 @@ fn allowlist_file_evicts_while_db_down_retries_failed_adds_and_starts_empty() {
     assert_eq!(
         scores.lookup_plan(zid_a).err(),
         Some("not_configured"),
-        "removed conversation must evict from warm RAM even while DB is down"
+        "unreadable filter must evict from warm RAM even while DB is down"
     );
+    std::fs::write(&file_path, format!("{code_b}\n")).unwrap();
     assert_eq!(scores.lookup_plan(zid_b).err(), Some("not_configured"));
 
     // 4. Restore DB -> failed addition (code_b) was NOT forgotten; loads automatically!

@@ -78,9 +78,8 @@ pub(crate) const ENV_DATABASE_URL: &str = "POLIS_API_ROUTING_WEIGHTS_DATABASE_UR
 pub(crate) const ENV_PASSWORD_FILE: &str = "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE";
 /// The cache's byte budget (default `DEFAULT_CACHE_BYTES`, 256 MiB).
 pub(crate) const ENV_CACHE_BYTES: &str = "POLIS_API_ROUTING_PLAN_CACHE_BYTES";
-/// Optional file holding newline- or comma-separated conversation codes for
-/// off-request allowlist reload and immediate warm cache eviction (works even
-/// while the database is unreachable).
+/// Optional filter over deployed conversation codes. Missing or unreadable
+/// filters evict all configured plans on the next background reload.
 pub(crate) const ENV_CONVERSATIONS_FILE: &str = "POLIS_API_ROUTING_CONVERSATIONS_FILE";
 /// Upper bound on refused-refresh retries dispatched per `WAIT_SLICE`.
 const MAX_DIRTY_RETRIES_PER_SLICE: usize = 4;

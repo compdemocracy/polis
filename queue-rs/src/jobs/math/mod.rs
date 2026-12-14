@@ -421,33 +421,50 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
     }
     let schema_mode = store::detect_routing_schema_mode(&mut db)
         .map_err(|e| StartError::Config(e.to_string()))?;
-    let routing_heads = if let Some(rh) = cfg.routing_heads.as_ref() {
-        match schema_mode {
-            RoutingSchemaMode::ComputedHeads => {
-                if store::has_non_routing_chains(&mut db, &cfg.env)
-                    .map_err(|e| StartError::Unreachable(e.to_string()))?
-                {
-                    return Err(StartError::Config(format!(
-                        "routing_weights_shared_env: env {:?} already contains non-routing math chains; routing_weights requires a dedicated queue environment",
-                        cfg.env
-                    )));
-                }
-                Some(rh.clone())
-            }
-            RoutingSchemaMode::Legacy => None,
-        }
-    } else {
-        if schema_mode == RoutingSchemaMode::ComputedHeads
-            && store::has_routing_weights_chains_or_heads(&mut db, &cfg.env)
-                .map_err(|e| StartError::Unreachable(e.to_string()))?
+    // Class-wide recovery can run before either producer writes a row. Partition
+    // names independently of startup order and keep checking historical rows.
+    let routing = cfg.math_kinds.contains(&MathKind::RoutingWeights);
+    if routing
+        && (cfg.math_kinds.len() != 1
+            || !cfg.env.starts_with("routing-")
+            || cfg.env == "routing-"
+            || (schema_mode == RoutingSchemaMode::ComputedHeads && cfg.routing_heads.is_none())
+            || store::has_non_routing_chains(&mut db, &cfg.env)
+                .map_err(|e| StartError::Unreachable(e.to_string()))?)
+    {
+        return Err(StartError::Config(
+            "routing_weights_shared_env: use a dedicated routing- environment and routing program"
+                .into(),
+        ));
+    }
+    if !routing
+        && (cfg.env.starts_with("routing-")
+            || cfg.routing_heads.is_some()
+            || store::has_routing_weights_chains_or_heads(&mut db, &cfg.env, schema_mode)
+                .map_err(|e| StartError::Unreachable(e.to_string()))?)
+    {
+        return Err(StartError::Config(
+            "math_worker_routing_env_conflict: ordinary math requires an environment without routing state or the routing- prefix".into()));
+    }
+    if let Some(heads) = &cfg.routing_heads {
+        // A fresh namespace must not silently abandon a previous publication,
+        // refusal or stop under the old shared queue name.
+        if store::has_legacy_routing_scope(
+            &mut db,
+            &heads.allowed_zids,
+            &heads.allowed_chain_keys,
+            schema_mode,
+        )
+        .map_err(|e| StartError::Unreachable(e.to_string()))?
         {
-            return Err(StartError::Config(format!(
-                "math_worker_routing_env_conflict: env {:?} holds routing_weights state; the ordinary math worker must not share a routing queue environment",
-                cfg.env
-            )));
+            return Err(StartError::Config(
+                "routing_weights_legacy_scope: configured scope exists outside routing- queues, reconcile it before startup".into()));
         }
-        None
-    };
+    }
+    let routing_heads = cfg
+        .routing_heads
+        .clone()
+        .filter(|_| schema_mode == RoutingSchemaMode::ComputedHeads);
     Ok(Worker {
         rpc: Rpc::new(connector.clone(), &cfg.env),
         connector,

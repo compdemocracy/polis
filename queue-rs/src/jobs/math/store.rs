@@ -1605,17 +1605,42 @@ pub fn detect_routing_schema_mode(db: &mut impl GenericClient) -> Result<Routing
 /// Returns true if `env` already holds any `routing_weights` chains or
 /// `math_routing_heads` rows (used to keep the ordinary math worker out of
 /// dedicated routing environments on startup and across restarts).
-pub fn has_routing_weights_chains_or_heads(db: &mut impl GenericClient, env: &str) -> Result<bool> {
-    let found: bool = db
-        .query_one(
-            "SELECT EXISTS(SELECT 1 FROM public.math_job_chains \
-               WHERE env = $1 AND kind = 'routing_weights') \
-             OR (pg_catalog.to_regclass('public.math_routing_heads') IS NOT NULL \
-                 AND EXISTS(SELECT 1 FROM public.math_routing_heads WHERE env = $1))",
-            &[&env],
-        )?
-        .try_get(0)?;
-    Ok(found)
+pub fn has_routing_weights_chains_or_heads(
+    db: &mut impl GenericClient,
+    env: &str,
+    mode: RoutingSchemaMode,
+) -> Result<bool> {
+    if db.query_one("SELECT EXISTS(SELECT FROM public.math_job_chains WHERE env=$1 AND kind='routing_weights')",&[&env])?.try_get::<_,bool>(0)? {
+        return Ok(true);
+    }
+    Ok(mode == RoutingSchemaMode::ComputedHeads
+        && db
+            .query_one(
+                "SELECT EXISTS(SELECT FROM public.math_routing_heads WHERE env=$1)",
+                &[&env],
+            )?
+            .try_get(0)?)
+}
+
+/// Look for matching pairs, including empty heads left after history pruning.
+pub fn has_legacy_routing_scope(
+    db: &mut impl GenericClient,
+    zids: &[i32],
+    keys: &[String],
+    mode: RoutingSchemaMode,
+) -> Result<bool> {
+    let heads = if mode == RoutingSchemaMode::ComputedHeads {
+        " UNION ALL SELECT FROM public.math_routing_heads h JOIN wanted USING (zid,chain_key)
+          WHERE h.env NOT LIKE 'routing-%'"
+    } else {
+        ""
+    };
+    let query = format!(
+        "WITH wanted AS (SELECT * FROM unnest($1::integer[], $2::text[]) AS t(zid,chain_key))
+        SELECT EXISTS(SELECT FROM public.math_job_chains c JOIN wanted USING (zid,chain_key)
+          WHERE c.kind='routing_weights' AND c.env NOT LIKE 'routing-%' {heads})"
+    );
+    Ok(db.query_one(&query, &[&zids, &keys])?.try_get(0)?)
 }
 
 /// Returns true if `env` already holds any non-`routing_weights` math chains.

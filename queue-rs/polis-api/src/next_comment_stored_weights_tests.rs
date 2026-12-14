@@ -169,7 +169,7 @@ fn selector_answers_7mb_math_doc_with_zero_math_main_reads() {
     let scores = StoredScores::holding(zid, Some((&conv.stored, 42, ChainState::Active)));
     let cache = Priorities::new(16);
 
-    su.execute("SELECT pg_stat_statements_reset()", &[])
+    su.execute("SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname=current_database()), 0)", &[])
         .unwrap();
 
     for i in 0..20 {
@@ -204,7 +204,8 @@ fn selector_answers_7mb_math_doc_with_zero_math_main_reads() {
     let math_main_calls: i64 = su
         .query_one(
             "SELECT COALESCE(SUM(calls), 0)::bigint FROM pg_stat_statements \
-             WHERE query ILIKE '%math_main%' AND query NOT ILIKE '%pg_stat_statements%'",
+             WHERE dbid = (SELECT oid FROM pg_database WHERE datname=current_database()) \
+             AND query ILIKE '%math_main%' AND query NOT ILIKE '%pg_stat_statements%'",
             &[],
         )
         .unwrap()

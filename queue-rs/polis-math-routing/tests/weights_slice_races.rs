@@ -932,20 +932,22 @@ fn test_04_idle_and_first_ever_legacy_writer_fenced() {
         db.set_math_main_shape(shape);
         db.seed_math_main(1, 4, Some(4000), 4000);
 
-        let daemon = KillOnDrop(Some(
-            std::process::Command::new(BIN)
-                .env_clear()
-                .env(program::ENV_SWITCH, "1")
-                .env("QUEUE_DATABASE_URL", url_for(&db.name, LOGIN))
-                .env("QUEUE_ENV", ENV)
-                .env("POLIS_JOBS_TRANSPORT", "loopback")
-                .env("POLIS_JOBS_POLL_SECONDS", "1")
-                .env("POLIS_JOBS_ROUTING_CONVERSATIONS", "1,2")
-                .env("POLIS_JOBS_ROUTING_RULES", rule.to_plain())
-                .env("POLIS_JOBS_ROUTING_MATH_ENV", LABEL)
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
+        let mut daemon = KillOnDrop(Some(
+            std::process::Command::new(
+                std::env::var("POLIS_LEGACY_ROUTING_JOBS_BIN").unwrap_or_else(|_| BIN.into()),
+            )
+            .env_clear()
+            .env(program::ENV_SWITCH, "1")
+            .env("QUEUE_DATABASE_URL", url_for(&db.name, LOGIN))
+            .env("QUEUE_ENV", ENV)
+            .env("POLIS_JOBS_TRANSPORT", "loopback")
+            .env("POLIS_JOBS_POLL_SECONDS", "1")
+            .env("POLIS_JOBS_ROUTING_CONVERSATIONS", "1,2")
+            .env("POLIS_JOBS_ROUTING_RULES", rule.to_plain())
+            .env("POLIS_JOBS_ROUTING_MATH_ENV", LABEL)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
         ));
         let until = std::time::Instant::now() + Duration::from_secs(20);
         while db
@@ -982,10 +984,31 @@ fn test_04_idle_and_first_ever_legacy_writer_fenced() {
             .unwrap()
             .get(0);
 
+        db.su.batch_execute("CREATE SEQUENCE public.legacy_attempt;
+            CREATE FUNCTION public.observe_attempt() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+            BEGIN PERFORM nextval('public.legacy_attempt'); RETURN NEW; END $$;
+            CREATE TRIGGER before_fence BEFORE INSERT OR UPDATE ON public.math_job_chains
+            FOR EACH ROW EXECUTE FUNCTION public.observe_attempt();
+            CREATE TRIGGER before_fence BEFORE INSERT ON public.math_job_admissions
+            FOR EACH ROW EXECUTE FUNCTION public.observe_attempt()").unwrap();
         db.seed_math_main(1, 5, Some(5000), 5000);
         db.seed_math_main(2, 1, Some(5000), 5000);
-        std::thread::sleep(Duration::from_millis(1800));
-        drop(daemon);
+        // A sequence witnesses an attempted write even when the fence rolls
+        // its transaction back. Check both an update and a first admission.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !db
+            .su
+            .query_one("SELECT is_called FROM public.legacy_attempt", &[])
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            assert!(daemon.0.as_mut().unwrap().try_wait().unwrap().is_none());
+            assert!(
+                std::time::Instant::now() < until,
+                "legacy process never reached the fence"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         let after_jobs: i64 = db
             .su
@@ -1049,6 +1072,24 @@ fn test_04_idle_and_first_ever_legacy_writer_fenced() {
             .unwrap()
             .get(0);
         assert_eq!(pca_claim["outcome"], "none");
+        drop(wc);
+        assert!(daemon.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        drop(daemon);
+        db.su.batch_execute(&down_sql()).unwrap();
+        let _resumed = KillOnDrop(Some(
+            std::process::Command::new(
+                std::env::var("POLIS_LEGACY_ROUTING_JOBS_BIN").unwrap_or_else(|_| BIN.into()),
+            )
+            .env_clear()
+            .envs(db.environment(&[1, 2], &[rule], &[]))
+            .spawn()
+            .unwrap(),
+        ));
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while db.su.query_one("SELECT count(*) FROM math_routing_weights WHERE env=$1 AND (zid,order_key) IN ((1,5),(2,1))",&[&ENV]).unwrap().get::<_,i64>(0)!=2 {
+            assert!(std::time::Instant::now()<until,"legacy process failed to resume on {shape}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -1962,6 +2003,31 @@ fn test_13_backoff_skips_capture_and_over_limit_recovers_on_shrink() {
         }
     ));
     assert_eq!(db.read_served(1, &ck).unwrap().0, 3);
+    // A completed retry must stay quiet even after losing all process state.
+    drop(w);
+    for restart in [false, true] {
+        if restart {
+            wdb = db.worker_client();
+            let url = url_for(&db.name, LOGIN);
+            no_capture = ReadPool::new(
+                move || Ok(Client::connect(&url, NoTls)?),
+                || panic!("captured a recovered tick after restart"),
+            );
+        }
+        for _ in 0..2 {
+            let pass = admission::pass_with_mode(
+                &mut wdb,
+                &mut no_capture,
+                &rec_settings,
+                &mut Pace::none(),
+                &mut Default::default(),
+                RoutingSchemaMode::ComputedHeads,
+                &runtime,
+            )
+            .unwrap();
+            assert!(pass.acted.is_empty() && pass.admitted().is_empty());
+        }
+    }
 }
 
 fn run_queued(w: &mut math::Worker) -> Vec<Uuid> {
@@ -2599,8 +2665,8 @@ fn test_block4_refusal_retry_limit_raised_same_tick_shrink_o1_discovery_and_rese
 /// Block 5:
 ///   (a) Dedicated routing environment enforced on BOTH startup paths (routing
 ///       worker AND ordinary math worker, including across restarts!).
-///   (b) A prefix of 105 older `queued` jobs with remaining attempt budget MUST
-///       NEVER hide a 106th expired `running` lease; another kind stays untouched!
+///   (b) A prefix of 100 older `queued` jobs with remaining attempt budget MUST
+///       NEVER hide a 101st expired `running` lease; another kind stays untouched!
 #[test]
 fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
     let mut db = Db::new();
@@ -2638,7 +2704,7 @@ fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
     }
 
     // (a2) Routing worker MUST refuse startup in an env holding non-routing math_pca chains!
-    let mixed_env = "mixed-pca-env";
+    let mixed_env = "routing-mixed-pca";
     let pca_key = ChainKey::parse(&"e".repeat(64)).unwrap();
     store::admit(
         &mut db.worker_client(),
@@ -2677,15 +2743,15 @@ fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
         Err(e) => panic!("unexpected error: {e:?}"),
     }
 
-    // (b) 105 older `queued` routing_weights jobs with remaining budget + 1 newer
-    //     EXPIRED `running` routing_weights lease (row #106!) + 1 expired PCA lease
-    //     in `mixed_env`: `reap_routing_weights_jobs(ENV, 100)` MUST reap row #106!
+    // (b) 100 older `queued` routing_weights jobs with remaining budget + 1 newer
+    //     EXPIRED `running` routing_weights lease (row 101!) + 1 expired PCA lease
+    //     in `mixed_env`: `reap_routing_weights_jobs(ENV, 100)` MUST reap row 101!
     let dummy_frame = json!({"schema": "polis-math.admission/1"});
     let dummy_sha = polis_queue_adapter::math::sha256_hex(b"{}");
     db.su
         .batch_execute("SET session_replication_role = replica;")
         .unwrap();
-    for i in 0..105i32 {
+    for i in 0..100i32 {
         let jid = Uuid::new_v4();
         let rid = Uuid::new_v4();
         let ck = format!("{:064x}", i + 10);
@@ -2789,7 +2855,7 @@ fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
     let reaped = store::reap_routing_weights_jobs(&mut db.worker_client(), ENV, 100).unwrap();
     assert_eq!(
         reaped, 1,
-        "must reap expired running job behind 105 queued jobs"
+        "must reap expired running job behind 100 queued jobs"
     );
     let exp_state: String = db
         .su
@@ -2801,7 +2867,7 @@ fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
         .get(0);
     assert_eq!(
         exp_state, "dead",
-        "106th expired lease must be reaped to dead"
+        "101st expired lease must be reaped to dead"
     );
     let queued_left: i64 = db
         .su
@@ -2812,8 +2878,8 @@ fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
         .unwrap()
         .get(0);
     assert_eq!(
-        queued_left, 105,
-        "all 105 healthy queued jobs must remain queued"
+        queued_left, 100,
+        "all 100 healthy queued jobs must remain queued"
     );
     let pca_state: String = db
         .su
@@ -2826,5 +2892,360 @@ fn test_block5_dedicated_env_both_workers_and_100_queued_prefix_expiry() {
     assert_eq!(
         pca_state, "running",
         "other env/kind expired lease must stay untouched"
+    );
+}
+
+#[test]
+fn test_block1_reverse_around_effective_rearm() {
+    let mut db = Db::new();
+    let rule = RuleConfig::StoredWeights1;
+    db.seed_math_main(1, 1, Some(1000), 1000);
+    let (mut program, mut worker, settings) = db.program_with(
+        &[1],
+        &[rule],
+        &[],
+        Some(Box::new(AlwaysFailStep {
+            code: "routing_plan_refused",
+            permanent: true,
+        })),
+    );
+    program.admit(&mut worker, &mut Pace::none()).unwrap();
+    let lease = worker.claim().unwrap().unwrap();
+    assert!(matches!(
+        worker.run_claimed(&lease).unwrap(),
+        Outcome::Failed { .. }
+    ));
+    drop((program, worker));
+    let key = settings.chain_key(1, &rule);
+    let mut tx = db.su.transaction().unwrap();
+    let revision: i64 = tx.query_one("SELECT revision FROM math_routing_heads WHERE env=$1 AND zid=1 AND chain_key=$2 FOR UPDATE",
+        &[&ENV,&key.as_str()]).unwrap().get(0);
+    assert_eq!(tx.execute("UPDATE math_job_chains SET state='superseded',state_reason='operator_rearmed' WHERE env=$1 AND root_job_id=$2 AND state='stopped'",
+        &[&ENV,&lease.job_id]).unwrap(),1);
+    assert_eq!(tx.execute("UPDATE math_routing_heads SET revision=revision+1 WHERE env=$1 AND zid=1 AND chain_key=$2 AND revision=$3",
+        &[&ENV,&key.as_str(),&revision]).unwrap(),1);
+    tx.commit().unwrap();
+    let err = db.su.batch_execute(&down_sql()).unwrap_err();
+    assert!(
+        err.as_db_error()
+            .unwrap()
+            .message()
+            .contains("unconsumed operator rearm")
+    );
+    db.su.batch_execute("ROLLBACK").unwrap();
+    let (mut program, mut worker, _) = db.program_with(&[1], &[rule], &[], None);
+    program.admit(&mut worker, &mut Pace::none()).unwrap();
+    assert_eq!(run_queued(&mut worker).len(), 1);
+    drop((program, worker));
+    let served = db.read_served(1, &key).unwrap();
+    assert_eq!(served.0, 1);
+    db.su.batch_execute(&down_sql()).unwrap();
+    assert_eq!(db.read_served(1, &key).unwrap(), served);
+    db.apply_000061().unwrap();
+    assert_eq!(db.read_served(1, &key).unwrap(), served);
+}
+
+#[test]
+fn test_block3_preserve_reader_acl_and_reject_drift() {
+    fn acl(db: &mut Db) -> String {
+        db.su
+            .query_one(
+                "SELECT jsonb_build_array(relowner,relacl,
+            (SELECT jsonb_agg(attacl ORDER BY attnum) FROM pg_attribute WHERE attrelid=c.oid))::text
+            FROM pg_class c WHERE oid='math_routing_weights'::regclass",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    }
+    let mut db = Db::new();
+    db.su.batch_execute(&down_sql()).unwrap();
+    db.su
+        .batch_execute(&format!(
+            "GRANT SELECT ON math_routing_weights TO polis_routing_reader WITH GRANT OPTION;
+        GRANT SELECT(env) ON math_routing_weights TO {READER_LOGIN}"
+        ))
+        .unwrap();
+    let before = acl(&mut db);
+    db.apply_000061().unwrap();
+    assert_eq!(acl(&mut db), before);
+    db.reader_client()
+        .query("SELECT * FROM public.math_routing_weights", &[])
+        .unwrap();
+    assert!(
+        db.worker_client()
+            .query("SELECT env FROM public.math_routing_weights", &[])
+            .is_err()
+    );
+    db.su
+        .batch_execute(&format!(
+            "GRANT SELECT(zid) ON math_routing_weights TO {READER_LOGIN}"
+        ))
+        .unwrap();
+    let after = acl(&mut db);
+    assert_ne!(before, after);
+    db.su.batch_execute(&down_sql()).unwrap();
+    assert_eq!(acl(&mut db), after);
+    for (grant, undo) in [
+        (
+            "GRANT polis_math_worker,polis_queue_executor TO @reader",
+            "REVOKE polis_math_worker,polis_queue_executor FROM @reader",
+        ),
+        (
+            "ALTER VIEW math_routing_weights SET (security_barrier=false)",
+            "ALTER VIEW math_routing_weights SET (security_barrier=true)",
+        ),
+        (
+            "GRANT polis_queue_owner TO @reader WITH INHERIT FALSE, SET TRUE",
+            "REVOKE polis_queue_owner FROM @reader",
+        ),
+        (
+            "GRANT polis_queue_executor TO @reader",
+            "REVOKE polis_queue_executor FROM @reader",
+        ),
+        (
+            "GRANT polis_queue_owner TO @worker",
+            "REVOKE polis_queue_owner FROM @worker",
+        ),
+        (
+            "GRANT SELECT(env) ON math_routing_weights TO @worker",
+            "REVOKE SELECT(env) ON math_routing_weights FROM @worker",
+        ),
+        (
+            "GRANT SELECT ON math_main TO @reader",
+            "REVOKE SELECT ON math_main FROM @reader",
+        ),
+        (
+            "GRANT SELECT ON polis_queue_jobs TO @worker",
+            "REVOKE SELECT ON polis_queue_jobs FROM @worker",
+        ),
+        (
+            "REVOKE SELECT ON math_routing_weights FROM polis_routing_reader",
+            "GRANT SELECT ON math_routing_weights TO polis_routing_reader WITH GRANT OPTION",
+        ),
+    ] {
+        let sql = |s: &str| s.replace("@reader", READER_LOGIN).replace("@worker", LOGIN);
+        db.su.batch_execute(&sql(grant)).unwrap();
+        let snapshot = acl(&mut db);
+        let installed = db.apply_000061();
+        let result = acl(&mut db);
+        db.su.batch_execute(&sql(undo)).unwrap();
+        assert!(installed.is_err(), "accepted {grant}");
+        assert_eq!(result, snapshot);
+    }
+    db.apply_000061().unwrap();
+}
+
+#[test]
+#[ignore = "requires POLIS_MATH_JOBS_BIN pointing to polis-jobs"]
+fn test_disjoint_process_startup() {
+    use std::io::{BufRead, BufReader};
+    fn launch(bin: &str, env: &HashMap<String, String>, rejected: Option<&str>) -> KillOnDrop {
+        let mut child = KillOnDrop(Some(
+            std::process::Command::new(bin)
+                .env_clear()
+                .envs(env)
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let stderr = child.0.as_mut().unwrap().stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let mut log = String::new();
+        loop {
+            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+                for line in rx {
+                    log.push_str(&line);
+                }
+                assert_eq!(status.code(), Some(2), "{log}");
+                assert!(rejected.is_some_and(|reason| log.contains(reason)), "{log}");
+                return child;
+            }
+            if let Ok(line) = rx.recv_timeout(Duration::from_millis(50)) {
+                log.push_str(&line);
+                if line.contains("started owner=") {
+                    assert!(rejected.is_none(), "unexpected startup: {log}");
+                    return child;
+                }
+            }
+            assert!(std::time::Instant::now() < until, "{log}");
+        }
+    }
+    let mut db = Db::new();
+    let mut m_math: HashMap<String, String> = [
+        ("POLIS_JOBS_ENABLED", "1".to_owned()),
+        ("POLIS_JOBS_MATH_WORKER", "1".to_owned()),
+        ("QUEUE_DATABASE_URL", url_for(&db.name, LOGIN)),
+        ("QUEUE_ENV", ENV.to_owned()),
+        ("POLIS_JOBS_TRANSPORT", "loopback".to_owned()),
+        ("POLIS_JOBS_WORKER_CLASS", "math_compute".to_owned()),
+        ("POLIS_JOBS_MATH_KINDS", "math_pca".to_owned()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+
+    let math = std::env::var("POLIS_MATH_JOBS_BIN").unwrap();
+    let mut routing = db.environment(&[1], &[RuleConfig::StoredWeights1], &[]);
+    m_math.insert("POLIS_JOBS_MATH_ENV".into(), LABEL.into());
+    m_math.insert("POLIS_JOBS_MATH_CONVERSATIONS".into(), "1".into());
+    m_math.insert("POLIS_JOBS_POLL_SECONDS".into(), "1".into());
+    for (valid, other, name, reason) in [
+        (
+            math.as_str(),
+            BIN,
+            "math-empty",
+            "routing_weights_shared_env",
+        ),
+        (BIN, math.as_str(), ENV, "math_worker_routing_env_conflict"),
+    ] {
+        m_math.insert("QUEUE_ENV".into(), name.into());
+        routing.insert("QUEUE_ENV".into(), name.into());
+        let (good, bad) = if valid == BIN {
+            (&routing, &m_math)
+        } else {
+            (&m_math, &routing)
+        };
+        for _ in 0..2 {
+            let _first = launch(valid, good, None);
+            launch(other, bad, Some(reason));
+        }
+        assert_eq!(
+            db.su
+                .query_one(
+                    "SELECT count(*) FROM math_job_chains WHERE env=$1",
+                    &[&name]
+                )
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+    }
+
+    // An ordinary class sweep on its own queue cannot kill a routing lease.
+    m_math.insert("QUEUE_ENV".into(), "math-empty".into());
+    let cfg = match polis_queue_adapter::jobs::config::load(|k| m_math.get(k).cloned()).unwrap() {
+        polis_queue_adapter::jobs::config::Load::Ready(c) => *c,
+        _ => panic!("disabled"),
+    };
+    let mut ordinary = math::start(&cfg, Steps::built()).unwrap();
+    db.seed_math_main(1, 1, Some(1000), 1000);
+    let (mut prog, mut worker, _) = db.program_with(&[1], &[RuleConfig::StoredWeights1], &[], None);
+    prog.admit(&mut worker, &mut Pace::none()).unwrap();
+    let id = worker.claim().unwrap().unwrap().job_id;
+    assert_eq!(db.su.execute("UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 minute' WHERE env=$1 AND job_id=$2",&[&ENV,&id]).unwrap(),1);
+    assert_eq!(ordinary.reap().unwrap(), 0);
+    assert_eq!(
+        db.su
+            .query_one(
+                "SELECT state FROM polis_queue_jobs WHERE env=$1 AND job_id=$2",
+                &[&ENV, &id]
+            )
+            .unwrap()
+            .get::<_, String>(0),
+        "running"
+    );
+    assert_eq!(worker.reap().unwrap(), 1);
+}
+
+#[test]
+fn test_rank_expiry() {
+    let mut db = Db::new();
+    db.seed_math_main(1, 1, Some(1000), 1000);
+    let (mut prog, mut w, _) = db.program_with(&[1], &[RuleConfig::StoredWeights1], &[], None);
+    prog.admit(&mut w, &mut Pace::none()).unwrap();
+    let lease = w.claim().unwrap().unwrap();
+    let higher = (RELEASE_RANK + 1).to_string();
+    let (_, mut newer, _) = db.program_with(
+        &[1],
+        &[RuleConfig::StoredWeights1],
+        &[(ENV_BUILD_RANK, &higher)],
+        None,
+    );
+    assert_eq!(newer.reap().unwrap(), 0);
+    db.su.execute("UPDATE public.polis_queue_jobs SET locked_until=clock_timestamp()-interval '60 seconds' WHERE job_id=$1",&[&lease.job_id]).unwrap();
+    assert_eq!(newer.reap().unwrap(), 1);
+    let state: String = db
+        .su
+        .query_one(
+            "SELECT state FROM math_job_chains WHERE root_job_id=$1",
+            &[&lease.job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(state, "stopped");
+}
+
+#[test]
+fn test_reset_during_capture() {
+    let mut db = Db::new();
+    db.seed_math_main(1, 5, Some(5000), 5000);
+    let (mut prog, mut worker, settings) =
+        db.program_with(&[1], &[RuleConfig::StoredWeights1], &[], None);
+    prog.admit(&mut worker, &mut Pace::none()).unwrap();
+    assert_eq!(run_queued(&mut worker).len(), 1);
+    db.seed_math_main(1, 6, Some(6000), 6000);
+    let d = url_for(&db.name, LOGIN);
+    let r = d.clone();
+    let s = url_for(&db.name, "postgres");
+    let mut pool = ReadPool::new(
+        move || Ok(Client::connect(&d, NoTls)?),
+        move || {
+            Client::connect(&s, NoTls)?.batch_execute(
+                "UPDATE math_main SET math_tick=1,modified=7000,last_vote_timestamp=7000",
+            )?;
+            Ok(Client::connect(&r, NoTls)?)
+        },
+    );
+    admission::pass_paced(
+        &mut db.worker_client(),
+        &mut pool,
+        &settings,
+        &mut Pace::none(),
+    )
+    .unwrap();
+    assert_eq!(run_queued(&mut worker).len(), 1);
+    let roots: i64 = db
+        .su
+        .query_one(
+            "SELECT count(distinct root_job_id) FROM math_job_results",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(roots, 2);
+    assert_eq!(
+        db.read_served(1, &settings.chain_key(1, &RuleConfig::StoredWeights1))
+            .unwrap()
+            .0,
+        1
+    );
+}
+
+#[test]
+fn test_shared_queue_history_prevents_silent_scope_change() {
+    let mut db = Db::new();
+    let m = db.environment(&[1], &[RuleConfig::StoredWeights1], &[]);
+    let cfg = match program::load(|k| m.get(k).cloned()).unwrap() {
+        Load::Ready(c, _) => c,
+        _ => panic!("disabled"),
+    };
+    let (program, _, settings) = db.program_with(&[1], &[RuleConfig::StoredWeights1], &[], None);
+    let key = settings.chain_key(1, &RuleConfig::StoredWeights1);
+    db.su
+        .execute(
+            "INSERT INTO math_routing_heads(env,zid,chain_key)
+        VALUES('math-old',1,$1)",
+            &[&key.as_str()],
+        )
+        .unwrap();
+    assert!(
+        matches!(math::start(&cfg,program.steps()),Err(math::StartError::Config(e)) if e.contains("routing_weights_legacy_scope"))
     );
 }

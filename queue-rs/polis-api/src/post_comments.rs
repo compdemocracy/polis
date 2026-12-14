@@ -115,7 +115,7 @@ fn background_limits() -> db::Limits {
 }
 
 impl Writer {
-    fn new(
+    pub(crate) fn new(
         connector: impl Fn(&str) -> Result<polis_queue_adapter::jobs::transport::Connector>,
         verifier: participant::Verifier,
         admins: Vec<i32>,
