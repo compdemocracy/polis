@@ -2257,6 +2257,7 @@ fn stored_translation_dispatch_uses_reads_after_commit_and_keeps_receipt_on_time
             match result {
                 Outcome::Success(body) => body,
                 Outcome::Failure(_, code) => panic!("unexpected failure: {code}"),
+                Outcome::HandBack(reason) => panic!("unexpected handback: {reason}"),
             }
         });
         assert!(receipt.lock().unwrap().is_some());

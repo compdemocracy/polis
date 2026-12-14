@@ -921,6 +921,7 @@ where
     W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>>,
 {
     client.set_deadline(Some(setup_deadline));
+    let mut abort_rollback_failed = false;
     let outcome: std::result::Result<Result<T>, WriterTxFail> = match client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
@@ -944,7 +945,9 @@ where
                             Err(error) => Err(WriterTxFail::Commit(error)),
                         },
                         Ok(WriterTx::Abort(value)) => {
-                            drop(tx);
+                            if tx.rollback().is_err() {
+                                abort_rollback_failed = true;
+                            }
                             Ok(Ok(value))
                         }
                         Err(error) => {
@@ -957,6 +960,9 @@ where
         },
     };
     client.set_deadline(None);
+    if abort_rollback_failed {
+        client.close_now();
+    }
     match outcome {
         Ok(res) => WriterAttempt::Done(res),
         Err(WriterTxFail::Phase1(error)) => {

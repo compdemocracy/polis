@@ -329,6 +329,9 @@ pub(crate) const CONVERSATIONS_SETTING: &str = "POLIS_API_POST_VOTES_CONVERSATIO
 /// back: the one word the request's access line carries for it
 /// (`HANDBACK_REASON`), which identifies the unlisted classification.
 pub(crate) const UNLISTED: &str = "conversation_unlisted";
+/// Hand-back reason when PostgreSQL aborts the pre-commit vote transaction
+/// at its local lock timeout (`SQLSTATE 55P03`) before any `COMMIT` is sent.
+const LOCK_TIMEOUT: &str = "lock_timeout";
 const PRIORITIES_OVER_BUDGET: &str = "priorities_over_budget";
 
 /// The longest code a list may hold: the longest `request_reasoned` reads.
@@ -402,7 +405,7 @@ impl Conversations {
 
 tokio::task_local! {
     /// The live writer's own reason for a hand-back, for the request's access
-    /// line (`route::handle`): only `UNLISTED` is recorded. A fixed word: never
+    /// line (`route::handle`): `UNLISTED` or `LOCK_TIMEOUT`. A fixed word: never
     /// the conversation, the participant or the vote.
     pub(crate) static HANDBACK_REASON: std::cell::Cell<Option<&'static str>>;
 }
@@ -1514,6 +1517,26 @@ fn stored_translations(c: &mut Client, zid: i32, tid: i32) -> Result<Vec<Js>> {
 enum Outcome {
     Success(DurableSuccess),
     Failure(u16, &'static str),
+    /// Confirmed pre-commit abort before any `COMMIT` was issued; the
+    /// transaction rolled back with nothing stored, so nginx may safely hand
+    /// the untouched request back to Node marked `not-started`.
+    HandBack(&'static str),
+}
+
+/// True only when PostgreSQL itself rejected a statement inside the open vote
+/// transaction with `Severity::Error` and `SQLSTATE 55P03`
+/// (`lock_not_available`) before any `COMMIT` was sent. A `FATAL`/`PANIC`
+/// error, missing severity, or closed connection returns `false` and is never
+/// handed back.
+fn confirmed_lock_abort(error: &anyhow::Error) -> bool {
+    use postgres::error::{Severity, SqlState};
+    error
+        .downcast_ref::<postgres::Error>()
+        .and_then(postgres::Error::as_db_error)
+        .is_some_and(|e| {
+            e.parsed_severity() == Some(Severity::Error)
+                && *e.code() == SqlState::LOCK_NOT_AVAILABLE
+        })
 }
 
 const TRANSACTION_BOUNDS: &str = "SET LOCAL lock_timeout='100ms';
@@ -2046,6 +2069,10 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         Ok(Ok(Ok(Outcome::Success(body)))) => accepted(req, res, body),
         Ok(Ok(Ok(Outcome::Failure(status, code)))) => {
             route::fail_json(req, res, status, Js::Str(code.into()))
+        }
+        Ok(Ok(Ok(Outcome::HandBack(reason)))) => {
+            name_handback(reason);
+            route::bad_gateway()
         }
         _ => {
             let vote = receipt.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3404,6 +3431,9 @@ async fn dispatch(
         .with_writer_transaction(Some((alarm_after, alarm)), TRANSACTION_BOUNDS, move |tx| {
             match append_in_transaction(tx, &a, &f) {
                 Ok(vote) => Ok(db::WriterTx::Commit(Ok(vote))),
+                Err(error) if confirmed_lock_abort(&error) => {
+                    Ok(db::WriterTx::Abort(Err(Outcome::HandBack(LOCK_TIMEOUT))))
+                }
                 Err(error) => match error
                     .downcast_ref::<postgres::Error>()
                     .and_then(postgres::Error::code)
@@ -3994,11 +4024,11 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
     (present(&raw.starred), present(&raw.lang))
 }
 
-/// A future gateway can distinguish explicit pre-dispatch hand-back from its
-/// own transport 502. Never emit this marker for a vote that may be stored: a
-/// first vote whose worker claimed its COMMIT is answered by Rust
-/// (`not_written`) unless the database reports that COMMIT aborted, when
-/// nothing was stored and the vote is handed back (`answer_first_vote`).
+/// A proxy distinguishes explicit hand-back from its own transport 502.
+/// Never emit this marker for a vote that may be stored: only before dispatch,
+/// after a confirmed pre-commit rollback (`SQLSTATE 55P03` `Severity::Error`
+/// before `COMMIT` is ever issued), or for a first vote whose worker claimed
+/// its COMMIT and the database reports that COMMIT aborted (`answer_first_vote`).
 pub(crate) fn mark_handback(out: &mut Outgoing) {
     out.headers
         .push(("X-Polis-Vote-Dispatch".into(), "not-started".into()));
