@@ -1,3 +1,4 @@
+/* eslint-disable no-console, no-restricted-properties -- This test sets the environment before the server loads and prints failure details. */
 // Node control for a changed vote behind a row lock. Run from server in an
 // isolated network with a disposable migrated PostgreSQL 17 on loopback.
 // Install the older database shape before migrating the json database.
