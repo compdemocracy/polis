@@ -893,6 +893,51 @@ fn topic_map_health(state: &crate::delphi_topic_map::State) -> String {
         .join(" ")
 }
 
+// Both participation samplers time the whole comment, including the
+// classifier. Only the final write can count as a successful sample.
+const COMMENT_GEN: &str = "X-Polis-Comment-Writer-Gen";
+
+fn comment_envelope(n: usize, author: &str) -> String {
+    const CID: &str = "2p027generated";
+    let config = crate::post_votes::classify::config_digest(
+        &crate::post_votes::Conversations::of(&[CID]),
+        &[false; 5],
+    );
+    let body = json!({"conversation_id": CID, "txt": format!("Generated load comment {n}")});
+    let body = body.to_string();
+    format!(
+        "{n:032x}{config}POST /api/v3/comments HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\
+         X-Forwarded-Proto: https\r\nContent-Type: application/json\r\nAuthorization: {author}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn comment_request(envelope: &str, generation: Option<&str>) -> String {
+    let (path, headers) = match generation {
+        None => (crate::post_comments::classify::CHECK, String::new()),
+        Some(key) => (
+            crate::post_comments::PATH,
+            format!(
+                "Content-Type: application/vnd.polis.comment-envelope+http\r\n{COMMENT_GEN}: {key}\r\n"
+            ),
+        ),
+    };
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{envelope}",
+        envelope.len()
+    )
+}
+
+fn check_comment_answer(envelope: &str, generation: &str, answer: &[u8]) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(envelope)
+        .chain_update(generation)
+        .finalize();
+    assert_eq!(answer, format!("yes-v1 {digest:x}").as_bytes());
+}
+
 /// `many`: besides report `r1`, that many more conversations with a map and
 /// held-back comments each, the flood cycling through them; zero, every
 /// request for `r1`.
@@ -993,21 +1038,6 @@ fn rewritten_topic_map_load(name: &str, many: usize, layered: bool) {
         headers: r.headers.clone(),
         body: r.body.clone(),
     };
-    let comment = |n: usize| {
-        Request {
-        method: "POST".into(),
-        target: crate::post_comments::PATH.into(),
-        headers: Headers::from_raw(vec![
-            ("host", "localhost"),
-            ("x-forwarded-proto", "https"),
-            ("content-type", "application/json"),
-            ("authorization", author.as_str()),
-        ]),
-        body: json!({"conversation_id": "2p027generated", "txt": format!("Generated load comment {n}")})
-            .to_string()
-            .into_bytes(),
-    }
-    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1042,7 +1072,14 @@ fn rewritten_topic_map_load(name: &str, many: usize, layered: bool) {
                 out[0].push((voted.status, start.elapsed()));
                 written += 1;
                 let start = std::time::Instant::now();
-                let commented = crate::dispatch(app.clone(), None, comment(written)).await;
+                let envelope = comment_envelope(written, &author);
+                let request = |key| crate::http::buffered_request(comment_request(&envelope, key).as_bytes()).unwrap();
+                let classified = crate::dispatch(app.clone(), None, request(None)).await;
+                assert_eq!(classified.status, 200, "comment classification");
+                let (_, key) = classified.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(COMMENT_GEN)).unwrap();
+                let crate::http::Body::Fixed(answer) = classified.body else { panic!("missing classification") };
+                check_comment_answer(&envelope, key, &answer);
+                let commented = crate::dispatch(app.clone(), None, request(Some(key))).await;
                 out[1].push((commented.status, start.elapsed()));
                 for (i, (path, pool)) in reads.iter().enumerate() {
                     let (status, took, delta) = participation_read(app.clone(), path, pool).await;
@@ -1540,7 +1577,27 @@ mod saturation_over_tcp {
             );
             self.send(&request).await
         }
+        async fn comment(&mut self, n: usize, author: &str) -> std::io::Result<u16> {
+            let envelope = comment_envelope(n, author);
+            let (status, key) = self
+                .send_with_generation(&comment_request(&envelope, None))
+                .await?;
+            if status != 200 {
+                return Ok(status);
+            }
+            let key = key.expect("comment classification needs a generation");
+            check_comment_answer(&envelope, &key, &self.body);
+            self.send(&comment_request(&envelope, Some(&key))).await
+        }
         async fn send(&mut self, request: &str) -> std::io::Result<u16> {
+            self.send_with_generation(request)
+                .await
+                .map(|(status, _)| status)
+        }
+        async fn send_with_generation(
+            &mut self,
+            request: &str,
+        ) -> std::io::Result<(u16, Option<String>)> {
             if self.stream.is_none() {
                 self.opened += 1;
                 let s = TcpStream::connect(&self.address).await?;
@@ -1549,11 +1606,11 @@ mod saturation_over_tcp {
             }
             let s = self.stream.as_mut().unwrap();
             match exchange(s, request, &mut self.body).await {
-                Ok((status, keep)) => {
+                Ok((status, keep, generation)) => {
                     if !keep {
                         self.stream = None;
                     }
-                    Ok(status)
+                    Ok((status, generation))
                 }
                 Err(e) => {
                     self.stream = None;
@@ -1567,7 +1624,7 @@ mod saturation_over_tcp {
         s: &mut BufReader<TcpStream>,
         request: &str,
         body: &mut Vec<u8>,
-    ) -> std::io::Result<(u16, bool)> {
+    ) -> std::io::Result<(u16, bool, Option<String>)> {
         use std::io::{Error, ErrorKind};
         let eof = || Error::new(ErrorKind::UnexpectedEof, "closed mid-answer");
         s.get_mut().write_all(request.as_bytes()).await?;
@@ -1580,6 +1637,7 @@ mod saturation_over_tcp {
             .nth(1)
             .and_then(|c| c.parse().ok())
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, line.clone()))?;
+        let mut generation = None;
         let (mut length, mut chunked, mut keep) = (None, false, true);
         loop {
             line.clear();
@@ -1596,6 +1654,7 @@ mod saturation_over_tcp {
                     "content-length" => length = v.parse::<usize>().ok(),
                     "transfer-encoding" => chunked = v.contains("chunked"),
                     "connection" => keep = !v.contains("close"),
+                    "x-polis-comment-writer-gen" => generation = Some(v),
                     _ => {}
                 }
             }
@@ -1628,7 +1687,7 @@ mod saturation_over_tcp {
             s.read_to_end(body).await?;
             keep = false;
         }
-        Ok((status, keep))
+        Ok((status, keep, generation))
     }
 
     /// The status a sample carries when its attempt failed (the connection
@@ -1938,15 +1997,9 @@ mod saturation_over_tcp {
                 .unwrap_or(FAILED);
             out[0].push((voted, scheduled.elapsed()));
             *written += 1;
-            let body = json!({"conversation_id": "2p027generated", "txt": format!("Generated load comment {written}")})
-                .to_string();
             let start = std::time::Instant::now();
             let commented = conn
-                .post(
-                    crate::post_comments::PATH,
-                    &asks.comment_authorization,
-                    &body,
-                )
+                .comment(*written, &asks.comment_authorization)
                 .await
                 .unwrap_or(FAILED);
             out[1].push((commented, start.elapsed()));
