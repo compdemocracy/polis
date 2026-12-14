@@ -1072,9 +1072,12 @@ async fn moderates(app: &App, authorization: &str, zid: i32) -> Option<Result<bo
         return Some(Ok(false));
     }
     let auth_pool = app.delphi_topic_map_auth_db.as_ref()?;
+    // Topic-map moderator checks consult signed-in account tokens (`read_oidc`)
+    // only; participant tokens stay on the reader path without touching the
+    // identity pool.
     let uid = match crate::hybrid_read::resolve_or_unavailable(
         Some(authorization),
-        app.participant_verifier.as_deref(),
+        None,
         app.read_oidc.as_deref(),
         auth_pool,
     )
