@@ -2,7 +2,7 @@
 //! waiting.
 //!
 //! - **A request takes nothing but a memory lookup.** `lookup` takes the
-//!   lock with `try_lock` only: a lock held by the loader is a miss
+//!   lock with `try_read` only: a lock held by the loader is a miss
 //!   (`LockBusy`), never a wait, and a poisoned lock is a miss
 //!   (`LockPoisoned`). It reads, sends nothing, starts no read and notes
 //!   nothing: no request moves anything forward here.
@@ -18,7 +18,7 @@ use polis_routing_draw::cache::{
     WeightsKey,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, RwLock, RwLockWriteGuard, TryLockError};
 
 /// A held plan, shared with whatever request is drawing with it.
 #[derive(Clone, Debug)]
@@ -50,6 +50,9 @@ impl PlanHandle for PlanRef {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Poisoned;
 
+/// Identity metadata of a held plan for metadata-only reconciliation.
+pub(crate) type HeldMeta = ([u8; 16], [u8; 32], polis_routing_draw::chain::ChainState);
+
 /// Counts of what lookups and draws found, for one line of evidence; never a decision.
 #[derive(Debug, Default)]
 pub(crate) struct LookupCounts {
@@ -64,7 +67,7 @@ pub(crate) struct LookupCounts {
 
 /// The held plans.
 pub(crate) struct RoutingWeightsCache {
-    inner: Mutex<PlanCache<PlanRef>>,
+    inner: RwLock<PlanCache<PlanRef>>,
     counts: LookupCounts,
 }
 
@@ -92,15 +95,15 @@ impl RoutingWeightsCache {
         chains: impl IntoIterator<Item = WeightsKey>,
     ) -> Option<Self> {
         Some(Self {
-            inner: Mutex::new(PlanCache::new(budget_bytes, chains)?),
+            inner: RwLock::new(PlanCache::new(budget_bytes, chains)?),
             counts: LookupCounts::default(),
         })
     }
 
-    /// The request path: a memory lookup with `try_lock` only. Never waits,
+    /// The request path: a memory lookup with `try_read` only. Never waits,
     /// never reads, never sends anything.
     pub(crate) fn lookup(&self, key: &WeightsKey) -> Lookup<PlanRef> {
-        let found = match self.inner.try_lock() {
+        let found = match self.inner.try_read() {
             Ok(cache) => cache.lookup(key),
             Err(TryLockError::WouldBlock) => Lookup::Miss(MissReason::LockBusy),
             Err(TryLockError::Poisoned(_)) => Lookup::Miss(MissReason::LockPoisoned),
@@ -121,8 +124,8 @@ impl RoutingWeightsCache {
     }
 
     /// The loader's side: a blocking lock, on the loader's thread only.
-    pub(crate) fn locked(&self) -> Result<MutexGuard<'_, PlanCache<PlanRef>>, Poisoned> {
-        self.inner.lock().map_err(|_| Poisoned)
+    pub(crate) fn locked(&self) -> Result<RwLockWriteGuard<'_, PlanCache<PlanRef>>, Poisoned> {
+        self.inner.write().map_err(|_| Poisoned)
     }
 
     /// Reserves `n` bytes, reclaiming retired plans first if the budget is
@@ -192,6 +195,7 @@ impl RoutingWeightsCache {
     pub(crate) fn reclaim(&self) -> Result<usize, Poisoned> {
         let mut n = 0;
         loop {
+            let _ = self.locked()?.sweep_unconfigured();
             let Some(one) = self.locked()?.reclaim_one() else {
                 return Ok(n);
             };
@@ -199,5 +203,51 @@ impl RoutingWeightsCache {
             self.locked()?.credit(freed);
             n += 1;
         }
+    }
+
+    /// Replaces the configured chain set atomically after reclaiming free
+    /// retired slots. Returns `Err(ReconfigureError)` without mutating the
+    /// cache if the list exceeds `MAX_CONFIGURED_CHAINS` or the budget cannot
+    /// reserve the extra slot overhead.
+    pub(crate) fn reconfigure(
+        &self,
+        chains: impl IntoIterator<Item = WeightsKey>,
+    ) -> Result<Result<usize, polis_routing_draw::cache::ReconfigureError>, Poisoned> {
+        let _ = self.reclaim()?;
+        let res = self.locked()?.set_configured(chains);
+        let _ = self.reclaim()?;
+        Ok(res)
+    }
+
+    /// Evicts the oldest held plan other than `exclude` and reclaims free
+    /// retired entries. Returns the evicted key if one was retired.
+    pub(crate) fn evict_oldest_except(
+        &self,
+        exclude: &WeightsKey,
+    ) -> Result<Option<WeightsKey>, Poisoned> {
+        let _ = self.reclaim()?;
+        let evicted = self.locked()?.evict_oldest_except(exclude);
+        if evicted.is_some() {
+            let _ = self.reclaim()?;
+        }
+        Ok(evicted)
+    }
+
+    /// Whether `bytes` can ever fit inside this cache's budget after standing
+    /// overhead (used to avoid spinning retries on permanently oversized plans).
+    pub(crate) fn can_fit_with_fixed(&self, bytes: u64) -> Result<bool, Poisoned> {
+        Ok(self.locked()?.can_fit_with_fixed(bytes))
+    }
+    /// Returns the held `(job_id, chain_state)` for `key`, if loaded.
+    pub(crate) fn held_meta(&self, key: &WeightsKey) -> Result<Option<HeldMeta>, Poisoned> {
+        let g = self.locked()?;
+        Ok(g.held_update(key)
+            .map(|u| (u.job_id, u.output_sha256, u.chain_state)))
+    }
+
+    /// Evicts `key` from the cache when an authoritative read returns no row.
+    pub(crate) fn evict(&self, key: &WeightsKey) -> Result<bool, Poisoned> {
+        let mut g = self.locked()?;
+        Ok(g.evict(key))
     }
 }

@@ -275,6 +275,26 @@ pub(crate) fn insert_output(su: &mut Client, at: At<'_>, output: &[u8], facts: &
         ],
     )
     .unwrap();
+    let has_heads: bool = su
+        .query_one(
+            "SELECT pg_catalog.to_regclass('public.math_routing_heads') IS NOT NULL",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    if has_heads {
+        su.execute(
+            "INSERT INTO public.math_routing_heads(               env, zid, chain_key, published_job_id, revision, build_rank, build_digest)             VALUES($1, $2, $3, $4::text::uuid, 1, 0, NULL)             ON CONFLICT (env, zid, chain_key) DO UPDATE             SET published_job_id = CASE               WHEN EXISTS (SELECT 1 FROM public.math_job_chains c                 WHERE c.env = $1 AND c.root_job_id = $5::text::uuid AND c.state = 'active')                 OR NOT EXISTS (SELECT 1 FROM public.math_job_results r                   JOIN public.math_job_chains c ON c.env = r.env AND c.root_job_id = r.root_job_id                   WHERE r.env = $1 AND r.job_id = public.math_routing_heads.published_job_id                     AND c.state = 'active')               THEN EXCLUDED.published_job_id               ELSE public.math_routing_heads.published_job_id             END,             revision = public.math_routing_heads.revision + 1",
+            &[
+                &ENV,
+                &chain.zid,
+                &key,
+                &uuid(job),
+                &uuid(root),
+            ],
+        )
+        .unwrap();
+    }
 }
 
 /// Sends the routing-weights notice for the test chain.
