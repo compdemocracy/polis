@@ -68,8 +68,9 @@ def main():
             # The same participant marks a second statement important, after the
             # participant proof below has counted the first, unmarked vote.
             rows.insert(next(i for i,r in enumerate(rows) if r['command']=='comment')+1,dict(command='vote',scenario='vote important',args=['vote','2p027generated','--statement','1','--agree','--important'],expected_exit=0,scope='live',actor='participant'))
-            # The owner has an empty history. Once the participant has voted,
-            # read its one-row and two-row results; the latter stay on Node.
+            # The owner has an empty account history (served by Rust). Once the
+            # participant has voted, read one-row and two-row histories; the
+            # participant-token reads and two-row histories stay on Node.
             for anchor, commands, state in [
                 ('join', ['vote mine'], 'empty'),
                 ('vote', ['vote list', 'vote mine'], 'single'),
@@ -94,8 +95,9 @@ def main():
                     ('api', 'participant group owner', ['api','/api/v3/bid?conversation_id=2p027generated']),
                     ('participant locations', 'participant locations missing group', ['participant','locations','--conversation','2p027generated','--group','99']),
                 ]]
-            # A second invitation code makes reverse lookup ambiguous. Prove
-            # the admitted CSV first, then retain the later Node handoff.
+            # Keep both the early single-code and later multi-code invitation
+            # CSV exports under differential comparison; both participant-token
+            # exports stay on Node while participant reads are comment-list-only.
             rows.insert(next(i for i, row in enumerate(rows) if row['command'] == 'invite code create'),
                 dict(command='invite mine export', scenario='invite mine export empty',
                      args=['invite','mine','export','--conversation','2p027generated','--output','mine-empty.csv'],

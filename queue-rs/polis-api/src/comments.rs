@@ -1,5 +1,5 @@
 //! Comment reads, including the legacy moderator/participant projection.
-//! Report enrichment and provider-dependent filters retain the Node handoff.
+//! Report enrichment and unsupported moderation filters retain the Node handoff.
 use crate::{
     db,
     http::{Outgoing, Request},
@@ -144,8 +144,9 @@ impl Query {
             .map(integer)
             .transpose_option()
             .ok_or("param_mod_gt")?;
-        // This branch calls the external subscription provider on Node, even
-        // when an explicit mod would eventually override its filter.
+        // Only mod_gt <= -2 (no mod > threshold) and mod_gt == 0 (approved-only
+        // when no explicit mod is set) are served here; other positive or -1
+        // thresholds retain the Node handoff even when an explicit mod is set.
         if moderation && mod_gt.is_some_and(|n| n != 0 && n > -2) {
             return Err("moderation_mod_gt");
         }
