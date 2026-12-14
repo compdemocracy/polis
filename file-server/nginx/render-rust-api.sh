@@ -46,14 +46,18 @@ COMMENTS_SHADOW_RATE=2
 COMMENTS_SHADOW_BURST=4
 READ_SHADOW_RATE=4
 templates=/etc/nginx/rust-api-templates/
-if [ "$1" = --locations ]; then
-  # The release hook only reads locations. Stream them before web replacement
-  # using the templates from the same bundle, without a writable render tree.
+if [ "$1" = --locations ] || [ "$1" = --bundle-dir ]; then
+  # Release-hook bundle mode: read templates from this bundle and use Python
+  # for variable expansion so deploy-host checks need no host gettext package.
   templates="$(dirname "$0")/rust-api/"
-  locations=/dev/stdout
-  upstreams=/dev/null
-  # The deploy host already runs Python. Expand only the named template
-  # variables so checking a release has no dependency on host gettext.
+  if [ "$1" = --locations ]; then
+    locations=/dev/stdout
+    upstreams=/dev/null
+  else
+    mkdir -p "$2"
+    locations="$2/locations.conf"
+    upstreams="$2/upstreams.conf"
+  fi
   envsubst() {
     python3 -c 'import os, re, sys
 names = set(re.findall(r"\w+", sys.argv[1]))
@@ -541,42 +545,44 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   rust_api_vote_pre_route=0
   case " $rust_api_locations " in
     *" postVotes "*)
-      if [ "${POLIS_API_POST_VOTES_CONVERSATIONS+set}" = set ]; then
-        if [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ] && ! awk '
-          BEGIN {
-            v = ENVIRON["POLIS_API_POST_VOTES_CONVERSATIONS"]
-            if (index(v, "\n") || index(v, "\r")) exit 1
-            n = split(v, a, ",")
-            for (i = 1; i <= n; i++) {
-              c = a[i]
-              if (length(c) < 1 || length(c) > 100 || c !~ /^[A-Za-z0-9]+$/ || seen[c]++) exit 1
-            }
-          }'; then
-          echo "ERROR POLIS_API_POST_VOTES_CONVERSATIONS: must be empty or unique ASCII alphanumeric conversation codes separated by commas. Selection rejected." >&2
-          exit 1
-        fi
-        case "${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-}" in
-          ""|0) POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM=0 ;;
-          1) POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM=1 ;;
-          *)
-            echo "ERROR POLIS_API_POST_VOTES_IDENTITY_NO_WRITE: must be empty, 0 or 1. Selection rejected." >&2
-            exit 1 ;;
-        esac
-        case "${POLIS_API_POST_VOTES_FIRST_CONTACT:-}" in
-          ""|0) POLIS_API_POST_VOTES_FIRST_CONTACT_NORM=0 ;;
-          1)
-            if [ "$POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM" != 1 ]; then
-              echo "ERROR POLIS_API_POST_VOTES_FIRST_CONTACT: requires POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1. Selection rejected." >&2
-              exit 1
-            fi
-            POLIS_API_POST_VOTES_FIRST_CONTACT_NORM=1 ;;
-          *)
-            echo "ERROR POLIS_API_POST_VOTES_FIRST_CONTACT: must be empty, 0 or 1. Selection rejected." >&2
-            exit 1 ;;
-        esac
-        export POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM POLIS_API_POST_VOTES_FIRST_CONTACT_NORM
-        rust_api_vote_pre_route=1
+      # Unset POLIS_API_POST_VOTES_CONVERSATIONS means empty (mode none, zero
+      # conversations routed to polis-api-writers), matching Rust's
+      # Conversations::parse(None) and preventing any unset-list bypass.
+      POLIS_API_POST_VOTES_CONVERSATIONS="${POLIS_API_POST_VOTES_CONVERSATIONS:-}"
+      if [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ] && ! awk '
+        BEGIN {
+          v = ENVIRON["POLIS_API_POST_VOTES_CONVERSATIONS"]
+          if (index(v, "\n") || index(v, "\r")) exit 1
+          n = split(v, a, ",")
+          for (i = 1; i <= n; i++) {
+            c = a[i]
+            if (length(c) < 1 || length(c) > 100 || c !~ /^[A-Za-z0-9]+$/ || seen[c]++) exit 1
+          }
+        }'; then
+        echo "ERROR POLIS_API_POST_VOTES_CONVERSATIONS: must be empty or unique ASCII alphanumeric conversation codes separated by commas. Selection rejected." >&2
+        exit 1
       fi
+      case "${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-}" in
+        ""|0) POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM=0 ;;
+        1) POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM=1 ;;
+        *)
+          echo "ERROR POLIS_API_POST_VOTES_IDENTITY_NO_WRITE: must be empty, 0 or 1. Selection rejected." >&2
+          exit 1 ;;
+      esac
+      case "${POLIS_API_POST_VOTES_FIRST_CONTACT:-}" in
+        ""|0) POLIS_API_POST_VOTES_FIRST_CONTACT_NORM=0 ;;
+        1)
+          if [ "$POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM" != 1 ]; then
+            echo "ERROR POLIS_API_POST_VOTES_FIRST_CONTACT: requires POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1. Selection rejected." >&2
+            exit 1
+          fi
+          POLIS_API_POST_VOTES_FIRST_CONTACT_NORM=1 ;;
+        *)
+          echo "ERROR POLIS_API_POST_VOTES_FIRST_CONTACT: must be empty, 0 or 1. Selection rejected." >&2
+          exit 1 ;;
+      esac
+      export POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE_NORM POLIS_API_POST_VOTES_FIRST_CONTACT_NORM
+      rust_api_vote_pre_route=1
       ;;
   esac
   export RUST_API_MAP_ENTRIES RUST_API_VOTE_MAP_ENTRIES
@@ -648,20 +654,16 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
         shadow_diverted commentsShadow /api/v3/comments \
           "${templates}comments.location.conf.template" >>"$locations" ;;
       postVotes:*)
-        if [ "$rust_api_vote_pre_route" = 1 ]; then
-          awk '{
-            if ($0 == "    error_page 419 = @polis_api_vote_write;") {
-              print "    error_page 419 = @polis_api_vote_pre_route;"
-            } else {
-              print
-            }
-          }' "${templates}postVotes.location.conf.template" |
-            read_shadow_first /api/v3/votes >>"$locations"
-          cat "${templates}postVotes-pre-route.conf.template" >>"$locations"
-        else
-          read_shadow_first /api/v3/votes \
-            <"${templates}postVotes.location.conf.template" >>"$locations"
-        fi ;;
+        awk '
+          /^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_write[[:space:]]*;[[:space:]]*$/ {
+            sub(/@polis_api_vote_write/, "@polis_api_vote_pre_route")
+            replaced++
+          }
+          { print }
+          END { if (replaced != 1) exit 1 }
+        ' "${templates}postVotes.location.conf.template" |
+          read_shadow_first /api/v3/votes >>"$locations"
+        cat "${templates}postVotes-pre-route.conf.template" >>"$locations" ;;
       postComments:*)
         read_shadow_first /api/v3/comments \
           <"${templates}postComments.location.conf.template" >>"$locations" ;;

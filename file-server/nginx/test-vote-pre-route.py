@@ -314,6 +314,18 @@ if PHASE == "matrix_and_edges":
     expect_route("json array", b'["2listed"]', "node")
     expect_route("invalid utf8 raw bytes preserved", b'{"conversation_id":"2listed","lang":"\xff\xfe"}', "node")
     expect_route("unknown body key", b'{"conversation_id":"2listed","tid":0,"vote":0,"weight":0}', "node")
+    expect_route("prototype key constructor", b'{"conversation_id":"2listed","tid":0,"vote":0,"constructor":"x"}', "node")
+    expect_route("prototype key __proto__", b'{"conversation_id":"2listed","tid":0,"vote":0,"__proto__":"x"}', "node")
+    expect_route("prototype content-type constructor", listed, "node", headers=[
+        "Content-Type: constructor",
+        f"Content-Length: {len(listed)}",
+        f"Authorization: {TOKEN}",
+    ])
+    expect_route("utf8 bom prefix", b'\xef\xbb\xbf' + listed, "node")
+    expect_route("escaped lone high surrogate", b'{"conversation_id":"2listed","tid":0,"vote":0,"pid":"\\ud800"}', "node")
+    expect_route("escaped lone low surrogate", b'{"conversation_id":"2listed","tid":0,"vote":0,"pid":"\\udc00"}', "node")
+    expect_route("overflowing number 1e500", b'{"conversation_id":"2listed","tid":0,"vote":0,"agid":1e500}', "node")
+    expect_route("deeply nested ignored value", b'{"conversation_id":"2listed","tid":0,"vote":0,"pid":' + b'[' * 130 + b'0' + b']' * 130 + b'}', "node")
     expect_route("whitespace-only xid",
                  b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":"   \\u00a0"}', "node")
     expect_route("non-string xid", b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":99}', "node")
@@ -434,7 +446,7 @@ elif PHASE == "identity_off":
     assert (st, target, len(writer_calls), len(node_calls), data) == (200, "node", 0, 1, listed_xid)
     print("ok identity_no_write=0: xid body key -> Node directly (0 writer calls)", flush=True)
 
-elif PHASE == "empty_list":
+elif PHASE in ("empty_list", "unset_list"):
     writer_server = start_server(PORT_WRITER)
     writer_case = "close"
     listed = b'{"conversation_id":"2listed","tid":0,"vote":0}'
@@ -445,7 +457,7 @@ elif PHASE == "empty_list":
         f"Authorization: {TOKEN}",
     ])
     assert (st, target, len(writer_calls), len(node_calls), data) == (200, "node", 0, 1, listed)
-    print("ok empty POLIS_API_POST_VOTES_CONVERSATIONS (mode none): 0 writer calls, 200 straight from Node", flush=True)
+    print(f"ok {PHASE} POLIS_API_POST_VOTES_CONVERSATIONS (mode none): 0 writer calls, 200 straight from Node", flush=True)
 
 elif PHASE == "bench":
     writer_server = start_server(PORT_WRITER)
@@ -634,6 +646,7 @@ def main():
             "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1",
             "POLIS_API_POST_VOTES_FIRST_CONTACT": "0",
         })
+        run_phase(image, py_image, prefix, "unset_list", {})
         check_renderer_refusals(image)
         if args.bench > 0:
             run_phase(image, py_image, prefix, "bench", {

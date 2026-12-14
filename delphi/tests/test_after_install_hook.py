@@ -147,7 +147,7 @@ fi
     # value a test gives (no such key unless a test gives one), so the
     # comparison under test is the hook's and jq's, not this fake's.
     "jq": RECORD
-          + 'if [ "$1" = -j ] || [ "$1" = -er ] || [[ "$*" == *\'image == $image\'* ]]; then PATH=/usr/bin:/bin exec jq "$@"; fi\n'
+          + 'if [ "$1" = -j ] || [ "$1" = -er ] || [ "$1" = -se ] || [ "$1" = -Rs ] || [[ "$*" == *\'image == $image\'* ]]; then PATH=/usr/bin:/bin exec jq "$@"; fi\n'
           + 'if [ "$1" = -s ]; then\n'
           + '  if [ "$FAKE_READER_MERGE_FAILURE" = 1 ]; then cat >&2; echo partial; exit 1; fi\n'
           + '  PATH=/usr/bin:/bin exec jq "$@"\n'
@@ -488,11 +488,30 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if env.get("FAKE_ALTER_LOCATION"):
         shutil.copytree(nginx / "rust-api", bundle / "rust-api")
         (bundle / "render-rust-api.sh").symlink_to(nginx / "render-rust-api.sh")
+        (bundle / "vote-pre-route.js").symlink_to(nginx / "vote-pre-route.js")
         marker = "location @polis_api_vote_write {"
         template = bundle / "rust-api/postVotes.location.conf.template"
         template.write_text(template.read_text().replace(marker, "location @changed {"))
         with (bundle / "rust-api/pca2.location.conf.template").open("a") as template:
             template.write(marker + "\n")
+    elif env.get("FAKE_MISSING_PRE_ROUTE_JS"):
+        shutil.copytree(nginx / "rust-api", bundle / "rust-api")
+        (bundle / "render-rust-api.sh").symlink_to(nginx / "render-rust-api.sh")
+    elif env.get("FAKE_DIRECT_419_LINK"):
+        shutil.copytree(nginx / "rust-api", bundle / "rust-api")
+        (bundle / "vote-pre-route.js").symlink_to(nginx / "vote-pre-route.js")
+        rendered = (nginx / "render-rust-api.sh").read_text().replace(
+            'sub(/@polis_api_vote_write/, "@polis_api_vote_pre_route")',
+            'replaced = replaced',
+        )
+        (bundle / "render-rust-api.sh").write_text(rendered)
+        (bundle / "render-rust-api.sh").chmod(0o755)
+    elif env.get("FAKE_OFF_STRAY_WRITER_LOCATION"):
+        shutil.copytree(nginx / "rust-api", bundle / "rust-api")
+        (bundle / "render-rust-api.sh").symlink_to(nginx / "render-rust-api.sh")
+        (bundle / "vote-pre-route.js").symlink_to(nginx / "vote-pre-route.js")
+        with (bundle / "rust-api/postComments.location.conf.template").open("a") as template:
+            template.write("\nlocation @polis_api_vote_write {\n}\n")
     else:
         bundle.symlink_to(nginx)
     if (helper.parent / "vote-writer-probe.py").exists():
@@ -3257,6 +3276,42 @@ def test_nginx_proxy_vote_pre_route_mismatch_refuses_the_deploy(tmp_path, nginx_
     assert f"The vote writer's setting {expected} is malformed or lacks what it requires" in proc.stderr
     _replaced_nothing(log)
     assert _check_calls(log) == []
+
+
+def test_missing_vote_pre_route_script_refuses_the_deploy(tmp_path):
+    proc, log = _writer_deploy(
+        tmp_path,
+        writer_env={"POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1"},
+        fakes={"FAKE_MISSING_PRE_ROUTE_JS": "1"},
+    )
+    assert proc.returncode != 0
+    assert "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" in proc.stderr
+    _replaced_nothing(log)
+
+
+def test_direct_419_writer_link_tampering_refuses_the_deploy(tmp_path):
+    proc, log = _writer_deploy(
+        tmp_path,
+        writer_env={"POLIS_API_POST_VOTES_CONVERSATIONS": "2demo1"},
+        fakes={"FAKE_DIRECT_419_LINK": "1"},
+    )
+    assert proc.returncode != 0
+    assert "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" in proc.stderr
+    _replaced_nothing(log)
+
+
+def test_off_state_with_stray_vote_writer_location_refuses_the_deploy(tmp_path):
+    # With postVotes off and postComments on, a stray @polis_api_vote_write
+    # without @polis_api_vote_pre_route must not be treated as off.
+    proc, log = _deploy(
+        tmp_path,
+        "server",
+        rust_api_routes="postComments",
+        fakes={"FAKE_POST_COMMENTS_SWITCH": "1", "FAKE_OFF_STRAY_WRITER_LOCATION": "1"},
+    )
+    assert proc.returncode != 0
+    assert "RUST_API_ROUTES failed the candidate nginx render; refusing service replacement" in proc.stderr
+    _replaced_nothing(log)
 
 
 def test_the_delphi_box_override_never_names_the_vote_writer(tmp_path):

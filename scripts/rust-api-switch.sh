@@ -23,6 +23,51 @@ trap 'exit 1' HUP INT TERM
 apply() {
   docker exec -e "RUST_API_ROUTES=$1" "$proxy" /usr/local/bin/polis-rust-routes "$2"
 }
+post_votes_selected=0
+for route in ${routes//,/ }; do
+  if [[ "$route" = postVotes ]]; then
+    post_votes_selected=1
+    break
+  fi
+done
+if [[ "$post_votes_selected" = 1 ]]; then
+  # Before touching routes or starting polis-api-writers, refuse a retained-proxy
+  # reload whose vote pre-route settings disagree with Compose or lack the script.
+  if ! docker exec "$proxy" test -s /etc/nginx/vote-pre-route.js; then
+    echo 'Retained nginx-proxy lacks /etc/nginx/vote-pre-route.js; recreate nginx-proxy instead of reloading' >&2
+    exit 1
+  fi
+  if ! { "${compose[@]}" config --format json &&
+         docker inspect --format '{{json .Config.Env}}' "$proxy"; } |
+    jq -se '
+      def code: test("^[A-Za-z0-9]{1,100}$");
+      def codes: if . == null or . == "" then []
+        else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c | sort else null end end;
+      def sw: if . == null or . == "" or . == "0" then "0" elif . == "1" then "1" else null end;
+      def envval($arr; $k): [($arr // [])[] | select(startswith($k + "=")) | .[($k | length) + 1:]] | last;
+      def envhas($arr; $k): [($arr // [])[] | select(startswith($k + "="))] | length > 0;
+      (.[0].services["polis-api-writers"].environment // {}) as $we
+      | (.[0].services["nginx-proxy"].environment // {}) as $pe
+      | ($we.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $wl
+      | ($pe.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $pl
+      | (envval(.[1]; "POLIS_API_POST_VOTES_CONVERSATIONS") | codes) as $rl
+      | ($we.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw) as $wi
+      | ($pe.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw) as $pi
+      | (envval(.[1]; "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE") | sw) as $ri
+      | ($we.POLIS_API_POST_VOTES_FIRST_CONTACT | sw) as $wf
+      | ($pe.POLIS_API_POST_VOTES_FIRST_CONTACT | sw) as $pf
+      | (envval(.[1]; "POLIS_API_POST_VOTES_FIRST_CONTACT") | sw) as $rf
+      | $wl != null and $pl != null and $rl != null
+        and $wi != null and $pi != null and $ri != null
+        and $wf != null and $pf != null and $rf != null
+        and envhas(.[1]; "POLIS_API_POST_VOTES_CONVERSATIONS")
+        and $wl == $pl and $wl == $rl
+        and $wi == $pi and $wi == $ri
+        and $wf == $pf and $wf == $rf' >/dev/null 2>&1; then
+    echo 'Retained nginx-proxy vote pre-route settings do not match Compose; recreate nginx-proxy instead of reloading' >&2
+    exit 1
+  fi
+fi
 # Reject unknown routes before changing the current selection or any service.
 apply "$routes" --check
 # Old workers may have a Rust response in flight; do not stop Rust under them.
@@ -72,6 +117,15 @@ else
     stop_writers_if_running
   fi
   apply "$routes" --reload
+  if [[ "$post_votes_selected" = 1 ]]; then
+    if ! docker exec "$proxy" cat /etc/nginx/rust-api/locations.conf | awk '
+      /^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_pre_route[[:space:]]*;[[:space:]]*$/ { pre++ }
+      /^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_write[[:space:]]*;[[:space:]]*$/ { direct++ }
+      END { exit !(pre == 1 && direct == 0) }'; then
+      echo 'Reloaded nginx-proxy vote pre-route link check failed' >&2
+      exit 1
+    fi
+  fi
 fi
 [[ "$proxy" = "$("${compose[@]}" ps -q nginx-proxy)" ]] || { echo 'nginx identity changed unexpectedly' >&2; exit 1; }
 echo 'Route switch complete; nginx container retained'

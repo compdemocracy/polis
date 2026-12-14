@@ -37,6 +37,10 @@ pub(crate) mod write_check;
 #[path = "post_votes_identity.rs"]
 pub(crate) mod identity;
 
+#[cfg(test)]
+#[path = "post_votes_pre_route_tests.rs"]
+mod pre_route_tests;
+
 pub const PATH: &str = contract::PATH;
 // The comment contract is compiled into this crate by path. It names these
 // four parsers by their path in the contracts crate, which here is this

@@ -18,7 +18,7 @@ import json,os,pathlib
 root=os.environ['RELOAD_TEST_ROOT']; work=pathlib.Path(os.environ['RELOAD_TEST_WORK'])
 def stub(port,body):
  return {'image':'nginx:1.21.5-alpine','entrypoint':['sh','-c',f'printf \'server {{ listen {port}; location / {{ return 200 "{body}"; }} }}\' > /etc/nginx/conf.d/default.conf; exec nginx -g "daemon off;"']}
-config={'services':{'server':stub(5000,'node'),'client-participation-alpha':stub(4321,'alpha'),'polis-api':stub(5100,'rust'),'nginx-proxy':{'image':os.environ.get('NGINX_TEST_IMAGE') or os.environ['RELOAD_TEST_PROJECT']+':local','build':{'context':root+'/file-server','dockerfile':'nginx.Dockerfile'},'depends_on':['server','client-participation-alpha'],'ports':['127.0.0.1::80'],'volumes':['routing:/var/lib/polis-routing']}},'volumes':{'routing':{}}}
+config={'services':{'server':stub(5000,'node'),'client-participation-alpha':stub(4321,'alpha'),'polis-api':stub(5100,'rust'),'nginx-proxy':{'image':os.environ.get('NGINX_TEST_IMAGE') or os.environ['RELOAD_TEST_PROJECT']+':local','build':{'context':root+'/file-server','dockerfile':'nginx.Dockerfile'},'depends_on':['server','client-participation-alpha'],'ports':['127.0.0.1::80'],'volumes':['routing:/var/lib/polis-routing'],'environment':{'POLIS_API_POST_VOTES_CONVERSATIONS':'${POLIS_API_POST_VOTES_CONVERSATIONS:-2demo1}','POLIS_API_POST_VOTES_IDENTITY_NO_WRITE':'${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-0}','POLIS_API_POST_VOTES_FIRST_CONTACT':'${POLIS_API_POST_VOTES_FIRST_CONTACT:-0}'}}},'volumes':{'routing':{}}}
 
 # Delay after headers to prove draining protects a response that cannot fall back.
 rust_code = """from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,7 +48,16 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(('0.0.0.0',5103),Handler).serve_forever()
 """
 config['services']['polis-api']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',rust_code],'environment':{'FAIL_HEALTH':'${FAIL_HEALTH:-0}'}}
-config['services']['polis-api-writers']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',writers_code],'environment':{'FAIL_WRITERS_HEALTH':'${FAIL_WRITERS_HEALTH:-0}'}}
+config['services']['polis-api-writers']={
+ 'image':'python:3.12-alpine',
+ 'entrypoint':['python','-u','-c',writers_code],
+ 'environment':{
+  'FAIL_WRITERS_HEALTH':'${FAIL_WRITERS_HEALTH:-0}',
+  'POLIS_API_POST_VOTES_CONVERSATIONS':'${WRITERS_CONVERSATIONS:-2demo1}',
+  'POLIS_API_POST_VOTES_IDENTITY_NO_WRITE':'${WRITERS_IDENTITY_NO_WRITE:-0}',
+  'POLIS_API_POST_VOTES_FIRST_CONTACT':'${WRITERS_FIRST_CONTACT:-0}',
+ },
+}
 (work/'compose.json').write_text(json.dumps(config))
 PY
 if ! docker image inspect python:3.12-alpine >/dev/null 2>&1; then
@@ -66,7 +75,14 @@ port=int(run(dc+['port','nginx-proxy','80']).stdout.strip().rsplit(':',1)[1])
 def req(path='/api/v3/math/pca2',method='GET'):
  c=http.client.HTTPConnection('127.0.0.1',port,timeout=8)
  try:
-  c.request(method,path,body='{}' if method=='POST' else None);r=c.getresponse();return r.status,r.read().decode()
+  if method=='POST' and path=='/api/v3/votes':
+   body='{"conversation_id":"2demo1","tid":0,"vote":0}'
+   hdrs={'Content-Type':'application/json','Authorization':'Bearer fixture'}
+  elif method=='POST':
+   body='{}';hdrs={'Content-Type':'application/json'}
+  else:
+   body=None;hdrs={}
+  c.request(method,path,body=body,headers=hdrs);r=c.getresponse();return r.status,r.read().decode()
  finally:c.close()
 for _ in range(50):
  try:
@@ -215,6 +231,22 @@ flip('')
 assert not run(dc+['ps','--status','running','-q','polis-api']).stdout.strip()
 assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
 print('ok 11 writer routes start/check/stop polis-api-writers without recreating nginx',flush=True)
+# Incompatible retained-proxy vote pre-route settings must refuse reload before changing traffic or starting writers.
+flip('pca2')
+before=dependencies()
+for env_override in (
+ {'WRITERS_CONVERSATIONS':'7other'},
+ {'POLIS_API_POST_VOTES_CONVERSATIONS':'7other','WRITERS_CONVERSATIONS':'7other'},
+ {'WRITERS_FIRST_CONTACT':'1'},
+ {'WRITERS_IDENTITY_NO_WRITE':'1'},
+):
+ bad=run(['bash',str(root/'scripts/rust-api-switch.sh'),'pca2,postVotes',*opts],False,env=dict(os.environ,**env_override))
+ assert bad.returncode!=0 and 'do not match Compose' in bad.stderr, bad.stdout+bad.stderr
+ assert dependencies()==before
+ assert req('/api/v3/math/pca2','GET')==(200,'rust') and persisted()=='pca2'
+ assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
+flip('')
+print('ok 12 incompatible retained-proxy vote pre-route settings refuse reload cleanly',flush=True)
 
-print('PASS: 11 reload groups',flush=True)
+print('PASS: 12 reload groups',flush=True)
 PY

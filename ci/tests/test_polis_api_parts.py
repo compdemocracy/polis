@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Offline contract tests for the polis-api four-part split, with no Docker.
+"""Offline contract tests for the polis-api split parts, with no Docker.
 
 Runs ci/local/polis-api.sh in a throwaway checkout with stubbed external tools
-to prove command-inventory parity between the serial path and the four parts
-(native, images, routing, shadow), argument validation, database-env scoping,
-template cleanup on failure, Compose project checks, Makefile targets, and the
-GitHub Actions aggregator script in .github/workflows/queue-rs-ci.yml.
+to prove command-inventory parity between the serial path, the combined native
+part, and the six hosted parts (native-ordinary, native-older, native-release,
+images, routing, shadow), argument validation, database-env scoping, template
+cleanup on failure, Compose project checks, Makefile targets, workflow test
+wiring, and the final GitHub Actions summary job in
+.github/workflows/queue-rs-ci.yml.
 
   python3 -m unittest ci/tests/test_polis_api_parts.py -v
 """
@@ -30,7 +32,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PY = sys.executable
 
-PARTS = ("native", "images", "routing", "shadow")
+NATIVE_PARTS = ("native-ordinary", "native-older", "native-release")
+NON_NATIVE_PARTS = ("images", "routing", "shadow")
+HOSTED_PARTS = (*NATIVE_PARTS, *NON_NATIVE_PARTS)
+ALL_MAKE_PARTS = ("native", *HOSTED_PARTS)
 
 DOCKER_STUB = f"""#!{PY}
 import json, os, sys
@@ -128,7 +133,7 @@ class Checkout:
             write_file(self.bin / name, SIMPLE_STUB)
         write_file(
             self.bin / "git",
-            "#!/usr/bin/env bash\necho 86e4b78159d9cdfde5429edc39ffa1c5b0820996\n",
+            "#!/usr/bin/env bash\necho a005920e194b71a1919edb026f26422fe0b687b2\n",
         )
 
     def run(self, *args: str, clear_db: bool = False, **extra_env: str) -> tuple[subprocess.CompletedProcess, list[list[str]]]:
@@ -186,40 +191,62 @@ class PolisApiPartsTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.c.close()
 
-    def test_serial_and_four_parts_execute_exact_same_commands(self) -> None:
+    def test_serial_native_and_six_hosted_parts_execute_exact_same_commands(self) -> None:
         serial_proc, serial_calls = self.c.run()
         self.assertEqual(serial_proc.returncode, 0, serial_proc.stdout)
         self.assertEqual(len(serial_calls), 24, serial_calls)
 
+        native_proc, native_calls = self.c.run("--part", "native")
+        self.assertEqual(native_proc.returncode, 0, native_proc.stdout)
+        self.assertEqual(len(native_calls), 15, native_calls)
+        self.assertEqual(native_calls, serial_calls[:15])
+
         part_calls: dict[str, list[list[str]]] = {}
-        for part in PARTS:
-            proc, calls = self.c.run("--part", part, clear_db=(part != "native"))
+        for part in HOSTED_PARTS:
+            proc, calls = self.c.run("--part", part, clear_db=(part in NON_NATIVE_PARTS))
             self.assertEqual(proc.returncode, 0, f"{part}: {proc.stdout}")
             part_calls[part] = calls
 
         self.assertEqual(
             {p: len(c) for p, c in part_calls.items()},
-            {"native": 15, "images": 7, "routing": 1, "shadow": 1},
+            {
+                "native-ordinary": 3,
+                "native-older": 3,
+                "native-release": 9,
+                "images": 7,
+                "routing": 1,
+                "shadow": 1,
+            },
         )
 
-        # Every command in serial appears once in the union of the four parts,
-        # and each part preserves its exact relative order from serial.
-        combined = [cmd for part in PARTS for cmd in part_calls[part]]
+        # Every command in serial appears once in the union of the six hosted
+        # parts, and each part preserves its exact relative order from serial.
+        combined = [cmd for part in HOSTED_PARTS for cmd in part_calls[part]]
         self.assertEqual(len(combined), len(serial_calls))
         self.assertEqual(sorted(map(json.dumps, combined)), sorted(map(json.dumps, serial_calls)))
 
+        # The three native parts partition the 15 native commands cleanly.
+        native_combined = [cmd for part in NATIVE_PARTS for cmd in part_calls[part]]
+        self.assertEqual(sorted(map(json.dumps, native_combined)), sorted(map(json.dumps, native_calls)))
+
         serial_json = [json.dumps(c) for c in serial_calls]
-        for part in PARTS:
+        for part in HOSTED_PARTS:
             pos = -1
             for cmd in part_calls[part]:
                 needle = json.dumps(cmd)
                 pos = serial_json.index(needle, pos + 1)
                 self.assertGreaterEqual(pos, 0)
 
-        native_cmds = [json.dumps(c) for c in part_calls["native"]]
-        self.assertTrue(any("unlisted-vote-exit.mjs" in c for c in native_cmds))
-        self.assertTrue(any("sustained_votes_keep_delivering" in c for c in native_cmds))
-        self.assertTrue(any("SHAPE=older" in c for c in native_cmds))
+        ordinary_cmds = [json.dumps(c) for c in part_calls["native-ordinary"]]
+        older_cmds = [json.dumps(c) for c in part_calls["native-older"]]
+        release_cmds = [json.dumps(c) for c in part_calls["native-release"]]
+
+        self.assertTrue(any("unlisted-vote-exit.mjs" in c for c in ordinary_cmds))
+        self.assertTrue(any("THREADS=2" in c and "SHAPE=" in c and "SHAPE=older" not in c for c in ordinary_cmds))
+        self.assertTrue(any("SHAPE=older" in c and "THREADS=2" in c for c in older_cmds))
+        self.assertTrue(any("sustained_votes_keep_delivering" in c and "THREADS=2" in c for c in release_cmds))
+        self.assertTrue(any("clippy" in c for c in release_cmds))
+        self.assertTrue(any('"build", "--locked", "--release"' in c for c in release_cmds))
         self.assertEqual(part_calls["routing"][0][0], "nginx-routing.sh")
         self.assertEqual(part_calls["shadow"][0][0], "nginx-shadow.sh")
         images_names = [c[0] for c in part_calls["images"]]
@@ -232,32 +259,36 @@ class PolisApiPartsTest(unittest.TestCase):
             ("--part", "unknown"),
             ("--part",),
             ("--shard", "native"),
-            ("--part", "native", "extra"),
-            ("native",),
+            ("--part", "native-ordinary", "extra"),
+            ("native-ordinary",),
         ):
             with self.subTest(argv=argv):
                 proc, calls = self.c.run(*argv)
                 self.assertEqual(proc.returncode, 2, proc.stdout)
                 self.assertEqual(calls, [])
 
-    def test_database_url_required_only_for_serial_and_native(self) -> None:
-        for argv in ((), ("--part", "native")):
+    def test_database_url_required_only_for_serial_and_native_parts(self) -> None:
+        for argv in ((), ("--part", "native"), *(("--part", p) for p in NATIVE_PARTS)):
             with self.subTest(argv=argv):
                 proc, _ = self.c.run(*argv, clear_db=True)
                 self.assertNotEqual(proc.returncode, 0, proc.stdout)
                 self.assertIn("POLIS_API_TEST_DATABASE_URL", proc.stdout)
-        for part in ("images", "routing", "shadow"):
+        for part in NON_NATIVE_PARTS:
             with self.subTest(part=part):
                 proc, _ = self.c.run("--part", part, clear_db=True)
                 self.assertEqual(proc.returncode, 0, proc.stdout)
 
     def test_older_database_shape_is_removed_when_older_tests_fail(self) -> None:
-        for argv in ((), ("--part", "native")):
+        for argv, expected in (
+            ((), ["remove", "install", "remove"]),
+            (("--part", "native"), ["remove", "install", "remove"]),
+            (("--part", "native-older"), ["install", "remove"]),
+        ):
             with self.subTest(argv=argv):
                 proc, calls = self.c.run(*argv, STUB_FAIL_OLDER_TESTS="1")
                 self.assertEqual(proc.returncode, 17, proc.stdout)
                 older_calls = [c for c in calls if "older_database_shape" in c]
-                self.assertEqual([c[-3] for c in older_calls], ["remove", "install", "remove"], older_calls)
+                self.assertEqual([c[-3] for c in older_calls], expected, older_calls)
 
     def test_occupied_compose_project_blocks_only_serial_and_images(self) -> None:
         for project in ("statement-importance-ci", "shadow-stack-ci"):
@@ -266,29 +297,39 @@ class PolisApiPartsTest(unittest.TestCase):
                     proc, _ = self.c.run(*argv, STUB_OCCUPIED_PROJECTS=project)
                     self.assertEqual(proc.returncode, 2, proc.stdout)
                     self.assertIn(project, proc.stdout)
-            for part in ("native", "routing", "shadow"):
+            for part in ("native", *NATIVE_PARTS, "routing", "shadow"):
                 with self.subTest(project=project, part=part):
-                    proc, _ = self.c.run("--part", part, clear_db=(part != "native"), STUB_OCCUPIED_PROJECTS=project)
+                    proc, _ = self.c.run(
+                        "--part",
+                        part,
+                        clear_db=(part in NON_NATIVE_PARTS),
+                        STUB_OCCUPIED_PROJECTS=project,
+                    )
                     self.assertEqual(proc.returncode, 0, proc.stdout)
 
-    def test_makefile_exposes_serial_and_four_part_targets(self) -> None:
+    def test_makefile_exposes_serial_and_all_part_targets(self) -> None:
         makefile = (REPO / "Makefile").read_text()
         self.assertIn("check-polis-api: ## Run polis-api checks\n\t@bash ci/local/polis-api.sh\n", makefile)
-        for part in PARTS:
+        for part in ALL_MAKE_PARTS:
             self.assertIn(f"check-polis-api-{part}:\n\t@bash ci/local/polis-api.sh --part {part}\n", makefile)
 
-    def test_workflow_aggregator_requires_all_four_parts_to_succeed(self) -> None:
+    def test_workflow_runs_parts_tests_and_triggers_on_this_file(self) -> None:
+        workflow = (REPO / ".github/workflows/queue-rs-ci.yml").read_text()
+        self.assertEqual(workflow.count("- 'ci/tests/test_polis_api_parts.py'"), 2)
+        self.assertIn("- run: python3 -m unittest ci/tests/test_polis_api_parts.py -v", workflow)
+
+    def test_workflow_final_job_requires_all_six_parts_to_succeed(self) -> None:
         workflow = (REPO / ".github/workflows/queue-rs-ci.yml").read_text()
         match = re.search(
             r"(?ms)^  polis-api:\n"
             r"    name: polis-api build, clippy, tests, image and nginx routing\n"
             r"    runs-on: ubuntu-24\.04\n"
-            r"    needs: \[api-native, api-images, api-routing, api-shadow\]\n"
+            r"    needs: \[api-native-ordinary, api-native-older, api-native-release, api-images, api-routing, api-shadow\]\n"
             r"    if: \$\{\{ always\(\) \}\}\n"
             r".*?python3 - <<'PYTHON'\n(.*?)\n          PYTHON\n",
             workflow,
         )
-        self.assertIsNotNone(match, "polis-api aggregator job structure not found")
+        self.assertIsNotNone(match, "polis-api final job structure not found")
         script = textwrap.dedent(match.group(1))
         code = compile(script, "queue-rs-ci.yml::polis-api", "exec")
 
@@ -307,10 +348,17 @@ class PolisApiPartsTest(unittest.TestCase):
                 else:
                     os.environ["RESULTS"] = env_prev
 
-        job_ids = ("api-native", "api-images", "api-routing", "api-shadow")
+        job_ids = (
+            "api-native-ordinary",
+            "api-native-older",
+            "api-native-release",
+            "api-images",
+            "api-routing",
+            "api-shadow",
+        )
         statuses = ("success", "failure", "cancelled", "skipped", "")
         passed = 0
-        for combo in itertools.product(statuses, repeat=4):
+        for combo in itertools.product(statuses, repeat=len(job_ids)):
             payload = {job: {"result": status} for job, status in zip(job_ids, combo)}
             rc = evaluate(payload)
             if all(status == "success" for status in combo):

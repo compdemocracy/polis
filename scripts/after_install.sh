@@ -1007,12 +1007,50 @@ candidate_routes_match() {
       else
         unset POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT
       fi
-      bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --locations |
-        awk -v expected_vote="$VOTE_WRITER_COMPOSED" -v expected_comment="$COMMENT_WRITER_COMPOSED" '
-          $0 == "location @polis_api_vote_write {" { found_vote=1 }
-          $0 == "location @polis_api_vote_pre_route {" { found_vote_pre_route=1 }
-          $0 == "location @polis_api_comment_write {" { found_comment=1 }
-          END { exit ((((found_vote && found_vote_pre_route) ? "on" : "off") != expected_vote) || ((found_comment ? "on" : "off") != expected_comment)) }'
+      if [ "$VOTE_WRITER_COMPOSED" = on ] && [ ! -s "$HOOK_DIR/../file-server/nginx/vote-pre-route.js" ]; then
+        exit 1
+      fi
+      cand_dir=$(mktemp -d) || exit 1
+      chmod 700 "$cand_dir"
+      trap 'rm -rf "$cand_dir"' EXIT
+      bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --bundle-dir "$cand_dir" >/dev/null || exit 1
+      { printf '%s\n' "$FINAL_WEB_MODEL";
+        jq -Rs . < "$cand_dir/upstreams.conf";
+        jq -Rs . < "$cand_dir/locations.conf"; } |
+        jq -se \
+          --arg expected_vote "$VOTE_WRITER_COMPOSED" \
+          --arg expected_comment "$COMMENT_WRITER_COMPOSED" '
+          def code: test("^[A-Za-z0-9]{1,100}$");
+          def codes: if . == null or . == "" then []
+            else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c | sort else null end end;
+          def sw: if . == null or . == "" or . == "0" then "0" elif . == "1" then "1" else null end;
+          def count_re($s; $re): [$s | split("\n")[] | select(test($re))] | length;
+          def map_default($s; $var):
+            [$s | capture("map\\s+\\$uri\\s+\\$" + $var + "\\s*\\{\\s*default\\s+\"(?<v>[^\"]*)\"\\s*;\\s*\\}"; "g") | .v];
+          (.[0].services["nginx-proxy"].environment // {}) as $pe
+          | .[1] as $up
+          | .[2] as $loc
+          | (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_vote_write[[:space:]]*\\{[[:space:]]*$")) as $vw_loc
+          | (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_vote_pre_route[[:space:]]*\\{[[:space:]]*$")) as $vp_loc
+          | (count_re($loc; "^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_pre_route[[:space:]]*;[[:space:]]*$")) as $link_pre
+          | (count_re($loc; "^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_write[[:space:]]*;[[:space:]]*$")) as $link_direct
+          | (count_re($loc; "^[[:space:]]*js_content[[:space:]]+polis_vote_pre_route\\.route[[:space:]]*;[[:space:]]*$")) as $js_call
+          | (count_re($loc; "^[[:space:]]*proxy_pass[[:space:]]+http://\\$polis_api_vote_target[[:space:]]*;[[:space:]]*$")) as $vp_pass
+          | (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_comment_write[[:space:]]*\\{[[:space:]]*$")) as $comment_write
+          | (if $expected_comment == "on" then $comment_write == 1 else $comment_write == 0 end)
+          | . and (
+              if $expected_vote == "off" then
+                # Off state requires BOTH vote locations and BOTH 419 links absent.
+                ($vw_loc == 0 and $vp_loc == 0 and $link_pre == 0 and $link_direct == 0 and $js_call == 0)
+              else
+                (count_re($up; "^[[:space:]]*js_import[[:space:]]+polis_vote_pre_route[[:space:]]+from[[:space:]]+/etc/nginx/vote-pre-route\\.js[[:space:]]*;[[:space:]]*$") == 1)
+                and ($vw_loc == 1 and $vp_loc == 1 and $link_pre == 1 and $link_direct == 0 and $js_call == 1 and $vp_pass == 1)
+                and (map_default($up; "polis_vote_conversations") as $mc | ($mc | length) == 1 and ($mc[0] | codes) == ($pe.POLIS_API_POST_VOTES_CONVERSATIONS | codes))
+                and (map_default($up; "polis_vote_identity_no_write") as $mi | ($mi | length) == 1 and $mi[0] == ($pe.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw))
+                and (map_default($up; "polis_vote_first_contact") as $mf | ($mf | length) == 1 and $mf[0] == ($pe.POLIS_API_POST_VOTES_FIRST_CONTACT | sw))
+                and ([$up | capture("map\\s+\\$uri\\s+\\$polis_api_vote_target\\s*\\{\\s*default\\s+\"\"\\s*;\\s*/api/v3/votes\\s+(?<v>[^\\s;\"]+)\\s*;\\s*\\}"; "g") | .v] as $mt | ($mt | length) == 1 and $mt[0] == (if ($pe.RUST_API_WRITERS_UPSTREAM // "") == "" then "polis-api-writers:5103" else $pe.RUST_API_WRITERS_UPSTREAM end))
+              end
+            )' >/dev/null
     )
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
