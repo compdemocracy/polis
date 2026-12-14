@@ -665,7 +665,7 @@ impl Res {
 
 /// `writeDefaultHead` (domain.ts) followed by `addCorsHeader`'s headers, which
 /// it writes only when `cors` (see [`Cors::applies`]).
-fn default_head(cors: bool) -> Res {
+pub(crate) fn default_head(cors: bool) -> Res {
     let mut res = Res::new(200);
     res.set("Content-Type", "application/json");
     res.set("Cache-Control", "no-cache");

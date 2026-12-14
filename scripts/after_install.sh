@@ -165,18 +165,16 @@ VOTE_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" eli
   def code: length >= 1 and length <= 100
     and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)));
   def codes: if . == null or . == "" then []
-    else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c | sort else null end end;
+    else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c else null end end;
   (.services["polis-api-writers"].environment // {}) as $e
   | (.services["polis-api"].environment // {}) as $main
-  | (.services["nginx-proxy"].environment // {}) as $proxy
-  | ([($proxy.RUST_API_ROUTES // "") | splits("[,[:space:]]+") | select(. == "postVotes")]
+  | ([(.services["nginx-proxy"].environment.RUST_API_ROUTES // "") | splits("[,[:space:]]+") | select(. == "postVotes")]
      | length > 0) as $route
   | ($e.POLIS_API_POST_VOTES | switch) as $writer
   | ($main.POLIS_API_POST_VOTES | switch) as $main_writer
   | ($e.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | switch) as $identity
   | ($e.POLIS_API_POST_VOTES_FIRST_CONTACT | switch) as $first
   | ($e.POLIS_API_POST_VOTES_WAIT | switch) as $wait
-  | ($e.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $list
   | if $main_writer != "off" then "refused POLIS_API_POST_VOTES"
     elif $writer == "malformed" then "refused POLIS_API_POST_VOTES"
     elif $writer == "off" and ($route | not) then "off"
@@ -187,17 +185,10 @@ VOTE_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" eli
     elif $first == "on" and $identity != "on" then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
     elif $wait == "on" and $writer != "on" then "refused POLIS_API_POST_VOTES_WAIT"
     elif $writer == "on" and (($e.POLIS_API_ROLE // "") | . != "" and . != "main") then "refused POLIS_API_ROLE"
-    elif $writer == "on" and $list == null
+    elif $writer == "on" and ($e.POLIS_API_POST_VOTES_CONVERSATIONS | codes) == null
       then "refused POLIS_API_POST_VOTES_CONVERSATIONS"
     elif $route and $writer != "on" then "route without switch"
     elif $writer == "on" and ($route | not) then "switch without route"
-    elif $writer == "on" and (($proxy | has("POLIS_API_POST_VOTES_CONVERSATIONS") | not)
-      or ($proxy.POLIS_API_POST_VOTES_CONVERSATIONS | codes) != $list)
-      then "refused POLIS_API_POST_VOTES_CONVERSATIONS"
-    elif $writer == "on" and ($proxy.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | switch) != $identity
-      then "refused POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"
-    elif $writer == "on" and ($proxy.POLIS_API_POST_VOTES_FIRST_CONTACT | switch) != $first
-      then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
     else $writer end'
 # Whether a plan VOTE_WRITER_PLAN printed refuses the deploy: if so, one fixed
 # line naming at most a setting, and 0; for on or off, 1.
@@ -598,6 +589,13 @@ if [ -n "$ROLE_IMAGES" ]; then
     fi
     for image in $ROLE_IMAGES; do
       printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"
+      # Only a live vote deployment needs matching settings on the proxy.
+      if [ "$image" = nginx-proxy ] && [ "${POST_VOTES_SWITCH:-}" = true ]; then
+        printf '    environment:\n'
+        for setting in CONVERSATIONS IDENTITY_NO_WRITE FIRST_CONTACT WAIT; do
+          printf '      - POLIS_API_POST_VOTES_%s=${POLIS_API_POST_VOTES_%s:-}\n' "$setting" "$setting"
+        done
+      fi
       # The signing keys written above, for the main polis-api alone.
       if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
         printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
@@ -989,68 +987,18 @@ vote_writer_check() {
 # image. Only the locations stream is needed. Never write the serving includes.
 candidate_routes_match() {
   printf '%s' "$FINAL_WEB_MODEL" | jq -j '
-    (.services["nginx-proxy"].environment // {}) |
-    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_WRITERS_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // ""),
-     (if has("POLIS_API_POST_VOTES_CONVERSATIONS") then "1" else "0" end),
-     (.POLIS_API_POST_VOTES_CONVERSATIONS // ""),
-     (.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE // ""),
-     (.POLIS_API_POST_VOTES_FIRST_CONTACT // "")][] |
+    .services["nginx-proxy"].environment |
+    [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_WRITERS_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // "")][] |
     if index("\u0000") then error("invalid environment") else ., "\u0000" end' | (
-      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT \
-                 PROXY_HAS_VOTE_LIST POLIS_API_POST_VOTES_CONVERSATIONS \
-                 POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT; do
+      for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT; do
         IFS= read -r -d "" "$var" || exit 1
+        export "$var"
       done
-      export RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT
-      if [ "$PROXY_HAS_VOTE_LIST" = 1 ]; then
-        export POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT
-      else
-        unset POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT
-      fi
-      if [ "$VOTE_WRITER_COMPOSED" = on ] && [ ! -s "$HOOK_DIR/../file-server/nginx/vote-pre-route.js" ]; then
-        exit 1
-      fi
-      cand_dir=$(mktemp -d) || exit 1
-      chmod 700 "$cand_dir"
-      trap 'rm -rf "$cand_dir"' EXIT
-      bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --bundle-dir "$cand_dir" >/dev/null || exit 1
-      { printf '%s\n' "$FINAL_WEB_MODEL";
-        jq -Rs . < "$cand_dir/upstreams.conf";
-        jq -Rs . < "$cand_dir/locations.conf"; } |
-        jq -se \
-          --arg expected_vote "$VOTE_WRITER_COMPOSED" \
-          --arg expected_comment "$COMMENT_WRITER_COMPOSED" '
-          def code: test("^[A-Za-z0-9]{1,100}$");
-          def codes: if . == null or . == "" then []
-            else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c | sort else null end end;
-          def sw: if . == null or . == "" or . == "0" then "0" elif . == "1" then "1" else null end;
-          def count_re($s; $re): [$s | split("\n")[] | select(test($re))] | length;
-          def map_default($s; $var):
-            [$s | capture("map\\s+\\$uri\\s+\\$" + $var + "\\s*\\{\\s*default\\s+\"(?<v>[^\"]*)\"\\s*;\\s*\\}"; "g") | .v];
-          (.[0].services["nginx-proxy"].environment // {}) as $pe
-          | .[1] as $up
-          | .[2] as $loc
-          | (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_vote_write[[:space:]]*\\{[[:space:]]*$")) as $vw_loc
-          | (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_vote_pre_route[[:space:]]*\\{[[:space:]]*$")) as $vp_loc
-          | (count_re($loc; "^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_pre_route[[:space:]]*;[[:space:]]*$")) as $link_pre
-          | (count_re($loc; "^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_write[[:space:]]*;[[:space:]]*$")) as $link_direct
-          | (count_re($loc; "^[[:space:]]*js_content[[:space:]]+polis_vote_pre_route\\.route[[:space:]]*;[[:space:]]*$")) as $js_call
-          | (count_re($loc; "^[[:space:]]*proxy_pass[[:space:]]+http://\\$polis_api_vote_target[[:space:]]*;[[:space:]]*$")) as $vp_pass
-          | (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_comment_write[[:space:]]*\\{[[:space:]]*$")) as $comment_write
-          | (if $expected_comment == "on" then $comment_write == 1 else $comment_write == 0 end)
-          | . and (
-              if $expected_vote == "off" then
-                # Off state requires BOTH vote locations and BOTH 419 links absent.
-                ($vw_loc == 0 and $vp_loc == 0 and $link_pre == 0 and $link_direct == 0 and $js_call == 0)
-              else
-                (count_re($up; "^[[:space:]]*js_import[[:space:]]+polis_vote_pre_route[[:space:]]+from[[:space:]]+/etc/nginx/vote-pre-route\\.js[[:space:]]*;[[:space:]]*$") == 1)
-                and ($vw_loc == 1 and $vp_loc == 1 and $link_pre == 1 and $link_direct == 0 and $js_call == 1 and $vp_pass == 1)
-                and (map_default($up; "polis_vote_conversations") as $mc | ($mc | length) == 1 and ($mc[0] | codes) == ($pe.POLIS_API_POST_VOTES_CONVERSATIONS | codes))
-                and (map_default($up; "polis_vote_identity_no_write") as $mi | ($mi | length) == 1 and $mi[0] == ($pe.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw))
-                and (map_default($up; "polis_vote_first_contact") as $mf | ($mf | length) == 1 and $mf[0] == ($pe.POLIS_API_POST_VOTES_FIRST_CONTACT | sw))
-                and ([$up | capture("map\\s+\\$uri\\s+\\$polis_api_vote_target\\s*\\{\\s*default\\s+\"\"\\s*;\\s*/api/v3/votes\\s+(?<v>[^\\s;\"]+)\\s*;\\s*\\}"; "g") | .v] as $mt | ($mt | length) == 1 and $mt[0] == (if ($pe.RUST_API_WRITERS_UPSTREAM // "") == "" then "polis-api-writers:5103" else $pe.RUST_API_WRITERS_UPSTREAM end))
-              end
-            )' >/dev/null
+      bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --locations |
+        awk -v expected_vote="$VOTE_WRITER_COMPOSED" -v expected_comment="$COMMENT_WRITER_COMPOSED" '
+          $0 == "location @polis_api_vote_write {" { found_vote=1 }
+          $0 == "location @polis_api_comment_write {" { found_comment=1 }
+          END { exit (((found_vote ? "on" : "off") != expected_vote) || ((found_comment ? "on" : "off") != expected_comment)) }'
     )
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then

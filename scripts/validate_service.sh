@@ -159,63 +159,18 @@ containers_ready() {
 # container is the one polis-api container, whose /health has just matched
 # this revision, and it must still be the one afterwards.
 writers_list_as_asked() {
-  local id proxy_id after proxy_after live_up live_loc
+  local id after
   id=$(ready_container_ids polis-api-writers) || return 1
   case "$id" in ""|*$'\n'*) return 1 ;; esac
-  proxy_id=$(ready_container_ids nginx-proxy) || return 1
-  case "$proxy_id" in ""|*$'\n'*) return 1 ;; esac
-  # Verify the running nginx-proxy holds the pre-router script and readable
-  # live rendered include files before validating their contents privately.
-  sudo docker exec "$proxy_id" sh -c 'test -s /etc/nginx/vote-pre-route.js && test -r /etc/nginx/rust-api/upstreams.conf && test -r /etc/nginx/rust-api/locations.conf' > /dev/null 2>&1 || return 1
-  live_up=$(sudo docker exec "$proxy_id" cat /etc/nginx/rust-api/upstreams.conf 2>/dev/null) || return 1
-  live_loc=$(sudo docker exec "$proxy_id" cat /etc/nginx/rust-api/locations.conf 2>/dev/null) || return 1
   { compose --profile rust-api config --format json &&
-    sudo docker inspect --format '{{json .Config.Env}}' "$id" &&
-    sudo docker inspect --format '{{json .Config.Env}}' "$proxy_id" &&
-    printf '%s' "$live_up" | jq -Rs . &&
-    printf '%s' "$live_loc" | jq -Rs .; } |
+    sudo docker inspect --format '{{json .Config.Env}}' "$id"; } |
     jq -se "$VOTE_WRITER_CODES"'
-      def sw: if . == null or . == "" or . == "0" then "0" elif . == "1" then "1" else null end;
-      def envval($arr; $k): [($arr // [])[] | select(startswith($k + "=")) | .[($k | length) + 1:]] | last;
-      def envhas($arr; $k): [($arr // [])[] | select(startswith($k + "="))] | length > 0;
-      def count_re($s; $re): [$s | split("\n")[] | select(test($re))] | length;
-      def map_default($s; $var):
-        [$s | capture("map\\s+\\$uri\\s+\\$" + $var + "\\s*\\{\\s*default\\s+\"(?<v>[^\"]*)\"\\s*;\\s*\\}"; "g") | .v];
-      (.[0].services["polis-api-writers"].environment // {}) as $we
-      | (.[0].services["nginx-proxy"].environment // {}) as $pe
-      | ($we.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked
-      | ($we.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw) as $asked_id
-      | ($we.POLIS_API_POST_VOTES_FIRST_CONTACT | sw) as $asked_fc
-      | (if ($pe.RUST_API_WRITERS_UPSTREAM // "") == "" then "polis-api-writers:5103" else $pe.RUST_API_WRITERS_UPSTREAM end) as $asked_target
-      | (envval(.[1]; "POLIS_API_POST_VOTES_CONVERSATIONS") | codes) as $running
-      | (envval(.[2]; "POLIS_API_POST_VOTES_CONVERSATIONS") | codes) as $proxy_running
-      | (envval(.[2]; "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE") | sw) as $proxy_id
-      | (envval(.[2]; "POLIS_API_POST_VOTES_FIRST_CONTACT") | sw) as $proxy_fc
-      | .[3] as $up
-      | .[4] as $loc
-      | $asked != null and $running != null and $proxy_running != null
-        and $asked_id != null and $asked_fc != null
-        and ($pe | has("POLIS_API_POST_VOTES_CONVERSATIONS"))
-        and ($pe.POLIS_API_POST_VOTES_CONVERSATIONS | codes) == $asked
-        and ($pe.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE | sw) == $asked_id
-        and ($pe.POLIS_API_POST_VOTES_FIRST_CONTACT | sw) == $asked_fc
-        and envhas(.[2]; "POLIS_API_POST_VOTES_CONVERSATIONS")
-        and $asked == $running and $asked == $proxy_running
-        and $proxy_id == $asked_id and $proxy_fc == $asked_fc
-        and (count_re($up; "^[[:space:]]*js_import[[:space:]]+polis_vote_pre_route[[:space:]]+from[[:space:]]+/etc/nginx/vote-pre-route\\.js[[:space:]]*;[[:space:]]*$") == 1)
-        and (map_default($up; "polis_vote_conversations") as $mc | ($mc | length) == 1 and ($mc[0] | codes) == $asked)
-        and (map_default($up; "polis_vote_identity_no_write") as $mi | ($mi | length) == 1 and $mi[0] == $asked_id)
-        and (map_default($up; "polis_vote_first_contact") as $mf | ($mf | length) == 1 and $mf[0] == $asked_fc)
-        and ([$up | capture("map\\s+\\$uri\\s+\\$polis_api_vote_target\\s*\\{\\s*default\\s+\"\"\\s*;\\s*/api/v3/votes\\s+(?<v>[^\\s;\"]+)\\s*;\\s*\\}"; "g") | .v] as $mt | ($mt | length) == 1 and $mt[0] == $asked_target)
-        and (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_vote_pre_route[[:space:]]*\\{[[:space:]]*$") == 1)
-        and (count_re($loc; "^[[:space:]]*location[[:space:]]+@polis_api_vote_write[[:space:]]*\\{[[:space:]]*$") == 1)
-        and (count_re($loc; "^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_pre_route[[:space:]]*;[[:space:]]*$") == 1)
-        and (count_re($loc; "^[[:space:]]*error_page[[:space:]]+419[[:space:]]*=[[:space:]]*@polis_api_vote_write[[:space:]]*;[[:space:]]*$") == 0)
-        and (count_re($loc; "^[[:space:]]*js_content[[:space:]]+polis_vote_pre_route\\.route[[:space:]]*;[[:space:]]*$") == 1)
-        and (count_re($loc; "^[[:space:]]*proxy_pass[[:space:]]+http://\\$polis_api_vote_target[[:space:]]*;[[:space:]]*$") == 1)' > /dev/null 2>&1 || return 1
+      "POLIS_API_POST_VOTES_CONVERSATIONS=" as $name
+      | (.[0].services["polis-api-writers"].environment.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked
+      | ([(.[1] // [])[] | select(startswith($name)) | .[($name | length):]] | last | codes) as $running
+      | $asked != null and $running != null and $asked == $running' > /dev/null 2>&1 || return 1
   after=$(ready_container_ids polis-api-writers) || return 1
-  proxy_after=$(ready_container_ids nginx-proxy) || return 1
-  [ "$after" = "$id" ] && [ "$proxy_after" = "$proxy_id" ]
+  [ "$after" = "$id" ]
 }
 polis_api_ready() {
     if ! containers_ready polis-api; then

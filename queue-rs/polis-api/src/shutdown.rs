@@ -162,6 +162,10 @@ fn current() -> &'static Stop {
     &PROCESS
 }
 
+pub(crate) fn is_stopping() -> bool {
+    current().stopping.load(SeqCst)
+}
+
 /// The process's stop has begun: from here no write is dispatched.
 pub(crate) fn stopping() {
     PROCESS.stop();

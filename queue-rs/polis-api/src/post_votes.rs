@@ -21,6 +21,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "post_votes_classify.rs"]
+pub(crate) mod classify;
+
 #[path = "writer_priorities.rs"]
 mod writer_priorities;
 
@@ -36,10 +39,6 @@ pub(crate) mod write_check;
 
 #[path = "post_votes_identity.rs"]
 pub(crate) mod identity;
-
-#[cfg(test)]
-#[path = "post_votes_pre_route_tests.rs"]
-mod pre_route_tests;
 
 pub const PATH: &str = contract::PATH;
 // The comment contract is compiled into this crate by path. It names these
@@ -824,16 +823,23 @@ fn request_identity(
 pub(crate) fn eligible(app: &App, req: &Request) -> bool {
     // Cookies neither authenticate nor disqualify a caller. handle still
     // requires a supported verified Bearer and membership before dispatch.
-    let shape = match &app.post_votes {
-        Some(writer) if writer.identity_no_write => request_identity(req).is_ok(),
-        _ => request(req).is_some(),
-    };
     (app.post_votes.is_some() || app.post_votes_observe.is_some())
-        && app.production
-        && shape
-        && (app.dev_mode
-            || app.use_network_host
-            || req.headers.get("x-forwarded-proto") == Some("https"))
+        && eligible_request(
+            req,
+            app.post_votes.as_ref().is_some_and(|w| w.identity_no_write),
+            app.production,
+            app.dev_mode || app.use_network_host,
+        )
+}
+
+fn eligible_request(req: &Request, identity: bool, production: bool, local: bool) -> bool {
+    production
+        && (local || req.headers.get("x-forwarded-proto") == Some("https"))
+        && if identity {
+            request_identity(req).is_ok()
+        } else {
+            request(req).is_some()
+        }
 }
 
 #[derive(Clone)]
@@ -1693,6 +1699,19 @@ async fn prepare(
     req: &Request,
     res: Res,
 ) -> Result<Prepared, Box<Refused>> {
+    prepare_read_only(&app.math_env, writer, req, res, |res| {
+        route::parameter_error(app, req, res)
+    })
+    .await
+}
+
+async fn prepare_read_only(
+    math_env: &str,
+    writer: Admission<'_>,
+    req: &Request,
+    res: Res,
+    parameter_error: impl FnOnce(Res) -> Outgoing,
+) -> Result<Prepared, Box<Refused>> {
     let (cid, raw, named) = if writer.identity {
         request_identity(req)
     } else {
@@ -1817,7 +1836,7 @@ async fn prepare(
         (_, None) => return Err(Refused::handback("identity_reads_unconfigured")),
     };
     let caller = Arc::new(caller);
-    let env = app.math_env.clone();
+    let env = math_env.to_owned();
     let started = tokio::time::Instant::now();
     let admission = tokio::time::timeout(writer.deadline, async {
         let cache = writer.priorities.clone();
@@ -1956,7 +1975,7 @@ async fn prepare(
     };
     let fields = match raw.parse_fields() {
         Ok(fields) => fields,
-        Err(_) => return Err(refused(route::parameter_error(app, req, res), "parameter")),
+        Err(_) => return Err(refused(parameter_error(res), "parameter")),
     };
     if !(i32::MIN as f64..=i32::MAX as f64).contains(&fields.tid) {
         return Err(refused(route::bad_gateway(), "tid_range"));

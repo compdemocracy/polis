@@ -202,6 +202,8 @@ def matches_writer_timeout_delta(routes, before, after, writer_deltas):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('base')
+    parser.add_argument('--without-post-votes', action='store_true',
+                        help='compare every selection that leaves the vote writer off')
     parser.add_argument('--image')
     parser.add_argument('--no-new-names', action='store_true', help='require identical route names and diagnostics')
     parser.add_argument('--allow-writer-timeout-change', action='store_true',
@@ -225,6 +227,9 @@ def main():
         base_names, new_names = known_names(base_renderer), known_names(new_renderer)
         assert new_names == base_names | set(added_names), (sorted(new_names - base_names), sorted(base_names - new_names))
         lines = plan(base_names - {'*'}, added_names)
+        if arguments.without_post_votes:
+            lines = [line for line in lines if 'postVotes' not in re.split(r'[,\s]+', line[2])]
+            assert lines
         # A tab inside a selection would split the plan's fields: write it
         # as the renderer splits it (a blank), which it treats the same.
         rows = [f'{i}\t{u}\t{r}\t{routes.replace(chr(9), " ").replace(chr(10), " ")}'

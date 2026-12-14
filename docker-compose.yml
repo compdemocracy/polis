@@ -1005,11 +1005,6 @@ services:
       - RUST_API_ROUTES=${RUST_API_ROUTES:-}
       - RUST_API_UPSTREAM=${RUST_API_UPSTREAM:-polis-api:5100}
       - RUST_API_WRITERS_UPSTREAM=${RUST_API_WRITERS_UPSTREAM:-polis-api-writers:5103}
-      # Pre-routing allowlist and caller switches for POST /api/v3/votes so
-      # unlisted and unsupported requests reach Node before polis-api-writers.
-      - POLIS_API_POST_VOTES_CONVERSATIONS=${POLIS_API_POST_VOTES_CONVERSATIONS:-}
-      - POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-}
-      - POLIS_API_POST_VOTES_FIRST_CONTACT=${POLIS_API_POST_VOTES_FIRST_CONTACT:-}
     volumes:
       - nginx-routing:/var/lib/polis-routing
     depends_on:

@@ -741,6 +741,21 @@ async fn dispatch_at_clock(
     req: Request,
 ) -> Outgoing {
     match req.path() {
+        post_votes::classify::CHECK if app.post_votes.is_some() => {
+            let Some(reader) = post_votes::classify::Reader::new(&app) else {
+                return route::bad_gateway();
+            };
+            reader.answer(req).await
+        }
+        post_votes::classify::WRITE if app.post_votes.is_some() => {
+            let Some(vote) =
+                post_votes::classify::Reader::new(&app).and_then(|reader| reader.unpack(&req))
+            else {
+                return route::bad_gateway();
+            };
+            // Re-run the ordinary route, including revocation and admission.
+            route::handle(app, vote).await
+        }
         owner::PATH => match owner {
             Some(owner) => owner.handle(req).await,
             None => owner::error(503, "owner_list_unavailable"),

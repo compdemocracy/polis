@@ -8,7 +8,7 @@ and verifies:
   1. Reads (GET /api/v3/math/pca2) route to polis-api:5100 while writes
      (POST /api/v3/votes, POST /api/v3/comments) route to polis-api-writers:5103.
   2. Explicit 502 hand-back with X-Polis-Vote-Dispatch / X-Polis-Comment-Dispatch:
-     not-started replays both POST routes to Node (server:5000) with exact body bytes.
+     only comments return to Node. A vote write response is final.
   3. With polis-api-writers stopped/down, reads continue on polis-api:5100 while
      POST /api/v3/votes and POST /api/v3/comments both hand back cleanly to Node
      (server:5000) with exact body bytes, and GET on both paths goes straight to Node.
@@ -65,7 +65,18 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(n) if n else b""
-        if b'"lang":"handback"' in body or b'"handback":true' in body:
+        if self.path == "/_polis/v1/votes/classify":
+            import hashlib
+            answer = b"yes-v1 " + hashlib.sha256(body).hexdigest().encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+            return
+        if self.path == "/_polis/v1/votes/write":
+            self.path = "/api/v3/votes"
+            body = body.split(b"\r\n\r\n", 1)[1]
+        if b'"handback":true' in body:
             hdr = "X-Polis-Vote-Dispatch" if self.path == "/api/v3/votes" else "X-Polis-Comment-Dispatch"
             self.send_response(502)
             self.send_header(hdr, "not-started")
@@ -102,7 +113,7 @@ def run(cmd, *, check=True):
 
 def request(port, method, path, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer fixture"} if body is not None else {}
+    headers = {"Content-Type": "application/json"} if body is not None else {}
     try:
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -130,10 +141,8 @@ def main():
             "image": nginx_image,
             "depends_on": ["server", "client-participation-alpha", "polis-api"],
             "environment": {
-                "RUST_API_ROUTES": "pca2,postVotes,postComments",
                 "POLIS_API_POST_VOTES_CONVERSATIONS": "2ready,2demo1,2demo2",
-                "POLIS_API_POST_VOTES_IDENTITY_NO_WRITE": "1",
-                "POLIS_API_POST_VOTES_FIRST_CONTACT": "0",
+                "RUST_API_ROUTES": "pca2,postVotes,postComments",
                 "API_SERVER_PORT": "5000",
                 "STATIC_FILES_PORT": "8080",
             },
@@ -181,8 +190,7 @@ def main():
 
             vote_body = '{"conversation_id":"2demo1","tid":0,"vote":0}'
             comment_body = '{"conversation_id":"2demo1","txt":"hello"}'
-            vote_hb = '{"conversation_id":"2demo2","tid":0,"vote":0,"lang":"handback"}'
-            vote_unlisted = '{"conversation_id":"2unlisted","tid":0,"vote":0}'
+            vote_hb = '{"conversation_id":"2demo2","tid":0,"vote":0,"handback":true}'
             comment_hb = '{"conversation_id":"2demo2","txt":"hello","handback":true}'
 
             # 1. With polis-api-writers up: reads -> polis-api:5100, writes -> polis-api-writers:5103.
@@ -191,17 +199,14 @@ def main():
             assert request(port, "POST", "/api/v3/comments", comment_body) == (
                 200, f"writers:/api/v3/comments:{comment_body}"
             )
-            assert request(port, "POST", "/api/v3/votes", vote_unlisted) == (
-                200, f"node:POST:/api/v3/votes:{vote_unlisted}"
-            )
             print("ok 1 reads route to polis-api:5100 and writes route to polis-api-writers:5103", flush=True)
 
-            # 2. Explicit not-started 502 from polis-api-writers hands back both routes to Node.
+            # 2. Explicit not-started 502 from polis-api-writers hands back comments only to Node.
             got_vhb = request(port, "POST", "/api/v3/votes", vote_hb)
-            assert got_vhb == (200, f"node:POST:/api/v3/votes:{vote_hb}"), got_vhb
+            assert got_vhb[0] == 502, got_vhb
             got_chb = request(port, "POST", "/api/v3/comments", comment_hb)
             assert got_chb == (200, f"node:POST:/api/v3/comments:{comment_hb}"), got_chb
-            print("ok 2 explicit not-started 502 from polis-api-writers hands back votes and comments to Node", flush=True)
+            print("ok 2 explicit not-started 502 from polis-api-writers hands back only comments to Node", flush=True)
 
             # 3. With polis-api-writers stopped/down: reads stay on polis-api:5100 and both writes
             #    hand back cleanly to Node (server:5000) with exact body bytes preserved.

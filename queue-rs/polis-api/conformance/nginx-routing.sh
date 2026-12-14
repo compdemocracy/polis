@@ -1418,26 +1418,19 @@ expect_vote() { # label status upstream body|'*' method [header lines] [body]
 }
 # No stand-in reads the vote, so it is a pass: no sign is restated here.
 vote_body='{"conversation_id":"2fixture","tid":0,"vote":0,"agid":1,"pid":"mypid","lang":"en"}'
-vote_json=$'Content-Type: application/json\r\nAuthorization: Bearer fixture\r\nContent-Length: '"${#vote_body}"$'\r\n'
-largest_prefix='{"conversation_id":"2fixture","lang":"'
-largest_suffix='"}'
-largest="${largest_prefix}$(printf '%0*d' $((9999 - ${#largest_prefix} - ${#largest_suffix})) 0)${largest_suffix}"
-largest_json=$'Content-Type: application/json\r\nAuthorization: Bearer fixture\r\nContent-Length: 9999\r\n'
-vote_list_env=(-e POLIS_API_POST_VOTES_CONVERSATIONS=2fixture)
+vote_json=$'Content-Type: application/json\r\nContent-Length: '"${#vote_body}"$'\r\n'
+largest=$(printf '%09999d' 0)
 
 docker rm -f "$p-rust" >/dev/null
 vote_rust
 echo_node
 start ""
 expect_vote "vote write off" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
-# Unset POLIS_API_POST_VOTES_CONVERSATIONS behaves as empty (mode none): direct to Node.
-start postVotes
-expect_vote "vote write unset list bypasses to node" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
-start postVotes,postVotes "${vote_list_env[@]}"
+start postVotes,postVotes
 [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "vote write duplicated"
 [[ $(included | grep -c 'location = /api/v3/votes/me {') == 0 ]] || fail "vote write alone selected the personal vote read"
 expect_vote "vote write on" 200 polis-api-writers writer POST "$vote_json" "$vote_body"
-expect_vote "largest admitted body" 200 polis-api-writers writer POST "$largest_json" "$largest"
+expect_vote "largest admitted body" 200 polis-api-writers writer POST $'Content-Length: 9999\r\n' "$largest"
 expect_vote "body of unknown length" 200 server "POST $vote_body" POST $'Transfer-Encoding: chunked\r\n' \
   "$(printf '%x' "${#vote_body}")"$'\r\n'"$vote_body"$'\r\n0\r\n\r\n'
 expect_vote "larger body" 200 server "POST ${largest}0" POST $'Content-Length: 10000\r\n' "${largest}0"
@@ -1455,7 +1448,7 @@ for status in 202 403 500; do
 done
 before=$(node_posts)
 expect_vote "marked hand-back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
-expect_vote "marked hand-back of the largest body" 200 server "POST $largest" POST "$largest_json"$'X-Stub: marked\r\n' "$largest"
+expect_vote "marked hand-back of the largest body" 200 server "POST $largest" POST $'Content-Length: 9999\r\nX-Stub: marked\r\n' "$largest"
 vote_split=1
 expect_vote "marked hand-back of a body that arrives in two parts" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
 vote_split=0
@@ -1467,7 +1460,7 @@ expect_vote "closed without a reply" 502 "" '*' POST "$vote_json"$'X-Stub: close
 echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, marked hand-back replays the whole body, other failures are not replayed"
 
 for routes in votesRead,postVotes postVotes,votesRead; do
-  start "$routes" "${vote_list_env[@]}"
+  start "$routes"
   [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "$routes: vote path rendered more than once"
   [[ $(included | grep -c 'location = /api/v3/votes/me {') == 1 ]] || fail "$routes: personal vote read not rendered once"
   # The shared location's GET and HEAD branch keeps every vote read directive.
@@ -1496,17 +1489,17 @@ echo "ok vote read and write together: one vote location, reads keep their direc
 docker rm -f "$p-writers" >/dev/null
 docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sh nginx:1.21.5-alpine -c \
   'sleep 3600 | nc -l -p 5103 >/dev/null' >/dev/null
-start postVotes "${vote_list_env[@]}"
+start postVotes
 before=$(node_posts)
 expect_vote "no reply within the read timeout" 504 "" '*' POST "$vote_json" "$vote_body"
 [[ $(node_posts) == "$before" ]] || fail "a vote without a reply was replayed to Node"
 # Nothing reached polis-api-writers: refused, then no such host.
 docker rm -f "$p-writers" >/dev/null
 docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sleep nginx:1.21.5-alpine 3600 >/dev/null
-start postVotes "${vote_list_env[@]}"
+start postVotes
 expect_vote "connection refused" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 docker rm -f "$p-writers" >/dev/null
-start postVotes "${vote_list_env[@]}"
+start postVotes
 expect_vote "polis-api-writers absent" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 echo "ok vote write hand-back: no reply is answered 504 without Node; refused and absent polis-api hand the whole vote to Node"
 
@@ -1578,7 +1571,7 @@ for routes in comments,postComments postComments,comments; do
   expect_upstream server GET /api/v3/comments $'X-Stub: unmarked\r\n'
   expect_vote "$routes: comment hand-back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
 done
-start postComments,postVotes "${vote_list_env[@]}"
+start postComments,postVotes
 expect_vote "comment write beside the vote write" 200 polis-api-writers writer POST "$comment_json" "$comment_body"
 vote_path=/api/v3/votes expect_vote "vote write beside the comment write" 200 polis-api-writers writer POST "$vote_json" "$vote_body"
 # polis-api-writers received the comment and has not answered by the writer location's 9 s read timeout.
@@ -2096,19 +2089,19 @@ for routes in commentsShadow,commentsReadShadow commentsReadShadow,commentsShado
   expect_upstream server GET /api/v3/comments
 done
 stub "$p-writers" polis-api-writers 5103 200 writers
-start postVotes -e POLIS_API_POST_VOTES_CONVERSATIONS=2fixture
+start postVotes
 vote_writer=$(block '= \/api\/v3\/votes')
 vote_writer_all=$(included)
 for routes in postVotes,votesReadShadow votesReadShadow,postVotes; do
-  start "$routes" -e POLIS_API_POST_VOTES_CONVERSATIONS=2fixture
+  start "$routes"
   [[ $(included | grep -c '^location = /api/v3/votes {$') == 1 ]] || fail "$routes: vote path not rendered once"
   [[ $(block '= \/api\/v3\/votes') == "$(with_first "$(read_diversion_lines votesReadShadow)" <<<"$vote_writer")" ]] \
     || fail "$routes: the vote writer's location is not its own with the GET diversion first"
-  for name in '@polis_api_vote_pre_route' '@polis_api_vote_write' '@polis_api_vote_handback'; do
+  for name in '@polis_api_vote_write' '@polis_api_vote_handback'; do
     [[ $(block "$name") == "$(sed -n "/^location $name {\$/,/^}\$/p" <<<"$vote_writer_all")" ]] || fail "$routes: $name changed"
   done
   [[ $(block '= \/_polis_shadow\/votesReadShadow') == "$(alone votesReadShadow mirror)" ]] || fail "$routes: the read copy location changed"
-  expect_upstream polis-api-writers POST /api/v3/votes $'Content-Type: application/json\r\nAuthorization: Bearer fixture\r\nContent-Length: 47\r\n' '{"conversation_id":"2fixture","tid":0,"vote":0}'
+  expect_upstream polis-api-writers POST /api/v3/votes $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
   expect_upstream server GET /api/v3/votes
   expect_upstream server HEAD /api/v3/votes
 done

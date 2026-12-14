@@ -399,6 +399,21 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
     }))
 }
 
+/// A single buffered HTTP message. Do not accept trailing or incomplete
+/// bytes, transfer coding or a request the live reader would hand back.
+pub(crate) fn buffered_request(bytes: &[u8]) -> Option<Request> {
+    let head = parse_head(bytes).ok()??;
+    if head.hand_back || head.len + head.body_len != bytes.len() {
+        return None;
+    }
+    Some(Request {
+        method: head.method,
+        target: head.target,
+        headers: head.headers,
+        body: bytes[head.len..].to_vec(),
+    })
+}
+
 /// Which process a listener belongs to. The main listener's behaviour is
 /// unchanged by the shadow's existence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
