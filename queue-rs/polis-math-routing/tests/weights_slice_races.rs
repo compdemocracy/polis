@@ -162,13 +162,33 @@ impl Step for AlwaysFailStep {
     }
 }
 
+static CLUSTER_ROLES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[allow(dead_code)]
+enum ClusterRoleLock {
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+    Exclusive(std::sync::RwLockWriteGuard<'static, ()>),
+}
+
 struct Db {
     name: String,
     su: Client,
+    _cluster_lock: ClusterRoleLock,
 }
 
 impl Db {
     fn new() -> Self {
+        let lock = ClusterRoleLock::Shared(CLUSTER_ROLES.read().unwrap_or_else(|e| e.into_inner()));
+        Self::create_with_lock(lock)
+    }
+
+    fn new_exclusive() -> Self {
+        let lock =
+            ClusterRoleLock::Exclusive(CLUSTER_ROLES.write().unwrap_or_else(|e| e.into_inner()));
+        Self::create_with_lock(lock)
+    }
+
+    fn create_with_lock(_cluster_lock: ClusterRoleLock) -> Self {
         ensure_template();
         let name = format!("rh61_{}", Uuid::new_v4().simple());
         {
@@ -179,7 +199,11 @@ impl Db {
                 .unwrap();
         }
         let su = Client::connect(&url_for(&name, "postgres"), NoTls).unwrap();
-        Self { name, su }
+        Self {
+            name,
+            su,
+            _cluster_lock,
+        }
     }
 
     fn set_math_main_shape(&mut self, shape: &str) {
@@ -2236,7 +2260,7 @@ fn test_block2_down_never_locks_math_main_through_commit() {
 ///   (c) `detect_routing_schema_mode` MUST refuse disabled trigger or unreplaced reader view.
 #[test]
 fn test_block3_default_privileges_inherited_grants_and_full_protocol_check() {
-    let mut db = Db::new();
+    let mut db = Db::new_exclusive();
     db.su.batch_execute(&down_sql()).unwrap();
 
     // (a) Schema default granting INSERT/UPDATE/DELETE to worker and SELECT to reader!
@@ -2958,7 +2982,7 @@ fn test_block3_preserve_reader_acl_and_reject_drift() {
             .unwrap()
             .get(0)
     }
-    let mut db = Db::new();
+    let mut db = Db::new_exclusive();
     db.su.batch_execute(&down_sql()).unwrap();
     db.su
         .batch_execute(&format!(
@@ -3248,4 +3272,125 @@ fn test_shared_queue_history_prevents_silent_scope_change() {
     assert!(
         matches!(math::start(&cfg,program.steps()),Err(math::StartError::Config(e)) if e.contains("routing_weights_legacy_scope"))
     );
+}
+
+/// Non-fixture / production-like role topology test: proves 000061 installs
+/// cleanly alongside realistic outside roles it does not own (managed-platform
+/// rds_superuser + non-superuser master, read-only capture login holding
+/// polis_math_worker alone without polis_queue_executor, application role with
+/// polis_queue_executor & SELECT on math_routing_weights, analytics role with
+/// pg_read_all_data, reporting role with SELECT on math_routing_weights, and
+/// report page reader logins) while still refusing conflicting grants on the
+/// restricted routing roles and keeping new objects least-privileged.
+#[test]
+fn test_block3_non_fixture_production_like_roles_install_cleanly() {
+    let mut db = Db::new_exclusive();
+    db.su.batch_execute(&down_sql()).unwrap();
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let rds_master = format!("rds_master_{tag}");
+    let capture_ro = format!("capture_ro_{tag}");
+    let app_role = format!("app_srv_{tag}");
+    let analytics_ro = format!("analytics_ro_{tag}");
+    let reporting_ro = format!("reporting_ro_{tag}");
+    let page_ro = format!("page_ro_{tag}");
+    let bad_rds_reader = format!("bad_rds_reader_{tag}");
+
+    db.su
+        .batch_execute(&format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_superuser') THEN
+                 CREATE ROLE rds_superuser NOLOGIN CREATEROLE CREATEDB;
+                 GRANT pg_read_all_data, pg_write_all_data TO rds_superuser;
+               END IF;
+             END $$;
+             CREATE ROLE {rds_master} LOGIN IN ROLE rds_superuser;
+             GRANT polis_math_worker, polis_routing_reader TO {rds_master} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+             CREATE ROLE {capture_ro} LOGIN IN ROLE polis_math_worker;
+             CREATE ROLE {app_role} LOGIN IN ROLE polis_queue_executor;
+             GRANT SELECT ON public.math_routing_weights TO {app_role};
+             CREATE ROLE {analytics_ro} LOGIN IN ROLE pg_read_all_data;
+             CREATE ROLE {reporting_ro} LOGIN;
+             GRANT SELECT ON public.math_routing_weights TO {reporting_ro};
+             CREATE ROLE {page_ro} LOGIN IN ROLE polis_topic_report_page_reader, polis_blocs_page_reader;"
+        ))
+        .unwrap();
+
+    // 1. Apply 000061 cleanly with ALL realistic non-fixture roles present!
+    db.apply_000061().unwrap();
+
+    // 2. Verify effective rights:
+    //    - capture_ro (polis_math_worker alone, no polis_queue_executor) can SELECT heads, NOT weights/source.
+    //    - reporting_ro & app_role kept their pre-existing SELECT on math_routing_weights, cannot write heads or call routing_*.
+    //    - page_ro cannot SELECT heads/source/weights or call routing_*.
+    let mut c_cap = Client::connect(&url_for(&db.name, &capture_ro), NoTls).unwrap();
+    c_cap
+        .query("SELECT count(*) FROM public.math_routing_heads", &[])
+        .unwrap();
+    assert!(
+        c_cap
+            .query("SELECT * FROM public.math_routing_weights", &[])
+            .is_err()
+    );
+    assert!(
+        c_cap
+            .query("SELECT * FROM public.math_routing_source", &[])
+            .is_err()
+    );
+    drop(c_cap);
+
+    let mut c_rep = Client::connect(&url_for(&db.name, &reporting_ro), NoTls).unwrap();
+    c_rep
+        .query("SELECT count(*) FROM public.math_routing_weights", &[])
+        .unwrap();
+    assert!(
+        c_rep
+            .query("SELECT * FROM public.math_routing_heads", &[])
+            .is_err()
+    );
+    drop(c_rep);
+
+    let mut c_app = Client::connect(&url_for(&db.name, &app_role), NoTls).unwrap();
+    c_app
+        .query("SELECT count(*) FROM public.math_routing_weights", &[])
+        .unwrap();
+    assert!(
+        c_app
+            .query("SELECT * FROM public.math_routing_heads", &[])
+            .is_err()
+    );
+    drop(c_app);
+
+    let mut c_page = Client::connect(&url_for(&db.name, &page_ro), NoTls).unwrap();
+    assert!(
+        c_page
+            .query("SELECT * FROM public.math_routing_heads", &[])
+            .is_err()
+    );
+    assert!(
+        c_page
+            .query("SELECT * FROM public.math_routing_weights", &[])
+            .is_err()
+    );
+    drop(c_page);
+
+    // 3. Negative control: an explicit non-admin routing reader login ALSO granted rds_superuser MUST still be refused!
+    db.su.batch_execute(&down_sql()).unwrap();
+    db.su
+        .batch_execute(&format!(
+            "CREATE ROLE {bad_rds_reader} LOGIN IN ROLE rds_superuser, polis_routing_reader;"
+        ))
+        .unwrap();
+    assert!(
+        db.apply_000061().is_err(),
+        "non-admin reader login granted rds_superuser must be refused"
+    );
+
+    // Cleanup cluster-wide roles created by this test so later tests see a clean cluster.
+    db.su
+        .batch_execute(&format!(
+            "REVOKE ALL ON public.math_routing_weights FROM {app_role}, {reporting_ro};
+             DROP ROLE IF EXISTS {bad_rds_reader}, {page_ro}, {reporting_ro}, {analytics_ro}, {app_role}, {capture_ro}, {rds_master};"
+        ))
+        .unwrap();
+    db.apply_000061().unwrap();
 }

@@ -1844,49 +1844,74 @@ BEGIN
   END IF;
 
   -- Strict role hierarchy invariants: restricted roles must never inherit queue owner,
-  -- and reader must never inherit worker.
+  -- and reader must never inherit worker or queue executor.
   IF pg_catalog.pg_has_role('polis_math_worker', 'polis_queue_owner', 'MEMBER')
      OR pg_catalog.pg_has_role('polis_routing_reader', 'polis_queue_owner', 'MEMBER')
      OR pg_catalog.pg_has_role('polis_routing_reader', 'polis_math_worker', 'MEMBER')
+     OR pg_catalog.pg_has_role('polis_routing_reader', 'polis_queue_executor', 'MEMBER')
   THEN
     RAISE EXCEPTION 'unexpected role inheritance on restricted routing roles';
+  END IF;
+
+  -- PUBLIC must never hold any privilege on the routing reader view or new objects.
+  IF pg_catalog.has_any_column_privilege(0::oid, 'public.math_routing_weights', 'SELECT,INSERT,UPDATE,REFERENCES')
+     OR pg_catalog.has_table_privilege(0::oid, 'public.math_routing_weights', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+  THEN
+    RAISE EXCEPTION 'unexpected PUBLIC privilege on public.math_routing_weights';
   END IF;
 
   SELECT relowner INTO v_src_owner
   FROM pg_catalog.pg_class
   WHERE oid = 'public.math_routing_source'::regclass;
 
-  -- Check every non-superuser role (excluding pg_* predefined system roles that carry
-  -- pg_read_all_data / pg_write_all_data built-in super-style catalog grants).
+  -- Check every non-system role (excluding pg_* predefined roles and rds_*
+  -- managed-platform roles). Distinguish restricted routing principals and
+  -- new 000061 objects from platform admins, application owners, and outside
+  -- read-only reporting roles that 000061 does not own.
   FOR v_role IN
     SELECT oid, rolname, rolsuper, rolcanlogin
     FROM pg_catalog.pg_roles
     WHERE rolname NOT LIKE 'pg\_%' ESCAPE '\'
+      AND rolname NOT LIKE 'rds\_%' ESCAPE '\'
   LOOP
-    -- Check each principal before combining its inherited permissions.
-    -- Include SET ROLE, exclude administration-only memberships.
-    v_reader_member := (pg_catalog.pg_has_role(v_role.oid, 'polis_routing_reader', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_routing_reader', 'SET'));
-    v_worker_member := (pg_catalog.pg_has_role(v_role.oid, 'polis_math_worker', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_math_worker', 'SET'));
-    v_executor_member := (pg_catalog.pg_has_role(v_role.oid, 'polis_queue_executor', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_queue_executor', 'SET'));
-    IF v_role.rolsuper THEN
-      -- pg_has_role is always true for a superuser. Check explicit membership.
+    -- Platform admin: PostgreSQL superuser or AWS RDS rds_superuser member.
+    -- Allowed to hold CREATEROLE admin_option memberships on roles it created;
+    -- refused only if granted an explicit non-admin routing role membership.
+    IF v_role.rolsuper
+       OR (pg_catalog.to_regrole('rds_superuser') IS NOT NULL
+           AND pg_catalog.pg_has_role(v_role.oid, 'rds_superuser', 'USAGE'))
+    THEN
       IF EXISTS (
         WITH RECURSIVE memberships(id) AS (
           SELECT v_role.oid UNION
-          SELECT m.roleid FROM pg_catalog.pg_auth_members m JOIN memberships r ON m.member = r.id WHERE m.inherit_option OR m.set_option
+          SELECT m.roleid
+          FROM pg_catalog.pg_auth_members m
+          JOIN memberships r ON m.member = r.id
+          WHERE NOT m.admin_option AND (m.inherit_option OR m.set_option)
         )
-        SELECT FROM memberships WHERE id IN ('polis_routing_reader'::regrole, 'polis_math_worker'::regrole)
+        SELECT FROM memberships
+        WHERE id IN ('polis_routing_reader'::regrole, 'polis_math_worker'::regrole)
       ) THEN
-        RAISE EXCEPTION 'restricted routing principal % is a superuser', v_role.rolname;
+        RAISE EXCEPTION 'restricted routing principal % is a superuser or platform admin', v_role.rolname;
       END IF;
       CONTINUE;
     END IF;
+
+    -- Identify restricted principals (USAGE or SET; excludes admin-only memberships).
+    v_reader_member := (pg_catalog.pg_has_role(v_role.oid, 'polis_routing_reader', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_routing_reader', 'SET'));
+    v_worker_member := (pg_catalog.pg_has_role(v_role.oid, 'polis_math_worker', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_math_worker', 'SET'));
+    v_executor_member := (pg_catalog.pg_has_role(v_role.oid, 'polis_queue_executor', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_queue_executor', 'SET'));
+
+    -- Restricted routing principals (reader or worker) must stay strictly disjoint
+    -- from each other and from queue owner, source owner, and cluster-wide roles.
     IF (v_reader_member AND (v_worker_member OR v_executor_member))
-       OR ((v_reader_member OR v_worker_member OR v_executor_member) AND (
+       OR ((v_reader_member OR v_worker_member) AND (
          (pg_catalog.pg_has_role(v_role.oid, 'polis_queue_owner', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'polis_queue_owner', 'SET'))
          OR (pg_catalog.pg_has_role(v_role.oid, v_src_owner, 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, v_src_owner, 'SET'))
          OR (pg_catalog.pg_has_role(v_role.oid, 'pg_read_all_data', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'pg_read_all_data', 'SET'))
-         OR (pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'SET'))))
+         OR (pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'USAGE') OR pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'SET'))
+         OR (pg_catalog.to_regrole('rds_superuser') IS NOT NULL
+             AND pg_catalog.pg_has_role(v_role.oid, 'rds_superuser', 'SET'))))
     THEN
       RAISE EXCEPTION 'conflicting restricted routing roles for %', v_role.rolname;
     END IF;
@@ -1905,6 +1930,7 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'incompatible schema or claim privileges for %', v_role.rolname;
     END IF;
+
     IF v_reader_member AND (
       NOT pg_catalog.has_table_privilege(v_role.oid, 'public.math_routing_weights', 'SELECT')
       OR EXISTS (
@@ -1919,70 +1945,79 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'incompatible routing reader privileges for %', v_role.rolname;
     END IF;
-    IF (v_worker_member OR v_executor_member)
+
+    -- Worker logins and the base polis_queue_executor role must not read the routing reader view.
+    IF (v_worker_member OR v_role.oid = 'polis_queue_executor'::regrole)
        AND pg_catalog.has_any_column_privilege(v_role.oid, 'public.math_routing_weights', 'SELECT')
     THEN
       RAISE EXCEPTION 'unexpected access to routing reader for %', v_role.rolname;
     END IF;
+
+    -- Worker principals (including read-only capture logins holding polis_math_worker
+    -- alone without polis_queue_executor) must stay within the 000051 read boundary.
     IF v_worker_member AND (
-      (v_role.rolcanlogin AND (NOT v_is_worker OR NOT pg_catalog.pg_has_role(v_role.oid, 'polis_queue_executor', 'USAGE')))
-      OR NOT pg_catalog.has_table_privilege(v_role.oid,'public.math_main','SELECT')
-      OR NOT pg_catalog.has_table_privilege(v_role.oid,'public.votes','SELECT')
+      (v_is_worker AND (
+        NOT pg_catalog.has_table_privilege(v_role.oid, 'public.math_main', 'SELECT')
+        OR NOT pg_catalog.has_table_privilege(v_role.oid, 'public.votes', 'SELECT')
+      ))
       OR EXISTS (
         SELECT FROM pg_catalog.pg_attribute a
         WHERE a.attrelid IN ('public.polis_queue_jobs'::regclass,'public.polis_queue_runs'::regclass,
           'public.polis_queue_heads'::regclass,'public.polis_queue_attempts'::regclass,
           'public.polis_queue_requests'::regclass)
           AND a.attnum > 0 AND NOT a.attisdropped
-          AND (pg_catalog.has_column_privilege(v_role.oid,a.attrelid,a.attnum,'SELECT')
-               IS DISTINCT FROM (a.attrelid = 'public.polis_queue_jobs'::regclass AND
-                 a.attname IN ('env','job_id','stage','state','updated_at'))
+          AND ((v_is_worker AND pg_catalog.has_column_privilege(v_role.oid,a.attrelid,a.attnum,'SELECT')
+                IS DISTINCT FROM (a.attrelid = 'public.polis_queue_jobs'::regclass AND
+                  a.attname IN ('env','job_id','stage','state','updated_at')))
+            OR (NOT v_is_worker AND pg_catalog.has_column_privilege(v_role.oid,a.attrelid,a.attnum,'SELECT'))
             OR pg_catalog.has_column_privilege(v_role.oid,a.attrelid,a.attnum,'INSERT,UPDATE,REFERENCES')
             OR pg_catalog.has_table_privilege(v_role.oid,a.attrelid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN'))
       )
     ) THEN
       RAISE EXCEPTION 'incompatible routing worker privileges for %', v_role.rolname;
     END IF;
-    IF NOT v_is_qowner AND pg_catalog.has_any_column_privilege(
-      v_role.oid, 'public.math_routing_weights', 'INSERT,UPDATE,REFERENCES'
-    ) THEN
-      RAISE EXCEPTION 'unexpected column privileges on routing reader for %', v_role.rolname;
+
+    -- No non-owner, non-pg_write_all_data role may hold write privileges on math_routing_weights.
+    IF NOT v_is_qowner
+       AND NOT pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'USAGE')
+       AND (pg_catalog.has_any_column_privilege(v_role.oid, 'public.math_routing_weights', 'INSERT,UPDATE,REFERENCES')
+            OR pg_catalog.has_table_privilege(v_role.oid, 'public.math_routing_weights', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'))
+    THEN
+      RAISE EXCEPTION 'unexpected write privilege on public.math_routing_weights for role %', v_role.rolname;
     END IF;
 
     FOREACH v_priv IN ARRAY ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN'] LOOP
-      -- 1) public.math_routing_heads: owner full, worker SELECT only, nobody else.
+      -- 1) public.math_routing_heads (new object): queue owner full, worker SELECT,
+      --    or cluster-wide pg_read/write_all_data on non-routing roles only.
       IF pg_catalog.has_table_privilege(v_role.oid, 'public.math_routing_heads', v_priv) THEN
-        v_allowed := v_is_qowner OR (v_priv = 'SELECT' AND v_is_worker);
+        v_allowed := v_is_qowner
+          OR (v_priv = 'SELECT' AND (v_is_worker OR pg_catalog.pg_has_role(v_role.oid, 'pg_read_all_data', 'USAGE')))
+          OR (v_priv IN ('INSERT','UPDATE','DELETE') AND pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'USAGE'));
         IF NOT v_allowed THEN
           RAISE EXCEPTION 'unexpected effective privilege % on public.math_routing_heads for role %', v_priv, v_role.rolname;
         END IF;
       END IF;
 
-      -- 2) public.math_routing_source: source owner full, queue owner SELECT only, nobody else.
+      -- 2) public.math_routing_source (new object): source owner full, queue owner SELECT,
+      --    or cluster-wide pg_read/write_all_data on non-routing roles only.
       IF pg_catalog.has_table_privilege(v_role.oid, 'public.math_routing_source', v_priv) THEN
-        v_allowed := v_is_src_owner OR (v_priv = 'SELECT' AND v_is_qowner);
+        v_allowed := v_is_src_owner
+          OR (v_priv = 'SELECT' AND (v_is_qowner OR pg_catalog.pg_has_role(v_role.oid, 'pg_read_all_data', 'USAGE')))
+          OR (v_priv IN ('INSERT','UPDATE','DELETE') AND pg_catalog.pg_has_role(v_role.oid, 'pg_write_all_data', 'USAGE'));
         IF NOT v_allowed THEN
           RAISE EXCEPTION 'unexpected effective privilege % on public.math_routing_source for role %', v_priv, v_role.rolname;
         END IF;
       END IF;
-
-      -- 3) public.math_routing_weights: owner full, reader SELECT only, nobody else.
-      IF pg_catalog.has_table_privilege(v_role.oid, 'public.math_routing_weights', v_priv) THEN
-        v_allowed := v_is_qowner OR (v_priv = 'SELECT' AND v_is_reader);
-        IF NOT v_allowed THEN
-          RAISE EXCEPTION 'unexpected effective privilege % on public.math_routing_weights for role %', v_priv, v_role.rolname;
-        END IF;
-      END IF;
     END LOOP;
 
-    -- 4) Trigger function: queue owner only.
+    -- 3) Trigger function (new object): queue owner only.
     IF pg_catalog.has_function_privilege(v_role.oid, 'public.routing_write_fence()'::regprocedure, 'EXECUTE')
        AND NOT v_is_qowner
     THEN
       RAISE EXCEPTION 'unexpected effective EXECUTE on public.routing_write_fence() for role %', v_role.rolname;
     END IF;
 
-    -- 5) Four callable routines: queue owner or worker only.
+    -- 4) Four callable routines (new objects): queue owner or worker only.
     FOREACH v_fn IN ARRAY ARRAY[
       'public.routing_admit(text,integer,text,text,bigint,bigint,text,uuid,text,uuid,text,text,bigint,bigint,bigint,text,text,text,bigint,text,text,uuid,uuid,text,smallint,integer,text,text,jsonb)'::regprocedure,
       'public.routing_claim(text,smallint,uuid,uuid,integer,integer[],text[],bigint,text)'::regprocedure,
@@ -1996,17 +2031,6 @@ BEGIN
       END IF;
     END LOOP;
   END LOOP;
-
-  -- Positive least-privilege confirmation on the two restricted roles.
-  IF NOT pg_catalog.has_table_privilege('polis_routing_reader', 'public.math_routing_weights', 'SELECT')
-     OR NOT pg_catalog.has_table_privilege('polis_math_worker', 'public.math_routing_heads', 'SELECT')
-     OR pg_catalog.has_table_privilege('polis_math_worker', 'public.math_routing_heads', 'INSERT')
-     OR pg_catalog.has_table_privilege('polis_math_worker', 'public.math_routing_source', 'SELECT')
-     OR pg_catalog.has_table_privilege('polis_routing_reader', 'public.math_routing_heads', 'SELECT')
-     OR pg_catalog.has_table_privilege('polis_routing_reader', 'public.math_routing_source', 'SELECT')
-  THEN
-    RAISE EXCEPTION 'post-install privilege check failed for restricted routing roles';
-  END IF;
 END $$;
 
 RESET ROLE;

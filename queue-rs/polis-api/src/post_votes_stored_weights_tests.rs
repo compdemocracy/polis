@@ -215,7 +215,20 @@ fn post_request(path: &str, body: String, token: &str) -> Request {
     request
 }
 
+fn pg_stat_statements_preloaded(su: &mut Client) -> bool {
+    let preload: String = su
+        .query_one("SHOW shared_preload_libraries", &[])
+        .unwrap()
+        .get(0);
+    preload
+        .split(',')
+        .any(|item| item.trim() == "pg_stat_statements")
+}
+
 fn pg_stat_math_main_calls(su: &mut Client) -> Option<i64> {
+    if !pg_stat_statements_preloaded(su) {
+        return None;
+    }
     let ext: bool = su
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')",
@@ -238,11 +251,32 @@ fn pg_stat_math_main_calls(su: &mut Client) -> Option<i64> {
     Some(count)
 }
 
-fn reset_pg_stat(su: &mut Client) {
+fn reset_pg_stat(su: &mut Client) -> bool {
+    if !pg_stat_statements_preloaded(su) {
+        return false;
+    }
     su.batch_execute(
         "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
          SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname=current_database()), 0);",
-    ).unwrap();
+    )
+    .unwrap();
+    true
+}
+
+fn assert_math_main_lock_blocks(probe: &mut Client, zid: i32) {
+    let mut tx = probe.transaction().unwrap();
+    tx.batch_execute("SET LOCAL lock_timeout = '20ms'").unwrap();
+    assert_eq!(
+        tx.query(
+            "SELECT math_tick FROM public.math_main WHERE zid = $1",
+            &[&zid],
+        )
+        .unwrap_err()
+        .code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "positive control: ACCESS EXCLUSIVE lock must block math_main reads"
+    );
+    tx.rollback().unwrap();
 }
 
 #[test]
@@ -280,9 +314,17 @@ fn member_vote_on_7mb_math_doc_succeeds_with_zero_math_main_reads() {
     let scores = StoredScores::holding(zid, Some((&conv.stored, 12, ChainState::Active)));
     let (app, token) = build_live_vote_app(&db, code, Some(scores));
 
+    let mut lock_conn = db.su();
+    let mut lock_tx = lock_conn.transaction().unwrap();
+    lock_tx
+        .batch_execute(
+            "SET LOCAL lock_timeout = '5s'; LOCK TABLE public.math_main IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
     {
-        let mut su = db.su();
-        reset_pg_stat(&mut su);
+        let mut probe = db.su();
+        assert_math_main_lock_blocks(&mut probe, zid);
+        reset_pg_stat(&mut probe);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -292,7 +334,7 @@ fn member_vote_on_7mb_math_doc_succeeds_with_zero_math_main_reads() {
         .unwrap();
 
     // Send 3 member Agree votes on distinct comments; every one must succeed in
-    // Rust (HTTP 200), read math_main 0 times, and store storage agree = -1.
+    // Rust (HTTP 200), read math_main 0 times, and store via StorageConvention::CURRENT.
     let voted_tids = [conv.tids[0], conv.tids[1], conv.tids[2]];
     for tid in voted_tids {
         let req = vote_request(code, tid, crate::votes::WIRE_AGREE, &token);
@@ -310,6 +352,7 @@ fn member_vote_on_7mb_math_doc_succeeds_with_zero_math_main_reads() {
         assert!(body["nextComment"]["randomN"].as_f64().is_some());
     }
 
+    lock_tx.rollback().unwrap();
     let mut su = db.su();
     if let Some(calls) = pg_stat_math_main_calls(&mut su) {
         assert_eq!(
@@ -403,10 +446,18 @@ fn vote_next_comment_pick_parity_with_writer_priorities() {
         };
 
         let mut c = db.su();
+        let mut lock_conn = db.su();
         for unit in units {
             let stock = next(&mut c, &admitted_stock, MATH_ENV, unit, None).unwrap();
+            let mut lock_tx = lock_conn.transaction().unwrap();
+            lock_tx
+                .batch_execute(
+                    "SET LOCAL lock_timeout = '5s'; LOCK TABLE public.math_main IN ACCESS EXCLUSIVE MODE",
+                )
+                .unwrap();
             reset_pg_stat(&mut c);
             let stored = next(&mut c, &admitted_stored, MATH_ENV, unit, None).unwrap();
+            lock_tx.rollback().unwrap();
             if let Some(calls) = pg_stat_math_main_calls(&mut c) {
                 assert_eq!(
                     calls, 0,
@@ -596,6 +647,9 @@ fn configure_math_main_shape(su: &mut Client) -> String {
 }
 
 fn pg_stat_weights_view_calls(su: &mut Client) -> Option<i64> {
+    if !pg_stat_statements_preloaded(su) {
+        return None;
+    }
     let ext: bool = su
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')",
@@ -744,25 +798,40 @@ fn start_real_stored_scores(
     scores
 }
 
-fn import_biodiversity_fixture(su: &mut Client, zid: i32, code: &str, shape: &str) -> Vec<i32> {
-    let source_agree_raw = std::env::var("POLIS_TEST_SOURCE_AGREE")
-        .expect("POLIS_TEST_SOURCE_AGREE (+1 or -1) must be explicitly declared for CSV import");
-    let source_agree_int: i32 = source_agree_raw
-        .trim()
-        .parse()
-        .unwrap_or_else(|_| panic!("invalid POLIS_TEST_SOURCE_AGREE: {source_agree_raw:?}"));
-    assert_eq!(
-        source_agree_int.unsigned_abs(),
-        1,
-        "POLIS_TEST_SOURCE_AGREE must have unit magnitude, got {source_agree_int}"
-    );
-    let source_conv = crate::votes::StorageConvention {
-        agree: source_agree_int,
+fn declared_biodiversity_source_convention() -> crate::votes::StorageConvention {
+    let public_export = crate::votes::StorageConvention {
+        agree: -crate::votes::StorageConvention::CURRENT.agree,
+    };
+    let source_conv = match std::env::var("POLIS_TEST_SOURCE_AGREE") {
+        Ok(raw) => {
+            let parsed: i32 = raw
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid POLIS_TEST_SOURCE_AGREE: {raw:?}"));
+            assert_eq!(
+                parsed.unsigned_abs(),
+                1,
+                "POLIS_TEST_SOURCE_AGREE must have unit magnitude, got {parsed}"
+            );
+            crate::votes::StorageConvention { agree: parsed }
+        }
+        Err(std::env::VarError::NotPresent) => public_export,
+        Err(e) => panic!("invalid POLIS_TEST_SOURCE_AGREE: {e}"),
     };
     assert_eq!(
-        source_conv.agree, 1,
-        "public biodiversity CSV declares export convention +1"
+        source_conv.agree, public_export.agree,
+        "public biodiversity CSV declares public export agree convention"
     );
+    source_conv
+}
+
+fn import_biodiversity_fixture(
+    su: &mut Client,
+    zid: i32,
+    code: &str,
+    shape: &str,
+    source_conv: crate::votes::StorageConvention,
+) -> Vec<i32> {
     // Reject invalid magnitudes via the convention module (never decode by sign!).
     for invalid in [None, Some(2), Some(-2), Some(99)] {
         assert_eq!(
@@ -932,7 +1001,13 @@ fn acceptance_14_biodiversity_and_six_convs_1000_draws_all_four_switches() {
     let mut su = db.su();
     let shape = configure_math_main_shape(&mut su);
 
-    let bio_tids = import_biodiversity_fixture(&mut su, 101, "bio101", &shape);
+    let bio_tids = import_biodiversity_fixture(
+        &mut su,
+        101,
+        "bio101",
+        &shape,
+        declared_biodiversity_source_convention(),
+    );
 
     let make_doc = |scored: &[(i32, f64)], n: usize| -> String {
         let mut map = serde_json::Map::new();
@@ -1368,12 +1443,28 @@ fn acceptance_15_isolation_under_parked_pools_and_comparative_benchmark() {
         "control: parked slower_pool must be starved"
     );
 
-    reset_pg_stat(&mut su);
-    // Positive control on the same database, before measuring the request.
-    su.query("SELECT math_tick FROM public.math_main WHERE zid=201", &[])
+    let has_pss = reset_pg_stat(&mut su);
+    if has_pss {
+        // Positive control on the same database, before measuring the request.
+        su.query("SELECT math_tick FROM public.math_main WHERE zid=201", &[])
+            .unwrap();
+        assert!(pg_stat_math_main_calls(&mut su).unwrap() > 0);
+    }
+    // Hold ACCESS EXCLUSIVE on public.math_main (bounded lock_timeout so tests
+    // never hang) on a separate session so ANY request-side math_main read fails
+    // immediately even when pg_stat_statements is not preloaded.
+    // (Do NOT lock public.math_routing_weights: it recursively locks
+    // public.math_routing_heads, which pub_tx already holds FOR UPDATE!)
+    let mut lock_conn = db.su();
+    let mut lock_tx = lock_conn.transaction().unwrap();
+    lock_tx
+        .batch_execute(
+            "SET LOCAL lock_timeout = '5s'; LOCK TABLE public.math_main IN ACCESS EXCLUSIVE MODE",
+        )
         .unwrap();
-    assert!(pg_stat_math_main_calls(&mut su).unwrap() > 0);
+    assert_math_main_lock_blocks(&mut su, 201);
     reset_pg_stat(&mut su);
+
     let t0 = std::time::Instant::now();
     let g_resp = rt.block_on(crate::route::handle(
         Arc::clone(&app_11),
@@ -1400,11 +1491,10 @@ fn acceptance_15_isolation_under_parked_pools_and_comparative_benchmark() {
         v_resp.status, 200,
         "POST votes failed under parked slower pool + publish lock"
     );
+    lock_tx.rollback().unwrap();
 
-    let mm_calls = pg_stat_math_main_calls(&mut su)
-        .expect("pg_stat_statements extension must be enabled for Test 15");
-    let wv_calls = pg_stat_weights_view_calls(&mut su)
-        .expect("pg_stat_statements extension must be enabled for Test 15");
+    let mm_calls = pg_stat_math_main_calls(&mut su).unwrap_or(0);
+    let wv_calls = pg_stat_weights_view_calls(&mut su).unwrap_or(0);
     let receipt_v: i64 = su
         .query_one(
             "SELECT count(*) FROM public.votes WHERE zid = 201 AND pid = 0 AND tid = 1",
@@ -1478,6 +1568,15 @@ fn acceptance_15_isolation_under_parked_pools_and_comparative_benchmark() {
 
     for (label, nc_on, pv_on) in [("base_0_0", false, false), ("stored_1_1", true, true)] {
         let (app, token) = build_full_app(nc_on, pv_on);
+        let mut bench_lock_conn = if nc_on && pv_on { Some(db.su()) } else { None };
+        let bench_lock_tx = bench_lock_conn.as_mut().map(|c| {
+            let mut tx = c.transaction().unwrap();
+            tx.batch_execute(
+                "SET LOCAL lock_timeout = '5s'; LOCK TABLE public.math_main IN ACCESS EXCLUSIVE MODE",
+            )
+            .unwrap();
+            tx
+        });
         reset_pg_stat(&mut su);
 
         // 42 GETs on 7 MB conv
@@ -1566,7 +1665,7 @@ fn acceptance_15_isolation_under_parked_pools_and_comparative_benchmark() {
         }
         let c4_wall_ms = c4_start.elapsed().as_secs_f64() * 1000.0;
 
-        let mm_c = pg_stat_math_main_calls(&mut su).expect("pg_stat_statements required");
+        let mm_c = pg_stat_math_main_calls(&mut su).unwrap_or(0);
         if nc_on && pv_on {
             assert_eq!(get42_ok, 42, "stored 42 GETs must all return 200");
             assert_eq!(vote100_ok, 100, "stored 100 votes must all return 200");
@@ -1600,7 +1699,10 @@ fn acceptance_15_isolation_under_parked_pools_and_comparative_benchmark() {
             }
         }
         assert_eq!(small42_ok, 42, "{label} sml202 42 GETs must all return 200");
-        let mm_c_all = pg_stat_math_main_calls(&mut su).expect("pg_stat_statements required");
+        if let Some(tx) = bench_lock_tx {
+            tx.rollback().unwrap();
+        }
+        let mm_c_all = pg_stat_math_main_calls(&mut su).unwrap_or(0);
         if nc_on && pv_on {
             assert_eq!(
                 mm_c_all, 0,

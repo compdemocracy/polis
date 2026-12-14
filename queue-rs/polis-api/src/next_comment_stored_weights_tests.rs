@@ -169,8 +169,47 @@ fn selector_answers_7mb_math_doc_with_zero_math_main_reads() {
     let scores = StoredScores::holding(zid, Some((&conv.stored, 42, ChainState::Active)));
     let cache = Priorities::new(16);
 
-    su.execute("SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname=current_database()), 0)", &[])
+    let preload: String = su
+        .query_one("SHOW shared_preload_libraries", &[])
+        .unwrap()
+        .get(0);
+    let has_pss = preload.split(',').any(|s| s.trim() == "pg_stat_statements");
+    // Hold ACCESS EXCLUSIVE on public.math_main on a separate session so ANY
+    // request-side math_main read from req_conn is blocked and fails even on
+    // stock PostgreSQL 17 without pg_stat_statements preloaded.
+    let mut lock_conn = db.su();
+    let mut lock_tx = lock_conn.transaction().unwrap();
+    lock_tx
+        .batch_execute(
+            "SET LOCAL lock_timeout = '5s'; LOCK TABLE public.math_main IN ACCESS EXCLUSIVE MODE",
+        )
         .unwrap();
+    let mut req_conn = db.su();
+    {
+        let mut probe_tx = req_conn.transaction().unwrap();
+        probe_tx
+            .batch_execute("SET LOCAL lock_timeout = '20ms'")
+            .unwrap();
+        assert_eq!(
+            probe_tx
+                .query(
+                    "SELECT math_tick FROM public.math_main WHERE zid = $1",
+                    &[&zid],
+                )
+                .unwrap_err()
+                .code(),
+            Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+            "positive control: ACCESS EXCLUSIVE lock must block math_main reads"
+        );
+        probe_tx.rollback().unwrap();
+    }
+    if has_pss {
+        su.batch_execute(
+            "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+             SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname=current_database()), 0);",
+        )
+        .unwrap();
+    }
 
     for i in 0..20 {
         let unit = (f64::from(i) + 0.5) / 20.0;
@@ -182,7 +221,7 @@ fn selector_answers_7mb_math_doc_with_zero_math_main_reads() {
             initial: None,
         };
         let res = read_until(
-            &mut su,
+            &mut req_conn,
             q,
             MATH_ENV,
             unit,
@@ -200,20 +239,23 @@ fn selector_answers_7mb_math_doc_with_zero_math_main_reads() {
             Read::Handback(why, _) => panic!("unexpected handback on 7 MB stored hit: {why}"),
         }
     }
+    lock_tx.rollback().unwrap();
 
-    let math_main_calls: i64 = su
-        .query_one(
-            "SELECT COALESCE(SUM(calls), 0)::bigint FROM pg_stat_statements \
-             WHERE dbid = (SELECT oid FROM pg_database WHERE datname=current_database()) \
-             AND query ILIKE '%math_main%' AND query NOT ILIKE '%pg_stat_statements%'",
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        math_main_calls, 0,
-        "expected ZERO math_main reads when serving 7 MB conversation from stored weights"
-    );
+    if has_pss {
+        let math_main_calls: i64 = su
+            .query_one(
+                "SELECT COALESCE(SUM(calls), 0)::bigint FROM pg_stat_statements \
+                 WHERE dbid = (SELECT oid FROM pg_database WHERE datname=current_database()) \
+                 AND query ILIKE '%math_main%' AND query NOT ILIKE '%pg_stat_statements%'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            math_main_calls, 0,
+            "expected ZERO math_main reads when serving 7 MB conversation from stored weights"
+        );
+    }
 }
 
 #[test]
