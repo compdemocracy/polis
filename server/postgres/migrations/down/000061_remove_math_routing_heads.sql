@@ -39,8 +39,8 @@ BEGIN
   FROM public.migrations
   WHERE name = '000061_add_math_routing_heads.sql';
 
-  IF NOT FOUND OR v_checksum IS DISTINCT FROM '0bd6128e3b858db8e614a8718b1235658026ff2e6899fdfc2c49261f6816979d' OR v_status NOT IN ('APPLIED', 'ADOPTED') THEN
-    RAISE EXCEPTION 'cannot reverse 000061: public.migrations row for 000061_add_math_routing_heads.sql is missing or checksum mismatch (found %, expected 0bd6128e3b858db8e614a8718b1235658026ff2e6899fdfc2c49261f6816979d)', COALESCE(v_checksum, '<null>');
+  IF NOT FOUND OR v_checksum IS DISTINCT FROM '3612c1fb956d8916d5e2cbefd6a8f19740caab388120e3c0abbe370736b74479' OR v_status NOT IN ('APPLIED', 'ADOPTED') THEN
+    RAISE EXCEPTION 'cannot reverse 000061: public.migrations row for 000061_add_math_routing_heads.sql is missing or checksum mismatch (found %, expected 3612c1fb956d8916d5e2cbefd6a8f19740caab388120e3c0abbe370736b74479)', COALESCE(v_checksum, '<null>');
   END IF;
 
   SELECT count(*) INTO v_later
@@ -400,7 +400,7 @@ DECLARE
 BEGIN
   DELETE FROM public.migrations
   WHERE name = '000061_add_math_routing_heads.sql'
-    AND checksum = '0bd6128e3b858db8e614a8718b1235658026ff2e6899fdfc2c49261f6816979d';
+    AND checksum = '3612c1fb956d8916d5e2cbefd6a8f19740caab388120e3c0abbe370736b74479';
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
   IF v_deleted <> 1 THEN
     RAISE EXCEPTION 'cannot reverse 000061: expected 1 deleted public.migrations row, got %', v_deleted;
