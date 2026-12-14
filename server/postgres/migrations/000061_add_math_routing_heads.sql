@@ -1814,14 +1814,14 @@ GRANT EXECUTE ON FUNCTION public.routing_publish(
   text, text, bytea, text, jsonb, text
 ) TO polis_math_worker;
 
--- 10. Recheck the drain, the new ACLs and the restricted routing identities.
+-- 10. Recheck the drain, the new ACLs and required routing access.
 SET LOCAL search_path = pg_catalog, pg_temp;
 DO $$
 DECLARE
   v_in_flight integer;
   v_installer oid := (SELECT oid FROM pg_roles WHERE rolname = session_user);
   v_bad oid;
-  v_issue record;
+  v_missing text;
 BEGIN
   SELECT count(*) INTO v_in_flight
   FROM public.math_job_chains c
@@ -1881,150 +1881,48 @@ BEGIN
     RAISE EXCEPTION 'routing object % has unexpected ownership or grants', v_bad;
   END IF;
 
-  -- Exact grants above leave only membership and built-in privileges to
-  -- check. The owner and broad role exclusions cover both new relations,
-  -- the fence and all four routines. Capture needs no executor membership.
-  WITH RECURSIVE installer(id) AS (VALUES (v_installer)),
-  -- Shared with report/routing-privileges.sql. Traverse actual grants, since
-  -- pg_has_role alone treats every superuser as a member of every role.
-  roles AS (
-    SELECT to_regrole('polis_routing_reader')::oid AS reader,
-           to_regrole('polis_math_worker')::oid AS math,
-           to_regrole('polis_queue_executor')::oid AS executor,
-           to_regrole('polis_queue_owner')::oid AS owner_id,
-           to_regrole('rds_superuser')::oid AS platform,
-           (SELECT oid FROM pg_namespace WHERE nspname = 'public') AS ns
-  ),
-  relations AS (
-    SELECT c.oid, c.relname, c.relkind, c.relowner, c.reloptions
-    FROM pg_class c JOIN roles ON c.relnamespace = roles.ns
+  -- Check only the routing grants from 000051 on existing objects. A
+  -- PUBLIC or inherited right can mask a missing grant to the named role.
+  -- Review other access in report/routing-privileges.sql before serving.
+  WITH roles AS (
+    SELECT 'polis_routing_reader'::regrole::oid AS reader,
+           'polis_math_worker'::regrole::oid AS math,
+           'polis_queue_executor'::regrole::oid AS executor,
+           'public'::regnamespace::oid AS ns
   ),
   objects AS (
-    SELECT (SELECT oid FROM relations WHERE relname = 'math_routing_weights') AS weights,
-           (SELECT oid FROM pg_proc, roles WHERE pronamespace = roles.ns
-              AND proname = 'pq_claim'
-              AND proargtypes = ARRAY['text'::regtype::oid,'int2'::regtype,'uuid'::regtype,
-                                        'uuid'::regtype,'int4'::regtype,'text'::regtype,
-                                        'text[]'::regtype]::oidvector) AS claim
+    SELECT 'public.pq_claim(text,smallint,uuid,uuid,integer,text,text[])'::regprocedure::oid AS claim
   ),
-  -- SET follows only SET edges from the session identity. Each identity
-  -- then gets its own inherited privileges. ADMIN changes neither path.
-  identities(login, acting) AS (
-    SELECT oid, oid FROM pg_roles, roles
-    WHERE rolcanlogin OR oid IN (reader, math, executor)
-    UNION
-    SELECT i.login, m.roleid FROM identities i
-    JOIN pg_auth_members m ON m.member = i.acting AND m.set_option
+  required_reads(rel, col, recipient) AS (
+    SELECT 'math_routing_weights', NULL::text, reader FROM roles
+    UNION ALL SELECT 'math_main', NULL, math FROM roles
+    UNION ALL SELECT 'votes', NULL, math FROM roles
+    UNION ALL SELECT 'polis_queue_jobs', col, math FROM roles,
+      unnest(ARRAY['env','job_id','stage','state','updated_at']) col
   ),
-  inherited(login, acting, member_of) AS (
-    SELECT login, acting, acting FROM identities
-    UNION
-    SELECT i.login, i.acting, m.roleid FROM inherited i
-    JOIN pg_auth_members m ON m.member = i.member_of AND m.inherit_option
-  ),
-  rights AS (
-    SELECT login, acting, bool_or(member_of = reader) AS reads,
-           bool_or(member_of = math) AS computes,
-           bool_or(member_of = executor) AS executes
-    FROM inherited CROSS JOIN roles GROUP BY login, acting
-  ),
-  principals AS (
-    SELECT login, bool_or(reads) AS reader_login, bool_or(computes) AS math_login,
-           bool_or(executes) AS executor_login
-    FROM rights GROUP BY login
-  ),
-  restricted AS (
-    SELECT * FROM rights JOIN principals USING (login)
-    WHERE reader_login OR math_login
-  ),
-  violations(reason, principal, identity_id) AS (
-    SELECT 'missing routing role or schema', NULL::oid, NULL::oid FROM roles
-    WHERE reader IS NULL OR math IS NULL OR executor IS NULL OR owner_id IS NULL OR ns IS NULL
-    UNION ALL
-    SELECT 'missing required relation: ' || name, NULL, NULL
-    FROM unnest(ARRAY['math_main','votes','math_routing_weights','polis_queue_jobs',
-                      'polis_queue_runs','polis_queue_heads','polis_queue_attempts',
-                      'polis_queue_requests']) name
-    WHERE NOT EXISTS (SELECT FROM relations WHERE relname = name)
-    UNION ALL
-    SELECT 'public access to weights', NULL, NULL FROM objects
-    WHERE has_table_privilege(0::oid, weights, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
-       OR has_any_column_privilege(0::oid, weights, 'SELECT,INSERT,UPDATE,REFERENCES')
-    UNION ALL
-    SELECT 'executor or claim privileges', executor, executor FROM roles, objects
-    WHERE has_function_privilege(executor, claim, 'EXECUTE') IS NOT TRUE
-       OR has_function_privilege(executor, claim, 'EXECUTE WITH GRANT OPTION')
+  missing(reason) AS (
+    SELECT 'missing routing SELECT on ' || rel || coalesce('.' || col, '')
+    FROM required_reads, roles
+    WHERE NOT EXISTS (
+      SELECT FROM pg_class c
+      LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = col AND NOT a.attisdropped
+      CROSS JOIN LATERAL aclexplode(c.relacl || a.attacl) g
+      WHERE c.relnamespace = ns AND c.relname = rel AND (col IS NULL OR a.attnum > 0)
+        AND g.grantee = recipient AND g.privilege_type = 'SELECT'
+    )
+    UNION ALL SELECT 'missing routing claim grant' FROM roles, objects
+    WHERE NOT EXISTS (
+      SELECT FROM pg_proc p, aclexplode(p.proacl) g
+      WHERE p.oid = claim AND g.grantee = executor AND g.privilege_type = 'EXECUTE'
+    )
+    UNION ALL SELECT 'missing routing schema usage' FROM roles
+    WHERE NOT has_schema_privilege(reader, ns, 'USAGE')
+       OR NOT has_schema_privilege(math, ns, 'USAGE')
        OR NOT has_schema_privilege(executor, ns, 'USAGE')
-       OR has_function_privilege(0::oid, claim, 'EXECUTE')
-       OR has_any_column_privilege(executor, weights, 'SELECT')
-       OR EXISTS (SELECT FROM principals WHERE login = executor AND (reader_login OR math_login))
-    UNION ALL
-    SELECT 'conflicting routing memberships', login, login FROM principals
-    WHERE (reader_login AND (math_login OR executor_login))
-       OR (math_login AND NOT EXISTS (
-         SELECT FROM rights r WHERE r.login = principals.login AND r.acting = r.login AND r.computes))
-    UNION ALL
-    SELECT 'owner, administrator or broad access', login, acting
-    FROM restricted JOIN pg_roles r ON r.oid = acting CROSS JOIN roles CROSS JOIN installer
-    WHERE r.rolsuper OR r.rolcreaterole
-       OR pg_has_role(acting, owner_id, 'USAGE') OR pg_has_role(acting, installer.id, 'USAGE')
-       OR pg_has_role(acting, platform, 'USAGE')
-       OR pg_has_role(acting, 'pg_read_all_data', 'USAGE')
-       OR pg_has_role(acting, 'pg_write_all_data', 'USAGE')
-       OR pg_has_role(acting, 'pg_maintain', 'USAGE')
-    UNION ALL
-    SELECT 'schema or claim privileges', login, acting FROM restricted, roles, objects
-    WHERE ((acting = login OR reads OR computes) AND NOT has_schema_privilege(acting, ns, 'USAGE'))
-       OR has_schema_privilege(acting, ns, 'CREATE')
-       OR has_function_privilege(acting, claim, 'EXECUTE') IS DISTINCT FROM executes
-       OR has_function_privilege(acting, claim, 'EXECUTE WITH GRANT OPTION')
-    UNION ALL
-    SELECT 'weights privileges', login, acting FROM restricted, objects
-    WHERE (reader_login AND (acting = login OR reads) AND NOT has_table_privilege(acting, weights, 'SELECT'))
-       OR (math_login AND has_any_column_privilege(acting, weights, 'SELECT'))
-       OR has_any_column_privilege(acting, weights, 'INSERT,UPDATE,REFERENCES')
-       OR has_table_privilege(acting, weights, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
-    UNION ALL
-    -- Match the loader's application relation boundary, including column grants.
-    SELECT 'reader access outside weights', login, acting FROM restricted
-    WHERE reader_login AND EXISTS (
-      SELECT FROM relations c WHERE relkind IN ('r','v','m','p','f')
-        AND relname NOT IN ('math_routing_weights','migrations')
-        AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
-                         AND d.objid = c.oid AND d.deptype = 'e')
-        AND (has_any_column_privilege(acting, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
-             OR has_table_privilege(acting, c.oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN'))
-    )
-    UNION ALL
-    SELECT 'math input privileges', login, acting FROM restricted
-    WHERE math_login AND EXISTS (
-      SELECT FROM relations c WHERE relname IN ('math_main','votes')
-      AND (((computes OR acting = login) AND NOT has_table_privilege(acting, c.oid, 'SELECT'))
-           OR has_any_column_privilege(acting, c.oid, 'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
-           OR has_table_privilege(acting, c.oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN'))
-    )
-    UNION ALL
-    SELECT 'math queue privileges', login, acting FROM restricted
-    WHERE math_login AND EXISTS (
-      SELECT FROM relations c
-      WHERE relname IN ('polis_queue_jobs','polis_queue_runs','polis_queue_heads',
-                        'polis_queue_attempts','polis_queue_requests')
-        AND (has_table_privilege(acting, c.oid, 'SELECT,DELETE,TRUNCATE,TRIGGER,MAINTAIN')
-          OR has_any_column_privilege(acting, c.oid, 'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
-          OR ARRAY(SELECT attname::text FROM pg_attribute
-                   WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
-                     AND has_column_privilege(acting, c.oid, attnum, 'SELECT')
-                   ORDER BY attname)
-             <> CASE WHEN computes AND relname = 'polis_queue_jobs'
-                     THEN ARRAY['env','job_id','stage','state','updated_at']
-                     ELSE ARRAY[]::text[] END)
-    )
   )
-  -- End shared checks.
-  SELECT * INTO v_issue FROM violations LIMIT 1;
+  SELECT reason INTO v_missing FROM missing LIMIT 1;
   IF FOUND THEN
-    RAISE EXCEPTION 'routing privilege check failed: % (principal %, identity %)',
-      v_issue.reason, v_issue.principal, v_issue.identity_id;
+    RAISE EXCEPTION '%', v_missing;
   END IF;
 END $$;
 

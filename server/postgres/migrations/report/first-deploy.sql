@@ -74,7 +74,7 @@
 -- sha256 05cd4e263f504a5ba712a97323778250d0000ea5a77980b8d8ee19050cc53c2e 000058_store_blocs_inputs.sql
 -- sha256 1e1b48aae4666ee0a689601b3141b4e68986e6d28fc81ad447707ffe25adf09d 000059_derived_queue_by_operation.sql
 -- sha256 37560757455a5fa52f0ff1043e4b7cc08ff636ed5efa2a43220bdfd7f4c36a3a 000060_add_report_page_readers.sql
--- sha256 3612c1fb956d8916d5e2cbefd6a8f19740caab388120e3c0abbe370736b74479 000061_add_math_routing_heads.sql
+-- sha256 c5e9510ca0367ae9f3af8af864ac193b362495f94105192c421b9a8061eb49b3 000061_add_math_routing_heads.sql
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path=pg_catalog,public;
 SET LOCAL statement_timeout='30s';

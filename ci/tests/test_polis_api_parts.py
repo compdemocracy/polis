@@ -93,10 +93,12 @@ PY
 """
 
 PY_WRAPPER = f"""#!{PY}
-import json, os, sys
+import json, os, stat, sys
 argv = sys.argv[1:]
 if argv and argv[0].endswith("host_ports.py"):
     os.execv({PY!r}, [{PY!r}, *argv])
+if argv[:1] == ["-c"] and stat.S_ISFIFO(os.fstat(0).st_mode):
+    sys.stdin.read()
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write(json.dumps(["python3", *argv]) + "\\n")
 """
@@ -158,6 +160,8 @@ class Checkout:
                 "SHADOW_STACK_TLS_PORT",
                 "GITHUB_SHA",
                 "CHECK_SOURCE_ROOT",
+                "POLIS_ROUTING_JOBS_BIN",
+                "POLIS_TEST_SOURCE_AGREE",
             )
         }
         env["PATH"] = f"{self.bin}{os.pathsep}{os.environ['PATH']}"
@@ -194,12 +198,12 @@ class PolisApiPartsTest(unittest.TestCase):
     def test_serial_native_and_six_hosted_parts_execute_exact_same_commands(self) -> None:
         serial_proc, serial_calls = self.c.run()
         self.assertEqual(serial_proc.returncode, 0, serial_proc.stdout)
-        self.assertEqual(len(serial_calls), 24, serial_calls)
+        self.assertEqual(len(serial_calls), 30, serial_calls)
 
         native_proc, native_calls = self.c.run("--part", "native")
         self.assertEqual(native_proc.returncode, 0, native_proc.stdout)
-        self.assertEqual(len(native_calls), 15, native_calls)
-        self.assertEqual(native_calls, serial_calls[:15])
+        self.assertEqual(len(native_calls), 21, native_calls)
+        self.assertEqual(native_calls, serial_calls[:21])
 
         part_calls: dict[str, list[list[str]]] = {}
         for part in HOSTED_PARTS:
@@ -210,8 +214,8 @@ class PolisApiPartsTest(unittest.TestCase):
         self.assertEqual(
             {p: len(c) for p, c in part_calls.items()},
             {
-                "native-ordinary": 3,
-                "native-older": 3,
+                "native-ordinary": 6,
+                "native-older": 6,
                 "native-release": 9,
                 "images": 7,
                 "routing": 1,
@@ -225,7 +229,7 @@ class PolisApiPartsTest(unittest.TestCase):
         self.assertEqual(len(combined), len(serial_calls))
         self.assertEqual(sorted(map(json.dumps, combined)), sorted(map(json.dumps, serial_calls)))
 
-        # The three native parts partition the 15 native commands cleanly.
+        # The three native parts partition the 21 native commands cleanly.
         native_combined = [cmd for part in NATIVE_PARTS for cmd in part_calls[part]]
         self.assertEqual(sorted(map(json.dumps, native_combined)), sorted(map(json.dumps, native_calls)))
 
@@ -242,7 +246,11 @@ class PolisApiPartsTest(unittest.TestCase):
         release_cmds = [json.dumps(c) for c in part_calls["native-release"]]
 
         self.assertTrue(any("unlisted-vote-exit.mjs" in c for c in ordinary_cmds))
+        self.assertTrue(any('"build", "--locked", "-p", "polis-math-routing", "--bin", "polis-routing-jobs"' in c for c in ordinary_cmds))
+        self.assertTrue(any('"metadata", "--locked", "--format-version", "1", "--no-deps"' in c for c in ordinary_cmds))
         self.assertTrue(any("THREADS=2" in c and "SHAPE=" in c and "SHAPE=older" not in c for c in ordinary_cmds))
+        self.assertTrue(any('"build", "--locked", "-p", "polis-math-routing", "--bin", "polis-routing-jobs"' in c for c in older_cmds))
+        self.assertTrue(any('"metadata", "--locked", "--format-version", "1", "--no-deps"' in c for c in older_cmds))
         self.assertTrue(any("SHAPE=older" in c and "THREADS=2" in c for c in older_cmds))
         self.assertTrue(any("sustained_votes_keep_delivering" in c and "THREADS=2" in c for c in release_cmds))
         self.assertTrue(any("clippy" in c for c in release_cmds))

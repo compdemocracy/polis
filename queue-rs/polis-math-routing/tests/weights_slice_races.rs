@@ -25,6 +25,7 @@ use postgres::{Client, NoTls};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Duration;
 use uuid::Uuid;
@@ -173,22 +174,22 @@ enum ClusterRoleLock {
 struct Db {
     name: String,
     su: Client,
-    _cluster_lock: ClusterRoleLock,
+    cluster_lock: Rc<ClusterRoleLock>,
 }
 
 impl Db {
     fn new() -> Self {
         let lock = ClusterRoleLock::Shared(CLUSTER_ROLES.read().unwrap_or_else(|e| e.into_inner()));
-        Self::create_with_lock(lock)
+        Self::create_with_lock(Rc::new(lock))
     }
 
     fn new_exclusive() -> Self {
         let lock =
             ClusterRoleLock::Exclusive(CLUSTER_ROLES.write().unwrap_or_else(|e| e.into_inner()));
-        Self::create_with_lock(lock)
+        Self::create_with_lock(Rc::new(lock))
     }
 
-    fn create_with_lock(_cluster_lock: ClusterRoleLock) -> Self {
+    fn create_with_lock(cluster_lock: Rc<ClusterRoleLock>) -> Self {
         ensure_template();
         let name = format!("rh61_{}", Uuid::new_v4().simple());
         {
@@ -202,7 +203,7 @@ impl Db {
         Self {
             name,
             su,
-            _cluster_lock,
+            cluster_lock,
         }
     }
 
@@ -448,7 +449,9 @@ fn test_01_clean_entry_modes_and_partial_schema_refusal() {
     );
     let _ = child.wait_with_output().unwrap();
 
-    let mut db_legacy = Db::new();
+    // Keep both databases under one read lock. A second read can wait
+    // behind a writer that is itself waiting for the first read to finish.
+    let mut db_legacy = Db::create_with_lock(Rc::clone(&db.cluster_lock));
     db_legacy.su.batch_execute(&down_sql()).unwrap();
     db_legacy.seed_math_main(1, 7, Some(2000), 2000);
     let child2 = KillOnDrop(Some(
@@ -906,7 +909,7 @@ fn test_03_upgrade_race_and_incomplete_drain_all_states() {
             drop(worker);
 
             // The catalog is unchanged by in-flight jobs or unsettled tails.
-            assert!(report(&db, "postgres").1.is_empty());
+            assert!(report(&db, "postgres").blockers.is_empty());
             let err = db.apply_000061().unwrap_err();
             assert!(
                 db.su
@@ -2258,7 +2261,7 @@ fn test_block2_down_never_locks_math_main_through_commit() {
 ///       GRANT INSERT ON TABLES TO polis_math_worker` BEFORE applying `000061`
 ///       MUST NOT leave `polis_math_worker` with `INSERT` on `math_routing_heads`.
 ///   (b) Unexpected inherited role grant (`GRANT polis_math_worker TO polis_routing_reader`)
-///       MUST cause `000061` to REFUSE AND ABORT cleanly.
+///       must block serving in the report and still allow installation.
 ///   (c) `detect_routing_schema_mode` MUST refuse disabled trigger or unreplaced reader view.
 #[test]
 fn test_block3_default_privileges_inherited_grants_and_full_protocol_check() {
@@ -2313,20 +2316,27 @@ fn test_block3_default_privileges_inherited_grants_and_full_protocol_check() {
         "actual restricted reader login must be denied SELECT on math_routing_heads"
     );
 
-    // (b) Unexpected inherited role grant -> 000061 MUST refuse installation!
+    // (b) Inherited access matters both before and after installation.
     db.su.batch_execute(&down_sql()).unwrap();
     db.su
         .batch_execute("GRANT polis_math_worker TO polis_routing_reader;")
         .unwrap();
-    let apply_err = db.apply_000061();
-    assert!(
-        apply_err.is_err(),
-        "000061 must refuse installation when restricted role inherits unauthorized role"
-    );
+    let before = report(&db, "postgres");
+    let install = db.apply_000061();
+    let after = report(&db, "postgres");
     db.su
         .batch_execute("REVOKE polis_math_worker FROM polis_routing_reader;")
         .unwrap();
-    db.apply_000061().unwrap();
+    install.unwrap();
+    for verdict in [before, after] {
+        assert!(
+            verdict
+                .blockers
+                .iter()
+                .any(|r| r == "conflicting routing memberships")
+        );
+    }
+    assert_eq!(report(&db, "postgres").status, "CLEAR FOR CHECKS SHOWN");
 
     // (c) Full installed protocol check: disabling one trigger MUST refuse startup!
     assert_eq!(
@@ -2972,7 +2982,7 @@ fn test_block1_reverse_around_effective_rearm() {
 }
 
 #[test]
-fn test_block3_preserve_reader_acl_and_reject_drift() {
+fn test_block3_preserve_reader_acl_and_report_drift() {
     fn acl(db: &mut Db) -> String {
         db.su
             .query_one(
@@ -3057,9 +3067,14 @@ fn test_block3_preserve_reader_acl_and_reject_drift() {
         let installed = db.apply_000061();
         let result = acl(&mut db);
         db.su.batch_execute(&sql(undo)).unwrap();
-        assert_eq!(verdict.0, "BLOCKED", "{grant}");
-        assert!(installed.is_err(), "accepted {grant}");
-        no_install(&mut db);
+        assert_eq!(verdict.status, "BLOCKED", "{grant}");
+        if grant.starts_with("ALTER VIEW") || grant.starts_with("REVOKE SELECT") {
+            assert!(installed.is_err(), "accepted {grant}");
+            no_install(&mut db);
+        } else {
+            installed.unwrap();
+            db.su.batch_execute(&down_sql()).unwrap();
+        }
         assert_eq!(result, snapshot);
     }
     db.apply_000061().unwrap();
@@ -3285,8 +3300,7 @@ fn test_shared_queue_history_prevents_silent_scope_change() {
 /// polis_math_worker alone without polis_queue_executor, application role with
 /// polis_queue_executor & SELECT on math_routing_weights, analytics role with
 /// pg_read_all_data, reporting role with SELECT on math_routing_weights, and
-/// report page reader logins) while still refusing conflicting grants on the
-/// restricted routing roles and keeping new objects least-privileged.
+/// report page reader logins). Only the report flags conflicting memberships.
 #[test]
 fn test_block3_non_fixture_production_like_roles_install_cleanly() {
     let mut db = Db::new_exclusive();
@@ -3328,7 +3342,10 @@ fn test_block3_non_fixture_production_like_roles_install_cleanly() {
         .unwrap();
 
     let verdict = report(&db, "postgres");
-    assert!(verdict.1.is_empty() && verdict.2 >= 3, "{verdict:?}");
+    assert!(
+        verdict.blockers.is_empty() && verdict.other_writers >= 3,
+        "{verdict:?}"
+    );
     db.apply_000061().unwrap();
 
     // 2. Verify effective rights:
@@ -3386,7 +3403,8 @@ fn test_block3_non_fixture_production_like_roles_install_cleanly() {
     );
     drop(c_page);
 
-    // 3. Negative control: an explicit non-admin routing reader login ALSO granted rds_superuser MUST still be refused!
+    // Active memberships on the administrator and a platform role on a
+    // reader both block serving. Neither prevents the migration.
     db.su.batch_execute(&down_sql()).unwrap();
     for options in [
         "INHERIT TRUE, SET FALSE",
@@ -3401,19 +3419,17 @@ fn test_block3_non_fixture_production_like_roles_install_cleanly() {
         db.su.batch_execute(&format!(
             "GRANT polis_math_worker, polis_routing_reader TO {rds_master} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
         )).unwrap();
-        assert_eq!(verdict.0, "BLOCKED", "{options}");
-        assert!(install.is_err(), "{options}");
-        no_install(&mut db);
+        assert_eq!(verdict.status, "BLOCKED", "{options}");
+        install.unwrap();
+        db.su.batch_execute(&down_sql()).unwrap();
     }
     db.su
         .batch_execute(&format!(
             "CREATE ROLE {bad_rds_reader} LOGIN IN ROLE rds_superuser, polis_routing_reader;"
         ))
         .unwrap();
-    assert!(
-        db.apply_000061().is_err(),
-        "non-admin reader login granted rds_superuser must be refused"
-    );
+    assert_eq!(report(&db, "postgres").status, "BLOCKED");
+    db.apply_000061().unwrap();
 
     // Cleanup cluster-wide roles created by this test so later tests see a clean cluster.
     db.su
@@ -3422,13 +3438,21 @@ fn test_block3_non_fixture_production_like_roles_install_cleanly() {
              DROP ROLE IF EXISTS {maintenance}, {old_writer}, {unused}, {bad_rds_reader}, {page_ro}, {reporting_ro}, {analytics_ro}, {app_role}, {capture_ro}, {rds_master};"
         ))
         .unwrap();
-    db.apply_000061().unwrap();
+    assert_eq!(report(&db, "postgres").status, "CLEAR FOR CHECKS SHOWN");
 }
 
 const PRIVILEGE_REPORT: &str =
     include_str!("../../../server/postgres/migrations/report/routing-privileges.sql");
 
-fn report(db: &Db, installer: &str) -> (String, Vec<String>, i64) {
+#[derive(Debug, PartialEq)]
+struct PrivilegeReport {
+    status: String,
+    blockers: Vec<String>,
+    other_writers: i64,
+    objects_present: bool,
+}
+
+fn report(db: &Db, installer: &str) -> PrivilegeReport {
     // Run as the restricted reader even when reporting on another login.
     let mut observer = db.reader_client();
     let id: u32 = observer
@@ -3439,7 +3463,16 @@ fn report(db: &Db, installer: &str) -> (String, Vec<String>, i64) {
         .unwrap()
         .get(0);
     let row = observer.query_one(PRIVILEGE_REPORT, &[&id]).unwrap();
-    (row.get(0), row.get(1), row.get(3))
+    assert!(
+        row.get::<_, String>("installation")
+            .contains("Cannot certify installation")
+    );
+    PrivilegeReport {
+        status: row.get("catalog_status"),
+        blockers: row.get("blockers"),
+        other_writers: row.get("other_writers_or_maintainers"),
+        objects_present: row.get("routing_objects_present"),
+    }
 }
 
 fn no_install(db: &mut Db) {
@@ -3457,24 +3490,12 @@ fn no_install(db: &mut Db) {
 }
 
 #[test]
-fn routing_report_and_runner_agree_on_catalog_drift() {
-    let up = std::fs::read_to_string(
-        repository().join("server/postgres/migrations/000061_add_math_routing_heads.sql"),
-    )
-    .unwrap();
-    let shared = |s: &str| {
-        s.split_once("-- Shared with report/")
-            .unwrap()
-            .1
-            .split_once("-- End shared checks.")
-            .unwrap()
-            .0
-            .to_owned()
-    };
-    assert_eq!(shared(&up), shared(PRIVILEGE_REPORT));
+fn routing_report_separates_access_findings_from_install_requirements() {
     let mut db = Db::new_exclusive();
     db.su.batch_execute(&down_sql()).unwrap();
-    assert_eq!(report(&db, "absent_installer").0, "BLOCKED");
+    for invalid in ["absent_installer", "polis_queue_owner"] {
+        assert_eq!(report(&db, invalid).blockers, ["installer login missing"]);
+    }
     let tag = Uuid::new_v4().simple().to_string();
     let sql = |s: &str| {
         s.replace("@reader", READER_LOGIN)
@@ -3491,18 +3512,68 @@ fn routing_report_and_runner_agree_on_catalog_drift() {
          "REVOKE polis_math_worker FROM @reader"),
         ("GRANT polis_math_worker TO @reader WITH ADMIN TRUE, INHERIT FALSE, SET TRUE",
          "REVOKE polis_math_worker FROM @reader"),
-        ("CREATE ROLE bridge_@tag; GRANT polis_math_worker,polis_queue_executor TO bridge_@tag WITH INHERIT TRUE, SET FALSE;
-          GRANT bridge_@tag TO @reader WITH INHERIT FALSE, SET TRUE", "DROP ROLE bridge_@tag"),
-        ("CREATE ROLE bridge_@tag; GRANT SELECT(zid) ON math_main TO bridge_@tag;
-          GRANT bridge_@tag TO @reader WITH INHERIT FALSE, SET TRUE",
-         "REVOKE SELECT(zid) ON math_main FROM bridge_@tag; DROP ROLE bridge_@tag"),
-        ("CREATE ROLE bridge_@tag; GRANT UPDATE(stage) ON polis_queue_jobs TO bridge_@tag;
-          GRANT bridge_@tag TO @worker WITH INHERIT FALSE, SET TRUE",
-         "REVOKE UPDATE(stage) ON polis_queue_jobs FROM bridge_@tag; DROP ROLE bridge_@tag"),
+        ("CREATE ROLE hop_@tag; GRANT polis_math_worker,polis_queue_executor TO hop_@tag WITH INHERIT TRUE, SET FALSE;
+          GRANT hop_@tag TO @reader WITH INHERIT FALSE, SET TRUE", "DROP ROLE hop_@tag"),
+        ("CREATE ROLE hop_@tag; GRANT SELECT(zid) ON math_main TO hop_@tag;
+          GRANT hop_@tag TO @reader WITH INHERIT FALSE, SET TRUE",
+         "REVOKE SELECT(zid) ON math_main FROM hop_@tag; DROP ROLE hop_@tag"),
+        ("CREATE ROLE hop_@tag; GRANT UPDATE(stage) ON polis_queue_jobs TO hop_@tag;
+          GRANT hop_@tag TO @worker WITH INHERIT FALSE, SET TRUE",
+         "REVOKE UPDATE(stage) ON polis_queue_jobs FROM hop_@tag; DROP ROLE hop_@tag"),
         ("CREATE ROLE limited_@tag LOGIN; GRANT polis_routing_reader TO limited_@tag WITH INHERIT FALSE, SET TRUE",
          "DROP ROLE limited_@tag"),
         ("GRANT SELECT(env) ON math_routing_weights TO PUBLIC", "REVOKE SELECT(env) ON math_routing_weights FROM PUBLIC"),
         ("GRANT UPDATE(env) ON math_routing_weights TO @reader", "REVOKE UPDATE(env) ON math_routing_weights FROM @reader"),
+        ("ALTER TABLE polis_queue_requests RENAME TO saved_requests", "ALTER TABLE saved_requests RENAME TO polis_queue_requests"),
+        ("GRANT SELECT(zid) ON math_main TO @worker WITH GRANT OPTION",
+         "REVOKE GRANT OPTION FOR SELECT(zid) ON math_main FROM @worker"),
+        ("GRANT pg_read_all_data TO @reader WITH INHERIT FALSE, SET TRUE", "REVOKE pg_read_all_data FROM @reader"),
+        ("CREATE ROLE hop_@tag; GRANT polis_math_worker TO hop_@tag WITH INHERIT FALSE, SET TRUE;
+          GRANT hop_@tag TO @reader WITH INHERIT FALSE, SET TRUE", "DROP ROLE hop_@tag"),
+        ("GRANT polis_queue_owner TO @reader WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+         "REVOKE polis_queue_owner FROM @reader"),
+        ("GRANT polis_math_worker TO @reader WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+         "REVOKE polis_math_worker FROM @reader"),
+        ("CREATE ROLE hop_@tag; GRANT polis_queue_owner TO hop_@tag WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+          GRANT hop_@tag TO @reader WITH INHERIT TRUE, SET FALSE", "DROP ROLE hop_@tag"),
+        ("CREATE ROLE hop_@tag; GRANT polis_queue_owner TO hop_@tag WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+          GRANT hop_@tag TO @worker WITH INHERIT FALSE, SET TRUE", "DROP ROLE hop_@tag"),
+        ("CREATE TABLE restricted_test(i int); ALTER TABLE restricted_test OWNER TO @reader;
+          REVOKE ALL ON restricted_test FROM @reader", "DROP TABLE restricted_test"),
+    ].map(|(setup,undo)| (sql(setup),sql(undo)));
+    for (setup, undo) in cases {
+        db.su.batch_execute(&setup).unwrap();
+        let before = report(&db, "postgres");
+        let install = db.apply_000061();
+        let after = report(&db, "postgres");
+        db.su.batch_execute(&undo).unwrap();
+        install.unwrap();
+        assert!(!before.objects_present && after.objects_present, "{setup}");
+        for verdict in [before, after] {
+            assert_eq!(verdict.status, "BLOCKED", "{setup}: {verdict:?}");
+            if setup.contains("ADMIN TRUE, INHERIT FALSE, SET FALSE") {
+                assert_eq!(
+                    verdict.blockers,
+                    ["restricted role administration"],
+                    "{setup}"
+                );
+            }
+            if setup.contains("restricted_test") {
+                assert_eq!(verdict.blockers, ["reader access outside weights"]);
+            }
+        }
+        assert_eq!(
+            report(&db, "postgres").status,
+            "CLEAR FOR CHECKS SHOWN",
+            "{setup}"
+        );
+        db.su.batch_execute(&down_sql()).unwrap();
+    }
+
+    // Missing required access and incompatible schema still stop the runner.
+    let cases = [
+        ("REVOKE SELECT ON math_routing_weights FROM polis_routing_reader; GRANT SELECT ON math_routing_weights TO PUBLIC",
+         "REVOKE SELECT ON math_routing_weights FROM PUBLIC; GRANT SELECT ON math_routing_weights TO polis_routing_reader"),
         ("REVOKE SELECT ON math_main FROM polis_math_worker", "GRANT SELECT ON math_main TO polis_math_worker"),
         ("REVOKE EXECUTE ON FUNCTION pq_claim(text,smallint,uuid,uuid,integer,text,text[]) FROM polis_queue_executor",
          "GRANT EXECUTE ON FUNCTION pq_claim(text,smallint,uuid,uuid,integer,text,text[]) TO polis_queue_executor"),
@@ -3516,7 +3587,6 @@ fn routing_report_and_runner_agree_on_catalog_drift() {
         ("REVOKE CREATE ON SCHEMA public FROM polis_queue_owner", "GRANT CREATE ON SCHEMA public TO polis_queue_owner"),
         ("REVOKE TEMP ON DATABASE @db FROM PUBLIC", "GRANT TEMP ON DATABASE @db TO PUBLIC"),
         ("CREATE TABLE math_routing_source(i int)", "DROP TABLE math_routing_source"),
-        ("ALTER TABLE polis_queue_requests RENAME TO saved_requests", "ALTER TABLE saved_requests RENAME TO polis_queue_requests"),
         ("ALTER FUNCTION pq_claim(text,smallint,uuid,uuid,integer,text,text[]) RENAME TO saved_claim",
          "ALTER FUNCTION saved_claim(text,smallint,uuid,uuid,integer,text,text[]) RENAME TO pq_claim"),
     ].map(|(setup,undo)| (sql(setup),sql(undo)));
@@ -3525,12 +3595,126 @@ fn routing_report_and_runner_agree_on_catalog_drift() {
         let verdict = report(&db, "postgres");
         let install = db.apply_000061();
         db.su.batch_execute(&undo).unwrap();
-        assert_eq!(verdict.0, "BLOCKED", "{setup}: {verdict:?}");
+        assert_eq!(verdict.status, "BLOCKED", "{setup}: {verdict:?}");
         assert!(install.is_err(), "installed with {setup}");
         no_install(&mut db);
     }
-    assert_eq!(report(&db, "postgres").1, Vec::<String>::new());
+    assert_eq!(report(&db, "postgres").blockers, Vec::<String>::new());
     db.apply_000061().unwrap();
+}
+
+#[test]
+fn routing_report_checks_installed_objects_and_restricted_owners() {
+    let mut db = Db::new_exclusive();
+    let clean = report(&db, "postgres");
+    assert!(
+        clean.objects_present && clean.blockers.is_empty(),
+        "{clean:?}"
+    );
+    for (change, undo) in [
+        (
+            "GRANT SELECT(zid) ON math_routing_heads TO polis_queue_executor",
+            "REVOKE SELECT(zid) ON math_routing_heads FROM polis_queue_executor",
+        ),
+        (
+            "REVOKE SELECT ON math_routing_heads FROM polis_math_worker",
+            "GRANT SELECT ON math_routing_heads TO polis_math_worker",
+        ),
+        (
+            "GRANT EXECUTE ON FUNCTION routing_write_fence() TO PUBLIC",
+            "REVOKE EXECUTE ON FUNCTION routing_write_fence() FROM PUBLIC",
+        ),
+    ] {
+        db.su.batch_execute(change).unwrap();
+        let drift = report(&db, "postgres");
+        assert_eq!(
+            drift.blockers,
+            ["routing object ownership or grants changed"],
+            "{change}"
+        );
+        db.su.batch_execute(undo).unwrap();
+        assert_eq!(report(&db, "postgres"), clean);
+    }
+    db.su
+        .batch_execute(
+            "ALTER TABLE math_job_results DISABLE TRIGGER math_job_results_routing_write_fence",
+        )
+        .unwrap();
+    let partial = report(&db, "postgres");
+    assert!(!partial.objects_present && partial.status == "BLOCKED");
+    db.su
+        .batch_execute(
+            "ALTER TABLE math_job_results ENABLE TRIGGER math_job_results_routing_write_fence",
+        )
+        .unwrap();
+
+    for relation in [
+        "math_main",
+        "votes",
+        "polis_queue_jobs",
+        "polis_queue_runs",
+        "polis_queue_heads",
+        "polis_queue_attempts",
+        "polis_queue_requests",
+        "math_routing_weights",
+    ] {
+        let kind = if relation == "math_routing_weights" {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
+        let owner: String = db
+            .su
+            .query_one(
+                "SELECT relowner::regrole::text FROM pg_class WHERE oid=$1::text::regclass",
+                &[&relation],
+            )
+            .unwrap()
+            .get(0);
+        db.su
+            .batch_execute(&format!(
+                "ALTER {kind} {relation} OWNER TO {LOGIN}; REVOKE ALL ON {relation} FROM {LOGIN}"
+            ))
+            .unwrap();
+        let findings = report(&db, "postgres").blockers;
+        assert!(
+            findings
+                .iter()
+                .any(|r| r == "restricted relation ownership"),
+            "{relation}: {findings:?}"
+        );
+        db.su
+            .batch_execute(&format!("ALTER {kind} {relation} OWNER TO {owner}"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn routing_report_does_not_follow_set_after_inherit() {
+    let mut db = Db::new_exclusive();
+    let tag = Uuid::new_v4().simple();
+    for target in ["polis_queue_owner", "polis_math_worker"] {
+        db.su
+            .batch_execute(&format!(
+                "CREATE ROLE hop_{tag}; CREATE ROLE start_{tag};
+             GRANT {target} TO hop_{tag} WITH INHERIT FALSE, SET TRUE;
+             GRANT hop_{tag} TO {READER_LOGIN}, start_{tag} WITH INHERIT TRUE, SET FALSE;
+             GRANT start_{tag} TO {READER_LOGIN} WITH INHERIT FALSE, SET TRUE"
+            ))
+            .unwrap();
+        let verdict = report(&db, "postgres");
+        let denied = db
+            .reader_client()
+            .batch_execute(&format!("SET ROLE {target}"));
+        db.su
+            .batch_execute(&format!("DROP ROLE start_{tag}, hop_{tag}"))
+            .unwrap();
+        assert_eq!(verdict.status, "CLEAR FOR CHECKS SHOWN", "{verdict:?}");
+        assert_eq!(
+            denied.unwrap_err().code(),
+            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+        );
+    }
 }
 
 #[test]
@@ -3540,6 +3724,9 @@ fn routing_final_grants_are_exact_even_if_ddl_changes_them() {
     // Inject each change after the last callable grant. The transaction
     // marker prevents a GRANT in the event trigger from invoking it again.
     for change in [
+        "ALTER VIEW math_routing_source OWNER TO polis_queue_executor",
+        "ALTER TABLE math_routing_heads OWNER TO polis_queue_executor",
+        "ALTER FUNCTION routing_write_fence() OWNER TO polis_queue_executor",
         "GRANT UPDATE(revision) ON math_routing_heads TO polis_queue_executor",
         "GRANT SELECT(zid) ON math_routing_source TO polis_math_worker",
         "GRANT INSERT ON math_routing_heads TO polis_queue_executor",
@@ -3564,7 +3751,7 @@ fn routing_final_grants_are_exact_even_if_ddl_changes_them() {
              END $$;
              CREATE EVENT TRIGGER change_acl ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION change_acl()"
         )).unwrap();
-        assert_eq!(report(&db, "postgres").0, "REVIEW DDL TRIGGERS");
+        assert_eq!(report(&db, "postgres").status, "REVIEW DDL TRIGGERS");
         let err = db.apply_000061().unwrap_err();
         db.su
             .batch_execute("DROP EVENT TRIGGER change_acl; DROP FUNCTION change_acl()")
@@ -3600,14 +3787,19 @@ fn routing_report_uses_the_installer_even_for_a_read_only_observer() {
         polis_migrate::apply(&mut polis_migrate::connect(&url).unwrap(), &release)
     };
     let blocked = report(&db, &installer);
-    assert_eq!(blocked.1, ["installer needs source columns"]);
+    assert_eq!(blocked.blockers, ["installer needs source columns"]);
     assert!(apply().is_err());
     db.su.batch_execute(&format!(
         "GRANT SELECT(zid,math_env,math_tick,modified,last_vote_timestamp) ON math_main TO \"{installer}\""
     )).unwrap();
     let clear = report(&db, &installer);
-    assert!(clear.1.is_empty(), "{clear:?}");
+    assert!(clear.blockers.is_empty(), "{clear:?}");
     apply().unwrap();
+    let installed = report(&db, &installer);
+    assert!(
+        installed.objects_present && installed.blockers.is_empty(),
+        "{installed:?}"
+    );
     db.su.batch_execute(&down_sql()).unwrap();
     db.su
         .batch_execute(&format!(
@@ -3621,7 +3813,7 @@ fn routing_report_cannot_predict_the_writer_lock() {
     let mut db = Db::new();
     db.su.batch_execute(&down_sql()).unwrap();
     let before = report(&db, "postgres");
-    assert!(before.1.is_empty());
+    assert!(before.blockers.is_empty());
     db.su
         .batch_execute("BEGIN; LOCK math_job_chains IN ROW EXCLUSIVE MODE")
         .unwrap();
