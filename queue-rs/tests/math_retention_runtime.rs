@@ -3052,7 +3052,52 @@ fn shared_deadline_stops_between_statements_and_across_deadlock_retries() {
         );
     }
 
-    // 2. Expiry right after prune::lock_jobs -> ZERO `SET LOCAL statement_timeout='1s'` and ZERO deletes!
+    // Expire after the last variable-length preparation, with work still pending.
+    for (boundary, forbidden) in [
+        (
+            PassStage::BeforeCandidateStateSelect,
+            "SELECT job_id, state FROM public.polis_queue_jobs",
+        ),
+        (PassStage::BeforeJobLock, "polis-math:job"),
+    ] {
+        rec.clear();
+        let mut policy = PassPolicy::new(keep_n(1));
+        policy.pass_limit = Duration::from_millis(300);
+        let mut reached = false;
+        let (rep, _) = run_pass_paced_with_hook(
+            &mut proxy_db,
+            ENV,
+            LABEL,
+            1,
+            policy,
+            &mut RetentionState::default(),
+            &mut Pace::none(),
+            &mut |stage| {
+                if stage == boundary {
+                    reached = true;
+                    thread::sleep(Duration::from_millis(350));
+                }
+            },
+        )
+        .unwrap();
+        assert!(reached, "missed {boundary:?}: {rep:?}");
+        let sent = rec.snapshot();
+        assert!(
+            !sent.iter().any(|sql| sql.contains(forbidden)),
+            "SQL after expiry at {boundary:?}: {sent:?}"
+        );
+        assert_eq!(rep.outcome, PassOutcome::Completed);
+        assert_eq!(rep.committed_whole_jobs + rep.committed_result_only, 0);
+        assert_eq!(rep.sweep, SweepOutcome::SkippedBudget);
+        assert!(rep.remaining_debt);
+        if boundary == PassStage::BeforeCandidateStateSelect {
+            assert!(rep.cut_candidate_chains > 0);
+        } else {
+            assert!(rep.planned_whole_jobs + rep.planned_result_only > 0);
+        }
+    }
+
+    // 2. Expiry right after taking the job locks -> ZERO `SET LOCAL statement_timeout='1s'` and ZERO deletes!
     {
         rec.clear();
         let mut policy = PassPolicy::new(keep_n(1));
@@ -3274,7 +3319,13 @@ fn shared_deadline_stops_between_statements_and_across_deadlock_retries() {
         }
         // Admit update 3 PCA job WITHOUT running it so U != empty and M3 runs in T0!
         let ts3 = votes[updates[2].votes - 1].created;
-        write_math_main(&mut db_prep.admin, 1, updates[2].tick, &updates[2].document, ts3);
+        write_math_main(
+            &mut db_prep.admin,
+            1,
+            updates[2].tick,
+            &updates[2].document,
+            ts3,
+        );
         let _ = admission::pass_paced(w_prep.db().unwrap(), &settings, &mut Pace::none()).unwrap();
 
         let rec_p = SqlRecorder::start(pg_host_port());
@@ -3337,9 +3388,7 @@ fn shared_deadline_stops_between_statements_and_across_deadlock_retries() {
         );
         let sent2 = rec_p.snapshot();
         assert!(
-            !sent2
-                .iter()
-                .any(|s| s.contains("AS q(root_id, ckey, lim)")),
+            !sent2.iter().any(|s| s.contains("AS q(root_id, ckey, lim)")),
             "newest-N LATERAL SELECT must NOT be sent after post-prep expiry: {sent2:?}"
         );
 
@@ -3848,7 +3897,9 @@ fn sweep_rejects_arbitrary_json_manifest_and_summary_line_reports_cut_chains_and
         )
         .unwrap();
     let frame_str2 = std::str::from_utf8(&new_frame).unwrap();
-    let frame2 = frame_str2.replacen(&bad_man_d, &partial_man_d, 1).into_bytes();
+    let frame2 = frame_str2
+        .replacen(&bad_man_d, &partial_man_d, 1)
+        .into_bytes();
     let frame2_d = sha256_hex(&frame2);
     db.admin
         .execute(
@@ -3873,9 +3924,7 @@ fn sweep_rejects_arbitrary_json_manifest_and_summary_line_reports_cut_chains_and
     // Verify summary_line() carries cut_chains, deadlocks, and retries separately!
     let line = rep.summary_line();
     assert!(
-        line.contains("cut_chains=")
-            && line.contains("deadlocks=0")
-            && line.contains("retries=0"),
+        line.contains("cut_chains=") && line.contains("deadlocks=0") && line.contains("retries=0"),
         "summary_line missing cut_chains/deadlocks/retries: {line}"
     );
 }

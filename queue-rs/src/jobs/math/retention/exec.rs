@@ -85,11 +85,14 @@ fn validate_sweep_manifest(body: &[u8], val: &Value) -> std::result::Result<(), 
             && obj.get("zid").and_then(Value::as_i64).is_some()
             && obj.get("math_env").and_then(Value::as_str).is_some()
             && obj.get("chain_key").and_then(Value::as_str).is_some()
-            && obj.get("refused").and_then(Value::as_object).is_some_and(|r| {
-                r.get("math_tick").and_then(Value::as_i64).is_some()
-                    && r.get("source_id").and_then(Value::as_str).is_some()
-                    && r.get("reason").and_then(Value::as_str).is_some()
-            });
+            && obj
+                .get("refused")
+                .and_then(Value::as_object)
+                .is_some_and(|r| {
+                    r.get("math_tick").and_then(Value::as_i64).is_some()
+                        && r.get("source_id").and_then(Value::as_str).is_some()
+                        && r.get("reason").and_then(Value::as_str).is_some()
+                });
         return if ok {
             Ok(())
         } else {
@@ -138,7 +141,11 @@ pub enum PassStage {
     AfterCandidates,
     /// Immediately after `SAVEPOINT cand_page` and before the candidate `SELECT`.
     BeforeCandidateSelect,
-    /// Immediately after `prune::lock_jobs` and before `SET LOCAL statement_timeout='1s'`.
+    /// After collecting candidate IDs and before reading their queue states.
+    BeforeCandidateStateSelect,
+    /// After sorting, deduplicating and formatting the job IDs, before locking.
+    BeforeJobLock,
+    /// Immediately after taking the job locks and before `SET LOCAL statement_timeout='1s'`.
     AfterJobLock,
     /// Immediately after deletions finish and before `Ts` orphan sweep begins.
     BeforeSweep,
@@ -744,16 +751,14 @@ fn run_pass_once(
     // 6. Sorted batched per-job advisory locks BEFORE row locks (`result -> job`).
     let mut executed_all_bounded = true;
     if !bounded_removals.is_empty() {
+        let locks = prune::JobLocks::prepare(bounded_removals.iter().map(|r| match *r {
+            Removal::ResultOnly(id) | Removal::WholeJob(id) => id,
+        }));
+        hook(PassStage::BeforeJobLock);
         if past_deadline(deadline) {
             executed_all_bounded = false;
         } else {
-            let lock_ids: Vec<Uuid> = bounded_removals
-                .iter()
-                .map(|r| match *r {
-                    Removal::ResultOnly(id) | Removal::WholeJob(id) => id,
-                })
-                .collect();
-            prune::lock_jobs(&mut tx, env, &lock_ids)?;
+            locks.acquire(&mut tx, env)?;
             hook(PassStage::AfterJobLock);
             if past_deadline(deadline) {
                 executed_all_bounded = false;
@@ -1626,10 +1631,11 @@ fn read_candidates(
 
     let mut q_states = BTreeMap::<Uuid, String>::new();
     if !cand_job_ids.is_empty() {
+        let ids: Vec<Uuid> = cand_job_ids.iter().copied().collect();
+        hook(PassStage::BeforeCandidateStateSelect);
         if past_deadline(deadline) {
             cut_chains = cut_chains.max(1);
         } else {
-            let ids: Vec<Uuid> = cand_job_ids.iter().copied().collect();
             let qrows = tx
                 .query(
                     "SELECT job_id, state FROM public.polis_queue_jobs \
@@ -1988,4 +1994,29 @@ fn run_input_sweep(
         bytes: bytes_acc,
         more,
     })
+}
+
+#[test]
+fn routing_manifest_checks_key_presence_but_does_not_validate_nested_bodies() {
+    let mut manifest = serde_json::json!({
+        "schema": ROUTING_ADMISSION_SCHEMA, "kind": "routing_weights",
+        "zid": 1, "math_env": "test", "chain_key": "routing",
+        "capture": null, "refused": null
+    });
+    let check = |value: &Value| validate_sweep_manifest(value.to_string().as_bytes(), value);
+    // Neither pair is emitted by routing. These are the limits of the sweep's check.
+    assert_eq!(check(&manifest), Ok(()));
+    manifest["capture"] = serde_json::json!({"sha256": false});
+    manifest["refused"] = serde_json::json!("invalid");
+    assert_eq!(check(&manifest), Ok(()));
+    for key in ["capture", "refused"] {
+        let mut missing = manifest.clone();
+        assert!(
+            missing
+                .as_object_mut()
+                .and_then(|obj| obj.remove(key))
+                .is_some()
+        );
+        assert_eq!(check(&missing), Err("malformed_manifest"));
+    }
 }
