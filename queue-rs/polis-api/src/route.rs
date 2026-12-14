@@ -300,6 +300,7 @@ pub struct App {
     pub next_comment_priorities: Arc<crate::next_comment::Priorities>,
     pub next_comment_db: Option<Arc<Pool>>,
     pub next_comment_stored_weights: Option<Arc<crate::routing_weights::start::StoredScores>>,
+    pub post_votes_stored_weights: Option<Arc<crate::routing_weights::start::StoredScores>>,
     pub next_comment_plain: bool,
     pub post_votes: Option<crate::post_votes::Writer>,
     /// The live comment handler. Off unless POLIS_API_POST_COMMENTS=1.
@@ -585,6 +586,7 @@ impl App {
             next_comment_priorities: Arc::new(crate::next_comment::Priorities::new(cfg.cache_size)),
             next_comment_db: None,
             next_comment_stored_weights: None,
+            post_votes_stored_weights: None,
             next_comment_plain: false,
             post_votes: None,
             post_comments: None,

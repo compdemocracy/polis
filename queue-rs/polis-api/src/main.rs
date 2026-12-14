@@ -1064,6 +1064,37 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         )
         .await?
     };
+    if state.post_votes.is_some()
+        && std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS")
+            .ok()
+            .as_deref()
+            == Some("1")
+    {
+        let codes = std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .or_else(|| std::env::var("POLIS_API_POST_VOTES_CONVERSATIONS").ok())
+            .map(|raw| routing_weights::start::parse_conversation_codes(&raw))
+            .unwrap_or_default();
+        if let Some(start) = routing_weights::start::Start::from_settings_for_rule(
+            |key| std::env::var(key).ok(),
+            "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE",
+            &state.math_env,
+            routing_weights::start::log(),
+        ) {
+            let scores = start.scores();
+            let lookup_pool = match routing_lookup_pool.as_ref() {
+                Some(p) => Arc::clone(p),
+                None => {
+                    let p = isolated_routing_lookup_pool()?;
+                    routing_lookup_pool = Some(Arc::clone(&p));
+                    p
+                }
+            };
+            tokio::spawn(start.run(lookup_pool, codes));
+            state.post_votes_stored_weights = Some(scores);
+        }
+    }
     // The comment handler: off unless its own switch is set. Observe is the
     // shadow role's, and is refused here.
     state.post_comments =
