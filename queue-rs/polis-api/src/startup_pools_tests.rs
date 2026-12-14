@@ -327,6 +327,7 @@ impl App {
                 next_comment_served,
                 next_comment_fallback,
                 next_comment_priorities,
+                next_comment_stored_weights,
                 next_comment_plain,
                 zids,
                 served,

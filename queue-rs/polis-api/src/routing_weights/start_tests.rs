@@ -238,6 +238,7 @@ fn only_the_vote_shadow_starts_the_loader() {
         ["post_votes_observe.rs", "shadow.rs"]
     );
     assert_eq!(naming("Start::from_settings("), ["post_votes_observe.rs"]);
+    assert_eq!(naming("Start::from_settings_for_rule("), ["main.rs"]);
     assert_eq!(naming("Loader::new("), ["start.rs"]);
     assert_eq!(naming("spawn(loader)"), ["start.rs"]);
 }
