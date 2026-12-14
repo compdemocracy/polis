@@ -1130,7 +1130,10 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     }
     state.topic_selection_writer = topic_selection_writes::Writer::from_env()?;
     if std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1") {
-        state.participant_verifier = Some(Arc::new(
+        // Scope the participant verifier enabled by POLIS_API_PARTICIPANT_READS=1
+        // exclusively to GET/HEAD /api/v3/comments (and its Treevite revocation
+        // checks) so every other route stays byte-for-byte identical to off.
+        state.comment_participant_verifier = Some(Arc::new(
             state
                 .participant_keys
                 .as_ref()
@@ -2553,6 +2556,9 @@ mod startup_wiring_tests;
 
 #[cfg(all(test, feature = "db-tests"))]
 mod older_database_shape_tests;
+
+#[cfg(all(test, feature = "db-tests"))]
+mod comment_list_participant_reads_tests;
 
 #[cfg(test)]
 mod writer_reply_bounds_tests;

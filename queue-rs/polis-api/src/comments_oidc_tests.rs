@@ -17,7 +17,7 @@ fn bytes(out: crate::http::Outgoing) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_privilege() {
+async fn comments_plain_lists_hand_back_oidc_and_serve_participant_tokens() {
     let url = std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap();
     let schema = format!("comments_oidc_{}", std::process::id());
     let setup_url = url.clone();
@@ -37,7 +37,8 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
           INSERT INTO conversations VALUES(1,false,3,false,false,false),(2,true,3,true,true,true);
           INSERT INTO comments SELECT z,0,'visible',10,null,false,false,'en',0,null,true,1,1 FROM generate_series(1,2) z;
           INSERT INTO comments SELECT z,1,'rejected',20,null,false,false,'en',0,null,true,1,-1 FROM generate_series(1,2) z;
-          INSERT INTO comments SELECT z,2,'pending',30,null,false,false,'en',0,null,true,1,0 FROM generate_series(1,2) z;")).unwrap();
+          INSERT INTO comments SELECT z,2,'pending',30,null,false,false,'en',0,null,true,1,0 FROM generate_series(1,2) z;
+          INSERT INTO participants VALUES(1,3,0);")).unwrap();
     }).await.unwrap();
     let limits = db::Limits {
         size: 2,
@@ -70,7 +71,7 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
     let mut app = App::new(&cfg, make());
     app.comments_db = Some(make());
     app.comments_count_db = Some(make());
-    app.participant_verifier = Some(Arc::new(
+    app.comment_participant_verifier = Some(Arc::new(
         polis_auth::participant::Verifier::new(
             &rsa.public_key_to_pem().unwrap(),
             "participants",
@@ -86,6 +87,17 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
     let app = Arc::new(app);
     let now = (crate::clock::now_ms() / 1000.0) as u64;
     let claims = json!({"sub":"owner","iss":"issuer","aud":"audience","exp":now+300,"email":"fixture@example.invalid"});
+    let participant_claims = json!({
+        "uid": 3,
+        "pid": 0,
+        "sub": "anon:3",
+        "conversation_id": "plain",
+        "iss": "participants",
+        "aud": "participants",
+        "iat": now,
+        "exp": now + 300,
+        "anonymous_participant": true
+    });
     let sign = |v: &Value| {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("fixture".into());
@@ -97,6 +109,14 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
         headers: Headers::from_raw(token.map(|s| ("authorization", s))),
         body: vec![],
     };
+    let pools = [
+        &app.db,
+        app.comments_db.as_ref().unwrap(),
+        app.comments_count_db.as_ref().unwrap(),
+    ];
+    // Plain comment lists keep account routing unchanged from switch-off:
+    // mapped OIDC account tokens hand back (502) without touching any DB pool,
+    // even while both `comment_participant_verifier` and `read_oidc` are set.
     for cid in ["plain", "restricted"] {
         for query in [
             "",
@@ -115,26 +135,39 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
         ] {
             let anonymous = route::handle(app.clone(), request(cid, query, None)).await;
             assert_eq!(anonymous.status, 200);
-            let expected = bytes(anonymous);
+            let before = pools.map(|pool| pool.evidence.snapshot());
             for subject in ["owner", "same-site", "foreign", "admin"] {
                 let mut c = claims.clone();
                 c["sub"] = json!(subject);
-                // Untrusted token uid must never select a different local record.
                 c["uid"] = json!(999);
                 let response =
                     route::handle(app.clone(), request(cid, query, Some(&sign(&c)))).await;
-                assert_eq!(response.status, 200, "{subject} {cid} {query}");
-                assert_eq!(bytes(response), expected, "{subject} {cid} {query}");
+                assert_eq!(response.status, 502, "{subject} {cid} {query}");
             }
+            assert_eq!(
+                pools.map(|pool| pool.evidence.snapshot()),
+                before,
+                "plain list OIDC handback must precede database work ({cid} {query})"
+            );
         }
     }
+    // Moderation lists continue accepting mapped OIDC account tokens unchanged.
+    let oidc_token = sign(&claims);
+    let moderation = route::handle(
+        app.clone(),
+        request("plain", "&moderation=true", Some(&oidc_token)),
+    )
+    .await;
+    assert_eq!(moderation.status, 200);
+    // Plain comment lists with a valid participant token are served directly,
+    // including accepted JSON bodies up to 64 KiB and pre-DB refusals above it.
+    let ptok = sign(&participant_claims);
     for (body, query) in [(r#"{"tids":[]}"#, ""), (r#"{"limit":2}"#, "&limit=1")] {
         let mut req = request("plain", query, None);
         req.body = body.as_bytes().to_vec();
         let length = req.body.len().to_string();
-        let token = sign(&claims);
         req.headers = Headers::from_raw([
-            ("authorization", token.as_str()),
+            ("authorization", ptok.as_str()),
             ("content-type", "application/json"),
             ("content-length", length.as_str()),
         ]);
@@ -148,14 +181,11 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
             assert_eq!(value["comments"].as_array().unwrap().len(), 1);
         }
     }
-    // Each refusal starts with valid JSON and a verified, mapped caller. The
-    // adjacent accepted request proves the body condition is the only refusal.
-    let token = sign(&claims);
-    let json_request = |query: &str, body: Vec<u8>, length: usize| {
-        let mut req = request("plain", query, Some(&token));
+    let json_request = |tok: &str, query: &str, body: Vec<u8>, length: usize| {
+        let mut req = request("plain", query, Some(tok));
         let length = length.to_string();
         req.headers = Headers::from_raw([
-            ("authorization", token.as_str()),
+            ("authorization", tok),
             ("content-type", "application/json"),
             ("content-length", length.as_str()),
         ]);
@@ -167,22 +197,22 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
         body.resize(length, b' ');
         body
     };
-    let moderation = route::handle(
-        app.clone(),
-        request("plain", "&moderation=true", Some(&token)),
-    )
-    .await;
-    assert_eq!(moderation.status, 200);
     for (label, req) in [
         (
             "moderation body",
-            json_request("&moderation=true", b"{}".to_vec(), 2),
+            json_request(&oidc_token, "&moderation=true", b"{}".to_vec(), 2),
         ),
-        ("short content length", json_request("", b"{}".to_vec(), 1)),
-        ("long content length", json_request("", b"{}".to_vec(), 3)),
+        (
+            "short content length",
+            json_request(&ptok, "", b"{}".to_vec(), 1),
+        ),
+        (
+            "long content length",
+            json_request(&ptok, "", b"{}".to_vec(), 3),
+        ),
         (
             "body over 64 KiB",
-            json_request("", padded_json(65537), 65537),
+            json_request(&ptok, "", padded_json(65537), 65537),
         ),
     ] {
         let served = app.served.load(std::sync::atomic::Ordering::Relaxed);
@@ -192,11 +222,6 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
         let handed_back = app
             .participant_fallback
             .load(std::sync::atomic::Ordering::Relaxed);
-        let pools = [
-            &app.db,
-            app.comments_db.as_ref().unwrap(),
-            app.comments_count_db.as_ref().unwrap(),
-        ];
         let before = pools.map(|pool| pool.evidence.snapshot());
         let response = route::handle(app.clone(), req).await;
         assert_eq!(response.status, 502, "{label}");
@@ -233,10 +258,13 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
             "{label}: refusal must precede database work"
         );
     }
-    let expected = bytes(route::handle(app.clone(), request("plain", "", Some(&token))).await);
+    let expected = bytes(route::handle(app.clone(), request("plain", "", Some(&ptok))).await);
     for length in [2, 65536] {
-        let response =
-            route::handle(app.clone(), json_request("", padded_json(length), length)).await;
+        let response = route::handle(
+            app.clone(),
+            json_request(&ptok, "", padded_json(length), length),
+        )
+        .await;
         assert_eq!(response.status, 200, "accepted body length {length}");
         assert_eq!(bytes(response), expected, "accepted body length {length}");
     }
@@ -245,12 +273,9 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
     disabled.comments_count_db = Some(make());
     disabled.read_oidc = app.read_oidc.clone();
     assert_eq!(
-        route::handle(
-            Arc::new(disabled),
-            request("plain", "", Some(&sign(&claims)))
-        )
-        .await
-        .status,
+        route::handle(Arc::new(disabled), request("plain", "", Some(&ptok)))
+            .await
+            .status,
         502
     );
     for (field, value) in [
@@ -264,9 +289,12 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
         let mut c = claims.clone();
         c[field] = value;
         assert_eq!(
-            route::handle(app.clone(), request("plain", "", Some(&sign(&c))))
-                .await
-                .status,
+            route::handle(
+                app.clone(),
+                request("plain", "&moderation=true", Some(&sign(&c)))
+            )
+            .await
+            .status,
             502,
             "{field}"
         );
@@ -279,7 +307,7 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
         "&limit=1&limit=2",
     ] {
         assert_eq!(
-            route::handle(app.clone(), request("plain", query, Some(&sign(&claims))))
+            route::handle(app.clone(), request("plain", query, Some(&ptok)))
                 .await
                 .status,
             502,
@@ -293,7 +321,7 @@ async fn comments_oidc_existing_subjects_read_plain_lists_without_membership_or_
             .get::<_, i64>(0)))
             .await
             .unwrap(),
-        0
+        1
     );
     assert_eq!(
         pool.with(|c| Ok(c

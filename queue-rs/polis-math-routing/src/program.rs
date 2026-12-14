@@ -63,6 +63,7 @@ pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Load, String> {
         "POLIS_JOBS_WORKER_CLASS" => Some(config::WorkerClass::MathCompute.name().into()),
         "POLIS_JOBS_MATH_KINDS" => Some(KIND.name().into()),
         "POLIS_JOBS_STAGES" | "POLIS_JOBS_INPUT_BUNDLE" => None,
+        "POLIS_JOBS_MATH_KEEP_RESULTS" => Some("all".into()),
         _ => get(name),
     })
     .map_err(|e| e.to_string())?;

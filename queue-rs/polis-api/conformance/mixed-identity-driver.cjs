@@ -130,7 +130,13 @@ async function main() {
     if (!ok) report.failures.push(label);
     return ok;
   };
-  const httpCall = async (base, route, body, token, caller) => {
+  const httpCall = async (
+    base,
+    route,
+    body,
+    token,
+    { caller, keepBytes } = {}
+  ) => {
     const start = performance.now();
     try {
       const response = await fetch(base + "/api/v3/" + route, {
@@ -145,7 +151,8 @@ async function main() {
         redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
-      const raw = await response.text();
+      const bytes = keepBytes ? Buffer.from(await response.arrayBuffer()) : null;
+      const raw = bytes ? bytes.toString("utf8") : await response.text();
       let data;
       try {
         data = JSON.parse(raw);
@@ -155,6 +162,7 @@ async function main() {
       return {
         status: response.status,
         body: data,
+        ...(keepBytes ? { bytes } : {}),
         ms: performance.now() - start,
       };
     } catch (e) {
@@ -427,7 +435,7 @@ async function main() {
                   ...(kind === "xid" ? { xid } : {}),
                 },
                 kind === "oidc" ? providerToken : undefined,
-                caller
+                { caller }
               );
               token = result.body?.auth?.token;
             }
@@ -559,6 +567,26 @@ async function main() {
         check(rustOrphans.length === 0, `${kind}/${round} Rust orphan users`);
         let verification = 0,
           apiReadbacks = 0;
+        // Compare the actual response bytes, including row and key order.
+        const sameComments = async (token, label) => {
+          const list = `comments?conversation_id=${cid}`;
+          const readList = (base) =>
+            httpCall(base, list, null, token, { keepBytes: true });
+          const expected = await readList(node);
+          const actual = await readList(api);
+          return check(
+            expected.status === 200 &&
+              actual.status === 200 &&
+              Array.isArray(expected.body) &&
+              expected.body.length === guardComments + 1 &&
+              expected.body.some((c) => c?.tid === 0) &&
+              actual.bytes.equals(expected.bytes),
+            `${label} comment list bytes (Node ${expected.status}, Rust ${actual.status})`
+          );
+        };
+        if (kind === "anonymous") {
+          await sameComments(undefined, `${kind}/${round} without token`);
+        }
         for (const o of minted) {
           const request = { headers: { authorization: `Bearer ${o.token}` } };
           await new Promise((resolve, reject) =>
@@ -581,17 +609,27 @@ async function main() {
           );
           verification++;
           if (kind === "anonymous") {
-            const read = await httpCall(
-              api,
-              `votes/me?conversation_id=${cid}`,
-              null,
-              o.token
-            );
+            const label = `${kind}/${round} caller ${o.i}`;
+            // The participant switch covers comments only. Exercise both
+            // sides of the handoff nginx makes for personal vote history.
+            const history = `votes/me?conversation_id=${cid}`;
+            const handoff = await httpCall(api, history, null, o.token);
             check(
-              read.status === 200,
-              `${kind}/${round} API readback caller ${o.i}`
+              handoff.status === 502,
+              `${label} votes/me handoff (${handoff.status})`
             );
-            apiReadbacks++;
+            const read = await httpCall(node, history, null, o.token);
+            check(
+              read.status === 200 &&
+                Array.isArray(read.body) &&
+                read.body.length === 1 &&
+                read.body[0]?.conversation_id === cid &&
+                read.body[0].pid === o.pid &&
+                read.body[0].tid === 0 &&
+                read.body[0].vote === convention.semanticToWire("agree"),
+              `${label} votes/me Node readback (${read.status})`
+            );
+            if (await sameComments(o.token, label)) apiReadbacks++;
           }
         }
         if (kind === "oidc") {
