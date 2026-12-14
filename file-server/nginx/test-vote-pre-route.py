@@ -182,8 +182,8 @@ PHASE = os.environ["PRE_ROUTE_PHASE"]
 TOKEN = "Bearer test-participant-token"
 
 if PHASE == "matrix_and_edges":
-    listed = b'{"conversation_id":"2listed","tid":0,"vote":-1}'
-    unlisted = b'{"conversation_id":"2unlisted","tid":0,"vote":-1}'
+    listed = b'{"conversation_id":"2listed","tid":0,"vote":0}'
+    unlisted = b'{"conversation_id":"2unlisted","tid":0,"vote":0}'
     big = b'{"conversation_id":"2listed","lang":"' + (b'a' * (10000 - 39)) + b'"}'
     assert len(big) == 10000
     big_unlisted = b'{"conversation_id":"2unlisted","lang":"' + (b'a' * (10000 - 41)) + b'"}'
@@ -271,9 +271,9 @@ if PHASE == "matrix_and_edges":
 
     # Positive matches mirroring post_votes.rs
     expect_route("listed plain", listed, "writer")
-    expect_route("listed second code", b'{"conversation_id":"2second","tid":1,"vote":1}', "writer")
+    expect_route("listed second code", b'{"conversation_id":"2second","tid":1,"vote":0}', "writer")
     expect_route("listed ASCII spaces", b'{"conversation_id":" 2listed ","tid":0,"vote":0}', "writer")
-    expect_route("listed unicode escape", b'{"conversation_id":"\\u0032listed","tid":0,"vote":-1}', "writer")
+    expect_route("listed unicode escape", b'{"conversation_id":"\\u0032listed","tid":0,"vote":0}', "writer")
     expect_route("listed charset lowercase", listed, "writer", headers=[
         "Content-Type: application/json; charset=utf-8",
         f"Content-Length: {len(listed)}",
@@ -285,9 +285,9 @@ if PHASE == "matrix_and_edges":
         f"Authorization: {TOKEN}",
     ])
     expect_route("listed with valid xid and bearer (identity=1)",
-                 b'{"conversation_id":"2listed","tid":0,"vote":-1,"xid":"user42","x_name":"Sam"}', "writer")
+                 b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":"user42","x_name":"Sam"}', "writer")
     expect_route("listed with null xid and bearer",
-                 b'{"conversation_id":"2listed","tid":0,"vote":-1,"xid":null}', "writer")
+                 b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":null}', "writer")
     expect_route("listed empty query marker ?", listed, "writer", path="/api/v3/votes?")
     max_listed = b'{"conversation_id":"2listed","lang":"' + (b'a' * (9999 - 39)) + b'"}'
     assert len(max_listed) == 9999
@@ -295,31 +295,32 @@ if PHASE == "matrix_and_edges":
 
     # Negative / bypass cases: MUST reach Node with 0 writer calls (even with writer_case='close'!)
     writer_case = "close"
-    expect_route("case mismatch 2LISTED", b'{"conversation_id":"2LISTED","tid":0,"vote":-1}', "node")
-    expect_route("alias mismatch", b'{"conversation_id":"2alias","tid":0,"vote":-1}', "node")
-    expect_route("missing conversation_id", b'{"tid":0,"vote":-1}', "node")
-    expect_route("null conversation_id", b'{"conversation_id":null,"tid":0,"vote":-1}', "node")
-    expect_route("numeric conversation_id", b'{"conversation_id":123,"tid":0,"vote":-1}', "node")
-    expect_route("empty conversation_id", b'{"conversation_id":"","tid":0,"vote":-1}', "node")
-    expect_route("non-alnum conversation_id", b'{"conversation_id":"2bad-code","tid":0,"vote":-1}', "node")
+    expect_route("case mismatch 2LISTED", b'{"conversation_id":"2LISTED","tid":0,"vote":0}', "node")
+    expect_route("alias mismatch", b'{"conversation_id":"2alias","tid":0,"vote":0}', "node")
+    expect_route("missing conversation_id", b'{"tid":0,"vote":0}', "node")
+    expect_route("null conversation_id", b'{"conversation_id":null,"tid":0,"vote":0}', "node")
+    expect_route("numeric conversation_id", b'{"conversation_id":123,"tid":0,"vote":0}', "node")
+    expect_route("empty conversation_id", b'{"conversation_id":"","tid":0,"vote":0}', "node")
+    expect_route("non-alnum conversation_id", b'{"conversation_id":"2bad-code","tid":0,"vote":0}', "node")
     expect_route("over-100 conversation_id",
-                 b'{"conversation_id":"' + (b'a' * 101) + b'","tid":0,"vote":-1}', "node")
+                 b'{"conversation_id":"' + (b'a' * 101) + b'","tid":0,"vote":0}', "node")
     expect_route("duplicate key unlisted then listed",
-                 b'{"conversation_id":"2unlisted","conversation_id":"2listed","tid":0,"vote":-1}', "node")
+                 b'{"conversation_id":"2unlisted","conversation_id":"2listed","tid":0,"vote":0}', "node")
     expect_route("duplicate key listed then unlisted",
-                 b'{"conversation_id":"2listed","conversation_id":"2unlisted","tid":0,"vote":-1}', "node")
+                 b'{"conversation_id":"2listed","conversation_id":"2unlisted","tid":0,"vote":0}', "node")
     expect_route("duplicate key unicode escaped",
-                 b'{"conversation_id":"2listed","conversation\\u005fid":"2listed","tid":0,"vote":-1}', "node")
+                 b'{"conversation_id":"2listed","conversation\\u005fid":"2listed","tid":0,"vote":0}', "node")
     expect_route("malformed json", b'{"conversation_id":"2listed"', "node")
     expect_route("json array", b'["2listed"]', "node")
     expect_route("invalid utf8 raw bytes preserved", b'{"conversation_id":"2listed","lang":"\xff\xfe"}', "node")
-    expect_route("unknown body key", b'{"conversation_id":"2listed","tid":0,"vote":-1,"weight":0}', "node")
+    expect_route("unknown body key", b'{"conversation_id":"2listed","tid":0,"vote":0,"weight":0}', "node")
     expect_route("whitespace-only xid",
-                 b'{"conversation_id":"2listed","tid":0,"vote":-1,"xid":"   \\u00a0"}', "node")
-    expect_route("non-string xid", b'{"conversation_id":"2listed","tid":0,"vote":-1,"xid":99}', "node")
-    expect_route("form content-type", b'conversation_id=2listed&tid=0&vote=-1', "node", headers=[
+                 b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":"   \\u00a0"}', "node")
+    expect_route("non-string xid", b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":99}', "node")
+    form_body = b'conversation_id=2listed&tid=0&vote=0'
+    expect_route("form content-type", form_body, "node", headers=[
         "Content-Type: application/x-www-form-urlencoded",
-        "Content-Length: 37",
+        f"Content-Length: {len(form_body)}",
         f"Authorization: {TOKEN}",
     ])
     expect_route("missing content-type", listed, "node", headers=[
@@ -397,9 +398,9 @@ if PHASE == "matrix_and_edges":
 
 elif PHASE == "first_contact_on":
     writer_server = start_server(PORT_WRITER)
-    listed = b'{"conversation_id":"2listed","tid":0,"vote":-1}'
-    listed_xid = b'{"conversation_id":"2listed","tid":0,"vote":-1,"xid":"u1"}'
-    unlisted = b'{"conversation_id":"2unlisted","tid":0,"vote":-1}'
+    listed = b'{"conversation_id":"2listed","tid":0,"vote":0}'
+    listed_xid = b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":"u1"}'
+    unlisted = b'{"conversation_id":"2unlisted","tid":0,"vote":0}'
 
     writer_case = "200"
     node_calls.clear(); writer_calls.clear()
@@ -423,7 +424,7 @@ elif PHASE == "first_contact_on":
 elif PHASE == "identity_off":
     writer_server = start_server(PORT_WRITER)
     writer_case = "close"
-    listed_xid = b'{"conversation_id":"2listed","tid":0,"vote":-1,"xid":"u1"}'
+    listed_xid = b'{"conversation_id":"2listed","tid":0,"vote":0,"xid":"u1"}'
     node_calls.clear(); writer_calls.clear()
     st, target, data = post_vote(listed_xid, headers=[
         "Content-Type: application/json",
@@ -436,7 +437,7 @@ elif PHASE == "identity_off":
 elif PHASE == "empty_list":
     writer_server = start_server(PORT_WRITER)
     writer_case = "close"
-    listed = b'{"conversation_id":"2listed","tid":0,"vote":-1}'
+    listed = b'{"conversation_id":"2listed","tid":0,"vote":0}'
     node_calls.clear(); writer_calls.clear()
     st, target, data = post_vote(listed, headers=[
         "Content-Type: application/json",
@@ -450,8 +451,8 @@ elif PHASE == "bench":
     writer_server = start_server(PORT_WRITER)
     writer_case = "200"
     wait_proxy(PORT_DIRECT)
-    listed = b'{"conversation_id":"2listed","tid":0,"vote":-1,"agid":1,"pid":"mypid","lang":"en"}'
-    unlisted = b'{"conversation_id":"2unlisted","tid":0,"vote":-1,"agid":1,"pid":"mypid","lang":"en"}'
+    listed = b'{"conversation_id":"2listed","tid":0,"vote":0,"agid":1,"pid":"mypid","lang":"en"}'
+    unlisted = b'{"conversation_id":"2unlisted","tid":0,"vote":0,"agid":1,"pid":"mypid","lang":"en"}'
     hdr_listed = [
         "Content-Type: application/json",
         f"Content-Length: {len(listed)}",
