@@ -2056,16 +2056,17 @@ fn the_web_loader_parses_what_the_worker_sends() {
 
 #[test]
 fn a_lost_lease_write_sends_no_notification() {
-    // Found when the result is finished (the queue refuses it), and found
-    // before, by the heartbeat, so that no finish is tried.
+    // Found when the finish checks live ownership before writing, and found
+    // before, by the heartbeat, so that no result row is inserted on either
+    // path.
     for early in [false, true] {
         let mut db = Db::new();
-        // Track whether finish was called: sequences for legacy finish, and
-        // plpgsql function call counters for computed_head_publish (which
-        // checks the lease BEFORE inserting into math_job_results).
+        // The sequence records even a rolled-back insert. Track both the
+        // legacy lease check and the head publisher to distinguish a fence
+        // at finish from one the heartbeat noticed before finish.
         db.su
             .batch_execute(&format!(
-                "ALTER DATABASE {} SET track_functions = 'pl';
+                "ALTER DATABASE {} SET track_functions = 'all';
                  CREATE SEQUENCE public.finishes;
                  CREATE FUNCTION public.a_finish() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
                  BEGIN PERFORM nextval('public.finishes'); RETURN NULL; END $$;
@@ -2108,21 +2109,29 @@ fn a_lost_lease_write_sends_no_notification() {
                 outcome: Outcome::Fenced
             }
         );
-        let _ = w
-            .db()
+        let finish_function = match w.routing_schema_mode() {
+            store::RoutingSchemaMode::Legacy => "pq_job_status",
+            store::RoutingSchemaMode::ComputedHeads => "routing_publish",
+        };
+        w.db()
             .unwrap()
-            .execute("SELECT pg_catalog.pg_stat_force_next_flush()", &[]);
-        let _ = db
-            .su
-            .execute("SELECT pg_catalog.pg_stat_force_next_flush()", &[]);
-        let _ = db
-            .su
-            .execute("SELECT pg_catalog.pg_stat_clear_snapshot()", &[]);
-        let tried_publish: bool = db.scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.finishes WHERE is_called)              OR COALESCE(pg_catalog.pg_stat_get_function_calls(                 pg_catalog.to_regprocedure('public.routing_publish(text,integer,text,uuid,uuid,uuid,bigint,bigint,bigint,text,text,text,bytea,text,jsonb,text)')), 0) > 0",
-            &[],
+            .query_one("SELECT pg_catalog.pg_stat_force_next_flush()", &[])
+            .unwrap();
+        drop(w);
+        let calls: i64 = db.scalar(
+            "SELECT COALESCE((SELECT calls FROM pg_stat_user_functions \
+             WHERE schemaname = 'public' AND funcname = $1), 0)",
+            &[&finish_function],
         );
-        assert_eq!(tried_publish, !early);
+        assert_eq!(
+            calls,
+            if early { 0 } else { 1 },
+            "unexpected {finish_function} call count (early={early})"
+        );
+        assert!(
+            !db.scalar::<bool>("SELECT is_called FROM public.finishes", &[]),
+            "lost lease must fence before inserting into math_job_results (early={early})"
+        );
         assert!(!ran.load(Ordering::SeqCst), "early: {early}");
         assert_eq!(counts(&told), (0, 0, 0));
         assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);

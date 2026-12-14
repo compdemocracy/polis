@@ -645,3 +645,158 @@ fn an_unreachable_lane_recovers_and_a_busy_pool_is_not_a_failure() {
     drop(rt);
     drop(app);
 }
+
+/// In `observe` mode with both the participant verifier and `read_oidc`
+/// mounted (matching production), the comments read lane predicts the live
+/// main listener accurately:
+/// - a plain `GET /api/v3/comments` with a mapped OIDC account token records
+///   `would_hand_back` (`502`, `oidc_off`) before touching either comment pool,
+/// - `GET /api/v3/comments?moderation=true` with the same mapped OIDC account
+///   token records `would_serve` (`200`),
+/// - a plain `GET /api/v3/comments` with a valid participant token records
+///   `would_serve` (`200`).
+#[test]
+fn comments_observe_mode_matches_main_listener_account_and_participant_routing() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use openssl::rsa::Rsa;
+
+    const UID: i32 = 41;
+    let fixture = Fixture::new("observe_accounts");
+    {
+        let mut c = fixture.config.connect(postgres::NoTls).unwrap();
+        c.batch_execute(&format!(
+            "ALTER TABLE conversations ADD COLUMN owner integer, ADD COLUMN treevite_enabled boolean;
+             UPDATE conversations SET owner = {UID}, treevite_enabled = false WHERE zid = {ZID};
+             CREATE TABLE users(uid integer, site_id text);
+             INSERT INTO users(uid, site_id) VALUES({UID}, 'site_obs');
+             CREATE TABLE oidc_user_mappings(uid integer, oidc_sub text);
+             INSERT INTO oidc_user_mappings(uid, oidc_sub) VALUES({UID}, 'oidc-sub-41');
+             CREATE TABLE participants(zid integer, pid integer, uid integer);
+             INSERT INTO participants(zid, pid, uid) VALUES({ZID}, {ONE}, {UID});"
+        ))
+        .unwrap();
+    }
+    let before = fixture.digest();
+    let part_keys = signing();
+    let oidc_rsa = Rsa::generate(2048).unwrap();
+    let oidc_priv = EncodingKey::from_rsa_pem(&oidc_rsa.private_key_to_pem().unwrap()).unwrap();
+    let jwks = json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "obs-k1",
+            "use": "sig",
+            "alg": "RS256",
+            "n": URL_SAFE_NO_PAD.encode(oidc_rsa.n().to_vec()),
+            "e": URL_SAFE_NO_PAD.encode(oidc_rsa.e().to_vec())
+        }]
+    });
+    let oidc_verifier = crate::owner::Verifier::new(
+        serde_json::from_value(jwks).unwrap(),
+        "obs-issuer",
+        "obs-audience",
+    )
+    .unwrap();
+
+    let mut app = lanes_app(
+        fixture.connector(),
+        &[Route::Comments],
+        1000,
+        Some(&part_keys.public),
+    );
+    app.read_oidc = Some(Arc::new(crate::hybrid_read::Oidc::for_tests(
+        oidc_verifier,
+        "https://pol.is/",
+    )));
+    let app = Arc::new(app);
+
+    let now = (crate::clock::now_ms() / 1000.0) as u64;
+    let mut hdr = Header::new(Algorithm::RS256);
+    hdr.kid = Some("obs-k1".into());
+    let oidc_token = format!(
+        "Bearer {}",
+        encode(
+            &hdr,
+            &json!({
+                "sub": "oidc-sub-41",
+                "email": "obs41@example.invalid",
+                "iss": "obs-issuer",
+                "aud": "obs-audience",
+                "iat": now - 10,
+                "exp": now + 3600
+            }),
+            &oidc_priv
+        )
+        .unwrap()
+    );
+    let part_token = bearer(
+        &part_keys,
+        &json!({
+            "uid": UID,
+            "pid": ONE,
+            "conversation_id": CODE,
+            "sub": format!("anon:{UID}"),
+            "iss": "fixture",
+            "aud": "fixture",
+            "iat": now - 10,
+            "exp": now + 3600,
+            "anonymous_participant": true
+        }),
+    );
+
+    let rt = runtime();
+    rt.block_on(async {
+        let votes = shadow::Lane::new(1000);
+        let c_pool = app.comments_db.as_ref().unwrap();
+        let cc_pool = app.comments_count_db.as_ref().unwrap();
+
+        // 1. Plain list with mapped OIDC account token -> would_hand_back (502, oidc_off), 0 DB work!
+        let before_pools = (acquired(c_pool), acquired(cc_pool));
+        let id_plain_oidc = request_id();
+        let req_plain_oidc = copy(
+            Route::Comments,
+            Some(&format!("conversation_id={CODE}")),
+            &[("authorization", oidc_token.as_str())],
+            &id_plain_oidc,
+        );
+        assert_eq!(accept_copy(&app, &votes, req_plain_oidc).await, 204);
+        let line = observation(&id_plain_oidc).await;
+        assert_eq!(line["outcome"], "would_hand_back", "{line}");
+        assert_eq!(line["status"], 502, "{line}");
+        assert_eq!(line["reason"], "oidc_off", "{line}");
+        assert_eq!(
+            (acquired(c_pool), acquired(cc_pool)),
+            before_pools,
+            "plain OIDC handback in observe mode must precede database work"
+        );
+
+        // 2. Moderation list with the SAME mapped OIDC account token -> would_serve (200).
+        let id_mod_oidc = request_id();
+        let req_mod_oidc = copy(
+            Route::Comments,
+            Some(&format!("conversation_id={CODE}&moderation=true")),
+            &[("authorization", oidc_token.as_str())],
+            &id_mod_oidc,
+        );
+        assert_eq!(accept_copy(&app, &votes, req_mod_oidc).await, 204);
+        let line = observation(&id_mod_oidc).await;
+        assert_eq!(line["outcome"], "would_serve", "{line}");
+        assert_eq!(line["status"], 200, "{line}");
+
+        // 3. Plain list with a valid participant token -> would_serve (200).
+        let id_plain_part = request_id();
+        let req_plain_part = copy(
+            Route::Comments,
+            Some(&format!("conversation_id={CODE}")),
+            &[("authorization", part_token.as_str())],
+            &id_plain_part,
+        );
+        assert_eq!(accept_copy(&app, &votes, req_plain_part).await, 204);
+        let line = observation(&id_plain_part).await;
+        assert_eq!(line["outcome"], "would_serve", "{line}");
+        assert_eq!(line["status"], 200, "{line}");
+    });
+    assert_eq!(fixture.digest(), before, "an observation changed a row");
+    drop(rt);
+    drop(app);
+}

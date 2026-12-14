@@ -49,6 +49,8 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   cargo test --locked --features jobs-integration,graph-test-models \
     --test math_capture --test math_chains --test math_worker --test math_steps \
     --test math_observation --test math_participation_load -- --test-threads 4
+  cargo test --locked --features jobs-integration --test math_finish_prune_deadlock -- --test-threads=1
+  cargo test --locked --features jobs-integration --test math_retention_runtime -- --test-threads=2
   # The comment scores' due query and admission (their own crate), on the same
   # database: their tests are built and run only with this feature.
   cargo clippy --locked -p polis-math-routing --all-targets --features jobs-integration -- -D warnings
