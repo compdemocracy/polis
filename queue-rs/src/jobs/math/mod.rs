@@ -51,6 +51,7 @@ pub mod due;
 pub mod observe;
 pub mod pace;
 pub mod phase;
+pub mod retention;
 pub mod steps;
 pub mod store;
 
@@ -60,7 +61,7 @@ use super::{
     readiness::{self, Counters, Transition},
     reaper::Reaper,
     rpc::Rpc,
-    scope, shutdown, task,
+    scope, shutdown,
     transport::Connector,
 };
 use crate::Completion;
@@ -699,10 +700,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
         );
         let max = self.cfg.math_step_max(ctx.kind);
+        // The result this job continued from, as its step bound it: the
+        // history the finish carries on for the comparison.
+        let mut previous = None;
         let ran = match self.steps.get(ctx.kind) {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
-                Ok(read) => {
+                Ok((read, bound)) => {
+                    previous = bound;
                     let _phase = phase::enter(phase::Phase::Step);
                     let started = Instant::now();
                     let ran = run_step(step, &ctx, read, max);
@@ -740,8 +745,18 @@ impl Worker {
             self.transition(lease, "running", "fenced", Some("lease_lost".into()));
             return Ok(Outcome::Fenced);
         }
+        // A mark newly carried by this result's history for the comparison.
+        let became;
         let outcome = match ran {
             Ok(out) => {
+                // The comparison's history, in memory, from the predecessor
+                // the step bound: no statement, and never a failure.
+                let carried = store::carried_facts(&ctx, previous.as_ref(), out.facts);
+                became = carried.new_mark;
+                let out = Output {
+                    facts: carried.facts,
+                    ..out
+                };
                 let finished = store::finish(self.db()?, lease, &ctx, &out);
                 heartbeat.stop();
                 match finished {
@@ -787,6 +802,20 @@ impl Worker {
         };
         drop(write_phase);
         let _phase = phase::enter(phase::Phase::Idle);
+        if outcome == Outcome::Succeeded
+            && let Some(why) = became
+        {
+            // Said once the result is known to be stored, and only where this
+            // finish newly introduced the mark (for example a successful PCA or
+            // k-means continuation whose bound predecessor lacked `chain_past`),
+            // never again for a mark carried on from the predecessor.
+            line(&format!(
+                "job {} {} result stored with its history for the comparison incomplete: {}",
+                lease.job_id,
+                ctx.kind.name(),
+                why.name()
+            ));
+        }
         if outcome == Outcome::Succeeded {
             if due::KINDS.contains(&ctx.kind) {
                 line(&format!(
@@ -835,11 +864,18 @@ impl Worker {
 
     /// A step's reads on the worker's connection; a connection that cannot
     /// be had, or a read that panics, is a failed attempt to retry.
+    ///
+    /// What the step read, and for a PCA or k-means job that continues its
+    /// chain the facts of the result it continued from, exactly as the step
+    /// read and checked it (`store::keeping_the_bound`): kept only when the
+    /// step bound its inputs, and only when that result is of the job's own
+    /// chain, at an earlier tick, and the one its admission names. Nothing is
+    /// read for it.
     fn read_for(
         &mut self,
         step: &Arc<dyn Step>,
         ctx: &JobContext,
-    ) -> std::result::Result<Read, StepFailure> {
+    ) -> std::result::Result<(Read, Option<Value>), StepFailure> {
         let db = self.db().map_err(|e| {
             line(&format!(
                 "job {} reads: no connection: {}",
@@ -848,8 +884,19 @@ impl Worker {
             ));
             StepFailure::retry("math_reads_failed")
         })?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
-            .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        let wanted = ctx.previous_job_id.filter(|_| store::carries(ctx.kind));
+        let (read, kept) = store::keeping_the_bound(wanted, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
+                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        });
+        let previous = kept
+            .filter(|k| {
+                Some(k.job_id) == ctx.previous_job_id
+                    && k.root_job_id == ctx.root_job_id
+                    && k.order_key < ctx.order_key
+            })
+            .map(|k| k.facts);
+        Ok((read?, previous))
     }
 
     /// One admission pass (`admission::pass`: the due query, then each due
@@ -941,17 +988,12 @@ impl Worker {
     ) -> Result<Outcome> {
         let _phase = phase::enter(phase::Phase::Write);
         let code = failure.checked_code();
-        let mut args = lease.identity();
-        args.extend([
-            json!(if failure.permanent {
-                "permanent"
-            } else {
-                "retry"
-            }),
-            json!(code),
-            json!(true),
-        ]);
-        let reply = task::terminal(&mut self.rpc, "pq_end_attempt", &args)?;
+        let action = if failure.permanent {
+            "permanent"
+        } else {
+            "retry"
+        };
+        let reply = self.end_attempt_locked(lease, action, &code)?;
         let state = reply["state"]
             .as_str()
             .or(reply["outcome"].as_str())
@@ -980,6 +1022,67 @@ impl Worker {
             ));
         }
         Ok(Outcome::Failed { code, state })
+    }
+
+    /// Ends one attempt under the per-job advisory lock with a single bounded
+    /// retry ceiling (`END_ATTEMPT_TRIES`, matching `task::terminal`) for
+    /// transient connection, timeout, or deadlock errors.
+    fn end_attempt_locked(&mut self, lease: &Lease, action: &str, code: &str) -> Result<Value> {
+        const END_ATTEMPT_TRIES: u32 = 8;
+        let mut uncertain = false;
+        let mut last_err = None;
+        for attempt in 0..END_ATTEMPT_TRIES {
+            let ended = self
+                .db()
+                .and_then(|db| store::prune::end_attempt_once(db, lease, action, code, true));
+            match ended {
+                Ok(reply) => {
+                    if uncertain && reply["outcome"] == "fenced" {
+                        let view = self
+                            .rpc
+                            .committed(
+                                "pd_job_view",
+                                &[json!(lease.env), json!(lease.job_id.to_string())],
+                            )
+                            .unwrap_or(Value::Null);
+                        return Ok(json!({
+                            "outcome": "resolved_after_uncertain_commit",
+                            "state": view["state"],
+                            "last_error_code": view["last_error_code"],
+                            "attempt_count": view["attempt_count"],
+                            "max_attempts": view["max_attempts"],
+                        }));
+                    }
+                    return Ok(reply);
+                }
+                Err(err) => {
+                    let is_pg_db = err
+                        .downcast_ref::<postgres::Error>()
+                        .and_then(postgres::Error::as_db_error);
+                    let transient = match is_pg_db {
+                        None => {
+                            uncertain = true;
+                            true
+                        }
+                        Some(db) => {
+                            let s = db.code().code();
+                            s.starts_with("08")
+                                || s.starts_with("40")
+                                || s.starts_with("53")
+                                || s.starts_with("57P0")
+                                || s == "55P03"
+                                || s == "57014"
+                        }
+                    };
+                    if !transient {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250 << attempt.min(4)));
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("uncertain commit for pq_end_attempt")))
     }
 
     fn fail_routing(
@@ -1054,6 +1157,10 @@ impl Worker {
         // Give the released cancel RPC, which takes run before job, the
         // chance to finish even when its deadlock detector has not fired.
         tx.batch_execute("SET LOCAL lock_timeout='400ms'")?;
+        // Routing jobs share the computed-job tables and worker loop with math
+        // jobs, so failing a routing attempt takes the same per-job advisory
+        // lock first to stay serialized against cooperating pruners.
+        store::prune::lock_job(&mut tx, &lease.env, lease.job_id)?;
         // Retention locks the job, its chain, then the queue run. Take the
         // job before either of the other rows: end_attempt takes the run
         // before it revisits the job. A pruned job still gets a queue fence.
@@ -1243,39 +1350,19 @@ impl Worker {
     /// management version), retrying a version that moved. True when this
     /// call cancelled it.
     fn cancel(&mut self, env: &str, job: Uuid) -> Result<bool> {
-        for _ in 0..4 {
-            let view = self
-                .rpc
-                .committed("pd_job_view", &[json!(env), json!(job.to_string())])?;
-            if scope::TERMINAL.contains(&view["state"].as_str().unwrap_or_default()) {
-                return Ok(false);
-            }
-            let reply = self.rpc.committed(
-                "pq_cancel",
-                &[
-                    json!(env),
-                    json!(job.to_string()),
-                    view["mgmt_version"].clone(),
-                ],
-            )?;
-            match reply["outcome"].as_str() {
-                Some("cancelled") => {
-                    let owner = self.owner.to_string();
-                    scope::after_terminal(
-                        &mut self.rpc,
-                        &self.counters,
-                        &owner,
-                        env,
-                        &job.to_string(),
-                        "cancelled",
-                    );
-                    return Ok(true);
-                }
-                Some("terminal") => return Ok(false),
-                _ => continue,
-            }
+        if !store::prune::cancel_job(self.db()?, env, job)? {
+            return Ok(false);
         }
-        Err(anyhow!("math_cancel_contended {job}"))
+        let owner = self.owner.to_string();
+        scope::after_terminal(
+            &mut self.rpc,
+            &self.counters,
+            &owner,
+            env,
+            &job.to_string(),
+            "cancelled",
+        );
+        Ok(true)
     }
 
     /// One reaper pass over class `math_compute`, then the dead-chain sweep

@@ -1938,19 +1938,25 @@ fn the_web_loader_parses_what_the_worker_sends() {
 
 #[test]
 fn a_lost_lease_write_sends_no_notification() {
-    // Found when the result is finished (the queue refuses it), and found
-    // before, by the heartbeat, so that no finish is tried.
+    // Found when the finish checks live ownership before writing, and found
+    // before, by the heartbeat, so that no result row is inserted on either
+    // path.
     for early in [false, true] {
         let mut db = Db::new();
-        // Sequences do not roll back: whether a finish was tried.
+        // Sequences do not roll back: whether a result INSERT was attempted.
+        // `track_functions = 'all'` records deterministically whether
+        // `store::finish`'s pre-write `pq_job_status` check ran (early=false)
+        // or the heartbeat fenced before `store::finish` was entered (early=true).
         db.su
-            .batch_execute(
-                "CREATE SEQUENCE public.finishes;
+            .batch_execute(&format!(
+                "ALTER DATABASE {} SET track_functions = 'all';
+                 CREATE SEQUENCE public.finishes;
                  CREATE FUNCTION public.a_finish() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
                  BEGIN PERFORM nextval('public.finishes'); RETURN NULL; END $$;
                  CREATE TRIGGER a_finish AFTER INSERT ON public.math_job_results
                    FOR EACH ROW EXECUTE FUNCTION public.a_finish();",
-            )
+                db.name
+            ))
             .unwrap();
         let mut listener = Listener::new(&db);
         db.python(1, &document(1));
@@ -1986,9 +1992,21 @@ fn a_lost_lease_write_sends_no_notification() {
                 outcome: Outcome::Fenced
             }
         );
+        // Closing the worker connection flushes its per-backend function stats
+        // before we read `pg_stat_user_functions`.
+        drop(w);
+        let status_calls: i64 = db.scalar(
+            "SELECT COALESCE((SELECT calls FROM pg_stat_user_functions WHERE funcname = 'pq_job_status'), 0)",
+            &[],
+        );
         assert_eq!(
-            db.scalar::<bool>("SELECT is_called FROM public.finishes", &[]),
-            !early
+            status_calls,
+            if early { 0 } else { 1 },
+            "expected deterministic branch observation via pq_job_status (early={early})"
+        );
+        assert!(
+            !db.scalar::<bool>("SELECT is_called FROM public.finishes", &[]),
+            "lost lease must fence before inserting into math_job_results (early={early})"
         );
         assert!(!ran.load(Ordering::SeqCst), "early: {early}");
         assert_eq!(counts(&told), (0, 0, 0));
