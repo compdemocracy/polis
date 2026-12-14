@@ -70,11 +70,11 @@ class H(BaseHTTPRequestHandler):
             answer = b"yes-v1 " + hashlib.sha256(body).hexdigest().encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(answer)))
+            self.send_header("X-Polis-Vote-Writer-Gen", "0" * 64)
             self.end_headers()
             self.wfile.write(answer)
             return
-        if self.path == "/_polis/v1/votes/write":
-            self.path = "/api/v3/votes"
+        if self.path == "/api/v3/votes" and self.headers.get("Content-Type") == "application/vnd.polis.vote-envelope+http":
             body = body.split(b"\r\n\r\n", 1)[1]
         if b'"handback":true' in body:
             hdr = "X-Polis-Vote-Dispatch" if self.path == "/api/v3/votes" else "X-Polis-Comment-Dispatch"

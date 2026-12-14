@@ -49,14 +49,18 @@ location @polis_api_vote_classify {
     js_content vote_classify.choose;
 }
 
-# Only a complete positive classification reaches this location. A pre-dispatch
-# refusal (marked X-Polis-Vote-Dispatch: not-started, or zero bytes sent to the
-# writer) hands the untouched original request to Node. Any failure after bytes
-# reached the writer is final and never replayed. Keep the writer's 9 s window.
+# Only a complete positive classification reaches this location, carrying the
+# envelope on POST /api/v3/votes with its own Content-Type and the classifier's
+# X-Polis-Vote-Writer-Gen token. An older binary does not model this
+# Content-Type and a mismatched or votes-disabled new binary rejects the
+# generation/unpack before dispatch; both return 502 marked
+# X-Polis-Vote-Dispatch: not-started. Keep the writer's 9 s window.
 location @polis_api_vote_write {
     recursive_error_pages on;
-    proxy_pass http://$polis_api_vote_target/_polis/v1/votes/write;
+    proxy_pass http://$polis_api_vote_target/api/v3/votes;
     proxy_pass_request_headers off;
+    proxy_set_header Content-Type application/vnd.polis.vote-envelope+http;
+    proxy_set_header X-Polis-Vote-Writer-Gen $polis_vote_gen;
     proxy_set_body $polis_vote_envelope;
     proxy_intercept_errors on;
     error_page 502 504 = @polis_api_vote_handback;
@@ -70,11 +74,13 @@ location @polis_api_vote_write {
     proxy_request_buffering on;
 }
 
-# Node takes a vote back only when polis-api explicitly marked the refusal
-# X-Polis-Vote-Dispatch: not-started (before write dispatch began) or no byte
-# of the request reached polis-api (connection refused, connect timeout, DNS
-# failure). Any other failure after bytes were sent can follow a committed
-# vote, so nginx returns 502 or 504 directly without calling Node.
+# Node takes a vote back only when polis-api proved it cannot commit this vote
+# (X-Polis-Vote-Dispatch: not-started — either write dispatch never began, or a
+# first-contact task was abandoned before the exclusive commit claim or
+# PostgreSQL confirmed rollback/abort) or no byte of the request reached
+# polis-api (connection refused, connect timeout, DNS failure). Any unmarked
+# failure after bytes were sent can follow a committed vote, so nginx returns
+# 502 or 504 directly without calling Node.
 location @polis_api_vote_handback {
     recursive_error_pages on;
     error_page 418 = @polis_node_api;

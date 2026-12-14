@@ -749,12 +749,14 @@ async fn dispatch_at_clock(
             };
             return reader.answer(req).await;
         }
-        post_votes::classify::WRITE if app.post_votes.is_some() => {
-            let Some(vote) =
-                post_votes::classify::Reader::new(&app).and_then(|reader| reader.unpack(&req))
+        post_votes::PATH if post_votes::classify::is_envelope(&req) => {
+            let Some(vote) = post_votes::classify::Reader::new(&app)
+                .filter(|reader| reader.matches_generation(&req))
+                .and_then(|reader| reader.unpack(&req))
             else {
                 // Nothing was dispatched: mark so nginx can hand the original
-                // request to Node (for example, a list change between calls).
+                // request to Node (for example, votes disabled, a different
+                // build or process generation, or a list change between calls).
                 let mut out = route::bad_gateway();
                 post_votes::mark_handback(&mut out);
                 return out;

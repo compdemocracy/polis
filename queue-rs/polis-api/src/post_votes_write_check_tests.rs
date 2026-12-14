@@ -541,15 +541,35 @@ fn classify_needs_no_database_supports_first_contact_and_marks_write_skew() {
         bytes.extend_from_slice(body.as_bytes());
         bytes
     };
-    let call = |target: &str, bytes: Vec<u8>| {
+    let call_check = |bytes: Vec<u8>| {
         let len = bytes.len().to_string();
         Request {
             method: "POST".into(),
-            target: target.into(),
+            target: crate::post_votes::classify::CHECK.into(),
             headers: crate::http::Headers::from_raw([
                 ("host", "localhost"),
                 ("content-length", len.as_str()),
             ]),
+            body: bytes,
+        }
+    };
+    let call_write = |bytes: Vec<u8>, writer_gen: Option<&str>| {
+        let len = bytes.len().to_string();
+        let mut hdrs = vec![
+            ("host", "localhost"),
+            ("content-length", len.as_str()),
+            (
+                "content-type",
+                crate::post_votes::classify::ENVELOPE_CONTENT_TYPE,
+            ),
+        ];
+        if let Some(g) = writer_gen {
+            hdrs.push(("x-polis-vote-writer-gen", g));
+        }
+        Request {
+            method: "POST".into(),
+            target: crate::post_votes::PATH.into(),
+            headers: crate::http::Headers::from_raw(hdrs),
             body: bytes,
         }
     };
@@ -559,53 +579,75 @@ fn classify_needs_no_database_supports_first_contact_and_marks_write_skew() {
             _ => panic!("expected fixed body"),
         }
     }
+    fn has_not_started(out: &Outgoing) -> bool {
+        out.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("X-Polis-Vote-Dispatch") && v == "not-started")
+    }
 
     let rt = runtime();
-    // 1. Listed member succeeds with an unreachable database (zero SQL).
+    // 1. Listed member succeeds with an unreachable database (zero SQL) and names generation.
     let listed_env = envelope("2listed", Some(&mint(2, 1, "2listed")));
     let expected_yes = format!("yes-v1 {:x}", Sha256::digest(&listed_env));
     let out = rt.block_on(crate::dispatch(
         app.clone(),
         None,
-        call(crate::post_votes::classify::CHECK, listed_env),
+        call_check(listed_env.clone()),
     ));
     assert_eq!(out.status, 200);
     assert_eq!(fixed(&out), expected_yes.as_bytes());
+    let writer_gen = out
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(crate::post_votes::classify::GEN_HEADER))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| panic!("classify yes must return writer generation header"));
+    assert_eq!(writer_gen.len(), 64);
+    assert!(writer_gen.bytes().all(|b| b.is_ascii_hexdigit()));
 
     // 2. FIRST_CONTACT=1 tokenless listed vote returns 200 yes-v1 (zero SQL).
     let fc_env = envelope("2listed", None);
     let expected_fc = format!("yes-v1 {:x}", Sha256::digest(&fc_env));
-    let out = rt.block_on(crate::dispatch(
-        app.clone(),
-        None,
-        call(crate::post_votes::classify::CHECK, fc_env),
-    ));
+    let out = rt.block_on(crate::dispatch(app.clone(), None, call_check(fc_env)));
     assert_eq!(out.status, 200);
     assert_eq!(fixed(&out), expected_fc.as_bytes());
 
     // 3. Unlisted vote declines with 204 (zero SQL).
     let unlisted_env = envelope("2other", Some(&mint(2, 1, "2other")));
+    let out = rt.block_on(crate::dispatch(app.clone(), None, call_check(unlisted_env)));
+    assert_eq!(out.status, 204);
+
+    // 4. Write envelope config digest mismatch (list skew) returns marked not-started 502.
+    let mut skew_env = listed_env.clone();
+    skew_env[32..96].copy_from_slice(&[b'f'; 64]);
     let out = rt.block_on(crate::dispatch(
         app.clone(),
         None,
-        call(crate::post_votes::classify::CHECK, unlisted_env),
+        call_write(skew_env, Some(&writer_gen)),
     ));
-    assert_eq!(out.status, 204);
+    assert_eq!(out.status, 502);
+    assert!(has_not_started(&out));
 
-    // 4. WRITE unpack mismatch (deploy list skew) returns marked not-started 502.
-    let mut skew_env = envelope("2listed", Some(&mint(2, 1, "2listed")));
-    skew_env[32..96].copy_from_slice(&[b'f'; 64]);
+    // 5. Write envelope generation mismatch (different build/process) returns marked not-started 502.
+    let wrong_gen = "a".repeat(64);
+    assert_ne!(wrong_gen, writer_gen);
     let out = rt.block_on(crate::dispatch(
         app,
         None,
-        call(crate::post_votes::classify::WRITE, skew_env),
+        call_write(listed_env.clone(), Some(&wrong_gen)),
     ));
     assert_eq!(out.status, 502);
-    assert!(
-        out.headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("X-Polis-Vote-Dispatch") && v == "not-started"
-        })
-    );
+    assert!(has_not_started(&out));
+
+    // 6. Write envelope hitting a current binary with votes disabled returns marked not-started 502.
+    let off_app = app_with(None);
+    let out = rt.block_on(crate::dispatch(
+        off_app,
+        None,
+        call_write(listed_env, Some(&writer_gen)),
+    ));
+    assert_eq!(out.status, 502);
+    assert!(has_not_started(&out));
 }
 
 #[test]

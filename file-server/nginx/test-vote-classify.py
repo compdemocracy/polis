@@ -23,11 +23,13 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 PATH = '/api/v3/votes'
 CHECK = '/_polis/v1/votes/classify'
-WRITE = '/_polis/v1/votes/write'
+ENVELOPE_TYPE = 'application/vnd.polis.vote-envelope+http'
+GEN_HEADER = 'X-Polis-Vote-Writer-Gen'
 HOST = os.environ.get('VOTE_TEST_HOST', '127.0.0.1')
 PORT_BASE = int(os.environ.get('VOTE_TEST_PORT_BASE', '42500'))
 PROXY, NODE, SERVICE, RUST, OLD, EXPRESS, ORIGIN, PG_PROXY, HTTPS_PORT = range(PORT_BASE, PORT_BASE + 9)
-PORT_ID_OFF, PORT_FC_ON, PORT_LONG_CODE, PORT_LIST_B, PORT_SIGTERM = range(PORT_BASE + 10, PORT_BASE + 15)
+PORT_ID_OFF, PORT_FC_ON, PORT_LONG_CODE, PORT_LIST_B, PORT_SIGTERM, PORT_OFF_NEW, PORT_OFF_OLD, PORT_CLOSE_AFTER_YES = range(PORT_BASE + 9, PORT_BASE + 17)
+PORT_GEN_B = PORT_BASE + 18
 PG_PORT = int(os.environ.get('VOTE_TEST_PG_PORT', str(PORT_BASE + 17)))
 DB = f'postgres://postgres@127.0.0.1:{PG_PORT}/postgres'
 CODES = '2testA,2testB'
@@ -41,6 +43,7 @@ node_delay = 0.0
 hang_active = 0
 hang_peak = 0
 hang_lock = threading.Lock()
+write_replies = []
 selected = []
 seen = []
 fault = ''
@@ -116,8 +119,9 @@ class Relay(http.server.BaseHTTPRequestHandler):
             else:
                 status, data = 200, b'node'
         else:
-            assert self.path in (CHECK, WRITE)
             checking = self.path == CHECK
+            is_write = self.path == PATH and self.headers.get('Content-Type') == ENVELOPE_TYPE
+            assert checking or is_write, (self.path, self.headers.get('Content-Type'))
             seen.append(('C' if checking else 'W', data))
             if checking and mode == 'hang-flood':
                 with hang_lock:
@@ -132,10 +136,10 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 return
             if checking and mode == 'express-fallback':
                 status, data = 503, b''
-            elif checking and mode == 'old':
+            elif checking and mode in ('old', 'express-old-classify'):
                 status, fwd_headers, data = call_full(OLD, data, path=CHECK)
             elif checking and mode in ('slow', 'close', 'trickle', 'garbage', 'partial', 'redirect',
-                                        'overload', 'wrong', 'long', 'skew', 'accel'):
+                                        'overload', 'wrong', 'long', 'skew', 'accel', 'bad-gen'):
                 if mode == 'slow':
                     time.sleep(.3)
                     return
@@ -161,11 +165,20 @@ class Relay(http.server.BaseHTTPRequestHandler):
                         return
                     status = {'redirect': 302, 'overload': 503}.get(mode, 200)
                     data = {'wrong': b'yes-v1 ' + b'a'*64, 'long': yes+b'x'}.get(mode, yes)
+                    if mode != 'bad-gen':
+                        fwd_headers = [(GEN_HEADER, '0' * 64)]
             elif checking or mode.startswith('express') or mode == 'real-write':
                 if not checking and write_hook is not None:
                     write_hook()
                 dest = write_backend if (not checking and write_backend is not None) else backend
-                status, fwd_headers, data = call_full(dest, data, path=self.path)
+                req_hdrs = [(k, v) for k, v in self.headers.items()
+                            if k.lower() in ('content-type', GEN_HEADER.lower())]
+                status, fwd_headers, data = call_full(dest, data, headers=req_hdrs, path=self.path)
+                if checking and mode == 'express-damaged-401' and status == 401:
+                    data = b'{}'
+                if not checking:
+                    disp = next((v for k, v in fwd_headers if k.lower() == 'x-polis-vote-dispatch'), None)
+                    write_replies.append((status, disp))
             elif mode == 'close-write':
                 return
             elif mode == 'stall':
@@ -177,12 +190,12 @@ class Relay(http.server.BaseHTTPRequestHandler):
         for key, value in fwd_headers:
             if key.lower() not in ('content-length', 'connection', 'transfer-encoding', 'date', 'server'):
                 self.send_header(key, value)
-        if mode == 'marked' and self.path == WRITE:
+        if mode == 'marked' and self.path == PATH and self.headers.get('Content-Type') == ENVELOPE_TYPE:
             self.send_header('X-Polis-Vote-Dispatch', 'not-started')
         if mode == 'accel' and self.path == CHECK:
-            self.send_header('X-Accel-Redirect', WRITE)
+            self.send_header('X-Accel-Redirect', PATH)
         if mode == 'redirect':
-            self.send_header('Location', WRITE)
+            self.send_header('Location', PATH)
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -254,7 +267,8 @@ def setup():
     for port, options in [(PORT_ID_OFF, dict(POLIS_API_POST_VOTES_IDENTITY_NO_WRITE='0')),
                           (PORT_FC_ON, dict(POLIS_API_POST_VOTES_FIRST_CONTACT='1', JWT_PRIVATE_KEY=private)),
                           (PORT_LONG_CODE, dict(POLIS_API_POST_VOTES_CONVERSATIONS='A'*100)),
-                          (PORT_LIST_B, dict(POLIS_API_POST_VOTES_CONVERSATIONS='2testB'))]:
+                          (PORT_LIST_B, dict(POLIS_API_POST_VOTES_CONVERSATIONS='2testB')),
+                          (PORT_GEN_B, dict())]:
         special = dict(env, POLIS_API_LISTEN=f'{HOST}:{port}', **options)
         wait(port, process([os.environ['VOTE_TEST_API']], special))
     proxy = socketserver.ThreadingTCPServer(('127.0.0.1', PG_PROXY), CommitConnection, bind_and_activate=False)
@@ -533,16 +547,21 @@ def startup(member, listed):
 
 
 def off(env):
-    for port, name in [(42513, 'VOTE_TEST_API'), (42514, 'VOTE_TEST_OLD')]:
+    for port, name in [(PORT_OFF_NEW, 'VOTE_TEST_API'), (PORT_OFF_OLD, 'VOTE_TEST_OLD')]:
         options = dict(env, POLIS_API_LISTEN=f'{HOST}:{port}', POLIS_API_POST_VOTES='0',
                        POLIS_API_POST_VOTES_IDENTITY_NO_WRITE='0', POLIS_API_POST_VOTES_WAIT='0',
                        POLIS_API_POST_VOTES_CONVERSATIONS='')
         wait(port, process([os.environ[name]], options))
     def responses(port):
         result = []
-        for method, path in [('GET', '/health'), ('POST', PATH), ('POST', CHECK), ('POST', WRITE)]:
+        for method, path, hdrs in [
+            ('GET', '/health', {}),
+            ('POST', PATH, {}),
+            ('POST', PATH, {'Content-Type': ENVELOPE_TYPE}),
+            ('POST', CHECK, {}),
+        ]:
             conn = http.client.HTTPConnection(HOST, port, timeout=5)
-            conn.request(method, path, b'{}' if method == 'POST' else None)
+            conn.request(method, path, b'{}' if method == 'POST' else None, hdrs)
             reply = conn.getresponse()
             result.append((reply.status, reply.getheaders(), reply.read()))
             conn.close()
@@ -550,10 +569,11 @@ def off(env):
     # Compare within a single HTTP Date tick, including the Date itself.
     for _ in range(3):
         second = int(time.time())
-        new, old = responses(42513), responses(42514)
+        new, old = responses(PORT_OFF_NEW), responses(PORT_OFF_OLD)
         if int(time.time()) == second:
             break
     assert new == old and new[0][0] == 200
+    assert any(k.lower() == 'x-polis-vote-dispatch' and v == 'not-started' for k, v in new[2][1])
     print('off responses', [r[0] for r in new])
 
 
@@ -609,66 +629,150 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     rev_proc = process([os.environ['VOTE_TEST_API']], dict(api_env, POLIS_API_LISTEN=f'{HOST}:{rev_port}'))
     wait(rev_port, rev_proc)
     backend = rev_port
+    canonical_revoked = b'{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}'
     for cid, pid, body in [('2testA', rev_pid_1, listed), ('2other', rev_pid_3, unlisted)]:
         rev_tok = sign_token(private_pem, dict(uid=91, pid=pid, conversation_id=cid, sub='anon:91', anonymous_participant=True))
-        seen.clear()
-        fault = 'express'
-        st, rbody = call(PROXY, body, [('Content-Type', 'application/json'), ('Authorization', rev_tok)])
-        trace = ''.join(x[0] for x in seen)
-        assert st == 401 and trace == 'C', (cid, st, trace, rbody)
-        assert json.loads(rbody)['error'] == 'polis_err_treevite_session_revoked'
+        for rmode in ('express', 'express-damaged-401'):
+            seen.clear()
+            fault = rmode
+            st, rbody = call(PROXY, body, [('Content-Type', 'application/json'), ('Authorization', rev_tok)])
+            trace = ''.join(x[0] for x in seen)
+            assert st == 401 and trace == 'C', (cid, rmode, st, trace, rbody)
+            assert rbody == canonical_revoked, (cid, rmode, rbody)
     assert sql(f"select count(*) from votes where (zid=1 and pid={rev_pid_1}) or (zid=3 and pid={rev_pid_3})") == '0'
     c = http.client.HTTPConnection(HOST, rev_port, timeout=5)
     c.request('GET', '/health')
     h_rev = json.loads(c.getresponse().read())['postVotes']
     c.close()
-    assert h_rev['classifyRefused401'] >= 2, h_rev
-    print('ok blocker 1: revoked listed and unlisted return terminal 401 with 0 Node calls and 0 DB writes')
+    assert h_rev['classifyRefused401'] >= 4, h_rev
+    rev_proc.terminate()
+    rev_proc.wait(timeout=18)
+    print('ok blocker 1: revoked listed and unlisted return canonical 401 (including damaged relay body) with 0 Node calls and 0 DB writes')
 
-    # --- BLOCKER 2: All 6 pre-dispatch classify=YES -> write-refusal cases hand back to Node (0 raw 502/504) ---
-    # Case 2.1: Steady conc=4 (WAIT=1) + 250ms math_main lock -> 0 raw 502s
+    # --- SKEW MATRIX (BOTH ORDERS + VOTES-DISABLED + GEN A -> GEN B) AGAINST REAL EXPRESS + DB ROWS ---
+    next_tid = [int(sql('select coalesce(max(tid), 500) + 10 from comments'))]
+    def fresh_ballot(cid='2testA'):
+        tid = next_tid[0]
+        next_tid[0] += 1
+        sql(f"INSERT INTO comments(tid, zid, pid, uid, txt, active, mod, velocity) VALUES ({tid}, 1, 0, 1, 's{tid}', true, 1, 1.0) ON CONFLICT DO NOTHING;")
+        return tid, json.dumps({'conversation_id': cid, 'tid': tid, 'vote': wire[0]}).encode()
+
+    # Skew 1: new classify -> old (edge) write -> old declines pre-dispatch with marked 502 -> Express 200, 1 stored row
     backend = RUST
-    fault = 'real-write'
+    write_backend = OLD
+    write_replies.clear()
+    tid, b_old_w = fresh_ballot()
+    try:
+        request('express', b_old_w, member, 200, 'CWN')
+    finally:
+        write_backend = None
+    assert write_replies == [(502, 'not-started')], write_replies
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
+
+    # Skew 2: old (edge) classify -> new write -> old rejects classify -> Express 200, 0 write calls, 1 stored row
+    write_replies.clear()
+    tid, b_old_c = fresh_ballot()
+    request('express-old-classify', b_old_c, member, 200, 'CN')
+    assert write_replies == [], write_replies
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
+
+    # Skew 3: new classify -> current binary with votes disabled -> marked 502 -> Express 200, 1 stored row
+    backend = RUST
+    write_backend = PORT_OFF_NEW
+    write_replies.clear()
+    tid, b_off_w = fresh_ballot()
+    try:
+        request('express', b_off_w, member, 200, 'CWN')
+    finally:
+        write_backend = None
+    assert write_replies == [(502, 'not-started')], write_replies
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
+
+    # Skew 4: new classify (Gen A) -> new write (Gen B, identical list/config!) -> marked 502 -> Express 200, 1 stored row
+    backend = RUST
+    write_backend = PORT_GEN_B
+    write_replies.clear()
+    tid, b_gen_w = fresh_ballot()
+    try:
+        request('express', b_gen_w, member, 200, 'CWN')
+    finally:
+        write_backend = None
+    assert write_replies == [(502, 'not-started')], write_replies
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
+    print('ok skew matrix: new->old, old->new, new->off, and genA->genB all deliver 200 with 1 stored row via Express')
+
+    # --- PRE-DISPATCH DECLINES (ALL 6 PROVING WHICH CALL FAILED, UNIQUE TIDS, REAL EXPRESS, DB ROWS) ---
+    # Case 2.1: Steady conc=4 (WAIT=1) + 250ms math_main lock -> >=1 marked write 502 handback, 0 raw 502s, every tid stored once
+    backend = RUST
+    fault = 'express'
+    write_replies.clear()
+    lock_ballots = [fresh_ballot() for _ in range(32)]
     holder = lock('lock table math_main in access exclusive mode', .25)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
-                for _ in range(32)]
+        futs = [ex.submit(call, PROXY, b, [('Content-Type', 'application/json'), ('Authorization', member)])
+                for _, b in lock_ballots]
         statuses = [f.result()[0] for f in futs]
     holder.join()
     assert all(st == 200 for st in statuses), statuses
+    assert (502, 'not-started') in write_replies, f'expected at least one marked write 502 during math_main lock: {write_replies}'
+    for tid, _ in lock_ballots:
+        assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', tid
 
-    # Case 2.2: Steady conc=4 + SIGTERM drain -> 0 raw 502s
-    backend = rev_port
-    fault = 'real-write'
-    def send_term():
-        time.sleep(.08)
-        rev_proc.send_signal(signal.SIGTERM)
-    tt = threading.Thread(target=send_term, daemon=True)
-    tt.start()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
-                for _ in range(24)]
-        statuses = [f.result()[0] for f in futs]
-    tt.join()
-    assert all(st == 200 for st in statuses), statuses
+    # Case 2.2: 10/10 consecutive clean SIGTERM shutdowns with DIRECT nginx -> polis-api (no Python relay hop!), unique tids, real Express
+    fault = 'express'
+    direct_shutdown_total = 0
+    for round_i in range(10):
+        sp_proc = process([os.environ['VOTE_TEST_API']], dict(api_env, POLIS_API_LISTEN=f'{HOST}:{PORT_SIGTERM}'))
+        wait(PORT_SIGTERM, sp_proc)
+        assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{HOST}:{PORT_SIGTERM}') == 0
+        round_ballots = [fresh_ballot() for _ in range(16)]
+        def send_term(p=sp_proc):
+            time.sleep(.04)
+            p.send_signal(signal.SIGTERM)
+        tt = threading.Thread(target=send_term, daemon=True)
+        tt.start()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(call, PROXY, b, [('Content-Type', 'application/json'), ('Authorization', member)])
+                    for _, b in round_ballots]
+            r_statuses = [f.result()[0] for f in futs]
+        tt.join()
+        sp_proc.wait(timeout=18)
+        assert all(st == 200 for st in r_statuses), (round_i, r_statuses)
+        for tid, _ in round_ballots:
+            assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', (round_i, tid)
+        direct_shutdown_total += len(round_ballots)
+    assert reload(container) == 0
+    print(f'ok direct SIGTERM shutdown: 10/10 consecutive rounds, {direct_shutdown_total}/{direct_shutdown_total} votes 200 with 1 row each, 0 raw 502s')
 
-    # Case 2.3: List A -> List B deploy skew between classify and write -> 200 CWN via marked unpack 502
+    # Case 2.3: List A -> List B deploy skew between classify and write -> 200 CWN via marked 502, 1 stored row
     backend = RUST
     write_backend = PORT_LIST_B
+    write_replies.clear()
+    tid, b_list_skew = fresh_ballot()
     try:
-        request('real-write', listed, member, 200, 'CWN')
+        request('express', b_list_skew, member, 200, 'CWN')
     finally:
         write_backend = None
+    assert write_replies == [(502, 'not-started')], write_replies
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
 
-    # Case 2.4: JWT exp crosses 1-second boundary between classify and write -> 200 CWN
+    # Case 2.4: JWT exp crosses 1-second boundary between classify and write -> CWN, marked 502, matches direct Express
     exp_tok = sign_token(private_pem, dict(uid=1, pid=0, conversation_id='2testA', sub='anon:1', anonymous_participant=True), exp_offset=1)
+    tid, b_exp = fresh_ballot()
+    write_replies.clear()
     write_hook = lambda: time.sleep(2.1)
     try:
-        request('real-write', listed, exp_tok, 200, 'CWN')
+        seen.clear()
+        fault = 'express'
+        st_exp, body_exp = call(PROXY, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
+        trace_exp = ''.join(x[0] for x in seen)
     finally:
         write_hook = None
+    assert trace_exp == 'CWN' and write_replies == [(502, 'not-started')], (trace_exp, write_replies)
+    direct_exp_st, _ = call(EXPRESS, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
+    assert st_exp == direct_exp_st, (st_exp, direct_exp_st, body_exp)
 
-    # Case 2.5: Participant row deleted between classify and write -> 200 CWN
+    # Case 2.5: Participant row deleted between classify and write -> CWN, marked 502, real Express handles untouched vote
     sql("""
         INSERT INTO users(uid, site_id, is_owner, site_owner) VALUES (92, 'site_del92', false, false)
         ON CONFLICT (uid) DO NOTHING;
@@ -676,19 +780,65 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     """)
     del_pid = int(sql("select pid from participants where zid=1 and uid=92"))
     del_tok = sign_token(private_pem, dict(uid=92, pid=del_pid, conversation_id='2testA', sub='anon:92', anonymous_participant=True))
-    write_hook = lambda: sql(f"delete from participants where zid=1 and uid=92")
+    tid, b_del = fresh_ballot()
+    write_replies.clear()
+    write_hook = lambda: sql("delete from participants where zid=1 and uid=92")
     try:
-        request('real-write', listed, del_tok, 200, 'CWN')
+        seen.clear()
+        fault = 'express'
+        st_del, body_del = call(PROXY, b_del, [('Content-Type', 'application/json'), ('Authorization', del_tok)])
+        trace_del = ''.join(x[0] for x in seen)
     finally:
         write_hook = None
+    assert trace_del == 'CWN' and write_replies == [(502, 'not-started')], (trace_del, write_replies)
+    assert st_del in (200, 401, 403), (st_del, body_del)
 
-    # Case 2.6: Zero-bytes-sent ECONNREFUSED on write (pointing to closed port) -> 200 N (via proxy $upstream_bytes_sent=0)
-    # Verified directly when write_backend is a closed port handled by nginx upstream down -> tested with dedicated nginx reload
-    assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{HOST}:{PORT_SIGTERM}') == 0
-    st, rbody = call(PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)])
-    assert st == 200 and rbody == b'node', (st, rbody)
+    # Case 2.6: Genuine classify YES followed by closing the write listening socket BEFORE returning YES to nginx ->
+    # real kernel ECONNREFUSED on write ($upstream_bytes_sent=0) -> Express 200, 1 stored row!
+    tid, b_close = fresh_ballot()
+    saw_yes = [False]
+    close_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    close_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    close_srv.bind((HOST, PORT_CLOSE_AFTER_YES))
+    close_srv.listen(8)
+    def one_shot_close_after_yes():
+        conn, _ = close_srv.accept()
+        try:
+            raw = b''
+            while b'\r\n\r\n' not in raw:
+                raw += conn.recv(65536)
+            head_b, rest = raw.split(b'\r\n\r\n', 1)
+            cl = 0
+            for ln in head_b.decode('latin1').split('\r\n')[1:]:
+                if ln.lower().startswith('content-length:'):
+                    cl = int(ln.split(':', 1)[1].strip())
+            while len(rest) < cl:
+                rest += conn.recv(65536)
+            st_c, hdrs_c, body_c = call_full(RUST, rest, path=CHECK)
+            assert st_c == 200 and body_c.startswith(b'yes-v1 '), (st_c, body_c)
+            saw_yes[0] = True
+            # Close listening socket BEFORE forwarding the genuine YES so nginx's write gets ECONNREFUSED!
+            close_srv.close()
+            resp = f'HTTP/1.1 200 OK\r\nContent-Length: {len(body_c)}\r\nConnection: close\r\n'
+            for k, v in hdrs_c:
+                if k.lower() == GEN_HEADER.lower():
+                    resp += f'{k}: {v}\r\n'
+            conn.sendall(resp.encode('latin1') + b'\r\n' + body_c)
+        finally:
+            conn.close()
+    t_close = threading.Thread(target=one_shot_close_after_yes, daemon=True)
+    t_close.start()
+    assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{HOST}:{PORT_CLOSE_AFTER_YES}') == 0
+    seen.clear()
+    fault = 'express'
+    st_cl, body_cl = call(PROXY, b_close, [('Content-Type', 'application/json'), ('Authorization', member)])
+    t_close.join(timeout=5)
+    assert saw_yes[0] and st_cl == 200 and ''.join(x[0] for x in seen) == 'N', (saw_yes, st_cl, seen, body_cl)
+    assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
+    ngx_close_err = sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
+    assert 'Connection refused' in ngx_close_err and '/api/v3/votes' in ngx_close_err, ngx_close_err[-500:]
     assert reload(container) == 0
-    print('ok blocker 2: all 6 pre-dispatch refusal cases hand back cleanly to Node with 0 raw 502/504')
+    print('ok pre-dispatch declines: all 6 cases verified with unique tids, real Express, writer status, and DB rows')
 
     # --- FIX-AFTER #2: limit_conn 32 in /classify only (32 slow unlisted votes starve 0/20 listed votes; 64 hung capped <= 32) ---
     fault = 'real-write'
@@ -775,7 +925,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     print('ok fix-after 1: /health classify counters populated and nginx stderr logs non-sensitive classify warnings')
 
     # Clean up extra test rows
-    sql("DELETE FROM votes WHERE tid IN (5, 6); DELETE FROM votes_latest_unique WHERE tid IN (5, 6); DELETE FROM treevite_login_codes WHERE zid IN (1, 3); DELETE FROM participants WHERE uid IN (91, 92); DELETE FROM users WHERE uid IN (91, 92);")
+    sql("DELETE FROM votes WHERE tid IN (5, 6) OR tid >= 500; DELETE FROM votes_latest_unique WHERE tid IN (5, 6) OR tid >= 500; DELETE FROM comments WHERE tid >= 500; DELETE FROM treevite_login_codes WHERE zid IN (1, 3); DELETE FROM participants WHERE uid IN (91, 92); DELETE FROM users WHERE uid IN (91, 92);")
 
 
 def test():
@@ -806,7 +956,7 @@ def test():
             print('three routes', mode)
         positive('200', listed.replace(b'2testA', b'2testB'), second, 200)
         for mode in ['old', 'slow', 'close', 'trickle', 'garbage', 'partial', 'redirect',
-                     'overload', 'wrong', 'long', 'skew', 'accel']:
+                     'overload', 'wrong', 'long', 'skew', 'accel', 'bad-gen']:
             delays = [request(mode, data, auth, 200, 'CN')[0]
                       for data, auth in [(unlisted, other), (listed, None), (listed, member)]]
             print(mode, [round(d, 1) for d in delays])
@@ -854,7 +1004,10 @@ def test():
         # Use each selected request in a separate direct call to the real
         # writer. No input selected by the proxy may be refused on shape.
         for port, label, raw in selected:
-            status, _ = call(port, raw, path=WRITE)
+            cst, chdrs, _ = call_full(port, raw, path=CHECK)
+            assert cst == 200, (label, cst)
+            wgen = next(v for k, v in chdrs if k.lower() == GEN_HEADER.lower())
+            status, _ = call(port, raw, headers=[('Content-Type', ENVELOPE_TYPE), (GEN_HEADER, wgen)], path=PATH)
             assert status == 200, (label, status)
         print('real writer checks', len(selected))
         live(member, other, wire, stored)

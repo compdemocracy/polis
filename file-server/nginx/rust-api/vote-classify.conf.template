@@ -1,6 +1,7 @@
 
 js_import vote_classify from /etc/nginx/rust-api-templates/vote-classify.js;
 js_var $polis_vote_envelope;
+js_var $polis_vote_gen;
 map $request_method $polis_vote_config {
     default "${VOTE_CONFIG}";
 }

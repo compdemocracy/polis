@@ -1,10 +1,16 @@
-// Test upstream for nginx-routing.sh. A vote must use the two private paths.
-// The same stub still answers ordinary comment POSTs and read requests.
+// Test upstream for nginx-routing.sh. Vote classify uses /_polis/v1/votes/classify
+// and vote write uses POST /api/v3/votes carrying the envelope Content-Type and
+// writer generation header. The same stub answers comment POSTs and read requests.
 import crypto from 'crypto';
+
+const ENVELOPE_TYPE = 'application/vnd.polis.vote-envelope+http';
+const STUB_GEN = '0'.repeat(64);
 
 function reply(r) {
     let stub = r.headersIn['X-Stub'] || '';
-    if (r.uri === '/_polis/v1/votes/classify' || r.uri === '/_polis/v1/votes/write') {
+    const isVoteEnvelope = r.method === 'POST' && r.uri === '/api/v3/votes' &&
+        r.headersIn['Content-Type'] === ENVELOPE_TYPE;
+    if (r.uri === '/_polis/v1/votes/classify' || isVoteEnvelope) {
         const bytes = r.requestBuffer;
         const head = r.requestText.split('\r\n\r\n', 1)[0];
         if (!/^[0-9a-f]{96}POST \/api\/v3\/votes HTTP\/1\.0\r\n/.test(head)) {
@@ -20,7 +26,12 @@ function reply(r) {
                 r.headersOut['X-Polis-Vote-Classify'] = 'refuse-v1 ' + digest;
                 return r.return(401, '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}');
             }
+            r.headersOut['X-Polis-Vote-Writer-Gen'] = STUB_GEN;
             return r.return(200, 'yes-v1 ' + digest);
+        }
+        if (r.headersIn['X-Polis-Vote-Writer-Gen'] !== STUB_GEN) {
+            r.headersOut['X-Polis-Vote-Dispatch'] = 'not-started';
+            return r.return(502, 'gen-mismatch');
         }
         if (stub === 'stall') {
             setTimeout(() => r.return(200, 'late'), 15000);

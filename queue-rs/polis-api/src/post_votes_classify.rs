@@ -1,10 +1,16 @@
-//! Two private paths. Older services recognize neither. Both read the same
-//! envelope (request nonce, configuration digest, HTTP message). Classification
-//! is purely in-memory with zero database access: it checks revocation first
-//! (returning an explicit signed 401 refusal for withdrawn sessions on both
-//! listed and unlisted conversations), then request shape, configured allowlist,
-//! field codec, and participant token eligibility. A positive reply identifies
-//! those bytes, never an authorization to skip admission on the write path.
+//! Classification and envelope framing for vote writes. Older services do not
+//! know `/_polis/v1/votes/classify` (they decline with 502, so nginx sends the
+//! vote to Node) and treat an envelope `POST /api/v3/votes` with
+//! `Content-Type: application/vnd.polis.vote-envelope+http` as an unmodelled
+//! body on the vote path, answering `502` marked `X-Polis-Vote-Dispatch:
+//! not-started` so nginx hands the untouched original vote to Node without any
+//! write. Both calls carry the same envelope (request nonce, configuration
+//! digest, HTTP message). Source trust comes from the configured writers
+//! upstream reached through nginx's loopback relay; the SHA-256 digest binds
+//! each reply to those exact envelope bytes, and `X-Polis-Vote-Writer-Gen`
+//! pins the write call to the exact build and live process generation that
+//! answered `yes`. Classification is purely in-memory with zero database
+//! access.
 use super::{Caller, Conversations, classify_caller, request_identity, request_reasoned};
 use crate::{
     http::{self, Body, Outgoing, Request},
@@ -13,13 +19,45 @@ use crate::{
 };
 use polis_auth::participant;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 pub(crate) const CHECK: &str = "/_polis/v1/votes/classify";
-pub(crate) const WRITE: &str = "/_polis/v1/votes/write";
 
-/// Header binding a terminal 401 revocation refusal to the exact envelope bytes.
+/// Content-Type marking a buffered vote write envelope on `POST /api/v3/votes`.
+/// Unmodelled by older binaries, which decline it pre-dispatch with a marked
+/// `X-Polis-Vote-Dispatch: not-started` 502.
+pub(crate) const ENVELOPE_CONTENT_TYPE: &str = "application/vnd.polis.vote-envelope+http";
+
+/// Header binding a terminal 401 revocation refusal to the exact envelope bytes
+/// via SHA-256 digest.
 pub(crate) const CLASSIFY_HEADER: &str = "X-Polis-Vote-Classify";
+
+/// Header identifying this build and live process generation so a write call
+/// hitting any other build or restarted instance declines pre-dispatch to Node.
+pub(crate) const GEN_HEADER: &str = "X-Polis-Vote-Writer-Gen";
+
+static GENERATION: LazyLock<String> = LazyLock::new(|| {
+    let mut hash = Sha256::new();
+    hash.update(env!("POLIS_VERSION").as_bytes());
+    hash.update(b":");
+    hash.update(env!("GIT_HASH").as_bytes());
+    hash.update(b":");
+    hash.update(uuid::Uuid::new_v4().as_bytes());
+    format!("{:x}", hash.finalize())
+});
+
+pub(crate) fn generation() -> &'static str {
+    GENERATION.as_str()
+}
+
+pub(crate) fn is_envelope(req: &Request) -> bool {
+    req.method == "POST"
+        && req.path() == super::PATH
+        && req.headers.get("content-type") == Some(ENVELOPE_CONTENT_TYPE)
+}
 
 static CLASSIFY_YES: AtomicU64 = AtomicU64::new(0);
 static CLASSIFY_FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -80,6 +118,10 @@ impl<'a> Reader<'a> {
             local: app.dev_mode || app.use_network_host,
             config: format!("{:x}", hash.finalize()),
         })
+    }
+
+    pub(crate) fn matches_generation(&self, outer: &Request) -> bool {
+        outer.headers.get("x-polis-vote-writer-gen") == Some(generation())
     }
 
     pub(crate) fn unpack(&self, outer: &Request) -> Option<Request> {
@@ -181,7 +223,10 @@ impl<'a> Reader<'a> {
         let bytes = format!("yes-v1 {:x}", Sha256::digest(&outer.body)).into_bytes();
         Outgoing {
             status: 200,
-            headers: vec![("Content-Length".into(), bytes.len().to_string())],
+            headers: vec![
+                ("Content-Length".into(), bytes.len().to_string()),
+                (GEN_HEADER.into(), generation().to_owned()),
+            ],
             body: Body::Fixed(bytes),
             close: true,
         }

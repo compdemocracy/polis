@@ -23,7 +23,11 @@ trap 'exit 1' HUP INT TERM
 apply() {
   local target_routes=$1 action=$2
   shift 2
-  docker exec "$@" -e "RUST_API_ROUTES=$target_routes" "$proxy" /usr/local/bin/polis-rust-routes "$action"
+  if [[ $# -gt 0 ]]; then
+    docker exec "$@" -e "RUST_API_ROUTES=$target_routes" "$proxy" /usr/local/bin/polis-rust-routes "$action"
+  else
+    docker exec -e "RUST_API_ROUTES=$target_routes" "$proxy" /usr/local/bin/polis-rust-routes "$action"
+  fi
 }
 vote_writer_env_args() {
   local wid=$1 line key
@@ -93,7 +97,11 @@ else
     wid=$("${compose[@]}" ps -q polis-api-writers)
     [[ -n "$wid" ]] && vote_writer_env_args "$wid"
   fi
-  apply "$routes" --reload "${VOTE_ENV_ARGS[@]}"
+  if [[ "${#VOTE_ENV_ARGS[@]}" -gt 0 ]]; then
+    apply "$routes" --reload "${VOTE_ENV_ARGS[@]}"
+  else
+    apply "$routes" --reload
+  fi
 fi
 [[ "$proxy" = "$("${compose[@]}" ps -q nginx-proxy)" ]] || { echo 'nginx identity changed unexpectedly' >&2; exit 1; }
 echo 'Route switch complete; nginx container retained'

@@ -1,5 +1,11 @@
-// Both private calls carry exactly the same buffered HTTP message. Keep the
-// original nginx request intact for Node. Never decode the body here.
+// Both calls carry exactly the same buffered HTTP message. Keep the original
+// nginx request intact for Node. Never decode the body here.
+//
+// Source trust comes from the configured writers upstream reached through the
+// fixed loopback relay (127.0.0.1:5191/classify): any peer that sees the
+// envelope bytes can compute their SHA-256 digest, so the digest binds a reply
+// to this exact request and prevents mix-ups or stale replies rather than
+// authenticating an untrusted sender.
 import crypto from 'crypto';
 
 function requestBytes(r) {
@@ -21,8 +27,9 @@ function requestBytes(r) {
     return Buffer.concat([Buffer.from(head + '\r\n'), r.requestBuffer]);
 }
 
+const REVOKED_BODY = '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}';
+
 const REFUSAL_HEADERS = [
-    'Content-Type',
     'Access-Control-Allow-Origin',
     'Access-Control-Allow-Credentials',
     'Access-Control-Allow-Methods',
@@ -47,21 +54,28 @@ async function choose(r) {
             !reply.headers.has('Location') &&
             !reply.headers.has('Content-Encoding') &&
             !reply.headers.has('Transfer-Encoding');
+        // A valid 401 refusal arriving inside the relay/fetch timeouts is
+        // honoured even past the 10 ms yes bound and always emits the canonical
+        // revocation payload regardless of damaged response body bytes.
         if (reply.status === 401 && cleanHeaders &&
             reply.headers.get('X-Polis-Vote-Classify') === expectedRefuse) {
-            const body = await reply.text();
+            await reply.text();
+            r.headersOut['Content-Type'] = 'application/json; charset=utf-8';
             for (let i = 0; i < REFUSAL_HEADERS.length; ++i) {
                 const name = REFUSAL_HEADERS[i];
                 const val = reply.headers.get(name);
                 if (val) r.headersOut[name] = val;
             }
-            r.return(401, body);
+            r.return(401, REVOKED_BODY);
             return;
         }
+        const gen = reply.headers.get('X-Polis-Vote-Writer-Gen');
         if (reply.status === 200 && reply.headers.get('Content-Length') === '71' &&
-            cleanHeaders && await reply.text() === expectedYes &&
+            cleanHeaders && gen && /^[0-9a-f]{64}$/.test(gen) &&
+            await reply.text() === expectedYes &&
             Date.now() - start < 10) {
             r.rawVariables.polis_vote_envelope = bytes;
+            r.variables.polis_vote_gen = gen;
             target = '@polis_api_vote_write';
         } else if (reply.status !== 204) {
             // Log only the fixed status category, never request or response data.

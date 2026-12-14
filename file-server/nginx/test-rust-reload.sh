@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
   body=self.rfile.read(n) if n else b''
   if self.path=='/_polis/v1/votes/classify':
    ans=b'yes-v1 '+hashlib.sha256(body).hexdigest().encode()
-   self.send_response(200); self.send_header('Content-Length',str(len(ans))); self.end_headers(); self.wfile.write(ans); return
+   self.send_response(200); self.send_header('Content-Length',str(len(ans))); self.send_header('X-Polis-Vote-Writer-Gen','0'*64); self.end_headers(); self.wfile.write(ans); return
   self.send_response(200); self.send_header('Content-Length','7'); self.end_headers(); self.wfile.write(b'writers')
  def log_message(self,*args): pass
 ThreadingHTTPServer(('0.0.0.0',5103),Handler).serve_forever()
@@ -228,5 +228,5 @@ assert req('/api/v3/votes','POST')==(200,'writers')
 flip('')
 print('ok 12 live switch to postVotes propagates writer conversation list into retained nginx',flush=True)
 
-print('PASS: 11 reload groups',flush=True)
+print('PASS: 12 reload groups',flush=True)
 PY
