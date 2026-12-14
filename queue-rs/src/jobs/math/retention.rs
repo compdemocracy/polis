@@ -13,6 +13,8 @@ use std::num::NonZeroUsize;
 use std::time::SystemTime;
 use uuid::Uuid;
 
+pub mod exec;
+
 #[cfg(test)]
 mod tests;
 

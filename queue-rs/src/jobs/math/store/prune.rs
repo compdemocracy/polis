@@ -52,12 +52,17 @@ pub fn lock_job(tx: &mut Transaction<'_>, env: &str, job: Uuid) -> Result<()> {
 /// batches and guarantees no transaction requests a job lock while already
 /// holding a chain row lock from an earlier `math_job_delete`.
 pub fn lock_jobs(tx: &mut Transaction<'_>, env: &str, jobs: &[Uuid]) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
     let mut ordered: Vec<Uuid> = jobs.to_vec();
     ordered.sort_unstable();
     ordered.dedup();
-    for job in ordered {
-        lock_job(tx, env, job)?;
-    }
+    let ids: Vec<String> = ordered.into_iter().map(|u| u.to_string()).collect();
+    tx.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(           jsonb_build_array('polis-math:job', $1::text, s.id)::text, 0))          FROM (            SELECT u.id FROM unnest($2::text[]) WITH ORDINALITY AS u(id, ord)            ORDER BY u.ord          ) s",
+        &[&env, &ids],
+    )?;
     Ok(())
 }
 

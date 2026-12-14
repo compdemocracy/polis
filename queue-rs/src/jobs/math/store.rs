@@ -501,6 +501,107 @@ pub struct RefusedInput<'a> {
     pub reason: &'a str,
 }
 
+/// Default bounded wait (milliseconds) when an admission waits for a
+/// contended conversation lock after consecutive try-lock skips.
+pub const CONVERSATION_LOCK_WAIT_MS: u32 = 3_000;
+
+/// Transaction-scoped advisory lock key shared by all admitting transactions
+/// and retention passes for one `(env, zid)` conversation.
+pub fn conversation_lock_key(env: &str, zid: i32) -> String {
+    format!("polis-math.inputs|{env}|{zid}")
+}
+
+/// Non-blocking try-lock for one `(env, zid)` conversation, executed as a
+/// standalone statement before any read or write in a `READ COMMITTED`
+/// transaction.
+pub fn try_lock_conversation(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    zid: i32,
+) -> Result<bool> {
+    let key = conversation_lock_key(env, zid);
+    let granted: bool = tx
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))",
+            &[&key],
+        )?
+        .try_get(0)?;
+    Ok(granted)
+}
+
+/// Bounded blocking wait for one `(env, zid)` conversation advisory lock,
+/// executed as a standalone statement. Returns `Ok(true)` with `BOUNDS`
+/// restored on grant, or `Ok(false)` when `lock_timeout` / `statement_timeout`
+/// expires (caller must roll back / drop the aborted transaction).
+pub fn lock_conversation_wait(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    zid: i32,
+    wait_ms: u32,
+) -> Result<bool> {
+    let wait_ms = wait_ms.max(1);
+    let stmt_ms = wait_ms.saturating_add(500);
+    tx.batch_execute(&format!(
+        "SET LOCAL lock_timeout = '{wait_ms}ms'; SET LOCAL statement_timeout = '{stmt_ms}ms'"
+    ))?;
+    let key = conversation_lock_key(env, zid);
+    match tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+        &[&key],
+    ) {
+        Ok(_) => {
+            tx.batch_execute(BOUNDS)?;
+            Ok(true)
+        }
+        Err(e)
+            if matches!(
+                e.code(),
+                Some(&SqlState::LOCK_NOT_AVAILABLE | &SqlState::QUERY_CANCELED)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Verifies under the conversation lock that every `(job_id, output_sha256)`
+/// result an admission is bound to is still stored with its exact digest.
+pub fn verify_bound_results(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    bound: &[(Uuid, String)],
+) -> Result<bool> {
+    if bound.is_empty() {
+        return Ok(true);
+    }
+    let mut ids: Vec<Uuid> = bound.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let rows = tx.query(
+        "SELECT job_id, output_sha256 FROM public.math_job_results          WHERE env=$1 AND job_id = ANY($2::uuid[])",
+        &[&env, &ids],
+    )?;
+    let mut by_id = std::collections::BTreeMap::<Uuid, String>::new();
+    for r in rows {
+        by_id.insert(r.try_get(0)?, r.try_get(1)?);
+    }
+    Ok(bound
+        .iter()
+        .all(|(id, sha)| by_id.get(id).is_some_and(|got| got == sha)))
+}
+
+/// Result of a conversation-locked admission (`admit_locked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockedAdmit {
+    Admitted(Admitted),
+    Stale(Stale),
+    /// Another transaction held the conversation advisory lock.
+    LockHeld,
+    /// A result this admission was bound to is no longer stored with its digest.
+    BoundMissing,
+}
+
 /// What an admission did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admit {
@@ -619,7 +720,17 @@ fn is_unique_violation(e: &anyhow::Error) -> bool {
 /// with `new: false`. Two callers admitting different sources after the same
 /// job are ordered by the same keys: the first is admitted, the second reads
 /// again and is stale.
-pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit> {
+/// Admits one job under the conversation advisory lock (`try_lock_conversation`
+/// when `wait_ms` is `None`, bounded `lock_conversation_wait` when `Some`) and
+/// checks all `bound` `(job_id, output_sha256)` result dependencies before
+/// writing.
+pub fn admit_locked(
+    db: &mut Client,
+    env: &str,
+    req: &AdmitRequest<'_>,
+    bound: &[(Uuid, String)],
+    wait_ms: Option<u32>,
+) -> Result<LockedAdmit> {
     check_request(req)?;
     for _ in 0..8 {
         let mut tx = db
@@ -627,14 +738,26 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         tx.batch_execute(BOUNDS)?;
+        let locked = match wait_ms {
+            None => try_lock_conversation(&mut tx, env, req.zid)?,
+            Some(ms) => lock_conversation_wait(&mut tx, env, req.zid, ms)?,
+        };
+        if !locked {
+            drop(tx);
+            return Ok(LockedAdmit::LockHeld);
+        }
+        if !verify_bound_results(&mut tx, env, bound)? {
+            tx.rollback()?;
+            return Ok(LockedAdmit::BoundMissing);
+        }
         match admit_in_transaction(&mut tx, env, req) {
             Ok(Admit::Stale(stale)) => {
                 tx.rollback()?;
-                return Ok(Admit::Stale(stale));
+                return Ok(LockedAdmit::Stale(stale));
             }
-            Ok(admitted) => {
+            Ok(Admit::Admitted(a)) => {
                 tx.commit()?;
-                return Ok(admitted);
+                return Ok(LockedAdmit::Admitted(a));
             }
             // Another caller admitted first, or the chain ended while this
             // one waited for its lock: read again what was committed.
@@ -646,6 +769,14 @@ pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit
         }
     }
     bail!("math_admission_contended")
+}
+
+pub fn admit(db: &mut Client, env: &str, req: &AdmitRequest<'_>) -> Result<Admit> {
+    match admit_locked(db, env, req, &[], Some(CONVERSATION_LOCK_WAIT_MS))? {
+        LockedAdmit::Admitted(a) => Ok(Admit::Admitted(a)),
+        LockedAdmit::Stale(s) => Ok(Admit::Stale(s)),
+        LockedAdmit::LockHeld | LockedAdmit::BoundMissing => bail!("math_admission_contended"),
+    }
 }
 
 fn check_request(req: &AdmitRequest<'_>) -> Result<()> {
