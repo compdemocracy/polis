@@ -98,10 +98,9 @@ Selectors covering multiple paths also declare `paths` contracts; the runner
 checks each path independently as well as the selector total. `votesRead`
 exercises `vote list` and `vote mine` with empty and single-row results served
 from Rust, then requires a Node handoff for each multi-row read. `postVotes`
-shares the `/api/v3/votes` path and names its one method, POST. Its writer is
-off in this fixture, so each vote POST reaches polis-api and hands back to Node
-with its marked 502: both selectors count those handoffs, and neither claims
-a Rust write. `postComments` does the same for `/api/v3/comments`: its writer
+shares the `/api/v3/votes` path and names its one method, POST. No vote list is
+configured, so both POSTs must show a single Node upstream returning 200.
+Neither counts as a Rust handoff. The comment writer for `/api/v3/comments`
 is off in this fixture, so the participant's comment POST hands back to Node,
 and both it and `comments` count that handoff. Seeds use
 `/api/v3/comments-bulk` and are not counted on either. `votesFamous` counts the participant's `vote famous` read: Node

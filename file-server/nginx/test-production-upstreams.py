@@ -555,6 +555,19 @@ fi
         with self.assertRaisesRegex(ValueError, 'Compose'):
             web_services(self.with_shadow(), COMPOSE)
 
+    def test_rendered_vote_classifier_requires_a_started_service(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'scripts').mkdir()
+            shutil.copytree(ROOT / 'file-server/nginx', root / 'file-server/nginx')
+            for name in ['docker-compose.yml', 'scripts/after_install.sh']:
+                shutil.copyfile(ROOT / name, root / name)
+            relay = root / 'file-server/nginx/rust-api/vote-classify.conf.template'
+            relay.write_text(self.replace_once(relay.read_text(), '${RUST_API_WRITERS_UPSTREAM}', 'absent-classifier:5103'))
+            with self.assertRaisesRegex(ValueError, 'absent-classifier.*rendered/upstreams.conf'):
+                check(root)
+
     def test_repository_shadow_target_is_a_started_web_service(self):
         # The renderer's shadow selection is rendered too, so its literal
         # mirror target is checked against what the hook starts.

@@ -3837,10 +3837,11 @@ fn unlisted_exit_revocation_counts_final_handbacks() {
         let back = HANDED_BACK.load(Ordering::Relaxed);
         rt.block_on(async {
             if let Some(dir) = std::env::var_os("POLIS_TEST_UNLISTED_PROXY_DIR") {
-                proxy_vote(std::path::Path::new(&dir), handler, request, status).await;
-            } else {
-                handler(request).await;
+                proxy_vote(std::path::Path::new(&dir), app.clone(), &request).await;
             }
+            // Also exercise the ordinary route directly. A classification
+            // decline never runs its exit hook or advances either counter.
+            handler(request).await;
         });
         assert!(
             refresh.snapshot.contains("2plain", 2),
@@ -3865,14 +3866,24 @@ fn unlisted_exit_revocation_counts_final_handbacks() {
     assert_eq!(UNLISTED_HANDED_BACK.load(Ordering::Relaxed), unlisted);
 }
 
-/// The conformance driver supplies a loopback bridge to nginx and a Node
-/// receiver. Exercise the same route and assertions with the original POST
-/// buffered by nginx. Its Node receiver echoes exactly the bytes it got.
-async fn proxy_vote<H, F>(dir: &std::path::Path, handler: Arc<H>, request: Request, status: u16)
-where
-    H: Fn(Request) -> F + Send + Sync + 'static,
-    F: std::future::Future<Output = Outgoing> + Send + 'static,
-{
+/// An unlisted vote goes to Node before dispatch. Verify that the proxy
+/// asked the real classifier about the original vote and that Node got it.
+async fn proxy_vote(dir: &std::path::Path, app: Arc<App>, request: &Request) {
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let handler = Arc::new(move |outer: Request| {
+        let app = app.clone();
+        let sent = sent.clone();
+        async move {
+            assert_eq!(outer.target, crate::post_votes::classify::CHECK);
+            let vote = crate::post_votes::classify::Reader::new(&app)
+                .unwrap()
+                .unpack(&outer)
+                .unwrap();
+            let reply = crate::dispatch(app, None, outer).await;
+            sent.send((vote, reply.status)).unwrap();
+            reply
+        }
+    });
     let ports = (32000..32128)
         .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
         .collect::<Vec<_>>();
@@ -3905,12 +3916,18 @@ where
             .send()
             .await
             .unwrap();
-        if status == 502 {
-            assert_eq!(response.status(), 200);
-            assert_eq!(response.bytes().await.unwrap().as_ref(), request.body);
-        } else {
-            assert_eq!(response.status(), 401);
-        }
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), request.body);
+        let (vote, status) = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 204);
+        assert_eq!(vote.body, request.body);
+        assert_eq!(
+            vote.headers.get("authorization"),
+            request.headers.get("authorization")
+        );
         stop.send(()).unwrap();
     };
     let (served, ()) = tokio::join!(server, client);

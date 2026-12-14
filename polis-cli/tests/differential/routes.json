@@ -415,17 +415,19 @@
     "path": "^/api/v3/votes(/me)?$",
     "minimum_rust_successes": 4,
     "expected_requests": 8,
-    "expected_node_handoffs": 4,
+    "expected_node_handoffs": 2,
+    "expected_direct_node_200": 2,
     "commands": ["vote list", "vote mine", "vote"],
-    "scope": "Empty and single-row reads serve from Rust. Each path hands its multi-row read to Node because the source query promises no row order. The two vote POSTs reach polis-api through postVotes, whose writer is off in this fixture, and hand back to Node; they are the other two handoffs.",
+    "scope": "Empty and single-row reads serve from Rust. Each path hands its multi-row read to Node because the source query promises no row order. With no writer list the two vote POSTs must go directly to Node.",
     "paths": [
       {
         "path": "/api/v3/votes",
         "minimum_rust_successes": 2,
         "expected_requests": 5,
-        "expected_node_handoffs": 3,
+        "expected_node_handoffs": 1,
+        "expected_direct_node_200": 2,
         "commands": ["vote list", "vote list single", "vote list multiple", "vote", "vote important"],
-        "scope": "The original owner read is empty; account-authenticated reads target the PID returned by the participant's vote after one and two votes. Empty and single-row latest reads serve from Rust; the multi-row read hands to Node. Both POSTs hand back to Node from the vote writer, which is off in this fixture."
+        "scope": "The original owner read is empty; account-authenticated reads target the PID returned by the participant's vote after one and two votes. Empty and single-row latest reads serve from Rust; the multi-row read hands to Node. Both POSTs must go directly to Node."
       },
       {
         "path": "/api/v3/votes/me",
@@ -450,9 +452,10 @@
     "method": "POST",
     "minimum_rust_successes": 0,
     "expected_requests": 2,
-    "expected_node_handoffs": 2,
+    "expected_node_handoffs": 0,
+    "expected_direct_node_200": 2,
     "commands": ["vote", "vote important"],
-    "scope": "The vote writer is off in this fixture, so each CLI vote POST reaches polis-api through the write selector and hands back before dispatch with its marked 502; nginx replays the whole body to Node, which records the vote. Only POST lines count here; no Rust write is claimed."
+    "scope": "The selector is on but there is no writer list. Both CLI vote POSTs must have a single Node upstream and a 200, with no writer attempt or replay."
   },
   "postComments": {
     "path": "/api/v3/comments",

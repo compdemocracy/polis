@@ -740,12 +740,14 @@ async fn dispatch_at_clock(
     owner: Option<Arc<owner::App>>,
     req: Request,
 ) -> Outgoing {
-    match req.path() {
+    // Construct the shared route future once. Repeating it in each match
+    // arm consumes the stack in debug builds of nested requests.
+    let request = match req.path() {
         post_votes::classify::CHECK if app.post_votes.is_some() => {
             let Some(reader) = post_votes::classify::Reader::new(&app) else {
                 return route::bad_gateway();
             };
-            reader.answer(req).await
+            return reader.answer(req).await;
         }
         post_votes::classify::WRITE if app.post_votes.is_some() => {
             let Some(vote) =
@@ -754,12 +756,14 @@ async fn dispatch_at_clock(
                 return route::bad_gateway();
             };
             // Re-run the ordinary route, including revocation and admission.
-            route::handle(app, vote).await
+            vote
         }
-        owner::PATH => match owner {
-            Some(owner) => owner.handle(req).await,
-            None => owner::error(503, "owner_list_unavailable"),
-        },
+        owner::PATH => {
+            return match owner {
+                Some(owner) => owner.handle(req).await,
+                None => owner::error(503, "owner_list_unavailable"),
+            };
+        }
         route::PATH
         | comments::PATH
         | next_comment::PATH
@@ -818,20 +822,21 @@ async fn dispatch_at_clock(
         | delphi_blocs::PATH
         | delphi_entitlements::PATH
         | delphi_narrative_keys::PATH
-        | metadata_answers::PATH => route::handle(app, req).await,
-        path if treevite_write::matches(path) => route::handle(app, req).await,
-        path if conversation_pages::matches(path) => route::handle(app, req).await,
-        path if delphi_result_read::matches(path) => route::handle(app, req).await,
-        path if ops_page::matches(path) => route::handle(app, req).await,
-        path if ops_catchall::matches(path) => route::handle(app, req).await,
-        path if integrate_page::matches(path) => route::handle(app, req).await,
-        path if admin_page::matches(path) => route::handle(app, req).await,
-        path if report_export::matches(path) => route::handle(app, req).await,
-        path if xid_report::matches(path) => route::handle(app, req).await,
-        "/health" if req.method == "GET" => health(&app).await,
+        | metadata_answers::PATH => req,
+        path if treevite_write::matches(path) => req,
+        path if conversation_pages::matches(path) => req,
+        path if delphi_result_read::matches(path) => req,
+        path if ops_page::matches(path) => req,
+        path if ops_catchall::matches(path) => req,
+        path if integrate_page::matches(path) => req,
+        path if admin_page::matches(path) => req,
+        path if report_export::matches(path) => req,
+        path if xid_report::matches(path) => req,
+        "/health" if req.method == "GET" => return health(&app).await,
         // Not a path this process serves: nginx gives the request to Node.
-        _ => route::bad_gateway(),
-    }
+        _ => return route::bad_gateway(),
+    };
+    route::handle(app, request).await
 }
 
 struct Startup {

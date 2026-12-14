@@ -436,6 +436,7 @@ def check(root):
     for path in paths:
         if path in (folder / 'rust-api/upstreams.conf.template',
                     folder / 'rust-api/postComments-target.conf.template',
+                    folder / 'rust-api/vote-classify.conf.template',
                     folder / 'rust-api/shadow-mirror.conf.template',
                     folder / 'rust-api/shadow-read-mirror.conf.template'):
             continue  # Their placeholders are checked after the real renderer.
