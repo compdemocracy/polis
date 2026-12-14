@@ -261,15 +261,25 @@ fn rows(c: &mut Client, q: &Query, zid: i32, strict: bool) -> Result<Vec<Js>> {
 }
 // Node deliberately uses different modIn/mod_gt rules for its count and row
 // queries. In rows, strictCheck resolves the absent request strict_moderation,
-// so modIn tests the non-strict threshold even for a strict conversation.
-fn moderation_filter(q: &Query, strict: bool, visible: bool, counting: bool) -> String {
+// so modIn tests the non-strict threshold even for a strict conversation, and
+// Node applies `mod_gt` in rows whenever `mod_gt > -2` (including `0`).
+// `apply_row_mod_gt` enables that row predicate on the newly served participant
+// token path while keeping switch-off behavior unchanged from edge.
+fn moderation_filter(
+    q: &Query,
+    strict: bool,
+    visible: bool,
+    counting: bool,
+    apply_row_mod_gt: bool,
+) -> String {
     let mut filter = String::from("comments.zid = ($1)");
     if let Some(value) = q.moderation_value {
         filter.push_str(&format!(" and comments.mod = {value}"));
-    } else if counting && q.mod_gt.is_some() {
-        if let Some(value) = q.mod_gt {
-            filter.push_str(&format!(" and comments.mod > {value}"));
-        }
+    } else if let Some(value) = q
+        .mod_gt
+        .filter(|&v| counting || (apply_row_mod_gt && v > -2))
+    {
+        filter.push_str(&format!(" and comments.mod > {value}"));
     } else if let Some(included) = q.mod_in {
         let predicate = match (included, counting && strict) {
             (true, true) => "> 0",
@@ -299,7 +309,7 @@ fn moderation_count(
     Ok(c.query_one(
         &format!(
             "select count(*) from comments where {}",
-            moderation_filter(q, strict, visible, true)
+            moderation_filter(q, strict, visible, true, false)
         ),
         &[&zid],
     )?
@@ -311,6 +321,7 @@ fn moderation_rows(
     zid: i32,
     strict: bool,
     visible: bool,
+    apply_row_mod_gt: bool,
 ) -> Result<Vec<Js>> {
     let from = if q.voting_patterns {
         "(select tid, vote, count(*) from votes_latest_unique where zid = ($1) group by tid, vote) as foo full outer join comments on foo.tid = comments.tid"
@@ -326,7 +337,7 @@ fn moderation_rows(
     };
     let mut sql = format!(
         "select {columns} from {from} where {}",
-        moderation_filter(q, strict, visible, false)
+        moderation_filter(q, strict, visible, false, apply_row_mod_gt)
     );
     if q.paginated {
         sql.push_str(&format!(" LIMIT {} OFFSET {}", q.limit, q.offset));
@@ -493,6 +504,14 @@ pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Out
             )
         }));
     };
+    let participant_caller = req
+        .headers
+        .get("authorization")
+        .and_then(polis_auth::observability::credential_hints)
+        .is_some_and(|payload| {
+            payload.get("anonymous_participant").is_some()
+                || payload.get("standard_user_participant").is_some()
+        });
     let uid = if q.moderation { identity.uid() } else { None };
     let cid = q.cid.clone();
     let (zid, strict) = match pool.with(move |c| context(c, &cid)).await {
@@ -535,7 +554,7 @@ pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Out
     let values = match pool
         .with(move |c| {
             if copy.moderation {
-                moderation_rows(c, &copy, zid, strict, visible)
+                moderation_rows(c, &copy, zid, strict, visible, participant_caller)
             } else {
                 rows(c, &copy, zid, strict)
             }
@@ -741,7 +760,7 @@ mod tests {
             &Js::Null,
         )
         .unwrap();
-        let values = moderation_rows(&mut c, &q, 1, true, true).unwrap();
+        let values = moderation_rows(&mut c, &q, 1, true, true, false).unwrap();
         assert_eq!(values.len(), 1);
         let v = values[0].as_obj().unwrap();
         assert_eq!(v.get("tid"), Some(&Js::Num(1.0)));
@@ -758,7 +777,7 @@ mod tests {
         }
         assert_eq!(moderation_count(&mut c, &q, 1, true, true).unwrap(), 1);
         assert_eq!(moderation_count(&mut c, &q, 1, false, true).unwrap(), 2);
-        let all = moderation_rows(&mut c, &q, 1, true, false).unwrap();
+        let all = moderation_rows(&mut c, &q, 1, true, false, false).unwrap();
         assert_eq!(all.len(), 5);
         let approved = all
             .iter()
@@ -782,7 +801,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(
-                    moderation_rows(&mut c, &q, 1, strict, true)
+                    moderation_rows(&mut c, &q, 1, strict, true, false)
                         .unwrap()
                         .is_empty()
                 );
@@ -796,8 +815,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            moderation_rows(&mut c, &q, 1, false, true).unwrap().len(),
+            moderation_rows(&mut c, &q, 1, false, true, false)
+                .unwrap()
+                .len(),
             2
+        );
+        // On the participant-token path, mod_gt=0 filters rows with mod > 0
+        // (matching Node), explicit mod still takes precedence, and mod_gt=-2
+        // still falls through to modIn in rows while filtering count.
+        let q = Query::parse(
+            &request("conversation_id=abc&moderation=true&mod_gt=0"),
+            &Js::Null,
+        )
+        .unwrap();
+        let nonmod = moderation_rows(&mut c, &q, 1, false, true, true).unwrap();
+        assert_eq!(nonmod.len(), 1);
+        assert_eq!(nonmod[0].as_obj().unwrap().get("tid"), Some(&Js::Num(1.0)));
+        assert_eq!(moderation_count(&mut c, &q, 1, false, true).unwrap(), 1);
+        let owner_rows = moderation_rows(&mut c, &q, 1, false, false, true).unwrap();
+        let owner_tids: Vec<f64> = owner_rows
+            .iter()
+            .map(|r| match r.as_obj().unwrap().get("tid") {
+                Some(Js::Num(n)) => *n,
+                other => panic!("unexpected tid {other:?}"),
+            })
+            .collect();
+        assert_eq!(owner_tids, vec![1.0, 3.0, 4.0]);
+        assert_eq!(moderation_count(&mut c, &q, 1, false, false).unwrap(), 3);
+        let q_mod = Query::parse(
+            &request("conversation_id=abc&moderation=true&mod=0&mod_gt=0"),
+            &Js::Null,
+        )
+        .unwrap();
+        let mod_override = moderation_rows(&mut c, &q_mod, 1, false, false, true).unwrap();
+        assert_eq!(mod_override.len(), 1);
+        assert_eq!(
+            mod_override[0].as_obj().unwrap().get("tid"),
+            Some(&Js::Num(0.0))
+        );
+        assert_eq!(
+            moderation_count(&mut c, &q_mod, 1, false, false).unwrap(),
+            1
+        );
+        let q_neg2 = Query::parse(
+            &request("conversation_id=abc&moderation=true&mod_gt=-2&modIn=false"),
+            &Js::Null,
+        )
+        .unwrap();
+        let neg2_rows = moderation_rows(&mut c, &q_neg2, 1, false, false, true).unwrap();
+        assert_eq!(neg2_rows.len(), 1);
+        assert_eq!(
+            neg2_rows[0].as_obj().unwrap().get("tid"),
+            Some(&Js::Num(2.0))
+        );
+        assert_eq!(
+            moderation_count(&mut c, &q_neg2, 1, false, false).unwrap(),
+            5
         );
         let q = Query::parse(
             &request(
@@ -806,7 +879,7 @@ mod tests {
             &Js::Null,
         )
         .unwrap();
-        let values = moderation_rows(&mut c, &q, 1, true, true).unwrap();
+        let values = moderation_rows(&mut c, &q, 1, true, true, false).unwrap();
         assert_eq!(values.len(), 1);
         // A one-row page contains one vote bucket, not the full statement total.
         let total = values[0].as_obj().unwrap().get("count").unwrap();
