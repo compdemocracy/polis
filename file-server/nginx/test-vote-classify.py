@@ -215,7 +215,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     data = b'{}'
                 if not checking:
                     disp = next((v for k, v in fwd_headers if k.lower() == 'x-polis-vote-dispatch'), None)
-                    write_replies.append((status, disp))
+                    write_replies.append((status, disp == 'not-started'))
             elif mode == 'close-write':
                 return
             elif mode == 'stall':
@@ -371,13 +371,25 @@ def observe_classify_attempt(trace, mode, classify_status, container, err_before
         if classify_status == 204:
             return True, 'relay_declined_204'
         if classify_status == 200:
-            return True, 'classify_deadline_after_yes'
+            return True, 'classify_200_no_write_possible_deadline_or_nginx_reject'
         if classify_status is None:
-            return True, 'classify_deadline_before_reply'
+            return True, 'classify_no_status_possible_deadline_before_reply'
         return True, f'relay_status_{classify_status}'
     if container is not None:
         return classify_log_evidence(nginx_stderr(container)[err_before:], classify_upstream)
     return False, 'unproved_not_attempted'
+
+
+def describe_expiry_observation(trace, write_summary, cls_status, cls_at, exp_ts, cls_outcome):
+    if trace == 'CWN':
+        return 'ok' if write_summary == [(502, True)] else 'cwn_bad_dispatch_marker'
+    if cls_status == 204 and cls_at and cls_at >= exp_ts:
+        return 'classify_204_observed_after_exp_possible_early_token_expiry'
+    if cls_status == 204:
+        return 'classify_204_observed_before_exp'
+    if cls_status == 200:
+        return 'classify_200_no_write_possible_deadline_or_nginx_reject'
+    return cls_outcome
 
 
 def request(mode, body, auth, expected, calls, ct='application/json', path=PATH, chunk=False, extra=(), retries=4, allow_classify_deadline=False):
@@ -665,7 +677,89 @@ def startup(member, listed):
         print('startup', mode)
 
 
+def compare_within_second(fetch_pair, calls, now_fn=None, sleep_fn=None):
+    now_fn = time.time if now_fn is None else now_fn
+    sleep_fn = time.sleep if sleep_fn is None else sleep_fn
+    def date_values(resps):
+        return [next((v for k, v in hdrs if k.lower() == 'date'), None) for _, hdrs, _ in resps]
+    for attempt in range(6):
+        if attempt:
+            now = now_fn()
+            sleep_fn(max(0.02, 1.02 - (now - int(now))))
+        second = int(now_fn())
+        new_r, old_r = fetch_pair(calls)
+        same_clock = int(now_fn()) == second
+        dates_new, dates_old = date_values(new_r), date_values(old_r)
+        present_dates = [d for d in (dates_new + dates_old) if d is not None]
+        date_rolled = (
+            len(present_dates) == len(dates_new) + len(dates_old)
+            and len(set(present_dates)) > 1
+        )
+        # Return the first pair captured wholly within one second regardless of
+        # equality so a bad same-second reply fails immediately on attempt 1.
+        if same_clock and not date_rolled:
+            return new_r, old_r
+    return new_r, old_r
+
+
+def assert_off_pair_equal(new, old):
+    assert new == old and new[0][0] == 200, (
+        [r[0] for r in new], [r[0] for r in old],
+        [r[1] == o[1] for r, o in zip(new, old)],
+        [r[2] == o[2] for r, o in zip(new, old)],
+    )
+    assert any(k.lower() == 'x-polis-vote-dispatch' and v == 'not-started' for k, v in new[2][1])
+
+
+def verify_off_same_second_no_retry():
+    d0 = 'Tue, 14 Nov 2023 22:13:20 GMT'
+    d1 = 'Tue, 14 Nov 2023 22:13:21 GMT'
+    good_health = [(200, [('Date', d0)], b'{}')]
+    good_posts = [
+        (502, [('Date', d0)], b''),
+        (502, [('Date', d0), ('X-Polis-Vote-Dispatch', 'not-started')], b''),
+        (502, [('Date', d0)], b''),
+    ]
+    bad_posts = [
+        (502, [('Date', d0)], b''),
+        (200, [('Date', d0)], b'bad'),
+        (502, [('Date', d0)], b''),
+    ]
+    attempts = [0]
+    def bad_then_good(_calls):
+        attempts[0] += 1
+        return (bad_posts if attempts[0] == 1 else good_posts), good_posts
+    got_new, got_old = compare_within_second(
+        bad_then_good, [], now_fn=lambda: 1700000000.1, sleep_fn=lambda _: None
+    )
+    assert attempts[0] == 1, ('retried same-second mismatch', attempts[0])
+    failed = False
+    try:
+        assert_off_pair_equal(good_health + got_new, good_health + got_old)
+    except AssertionError:
+        failed = True
+    assert failed, 'one-bad-reply same-second mismatch must fail on attempt 1'
+
+    roll_attempts = [0]
+    def rollover_then_match(_calls):
+        roll_attempts[0] += 1
+        if roll_attempts[0] == 1:
+            return (
+                [(502, [('Date', d0)], b'')],
+                [(502, [('Date', d1)], b'')],
+            )
+        return (
+            [(502, [('Date', d1)], b'')],
+            [(502, [('Date', d1)], b'')],
+        )
+    rn, ro = compare_within_second(
+        rollover_then_match, [], now_fn=lambda: 1700000001.1, sleep_fn=lambda _: None
+    )
+    assert roll_attempts[0] == 2 and rn == ro, ('date rollover retry failed', roll_attempts[0])
+
+
 def off(env):
+    verify_off_same_second_no_retry()
     for port, name in [(PORT_OFF_NEW, 'VOTE_TEST_API'), (PORT_OFF_OLD, 'VOTE_TEST_OLD')]:
         options = dict(env, POLIS_API_LISTEN=f'{HOST}:{port}', POLIS_API_POST_VOTES='0',
                        POLIS_API_POST_VOTES_IDENTITY_NO_WRITE='0', POLIS_API_POST_VOTES_WAIT='0',
@@ -680,31 +774,17 @@ def off(env):
             result.append((reply.status, reply.getheaders(), reply.read()))
             conn.close()
         return result
-    def compare_within_second(calls):
-        for attempt in range(6):
-            if attempt:
-                now = time.time()
-                time.sleep(max(0.02, 1.02 - (now - int(now))))
-            second = int(time.time())
-            new_r, old_r = responses(PORT_OFF_NEW, calls), responses(PORT_OFF_OLD, calls)
-            if int(time.time()) == second and new_r == old_r:
-                return new_r, old_r
-        return new_r, old_r
+    fetch_pair = lambda calls: (responses(PORT_OFF_NEW, calls), responses(PORT_OFF_OLD, calls))
     # Compare GET /health before POSTs so a Date-tick retry never compares
     # mutated post-POST hand-back counters.
-    health_new, health_old = compare_within_second([('GET', '/health', {})])
-    post_new, post_old = compare_within_second([
+    health_new, health_old = compare_within_second(fetch_pair, [('GET', '/health', {})])
+    post_new, post_old = compare_within_second(fetch_pair, [
         ('POST', PATH, {}),
         ('POST', PATH, {'Content-Type': ENVELOPE_TYPE}),
         ('POST', CHECK, {}),
     ])
     new, old = health_new + post_new, health_old + post_old
-    assert new == old and new[0][0] == 200, (
-        [r[0] for r in new], [r[0] for r in old],
-        [r[1] == o[1] for r, o in zip(new, old)],
-        [r[2] == o[2] for r, o in zip(new, old)],
-    )
-    assert any(k.lower() == 'x-polis-vote-dispatch' and v == 'not-started' for k, v in new[2][1])
+    assert_off_pair_equal(new, old)
     print('off responses', [r[0] for r in new])
 
 
@@ -779,7 +859,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     c.request('GET', '/health')
     h_rev = json.loads(c.getresponse().read())['postVotes']
     c.close()
-    assert h_rev['classifyRefused401'] >= 4, h_rev
+    assert h_rev['classifyRefused401'] >= 4, ('classifyRefused401', h_rev.get('classifyRefused401'))
     rev_proc.terminate()
     rev_proc.wait(timeout=18)
     print('ok blocker 1: revoked listed and unlisted return canonical 401 (including damaged relay body) with 0 Node calls and 0 DB writes')
@@ -801,14 +881,14 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         request('express', b_old_w, member, 200, 'CWN')
     finally:
         write_backend = None
-    assert write_replies == [(502, 'not-started')], write_replies
+    assert write_replies == [(502, True)], (len(write_replies), write_replies)
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
 
     # Skew 2: old (edge) classify -> new write -> old rejects classify -> Express 200, 0 write calls, 1 stored row
     write_replies.clear()
     tid, b_old_c = fresh_ballot()
     request('express-old-classify', b_old_c, member, 200, 'CN')
-    assert write_replies == [], write_replies
+    assert write_replies == [], (len(write_replies), write_replies)
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
 
     # Skew 3: new classify -> current binary with votes disabled -> marked 502 -> Express 200, 1 stored row
@@ -820,7 +900,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         request('express', b_off_w, member, 200, 'CWN')
     finally:
         write_backend = None
-    assert write_replies == [(502, 'not-started')], write_replies
+    assert write_replies == [(502, True)], (len(write_replies), write_replies)
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
 
     # Skew 4: new classify (Gen A) -> new write (Gen B, identical list/config!) -> marked 502 -> Express 200, 1 stored row
@@ -832,7 +912,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         request('express', b_gen_w, member, 200, 'CWN')
     finally:
         write_backend = None
-    assert write_replies == [(502, 'not-started')], write_replies
+    assert write_replies == [(502, True)], (len(write_replies), write_replies)
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
     print('ok skew matrix: new->old, old->new, new->off, and genA->genB all deliver 200 with 1 stored row via Express')
 
@@ -849,7 +929,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         statuses = [f.result()[0] for f in futs]
     holder.join()
     assert all(st == 200 for st in statuses), statuses
-    assert (502, 'not-started') in write_replies, f'expected at least one marked write 502 during math_main lock: {write_replies}'
+    assert (502, True) in write_replies, ('expected marked write 502 during math_main lock', len(write_replies), write_replies)
     for tid, _ in lock_ballots:
         assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1', tid
 
@@ -857,6 +937,10 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     assert target_host
 
     def prove_rust_receipt(port, tid, ballot):
+        cw = http.client.HTTPConnection(HOST, port, timeout=5)
+        cw.request('GET', '/health')
+        assert cw.getresponse().status == 200
+        cw.close()
         seen.clear()
         st_w, rb_w = call(PROXY, ballot, [('Content-Type', 'application/json'), ('Authorization', member)])
         assert st_w == 200 and b'"followOn"' in rb_w and not seen, (
@@ -1073,7 +1157,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         request('express', b_list_skew, member, 200, 'CWN')
     finally:
         write_backend = None
-    assert write_replies == [(502, 'not-started')], write_replies
+    assert write_replies == [(502, True)], (len(write_replies), write_replies)
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
 
     # Case 2.4: JWT exp crosses boundary between classify and write -> CWN, marked 502, matches direct Express
@@ -1093,18 +1177,9 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         write_hook = None
     cls_status, cls_at = last_classify[0], last_classify[1]
     _, exp_cls_outcome = observe_classify_attempt(trace_exp, 'express', cls_status, container, err_before_exp, active_classify_upstream[0])
-    if trace_exp == 'CWN':
-        exp_cause = 'ok'
-    elif cls_status == 204 and cls_at >= exp_ts:
-        exp_cause = 'early_token_expiry'
-    elif cls_status == 204:
-        exp_cause = 'classify_declined_unexpired'
-    elif exp_cls_outcome in ('classify_deadline_before_relay', 'classify_deadline_after_yes', 'classify_deadline_before_reply'):
-        exp_cause = 'classify_deadline'
-    else:
-        exp_cause = exp_cls_outcome
-    assert trace_exp == 'CWN' and write_replies == [(502, 'not-started')], (
-        trace_exp, write_replies, exp_cause, cls_status, cls_at >= exp_ts if cls_at else False
+    exp_cause = describe_expiry_observation(trace_exp, write_replies, cls_status, cls_at, exp_ts, exp_cls_outcome)
+    assert trace_exp == 'CWN' and write_replies == [(502, True)], (
+        trace_exp, len(write_replies), write_replies, exp_cause, cls_status, cls_at >= exp_ts if cls_at else False
     )
     direct_exp_st, _ = call(EXPRESS, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
     assert st_exp == direct_exp_st, (st_exp, direct_exp_st)
@@ -1127,7 +1202,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         trace_del = ''.join(x[0] for x in seen)
     finally:
         write_hook = None
-    assert trace_del == 'CWN' and write_replies == [(502, 'not-started')], (trace_del, write_replies)
+    assert trace_del == 'CWN' and write_replies == [(502, True)], (trace_del, len(write_replies), write_replies)
     assert st_del in (200, 401, 403), (st_del, trace_del)
 
     # Case 2.6: Genuine classify YES followed by closing the write listening socket BEFORE returning YES to nginx ->
@@ -1276,7 +1351,9 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     c.request('GET', '/health')
     h = json.loads(c.getresponse().read())['postVotes']
     c.close()
-    assert h['classifyYes'] > 0 and h['classifyFallback'] > 0, h
+    assert h['classifyYes'] > 0 and h['classifyFallback'] > 0, (
+        'classifyYes', h.get('classifyYes'), 'classifyFallback', h.get('classifyFallback')
+    )
     ngx_err = sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
     assert 'vote classify fallback:' in ngx_err, ('missing classify fallback warning', len(ngx_err.splitlines()))
     assert '2testA' not in ngx_err and member not in ngx_err, ('sensitive value in nginx stderr', '2testA' in ngx_err, member in ngx_err)
