@@ -296,6 +296,7 @@ fn app(listener: &Listener, conversations: Conversations) -> (Arc<App>, String) 
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        slots: Arc::default(),
         wait: false,
         pool: db::Pool::writer(connector(), writer_limits()),
         reads: db::Pool::new(connector(), read_limits()),

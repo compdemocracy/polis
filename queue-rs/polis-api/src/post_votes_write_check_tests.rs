@@ -36,6 +36,7 @@ fn writer(
     let keys = keys();
     let verifier = keys.verifier("fixture", "fixture").unwrap();
     Writer {
+        slots: Arc::default(),
         wait: false,
         pool: db::Pool::writer(connector(), writer_limits()),
         reads: db::Pool::new(connector(), read_limits()),

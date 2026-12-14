@@ -52,6 +52,7 @@ pub const HELD_WRITE_DEADLINE: Duration = Duration::from_secs(5);
 type Holds = Arc<std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>>;
 
 tokio::task_local! {
+    pub(crate) static REQUEST_START: Instant;
     static RESPONSE_HOLDS: Holds;
 }
 
@@ -748,7 +749,10 @@ where
         let holds: Holds = Arc::default();
         let response = match tokio::time::timeout_at(
             deadline,
-            RESPONSE_HOLDS.scope(holds.clone(), handler(request)),
+            REQUEST_START.scope(
+                deadline - REQUEST_DEADLINE,
+                RESPONSE_HOLDS.scope(holds.clone(), handler(request)),
+            ),
         )
         .await
         {
