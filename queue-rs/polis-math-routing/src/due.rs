@@ -533,6 +533,197 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
     })
 }
 
+/// Metadata snapshot of one `public.math_routing_heads` row from `HEAD_DUE_SQL`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadRead {
+    pub published_job_id: Option<Uuid>,
+    pub revision: i64,
+    pub build_rank: i64,
+    pub build_digest: Option<String>,
+}
+
+/// Extended due view for migration `000061` (`math_routing_heads`): reads only
+/// metadata from `math_main`, `math_routing_heads`, `math_job_chains`,
+/// `math_job_admissions`, `polis_queue_jobs`, `polis_queue_runs`,
+/// `math_job_results`, and the tail's bound manifest in `math_job_inputs`.
+/// Never reads `math_main.data`.
+#[derive(Clone, Debug)]
+pub struct HeadChainView {
+    pub view: ChainView,
+    pub last_vote_timestamp: Option<i64>,
+    pub head: Option<HeadRead>,
+    pub chain_state_reason: Option<String>,
+    pub refused_source_id: Option<String>,
+    pub refused_reason: Option<String>,
+    pub chain_age_secs: Option<f64>,
+    pub tail_age_secs: Option<f64>,
+    pub tail_manifest_schema: Option<String>,
+    pub tail_manifest_modified: Option<i64>,
+    pub tail_manifest_vote_ts: Option<i64>,
+    pub tail_has_manifest_modified: bool,
+}
+
+pub const HEAD_DUE_SQL: &str = "\
+WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
+SELECT w.zid, w.chain_key, \
+       m.math_tick::int8 AS math_tick, \
+       m.modified::int8 AS modified, \
+       m.last_vote_timestamp::int8 AS last_vote_timestamp, \
+       h.published_job_id AS head_published_job_id, \
+       h.revision AS head_revision, \
+       h.build_rank AS head_build_rank, \
+       h.build_digest AS head_build_digest, \
+       c.root_job_id, c.state, c.state_reason, c.refused_order_key, \
+       c.refused_source_id, c.refused_reason, c.last_failure_reason, \
+       EXTRACT(EPOCH FROM (clock_timestamp() - c.updated_at))::float8 AS chain_age_secs, \
+       (c.state = 'stopped' AND c.last_failure_reason IS NULL \
+        AND c.state_reason LIKE 'job % is dead%' AND (q.state IS DISTINCT FROM 'dead' \
+             OR split_part(c.state_reason,' ',2) IS DISTINCT FROM t.job_id::text)) \
+        IS TRUE AS missing_dead_tail, \
+       t.job_id AS tail_job_id, t.source_id AS tail_source_id, q.state AS tail_state, \
+       EXTRACT(EPOCH FROM (clock_timestamp() - q.updated_at))::float8 AS tail_age_secs, \
+       tr.output_sha256 AS tail_output_sha256, tr.code_digest AS tail_code_digest, \
+       nr.code_digest AS newest_code_digest, \
+       CASE WHEN tr.input_digest IS NOT NULL \
+              OR (m.math_tick IS NOT NULL AND split_part(t.source_id, ';', 1) = 'tick:' || m.math_tick::text) \
+            THEN mi.body ELSE NULL END AS tail_manifest_body \
+FROM want w \
+LEFT JOIN public.math_main m ON m.zid = w.zid AND m.math_env = $4::text \
+LEFT JOIN public.math_routing_heads h \
+  ON h.env = $1::text AND h.zid = w.zid AND h.chain_key = w.chain_key \
+LEFT JOIN LATERAL ( \
+  SELECT c.root_job_id, c.state, c.state_reason, c.refused_order_key, \
+         c.refused_source_id, c.refused_reason, c.last_failure_reason, \
+         c.updated_at, c.chain_key \
+  FROM public.math_job_chains c \
+  WHERE c.env = $1::text AND c.zid = w.zid AND c.kind = 'routing_weights' \
+    AND c.chain_key = w.chain_key \
+  ORDER BY (c.state = 'active') DESC, c.created_at DESC, c.root_job_id DESC LIMIT 1) c ON true \
+LEFT JOIN LATERAL ( \
+  SELECT a.job_id, a.source_id FROM public.math_job_admissions a \
+  WHERE a.env = $1::text AND a.root_job_id = c.root_job_id \
+    AND NOT EXISTS (SELECT 1 FROM public.math_job_admissions b \
+      WHERE b.env = a.env AND b.root_job_id = a.root_job_id AND b.previous_job_id = a.job_id) \
+  ORDER BY a.created_at DESC, a.job_id DESC LIMIT 1) t ON true \
+LEFT JOIN public.polis_queue_jobs q ON q.env = $1::text AND q.job_id = t.job_id \
+LEFT JOIN public.math_job_results tr ON tr.env = $1::text AND tr.job_id = t.job_id \
+LEFT JOIN LATERAL ( \
+  SELECT mi_man.body \
+  FROM public.math_job_inputs mi_frame \
+  JOIN public.math_job_inputs mi_man \
+    ON mi_man.env = mi_frame.env \
+   AND mi_man.zid = mi_frame.zid \
+   AND mi_man.digest = COALESCE((convert_from(mi_frame.body, 'UTF8')::jsonb)->>'manifest_sha256', mi_frame.digest) \
+  WHERE mi_frame.env = $1::text AND mi_frame.zid = w.zid \
+    AND tr.input_digest IS NOT NULL \
+    AND m.math_tick IS NOT NULL \
+    AND split_part(t.source_id, ';', 1) = 'tick:' || m.math_tick::text \
+    AND mi_frame.digest = tr.input_digest \
+  LIMIT 1) mi ON true \
+LEFT JOIN LATERAL ( \
+  SELECT r.code_digest FROM public.math_job_results r \
+  WHERE r.env = $1::text AND r.chain_key = c.chain_key AND r.root_job_id = c.root_job_id \
+  ORDER BY r.order_key DESC, r.job_id LIMIT 1) nr ON true \
+ORDER BY m.modified ASC NULLS LAST, w.zid, w.chain_key";
+
+pub(crate) fn read_head_chains(
+    read: &mut impl GenericClient,
+    settings: &RoutingSettings,
+    chains: &[(i32, ChainKey)],
+) -> Result<Vec<HeadChainView>> {
+    let zids: Vec<i32> = chains.iter().map(|(z, _)| *z).collect();
+    let keys: Vec<String> = chains.iter().map(|(_, k)| k.as_str().to_owned()).collect();
+    let rows = read.query(
+        HEAD_DUE_SQL,
+        &[&settings.env, &zids, &keys, &settings.math_env],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let root: Option<Uuid> = row.try_get("root_job_id")?;
+        let chain = match root {
+            None => None,
+            Some(root_job_id) => {
+                let state: String = row.try_get("state")?;
+                let tail_job: Option<Uuid> = row.try_get("tail_job_id")?;
+                let tail = match tail_job {
+                    None => None,
+                    Some(job_id) => {
+                        let source: String = row.try_get("tail_source_id")?;
+                        let tick = tick_of(&source)
+                            .ok_or_else(|| anyhow!("routing_source_id_without_tick {job_id}"))?;
+                        Some(Tail {
+                            job_id,
+                            source_id: source,
+                            tick,
+                            state: row.try_get("tail_state")?,
+                            output_sha256: row.try_get("tail_output_sha256")?,
+                            code_digest: row.try_get("tail_code_digest")?,
+                        })
+                    }
+                };
+                Some(ChainRead {
+                    root_job_id,
+                    state: chain_state(&state)?,
+                    refused_order_key: row.try_get("refused_order_key")?,
+                    last_failure_reason: row.try_get("last_failure_reason")?,
+                    missing_dead_tail: row.try_get("missing_dead_tail")?,
+                    tail,
+                    newest_code_digest: row.try_get("newest_code_digest")?,
+                })
+            }
+        };
+        let head = match row.try_get::<_, Option<i64>>("head_revision")? {
+            Some(revision) => Some(HeadRead {
+                published_job_id: row.try_get("head_published_job_id")?,
+                revision,
+                build_rank: row.try_get("head_build_rank")?,
+                build_digest: row.try_get("head_build_digest")?,
+            }),
+            None => None,
+        };
+        let man_bytes: Option<Vec<u8>> = row.try_get("tail_manifest_body")?;
+        let mut tail_manifest_schema = None;
+        let mut tail_manifest_modified = None;
+        let mut tail_manifest_vote_ts = None;
+        let mut tail_has_manifest_modified = false;
+        if let Some(bytes) = man_bytes
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            tail_manifest_schema = val
+                .get("schema")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(cap_obj) = val.get("capture").and_then(serde_json::Value::as_object) {
+                tail_has_manifest_modified = cap_obj.contains_key("modified");
+                tail_manifest_modified =
+                    cap_obj.get("modified").and_then(serde_json::Value::as_i64);
+                tail_manifest_vote_ts = cap_obj.get("t").and_then(serde_json::Value::as_i64);
+            }
+        }
+        out.push(HeadChainView {
+            view: ChainView {
+                zid: row.try_get("zid")?,
+                chain_key: ChainKey::parse(&row.try_get::<_, String>("chain_key")?)?,
+                math_tick: row.try_get("math_tick")?,
+                modified: row.try_get("modified")?,
+                chain,
+            },
+            last_vote_timestamp: row.try_get("last_vote_timestamp")?,
+            head,
+            chain_state_reason: row.try_get("state_reason")?,
+            refused_source_id: row.try_get("refused_source_id")?,
+            refused_reason: row.try_get("refused_reason")?,
+            chain_age_secs: row.try_get("chain_age_secs")?,
+            tail_age_secs: row.try_get("tail_age_secs")?,
+            tail_manifest_schema,
+            tail_manifest_modified,
+            tail_manifest_vote_ts,
+            tail_has_manifest_modified,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

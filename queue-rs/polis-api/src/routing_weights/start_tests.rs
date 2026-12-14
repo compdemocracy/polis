@@ -87,7 +87,7 @@ impl StoredScores {
         }
         let started = Started {
             cache: Arc::new(cache),
-            chains: BTreeMap::from([(zid, chain)]),
+            chains: Arc::new(RwLock::new(BTreeMap::from([(zid, chain)]))),
             stats: Arc::default(),
             stop: Arc::default(),
         };
@@ -118,6 +118,7 @@ impl Start {
             env: env.into(),
             math_env: math_env.into(),
             cache_bytes: 64 * 1024 * 1024,
+            conversations_file: None,
             backoff,
             log,
         }
@@ -237,6 +238,7 @@ fn only_the_vote_shadow_starts_the_loader() {
         ["post_votes_observe.rs", "shadow.rs"]
     );
     assert_eq!(naming("Start::from_settings("), ["post_votes_observe.rs"]);
+    assert_eq!(naming("Start::from_settings_for_rule("), ["main.rs"]);
     assert_eq!(naming("Loader::new("), ["start.rs"]);
     assert_eq!(naming("spawn(loader)"), ["start.rs"]);
 }

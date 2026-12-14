@@ -1,6 +1,6 @@
 //! The routing weights job's due query and admission against a throwaway
-//! PostgreSQL 17 holding the repository's whole release chain, applied by the
-//! migration runner. The worker's login is one role granted both
+//! PostgreSQL 17 after the migration runner applies the release chain and
+//! reversal restores the legacy writer. The worker's login holds both
 //! `polis_queue_executor` and `polis_math_worker`, as migration 000051's own
 //! test grants it; the read pool's sessions read as `polis_math_worker`. Jobs are
 //! finished (or failed) by the math worker mode itself with a stand-in step,
@@ -36,7 +36,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const ENV: &str = "test";
+const ENV: &str = "routing-test";
 const LABEL: &str = "prod";
 const LOGIN: &str = "polis_routing_worker_test";
 const TEMPLATE: &str = "routing_release";
@@ -82,6 +82,14 @@ fn ensure_template() {
     polis_migrate::apply(&mut runner, &release).unwrap();
     drop(runner);
     let mut t = Client::connect(&dsn, NoTls).unwrap();
+    // This suite exercises the legacy selector and direct writer.
+    t.batch_execute(
+        &std::fs::read_to_string(
+            root().join("../server/postgres/migrations/down/000061_remove_math_routing_heads.sql"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     t.batch_execute(
         "INSERT INTO users DEFAULT VALUES;
          INSERT INTO conversations(zid,owner,topic) SELECT 1,max(uid),'fixture one' FROM users;
@@ -1539,13 +1547,25 @@ fn a_scores_pass_waits_after_a_failure_and_is_bounded_in_database_time() {
     let r = admission::pass_paced(&mut c, &mut pool, &s, &mut pace).unwrap();
     assert!(r.failed.is_empty() && r.acted.is_empty(), "{r:?}");
     assert_eq!(waits.lock().unwrap().len(), 1);
-    // The due query that fails is waited after too. (A migration's lock.)
+    // Like the daemon, detect schema at startup. Only the due query should
+    // run under this lock. Inspecting the view definition would also wait.
+    let mode = store::detect_routing_schema_mode(&mut c).unwrap();
+    assert_eq!(mode, store::RoutingSchemaMode::Legacy);
     let mut other = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
     let mut held = other.transaction().unwrap();
     held.batch_execute("LOCK TABLE math_job_chains IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     waits.lock().unwrap().clear();
-    admission::pass_paced(&mut c, &mut pool, &s, &mut pace).unwrap_err();
+    admission::pass_with_mode(
+        &mut c,
+        &mut pool,
+        &s,
+        &mut pace,
+        &mut Default::default(),
+        mode,
+        &polis_math_routing::HeadRuntime::default(),
+    )
+    .unwrap_err();
     let waited = waits.lock().unwrap().clone();
     assert!(
         waited.len() == 1 && waited[0] >= Duration::from_secs(3),

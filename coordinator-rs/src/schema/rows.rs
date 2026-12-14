@@ -608,6 +608,17 @@ row! {
 }
 
 row! {
+    MathRoutingHeadsRow, "math_routing_heads", "server/postgres/migrations/000061_add_math_routing_heads.sql:228";
+    env: String => ("env", "text", false, "server/postgres/migrations/000061_add_math_routing_heads.sql:229"),
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000061_add_math_routing_heads.sql:230"),
+    chain_key: String => ("chain_key", "text", false, "server/postgres/migrations/000061_add_math_routing_heads.sql:231"),
+    published_job_id: Option<PgUuid> => ("published_job_id", "uuid", true, "server/postgres/migrations/000061_add_math_routing_heads.sql:232"),
+    revision: i64 => ("revision", "int8", false, "server/postgres/migrations/000061_add_math_routing_heads.sql:233"),
+    build_rank: i64 => ("build_rank", "int8", false, "server/postgres/migrations/000061_add_math_routing_heads.sql:234"),
+    build_digest: Option<String> => ("build_digest", "text", true, "server/postgres/migrations/000061_add_math_routing_heads.sql:235"),
+}
+
+row! {
     MathTicksRow, "math_ticks", "server/postgres/migrations/000000_initial.sql:647";
     zid: Option<i32> => ("zid", "int4", true, "server/postgres/migrations/000000_initial.sql:648"),
     math_tick: i64 => ("math_tick", "int8", false, "server/postgres/migrations/000000_initial.sql:649"),
@@ -1601,6 +1612,12 @@ pub const TABLES: &[Table] = &[
         columns: MathReportCorrelationmatrixRow::COLUMNS,
         roundtrip: roundtrip::<MathReportCorrelationmatrixRow>,
         decode: decode::<MathReportCorrelationmatrixRow>,
+    },
+    Table {
+        name: "math_routing_heads",
+        columns: MathRoutingHeadsRow::COLUMNS,
+        roundtrip: roundtrip::<MathRoutingHeadsRow>,
+        decode: decode::<MathRoutingHeadsRow>,
     },
     Table {
         name: "math_ticks",

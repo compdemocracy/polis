@@ -32,7 +32,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 if [ -z "${SHADOW_CPU_IMAGE:-}" ]; then
   SHADOW_CPU_IMAGE="polis-test-delphi-shadow-cpu:$COMPOSE_PROJECT_NAME"
-  docker build --build-context queue-rs=queue-rs --target final -t "$SHADOW_CPU_IMAGE" delphi
+  docker build --build-context queue-rs=queue-rs --target final --build-arg POLIS_VERSION="$(cat VERSION)" -t "$SHADOW_CPU_IMAGE" delphi
   built="$SHADOW_CPU_IMAGE"
 fi
 export SHADOW_CPU_IMAGE

@@ -65,7 +65,7 @@ impl Program {
                 .env_clear()
                 .env(program::ENV_SWITCH, "1")
                 .env("QUEUE_DATABASE_URL", &site.login)
-                .env("QUEUE_ENV", site.env)
+                .env("QUEUE_ENV", format!("routing-{}", site.env))
                 .env("POLIS_JOBS_TRANSPORT", "loopback")
                 .env("POLIS_JOBS_POLL_SECONDS", POLL_SECONDS.to_string())
                 .env("POLIS_JOBS_ROUTING_CONVERSATIONS", site.zid.to_string())
@@ -115,7 +115,7 @@ fn stored(su: &mut Client, site: &Site) -> (i64, i64) {
                        JOIN polis_queue_jobs q ON q.env=a.env AND q.job_id=a.job_id
                       WHERE a.env=$1 AND c.kind=$2
                         AND q.state NOT IN ('succeeded','queued','running'))",
-            &[&site.env, &KIND.name()],
+            &[&format!("routing-{}", site.env), &KIND.name()],
         )
         .unwrap();
     (row.get(0), row.get(1))

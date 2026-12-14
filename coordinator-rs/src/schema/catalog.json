@@ -6442,6 +6442,138 @@
       ]
     },
     {
+      "table": "math_routing_heads",
+      "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:228",
+      "columns": [
+        {
+          "table": "math_routing_heads",
+          "name": "env",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 1,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:229"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "zid",
+          "sql_type": "integer",
+          "udt": "int4",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 2,
+          "definition_type": "integer",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:230"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "chain_key",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "NO",
+          "default": null,
+          "ordinal": 3,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:231"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "published_job_id",
+          "sql_type": "uuid",
+          "udt": "uuid",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 4,
+          "definition_type": "uuid",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:232"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "revision",
+          "sql_type": "bigint",
+          "udt": "int8",
+          "nullable": "NO",
+          "default": "0",
+          "ordinal": 5,
+          "definition_type": "bigint",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:233"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "build_rank",
+          "sql_type": "bigint",
+          "udt": "int8",
+          "nullable": "NO",
+          "default": "0",
+          "ordinal": 6,
+          "definition_type": "bigint",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:234"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "build_digest",
+          "sql_type": "text",
+          "udt": "text",
+          "nullable": "YES",
+          "default": null,
+          "ordinal": 7,
+          "definition_type": "text",
+          "introduced": "server/postgres/migrations/000061_add_math_routing_heads.sql:235"
+        }
+      ],
+      "indexes": [
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_pkey",
+          "definition": "CREATE UNIQUE INDEX math_routing_heads_pkey ON public.math_routing_heads USING btree (env, zid, chain_key)"
+        }
+      ],
+      "constraints": [
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_build_rank_check",
+          "definition": "CHECK ((build_rank >= 0))"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_chain_key_check",
+          "definition": "CHECK ((chain_key ~ '^[0-9a-f]{64}$'::text))"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_check",
+          "definition": "CHECK ((((build_rank = 0) AND (build_digest IS NULL)) OR ((build_rank > 0) AND (build_digest IS NOT NULL) AND (build_digest ~ '^[0-9a-f]{40,64}$'::text))))"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_env_check",
+          "definition": "CHECK (((env <> ''::text) AND (length(env) <= 999)))"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_env_published_job_id_fkey",
+          "definition": "FOREIGN KEY (env, published_job_id) REFERENCES math_job_results(env, job_id) ON DELETE RESTRICT"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_pkey",
+          "definition": "PRIMARY KEY (env, zid, chain_key)"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_revision_check",
+          "definition": "CHECK ((revision >= 0))"
+        },
+        {
+          "table": "math_routing_heads",
+          "name": "math_routing_heads_zid_check",
+          "definition": "CHECK ((zid > 0))"
+        }
+      ]
+    },
+    {
       "table": "math_ticks",
       "introduced": "server/postgres/migrations/000000_initial.sql:647",
       "columns": [
@@ -13983,6 +14115,10 @@
     {
       "path": "server/postgres/migrations/000060_add_report_page_readers.sql",
       "sha256": "37560757455a5fa52f0ff1043e4b7cc08ff636ed5efa2a43220bdfd7f4c36a3a"
+    },
+    {
+      "path": "server/postgres/migrations/000061_add_math_routing_heads.sql",
+      "sha256": "c5e9510ca0367ae9f3af8af864ac193b362495f94105192c421b9a8061eb49b3"
     }
   ]
 }

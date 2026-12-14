@@ -37,6 +37,8 @@ pub const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SHARE_DIVISOR: u64 = 4;
 /// The most retired plans held at once, waiting to be reclaimed.
 pub const RETIRED_ENTRIES: usize = 64;
+/// The most chains one cache may hold configured at once.
+pub const MAX_CONFIGURED_CHAINS: usize = 1000;
 /// Charged with every held plan: its facts, its key and its bookkeeping.
 pub const ENTRY_OVERHEAD: u64 = 1024;
 /// Charged for each configured chain, held or not.
@@ -203,6 +205,15 @@ pub enum Lookup<H> {
 }
 
 /// Why an install was refused. Closed.
+/// Why replacing the configured chain set was refused (leaving the cache untouched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconfigureError {
+    /// More than `MAX_CONFIGURED_CHAINS` chains were requested.
+    TooManyChains,
+    /// The budget cannot cover the additional `SLOT_OVERHEAD` bytes.
+    OverBudget,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// The plan's chain is not configured.
@@ -487,6 +498,120 @@ impl<H: PlanHandle> PlanCache<H> {
             handle: r.handle,
             bytes: r.charge,
         })
+    }
+
+    /// Whether `bytes` fits inside the cache's total budget after subtracting
+    /// fixed overhead and configured chain slots (ignoring transient held plans).
+    pub fn can_fit_with_fixed(&self, bytes: u64) -> bool {
+        let slots = u64::try_from(self.configured.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SLOT_OVERHEAD);
+        let standing = CACHE_FIXED.saturating_add(slots);
+        bytes <= self.budget.limit.saturating_sub(standing)
+    }
+
+    /// Replaces the configured chain set atomically: reserves any extra
+    /// `SLOT_OVERHEAD` bytes BEFORE swapping so a failed reservation leaves the
+    /// cache and budget untouched. Enforces `MAX_CONFIGURED_CHAINS` and
+    /// `RETIRED_ENTRIES`; any unconfigured held plans that do not fit in
+    /// `retired` immediately stay invisible to `lookup` and are moved into
+    /// `retired` by `sweep_unconfigured` as retired slots free up.
+    pub fn set_configured(
+        &mut self,
+        chains: impl IntoIterator<Item = WeightsKey>,
+    ) -> Result<usize, ReconfigureError> {
+        let next: BTreeSet<WeightsKey> = chains.into_iter().collect();
+        if next.len() > MAX_CONFIGURED_CHAINS {
+            return Err(ReconfigureError::TooManyChains);
+        }
+        let old_slots = u64::try_from(self.configured.len())
+            .unwrap_or(0)
+            .saturating_mul(SLOT_OVERHEAD);
+        let new_slots = u64::try_from(next.len())
+            .ok()
+            .and_then(|n| n.checked_mul(SLOT_OVERHEAD))
+            .ok_or(ReconfigureError::OverBudget)?;
+        if new_slots > old_slots {
+            let extra = new_slots - old_slots;
+            if !self.budget.try_take(extra) {
+                return Err(ReconfigureError::OverBudget);
+            }
+        } else if old_slots > new_slots {
+            self.budget.give_back(old_slots - new_slots);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"polis-routing-weights-cache/1");
+        digest.update(self.budget.limit.to_be_bytes());
+        for key in &next {
+            digest.update(key.zid.to_be_bytes());
+            digest.update(key.chain_key.as_bytes());
+        }
+        self.config_digest = digest.finalize().into();
+        self.configured = next;
+        Ok(self.sweep_unconfigured())
+    }
+
+    /// Moves unconfigured entries from `held` into `retired` without exceeding
+    /// `RETIRED_ENTRIES`. Returns how many were retired.
+    pub fn sweep_unconfigured(&mut self) -> usize {
+        if self.retired.len() >= RETIRED_ENTRIES {
+            return 0;
+        }
+        let room = RETIRED_ENTRIES - self.retired.len();
+        let dropped: Vec<WeightsKey> = self
+            .held
+            .keys()
+            .filter(|k| !self.configured.contains(k))
+            .take(room)
+            .copied()
+            .collect();
+        let mut evicted = 0usize;
+        for key in dropped {
+            if let Some(old) = self.held.remove(&key) {
+                self.retired.push_back(Retired {
+                    handle: old.handle,
+                    charge: old.charge,
+                });
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Retires the oldest held plan whose key is not `exclude`, respecting
+    /// `RETIRED_ENTRIES`. Returns the evicted key so callers can schedule reload.
+    pub fn evict_oldest_except(&mut self, exclude: &WeightsKey) -> Option<WeightsKey> {
+        if self.retired.len() >= RETIRED_ENTRIES {
+            return None;
+        }
+        let key = self
+            .held
+            .iter()
+            .filter(|(k, _)| *k != exclude)
+            .min_by_key(|(_, s)| s.installed)
+            .map(|(k, _)| *k)?;
+        let old = self.held.remove(&key)?;
+        self.retired.push_back(Retired {
+            handle: old.handle,
+            charge: old.charge,
+        });
+        Some(key)
+    }
+
+    /// Retires the held plan for `key`, respecting `RETIRED_ENTRIES`.
+    pub fn evict(&mut self, key: &WeightsKey) -> bool {
+        if self.retired.len() >= RETIRED_ENTRIES {
+            return false;
+        }
+        if let Some(old) = self.held.remove(key) {
+            self.retired.push_back(Retired {
+                handle: old.handle,
+                charge: old.charge,
+            });
+            true
+        } else {
+            false
+        }
     }
 
     /// Credits a destroyed plan's charge back to the budget.

@@ -2420,6 +2420,7 @@ fn the_loop_waits_after_the_reaper_and_its_sweeps() {
         passes: Arc::default(),
         failing: Arc::default(),
     };
+    let mut worker = math::start(&cfg, program.steps()).unwrap_or_else(|e| panic!("{e:?}"));
     let passes = program.passes.clone();
     let (locked, ready) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
@@ -2431,9 +2432,12 @@ fn the_loop_waits_after_the_reaper_and_its_sweeps() {
         held.rollback().unwrap();
     });
     ready.recv().unwrap();
-    let took = drive(&cfg, &mut program, Duration::from_secs(60), move || {
-        passes.load(Ordering::Relaxed) > 0
-    });
+    let started = Instant::now();
+    let limit = Duration::from_secs(60);
+    let stop: Stop =
+        Arc::new(move || started.elapsed() > limit || passes.load(Ordering::Relaxed) > 0);
+    assert_eq!(math::drive(&cfg, &mut worker, &mut program, &stop), 0);
+    let took = started.elapsed();
     holder.join().unwrap();
     assert!(took >= Duration::from_secs(4), "{took:?}");
 }

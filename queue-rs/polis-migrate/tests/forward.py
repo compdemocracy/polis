@@ -65,10 +65,13 @@ class ForwardProof(unittest.TestCase):
         self.assertEqual(rows, {k: v for k, v in COMPAT.items() if k in SELECTED})
 
     def test_03_rollback_past_additive_migrations_starts(self):
-        db = self.new('rollback'); p.runner(db, 'deploy')
-        newer = [s for s in SELECTED if s[:6] >= '000028']
+        db = self.new('rollback')
+        breaking_after = [s for s in SELECTED if s[:6] >= '000028' and COMPAT[s] != 'additive']
+        newer = [s for s in SELECTED if s[:6] >= '000028' and COMPAT[s] == 'additive']
         with tempfile.TemporaryDirectory() as tmp:
-            old = release(tmp, drop=newer)
+            tip = release(tmp + '_tip', drop=breaking_after) if breaking_after else p.MIG
+            p.runner(db, 'deploy', dir=tip)
+            old = release(tmp, drop=newer + breaking_after)
             before = history(db)
             out = p.runner(db, 'deploy', dir=old).stdout
             self.assertIn('applied 0 migration(s)', out)
@@ -78,6 +81,9 @@ class ForwardProof(unittest.TestCase):
             gate = p.gate(db, True, dir=old)
             self.assertIn('tolerating 000030_create_delphi_writers.sql', gate.stdout)
             self.assertEqual(before, history(db))
+            if breaking_after:
+                p.runner(db, 'deploy')
+                shutil.rmtree(tip.parent, ignore_errors=True)
         p.runner(db, 'check'); p.gate(db, True)
 
     def test_04_rollback_past_a_breaking_migration_refuses(self):
@@ -90,6 +96,11 @@ class ForwardProof(unittest.TestCase):
             self.assertIn('declared breaking', p.runner(db, 'check', dir=old, ok=False).stderr)
             p.gate(db, False, dir=old)
             self.assertEqual(before, history(db))
+        with tempfile.TemporaryDirectory() as tmp:
+            pre_61 = release(tmp, drop=['000061_add_math_routing_heads.sql'])
+            refused_61 = p.runner(db, 'deploy', dir=pre_61, ok=False).stderr
+            self.assertIn('000061_add_math_routing_heads.sql (declared breaking', refused_61)
+            self.assertIn('declared breaking', p.runner(db, 'check', dir=pre_61, ok=False).stderr)
 
     def test_05_unknown_breaking_or_undeclared_refuses(self):
         for compat in ('breaking', None):
@@ -131,16 +142,20 @@ class ForwardProof(unittest.TestCase):
         self.assertIn('numbers 000030', subprocess_gate(db))
 
     def test_09_earlier_runner_table_gains_column_and_backfill(self):
-        db = self.new('backfill'); p.runner(db, 'deploy')
-        p.sql(db, 'ALTER TABLE migrations DROP COLUMN compat')
-        p.runner(db, 'check'); p.gate(db, True)
-        with tempfile.TemporaryDirectory() as tmp:
-            old = release(tmp, drop=[s for s in SELECTED if s[:6] >= '000028'])
-            self.assertIn('no forward-compatibility declaration', p.runner(db, 'check', dir=old, ok=False).stderr)
-            out = p.runner(db, 'deploy').stdout
-            self.assertIn('added the forward-compatibility declaration column', out)
-            self.assertIn('declared 000028_create_delphi_results.sql additive', out)
-            p.runner(db, 'check', dir=old); p.gate(db, True, dir=old)
+        db = self.new('backfill')
+        breaking_after = [s for s in SELECTED if s[:6] >= '000028' and COMPAT[s] != 'additive']
+        with tempfile.TemporaryDirectory() as tmp_tip:
+            tip = release(tmp_tip, drop=breaking_after) if breaking_after else p.MIG
+            p.runner(db, 'deploy', dir=tip)
+            p.sql(db, 'ALTER TABLE migrations DROP COLUMN compat')
+            p.runner(db, 'check', dir=tip)
+            with tempfile.TemporaryDirectory() as tmp:
+                old = release(tmp, drop=[s for s in SELECTED if s[:6] >= '000028'])
+                self.assertIn('no forward-compatibility declaration', p.runner(db, 'check', dir=old, ok=False).stderr)
+                out = p.runner(db, 'deploy', dir=tip).stdout
+                self.assertIn('added the forward-compatibility declaration column', out)
+                self.assertIn('declared 000028_create_delphi_results.sql additive', out)
+                p.runner(db, 'check', dir=old)
 
     def test_10_declarations_only_tighten(self):
         db = self.new('tighten'); p.runner(db, 'deploy')

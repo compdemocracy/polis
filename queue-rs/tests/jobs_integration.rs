@@ -1555,10 +1555,12 @@ fn cancel_and_death_free_the_scope_and_three_deaths_poison_it() {
     let t = wait_transition(&d, job, "scope_released", 15);
     assert_eq!(t["from"], "cancelled");
     assert_eq!(db.guard(&scope), None, "cancel freed the conversation");
+    // Stop before enqueueing. Otherwise the sleeping daemon can claim the
+    // replacement and spend an attempt on shutdown before its child logs.
+    assert_eq!(d.stop(), Some(0));
     // The same conversation admits a fresh rebuild: cancel -> re-enqueue.
     let (again, _) = db.enqueue("math_rebuild", 1, None, math(), 3);
     assert_ne!(again, job);
-    assert_eq!(d.stop(), Some(0));
 
     // Deaths: a failing child (exit 1), one attempt per job.
     let d = start(
@@ -1568,6 +1570,11 @@ fn cancel_and_death_free_the_scope_and_three_deaths_poison_it() {
     db.wait_state(again, "dead", 60);
     wait_transition(&d, again, "scope_released", 15);
     assert_eq!(db.guard(&scope), None, "death freed the conversation");
+    let attempts = db.attempts(again);
+    assert_eq!(attempts.len(), 3);
+    for attempt in attempts {
+        assert_eq!(attempt.4.as_deref(), Some("stage_failed:1"));
+    }
     let mut dead = vec![again];
     for _ in 0..2 {
         let (j, _) = db.enqueue("math_rebuild", 1, None, math(), 1);

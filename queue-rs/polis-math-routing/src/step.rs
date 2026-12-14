@@ -70,6 +70,9 @@ struct ManifestCapture {
     sha256: String,
     schema: String,
     math_tick: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    modified: Option<i64>,
     t: i64,
 }
 
@@ -173,7 +176,7 @@ impl RoutingStep {
     fn bind(&self, db: &mut Client, job: &JobContext) -> Result<Bound, StepFailure> {
         let m: Manifest = serde_json::from_slice(&job.manifest)
             .map_err(|_| permanent("routing_manifest_unreadable"))?;
-        if m.schema != ADMISSION_SCHEMA
+        if (m.schema != ADMISSION_SCHEMA && m.schema != crate::admission::ADMISSION_SCHEMA_V2)
             || m.kind != job.kind.name()
             || job.kind != crate::KIND
             || m.zid != job.zid

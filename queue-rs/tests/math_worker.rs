@@ -442,10 +442,7 @@ fn an_admission_never_lands_in_a_superseded_chain() {
     let mut db = Db::new();
     let mut c = db.login();
     let k = key("routing-chain");
-    let a = admit(
-        &mut c,
-        &request(MathKind::RoutingWeights, &k, "s1", 1, b"m", 3),
-    );
+    let a = admit(&mut c, &request(MathKind::Repness, &k, "s1", 1, b"m", 3));
     assert!(
         store::end_chain(
             &mut c,
@@ -456,10 +453,7 @@ fn an_admission_never_lands_in_a_superseded_chain() {
         )
         .unwrap()
     );
-    let b = admit(
-        &mut c,
-        &request(MathKind::RoutingWeights, &k, "s2", 2, b"m", 3),
-    );
+    let b = admit(&mut c, &request(MathKind::Repness, &k, "s2", 2, b"m", 3));
     assert!(b.new);
     assert_ne!(b.root_job_id, a.root_job_id, "a new chain");
     assert_eq!(b.previous_job_id, None);
@@ -481,10 +475,7 @@ fn an_admission_never_lands_in_a_superseded_chain() {
     let k2 = k.clone();
     let waiter = std::thread::spawn(move || {
         let mut c = Client::connect(&url, NoTls).unwrap();
-        admit(
-            &mut c,
-            &request(MathKind::RoutingWeights, &k2, "s3", 3, b"m", 3),
-        )
+        admit(&mut c, &request(MathKind::Repness, &k2, "s3", 3, b"m", 3))
     });
     std::thread::sleep(Duration::from_millis(700));
     tx.commit().unwrap();
@@ -874,7 +865,7 @@ fn the_math_mode_claims_only_class_math_compute_and_listed_kinds() {
     let pca = admit(&mut c, &request(MathKind::Pca, &key("a"), "s", 1, b"m", 3));
     let routing = admit(
         &mut c,
-        &request(MathKind::RoutingWeights, &key("b"), "s", 1, b"m", 3),
+        &request(MathKind::Repness, &key("b"), "s", 1, b"m", 3),
     );
     let kmeans = admit(
         &mut c,
@@ -903,9 +894,9 @@ fn the_math_mode_claims_only_class_math_compute_and_listed_kinds() {
         assert_eq!(db.job_state(job), "queued");
     }
     let mut w2 = db.worker(
-        "routing_weights,math_kmeans",
+        "math_repness,math_kmeans",
         Steps::new()
-            .with(TestStep::fixed(MathKind::RoutingWeights))
+            .with(TestStep::fixed(MathKind::Repness))
             .with(TestStep::fixed(MathKind::Kmeans)),
     );
     let mut ran = vec![];

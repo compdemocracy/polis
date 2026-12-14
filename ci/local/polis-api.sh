@@ -98,6 +98,10 @@ if selected native-ordinary; then
   # The first pass runs on test databases as PostgreSQL creates them. An
   # interrupted earlier run may have left the second pass's shape installed.
   cargo run --locked -p polis-api --example older_database_shape -- remove
+  cargo build --locked -p polis-math-routing --bin polis-routing-jobs
+  TARGET_DIR="$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+  export POLIS_ROUTING_JOBS_BIN="$TARGET_DIR/debug/polis-routing-jobs"
+  export POLIS_TEST_SOURCE_AGREE="${POLIS_TEST_SOURCE_AGREE:-+1}"
   cargo test --locked -p polis-api --features db-tests
   node polis-api/conformance/unlisted-vote-exit.mjs
 )
@@ -129,6 +133,10 @@ if selected native-older; then
   # tests create them. It is removed again whatever the tests answer.
   trap 'cargo run --locked -p polis-api --example older_database_shape -- remove' EXIT
   cargo run --locked -p polis-api --example older_database_shape -- install
+  cargo build --locked -p polis-math-routing --bin polis-routing-jobs
+  TARGET_DIR="$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+  export POLIS_ROUTING_JOBS_BIN="$TARGET_DIR/debug/polis-routing-jobs"
+  export POLIS_TEST_SOURCE_AGREE="${POLIS_TEST_SOURCE_AGREE:-+1}"
   POLIS_API_TEST_DATABASE_SHAPE=older cargo test --locked -p polis-api --features db-tests
 )
 fi

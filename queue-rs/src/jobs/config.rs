@@ -166,6 +166,19 @@ impl TransportKind {
     }
 }
 
+/// Opt-in routing weights head configuration attached only by
+/// `polis-routing-jobs`. Absent (`None`) for every other worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingHeadsConfig {
+    pub allowed_zids: Vec<i32>,
+    pub allowed_chain_keys: Vec<String>,
+    pub code_digest: String,
+    pub build_rank: i64,
+    pub every_updates: i32,
+    pub policy: super::math::routing_policy::RoutingHeadPolicy,
+    pub require_dedicated_env: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub dsn: String,
@@ -228,6 +241,8 @@ pub struct Config {
     pub kill_grace: Duration,
     pub reap_interval: Duration,
     pub boot_id: String,
+    /// Opt-in routing weights head scope (`None` outside `polis-routing-jobs`).
+    pub routing_heads: Option<RoutingHeadsConfig>,
     pub container_id: String,
 }
 
@@ -513,6 +528,7 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         kill_grace: Duration::from_secs(kill_grace),
         reap_interval: Duration::from_secs(reap),
         boot_id,
+        routing_heads: None,
         container_id,
         journal_host_file: get("POLIS_JOBS_JOURNAL_HOST_FILE")
             .filter(|s| !s.is_empty())

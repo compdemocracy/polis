@@ -71,8 +71,24 @@ pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Load, String> {
         config::Load::Ready(cfg) => cfg,
         config::Load::Disabled => return Ok(Load::Disabled),
     };
-    let settings = RoutingSettings::from_env(&cfg.env, get)
+    let settings = RoutingSettings::from_env(&cfg.env, &get)
         .map_err(|e| format!("polis_jobs config refused: {e:#}"))?;
+    let runtime = crate::HeadRuntime::from_env(&get)
+        .map_err(|e| format!("polis_jobs config refused: {e:#}"))?;
+    let pairs = settings.chains();
+    let allowed_zids: Vec<i32> = pairs.iter().map(|(z, _)| *z).collect();
+    let allowed_chain_keys: Vec<String> =
+        pairs.iter().map(|(_, k)| k.as_str().to_owned()).collect();
+    let mut cfg = cfg;
+    cfg.routing_heads = Some(config::RoutingHeadsConfig {
+        allowed_zids,
+        allowed_chain_keys,
+        code_digest: CODE_DIGEST.to_owned(),
+        build_rank: runtime.build_rank,
+        every_updates: i32::try_from(settings.every_updates).unwrap_or(i32::MAX),
+        policy: runtime.policy,
+        require_dedicated_env: runtime.require_dedicated_env,
+    });
     Ok(Load::Ready(cfg, settings))
 }
 
@@ -149,6 +165,7 @@ pub struct Routing {
     unavailable: BTreeSet<String>,
     repairs: admission::Repairs,
     deferred: BTreeSet<(i32, math::store::ChainKey, uuid::Uuid)>,
+    runtime: crate::HeadRuntime,
 }
 
 impl Routing {
@@ -161,6 +178,7 @@ impl Routing {
             unavailable: BTreeSet::new(),
             repairs: admission::Repairs::default(),
             deferred: BTreeSet::new(),
+            runtime: crate::HeadRuntime::default(),
         }
     }
 
@@ -187,7 +205,14 @@ impl Program for Routing {
     }
 
     /// The settings were read before the worker started (`load`).
-    fn configure(&mut self, _cfg: &Config) -> Result<()> {
+    fn configure(&mut self, cfg: &Config) -> Result<()> {
+        if let Some(rh) = cfg.routing_heads.as_ref() {
+            self.runtime = crate::HeadRuntime {
+                build_rank: rh.build_rank,
+                policy: rh.policy.clone(),
+                require_dedicated_env: rh.require_dedicated_env,
+            };
+        }
         line(&format!(
             "admitting {} for {} listed conversation(s) under label {:?}, every {} update(s), code {CODE_DIGEST}",
             KIND.name(),
@@ -202,12 +227,15 @@ impl Program for Routing {
     }
 
     fn admit(&mut self, worker: &mut Worker, pace: &mut Pace) -> Result<()> {
-        let report = admission::pass_with_repairs(
+        let mode = worker.routing_schema_mode();
+        let report = admission::pass_with_mode(
             worker.db()?,
             &mut self.pool,
             &self.settings,
             pace,
             &mut self.repairs,
+            mode,
+            &self.runtime,
         );
         // What failed, also when the pass itself did.
         for (about, e) in self.said.new_ones(pace.failing()) {

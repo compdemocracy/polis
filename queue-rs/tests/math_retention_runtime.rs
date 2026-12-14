@@ -141,6 +141,17 @@ impl Db {
         }
     }
 
+    // Direct routing admissions in a shared math environment are legacy
+    // operations. Reverse only this isolated database before creating them
+    // so the admissions and the sweep still use the restricted worker.
+    fn restore_legacy_routing(&mut self) {
+        self.admin
+            .batch_execute(include_str!(
+                "../../server/postgres/migrations/down/000061_remove_math_routing_heads.sql"
+            ))
+            .unwrap();
+    }
+
     fn worker_url(&self) -> String {
         url_for(&self.name, LOGIN)
     }
@@ -1532,6 +1543,7 @@ fn input_sweep_preserves_atoms_routing_inputs_and_prevents_reuse_race() {
             .unwrap();
     }
 
+    db.restore_legacy_routing();
     // Admit a routing_weights job on the same conversation zid=1 with its own unique input!
     let routing_input = b"{\"schema\":\"polis-routing.capture/1\",\"zid\":1}";
     let routing_digest = sha256_hex(routing_input);
@@ -1804,6 +1816,7 @@ fn input_sweep_fails_closed_on_missing_or_corrupt_manifest_and_respects_200_boun
         )
         .unwrap();
 
+    db.restore_legacy_routing();
     // Admit 205 real routing_weights root jobs on zid=1 via store::admit so total admissions > 200.
     let man_bytes =
         serde_json::to_vec(&json!({"schema": "polis-math.routing-admission/1"})).unwrap();

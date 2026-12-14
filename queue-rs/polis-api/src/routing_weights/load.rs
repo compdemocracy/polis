@@ -78,6 +78,13 @@ pub(crate) const ENV_DATABASE_URL: &str = "POLIS_API_ROUTING_WEIGHTS_DATABASE_UR
 pub(crate) const ENV_PASSWORD_FILE: &str = "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE";
 /// The cache's byte budget (default `DEFAULT_CACHE_BYTES`, 256 MiB).
 pub(crate) const ENV_CACHE_BYTES: &str = "POLIS_API_ROUTING_PLAN_CACHE_BYTES";
+/// Optional filter over deployed conversation codes. Missing or unreadable
+/// filters evict all configured plans on the next background reload.
+pub(crate) const ENV_CONVERSATIONS_FILE: &str = "POLIS_API_ROUTING_CONVERSATIONS_FILE";
+/// Upper bound on refused-refresh retries dispatched per `WAIT_SLICE`.
+const MAX_DIRTY_RETRIES_PER_SLICE: usize = 4;
+/// Maximum retry delay for a transiently refused cache refresh.
+const MAX_DIRTY_BACKOFF: Duration = Duration::from_secs(30);
 /// The name the loader's connection gives the database.
 pub(crate) const APPLICATION_NAME: &str = "polis-api-routing-weights/1";
 /// `statement_timeout` on the loader's connection.
@@ -135,6 +142,20 @@ AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT') ORDER BY c.relname LIMI
 /// The one statement: for each wanted chain, the newest result among the
 /// chains of its key, the active chain's first, through the view; the
 /// output only when the reader would accept its length.
+/// Lightweight metadata-only reconcile check on the restricted view: fetches
+/// ONLY job_id, output_sha256, and chain_state (zero output bytes) so a loader
+/// repairs lost NOTIFYs after a worker crash without reading plan bytes on
+/// unchanged chains, and evicts chains absent from the authoritative view.
+pub(crate) const CHECK_STATEMENT: &str = "\
+WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
+SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, r.output_sha256, r.chain_state \
+FROM want w CROSS JOIN LATERAL ( \
+ SELECT v.job_id, v.output_sha256, v.chain_state \
+ FROM public.math_routing_weights v \
+ WHERE v.env = $1::text AND v.chain_key = w.chain_key AND v.zid = w.zid \
+ ORDER BY (v.chain_state = 'active') DESC, v.order_key DESC, v.job_id \
+ LIMIT 1) r";
+
 pub(crate) const READ_STATEMENT: &str = "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
 SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, uuid_send(r.root_job_id) AS root_job_id, \
@@ -280,6 +301,17 @@ impl From<Poisoned> for Ended {
     }
 }
 
+/// Off-request allowlist reloader invoked on the loader thread once per
+/// `WAIT_SLICE` (both while connected and while disconnected): `connected`
+/// indicates whether a database session is live. Returns `Some(chains)` only
+/// when the active configured set changed.
+pub(crate) type AllowlistReloader = Box<dyn FnMut(bool) -> Option<Vec<Chain>> + Send>;
+
+struct DirtyRetry {
+    failures: u32,
+    next_at: Instant,
+}
+
 /// The loader.
 pub(crate) struct Loader {
     connector: Connector,
@@ -291,6 +323,11 @@ pub(crate) struct Loader {
     hooks: Box<dyn Hooks>,
     backoff: fn(u32) -> Duration,
     log: LogSink,
+    reloader: Option<AllowlistReloader>,
+    dirty: BTreeMap<WeightsKey, DirtyRetry>,
+    /// `(job_id, chain_state)` of plans refused as unfittable so periodic
+    /// reconciliation does not re-read the same oversized result forever.
+    refused_meta: BTreeMap<WeightsKey, ([u8; 16], [u8; 32], polis_routing_draw::chain::ChainState)>,
 }
 
 /// The named backoff after a failed read, with this process's jitter.
@@ -318,6 +355,9 @@ impl Loader {
             hooks: Box::new(NoHooks),
             backoff,
             log: Arc::new(to_stderr),
+            reloader: None,
+            dirty: BTreeMap::new(),
+            refused_meta: BTreeMap::new(),
         }
     }
 
@@ -338,6 +378,10 @@ impl Loader {
     }
     pub(crate) fn with_backoff(mut self, backoff: fn(u32) -> Duration) -> Self {
         self.backoff = backoff;
+        self
+    }
+    pub(crate) fn with_reloader(mut self, reloader: AllowlistReloader) -> Self {
+        self.reloader = Some(reloader);
         self
     }
 
@@ -363,7 +407,12 @@ impl Loader {
                     }));
                     let until = Instant::now() + wait;
                     while Instant::now() < until && !self.stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(WAIT_SLICE.min(until - Instant::now()));
+                        if self.poll_allowlist_offline().is_err() {
+                            return;
+                        }
+                        std::thread::sleep(
+                            WAIT_SLICE.min(until.saturating_duration_since(Instant::now())),
+                        );
                     }
                 }
             }
@@ -429,10 +478,12 @@ impl Loader {
             "chains_configured": self.chains.len(),
         }));
         self.hooks.at(Stage::Listening, backend);
+        self.poll_allowlist_connected(client, false)?;
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
-        self.read(client, &all, "connect")?;
+        self.read(client, &all, "connect", false)?;
         *failures = 0;
         self.hooks.at(Stage::ReadAll, backend);
+        let mut last_reconcile = Instant::now();
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -478,11 +529,76 @@ impl Loader {
             if client.is_closed() {
                 return Err(Ended::Database("connection".into()));
             }
+            self.poll_allowlist_connected(client, true)?;
             for key in pending {
-                self.read(client, &[key], "notice")?;
+                if self.chains.contains_key(&key) {
+                    self.read(client, &[key], "notice", false)?;
+                }
             }
             self.cache.reclaim()?;
+            self.retry_dirty(client)?;
+            if last_reconcile.elapsed() >= Duration::from_millis(500) && !self.chains.is_empty() {
+                last_reconcile = Instant::now();
+                self.reconcile_metadata(client)?;
+            }
         }
+    }
+
+    /// Compares small batches of configured keys' `(job_id, chain_state)`
+    /// against `public.math_routing_weights` without fetching plan bytes;
+    /// fetches only changed keys and evicts keys missing from the view.
+    fn reconcile_metadata(&mut self, client: &mut Client) -> Result<(), Ended> {
+        let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
+        let mut changed = Vec::new();
+        for batch in all.chunks(64) {
+            let zids: Vec<i32> = batch.iter().map(|k| k.zid).collect();
+            let chain_keys: Vec<String> = batch.iter().map(|k| k.chain_key.to_hex()).collect();
+            client.set_deadline(Some(Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT));
+            let rows = client.query(CHECK_STATEMENT, &[&self.env, &zids, &chain_keys]);
+            client.set_deadline(None);
+            let rows = rows?;
+            let mut seen = BTreeSet::new();
+            for row in &rows {
+                let Some(key) = row_key(row) else { continue };
+                seen.insert(key);
+                let Ok(job_bytes) = row.try_get::<_, Vec<u8>>("job_id") else {
+                    continue;
+                };
+                let Ok(job_id): Result<[u8; 16], _> = job_bytes.try_into() else {
+                    continue;
+                };
+                let Ok(sha_str) = row.try_get::<_, String>("output_sha256") else {
+                    continue;
+                };
+                let Some(output_sha) = decode_sha256_hex(&sha_str) else {
+                    changed.push(key);
+                    continue;
+                };
+                let Ok(state_str) = row.try_get::<_, String>("chain_state") else {
+                    continue;
+                };
+                let Some(chain_state) = polis_routing_draw::chain::ChainState::parse(&state_str)
+                else {
+                    continue;
+                };
+                let meta = (job_id, output_sha, chain_state);
+                if self.cache.held_meta(&key)? != Some(meta)
+                    && self.refused_meta.get(&key) != Some(&meta)
+                {
+                    changed.push(key);
+                }
+            }
+            for key in batch {
+                if !seen.contains(key) {
+                    self.refused_meta.remove(key);
+                    let _ = self.cache.evict(key)?;
+                }
+            }
+        }
+        if !changed.is_empty() {
+            self.read(client, &changed, "reconcile", false)?;
+        }
+        Ok(())
     }
 
     /// Reads `keys` in one statement, then each chain that found no room
@@ -493,9 +609,10 @@ impl Loader {
         client: &mut Client,
         keys: &[WeightsKey],
         trigger: &str,
+        allow_evict_on_pressure: bool,
     ) -> Result<(), Ended> {
-        for key in self.read_once(client, keys, trigger)? {
-            self.read_once(client, &[key], trigger)?;
+        for key in self.read_once(client, keys, trigger, allow_evict_on_pressure)? {
+            self.read_once(client, &[key], trigger, allow_evict_on_pressure)?;
         }
         Ok(())
     }
@@ -514,6 +631,7 @@ impl Loader {
         client: &mut Client,
         keys: &[WeightsKey],
         trigger: &str,
+        allow_evict_on_pressure: bool,
     ) -> Result<Vec<WeightsKey>, Ended> {
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -525,11 +643,33 @@ impl Loader {
             .saturating_mul(u64::try_from(keys.len()).unwrap_or(u64::MAX))
             .saturating_add(MAX_READ_PEAK_BYTES);
         let cache = Arc::clone(&self.cache);
-        let Some(rows_and_read) = cache.reserve(all)? else {
+        let mut rows_and_read = cache.reserve(all)?;
+        if rows_and_read.is_none() {
             if keys.len() > 1 {
                 return Ok(keys.to_vec());
             }
-            self.stats.refused.fetch_add(1, Ordering::Relaxed);
+            let key = keys[0];
+            let needed = all.saturating_add(CONNECTION_FIXED);
+            // Evict a bystander ONLY on demonstrated pressure when the single
+            // read can actually fit inside the cache's standing budget.
+            if allow_evict_on_pressure
+                && cache.can_fit_with_fixed(needed)?
+                && let Some(bystander) = cache.evict_oldest_except(&key)?
+            {
+                self.mark_dirty(bystander);
+                rows_and_read = cache.reserve(all)?;
+            }
+            if rows_and_read.is_none() {
+                self.stats.refused.fetch_add(1, Ordering::Relaxed);
+                if cache.can_fit_with_fixed(needed)? {
+                    self.mark_dirty(key);
+                } else {
+                    self.dirty.remove(&key);
+                }
+                return Ok(Vec::new());
+            }
+        }
+        let Some(rows_and_read) = rows_and_read else {
             return Ok(Vec::new());
         };
         let zids: Vec<i32> = keys.iter().map(|k| k.zid).collect();
@@ -542,26 +682,100 @@ impl Loader {
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
         let (mut found, mut installed, mut unchanged, mut refused) = (BTreeSet::new(), 0, 0, 0);
         let mut aside = Vec::new();
+        let mut latest_order_key: Option<i64> = None;
         for row in &rows {
-            if let Some(key) = row_key(row) {
+            let rk = row_key(row);
+            if let Some(key) = rk {
                 found.insert(key);
             }
             let Some(held) = self.held(row) else {
+                // Malformed or invalid row: clear any dirty retry so it never
+                // spins or evicts healthy bystanders until a new NOTIFY lands.
+                if let Some(key) = rk {
+                    self.dirty.remove(&key);
+                    if let Ok(jb) = row.try_get::<_, Vec<u8>>("job_id")
+                        && let Ok(jid) = <[u8; 16]>::try_from(jb)
+                        && let Ok(sha_s) = row.try_get::<_, String>("output_sha256")
+                        && let Some(sha) = decode_sha256_hex(&sha_s)
+                        && let Ok(st) = row.try_get::<_, String>("chain_state")
+                        && let Some(cs) = polis_routing_draw::chain::ChainState::parse(&st)
+                    {
+                        self.refused_meta.insert(key, (jid, sha, cs));
+                    }
+                }
                 refused += 1;
                 continue;
             };
-            let Some(part) = cache.reserve(held.charge())? else {
+            let key = *held.key();
+            let charge = held.charge();
+            let order_key = held.update().order_key;
+            let mut part = cache.reserve(charge)?;
+            if part.is_none() && keys.len() == 1 && allow_evict_on_pressure {
+                let needed = all.saturating_add(CONNECTION_FIXED).saturating_add(charge);
+                if cache.can_fit_with_fixed(needed)?
+                    && let Some(bystander) = cache.evict_oldest_except(&key)?
+                {
+                    self.mark_dirty(bystander);
+                    part = cache.reserve(charge)?;
+                }
+            }
+            let Some(part) = part else {
                 if keys.len() > 1 {
-                    aside.push(*held.key());
+                    aside.push(key);
                 } else {
                     refused += 1;
+                    let needed = all.saturating_add(CONNECTION_FIXED).saturating_add(charge);
+                    if cache.can_fit_with_fixed(needed)? {
+                        self.mark_dirty(key);
+                    } else {
+                        // A plan that cannot fit beside one read reservation
+                        // even in an empty cache must not be retried forever.
+                        self.dirty.remove(&key);
+                        self.refused_meta.insert(
+                            key,
+                            (
+                                held.update().job_id,
+                                held.update().output_sha256,
+                                held.update().chain_state,
+                            ),
+                        );
+                    }
                 }
                 continue;
             };
+            let meta = (
+                held.update().job_id,
+                held.update().output_sha256,
+                held.update().chain_state,
+            );
             match cache.install(PlanRef::new(held), part)? {
-                Ok(_) => installed += 1,
-                Err(Refused::Unchanged) => unchanged += 1,
-                Err(_) => refused += 1,
+                Ok(_) => {
+                    installed += 1;
+                    latest_order_key =
+                        Some(latest_order_key.map_or(order_key, |m| m.max(order_key)));
+                    self.dirty.remove(&key);
+                    self.refused_meta.remove(&key);
+                }
+                Err(Refused::Unchanged) => {
+                    unchanged += 1;
+                    self.dirty.remove(&key);
+                    self.refused_meta.remove(&key);
+                }
+                Err(Refused::OverShare) => {
+                    refused += 1;
+                    self.dirty.remove(&key);
+                    self.refused_meta.insert(key, meta);
+                }
+                Err(Refused::RetiredFull | Refused::ReservationShort) => {
+                    refused += 1;
+                    self.mark_dirty(key);
+                }
+                Err(_) => {
+                    // Permanent refusal (OverShare, NotConfigured, Older):
+                    // explicit terminal state clears dirty retry.
+                    refused += 1;
+                    self.dirty.remove(&key);
+                }
             }
         }
         drop(rows);
@@ -571,6 +785,11 @@ impl Loader {
         let mut without = 0u64;
         for key in keys.iter().filter(|k| !found.contains(*k)) {
             without += 1;
+            // Authoritative empty read: evict any previously held plan immediately
+            // rather than waiting for the periodic reconcile check.
+            self.dirty.remove(key);
+            self.refused_meta.remove(key);
+            let _ = cache.evict(key)?;
             let Some(chain) = self.chains.get(key) else {
                 continue;
             };
@@ -598,8 +817,112 @@ impl Loader {
             "unchanged": unchanged,
             "refused": refused,
             "read_again_alone": aside.len(),
+            "latest_order_key": latest_order_key,
         }));
         Ok(aside)
+    }
+
+    fn mark_dirty(&mut self, key: WeightsKey) {
+        if !self.chains.contains_key(&key) {
+            return;
+        }
+        let failures = self
+            .dirty
+            .get(&key)
+            .map_or(1, |entry| entry.failures.saturating_add(1));
+        let shift = failures.saturating_sub(1).min(6);
+        let delay = WAIT_SLICE
+            .saturating_mul(1u32 << shift)
+            .min(MAX_DIRTY_BACKOFF);
+        self.dirty.insert(
+            key,
+            DirtyRetry {
+                failures,
+                next_at: Instant::now() + delay,
+            },
+        );
+    }
+
+    fn apply_allowlist_update(&mut self, next_list: Vec<Chain>) -> Result<Vec<WeightsKey>, Ended> {
+        let next_map: BTreeMap<WeightsKey, Chain> =
+            next_list.into_iter().map(|c| (c.key(), c)).collect();
+        let evicted = match self.cache.reconfigure(next_map.keys().copied())? {
+            Ok(n) => n,
+            Err(err) => {
+                self.log(serde_json::json!({
+                    "event": "routing_weights_reconfigure_refused",
+                    "env": self.env,
+                    "reason": format!("{err:?}"),
+                    "chains_requested": next_map.len(),
+                    "chains_kept": self.chains.len(),
+                }));
+                return Ok(Vec::new());
+            }
+        };
+        let added: Vec<WeightsKey> = next_map
+            .keys()
+            .filter(|k| !self.chains.contains_key(k))
+            .copied()
+            .collect();
+        self.chains = next_map;
+        self.dirty.retain(|k, _| self.chains.contains_key(k));
+        self.log(serde_json::json!({
+            "event": "routing_weights_reconfigured",
+            "env": self.env,
+            "chains_configured": self.chains.len(),
+            "evicted": evicted,
+            "added": added.len(),
+        }));
+        Ok(added)
+    }
+
+    fn poll_allowlist_offline(&mut self) -> Result<(), Ended> {
+        let Some(reloader) = self.reloader.as_mut() else {
+            return Ok(());
+        };
+        if let Some(next_list) = reloader(false) {
+            let _ = self.apply_allowlist_update(next_list)?;
+        }
+        Ok(())
+    }
+
+    fn poll_allowlist_connected(
+        &mut self,
+        client: &mut Client,
+        read_added: bool,
+    ) -> Result<(), Ended> {
+        let Some(reloader) = self.reloader.as_mut() else {
+            return Ok(());
+        };
+        let Some(next_list) = reloader(true) else {
+            return Ok(());
+        };
+        let added = self.apply_allowlist_update(next_list)?;
+        if read_added && !added.is_empty() {
+            self.read(client, &added, "reconfigure", false)?;
+        }
+        Ok(())
+    }
+
+    fn retry_dirty(&mut self, client: &mut Client) -> Result<(), Ended> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let _ = self.cache.reclaim()?;
+        let now = Instant::now();
+        let due: Vec<WeightsKey> = self
+            .dirty
+            .iter()
+            .filter(|(k, entry)| self.chains.contains_key(k) && now >= entry.next_at)
+            .map(|(k, _)| *k)
+            .take(MAX_DIRTY_RETRIES_PER_SLICE)
+            .collect();
+        for key in due {
+            // Try without evicting first; read_once evicts at most one
+            // bystander ONLY on demonstrated budget pressure!
+            self.read(client, &[key], "retry", true)?;
+        }
+        Ok(())
     }
 
     fn log(&self, line: serde_json::Value) {
@@ -663,4 +986,15 @@ pub(crate) fn spawn(loader: Loader) -> std::io::Result<std::thread::JoinHandle<(
     std::thread::Builder::new()
         .name("polis-api-routing-weights-loader".into())
         .spawn(move || loader.run())
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
