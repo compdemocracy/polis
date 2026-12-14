@@ -9,7 +9,7 @@ RUN sh /tmp/distrust-ca.sh && rm /tmp/distrust-ca.sh
 FROM trust AS runtime
 
 WORKDIR /app
-COPY . .
+COPY deps.edn ./
 
 # Install clojure and fetch dependencies.
 # Retry the Maven Central classpath fetch: it intermittently fails with
@@ -23,5 +23,7 @@ RUN for attempt in 1 2 3; do \
       fi; \
       echo "retrying in 5s..."; sleep 5; \
     done
+
+COPY . .
 
 CMD ["./bin/run"]

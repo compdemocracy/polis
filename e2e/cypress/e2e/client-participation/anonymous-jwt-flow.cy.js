@@ -1,3 +1,4 @@
+import { decodeJwtSegment } from '../../support/auth-helpers.js'
 /**
  * Test for anonymous participation JWT flow
  * Verifies that anonymous participants receive JWT tokens when they vote
@@ -62,7 +63,7 @@ describe('Anonymous Participation JWT Flow', function () {
         expect(parts).to.have.length(3)
 
         // Decode payload
-        const payload = JSON.parse(atob(parts[1]))
+        const payload = decodeJwtSegment(parts[1])
         expect(payload.anonymous_participant).to.be.true
         expect(payload.sub).to.match(/^anon:/)
       })

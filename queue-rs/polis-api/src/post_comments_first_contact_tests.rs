@@ -450,18 +450,21 @@ fn answered_with_its_author(stage: &Stage, before: [i64; 4], text: &str, body: &
     assert!(value["tid"].as_i64().is_some(), "{body}");
 }
 
+#[cfg(feature = "paused-clock-tests")]
 #[test]
 fn a_tokenless_first_comment_shortens_its_wait_after_slow_admission() {
     let stage = stage("comment_slow_admission");
     check_wait_after_slow_admission(&stage, None);
 }
 
+#[cfg(feature = "paused-clock-tests")]
 #[test]
 fn a_rejoining_first_comment_shortens_its_wait_after_slow_admission() {
     let stage = stage_with_row_gone("comment_rejoin_slow_admission");
     check_wait_after_slow_admission(&stage, Some(&member_token(&stage, 3, 1)));
 }
 
+#[cfg(feature = "paused-clock-tests")]
 fn check_wait_after_slow_admission(stage: &Stage, token: Option<&str>) {
     use std::sync::atomic::Ordering::SeqCst;
     use tokio::time::{advance, timeout};

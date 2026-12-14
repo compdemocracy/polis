@@ -58,8 +58,10 @@ import json, os, sys
 argv = sys.argv[1:]
 shape = os.environ.get("POLIS_API_TEST_DATABASE_SHAPE", "")
 threads = os.environ.get("RUST_TEST_THREADS", "")
+pmin = os.environ.get("P027_PORT_MIN", "")
+pmax = os.environ.get("P027_PORT_MAX", "")
 with open(os.environ["STUB_LOG"], "a") as fh:
-    fh.write(json.dumps(["cargo", *argv, f"SHAPE={{shape}}", f"THREADS={{threads}}"]) + "\\n")
+    fh.write(json.dumps(["cargo", *argv, f"SHAPE={{shape}}", f"THREADS={{threads}}", f"P027={{pmin}}-{{pmax}}"]) + "\\n")
 if argv[:1] == ["tree"]:
     print("polis-api v0.1.0")
 if os.environ.get("STUB_FAIL_OLDER_TESTS") == "1" and shape == "older" and argv[:1] == ["test"]:
@@ -139,6 +141,9 @@ class Checkout:
             if k not in (
                 "POLIS_API_TEST_DATABASE_URL",
                 "POLIS_AUTH_TEST_DATABASE_URL",
+                "POLIS_API_OLDER_TEST_DATABASE_URL",
+                "POLIS_API_OLDER_P027_PORT_MIN",
+                "POLIS_API_OLDER_P027_PORT_MAX",
                 "POLIS_API_TEST_IMAGE",
                 "IMPORTANCE_API_IMAGE",
                 "POLIS_VERSION_SERVER_IMAGE",
@@ -257,7 +262,7 @@ class PolisApiPartsTest(unittest.TestCase):
                 proc, calls = self.c.run(*argv, STUB_FAIL_OLDER_TESTS="1")
                 self.assertEqual(proc.returncode, 17, proc.stdout)
                 older_calls = [c for c in calls if "older_database_shape" in c]
-                self.assertEqual([c[-3] for c in older_calls], ["remove", "install", "remove"], older_calls)
+                self.assertEqual([c[-4] for c in older_calls], ["remove", "install", "remove"], older_calls)
 
     def test_occupied_compose_project_blocks_only_serial_and_images(self) -> None:
         for project in ("statement-importance-ci", "shadow-stack-ci"):
@@ -324,6 +329,31 @@ class PolisApiPartsTest(unittest.TestCase):
         self.assertNotEqual(evaluate(missing), 0)
         extra = {job: {"result": "success"} for job in (*job_ids, "api-extra")}
         self.assertNotEqual(evaluate(extra), 0)
+
+
+    def test_parallel_db_shapes_keep_features_threads_and_disjoint_ports(self) -> None:
+        proc, calls = self.c.run(
+            "--part",
+            "native",
+            POLIS_API_OLDER_TEST_DATABASE_URL="postgresql://postgres@127.0.0.1:25472/polis_api_test",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        test_runs = [c for c in calls if c[:2] == ["cargo", "test"] and "--no-run" not in c and "--release" not in c]
+        self.assertEqual(len(test_runs), 2, test_runs)
+        for cmd in test_runs:
+            self.assertIn("db-tests,paused-clock-tests", cmd)
+            self.assertIn("THREADS=2", cmd)
+        older_runs = [c for c in test_runs if "SHAPE=older" in c]
+        ordinary_runs = [c for c in test_runs if "SHAPE=" in c]
+        self.assertEqual(len(older_runs), 1)
+        self.assertEqual(len(ordinary_runs), 1)
+        self.assertIn("P027=25940-25949", older_runs[0])
+        self.assertIn("P027=-", ordinary_runs[0])
+        rel_runs = [c for c in calls if c[:3] == ["cargo", "test", "--release"]]
+        self.assertEqual(len(rel_runs), 1)
+        self.assertIn("--bin", rel_runs[0])
+        self.assertIn("db-tests", rel_runs[0])
+        self.assertNotIn("db-tests,paused-clock-tests", rel_runs[0])
 
 
 if __name__ == "__main__":

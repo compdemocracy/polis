@@ -23,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 (cd queue-rs && cargo fmt --all --check && cargo test --locked --lib && cargo build --locked -p polis-migrate) 2>&1 | tee "$proof/rust.log"
 if [[ -z "${WRITER_PROOF_BASE:-}" ]]; then
- docker build --build-context queue-rs=queue-rs -t "$base" delphi > "$proof/dependencies-build.log" 2>&1
+ docker build --build-context queue-rs=queue-rs --build-arg USE_CPU_TORCH=true -t "$base" delphi > "$proof/dependencies-build.log" 2>&1
 fi
 mkdir -p "$proof/binary" "$proof/linux-target"
 docker run --rm --name "${COMPOSE_PROJECT_NAME}-build" \

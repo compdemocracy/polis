@@ -7,51 +7,11 @@ concurrency:
 on:
   push:
     branches: [ edge, stable ]
-    paths: &paths
-      - 'delphi/**/*.py'
-      - 'delphi/requirements*.txt'
-      - 'delphi/Dockerfile'
-      - 'scripts/*install.sh'
-      - 'scripts/application_stop.sh'
-      - 'scripts/validate_service.sh'
-      - 'scripts/test-deploy-hooks.sh'
-      - 'scripts/vote-writer-probe.py'
-      - 'file-server/nginx/render-rust-api.sh'
-      - 'file-server/nginx/rust-api/**'
-      - 'scripts/topic-report-environment.py'
-      - 'scripts/tests/test_topic_report_compose.py'
-      - 'scripts/tests/test_vote_writer_compose.py'
-      # The vote writer's cache bound is checked against polis-api's PCA cache default.
-      - 'queue-rs/polis-api/src/pca.rs'
-      - 'deploy/build-images.sh'
-      - 'deploy/build-on-box.sh'
-      - 'scripts/run-import-dry-run.py'
-      - 'docker-compose*.yml'
-      - '.github/workflows/python-ci.yml'
-      - 'ci/test-migrations.sh'
-      - 'ci/local/delphi-python.sh'
-      - 'ci/local/delphi_python_results.py'
-      - 'ci/tests/test_delphi_python_results.py'
-      - 'ci/local/delphi-test-durations.json'
-      - 'ci/local/test-images.sh'
-      - '.github/workflows/test-images.yml'
-      - 'docker-compose.test.yml'
-      - 'server/Dockerfile-db'
-      - 'server/postgres/**'
-      - 'queue-rs/polis-migrate/**'
-      # The routing equation's recorded fixtures, read by the Python drift test.
-      - 'queue-rs/polis-routing-equation/tests/fixtures/**'
-      # server/src so a new server-side wildcard runs the projection-gate sweep
-      - 'server/src/**'
-      # Representative payload tests execute the probe planner and independent gate.
-      - 'ci/private_cert/**'
-      - 'ci/probe_box/**'
   pull_request:
     branches:
       - edge
       - stable
       - 'jc/**'
-    paths: *paths
   # Manual trigger: lets repo write-access users run CI on any branch
   # (including spr/edge/* stack branches, which `pull_request` no longer
   # auto-triggers for). UI: Actions → Delphi Python Tests → "Run workflow".
@@ -67,7 +27,69 @@ jobs:
   # counts and combines coverage. Each shard's artifact carries the run attempt in
   # its name: a re-run shard adds an artifact beside the first attempt's, and the
   # combine keeps only the latest attempt of each shard.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
+      delphi: ${{ steps.filter.outputs.delphi }}
+      delphi_action: ${{ steps.filter.outputs.delphi_action }}
+      delphi_rule: ${{ steps.filter.outputs.delphi_rule }}
+      delphi_reason: ${{ steps.filter.outputs.delphi_reason }}
+      deploy_hooks: ${{ steps.filter.outputs.deploy_hooks }}
+      deploy_hooks_action: ${{ steps.filter.outputs.deploy_hooks_action }}
+      deploy_hooks_rule: ${{ steps.filter.outputs.deploy_hooks_rule }}
+      deploy_hooks_reason: ${{ steps.filter.outputs.deploy_hooks_reason }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Observe whether Delphi or deploy-hook paths changed (skips off)
+      id: filter
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        python3 ci/workflow_path_filter.py match \
+          --workflow python-ci \
+          --mode observe \
+          --event "$EVENT" \
+          --base-sha "$BASE_SHA" \
+          --github-output "$GITHUB_OUTPUT"
+
+  deploy-hooks:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install host test dependencies
+      run: >-
+        python3 -m pip install --quiet
+        pytest==9.1.1
+        pytest-xdist==3.8.0
+        pyyaml==6.0.3
+        'numpy>=1.26.4,<2.0'
+        'pandas>=2.1.4'
+        'scikit-learn>=1.4.2'
+        'scipy>=1.12.0'
+        psycopg2-binary==2.9.10
+        'sqlalchemy>=2.0.36'
+        'python-dotenv>=0.21.0'
+    - name: Run standalone deploy-hook and Compose tests
+      run: bash scripts/test-deploy-hooks-host.sh
+
   images:
+    needs: changes
     uses: ./.github/workflows/test-images.yml
     with:
       # The suite runs against Postgres and the delphi image (math-python runs it too).
@@ -75,7 +97,7 @@ jobs:
 
   shard:
     name: test shard ${{ matrix.shard }}
-    needs: images
+    needs: [changes, images]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -118,17 +140,44 @@ jobs:
         if-no-files-found: ignore
 
   test:
-    needs: shard
+    needs: [changes, images, shard, deploy-hooks]
     if: always()
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
-    - name: Every shard passed
+    - name: Verify required Delphi and deploy-hook status (observation mode; skips off)
       run: |
-        echo "shards: ${{ needs.shard.result }}"
-        test "${{ needs.shard.result }}" = success
+        python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
+          --name deploy-hooks \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.deploy_hooks }}" \
+          --result "${{ needs.deploy-hooks.result }}" \
+          --proposed-action "${{ needs.changes.outputs.deploy_hooks_action }}" \
+          --matched-rule "${{ needs.changes.outputs.deploy_hooks_rule }}" \
+          --reason "${{ needs.changes.outputs.deploy_hooks_reason }}"
+        python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
+          --name images \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.delphi }}" \
+          --result "${{ needs.images.result }}" \
+          --proposed-action "${{ needs.changes.outputs.delphi_action }}" \
+          --matched-rule "${{ needs.changes.outputs.delphi_rule }}" \
+          --reason "${{ needs.changes.outputs.delphi_reason }}"
+        python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
+          --name shard \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.delphi }}" \
+          --result "${{ needs.shard.result }}" \
+          --proposed-action "${{ needs.changes.outputs.delphi_action }}" \
+          --matched-rule "${{ needs.changes.outputs.delphi_rule }}" \
+          --reason "${{ needs.changes.outputs.delphi_reason }}"
 
     - name: Download shard results
       uses: actions/download-artifact@v4

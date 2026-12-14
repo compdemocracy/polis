@@ -1,3 +1,4 @@
+import { decodeJwtSegment } from '../../support/auth-helpers.js'
 /**
  * Test for legacy cookie authentication flow
  * Tests that participants with permanent cookies (pc) are recognized and issued JWTs
@@ -95,7 +96,7 @@ describe('Legacy Cookie Authentication', function () {
 
         // Decode and check token
         const parts = token.split('.')
-        const payload = JSON.parse(atob(parts[1]))
+        const payload = decodeJwtSegment(parts[1])
         cy.log('JWT payload:', JSON.stringify(payload))
       } else {
         cy.log('⚠️ No JWT issued - legacy cookie might not exist in database')
@@ -181,7 +182,7 @@ describe('Legacy Cookie Authentication', function () {
         if (res.body.auth?.token) {
           // Decode JWT to check XID claim
           const parts = res.body.auth.token.split('.')
-          const payload = JSON.parse(atob(parts[1]))
+          const payload = decodeJwtSegment(parts[1])
           console.log('JWT claims:', {
             xid: payload.xid,
             xid_participant: payload.xid_participant,
@@ -204,7 +205,7 @@ describe('Legacy Cookie Authentication', function () {
       const token = win.localStorage.getItem(`participant_token_${conversationId}`)
       if (token) {
         const parts = token.split('.')
-        const payload = JSON.parse(atob(parts[1]))
+        const payload = decodeJwtSegment(parts[1])
 
         if (payload.xid === xid) {
           cy.log('✅ XID preserved in JWT from legacy cookie flow')

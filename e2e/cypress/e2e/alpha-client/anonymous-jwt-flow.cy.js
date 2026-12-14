@@ -1,3 +1,4 @@
+import { decodeJwtSegment } from '../../support/auth-helpers.js'
 /**
  * Test for anonymous participation JWT flow (alpha client)
  * Verifies that anonymous participants receive JWT tokens when they vote
@@ -54,7 +55,7 @@ describe('Alpha Client: Anonymous Participation JWT Flow', function () {
 
         // decode via browser window for reliability
         cy.window().then((win) => {
-          const payload = JSON.parse(win.atob(parts[1]))
+          const payload = decodeJwtSegment(parts[1], win.atob.bind(win))
           expect(payload.anonymous_participant).to.be.true
           expect(payload.sub).to.match(/^anon:/)
         })

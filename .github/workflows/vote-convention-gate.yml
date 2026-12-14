@@ -33,8 +33,38 @@ jobs:
       - name: Run vote-sign-lint checks
         run: make check-vote-sign-lint
 
-  two-convention:
-    name: two storage conventions
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
+      run: ${{ steps.filter.outputs.run }}
+      run_action: ${{ steps.filter.outputs.run_action }}
+      run_rule: ${{ steps.filter.outputs.run_rule }}
+      run_reason: ${{ steps.filter.outputs.run_reason }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Observe whether vote-convention paths changed (skips off)
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 ci/workflow_path_filter.py match \
+            --workflow vote-conventions \
+            --mode observe \
+            --event "$EVENT" \
+            --base-sha "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  two-convention-run:
+    name: two storage conventions (run)
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -65,3 +95,25 @@ jobs:
           path: .vote-gate
           include-hidden-files: true
           retention-days: 14
+
+  two-convention:
+    name: two storage conventions
+    needs: [changes, two-convention-run]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify required two-convention status (observation mode; skips off)
+        run: |
+          python3 ci/workflow_path_filter.py check-result \
+            --mode observe \
+            --name two-convention \
+            --changes-result "${{ needs.changes.result }}" \
+            --changed "${{ needs.changes.outputs.run }}" \
+            --result "${{ needs.two-convention-run.result }}" \
+            --proposed-action "${{ needs.changes.outputs.run_action }}" \
+            --matched-rule "${{ needs.changes.outputs.run_rule }}" \
+            --reason "${{ needs.changes.outputs.run_reason }}"

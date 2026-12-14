@@ -9,7 +9,36 @@ on:
     types: ["opened", "reopened", "synchronize"]
 
 jobs:
-  eslint:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.filter.outputs.mode }}
+      enforced: ${{ steps.filter.outputs.enforced }}
+      run: ${{ steps.filter.outputs.run }}
+      run_action: ${{ steps.filter.outputs.run_action }}
+      run_rule: ${{ steps.filter.outputs.run_rule }}
+      run_reason: ${{ steps.filter.outputs.run_reason }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Observe whether lint paths changed (skips off)
+      id: filter
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        python3 ci/workflow_path_filter.py match \
+          --workflow lint \
+          --mode observe \
+          --event "$EVENT" \
+          --base-sha "$BASE_SHA" \
+          --github-output "$GITHUB_OUTPUT"
+
+  eslint-run:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -35,3 +64,22 @@ jobs:
     - name: Run lint checks
       run: make check-lint
 
+  eslint:
+    needs: [changes, eslint-run]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify required lint status (observation mode; skips off)
+      run: |
+        python3 ci/workflow_path_filter.py check-result \
+          --mode observe \
+          --name eslint \
+          --changes-result "${{ needs.changes.result }}" \
+          --changed "${{ needs.changes.outputs.run }}" \
+          --result "${{ needs.eslint-run.result }}" \
+          --proposed-action "${{ needs.changes.outputs.run_action }}" \
+          --matched-rule "${{ needs.changes.outputs.run_rule }}" \
+          --reason "${{ needs.changes.outputs.run_reason }}"

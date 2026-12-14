@@ -16,6 +16,8 @@ fixture-clock = []
 # Tests of the three queries against a real Postgres. With the feature on, a
 # missing POLIS_API_TEST_DATABASE_URL fails the run.
 db-tests = []
+# Enables the two tests that use Tokio paused-clock test utilities.
+paused-clock-tests = ["tokio/test-util"]
 
 [dependencies]
 bcrypt = "0.17"
@@ -59,7 +61,6 @@ aws-sigv4 = { version = "1.6.6", default-features = false, features = ["sign-htt
 aws-smithy-runtime-api = { version = "1", default-features = false, features = ["client"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
 openssl = "0.10"
 polis-migrate = { path = "../polis-migrate" }
 serde = { version = "1", features = ["derive"] }
