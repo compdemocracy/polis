@@ -452,6 +452,18 @@ check-polis-api: ## Run polis-api checks
 check-polis-api-native:
 	@bash ci/local/polis-api.sh --part native
 
+.PHONY: check-polis-api-native-ordinary
+check-polis-api-native-ordinary:
+	@bash ci/local/polis-api.sh --part native-ordinary
+
+.PHONY: check-polis-api-native-older
+check-polis-api-native-older:
+	@bash ci/local/polis-api.sh --part native-older
+
+.PHONY: check-polis-api-native-release
+check-polis-api-native-release:
+	@bash ci/local/polis-api.sh --part native-release
+
 .PHONY: check-polis-api-images
 check-polis-api-images:
 	@bash ci/local/polis-api.sh --part images
