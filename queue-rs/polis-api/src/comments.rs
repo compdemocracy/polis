@@ -448,6 +448,12 @@ pub(crate) fn project(r: &postgres::Row) -> Result<Js> {
     );
     Ok(Js::Obj(o))
 }
+fn participant_verifier(app: &App) -> Option<&polis_auth::participant::Verifier> {
+    app.comment_participant_verifier
+        .as_deref()
+        .or(app.participant_verifier.as_deref())
+}
+
 pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Outgoing {
     let (Some(pool), Some(read_pool)) = (&app.comments_db, &app.comments_count_db) else {
         return reads::handback("unconfigured");
@@ -456,20 +462,23 @@ pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Out
         Ok(q) => q,
         Err(reason) => return reads::handback(reason),
     };
+    let participant = participant_verifier(app);
     // Preserve the participant-read opt-in for authenticated plain lists.
-    if !q.moderation
-        && req.headers.get("authorization").is_some()
-        && app.participant_verifier.is_none()
-    {
+    if !q.moderation && req.headers.get("authorization").is_some() && participant.is_none() {
         return reads::handback("participant_reads_off");
     }
-    // GET comments does not run ensureParticipant on Node. An existing OIDC
-    // subject mapping is enough; no membership creation, XID lookup, owner-site
-    // permission or translation provider is involved in the plain projection.
+    // Keep plain-list account routing unchanged when participant reads are
+    // enabled: OIDC account tokens continue handing back to Node on plain
+    // lists, while moderation lists keep using signed-in account moderators.
+    let oidc = if q.moderation {
+        app.read_oidc.as_deref()
+    } else {
+        None
+    };
     let Some(identity) = crate::hybrid_read::resolve_scoped(
         req.headers.get("authorization"),
-        app.participant_verifier.as_deref(),
-        app.read_oidc.as_deref(),
+        participant,
+        oidc,
         pool,
         Some(&q.cid),
     )
@@ -478,8 +487,8 @@ pub(crate) async fn handle(app: &App, req: &Request, body: &Js, res: Res) -> Out
         return reads::handback(reads::credential_reason(|| {
             crate::hybrid_read::handoff_class(
                 req.headers.get("authorization"),
-                app.participant_verifier.is_some(),
-                app.read_oidc.is_some(),
+                participant.is_some(),
+                oidc.is_some(),
                 Some(&q.cid),
             )
         }));

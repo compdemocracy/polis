@@ -313,7 +313,8 @@ fn startup_child() {
                 configured.app.post_votes.is_some(),
                 configured.app.comments_db.is_some(),
                 configured.app.next_comment_db.is_some(),
-                configured.app.participant_verifier.is_some(),
+                configured.app.participant_verifier.is_some()
+                    || configured.app.comment_participant_verifier.is_some(),
             ),
             Err(error) => format!("err {error:#}"),
         },
