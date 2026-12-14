@@ -116,6 +116,7 @@ fn setup_full(
         conversations,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
     });
     let mut request = req(&json!({"conversation_id":"2fixture","tid":7,
         "vote":crate::votes::WIRE_AGREE})
@@ -2243,6 +2244,7 @@ fn stored_translation_dispatch_uses_reads_after_commit_and_keeps_receipt_on_time
                 writer.pool.clone(),
                 writer.reads.clone(),
                 writer.background.clone(),
+                writer.ballots.clone(),
                 database::actor(),
                 fields,
                 "test".into(),
@@ -2257,7 +2259,6 @@ fn stored_translation_dispatch_uses_reads_after_commit_and_keeps_receipt_on_time
             match result {
                 Outcome::Success(body) => body,
                 Outcome::Failure(_, code) => panic!("unexpected failure: {code}"),
-                Outcome::HandBack(reason) => panic!("unexpected handback: {reason}"),
             }
         });
         assert!(receipt.lock().unwrap().is_some());

@@ -308,6 +308,7 @@ fn app(listener: &Listener, conversations: Conversations) -> (Arc<App>, String) 
         conversations,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
     });
     (Arc::new(app), token)
 }

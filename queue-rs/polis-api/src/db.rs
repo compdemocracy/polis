@@ -908,6 +908,7 @@ fn is_retryable_phase1_anyhow(client: &Client, error: &anyhow::Error) -> bool {
 enum WriterTxFail {
     Phase1(postgres::Error),
     Commit(postgres::Error),
+    Rollback(postgres::Error),
 }
 
 fn run_writer_tx<T, W>(
@@ -921,7 +922,6 @@ where
     W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>>,
 {
     client.set_deadline(Some(setup_deadline));
-    let mut abort_rollback_failed = false;
     let outcome: std::result::Result<Result<T>, WriterTxFail> = match client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
@@ -944,12 +944,10 @@ where
                             Ok(()) => Ok(Ok(value)),
                             Err(error) => Err(WriterTxFail::Commit(error)),
                         },
-                        Ok(WriterTx::Abort(value)) => {
-                            if tx.rollback().is_err() {
-                                abort_rollback_failed = true;
-                            }
-                            Ok(Ok(value))
-                        }
+                        Ok(WriterTx::Abort(value)) => match tx.rollback() {
+                            Ok(()) => Ok(Ok(value)),
+                            Err(error) => Err(WriterTxFail::Rollback(error)),
+                        },
                         Err(error) => {
                             drop(tx);
                             Ok(Err(error))
@@ -960,9 +958,6 @@ where
         },
     };
     client.set_deadline(None);
-    if abort_rollback_failed {
-        client.close_now();
-    }
     match outcome {
         Ok(res) => WriterAttempt::Done(res),
         Err(WriterTxFail::Phase1(error)) => {
@@ -983,6 +978,15 @@ where
             client.close_now();
             WriterAttempt::Done(Err(anyhow::anyhow!(
                 "commit acknowledgement unavailable: {error}"
+            )))
+        }
+        Err(WriterTxFail::Rollback(error)) => {
+            // A failed ROLLBACK leaves socket state uncertain; evict the
+            // connection immediately instead of returning it to `pool.idle`
+            // and fail closed rather than claiming a verified rollback reply.
+            client.close_now();
+            WriterAttempt::Done(Err(anyhow::anyhow!(
+                "rollback acknowledgement unavailable: {error}"
             )))
         }
     }

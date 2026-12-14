@@ -54,6 +54,7 @@ fn writer(
         conversations,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
     }
 }
 

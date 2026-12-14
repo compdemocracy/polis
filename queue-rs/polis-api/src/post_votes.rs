@@ -49,6 +49,92 @@ pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
 // Accepted work may outlive the HTTP response. Report writer contention while
 // preserving queue position until the pool's dispatched-acquisition cutoff.
 const DISPATCH_ACQUIRE_ALARM: Duration = Duration::from_secs(1);
+/// Maximum total time a dispatched member vote retries confirmed pre-commit
+/// lock unavailability (`SQLSTATE 55P03`, `Severity::Error`) inside Rust
+/// before failing closed with unmarked `500 polis_err_vote` (never handed back
+/// to Node). Strictly bounded inside `wait::VOTE_REPLY` (2.5 s) and capped per
+/// request by `reply_deadline - LOCK_RETRY_MARGIN`.
+const LOCK_WAIT_MAX: Duration = Duration::from_millis(1500);
+/// Headroom reserved ahead of `reply_deadline` so an exhausted lock wait
+/// answers cleanly before the request's reply timeout falls back to 202.
+const LOCK_RETRY_MARGIN: Duration = Duration::from_millis(150);
+/// Pause between confirmed pre-commit `55P03` attempts while holding zero
+/// append-pool connections so unrelated voters keep full pool access.
+const LOCK_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Per-ballot `(zid, pid, tid)` async serialization table owned by one
+/// `Writer`. At most one in-flight vote for a given ballot occupies an
+/// append-pool connection at a time; concurrent retries or choice changes for
+/// the same ballot wait in memory without holding database connections, leaving
+/// the remaining append slots free for unrelated voters.
+#[derive(Default)]
+pub(crate) struct BallotLocks {
+    slots:
+        Mutex<std::collections::HashMap<(i32, i32, i32), std::sync::Weak<tokio::sync::Semaphore>>>,
+}
+
+struct BallotPermit {
+    table: Arc<BallotLocks>,
+    key: (i32, i32, i32),
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    slot: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl Drop for BallotPermit {
+    fn drop(&mut self) {
+        self.permit.take();
+        self.slot.take();
+        if let Ok(mut map) = self.table.slots.lock()
+            && map.get(&self.key).is_some_and(|w| w.strong_count() == 0)
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+impl BallotLocks {
+    async fn acquire(
+        self: &Arc<Self>,
+        key: (i32, i32, i32),
+        deadline: tokio::time::Instant,
+    ) -> Option<BallotPermit> {
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                if map.len() >= 1024 {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                let created = Arc::new(tokio::sync::Semaphore::new(1));
+                map.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        match tokio::time::timeout_at(deadline, slot.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(BallotPermit {
+                table: self.clone(),
+                key,
+                permit: Some(permit),
+                slot: Some(slot),
+            }),
+            _ => {
+                drop(slot);
+                if let Ok(mut map) = self.slots.lock()
+                    && map.get(&key).is_some_and(|w| w.strong_count() == 0)
+                {
+                    map.remove(&key);
+                }
+                None
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "db-tests"))]
+    fn len(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
 
 pub(crate) struct Writer {
     pool: Arc<db::Pool>,
@@ -58,6 +144,7 @@ pub(crate) struct Writer {
     admins: Vec<i32>,
     priorities: Arc<writer_priorities::Cache>,
     follow_on: Arc<FollowOnLane>,
+    ballots: Arc<BallotLocks>,
     /// `POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=1`: the identity cases that
     /// write nothing (`IDENTITY_NO_WRITE_SWITCH`). Off, admission is exactly
     /// what it was before the switch existed.
@@ -178,6 +265,7 @@ impl Writer {
             admins: _,
             priorities: _,
             follow_on: _,
+            ballots: _,
             identity_no_write: _,
             // Built only with the identity switch, which these inventories
             // never set; its own tests count it.
@@ -329,9 +417,6 @@ pub(crate) const CONVERSATIONS_SETTING: &str = "POLIS_API_POST_VOTES_CONVERSATIO
 /// back: the one word the request's access line carries for it
 /// (`HANDBACK_REASON`), which identifies the unlisted classification.
 pub(crate) const UNLISTED: &str = "conversation_unlisted";
-/// Hand-back reason when PostgreSQL aborts the pre-commit vote transaction
-/// at its local lock timeout (`SQLSTATE 55P03`) before any `COMMIT` is sent.
-const LOCK_TIMEOUT: &str = "lock_timeout";
 const PRIORITIES_OVER_BUDGET: &str = "priorities_over_budget";
 
 /// The longest code a list may hold: the longest `request_reasoned` reads.
@@ -405,7 +490,7 @@ impl Conversations {
 
 tokio::task_local! {
     /// The live writer's own reason for a hand-back, for the request's access
-    /// line (`route::handle`): `UNLISTED` or `LOCK_TIMEOUT`. A fixed word: never
+    /// line (`route::handle`): only `UNLISTED` is recorded. A fixed word: never
     /// the conversation, the participant or the vote.
     pub(crate) static HANDBACK_REASON: std::cell::Cell<Option<&'static str>>;
 }
@@ -672,6 +757,7 @@ pub(crate) fn configure_with(
         admins,
         priorities,
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
         identity_no_write,
         identity_reads: if identity_no_write {
             Some(db::Pool::new(
@@ -1517,17 +1603,18 @@ fn stored_translations(c: &mut Client, zid: i32, tid: i32) -> Result<Vec<Js>> {
 enum Outcome {
     Success(DurableSuccess),
     Failure(u16, &'static str),
-    /// Confirmed pre-commit abort before any `COMMIT` was issued; the
-    /// transaction rolled back with nothing stored, so nginx may safely hand
-    /// the untouched request back to Node marked `not-started`.
-    HandBack(&'static str),
+}
+
+enum AppendAttempt {
+    Committed(AcceptedVote),
+    Failed(Outcome),
+    LockUnavailable,
 }
 
 /// True only when PostgreSQL itself rejected a statement inside the open vote
 /// transaction with `Severity::Error` and `SQLSTATE 55P03`
 /// (`lock_not_available`) before any `COMMIT` was sent. A `FATAL`/`PANIC`
-/// error, missing severity, or closed connection returns `false` and is never
-/// handed back.
+/// error, missing severity, or closed socket returns `false`.
 fn confirmed_lock_abort(error: &anyhow::Error) -> bool {
     use postgres::error::{Severity, SqlState};
     error
@@ -2044,6 +2131,7 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         pool: writer.pool.clone(),
         reads: writer.reads.clone(),
         background: writer.background.clone(),
+        ballots: writer.ballots.clone(),
         env: app.math_env.clone(),
         unit: next_comment::draw(req),
         receipt: receipt.clone(),
@@ -2070,10 +2158,6 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         Ok(Ok(Ok(Outcome::Failure(status, code)))) => {
             route::fail_json(req, res, status, Js::Str(code.into()))
         }
-        Ok(Ok(Ok(Outcome::HandBack(reason)))) => {
-            name_handback(reason);
-            route::bad_gateway()
-        }
         _ => {
             let vote = receipt.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(vote) = vote {
@@ -2093,6 +2177,7 @@ struct Dispatch {
     pool: Arc<db::Pool>,
     reads: Arc<db::Pool>,
     background: Arc<NotificationPool>,
+    ballots: Arc<BallotLocks>,
     env: String,
     unit: f64,
     receipt: Arc<Mutex<Option<AcceptedVote>>>,
@@ -2110,6 +2195,7 @@ impl Dispatch {
             self.pool,
             self.reads,
             self.background,
+            self.ballots,
             admitted,
             fields,
             self.env,
@@ -3397,6 +3483,7 @@ async fn dispatch(
     pool: Arc<db::Pool>,
     reads: Arc<db::Pool>,
     background: Arc<NotificationPool>,
+    ballots: Arc<BallotLocks>,
     admitted: Admitted,
     fields: ParsedFields,
     env: String,
@@ -3405,8 +3492,6 @@ async fn dispatch(
     reply_deadline: tokio::time::Instant,
     active_dispatch: ActiveDispatch,
 ) -> Result<Outcome> {
-    let a = admitted.clone();
-    let f = fields.clone();
     let alarm_after = DISPATCH_ACQUIRE_ALARM;
     #[cfg(all(test, feature = "db-tests"))]
     let observation = active_dispatch.observation.clone();
@@ -3416,53 +3501,91 @@ async fn dispatch(
         .and_then(|o| o.lock().unwrap().acquire_alarm_after)
         .unwrap_or(alarm_after);
     let (zid, tid) = (admitted.zid, fields.tid);
-    let alarm = Box::new(move || {
-        ACQUIRE_ALARM_HITS.fetch_add(1, Ordering::Relaxed);
-        eprintln!(
-            "{{\"event\":\"post_votes_writer_acquire_alarm\",\"alarmMs\":{},\"zid\":{zid},\"tid\":{tid}}}",
-            alarm_after.as_millis()
-        );
-        #[cfg(all(test, feature = "db-tests"))]
-        if let Some(observation) = observation {
-            observation.lock().unwrap().acquire_alarms += 1;
-        }
-    });
-    let created = pool
-        .with_writer_transaction(Some((alarm_after, alarm)), TRANSACTION_BOUNDS, move |tx| {
-            match append_in_transaction(tx, &a, &f) {
-                Ok(vote) => Ok(db::WriterTx::Commit(Ok(vote))),
-                Err(error) if confirmed_lock_abort(&error) => {
-                    Ok(db::WriterTx::Abort(Err(Outcome::HandBack(LOCK_TIMEOUT))))
-                }
-                Err(error) => match error
-                    .downcast_ref::<postgres::Error>()
-                    .and_then(postgres::Error::code)
-                {
-                    Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => Ok(db::WriterTx::Abort(
-                        Err(Outcome::Failure(406, "polis_err_vote_duplicate")),
-                    )),
-                    Some(_) => Ok(db::WriterTx::Abort(Err(Outcome::Failure(
-                        500,
-                        "polis_err_vote",
-                    )))),
-                    // A broken connection can hide a write in flight.
-                    None => Err(error),
-                },
-            }
-        })
-        .await
-        .inspect_err(|error| {
-            if let Some(timeout) = error.downcast_ref::<db::DispatchedAcquireTimeout>() {
-                eprintln!(
-                    "{{\"event\":\"post_votes_writer_acquire_cutoff\",\"zid\":{zid},\"tid\":{tid},\"wait_ms\":{}}}",
-                    timeout.waited.as_millis()
-                );
-            }
-        })?;
-    let created = match created {
-        Ok(created) => created,
-        Err(outcome) => return Ok(outcome),
+    let ballot_key = (admitted.zid, admitted.pid, fields.tid as i32);
+    let started = tokio::time::Instant::now();
+    let lock_deadline = (started + LOCK_WAIT_MAX).min(
+        reply_deadline
+            .checked_sub(LOCK_RETRY_MARGIN)
+            .unwrap_or(started),
+    );
+    // Serialize concurrent votes for the same ballot in memory before taking an
+    // append-pool slot, so contended retries never pin the remaining slots.
+    let Some(ballot_permit) = ballots.acquire(ballot_key, lock_deadline).await else {
+        return Ok(Outcome::Failure(500, "polis_err_vote"));
     };
+    let mut lock_retries: u32 = 0;
+    let created = loop {
+        let a = admitted.clone();
+        let f = fields.clone();
+        #[cfg(all(test, feature = "db-tests"))]
+        let attempt_obs = observation.clone();
+        let alarm = Box::new(move || {
+            ACQUIRE_ALARM_HITS.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "{{\"event\":\"post_votes_writer_acquire_alarm\",\"alarmMs\":{},\"zid\":{zid},\"tid\":{tid}}}",
+                alarm_after.as_millis()
+            );
+            #[cfg(all(test, feature = "db-tests"))]
+            if let Some(observation) = attempt_obs {
+                observation.lock().unwrap().acquire_alarms += 1;
+            }
+        });
+        let attempt = pool
+            .with_writer_transaction(Some((alarm_after, alarm)), TRANSACTION_BOUNDS, move |tx| {
+                match append_in_transaction(tx, &a, &f) {
+                    Ok(vote) => Ok(db::WriterTx::Commit(AppendAttempt::Committed(vote))),
+                    Err(error) if confirmed_lock_abort(&error) => {
+                        Ok(db::WriterTx::Abort(AppendAttempt::LockUnavailable))
+                    }
+                    Err(error) => match error
+                        .downcast_ref::<postgres::Error>()
+                        .and_then(postgres::Error::code)
+                    {
+                        Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => {
+                            Ok(db::WriterTx::Abort(AppendAttempt::Failed(
+                                Outcome::Failure(406, "polis_err_vote_duplicate"),
+                            )))
+                        }
+                        Some(_) => Ok(db::WriterTx::Abort(AppendAttempt::Failed(
+                            Outcome::Failure(500, "polis_err_vote"),
+                        ))),
+                        // A broken connection can hide a write in flight.
+                        None => Err(error),
+                    },
+                }
+            })
+            .await
+            .inspect_err(|error| {
+                if let Some(timeout) = error.downcast_ref::<db::DispatchedAcquireTimeout>() {
+                    eprintln!(
+                        "{{\"event\":\"post_votes_writer_acquire_cutoff\",\"zid\":{zid},\"tid\":{tid},\"wait_ms\":{}}}",
+                        timeout.waited.as_millis()
+                    );
+                }
+            })?;
+        match attempt {
+            AppendAttempt::Committed(vote) => break vote,
+            AppendAttempt::Failed(outcome) => return Ok(outcome),
+            AppendAttempt::LockUnavailable => {
+                // Pre-commit SQLSTATE 55P03 rolled back and released the append
+                // connection. Retry inside Rust rather than handing back to
+                // Node, so cross-box retries after a lost COMMIT reply keep the
+                // idempotent latest-choice check and never append twice.
+                let now = tokio::time::Instant::now();
+                if active_dispatch.is_stopping() || now >= lock_deadline {
+                    eprintln!(
+                        "{{\"event\":\"post_votes_lock_wait_exhausted\",\"retries\":{lock_retries},\"zid\":{zid},\"tid\":{tid}}}"
+                    );
+                    return Ok(Outcome::Failure(500, "polis_err_vote"));
+                }
+                lock_retries = lock_retries.saturating_add(1);
+                let sleep_for =
+                    LOCK_RETRY_BACKOFF.min(lock_deadline.saturating_duration_since(now));
+                tokio::time::sleep(sleep_for).await;
+            }
+        }
+    };
+    drop(ballot_permit);
     *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(created.clone());
     Ok(Outcome::Success(
         follow_on(
@@ -3801,6 +3924,10 @@ struct ActiveDispatch {
     observation: Option<tests::DispatchObservation>,
 }
 impl ActiveDispatch {
+    fn is_stopping(&self) -> bool {
+        self._dispatched.is_stopping() || crate::shutdown::is_stopping()
+    }
+
     /// None once the process is stopping: the vote is not dispatched.
     fn begin() -> Option<Self> {
         let dispatched = crate::shutdown::Dispatched::begin()?;
@@ -4024,11 +4151,11 @@ pub(crate) fn copy_facts(req: &Request) -> (bool, bool) {
     (present(&raw.starred), present(&raw.lang))
 }
 
-/// A proxy distinguishes explicit hand-back from its own transport 502.
-/// Never emit this marker for a vote that may be stored: only before dispatch,
-/// after a confirmed pre-commit rollback (`SQLSTATE 55P03` `Severity::Error`
-/// before `COMMIT` is ever issued), or for a first vote whose worker claimed
-/// its COMMIT and the database reports that COMMIT aborted (`answer_first_vote`).
+/// A future gateway can distinguish explicit pre-dispatch hand-back from its
+/// own transport 502. Never emit this marker for a vote that may be stored: a
+/// first vote whose worker claimed its COMMIT is answered by Rust
+/// (`not_written`) unless the database reports that COMMIT aborted, when
+/// nothing was stored and the vote is handed back (`answer_first_vote`).
 pub(crate) fn mark_handback(out: &mut Outgoing) {
     out.headers
         .push(("X-Polis-Vote-Dispatch".into(), "not-started".into()));

@@ -81,8 +81,13 @@ commit acknowledgement is available, return HTTP 202 with exactly
 receipt or a rejection; the detached operation may still commit. Retry only the
 same choice through the idempotent writer. Never automatically replay to Node.
 Database-reported statement rejection before commit retains the existing 406
-`polis_err_vote_duplicate` or 500 `polis_err_vote`. Pre-write hand-back is 502
-and never follows dispatch. An uncertain connection failure uses 202, not 500.
+`polis_err_vote_duplicate` or 500 `polis_err_vote`. A pre-commit
+lock-unavailable error (`SQLSTATE 55P03`, `Severity::Error`) rolls back cleanly,
+releases the append connection, and retries inside Rust within a bounded,
+per-ballot-serialized wait; if that wait expires the writer returns 500
+`polis_err_vote`, and if the rollback reply itself is lost the socket is closed
+and the writer returns 202 unknown. Pre-write hand-back is 502 and never follows
+dispatch. An uncertain connection failure uses 202, not 500.
 
 ## Node evidence and rationale
 

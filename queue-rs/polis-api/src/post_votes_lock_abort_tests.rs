@@ -1,21 +1,27 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Live PostgreSQL tests for confirmed pre-commit lock-timeout recovery on
+//! Live PostgreSQL tests for bounded, per-ballot-serialized lock recovery on
 //! `POST /api/v3/votes`:
-//! 1. Holding `votes_latest_unique` `FOR UPDATE` past the 100 ms lock bound
-//!    (600 ms holder) triggers a confirmed pre-commit rollback (`SQLSTATE 55P03`),
-//!    emits `502` with `X-Polis-Vote-Dispatch: not-started` and zero rows stored
-//!    by Rust, and lets Node's upsert wait out the lock and keep the voter's
-//!    changed choice across agree, disagree, and pass transitions.
-//! 2. Unknown `COMMIT` failures (including a deferred trigger raising `55P03`
-//!    at `COMMIT` time, a dropped `COMMIT` acknowledgement, a stalled `COMMIT`,
-//!    and a mid-statement `FATAL 57P01` backend termination) NEVER emit
-//!    `X-Polis-Vote-Dispatch: not-started`.
-//! 3. Cross-box retries (Box A confirmed lock abort -> Box B Node / Box B Rust
-//!    writer; Box A committed `202` unknown -> Box B Rust writer / Box B Node
-//!    for same-choice and changed-choice follow-ups) preserve the expected final
-//!    choice and vote history.
-//! 4. Contention on one locked ballot row does not starve unrelated voters on
-//!    the 4-slot append pool.
+//! 1. Cross-writer retry after COMMIT acknowledgement loss under a 600 ms
+//!    `FOR UPDATE` lock on the second Rust writer returns `HTTP 200` with
+//!    `vote.replayed == true`, zero hand-backs, and exact 2-row history
+//!    `[Agree, Disagree]` (never a duplicate third row); post-commit star
+//!    `55P03` returns degraded `200` with one row and no marker.
+//! 2. Genuine choice changes (`Agree -> Disagree`, `Disagree -> Agree`,
+//!    `Agree -> Pass`, plus Statement 1 `55P03` on a brand-new key) wait out a
+//!    600 ms `FOR UPDATE` holder inside Rust (`wait = true` and `wait = false`)
+//!    and store the new choice with zero hand-backs and zero lost changes.
+//! 3. A wedged lock outlasting the bounded contention budget fails closed
+//!    with unmarked `500 polis_err_vote`, zero rows added, and no hand-back.
+//! 4. A dropped `ROLLBACK` reply after pre-commit `55P03` evicts the broken
+//!    socket and fails closed with unmarked `202` without claiming rollback
+//!    acknowledgement, while the next vote opens a healthy connection.
+//! 5. `COMMIT`-phase faults (including a deferred trigger raising `55P03` at
+//!    `COMMIT`, `DropAfterCommitAck`, `HoldCommit`, and mid-statement `FATAL`)
+//!    never retry inside Rust and never emit `X-Polis-Vote-Dispatch`.
+//! 6. Four contending requests on one locked ballot serialize in memory onto
+//!    at most one append-pool slot so twelve unrelated votes, `GET /api/v3/comments`,
+//!    and `GET /api/v3/nextComment` complete while the 600 ms lock is still
+//!    held, with zero acquire alarms and empty per-ballot lock state afterward.
 
 use super::{database::Database, *};
 use crate::http::Headers;
@@ -50,14 +56,6 @@ fn body_json(out: &Outgoing) -> Value {
     serde_json::from_slice(&body_bytes(out)).unwrap()
 }
 
-fn is_not_started_handback(out: &Outgoing) -> bool {
-    out.status == 502
-        && out
-            .headers
-            .iter()
-            .any(|(k, v)| k == "X-Polis-Vote-Dispatch" && v == "not-started")
-}
-
 fn has_dispatch_header(out: &Outgoing) -> bool {
     out.headers
         .iter()
@@ -83,12 +81,12 @@ impl LockFixture {
                SELECT 1, u - 1, u, 3 FROM generate_series(1, 20) u;
              ALTER TABLE participants ENABLE TRIGGER USER;
              ALTER TABLE comments DISABLE TRIGGER USER;
-             INSERT INTO comments(zid,tid,pid,uid,txt,lang,created)
-               SELECT 1, t, 0, 1, 'Statement ' || t, 'en', 1700000000000 + t
+             INSERT INTO comments(zid,tid,pid,uid,txt,lang,created,mod,active)
+               SELECT 1, t, 0, 1, 'Statement ' || t, 'en', 1700000000000 + t, 1, true
                FROM generate_series(1, 25) t;
              ALTER TABLE comments ENABLE TRIGGER USER;
              INSERT INTO math_main(zid,math_env,math_tick,last_vote_timestamp,data)
-               VALUES(1,'test',1,0,'{\"comment-priorities\":{\"1\":2}}');",
+               VALUES(1,'test',1,0,'{\"comment-priorities\":{\"1\":2,\"2\":2}}');",
         )
         .unwrap();
         let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
@@ -101,7 +99,7 @@ impl LockFixture {
         }
     }
 
-    fn app_on(&self, pg_cfg: postgres::Config) -> Arc<App> {
+    fn app_on(&self, pg_cfg: postgres::Config, wait_on: bool, with_reads: bool) -> Arc<App> {
         let connector = || Connector::Plain(Box::new(pg_cfg.clone()));
         let cfg = config::Config {
             listen: String::new(),
@@ -115,6 +113,25 @@ impl LockFixture {
             pool: read_limits(),
         };
         let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
+        if with_reads {
+            app.comments_db = Some(db::Pool::new(connector(), read_limits()));
+            app.comments_count_db = Some(db::Pool::new(connector(), read_limits()));
+            app.next_comment_db = Some(db::Pool::new(connector(), next_comment::pool_limits()));
+            app.next_comment_plain = true;
+        }
+        let read_pool_limits = if wait_on {
+            wait::admission_reads(read_limits())
+        } else {
+            read_limits()
+        };
+        let identity_pool = if wait_on {
+            Some(db::Pool::new(
+                connector(),
+                wait::admission_reads(identity_read_limits()),
+            ))
+        } else {
+            None
+        };
         app.post_votes = Some(Writer {
             pool: db::Pool::writer(connector(), writer_limits()),
             background: NotificationPool::new(db::Pool::writer(
@@ -127,14 +144,15 @@ impl LockFixture {
                 },
             )),
             verifier: participant::Verifier::new(&self.public_pem, "fixture", "fixture").unwrap(),
-            reads: db::Pool::new(connector(), read_limits()),
+            reads: db::Pool::new(connector(), read_pool_limits),
             admins: Vec::new(),
             priorities: Arc::new(writer_priorities::Cache::default()),
             follow_on: Arc::new(FollowOnLane::default()),
-            identity_no_write: false,
-            identity_reads: None,
+            ballots: Arc::new(BallotLocks::default()),
+            identity_no_write: wait_on,
+            identity_reads: identity_pool,
             first_contact: None,
-            wait: false,
+            wait: wait_on,
             conversations: Conversations::of(&["2fixture"]),
         });
         Arc::new(app)
@@ -183,19 +201,15 @@ impl LockFixture {
             body: body.into_bytes(),
         }
     }
-}
 
-/// Runs Node's exact `INSERT INTO votes ... RETURNING *` statement (which
-/// invokes rule `on_vote_insert_update_unique_table`: `ON CONFLICT DO UPDATE`
-/// without any 100 ms lock timeout), using the shared storage convention.
-fn node_upsert_vote(c: &mut Client, zid: i32, pid: i32, tid: i32, choice: VoteChoice) {
-    let storage = i16::try_from(contract::stored_vote(choice)).unwrap();
-    c.query_one(
-        "INSERT INTO votes (pid, zid, tid, vote, weight_x_32767, high_priority, created)
-         VALUES ($1, $2, $3, $4, 0, false, default) RETURNING created",
-        &[&pid, &zid, &tid, &storage],
-    )
-    .unwrap();
+    fn get_request(&self, target: &str) -> Request {
+        Request {
+            method: "GET".into(),
+            target: target.into(),
+            headers: Headers::from_raw([("host", "localhost"), ("x-forwarded-proto", "https")]),
+            body: Vec::new(),
+        }
+    }
 }
 
 /// Holds the existing `votes_latest_unique` row `(zid, pid, tid)` `FOR UPDATE`
@@ -269,13 +283,13 @@ fn history_votes(c: &mut Client, zid: i32, pid: i32, tid: i32) -> Vec<i16> {
     .collect()
 }
 
-/// Minimal PostgreSQL wire proxy to inject `COMMIT`-phase faults without
-/// touching pre-commit statements.
+/// Minimal PostgreSQL wire proxy to inject `COMMIT` and `ROLLBACK` reply faults.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitProxyFault {
     None,
     HoldCommit(Duration),
     DropAfterCommitAck,
+    DropOnRollback,
 }
 
 struct CommitProxy {
@@ -373,20 +387,37 @@ fn run_commit_proxy(
                 break;
             }
             if hdr[0] == b'Q'
-                && std::str::from_utf8(&payload)
-                    .is_ok_and(|q| q.trim_end_matches('\0').eq_ignore_ascii_case("COMMIT"))
+                && let Ok(query) = std::str::from_utf8(&payload)
             {
-                let delay = {
-                    let mut mode = fault_f.lock().unwrap();
-                    if let CommitProxyFault::HoldCommit(d) = *mode {
-                        *mode = CommitProxyFault::None;
-                        Some(d)
-                    } else {
-                        None
+                let trimmed = query.trim_end_matches('\0');
+                if trimmed.eq_ignore_ascii_case("COMMIT") {
+                    let delay = {
+                        let mut mode = fault_f.lock().unwrap();
+                        if let CommitProxyFault::HoldCommit(d) = *mode {
+                            *mode = CommitProxyFault::None;
+                            Some(d)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(d) = delay {
+                        std::thread::sleep(d);
                     }
-                };
-                if let Some(d) = delay {
-                    std::thread::sleep(d);
+                } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
+                    let drop_rb = {
+                        let mut mode = fault_f.lock().unwrap();
+                        if *mode == CommitProxyFault::DropOnRollback {
+                            *mode = CommitProxyFault::None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if drop_rb {
+                        let _ = cr.shutdown(std::net::Shutdown::Both);
+                        let _ = sw.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
                 }
             }
             if sw.write_all(&hdr).is_err() || sw.write_all(&payload).is_err() {
@@ -430,94 +461,167 @@ fn run_commit_proxy(
 }
 
 #[test]
-fn locked_latest_row_changed_choice_hands_back_after_rollback_and_node_upsert_keeps_change() {
-    let f = LockFixture::new("lock_abort_change");
-    let app = f.app_on(f.db.config.clone());
+fn retry_on_second_live_writer_after_ack_loss_with_ballot_locked() {
+    let f = LockFixture::new("retrylock");
+    let proxy = CommitProxy::start(f.db.config.get_ports()[0]);
+    let box_a = f.app_on(proxy.config_for(&f.db.config), true, false);
+    let box_b = f.app_on(f.db.config.clone(), true, false);
     let rt = runtime();
     let mut check = f.db.connect();
 
-    // Exercise all three choice changes (Agree -> Disagree, Disagree -> Agree,
-    // Agree -> Pass) under a 600 ms `FOR UPDATE` lock on `votes_latest_unique`.
-    for (tid, initial, changed) in [
-        (1, VoteChoice::Agree, VoteChoice::Disagree),
-        (2, VoteChoice::Disagree, VoteChoice::Agree),
-        (3, VoteChoice::Agree, VoteChoice::Pass),
-    ] {
-        let first = rt.block_on(route::handle(app.clone(), f.vote_request(0, tid, initial)));
-        assert_eq!(first.status, 200, "initial vote tid={tid} must succeed");
-        let initial_stored = i16::try_from(contract::stored_vote(initial)).unwrap();
-        let changed_stored = i16::try_from(contract::stored_vote(changed)).unwrap();
-        assert_eq!(latest_vote(&mut check, 1, 0, tid), initial_stored);
-        assert_eq!(history_votes(&mut check, 1, 0, tid), vec![initial_stored]);
+    let s_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
+    let s_disagree = i16::try_from(contract::stored_vote(VoteChoice::Disagree)).unwrap();
 
-        let holder = spawn_latest_row_holder(&f.db, 1, 0, tid, 0.6);
-        let unlisted_before = UNLISTED_HANDED_BACK.load(Ordering::Relaxed);
-        let started = std::time::Instant::now();
-        let out = rt.block_on(route::handle(app.clone(), f.vote_request(0, tid, changed)));
-        let elapsed = started.elapsed();
+    // Box A stores Agree, then commits Disagree whose COMMIT reply is dropped
+    // (`202` unknown, history `[Agree, Disagree]`). After the client's 300 ms
+    // retry delay, the identical request lands on Box B while `(1, 0, tid)` is
+    // free (tid=10) or held `FOR UPDATE` for 600 ms (tid=11, 12). Box B must
+    // wait inside Rust, never hand back to Node, answer `200` `replayed: true`,
+    // and keep EXACTLY two history rows `[Agree, Disagree]` on every trial.
+    for tid in [10, 11, 12] {
+        let init = rt.block_on(route::handle(
+            box_a.clone(),
+            f.vote_request(0, tid, VoteChoice::Agree),
+        ));
+        assert_eq!(init.status, 200);
 
-        // Rust MUST bound contention (~100 ms lock_timeout), roll back cleanly,
-        // emit `502` marked `X-Polis-Vote-Dispatch: not-started` (NEVER 500!),
-        // and leave both tables completely untouched before Node runs.
-        assert!(
-            is_not_started_handback(&out),
-            "tid={tid}: expected 502 not-started hand-back on 55P03, got {} {:?}",
-            out.status,
-            out.headers
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "tid={tid}: lock abort must stay bounded near 100 ms, took {elapsed:?}"
-        );
-        assert_eq!(
-            UNLISTED_HANDED_BACK.load(Ordering::Relaxed),
-            unlisted_before,
-            "lock timeout hand-back must not increment unlisted counter"
-        );
-        assert_eq!(
-            latest_vote(&mut check, 1, 0, tid),
-            initial_stored,
-            "confirmed rollback must leave old choice intact"
-        );
+        proxy.arm(CommitProxyFault::DropAfterCommitAck);
+        let req = f.vote_request(0, tid, VoteChoice::Disagree);
+        let auth = req.headers.get("authorization").unwrap().to_owned();
+        let mut retry = f.vote_request(0, tid, VoteChoice::Disagree);
+        assert_eq!(req.body, retry.body);
+        retry.headers = Headers::from_raw([
+            ("host", "localhost"),
+            ("content-type", "application/json"),
+            ("x-forwarded-proto", "https"),
+            ("content-length", &retry.body.len().to_string()),
+            ("authorization", &auth),
+        ]);
+
+        let unknown = rt.block_on(route::handle(box_a.clone(), req));
+        assert_eq!(unknown.status, 202);
+        assert!(!has_dispatch_header(&unknown));
+        assert_eq!(history_votes(&mut check, 1, 0, tid), [s_agree, s_disagree]);
+
+        std::thread::sleep(Duration::from_millis(300));
+        let handed_before = HANDED_BACK.load(Ordering::Relaxed);
+        if tid == 10 {
+            let reply = rt.block_on(route::handle(box_b.clone(), retry));
+            assert_eq!(reply.status, 200);
+            assert!(!has_dispatch_header(&reply));
+            assert_eq!(body_json(&reply)["vote"]["replayed"], true);
+        } else {
+            let holder = spawn_latest_row_holder(&f.db, 1, 0, tid, 0.6);
+            let reply = rt.block_on(route::handle(box_b.clone(), retry));
+            holder.join().unwrap();
+            assert_eq!(
+                reply.status, 200,
+                "tid={tid}: locked retry on Box B must wait in Rust and return 200, never 502/500"
+            );
+            assert!(
+                !has_dispatch_header(&reply),
+                "tid={tid}: retry after dispatch must never emit X-Polis-Vote-Dispatch"
+            );
+            assert_eq!(body_json(&reply)["vote"]["replayed"], true);
+            assert_eq!(
+                HANDED_BACK.load(Ordering::Relaxed),
+                handed_before,
+                "tid={tid}: lock contention must never increment handedBack"
+            );
+        }
+        assert_eq!(latest_vote(&mut check, 1, 0, tid), s_disagree);
         assert_eq!(
             history_votes(&mut check, 1, 0, tid),
-            vec![initial_stored],
-            "confirmed rollback must store zero history rows"
+            [s_agree, s_disagree],
+            "tid={tid}: history must keep exactly two rows with zero duplicates"
         );
+    }
 
-        // Node receives the marked hand-back while the 600 ms holder is STILL
-        // holding the lock, waits for release, and commits the changed choice.
-        let mut node = f.db.connect();
-        node_upsert_vote(&mut node, 1, 0, tid, changed);
+    // Post-commit star 55P03 must return degraded 200, one row, zero marker.
+    check
+        .batch_execute(
+            "CREATE FUNCTION star_lock_err() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               RAISE EXCEPTION 'star lock error' USING ERRCODE = '55P03';
+             END $$;
+             CREATE TRIGGER star_lock_err BEFORE INSERT ON stars
+               FOR EACH ROW EXECUTE FUNCTION star_lock_err();",
+        )
+        .unwrap();
+    let mut req = f.vote_request(0, 13, VoteChoice::Agree);
+    let mut payload: Value = serde_json::from_slice(&req.body).unwrap();
+    payload["starred"] = json!(true);
+    req.body = serde_json::to_vec(&payload).unwrap();
+    let auth = req.headers.get("authorization").unwrap().to_owned();
+    req.headers = Headers::from_raw([
+        ("host", "localhost"),
+        ("content-type", "application/json"),
+        ("x-forwarded-proto", "https"),
+        ("content-length", &req.body.len().to_string()),
+        ("authorization", &auth),
+    ]);
+    let star_out = rt.block_on(route::handle(box_b, req));
+    assert_eq!(star_out.status, 200);
+    assert!(!has_dispatch_header(&star_out));
+    assert_eq!(body_json(&star_out)["followOn"]["star"], "degraded");
+    assert_eq!(history_votes(&mut check, 1, 0, 13), [s_agree]);
+}
+
+#[test]
+fn locked_latest_row_changed_choice_waits_in_rust_and_keeps_change() {
+    let f = LockFixture::new("lock_wait_change");
+    let app_wait = f.app_on(f.db.config.clone(), true, false);
+    let app_default = f.app_on(f.db.config.clone(), false, false);
+    let rt = runtime();
+    let mut check = f.db.connect();
+
+    // Test all three choice changes under a 600 ms `FOR UPDATE` holder on both
+    // `wait = true` (2.5 s reply budget) and `wait = false` (1.0 s reply budget).
+    for (tid, app, initial, changed) in [
+        (1, &app_wait, VoteChoice::Agree, VoteChoice::Disagree),
+        (2, &app_wait, VoteChoice::Disagree, VoteChoice::Agree),
+        (3, &app_wait, VoteChoice::Agree, VoteChoice::Pass),
+        (4, &app_default, VoteChoice::Agree, VoteChoice::Disagree),
+    ] {
+        let first = rt.block_on(route::handle(app.clone(), f.vote_request(0, tid, initial)));
+        assert_eq!(first.status, 200);
+        let s_initial = i16::try_from(contract::stored_vote(initial)).unwrap();
+        let s_changed = i16::try_from(contract::stored_vote(changed)).unwrap();
+
+        let holder = spawn_latest_row_holder(&f.db, 1, 0, tid, 0.6);
+        let handed_before = HANDED_BACK.load(Ordering::Relaxed);
+        let out = rt.block_on(route::handle(app.clone(), f.vote_request(0, tid, changed)));
         holder.join().unwrap();
 
         assert_eq!(
-            latest_vote(&mut check, 1, 0, tid),
-            changed_stored,
-            "Node fallback must keep the voter's new choice for tid={tid}"
+            out.status, 200,
+            "tid={tid}: genuine changed choice under 600 ms lock must finish 200 in Rust"
         );
+        assert!(!has_dispatch_header(&out));
+        assert_eq!(body_json(&out)["vote"]["replayed"], false);
+        assert_eq!(HANDED_BACK.load(Ordering::Relaxed), handed_before);
+        assert_eq!(latest_vote(&mut check, 1, 0, tid), s_changed);
         assert_eq!(
             history_votes(&mut check, 1, 0, tid),
-            vec![initial_stored, changed_stored],
-            "history must contain exact initial + changed rows for tid={tid}"
+            vec![s_initial, s_changed]
         );
     }
 
     // Statement 1 (`INSERT INTO votes_latest_unique ... ON CONFLICT DO NOTHING`)
-    // hitting 55P03 on a brand-new key held uncommitted by another transaction
-    // must also roll back cleanly and hand back marked `not-started`.
+    // blocked by a concurrent uncommitted first-vote INSERT for 500 ms must
+    // also wait cleanly inside Rust and store the vote once the holder ends.
     let mut first_holder = f.db.connect();
     let holder_pid: i32 = first_holder
         .query_one("SELECT pg_backend_pid()", &[])
         .unwrap()
         .get(0);
-    let stored_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
+    let s_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
     let first_task = std::thread::spawn(move || {
         let mut tx = first_holder.transaction().unwrap();
         tx.execute(
             "INSERT INTO votes_latest_unique(zid,pid,tid,vote,weight_x_32767,modified)
-             VALUES(1, 0, 10, $1, 0, now_as_millis())",
-            &[&stored_agree],
+             VALUES(1, 0, 15, $1, 0, now_as_millis())",
+            &[&s_agree],
         )
         .unwrap();
         tx.execute("SELECT pg_sleep(0.5)", &[]).unwrap();
@@ -540,35 +644,152 @@ fn locked_latest_row_changed_choice_hands_back_after_rollback_and_node_upsert_ke
         std::thread::sleep(Duration::from_millis(10));
     }
     let stmt1_out = rt.block_on(route::handle(
-        app.clone(),
-        f.vote_request(0, 10, VoteChoice::Agree),
+        app_wait.clone(),
+        f.vote_request(0, 15, VoteChoice::Agree),
     ));
-    assert!(
-        is_not_started_handback(&stmt1_out),
-        "Statement 1 55P03 must also hand back marked not-started, got {}",
-        stmt1_out.status
-    );
     first_task.join().unwrap();
-    assert!(
-        history_votes(&mut check, 1, 0, 10).is_empty(),
-        "rolled-back Statement 1 abort must leave zero rows"
+    assert_eq!(stmt1_out.status, 200);
+    assert!(!has_dispatch_header(&stmt1_out));
+    assert_eq!(latest_vote(&mut check, 1, 0, 15), s_agree);
+    assert_eq!(history_votes(&mut check, 1, 0, 15), vec![s_agree]);
+}
+
+#[test]
+fn wedged_lock_fails_closed_without_handback_or_stored_row() {
+    let f = LockFixture::new("lock_wait_wedged");
+    let app_wait = f.app_on(f.db.config.clone(), true, false);
+    let app_default = f.app_on(f.db.config.clone(), false, false);
+    let rt = runtime();
+    let mut check = f.db.connect();
+
+    let s_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
+    let s_disagree = i16::try_from(contract::stored_vote(VoteChoice::Disagree)).unwrap();
+
+    for (tid, app, hold_secs, max_elapsed) in [
+        (1, &app_wait, 2.2, Duration::from_millis(2300)),
+        (2, &app_default, 1.3, Duration::from_millis(1050)),
+    ] {
+        assert_eq!(
+            rt.block_on(route::handle(
+                app.clone(),
+                f.vote_request(0, tid, VoteChoice::Agree)
+            ))
+            .status,
+            200
+        );
+        let holder = spawn_latest_row_holder(&f.db, 1, 0, tid, hold_secs);
+        let started = std::time::Instant::now();
+        let out = rt.block_on(route::handle(
+            app.clone(),
+            f.vote_request(0, tid, VoteChoice::Disagree),
+        ));
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            out.status, 500,
+            "tid={tid}: wedged lock past budget must fail closed as unmarked 500"
+        );
+        assert!(
+            !has_dispatch_header(&out),
+            "tid={tid}: wedged lock must never hand back to Node"
+        );
+        assert_eq!(body_json(&out)["error"], "polis_err_vote");
+        assert!(
+            elapsed < max_elapsed,
+            "tid={tid}: wedged lock must stop inside reply budget, took {elapsed:?}"
+        );
+        assert_eq!(latest_vote(&mut check, 1, 0, tid), s_agree);
+        assert_eq!(history_votes(&mut check, 1, 0, tid), vec![s_agree]);
+
+        holder.join().unwrap();
+
+        // Once the wedged holder releases, a subsequent vote succeeds cleanly.
+        let after = rt.block_on(route::handle(
+            app.clone(),
+            f.vote_request(0, tid, VoteChoice::Disagree),
+        ));
+        assert_eq!(after.status, 200);
+        assert_eq!(latest_vote(&mut check, 1, 0, tid), s_disagree);
+        assert_eq!(
+            history_votes(&mut check, 1, 0, tid),
+            vec![s_agree, s_disagree]
+        );
+    }
+}
+
+#[test]
+fn dropped_rollback_reply_after_55p03_evicts_socket_and_fails_closed() {
+    let f = LockFixture::new("lock_wait_drop_rollback");
+    let proxy = CommitProxy::start(f.db.config.get_ports()[0]);
+    let app = f.app_on(proxy.config_for(&f.db.config), true, false);
+    let rt = runtime();
+    let mut check = f.db.connect();
+
+    let s_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
+    let s_disagree = i16::try_from(contract::stored_vote(VoteChoice::Disagree)).unwrap();
+
+    // Seed initial Agree and warm the append pool.
+    assert_eq!(
+        rt.block_on(route::handle(
+            app.clone(),
+            f.vote_request(0, 1, VoteChoice::Agree)
+        ))
+        .status,
+        200
+    );
+
+    // Hold row lock for 600 ms and arm DropOnRollback so PostgreSQL returns
+    // ERROR 55P03 on the first attempt and the proxy drops the socket when
+    // Rust sends `ROLLBACK`. Rust must evict the socket and fail closed (202
+    // unmarked, zero hand-back, zero blind retry on the broken link).
+    let holder = spawn_latest_row_holder(&f.db, 1, 0, 1, 0.6);
+    proxy.arm(CommitProxyFault::DropOnRollback);
+    let out = rt.block_on(route::handle(
+        app.clone(),
+        f.vote_request(0, 1, VoteChoice::Disagree),
+    ));
+    holder.join().unwrap();
+
+    assert_eq!(
+        out.status, 202,
+        "lost ROLLBACK reply must fail closed as 202 unknown, got {}",
+        out.status
+    );
+    assert!(!has_dispatch_header(&out));
+    assert_eq!(body_json(&out)["acceptance"], "unknown");
+    assert_eq!(latest_vote(&mut check, 1, 0, 1), s_agree);
+    assert_eq!(history_votes(&mut check, 1, 0, 1), vec![s_agree]);
+
+    // The broken socket was evicted from `pool.idle`, so the next vote opens a
+    // clean connection and succeeds immediately.
+    let next = rt.block_on(route::handle(
+        app.clone(),
+        f.vote_request(0, 1, VoteChoice::Disagree),
+    ));
+    assert_eq!(next.status, 200);
+    assert_eq!(latest_vote(&mut check, 1, 0, 1), s_disagree);
+    assert_eq!(
+        history_votes(&mut check, 1, 0, 1),
+        vec![s_agree, s_disagree]
     );
 }
 
 #[test]
-fn commit_fault_and_deferred_55p03_never_hand_back_as_not_started() {
-    let f = LockFixture::new("lock_abort_unknown_commit");
+fn commit_fault_and_deferred_55p03_never_retry_or_hand_back() {
+    let f = LockFixture::new("lock_wait_commit_faults");
     let proxy = CommitProxy::start(f.db.config.get_ports()[0]);
-    let app = f.app_on(proxy.config_for(&f.db.config));
+    let app = f.app_on(proxy.config_for(&f.db.config), false, false);
     let rt = runtime();
     let mut check = f.db.connect();
 
-    // Subcase A: Deferred trigger raises SQLSTATE 55P03 AT COMMIT TIME (`tx.commit()`).
-    // Even though the code is 55P03, it occurs during COMMIT — NEVER a hand-back!
+    // Subcase A: Deferred trigger raises SQLSTATE 55P03 AT COMMIT TIME.
+    // Must execute AT MOST ONCE, return unmarked 202, never retry or hand back.
     check
         .batch_execute(
-            "CREATE FUNCTION deferred_lock_err() RETURNS trigger LANGUAGE plpgsql AS $$
+            "CREATE SEQUENCE test_deferred_attempts START 1;
+             CREATE FUNCTION deferred_lock_err() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
+               PERFORM nextval('test_deferred_attempts');
                RAISE EXCEPTION 'commit-time lock error' USING ERRCODE = '55P03';
              END $$;
              CREATE CONSTRAINT TRIGGER deferred_lock_err
@@ -580,23 +801,23 @@ fn commit_fault_and_deferred_55p03_never_hand_back_as_not_started() {
         app.clone(),
         f.vote_request(0, 1, VoteChoice::Agree),
     ));
-    assert_eq!(
-        deferred.status, 202,
-        "commit-time 55P03 must return 202 unknown, never 502"
-    );
-    assert!(
-        !has_dispatch_header(&deferred),
-        "commit-time failure must never emit X-Polis-Vote-Dispatch"
-    );
+    assert_eq!(deferred.status, 202);
+    assert!(!has_dispatch_header(&deferred));
     assert_eq!(body_json(&deferred)["acceptance"], "unknown");
+    let attempts_a: i64 = check
+        .query_one("SELECT last_value FROM test_deferred_attempts", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(attempts_a, 1, "commit-time 55P03 must never retry");
     check
         .batch_execute(
-            "DROP TRIGGER deferred_lock_err ON votes; DROP FUNCTION deferred_lock_err();",
+            "DROP TRIGGER deferred_lock_err ON votes;
+             DROP FUNCTION deferred_lock_err();
+             DROP SEQUENCE test_deferred_attempts;",
         )
         .unwrap();
 
     // Subcase B: Connection drops AFTER COMMIT succeeded (`DropAfterCommitAck`).
-    // Must stay 202 unknown with zero hand-back header while row IS committed.
     proxy.arm(CommitProxyFault::DropAfterCommitAck);
     let lost_ack = rt.block_on(route::handle(
         app.clone(),
@@ -610,7 +831,6 @@ fn commit_fault_and_deferred_55p03_never_hand_back_as_not_started() {
     );
 
     // Subcase C: COMMIT stalled past 1 s idle_in_transaction_session_timeout (`FATAL 25P03`).
-    // Must stay 202 unknown with zero hand-back header.
     proxy.arm(CommitProxyFault::HoldCommit(Duration::from_millis(1300)));
     let stalled = rt.block_on(route::handle(
         app.clone(),
@@ -620,11 +840,12 @@ fn commit_fault_and_deferred_55p03_never_hand_back_as_not_started() {
     assert!(!has_dispatch_header(&stalled));
 
     // Subcase D: FATAL 57P01 backend termination inside `INSERT INTO votes`.
-    // `parsed_severity()` is FATAL (not ERROR), so never handed back.
     check
         .batch_execute(
-            "CREATE FUNCTION kill_backend_on_vote() RETURNS trigger LANGUAGE plpgsql AS $$
+            "CREATE SEQUENCE test_kill_attempts START 1;
+             CREATE FUNCTION kill_backend_on_vote() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
+               PERFORM nextval('test_kill_attempts');
                PERFORM pg_terminate_backend(pg_backend_pid());
                PERFORM pg_sleep(5);
                RETURN NEW;
@@ -637,175 +858,64 @@ fn commit_fault_and_deferred_55p03_never_hand_back_as_not_started() {
         app.clone(),
         f.vote_request(0, 4, VoteChoice::Agree),
     ));
-    assert!(matches!(killed.status, 202 | 500));
+    assert_eq!(killed.status, 202);
     assert!(!has_dispatch_header(&killed));
+    let attempts_d: i64 = check
+        .query_one("SELECT last_value FROM test_kill_attempts", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(attempts_d, 1, "mid-statement FATAL must never retry");
     check
         .batch_execute(
-            "DROP TRIGGER kill_backend_on_vote ON votes; DROP FUNCTION kill_backend_on_vote();",
+            "DROP TRIGGER kill_backend_on_vote ON votes;
+             DROP FUNCTION kill_backend_on_vote();
+             DROP SEQUENCE test_kill_attempts;",
+        )
+        .unwrap();
+
+    // Subcase E: Pre-commit non-lock ERROR (`XX000`) -> 500, no retry, no hand-back.
+    check
+        .batch_execute(
+            "CREATE SEQUENCE test_err_attempts START 1;
+             CREATE FUNCTION err_on_vote() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM nextval('test_err_attempts');
+               RAISE EXCEPTION 'non-lock error' USING ERRCODE = 'XX000';
+             END $$;
+             CREATE TRIGGER err_on_vote
+               BEFORE INSERT ON votes FOR EACH ROW EXECUTE FUNCTION err_on_vote();",
+        )
+        .unwrap();
+    let err_out = rt.block_on(route::handle(
+        app.clone(),
+        f.vote_request(0, 5, VoteChoice::Agree),
+    ));
+    assert_eq!(err_out.status, 500);
+    assert!(!has_dispatch_header(&err_out));
+    let attempts_e: i64 = check
+        .query_one("SELECT last_value FROM test_err_attempts", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(attempts_e, 1, "non-lock SQL error must never retry");
+    check
+        .batch_execute(
+            "DROP TRIGGER err_on_vote ON votes;
+             DROP FUNCTION err_on_vote();
+             DROP SEQUENCE test_err_attempts;",
         )
         .unwrap();
 }
 
 #[test]
-fn cross_box_retries_after_lock_abort_and_unknown_202_preserve_final_choice_and_history() {
-    let f = LockFixture::new("lock_abort_cross_box");
-    let proxy_a = CommitProxy::start(f.db.config.get_ports()[0]);
-    // Box A talks through proxy_a (to inject committed-202 faults cleanly);
-    // Box B is an independent `App` with its own connection pools on the same DB.
-    let box_a = f.app_on(proxy_a.config_for(&f.db.config));
-    let box_b = f.app_on(f.db.config.clone());
+fn locked_ballot_isolates_append_pool_for_unrelated_votes_comments_and_next_comment() {
+    let f = LockFixture::new("lock_wait_isolation");
+    let app = f.app_on(f.db.config.clone(), true, true);
     let rt = runtime();
     let mut check = f.db.connect();
 
     let s_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
     let s_disagree = i16::try_from(contract::stored_vote(VoteChoice::Disagree)).unwrap();
-    let s_pass = i16::try_from(contract::stored_vote(VoteChoice::Pass)).unwrap();
 
-    // Case A1: Confirmed 55P03 on Box A -> hand-back to Node (on Box A or Box B)
-    // while lock is still held -> Node waits, commits changed choice.
-    assert_eq!(
-        rt.block_on(route::handle(
-            box_a.clone(),
-            f.vote_request(0, 1, VoteChoice::Agree)
-        ))
-        .status,
-        200
-    );
-    let holder_a1 = spawn_latest_row_holder(&f.db, 1, 0, 1, 0.6);
-    let ab_a1 = rt.block_on(route::handle(
-        box_a.clone(),
-        f.vote_request(0, 1, VoteChoice::Disagree),
-    ));
-    assert!(is_not_started_handback(&ab_a1));
-    let mut node_b = f.db.connect();
-    node_upsert_vote(&mut node_b, 1, 0, 1, VoteChoice::Disagree);
-    holder_a1.join().unwrap();
-    assert_eq!(latest_vote(&mut check, 1, 0, 1), s_disagree);
-    assert_eq!(
-        history_votes(&mut check, 1, 0, 1),
-        vec![s_agree, s_disagree]
-    );
-
-    // Case A2: Confirmed 55P03 on Box A -> lock clears -> retry lands on Box B Rust writer.
-    assert_eq!(
-        rt.block_on(route::handle(
-            box_a.clone(),
-            f.vote_request(0, 2, VoteChoice::Agree)
-        ))
-        .status,
-        200
-    );
-    let holder_a2 = spawn_latest_row_holder(&f.db, 1, 0, 2, 0.4);
-    let ab_a2 = rt.block_on(route::handle(
-        box_a.clone(),
-        f.vote_request(0, 2, VoteChoice::Disagree),
-    ));
-    assert!(is_not_started_handback(&ab_a2));
-    holder_a2.join().unwrap();
-    let retry_b2 = rt.block_on(route::handle(
-        box_b.clone(),
-        f.vote_request(0, 2, VoteChoice::Disagree),
-    ));
-    assert_eq!(retry_b2.status, 200);
-    assert_eq!(body_json(&retry_b2)["vote"]["replayed"], false);
-    assert_eq!(latest_vote(&mut check, 1, 0, 2), s_disagree);
-    assert_eq!(
-        history_votes(&mut check, 1, 0, 2),
-        vec![s_agree, s_disagree]
-    );
-
-    // Case B1: Box A commits Disagree and drops ACK -> 202 unknown; client
-    // retries identical Disagree once onto Box B Rust writer -> Rust suppresses
-    // duplicate (`replayed: true`), keeping 1 latest choice and 2 history rows.
-    assert_eq!(
-        rt.block_on(route::handle(
-            box_a.clone(),
-            f.vote_request(0, 3, VoteChoice::Agree)
-        ))
-        .status,
-        200
-    );
-    proxy_a.arm(CommitProxyFault::DropAfterCommitAck);
-    let unk_b1 = rt.block_on(route::handle(
-        box_a.clone(),
-        f.vote_request(0, 3, VoteChoice::Disagree),
-    ));
-    assert_eq!(unk_b1.status, 202);
-    assert!(!has_dispatch_header(&unk_b1));
-    let retry_b1 = rt.block_on(route::handle(
-        box_b.clone(),
-        f.vote_request(0, 3, VoteChoice::Disagree),
-    ));
-    assert_eq!(retry_b1.status, 200);
-    assert_eq!(body_json(&retry_b1)["vote"]["replayed"], true);
-    assert_eq!(latest_vote(&mut check, 1, 0, 3), s_disagree);
-    assert_eq!(
-        history_votes(&mut check, 1, 0, 3),
-        vec![s_agree, s_disagree]
-    );
-
-    // Case B2: Box A commits Disagree and drops ACK -> 202 unknown; client
-    // retries identical Disagree once onto Box B Node -> Node appends history
-    // while keeping latest choice == Disagree (exact documented Node behavior).
-    assert_eq!(
-        rt.block_on(route::handle(
-            box_a.clone(),
-            f.vote_request(0, 4, VoteChoice::Agree)
-        ))
-        .status,
-        200
-    );
-    proxy_a.arm(CommitProxyFault::DropAfterCommitAck);
-    let unk_b2 = rt.block_on(route::handle(
-        box_a.clone(),
-        f.vote_request(0, 4, VoteChoice::Disagree),
-    ));
-    assert_eq!(unk_b2.status, 202);
-    assert!(!has_dispatch_header(&unk_b2));
-    node_upsert_vote(&mut node_b, 1, 0, 4, VoteChoice::Disagree);
-    assert_eq!(latest_vote(&mut check, 1, 0, 4), s_disagree);
-    assert_eq!(
-        history_votes(&mut check, 1, 0, 4),
-        vec![s_agree, s_disagree, s_disagree]
-    );
-
-    // Case B3: Box A commits Disagree and drops ACK -> 202 unknown; voter then
-    // sends changed choice Pass onto Box B Rust writer -> Box B commits Pass.
-    assert_eq!(
-        rt.block_on(route::handle(
-            box_a.clone(),
-            f.vote_request(0, 5, VoteChoice::Agree)
-        ))
-        .status,
-        200
-    );
-    proxy_a.arm(CommitProxyFault::DropAfterCommitAck);
-    let unk_b3 = rt.block_on(route::handle(
-        box_a.clone(),
-        f.vote_request(0, 5, VoteChoice::Disagree),
-    ));
-    assert_eq!(unk_b3.status, 202);
-    let next_b3 = rt.block_on(route::handle(
-        box_b.clone(),
-        f.vote_request(0, 5, VoteChoice::Pass),
-    ));
-    assert_eq!(next_b3.status, 200);
-    assert_eq!(body_json(&next_b3)["vote"]["replayed"], false);
-    assert_eq!(latest_vote(&mut check, 1, 0, 5), s_pass);
-    assert_eq!(
-        history_votes(&mut check, 1, 0, 5),
-        vec![s_agree, s_disagree, s_pass]
-    );
-}
-
-#[test]
-fn locked_ballot_does_not_starve_other_voters_on_append_pool() {
-    let f = LockFixture::new("lock_abort_pool_isolation");
-    let app = f.app_on(f.db.config.clone());
-    let rt = runtime();
-    let mut check = f.db.connect();
-
-    // Seed ballot (zid=1, pid=0, tid=1) with Agree so it can be held FOR UPDATE.
     assert_eq!(
         rt.block_on(route::handle(
             app.clone(),
@@ -814,13 +924,32 @@ fn locked_ballot_does_not_starve_other_voters_on_append_pool() {
         .status,
         200
     );
+    // Warm read pools once (matching production warm service pools) so the test
+    // measures lock-contention isolation rather than cold TCP connect bursts.
+    assert_eq!(
+        rt.block_on(route::handle(
+            app.clone(),
+            f.get_request("/api/v3/comments?conversation_id=2fixture")
+        ))
+        .status,
+        200
+    );
+    assert_eq!(
+        rt.block_on(route::handle(
+            app.clone(),
+            f.get_request("/api/v3/nextComment?conversation_id=2fixture")
+        ))
+        .status,
+        200
+    );
     let holder = spawn_latest_row_holder(&f.db, 1, 0, 1, 0.6);
 
     let alarms_before = ACQUIRE_ALARM_HITS.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let (contending, unrelated) = rt.block_on(async {
-        // 4 concurrent requests on the locked ballot (equal to append pool size!)
-        // plus 12 concurrent votes on unrelated ballots `(pid=1..=12, tid=2..=13)`.
+    let (contending, unrelated, comments_out, next_out) = rt.block_on(async {
+        // 4 contending votes on the locked ballot (equal to append pool size!)
+        // serialize onto <= 1 slot via BallotLocks while 12 unrelated voters,
+        // 6 GET /api/v3/comments, and 6 GET /api/v3/nextComment run concurrently.
         let mut locked_tasks = Vec::new();
         for _ in 0..4 {
             let app = app.clone();
@@ -831,50 +960,130 @@ fn locked_ballot_does_not_starve_other_voters_on_append_pool() {
         for idx in 1..=12i32 {
             let app = app.clone();
             let req = f.vote_request(idx, idx + 1, VoteChoice::Agree);
-            other_tasks.push(tokio::spawn(route::handle(app, req)));
+            other_tasks.push(tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let out = route::handle(app, req).await;
+                (out, t0.elapsed())
+            }));
         }
-        let mut locked_out = Vec::new();
-        for t in locked_tasks {
-            locked_out.push(t.await.unwrap());
+        // Run 6 GET /api/v3/comments and 6 GET /api/v3/nextComment (2 concurrent
+        // streams per route, matching their 2-slot read pools) while the 600 ms
+        // vote lock and 4 contending vote writers are active.
+        let mut comment_streams = Vec::new();
+        let mut next_streams = Vec::new();
+        for _ in 0..2 {
+            let app_c = app.clone();
+            let req_c = f.get_request("/api/v3/comments?conversation_id=2fixture");
+            comment_streams.push(tokio::spawn(async move {
+                let mut results = Vec::new();
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let out = route::handle(
+                        app_c.clone(),
+                        Request {
+                            method: req_c.method.clone(),
+                            target: req_c.target.clone(),
+                            headers: req_c.headers.clone(),
+                            body: Vec::new(),
+                        },
+                    )
+                    .await;
+                    results.push((out, t0.elapsed()));
+                }
+                results
+            }));
+            let app_n = app.clone();
+            let req_n = f.get_request("/api/v3/nextComment?conversation_id=2fixture");
+            next_streams.push(tokio::spawn(async move {
+                let mut results = Vec::new();
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    let out = route::handle(
+                        app_n.clone(),
+                        Request {
+                            method: req_n.method.clone(),
+                            target: req_n.target.clone(),
+                            headers: req_n.headers.clone(),
+                            body: Vec::new(),
+                        },
+                    )
+                    .await;
+                    results.push((out, t0.elapsed()));
+                }
+                results
+            }));
         }
-        let mut other_out = Vec::new();
+
+        let mut other_res = Vec::new();
         for t in other_tasks {
-            other_out.push(t.await.unwrap());
+            other_res.push(t.await.unwrap());
         }
-        (locked_out, other_out)
+        let mut comment_res = Vec::new();
+        for t in comment_streams {
+            comment_res.extend(t.await.unwrap());
+        }
+        let mut next_res = Vec::new();
+        for t in next_streams {
+            next_res.extend(t.await.unwrap());
+        }
+        let mut locked_res = Vec::new();
+        for t in locked_tasks {
+            locked_res.push(t.await.unwrap());
+        }
+        (locked_res, other_res, comment_res, next_res)
     });
-    let elapsed = started.elapsed();
+    let total_elapsed = started.elapsed();
     holder.join().unwrap();
 
-    assert_eq!(contending.len(), 4);
-    for (i, out) in contending.iter().enumerate() {
+    // Unrelated votes, comments, and nextComment must all finish 200 BEFORE the
+    // 600 ms lock even releases — proving zero append-pool starvation!
+    for (i, (out, dt)) in unrelated.iter().enumerate() {
+        assert_eq!(out.status, 200, "unrelated voter {} failed", i + 1);
         assert!(
-            is_not_started_handback(out),
-            "contending vote {i} must hand back marked not-started, got {}",
-            out.status
-        );
-    }
-    assert_eq!(unrelated.len(), 12);
-    for (i, out) in unrelated.iter().enumerate() {
-        assert_eq!(
-            out.status,
-            200,
-            "unrelated voter {} must not be starved by locked ballot",
+            *dt < Duration::from_millis(400),
+            "unrelated voter {} waited {dt:?} (must finish while 600 ms lock is held)",
             i + 1
         );
     }
-    assert!(
-        elapsed < Duration::from_millis(800),
-        "all 16 concurrent votes must finish cleanly well inside reply deadline, took {elapsed:?}"
-    );
-    assert_eq!(
-        ACQUIRE_ALARM_HITS.load(Ordering::Relaxed),
-        alarms_before,
-        "100 ms lock bound must prevent append-pool acquire alarms"
-    );
+    for (i, (out, dt)) in comments_out.iter().enumerate() {
+        assert_eq!(out.status, 200, "comments read {i} failed");
+        assert!(
+            *dt < Duration::from_millis(400),
+            "comments read {i} took {dt:?}"
+        );
+    }
+    for (i, (out, dt)) in next_out.iter().enumerate() {
+        assert_eq!(out.status, 200, "nextComment read {i} failed");
+        assert!(
+            *dt < Duration::from_millis(400),
+            "nextComment read {i} took {dt:?}"
+        );
+    }
 
-    // Every unrelated vote must be durably stored with exact storage agree.
-    let s_agree = i16::try_from(contract::stored_vote(VoteChoice::Agree)).unwrap();
+    // All 4 contending requests finish 200 once the 600 ms lock clears, with
+    // exactly 1 fresh append and 3 deduplicated replays (exact 2 history rows!).
+    let mut fresh = 0usize;
+    let mut replayed = 0usize;
+    for (i, out) in contending.iter().enumerate() {
+        assert_eq!(out.status, 200, "contending vote {i} must return 200");
+        assert!(!has_dispatch_header(out));
+        if body_json(out)["vote"]["replayed"] == true {
+            replayed += 1;
+        } else {
+            fresh += 1;
+        }
+    }
+    assert_eq!((fresh, replayed), (1, 3));
+    assert!(
+        total_elapsed < Duration::from_millis(1200),
+        "all 28 concurrent operations must settle cleanly, took {total_elapsed:?}"
+    );
+    assert_eq!(ACQUIRE_ALARM_HITS.load(Ordering::Relaxed), alarms_before);
+    assert_eq!(latest_vote(&mut check, 1, 0, 1), s_disagree);
+    assert_eq!(
+        history_votes(&mut check, 1, 0, 1),
+        vec![s_agree, s_disagree]
+    );
     let other_count: i64 = check
         .query_one(
             "SELECT count(*) FROM votes_latest_unique WHERE zid=1 AND pid BETWEEN 1 AND 12 AND vote=$1",
@@ -884,14 +1093,6 @@ fn locked_ballot_does_not_starve_other_voters_on_append_pool() {
         .get(0);
     assert_eq!(other_count, 12);
 
-    // Once the holder releases, the previously locked ballot succeeds in Rust!
-    let recovered = rt.block_on(route::handle(
-        app.clone(),
-        f.vote_request(0, 1, VoteChoice::Disagree),
-    ));
-    assert_eq!(recovered.status, 200);
-    assert_eq!(
-        latest_vote(&mut check, 1, 0, 1),
-        i16::try_from(contract::stored_vote(VoteChoice::Disagree)).unwrap()
-    );
+    // Per-ballot lock table must self-clean to 0 entries once all tasks drop.
+    assert_eq!(app.post_votes.as_ref().unwrap().ballots.len(), 0);
 }

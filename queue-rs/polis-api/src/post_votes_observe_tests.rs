@@ -1728,6 +1728,7 @@ mod database_tests {
             first_contact: None,
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
+            ballots: Arc::new(BallotLocks::default()),
         };
         let before = digest(&db.config);
         let member = token(&keys, "2fixture");
@@ -2030,6 +2031,7 @@ mod database_tests {
             first_contact: None,
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
+            ballots: Arc::new(BallotLocks::default()),
         });
         let app = Arc::new(app);
         runtime().block_on(async {

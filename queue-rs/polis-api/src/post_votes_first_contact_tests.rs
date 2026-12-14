@@ -119,6 +119,7 @@ fn app_listing(
         admins: vec![],
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        ballots: Arc::new(BallotLocks::default()),
         identity_no_write: true,
         conversations,
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
