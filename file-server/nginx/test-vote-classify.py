@@ -40,6 +40,10 @@ backend = RUST
 write_backend = None
 write_hook = None
 node_delay = 0.0
+node_slow_active = 0
+node_slow_target = 0
+node_slow_ready = threading.Event()
+node_slow_lock = threading.Lock()
 hang_active = 0
 hang_peak = 0
 hang_lock = threading.Lock()
@@ -47,7 +51,9 @@ write_replies = []
 selected = []
 seen = []
 last_envelope = [b'']
+last_classify = [None, 0.0]
 active_container = [None]
+active_classify_upstream = [None]
 host_target = [None]
 fault = ''
 stack = ExitStack()
@@ -125,7 +131,16 @@ class Relay(http.server.BaseHTTPRequestHandler):
         fwd_headers = []
         if self.server.server_port == NODE:
             if node_delay > 0:
-                time.sleep(node_delay)
+                global node_slow_active
+                with node_slow_lock:
+                    node_slow_active += 1
+                    if node_slow_target and node_slow_active >= node_slow_target:
+                        node_slow_ready.set()
+                try:
+                    time.sleep(node_delay)
+                finally:
+                    with node_slow_lock:
+                        node_slow_active -= 1
             seen.append(('N', digest_hex(data), self.path, digest_hex(self.headers.get('Authorization'))))
             if mode.startswith('express'):
                 status, fwd_headers, data = call_full(
@@ -136,7 +151,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
         else:
             checking = self.path == CHECK
             is_write = self.path == PATH and self.headers.get('Content-Type') == ENVELOPE_TYPE
-            assert checking or is_write, (self.path, self.headers.get('Content-Type'))
+            assert checking or is_write, (self.path, self.headers.get('Content-Type') == ENVELOPE_TYPE)
             last_envelope[0] = data
             inner_head, _, inner_body = data[96:].partition(b'\r\n\r\n')
             first_line = inner_head.split(b'\r\n', 1)[0]
@@ -208,6 +223,9 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 return
             else:
                 status, data = (502 if mode == 'marked' else int(mode)), b'write'
+        if self.server.server_port != NODE and self.path == CHECK:
+            last_classify[0] = status
+            last_classify[1] = time.time()
         self.send_response(status)
         for key, value in fwd_headers:
             if key.lower() not in ('content-length', 'connection', 'transfer-encoding', 'date', 'server'):
@@ -221,6 +239,13 @@ class Relay(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        self.wfile.flush()
+        if mode not in ('slow', 'close', 'trickle', 'garbage', 'partial', 'close-write', 'stall', 'hang-flood'):
+            try:
+                self.connection.settimeout(0.05)
+                self.connection.recv(1)
+            except OSError:
+                pass
 
 
 class FastServer(http.server.ThreadingHTTPServer):
@@ -241,6 +266,7 @@ def nginx(codes=CODES, target=None, extra=(), command=()):
         'docker', 'run', '--rm', '--pull', 'never', '--add-host', 'server:host-gateway',
         '--entrypoint', 'getent', IMAGE, 'hosts', 'server']).decode().split()[0]
     host_target[0] = target
+    active_classify_upstream[0] = f'{target}:{SERVICE}'
     args = ['docker', 'run', '-d', '--rm', '--pull', 'never',
             '--add-host', 'server:host-gateway', '--add-host', 'file-server:127.0.0.1',
             '--add-host', 'client-participation-alpha:127.0.0.1',
@@ -313,16 +339,45 @@ def setup():
     return member, other, second, private, env, wire, stored
 
 
-def observe_classify_attempt(trace, container, err_before):
+def classify_log_evidence(new_err, classify_upstream=None):
+    expected_upstream = (
+        f'upstream: "http://{classify_upstream}{CHECK}"'
+        if classify_upstream else f'{CHECK}"'
+    )
+    for ln in new_err.splitlines():
+        if 'server: vote-classify' not in ln or 'request: "POST /classify HTTP/1.1"' not in ln:
+            continue
+        if expected_upstream in ln:
+            if 'upstream timed out' in ln:
+                return True, 'classify_deadline_before_relay'
+            if 'connect() failed' in ln or 'upstream prematurely closed' in ln:
+                return True, 'classify_upstream_failed'
+            return True, 'classify_upstream_logged'
+        if 'limiting connections by zone "vote_classify"' in ln:
+            return True, 'classify_limit_conn'
+    if 'vote classify fallback:' in new_err:
+        return False, 'unproved_fallback_without_classify_log'
+    return False, 'unproved_not_attempted'
+
+
+def observe_classify_attempt(trace, mode, classify_status, container, err_before, classify_upstream=None):
     if 'W' in trace:
-        return True, 'none'
+        return True, 'write_dispatched'
     if 'C' in trace:
-        return True, 'after_relay_classify'
+        if mode == 'express-fallback' and classify_status == 503:
+            return True, 'deliberate_503'
+        if classify_status == 503:
+            return True, 'relay_status_503'
+        if classify_status == 204:
+            return True, 'relay_declined_204'
+        if classify_status == 200:
+            return True, 'classify_deadline_after_yes'
+        if classify_status is None:
+            return True, 'classify_deadline_before_reply'
+        return True, f'relay_status_{classify_status}'
     if container is not None:
-        new_err = nginx_stderr(container)[err_before:]
-        if 'vote classify fallback:' in new_err or 'upstream timed out' in new_err:
-            return True, 'before_relay_read'
-    return False, 'not_attempted'
+        return classify_log_evidence(nginx_stderr(container)[err_before:], classify_upstream)
+    return False, 'unproved_not_attempted'
 
 
 def request(mode, body, auth, expected, calls, ct='application/json', path=PATH, chunk=False, extra=(), retries=4, allow_classify_deadline=False):
@@ -333,6 +388,7 @@ def request(mode, body, auth, expected, calls, ct='application/json', path=PATH,
         headers.append(('Authorization', auth))
     headers.extend(extra)
     seen.clear()
+    last_classify[0], last_classify[1] = None, 0.0
     err_before = len(nginx_stderr(active_container[0])) if (allow_classify_deadline and active_container[0]) else 0
     start = time.monotonic()
     status, _ = call(PROXY, body, headers, path, chunk)
@@ -349,15 +405,15 @@ def request(mode, body, auth, expected, calls, ct='application/json', path=PATH,
         print('deadline before relay', mode, round(elapsed, 2))
         assert seen[0][1:] == (body_sha, path, auth_sha), (mode, status, trace, seen[0][1] == body_sha, seen[0][2] == path, seen[0][3] == auth_sha)
         return request(mode, body, auth, expected, calls, ct, path, chunk, extra, retries-1)
-    tried_classify, deadline_stage = (
-        observe_classify_attempt(trace, active_container[0], err_before)
-        if allow_classify_deadline else ('C' in trace, 'after_relay_classify' if 'C' in trace else 'not_attempted')
+    tried_classify, outcome = (
+        observe_classify_attempt(trace, mode, last_classify[0], active_container[0], err_before, active_classify_upstream[0])
+        if allow_classify_deadline else ('C' in trace, 'relay_observed' if 'C' in trace else 'not_observed')
     )
     trace_ok = trace in calls.split('|') or (
-        allow_classify_deadline and trace == 'N' and tried_classify and deadline_stage == 'before_relay_read' and elapsed >= 9
+        allow_classify_deadline and trace == 'N' and tried_classify and outcome == 'classify_deadline_before_relay'
     )
     assert (expected is None or expected == status) and trace_ok, (
-        mode, status, trace, expected, calls, tried_classify, deadline_stage, round(elapsed, 2)
+        mode, status, trace, expected, calls, tried_classify, outcome, round(elapsed, 2)
     )
     for event in seen:
         if event[0] == 'N':
@@ -369,7 +425,7 @@ def request(mode, body, auth, expected, calls, ct='application/json', path=PATH,
             assert event[2] == f'POST {path} HTTP/1.0'.encode(), (mode, status, trace, 'request_line_mismatch')
             assert event[3] == body_sha, (mode, status, trace, 'body_mismatch')
     if allow_classify_deadline:
-        return elapsed, status, trace, tried_classify, deadline_stage
+        return elapsed, status, trace, tried_classify, outcome
     return elapsed, status, trace
 
 
@@ -574,8 +630,14 @@ def samples(member, second, codes, identity=True, first=False):
 
 def reload(container, **settings):
     args = [arg for key, value in settings.items() for arg in ('-e', f'{key}={value}')]
-    return sp.run(['docker', 'exec', *args, container, 'polis-rust-routes', '--reload'],
-                  capture_output=True).returncode
+    rc = sp.run(['docker', 'exec', *args, container, 'polis-rust-routes', '--reload'],
+                capture_output=True).returncode
+    if rc == 0:
+        if 'RUST_API_WRITERS_UPSTREAM' in settings:
+            active_classify_upstream[0] = settings['RUST_API_WRITERS_UPSTREAM']
+        elif host_target[0]:
+            active_classify_upstream[0] = f'{host_target[0]}:{SERVICE}'
+    return rc
 
 
 def startup(member, listed):
@@ -609,27 +671,39 @@ def off(env):
                        POLIS_API_POST_VOTES_IDENTITY_NO_WRITE='0', POLIS_API_POST_VOTES_WAIT='0',
                        POLIS_API_POST_VOTES_CONVERSATIONS='')
         wait(port, process([os.environ[name]], options))
-    def responses(port):
+    def responses(port, calls):
         result = []
-        for method, path, hdrs in [
-            ('GET', '/health', {}),
-            ('POST', PATH, {}),
-            ('POST', PATH, {'Content-Type': ENVELOPE_TYPE}),
-            ('POST', CHECK, {}),
-        ]:
+        for method, path, hdrs in calls:
             conn = http.client.HTTPConnection(HOST, port, timeout=5)
             conn.request(method, path, b'{}' if method == 'POST' else None, hdrs)
             reply = conn.getresponse()
             result.append((reply.status, reply.getheaders(), reply.read()))
             conn.close()
         return result
-    # Compare within a single HTTP Date tick, including the Date itself.
-    for _ in range(3):
-        second = int(time.time())
-        new, old = responses(PORT_OFF_NEW), responses(PORT_OFF_OLD)
-        if int(time.time()) == second:
-            break
-    assert new == old and new[0][0] == 200
+    def compare_within_second(calls):
+        for attempt in range(6):
+            if attempt:
+                now = time.time()
+                time.sleep(max(0.02, 1.02 - (now - int(now))))
+            second = int(time.time())
+            new_r, old_r = responses(PORT_OFF_NEW, calls), responses(PORT_OFF_OLD, calls)
+            if int(time.time()) == second and new_r == old_r:
+                return new_r, old_r
+        return new_r, old_r
+    # Compare GET /health before POSTs so a Date-tick retry never compares
+    # mutated post-POST hand-back counters.
+    health_new, health_old = compare_within_second([('GET', '/health', {})])
+    post_new, post_old = compare_within_second([
+        ('POST', PATH, {}),
+        ('POST', PATH, {'Content-Type': ENVELOPE_TYPE}),
+        ('POST', CHECK, {}),
+    ])
+    new, old = health_new + post_new, health_old + post_old
+    assert new == old and new[0][0] == 200, (
+        [r[0] for r in new], [r[0] for r in old],
+        [r[1] == o[1] for r, o in zip(new, old)],
+        [r[2] == o[2] for r, o in zip(new, old)],
+    )
     assert any(k.lower() == 'x-polis-vote-dispatch' and v == 'not-started' for k, v in new[2][1])
     print('off responses', [r[0] for r in new])
 
@@ -650,21 +724,21 @@ def live(member, other, wire, stored):
     assert writes
 
 
-def sign_token(private_pem, payload, exp_offset=3600):
+def sign_token(private_pem, payload, exp_offset=3600, exp_ts=None):
     js = """
     const jwt = require('jsonwebtoken');
-    const [priv, payloadJson, offset] = process.argv.slice(1);
-    const now = Math.floor(Date.now() / 1000);
-    const body = { ...JSON.parse(payloadJson), iss: 'fixture', aud: 'fixture', exp: now + Number(offset) };
+    const [priv, payloadJson, expSec] = process.argv.slice(1);
+    const body = { ...JSON.parse(payloadJson), iss: 'fixture', aud: 'fixture', exp: Number(expSec) };
     console.log('Bearer ' + jwt.sign(body, priv, { algorithm: 'RS256' }));
     """
-    return sp.check_output(['node', '-e', js, '--', private_pem, json.dumps(payload), str(exp_offset)],
+    exp_val = int(time.time()) + exp_offset if exp_ts is None else int(exp_ts)
+    return sp.check_output(['node', '-e', js, '--', private_pem, json.dumps(payload), str(exp_val)],
                            cwd=ROOT/'server').decode().strip()
 
 
 def verify_fix_round(container, member, other, private_pem, api_env, wire, stored):
     import concurrent.futures, signal
-    global backend, write_backend, write_hook, node_delay, hang_active, hang_peak, fault
+    global backend, write_backend, write_hook, node_delay, node_slow_target, hang_active, hang_peak, fault
 
     listed = b'{"conversation_id":"2testA","tid":5,"vote":0}'
     unlisted = b'{"conversation_id":"2other","tid":5,"vote":0}'
@@ -685,6 +759,10 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     rev_port = PORT_SIGTERM
     rev_proc = process([os.environ['VOTE_TEST_API']], dict(api_env, POLIS_API_LISTEN=f'{HOST}:{rev_port}'))
     wait(rev_port, rev_proc)
+    cw = http.client.HTTPConnection(HOST, rev_port, timeout=5)
+    cw.request('GET', '/health')
+    assert cw.getresponse().status == 200
+    cw.close()
     backend = rev_port
     canonical_revoked = b'{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}'
     for cid, pid, body in [('2testA', rev_pid_1, listed), ('2other', rev_pid_3, unlisted)]:
@@ -695,7 +773,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             st, rbody = call(PROXY, body, [('Content-Type', 'application/json'), ('Authorization', rev_tok)])
             trace = ''.join(x[0] for x in seen)
             assert st == 401 and trace == 'C', (cid, rmode, st, trace)
-            assert rbody == canonical_revoked, (cid, rmode, rbody)
+            assert rbody == canonical_revoked, (cid, rmode, st, len(rbody), digest_hex(rbody) == digest_hex(canonical_revoked))
     assert sql(f"select count(*) from votes where (zid=1 and pid={rev_pid_1}) or (zid=3 and pid={rev_pid_3})") == '0'
     c = http.client.HTTPConnection(HOST, rev_port, timeout=5)
     c.request('GET', '/health')
@@ -904,7 +982,9 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             sp_adm.terminate()
             sp_adm.wait(timeout=18)
     adm_stopped = [json.loads(ln) for ln in adm_stderr.splitlines() if '"polis_api_stopped"' in ln]
-    assert adm_stopped and adm_stopped[-1]['handedBack'] >= 1, ('admission stop did not record hand-back', adm_stopped)
+    assert adm_stopped and adm_stopped[-1]['handedBack'] >= 1, (
+        'admission stop did not record hand-back', len(adm_stopped), adm_stopped[-1].get('handedBack') if adm_stopped else None
+    )
     adm_receipt = b'"followOn"' in adm_res['body']
     adm_trace = ''.join(x[0] for x in seen)
     assert unfinished_adm and adm_res['st'] == 200 and not adm_receipt and adm_trace == 'N', (
@@ -961,7 +1041,11 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             sp_disp.terminate()
             sp_disp.wait(timeout=18)
     disp_stopped = [json.loads(ln) for ln in disp_stderr.splitlines() if '"polis_api_stopped"' in ln]
-    assert disp_stopped and disp_stopped[-1]['drained'] is True and disp_stopped[-1]['dispatches'] == 0, disp_stopped
+    assert disp_stopped and disp_stopped[-1]['drained'] is True and disp_stopped[-1]['dispatches'] == 0, (
+        len(disp_stopped),
+        disp_stopped[-1].get('drained') if disp_stopped else None,
+        disp_stopped[-1].get('dispatches') if disp_stopped else None,
+    )
     disp_receipt = b'"followOn"' in disp_res['body']
     disp_trace = ''.join(x[0] for x in seen)
     assert unfinished_disp and disp_res['st'] == 200 and disp_receipt and disp_trace == '', (
@@ -992,19 +1076,36 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     assert write_replies == [(502, 'not-started')], write_replies
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
 
-    # Case 2.4: JWT exp crosses 1-second boundary between classify and write -> CWN, marked 502, matches direct Express
-    exp_tok = sign_token(private_pem, dict(uid=1, pid=0, conversation_id='2testA', sub='anon:1', anonymous_participant=True), exp_offset=1)
+    # Case 2.4: JWT exp crosses boundary between classify and write -> CWN, marked 502, matches direct Express
     tid, b_exp = fresh_ballot()
+    exp_ts = int(time.time()) + 3
+    exp_tok = sign_token(private_pem, dict(uid=1, pid=0, conversation_id='2testA', sub='anon:1', anonymous_participant=True), exp_ts=exp_ts)
     write_replies.clear()
-    write_hook = lambda: time.sleep(2.1)
+    last_classify[0], last_classify[1] = None, 0.0
+    err_before_exp = len(nginx_stderr(container))
+    write_hook = lambda: time.sleep(max(0.0, exp_ts + 1.1 - time.time()))
     try:
         seen.clear()
         fault = 'express'
-        st_exp, body_exp = call(PROXY, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
+        st_exp, _ = call(PROXY, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
         trace_exp = ''.join(x[0] for x in seen)
     finally:
         write_hook = None
-    assert trace_exp == 'CWN' and write_replies == [(502, 'not-started')], (trace_exp, write_replies)
+    cls_status, cls_at = last_classify[0], last_classify[1]
+    _, exp_cls_outcome = observe_classify_attempt(trace_exp, 'express', cls_status, container, err_before_exp, active_classify_upstream[0])
+    if trace_exp == 'CWN':
+        exp_cause = 'ok'
+    elif cls_status == 204 and cls_at >= exp_ts:
+        exp_cause = 'early_token_expiry'
+    elif cls_status == 204:
+        exp_cause = 'classify_declined_unexpired'
+    elif exp_cls_outcome in ('classify_deadline_before_relay', 'classify_deadline_after_yes', 'classify_deadline_before_reply'):
+        exp_cause = 'classify_deadline'
+    else:
+        exp_cause = exp_cls_outcome
+    assert trace_exp == 'CWN' and write_replies == [(502, 'not-started')], (
+        trace_exp, write_replies, exp_cause, cls_status, cls_at >= exp_ts if cls_at else False
+    )
     direct_exp_st, _ = call(EXPRESS, b_exp, [('Content-Type', 'application/json'), ('Authorization', exp_tok)])
     assert st_exp == direct_exp_st, (st_exp, direct_exp_st)
 
@@ -1051,7 +1152,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
             while len(rest) < cl:
                 rest += conn.recv(65536)
             st_c, hdrs_c, body_c = call_full(RUST, rest, path=CHECK)
-            assert st_c == 200 and body_c.startswith(b'yes-v1 '), (st_c, body_c)
+            assert st_c == 200 and body_c.startswith(b'yes-v1 '), (st_c, body_c.startswith(b'yes-v1 '), len(body_c))
             saw_yes[0] = True
             # Close listening socket BEFORE forwarding the genuine YES so nginx's write gets ECONNREFUSED!
             close_srv.close()
@@ -1076,8 +1177,11 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     assert sql(f'select count(*) from votes where zid=1 and pid=0 and tid={tid}') == '1'
     new_close_err = nginx_stderr(container)[err_before_close:]
     write_refusal = f'http://{target_host}:{PORT_CLOSE_AFTER_YES}/api/v3/votes'
-    assert any('Connection refused' in ln and write_refusal in ln for ln in new_close_err.splitlines()), (
-        'missing write refusal for close-after-yes port in new nginx logs', write_refusal, new_close_err[-500:]
+    new_close_lines = new_close_err.splitlines()
+    refusal_count = sum(1 for ln in new_close_lines if 'Connection refused' in ln)
+    target_count = sum(1 for ln in new_close_lines if write_refusal in ln)
+    assert any('Connection refused' in ln and write_refusal in ln for ln in new_close_lines), (
+        'missing write refusal in new nginx logs', write_refusal, len(new_close_lines), refusal_count, target_count
     )
     assert reload(container) == 0
     print('ok pre-dispatch declines: all 6 cases verified with unique tids, real Express, writer status, and DB rows')
@@ -1088,17 +1192,20 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     # relay GIL jitter inside the 10 ms classify window.
     assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{RUST}') == 0
     fault = 'real-write'
-    node_delay = 0.8
+    node_delay = 1.2
+    node_slow_target = 32
+    node_slow_ready.clear()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=40) as uex, concurrent.futures.ThreadPoolExecutor(max_workers=2) as lex:
             uf = [uex.submit(call, PROXY, unlisted, [('Content-Type', 'application/json'), ('Authorization', other)]) for _ in range(32)]
-            time.sleep(.1)
+            assert node_slow_ready.wait(timeout=5.0), ('32 slow unlisted votes did not enter Node', node_slow_active)
             lf = [lex.submit(call, PROXY, listed, [('Content-Type', 'application/json'), ('Authorization', member)]) for _ in range(20)]
             lres = [f.result() for f in lf]
             _ = [f.result() for f in uf]
         assert all(st == 200 and b'"followOn"' in rb for st, rb in lres), [(st, b'"followOn"' in rb) for st, rb in lres]
     finally:
         node_delay = 0.0
+        node_slow_target = 0
         assert reload(container) == 0
 
     hang_active = 0
@@ -1125,7 +1232,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         fault = 'real-write'
         st, rbody = call(PROXY, b'{"conversation_id":"2testA","tid":6,"vote":0}', [('Content-Type', 'application/json')])
         trace = ''.join(x[0] for x in seen)
-        assert st == 200 and trace == 'CW' and b'"followOn"' in rbody, (st, trace, rbody[:80])
+        assert st == 200 and trace == 'CW' and b'"followOn"' in rbody, (st, trace, b'"followOn"' in rbody, len(rbody))
     finally:
         backend = RUST
         assert reload(container, POLIS_API_POST_VOTES_FIRST_CONTACT='0') == 0
@@ -1145,7 +1252,9 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
         resp = b''
         while chunk := s.recv(65536):
             resp += chunk
-    assert b'HTTP/1.1 200 ' in resp and ''.join(x[0] for x in seen) == 'CW', (resp[:80], ''.join(x[0] for x in seen))
+    assert b'HTTP/1.1 200 ' in resp and ''.join(x[0] for x in seen) == 'CW', (
+        b'HTTP/1.1 200 ' in resp, len(resp), ''.join(x[0] for x in seen)
+    )
 
     seen.clear()
     raw_latin1 = (
@@ -1169,8 +1278,8 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     c.close()
     assert h['classifyYes'] > 0 and h['classifyFallback'] > 0, h
     ngx_err = sp.run(['docker', 'logs', container], capture_output=True, text=True).stderr
-    assert 'vote classify fallback:' in ngx_err, ngx_err[-400:]
-    assert '2testA' not in ngx_err and member not in ngx_err
+    assert 'vote classify fallback:' in ngx_err, ('missing classify fallback warning', len(ngx_err.splitlines()))
+    assert '2testA' not in ngx_err and member not in ngx_err, ('sensitive value in nginx stderr', '2testA' in ngx_err, member in ngx_err)
     print('ok fix-after 1: /health classify counters populated and nginx stderr logs non-sensitive classify warnings')
 
     # Clean up extra test rows
@@ -1224,7 +1333,9 @@ def test():
         h2 = sp.check_output(['curl', '--http2', '-ksS', '--max-time', '4', '-w', '%{http_version}',
                               '-H', 'Content-Type: application/json', '--data-binary', '@-',
                               f'https://{HOST}:{HTTPS_PORT}{PATH}'], input=unlisted)
-        assert h2 == b'node2' and seen[-1][0:2] == ('N', digest_hex(unlisted))
+        assert h2 == b'node2' and seen[-1][0:2] == ('N', digest_hex(unlisted)), (
+            h2 == b'node2', seen[-1][0] if seen else None, seen[-1][1] == digest_hex(unlisted) if seen else False
+        )
         assert reload(container, RUST_API_ROUTES='postVotes,votesShadow') != 0
         request('200', unlisted, other, 200, 'CN')
         for codes, identity, first, port in [
