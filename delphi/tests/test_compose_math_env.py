@@ -812,7 +812,7 @@ def test_the_math_worker_is_off_in_an_environment_without_its_settings():
         "POLIS_JOBS_ENABLED": "1", "POLIS_JOBS_MATH_WORKER": "0", "POLIS_JOBS_WORKER_CLASS": "math_compute",
         "POLIS_JOBS_MATH_KINDS": "math_pca,math_kmeans,math_repness", "POLIS_JOBS_MATH_CONVERSATIONS": "",
         "POLIS_JOBS_MATH_ENV": "python", "POLIS_JOBS_MATH_STEP_MAX_SECONDS": "", "POLIS_JOBS_DATABASE_PACE": "",
-        "QUEUE_ENV": "math-1",
+        "POLIS_JOBS_MATH_KEEP_RESULTS": "", "QUEUE_ENV": "math-1",
         "QUEUE_DATABASE_URL": "", "POLIS_JOBS_TRANSPORT": "tls", "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem",
         "POLIS_JOBS_HOST_ALLOWLIST": "db.internal"}
     # No env_file: a key that is not listed never reaches it. The largest
@@ -823,8 +823,10 @@ def test_the_math_worker_is_off_in_an_environment_without_its_settings():
 @requires_checkout
 def test_the_math_worker_on_has_its_own_login_env_list_and_math_pythons_label():
     on = _environment("docker-compose.yml", MATH_WORKER, dict(MATH_WORKER_DOCUMENT, MATH_PYTHON_ENV=PROBE,
-                                                              POLIS_MATH_QUEUE_ENV="math-2"))
+                                                              POLIS_MATH_QUEUE_ENV="math-2",
+                                                              POLIS_JOBS_MATH_KEEP_RESULTS="1"))
     assert on["POLIS_JOBS_MATH_WORKER"] == "1"
+    assert on["POLIS_JOBS_MATH_KEEP_RESULTS"] == "1"
     assert on["POLIS_JOBS_MATH_CONVERSATIONS"] == "101,202, 303"
     assert on["QUEUE_DATABASE_URL"] == MATH_WORKER_DOCUMENT["POLIS_MATH_QUEUE_DATABASE_URL"]
     assert on["QUEUE_ENV"] == "math-2"
@@ -934,6 +936,7 @@ requires_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="runs the ho
 @requires_jq
 @pytest.mark.parametrize("extra", [
     {}, {"POLIS_MATH_QUEUE_ENV": "math-2"}, {"POLIS_JOBS_MATH_STEP_MAX_SECONDS": "math_pca=60"},
+    {"POLIS_JOBS_MATH_KEEP_RESULTS": "1"},
     {"POLIS_JOBS_MATH_CONVERSATIONS": "101"}, {"POLIS_JOBS_MATH_CONVERSATIONS": " 101 ,202,"},
     {"POLIS_JOBS_MATH_CONVERSATIONS": "2147483647"}, {"MATH_PYTHON_ENV": PROBE, "MATH_ENV": PROBE},
     # With none of the other daemons set up at all.
