@@ -802,6 +802,8 @@ pub(crate) mod database {
     ) -> Writer {
         let connector = || Connector::Plain(Box::new(config.clone()));
         Writer {
+            conversations: Arc::new(post_votes::Conversations::of(&[CID])),
+            pending: classify::Pending::default(),
             wait: false,
             budget: insert_limits.statement_timeout,
             pool: db::Pool::writer(connector(), insert_limits),

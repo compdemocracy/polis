@@ -742,7 +742,26 @@ async fn dispatch_at_clock(
 ) -> Outgoing {
     // Construct the shared route future once. Repeating it in each match
     // arm consumes the stack in debug builds of nested requests.
+    let mut classified = None;
     let request = match req.path() {
+        post_comments::classify::CHECK if app.post_comments.is_some() => {
+            let Some(reader) = post_comments::classify::Reader::new(&app) else {
+                return route::bad_gateway();
+            };
+            return reader.answer(req).await;
+        }
+        comments::PATH if req.method == "POST" && app.post_comments.is_some() => {
+            // A retained proxy sending an ordinary POST cannot bypass the list.
+            let Some((comment, identity)) = post_comments::classify::Reader::new(&app)
+                .and_then(|reader| reader.for_write(&req))
+            else {
+                let mut out = route::bad_gateway();
+                post_comments::mark_handback(&mut out);
+                return out;
+            };
+            classified = identity;
+            comment
+        }
         post_votes::classify::CHECK if app.post_votes.is_some() => {
             let Some(reader) = post_votes::classify::Reader::new(&app) else {
                 return route::bad_gateway();
@@ -842,7 +861,15 @@ async fn dispatch_at_clock(
         // Not a path this process serves: nginx gives the request to Node.
         _ => return route::bad_gateway(),
     };
-    route::handle(app, request).await
+    let response = route::handle(app, request);
+    match classified {
+        Some(member) => {
+            post_comments::classify::MEMBER
+                .scope(member, response)
+                .await
+        }
+        None => response.await,
+    }
 }
 
 struct Startup {

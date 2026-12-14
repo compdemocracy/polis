@@ -133,12 +133,12 @@ pub(crate) struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    pub(crate) fn for_vote_writer(
-        app: &'a App,
+    pub(crate) fn for_writer(
+        participant: Option<&'a polis_auth::participant::Verifier>,
         writer: &'a polis_auth::participant::Verifier,
     ) -> Self {
         Self {
-            verifiers: [app.participant_verifier.as_deref(), Some(writer)],
+            verifiers: [participant, Some(writer)],
         }
     }
 
@@ -151,6 +151,15 @@ impl<'a> Checker<'a> {
 }
 
 pub(crate) fn refusal(app: &App, raw: &str, now: u64) -> Option<polis_auth::Refusal> {
+    if app.post_comments.is_some()
+        && let Some(refresh) = &app.revocations
+        && let Some(revoked) = crate::post_comments::classify::revoked(&refresh.snapshot, raw, now)
+    {
+        return revoked.then_some(polis_auth::Refusal {
+            status: 401,
+            code: "polis_err_treevite_session_revoked",
+        });
+    }
     app.participant_verifier
         .as_ref()
         .and_then(|v| v.check_revocation(raw, now).err())

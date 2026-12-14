@@ -59,6 +59,34 @@ pub(crate) fn is_envelope(req: &Request) -> bool {
         && req.headers.get("content-type") == Some(ENVELOPE_CONTENT_TYPE)
 }
 
+/// The proxy hashes one line per switch followed by sorted codes.
+pub(crate) fn config_digest(conversations: &Conversations, switches: &[bool]) -> String {
+    let Conversations::Listed(codes) = conversations;
+    let mut hash = Sha256::new();
+    for enabled in switches {
+        hash.update(if *enabled { b"1\n" } else { b"0\n" });
+    }
+    for code in codes {
+        hash.update(code.as_bytes());
+        hash.update(b"\n");
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// The expected inner path belongs to the caller, never to the envelope.
+pub(crate) fn unpack(outer: &Request, config: &str, path: &str) -> Option<Request> {
+    if outer.method != "POST"
+        || outer.query().is_some()
+        || !outer.body.get(..32)?.iter().all(u8::is_ascii_hexdigit)
+        || outer.body.get(32..96)? != config.as_bytes()
+    {
+        return None;
+    }
+    let request = http::buffered_request(outer.body.get(96..)?)?;
+    (request.method == "POST" && request.path() == path && (1..10000).contains(&request.body.len()))
+        .then_some(request)
+}
+
 static CLASSIFY_YES: AtomicU64 = AtomicU64::new(0);
 static CLASSIFY_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static CLASSIFY_REFUSED_401: AtomicU64 = AtomicU64::new(0);
@@ -93,30 +121,27 @@ pub(crate) struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub(crate) fn new(app: &'a route::App) -> Option<Self> {
         let writer = app.post_votes.as_ref()?;
-        let Conversations::Listed(codes) = &writer.conversations;
-        let mut hash = Sha256::new();
-        for enabled in [
-            writer.identity_no_write,
-            writer.first_contact.is_some(),
-            writer.wait,
-        ] {
-            hash.update(if enabled { b"1\n" } else { b"0\n" });
-        }
-        for code in codes {
-            hash.update(code.as_bytes());
-            hash.update(b"\n");
-        }
         Some(Self {
             verifier: &writer.verifier,
             admins: &writer.admins,
             identity: writer.identity_no_write,
             first_contact: writer.first_contact.is_some(),
             conversations: &writer.conversations,
-            revocations: revocation::Checker::for_vote_writer(app, &writer.verifier),
+            revocations: revocation::Checker::for_writer(
+                app.participant_verifier.as_deref(),
+                &writer.verifier,
+            ),
             cors: &app.cors,
             production: app.production,
             local: app.dev_mode || app.use_network_host,
-            config: format!("{:x}", hash.finalize()),
+            config: config_digest(
+                &writer.conversations,
+                &[
+                    writer.identity_no_write,
+                    writer.first_contact.is_some(),
+                    writer.wait,
+                ],
+            ),
         })
     }
 
@@ -125,18 +150,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn unpack(&self, outer: &Request) -> Option<Request> {
-        if outer.method != "POST"
-            || outer.query().is_some()
-            || !outer.body.get(..32)?.iter().all(u8::is_ascii_hexdigit)
-            || outer.body.get(32..96)? != self.config.as_bytes()
-        {
-            return None;
-        }
-        let vote = http::buffered_request(outer.body.get(96..)?)?;
-        (vote.method == "POST"
-            && vote.path() == super::PATH
-            && (1..10000).contains(&vote.body.len()))
-        .then_some(vote)
+        unpack(outer, &self.config, super::PATH)
     }
 
     pub(crate) async fn answer(self, outer: Request) -> Outgoing {

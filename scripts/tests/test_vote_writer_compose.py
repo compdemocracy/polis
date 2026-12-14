@@ -141,6 +141,18 @@ class VoteWriterCompose(unittest.TestCase):
         self.assertEqual(services[SHADOW]["environment"]["POLIS_API_POST_VOTES"], "observe")
         self.assertEqual(services[READS_SHADOW]["environment"]["POLIS_API_POST_VOTES"], "")
 
+    def test_the_comment_list_reaches_only_the_writer_before_the_override(self):
+        name = "POLIS_API_POST_COMMENTS_CONVERSATIONS"
+        for value in ("2demo1,7sample", "bad/code!"):
+            services = self.compose(f"POLIS_API_POST_COMMENTS=1\n{name}={value}\n")
+            self.assertEqual(services[WRITERS]["environment"][name], value)
+            self.assertEqual(services[API]["environment"][name], "")
+        for switch in ("", "0", "1"):
+            services = self.compose(f"POLIS_API_POST_COMMENTS={switch}\n")
+            self.assertEqual(services[WRITERS]["environment"]["POLIS_API_POST_COMMENTS"], switch)
+            for service in (WRITERS, API):
+                self.assertNotIn(name, services[service]["environment"])
+
     def test_the_hook_lines_resolve_both_writer_primaries_from_the_box_database_url(self):
         for extra in (
             "POLIS_API_POST_VOTES=1\nPOLIS_API_POST_COMMENTS=1\n",
