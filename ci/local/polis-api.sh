@@ -44,7 +44,7 @@ if selected native; then
 python3 "$CHECK_ROOT/ci/vendor_postgres.py"
 python3 -m unittest discover -s "$CHECK_ROOT/ci" -p test_vendor_postgres.py -v
 fi
-python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
+python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL POLIS_API_OLDER_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
 GITHUB_SHA="${GITHUB_SHA:-$(git rev-parse --verify HEAD)}"
 export GITHUB_SHA
 if selected native; then
@@ -58,7 +58,7 @@ export IMPORTANCE_PROJECT="${IMPORTANCE_PROJECT:-statement-importance-ci}"
 export IMPORTANCE_PG_PORT="${IMPORTANCE_PG_PORT:-25463}"
 export IMPORTANCE_API_PORT="${IMPORTANCE_API_PORT:-25464}"
 export IMPORTANCE_OFF_PORT="${IMPORTANCE_OFF_PORT:-25465}"
-python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
+python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL POLIS_API_OLDER_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
 if selected images; then
 check_project "$IMPORTANCE_PROJECT"
 export SHADOW_STACK_PROJECT="${SHADOW_STACK_PROJECT:-shadow-stack-ci}"
@@ -79,7 +79,7 @@ if selected native; then
 (
   cd "$CHECK_ROOT/queue-rs"
   cargo clippy --locked -p polis-api --all-targets -- -D warnings
-  cargo clippy --locked -p polis-api --all-targets --features db-tests -- -D warnings
+  cargo clippy --locked -p polis-api --all-targets --features db-tests,paused-clock-tests -- -D warnings
 )
 
 (
@@ -89,31 +89,62 @@ if selected native; then
   # Keep aggregate test pools below PostgreSQL's default connection limit.
   # Pin this here so local and hosted checks use the same database budget.
   export RUST_TEST_THREADS=2
-  # The first pass runs on test databases as PostgreSQL creates them. An
-  # interrupted earlier run may have left the second pass's shape installed.
-  cargo run --locked -p polis-api --example older_database_shape -- remove
-  cargo test --locked -p polis-api --features db-tests
-  node polis-api/conformance/unlisted-vote-exit.mjs
+  if [ -n "${POLIS_API_OLDER_TEST_DATABASE_URL:-}" ]; then
+    # Two isolated PostgreSQL 17 servers allow both database shapes to run
+    # concurrently with disjoint fault-injection port windows and unchanged
+    # per-process test thread counts.
+    cargo test --locked -p polis-api --features db-tests,paused-clock-tests --no-run
+    cargo build --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape
+    cargo run --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape -- remove
+    older_log="$(mktemp)"
+    (
+      export POLIS_API_TEST_DATABASE_URL="$POLIS_API_OLDER_TEST_DATABASE_URL"
+      export POLIS_AUTH_TEST_DATABASE_URL="$POLIS_API_OLDER_TEST_DATABASE_URL"
+      export P027_PORT_MIN="${POLIS_API_OLDER_P027_PORT_MIN:-25940}"
+      export P027_PORT_MAX="${POLIS_API_OLDER_P027_PORT_MAX:-25949}"
+      trap 'cargo run --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape -- remove' EXIT
+      cargo run --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape -- install
+      POLIS_API_TEST_DATABASE_SHAPE=older cargo test --locked -p polis-api --features db-tests,paused-clock-tests
+    ) >"$older_log" 2>&1 &
+    older_pid=$!
+    ordinary_status=0
+    cargo test --locked -p polis-api --features db-tests,paused-clock-tests || ordinary_status=$?
+    older_status=0
+    wait "$older_pid" || older_status=$?
+    cat "$older_log"
+    rm -f "$older_log"
+    if [ "$ordinary_status" -ne 0 ] || [ "$older_status" -ne 0 ]; then
+      exit 1
+    fi
+  else
+    # The first pass runs on test databases as PostgreSQL creates them. An
+    # interrupted earlier run may have left the second pass's shape installed.
+    cargo run --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape -- remove
+    cargo test --locked -p polis-api --features db-tests,paused-clock-tests
+  fi
+  POLIS_API_TEST_FEATURES=db-tests,paused-clock-tests node polis-api/conformance/unlisted-vote-exit.mjs
   # Compare timely replies with full selections from the same run. Execute
   # the optimized queue test in both local and hosted CI.
-  cargo test --release --locked -p polis-api --features db-tests sustained_votes_keep_delivering -- --nocapture
+  cargo test --release --locked -p polis-api --features db-tests --bin polis-api sustained_votes_keep_delivering -- --nocapture
 )
 
-(
-  cd "$CHECK_ROOT/queue-rs"
-  export POLIS_API_TEST_DATABASE_URL
-  export POLIS_AUTH_TEST_DATABASE_URL
-  export RUST_TEST_THREADS=2
-  # The second pass: the same tests, unchanged, on test databases in the shape
-  # of an installation whose database predates the migrations (json math
-  # documents, another column order, a few other columns). While
-  # polis-api/tests/older_database_shape.sql is installed in the test
-  # database and in template1, the tables it lists take that shape as the
-  # tests create them. It is removed again whatever the tests answer.
-  trap 'cargo run --locked -p polis-api --example older_database_shape -- remove' EXIT
-  cargo run --locked -p polis-api --example older_database_shape -- install
-  POLIS_API_TEST_DATABASE_SHAPE=older cargo test --locked -p polis-api --features db-tests
-)
+if [ -z "${POLIS_API_OLDER_TEST_DATABASE_URL:-}" ]; then
+  (
+    cd "$CHECK_ROOT/queue-rs"
+    export POLIS_API_TEST_DATABASE_URL
+    export POLIS_AUTH_TEST_DATABASE_URL
+    export RUST_TEST_THREADS=2
+    # The second pass: the same tests, unchanged, on test databases in the shape
+    # of an installation whose database predates the migrations (json math
+    # documents, another column order, a few other columns). While
+    # polis-api/tests/older_database_shape.sql is installed in the test
+    # database and in template1, the tables it lists take that shape as the
+    # tests create them. It is removed again whatever the tests answer.
+    trap 'cargo run --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape -- remove' EXIT
+    cargo run --locked -p polis-api --features db-tests,paused-clock-tests --example older_database_shape -- install
+    POLIS_API_TEST_DATABASE_SHAPE=older cargo test --locked -p polis-api --features db-tests,paused-clock-tests
+  )
+fi
 
 (
   cd "$CHECK_ROOT/queue-rs"

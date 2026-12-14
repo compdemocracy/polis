@@ -1,9 +1,17 @@
 {
+ "shard_overhead": {
+  "1": 85.0
+ },
  "units": {
   "file:tests/job_graph/test_numerical_stages.py": [
-   0.2,
+   0.1,
    0,
    0.0
+  ],
+  "file:tests/job_graph/test_registry.py": [
+   0.7,
+   0,
+   0.2
   ],
   "file:tests/poller/recovery/test_atomic_publish.py": [
    0.1,
@@ -16,7 +24,7 @@
    0.0
   ],
   "file:tests/poller/recovery/test_r01_stage_failures.py": [
-   0.0,
+   0.1,
    0,
    0.0
   ],
@@ -46,7 +54,7 @@
    0.0
   ],
   "file:tests/poller/recovery/test_r07_overlapping_shards.py": [
-   0.4,
+   0.3,
    0,
    0.2
   ],
@@ -66,7 +74,7 @@
    0.0
   ],
   "file:tests/poller/recovery/test_r11_namespace_config.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
@@ -76,18 +84,18 @@
    0.0
   ],
   "file:tests/poller/test_admission.py": [
-   2.7,
+   2.6,
    0,
    0.6
   ],
   "file:tests/poller/test_backfill.py": [
-   0.9,
+   0.4,
    0,
    0.0
   ],
   "file:tests/poller/test_backfill_postgres.py": [
    0,
-   71.5,
+   42.6,
    0.0
   ],
   "file:tests/poller/test_cache_lock.py": [
@@ -96,7 +104,7 @@
    0.0
   ],
   "file:tests/poller/test_capacity.py": [
-   0.2,
+   0.1,
    0,
    0.0
   ],
@@ -107,13 +115,13 @@
   ],
   "file:tests/poller/test_capacity_queue_postgres.py": [
    0,
-   28.0,
+   13.3,
    0.0
   ],
   "file:tests/poller/test_child_process_fence.py": [
-   1.2,
+   0.9,
    0,
-   0.2
+   0.1
   ],
   "file:tests/poller/test_coalescing.py": [
    0.0,
@@ -121,14 +129,19 @@
    0.0
   ],
   "file:tests/poller/test_collect_readiness.py": [
-   140.3,
+   138.1,
    0,
-   26.3
+   25.5
+  ],
+  "file:tests/poller/test_comment_priorities_key.py": [
+   0.1,
+   0,
+   0.0
   ],
   "file:tests/poller/test_empty_output.py": [
-   0.3,
+   0.1,
    0,
-   0.2
+   0.0
   ],
   "file:tests/poller/test_enqueue_math_rebuild.py": [
    0.0,
@@ -136,22 +149,27 @@
    0.0
   ],
   "file:tests/poller/test_error_path.py": [
-   0.0,
+   0.1,
    0,
    0.0
   ],
   "file:tests/poller/test_integration_postgres.py": [
-   0.3,
+   0.1,
    0,
-   0.3
+   0.1
   ],
   "file:tests/poller/test_load_or_init.py": [
-   1.3,
+   1.9,
    0,
    0.2
   ],
   "file:tests/poller/test_math_writer.py": [
-   0.1,
+   0.0,
+   0,
+   0.0
+  ],
+  "file:tests/poller/test_moderation_window.py": [
+   0.0,
    0,
    0.0
   ],
@@ -161,12 +179,12 @@
    0.0
   ],
   "file:tests/poller/test_park_rebuild_recovery.py": [
-   0.0,
+   0.1,
    0,
    0.0
   ],
   "file:tests/poller/test_poll_once_timeout.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
@@ -181,17 +199,22 @@
    0.0
   ],
   "file:tests/poller/test_promotion.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
   "file:tests/poller/test_promotion_postgres.py": [
-   75.4,
+   46.0,
    0,
-   30.7
+   15.7
+  ],
+  "file:tests/poller/test_promotion_zids.py": [
+   0.0,
+   0,
+   0.0
   ],
   "file:tests/poller/test_readiness.py": [
-   0.5,
+   0.4,
    0,
    0.4
   ],
@@ -200,13 +223,18 @@
    0,
    0.0
   ],
+  "file:tests/poller/test_recompute_line.py": [
+   18.4,
+   0,
+   6.5
+  ],
   "file:tests/poller/test_recovery.py": [
-   0.0,
+   0.1,
    0,
    0.0
   ],
   "file:tests/poller/test_revote_order.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
@@ -216,7 +244,7 @@
    0.1
   ],
   "file:tests/poller/test_served_env_guard.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
@@ -226,17 +254,22 @@
    0.0
   ],
   "file:tests/poller/test_single_writer_guards.py": [
-   30.7,
+   14.4,
    0,
-   7.6
+   3.6
   ],
   "file:tests/poller/test_single_writer_lock.py": [
-   113.3,
+   81.3,
    0,
-   17.8
+   13.2
+  ],
+  "file:tests/poller/test_vote_window.py": [
+   0.0,
+   0,
+   0.0
   ],
   "file:tests/poller/test_watermark.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
@@ -246,9 +279,9 @@
    0.0
   ],
   "file:tests/projgate/projection_inventory_test.py": [
-   5.2,
+   3.4,
    0,
-   4.8
+   3.2
   ],
   "file:tests/projgate/test_checkout_locator.py": [
    0.0,
@@ -256,9 +289,9 @@
    0.0
   ],
   "file:tests/replay_harness/test_attribution_observer.py": [
-   3.4,
+   0.9,
    0,
-   1.7
+   0.4
   ],
   "file:tests/replay_harness/test_axis_continuity.py": [
    0.1,
@@ -266,14 +299,14 @@
    0.0
   ],
   "file:tests/replay_harness/test_battery_coverage.py": [
-   0.4,
+   0.1,
    0,
    0.0
   ],
   "file:tests/replay_harness/test_certify.py": [
-   27.8,
+   6.2,
    0,
-   14.1
+   5.8
   ],
   "file:tests/replay_harness/test_certify_cache_keys_p019.py": [
    0.0,
@@ -281,34 +314,39 @@
    0.0
   ],
   "file:tests/replay_harness/test_certify_canonicalization.py": [
-   0.1,
+   0.3,
    0,
    0.0
   ],
   "file:tests/replay_harness/test_certify_cli.py": [
-   0.0,
+   0.1,
    0,
    0.0
   ],
-  "file:tests/replay_harness/test_certify_strict_gate.py": [
-   13.5,
+  "file:tests/replay_harness/test_certify_rust_producer.py": [
+   0.1,
    0,
-   6.9
+   0.1
+  ],
+  "file:tests/replay_harness/test_certify_strict_gate.py": [
+   32.5,
+   0,
+   3.2
   ],
   "file:tests/replay_harness/test_ci_recordings_manifest.py": [
-   0.8,
+   0.7,
    0,
    0.0
   ],
   "file:tests/replay_harness/test_cli.py": [
-   5.5,
+   1.9,
    0,
-   5.5
+   1.9
   ],
   "file:tests/replay_harness/test_clj_crosslang.py": [
-   0.6,
+   0.1,
    0,
-   0.3
+   0.1
   ],
   "file:tests/replay_harness/test_clj_moderation_tail.py": [
    0.0,
@@ -321,9 +359,9 @@
    0.0
   ],
   "file:tests/replay_harness/test_driver.py": [
-   10.6,
+   3.2,
    0,
-   1.7
+   0.8
   ],
   "file:tests/replay_harness/test_event_ingress.py": [
    0.1,
@@ -331,22 +369,22 @@
    0.0
   ],
   "file:tests/replay_harness/test_polarity_property.py": [
-   49.1,
+   14.0,
    0,
-   12.8
+   3.2
   ],
   "file:tests/replay_harness/test_poller_equiv_compare.py": [
-   0.8,
+   0.6,
    0,
    0.1
   ],
   "file:tests/replay_harness/test_poller_equiv_envelope.py": [
-   1.4,
+   0.5,
    0,
-   0.5
+   0.2
   ],
   "file:tests/replay_harness/test_poller_equiv_seed.py": [
-   0.4,
+   0.1,
    0,
    0.0
   ],
@@ -361,24 +399,24 @@
    0.0
   ],
   "file:tests/replay_harness/test_schedule.py": [
-   0.7,
+   0.1,
    0,
    0.0
   ],
   "file:tests/replay_harness/test_shard_bench.py": [
-   0.8,
-   0,
-   0.4
-  ],
-  "file:tests/replay_harness/test_stage_oracle_e2e.py": [
-   3.8,
-   0,
-   2.5
-  ],
-  "file:tests/replay_harness/test_stages.py": [
-   0.5,
+   0.1,
    0,
    0.1
+  ],
+  "file:tests/replay_harness/test_stage_oracle_e2e.py": [
+   1.1,
+   0,
+   0.7
+  ],
+  "file:tests/replay_harness/test_stages.py": [
+   0.3,
+   0,
+   0.0
   ],
   "file:tests/replay_harness/test_stepcompare.py": [
    0.1,
@@ -386,29 +424,34 @@
    0.0
   ],
   "file:tests/replay_harness/test_store.py": [
-   0.5,
+   0.1,
    0,
-   0.1
+   0.0
+  ],
+  "file:tests/shadow/test_graph_provenance.py": [
+   0.0,
+   0,
+   0.0
   ],
   "file:tests/test_after_install_hook.py": [
-   4.1,
+   122.1,
    0,
-   0.3
+   5.4
   ],
   "file:tests/test_aws_credentials.py": [
-   9.1,
+   7.1,
    0,
-   0.6
+   0.5
   ],
   "file:tests/test_base_cluster_lineage.py": [
-   3.2,
+   0.8,
    0,
-   1.5
+   0.4
   ],
   "file:tests/test_batch_id.py": [
-   4.7,
+   4.4,
    0,
-   1.4
+   1.1
   ],
   "file:tests/test_before_install_hook.py": [
    0.0,
@@ -416,7 +459,7 @@
    0.0
   ],
   "file:tests/test_benchmark_boundaries.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
@@ -425,35 +468,35 @@
    0,
    0.0
   ],
-  "file:tests/test_bool_flags.py": [
-   242.0,
+  "file:tests/test_build_images.py": [
+   0.3,
    0,
-   125.7
+   0.1
   ],
   "file:tests/test_certify_bundle.py": [
-   54.6,
+   21.1,
    0,
-   3.8
+   2.3
   ],
   "file:tests/test_certify_bundle_integration.py": [
    0,
-   14.1,
+   7.8,
    0.0
   ],
   "file:tests/test_certify_fixture_config.py": [
-   0.6,
+   0.2,
    0,
    0.0
   ],
   "file:tests/test_certify_probe_config.py": [
-   9.0,
+   2.9,
    0,
-   6.1
+   2.2
   ],
   "file:tests/test_certify_served_math.py": [
-   2.2,
+   0.7,
    0,
-   0.1
+   0.0
   ],
   "file:tests/test_clj_hash_order.py": [
    0.0,
@@ -466,34 +509,39 @@
    0.0
   ],
   "file:tests/test_clusters.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
-  "file:tests/test_compose_math_env.py": [
-   9.9,
+  "file:tests/test_compose_delphi_shadow.py": [
+   5.1,
    0,
-   0.4
+   0.2
+  ],
+  "file:tests/test_compose_math_env.py": [
+   138.6,
+   0,
+   2.2
   ],
   "file:tests/test_convergence_distance.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
   "file:tests/test_conversation.py": [
-   0.6,
+   0.4,
    0,
    0.1
   ],
   "file:tests/test_conversation_smoke.py": [
-   10.7,
+   3.6,
    0,
-   6.3
+   2.6
   ],
   "file:tests/test_coordinator_collection.py": [
-   9.8,
+   3.9,
    0,
-   2.7
+   1.0
   ],
   "file:tests/test_corr.py": [
    0.0,
@@ -501,24 +549,24 @@
    0.0
   ],
   "file:tests/test_dataset_selection.py": [
-   1.1,
+   0.3,
    0,
-   0.3
+   0.1
   ],
   "file:tests/test_datasets.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
   "file:tests/test_degenerate_tick_parity.py": [
-   1.4,
+   0.3,
    0,
-   0.5
+   0.1
   ],
   "file:tests/test_delphi_legacy_import.py": [
-   2.7,
+   1.6,
    0,
-   0.5
+   0.2
   ],
   "file:tests/test_delphi_postgres_results.py": [
    0.0,
@@ -526,39 +574,49 @@
    0.0
   ],
   "file:tests/test_delphi_result_resource.py": [
-   0.2,
+   0.0,
    0,
    0.0
   ],
   "file:tests/test_delphi_result_resource_pagination.py": [
-   1.6,
+   1.0,
+   0,
+   0.3
+  ],
+  "file:tests/test_delphi_storage_codec.py": [
+   0.0,
+   0,
+   0.0
+  ],
+  "file:tests/test_delphi_vote_convention_sites.py": [
+   0.9,
    0,
    0.4
   ],
-  "file:tests/test_delphi_storage_codec.py": [
-   0.2,
-   0,
-   0.1
-  ],
-  "file:tests/test_delphi_vote_convention_sites.py": [
-   0.4,
+  "file:tests/test_delphi_writer.py": [
+   1.1,
    0,
    0.2
   ],
-  "file:tests/test_delphi_writer.py": [
-   0.6,
+  "file:tests/test_delphi_writer_batches.py": [
+   10.2,
    0,
-   0.1
+   10.2
+  ],
+  "file:tests/test_delphi_writer_scope_coupling.py": [
+   3.6,
+   0,
+   3.1
   ],
   "file:tests/test_discrepancy_fixes.py": [
-   0.4,
+   0.2,
    0,
    0.0
   ],
   "file:tests/test_dsn_admission.py": [
-   0.2,
+   0.0,
    0,
-   0.1
+   0.0
   ],
   "file:tests/test_dynamodb_consensus_roundtrip.py": [
    0.0,
@@ -566,23 +624,33 @@
    0.0
   ],
   "file:tests/test_dynamodb_float_serialization.py": [
-   0.7,
+   0.2,
+   0,
+   0.0
+  ],
+  "file:tests/test_edge_cases.py": [
+   0.1,
    0,
    0.1
   ],
-  "file:tests/test_edge_cases.py": [
-   0.3,
+  "file:tests/test_embedding_model.py": [
+   44.0,
    0,
-   0.2
+   22.6
+  ],
+  "file:tests/test_embedding_spool.py": [
+   0.0,
+   0,
+   0.0
   ],
   "file:tests/test_empty_conversation_readers.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
   "file:tests/test_engine_rebuild.py": [
    0,
-   10.6,
+   7.8,
    0.0
   ],
   "file:tests/test_entrypoint_boundaries.py": [
@@ -591,9 +659,9 @@
    0.0
   ],
   "file:tests/test_env_flags.py": [
-   0.2,
+   0.3,
    0,
-   0.2
+   0.3
   ],
   "file:tests/test_generator_vote_copy.py": [
    0,
@@ -601,34 +669,34 @@
    0.0
   ],
   "file:tests/test_geometry_axis_pair.py": [
-   0.3,
+   0.2,
    0,
-   0.2
+   0.0
   ],
   "file:tests/test_group_k_smoother.py": [
-   1.9,
+   0.6,
    0,
-   1.5
+   0.4
   ],
   "file:tests/test_group_vote_counts.py": [
-   0.1,
+   0.0,
    0,
    0.0
   ],
   "file:tests/test_import_report.py": [
-   1.8,
+   2.5,
    0,
-   0.2
+   0.4
   ],
   "file:tests/test_in_conv_greedy_carry.py": [
-   1.5,
+   1.1,
    0,
    0.4
   ],
   "file:tests/test_job_child_protocol.py": [
-   31.0,
+   18.1,
    0,
-   4.5
+   2.2
   ],
   "file:tests/test_large_conv_tick_bench.py": [
    0.0,
@@ -636,69 +704,79 @@
    0.0
   ],
   "file:tests/test_legacy_blob_shape.py": [
-   1.6,
+   0.7,
    0,
-   0.2
+   0.1
   ],
   "file:tests/test_legacy_kmeans.py": [
-   0.6,
+   0.3,
    0,
    0.2
   ],
   "file:tests/test_light_shadow_triage.py": [
-   5.4,
+   1.1,
    0,
-   0.5
+   0.1
   ],
   "file:tests/test_math_pipeline_runs_e2e.py": [
-   6.3,
+   3.8,
    0,
-   6.3
+   3.8
   ],
   "file:tests/test_math_writer_numpy_serialization.py": [
-   0.4,
+   0.1,
    0,
-   0.2
+   0.0
   ],
   "file:tests/test_minio_access.py": [
-   0.3,
+   0.1,
    0,
-   0.3
+   0.1
   ],
   "file:tests/test_mod_ptpt_leak_parity.py": [
-   0.6,
+   0.3,
    0,
-   0.3
+   0.1
   ],
   "file:tests/test_mod_update_parity.py": [
-   0.7,
+   0.2,
    0,
-   0.3
+   0.1
   ],
   "file:tests/test_most_distal_distance.py": [
    0.0,
    0,
    0.0
   ],
+  "file:tests/test_named_runs_of_one_conversation.py": [
+   499.2,
+   0,
+   211.9
+  ],
   "file:tests/test_narrative_audit.py": [
    0.0,
    0,
    0.0
   ],
-  "file:tests/test_null_vote_fold.py": [
-   1.8,
+  "file:tests/test_narrative_topic_preparation.py": [
+   1.0,
    0,
-   1.6
+   0.4
+  ],
+  "file:tests/test_null_vote_fold.py": [
+   0.5,
+   0,
+   0.5
   ],
   "file:tests/test_participant_info.py": [
-   0.2,
+   0.1,
    0,
    0.0
   ],
   "file:tests/test_pca_column_order.py": [
-   3.0,
+   0.9,
    0,
-   1.5
+   0.5
   ],
   "file:tests/test_pca_edge_cases.py": [
    0.0,
@@ -716,39 +794,39 @@
    0.0
   ],
   "file:tests/test_pca_warm_start.py": [
-   0.6,
+   0.2,
+   0,
+   0.1
+  ],
+  "file:tests/test_postgres_real_data.py": [
+   0.3,
    0,
    0.2
   ],
-  "file:tests/test_postgres_real_data.py": [
-   0.4,
-   0,
-   0.4
-  ],
   "file:tests/test_powerit_pca.py": [
-   0.2,
+   0.1,
    0,
    0.0
   ],
   "file:tests/test_priority_unmirror.py": [
-   0.5,
-   0,
-   0.3
-  ],
-  "file:tests/test_probe_reader_snapshot.py": [
-   0.3,
+   0.2,
    0,
    0.1
   ],
-  "file:tests/test_prodclone_extract.py": [
+  "file:tests/test_probe_reader_snapshot.py": [
    0.2,
+   0,
+   0.0
+  ],
+  "file:tests/test_prodclone_extract.py": [
+   0.1,
    0.1,
    0.0
   ],
   "file:tests/test_production_import.py": [
-   2.9,
+   4.3,
    0,
-   2.2
+   1.5
   ],
   "file:tests/test_public_fixture_cli.py": [
    0.0,
@@ -766,39 +844,39 @@
    0.0
   ],
   "file:tests/test_repness_fallback_precision.py": [
-   3.0,
+   0.7,
    0,
-   2.6
+   0.5
   ],
   "file:tests/test_repness_unit.py": [
-   2.8,
+   1.6,
+   0,
+   1.0
+  ],
+  "file:tests/test_report_math_env.py": [
+   20.0,
    0,
    1.9
   ],
-  "file:tests/test_report_math_env.py": [
-   17.8,
-   0,
-   4.2
-  ],
   "file:tests/test_representative_payloads.py": [
-   19.7,
+   10.7,
    0,
-   1.4
+   0.6
   ],
   "file:tests/test_representative_selection.py": [
-   1.2,
-   0,
-   0.1
-  ],
-  "file:tests/test_reset_conversation.py": [
    0.3,
    0,
-   0.3
+   0.0
   ],
-  "file:tests/test_run_delphi_exit_codes.py": [
-   284.5,
+  "file:tests/test_reset_conversation.py": [
+   0.0,
    0,
-   135.2
+   0.0
+  ],
+  "file:tests/test_routing_equation_parity.py": [
+   0.0,
+   0,
+   0.0
   ],
   "file:tests/test_run_math_pipeline_main.py": [
    0.0,
@@ -806,29 +884,44 @@
    0.0
   ],
   "file:tests/test_sanity_checks.py": [
-   1.5,
+   0.8,
    0,
-   1.4
+   0.8
   ],
   "file:tests/test_scan_pacing.py": [
-   0.9,
+   1.1,
    0,
-   0.1
+   0.2
+  ],
+  "file:tests/test_script_launch_paths.py": [
+   0.3,
+   0,
+   0.2
   ],
   "file:tests/test_serialization_unfolding.py": [
-   0.2,
+   0.3,
+   0,
+   0.0
+  ],
+  "file:tests/test_shadow_graph_compose.py": [
+   0.1,
    0,
    0.1
   ],
-  "file:tests/test_umap_narrative_pipeline.py": [
-   115.3,
+  "file:tests/test_step_log.py": [
+   1.5,
    0,
-   115.3
+   0.6
+  ],
+  "file:tests/test_topic_map_step.py": [
+   13.7,
+   0,
+   4.8
   ],
   "file:tests/test_validate_service_hook.py": [
-   4.4,
+   133.0,
    0,
-   1.4
+   4.2
   ],
   "file:tests/test_vote_convention_source.py": [
    0.0,
@@ -841,24 +934,34 @@
    0.0
   ],
   "file:tests/topic_naming/test_model_provider_batch.py": [
-   2.0,
+   0.9,
    0,
-   1.9
+   0.8
   ],
   "file:tests/topic_naming/test_topic_naming.py": [
-   0.0,
+   0.9,
    0,
-   0.0
+   0.8
+  ],
+  "group:cluster-seed": [
+   84.1,
+   0,
+   47.2
   ],
   "group:dataset-biodiversity": [
-   68.4,
+   40.0,
    0,
-   6.6
+   3.5
   ],
   "group:dataset-vw": [
-   6.6,
+   3.9,
    0,
    0.5
+  ],
+  "group:run-pipeline": [
+   94.7,
+   0,
+   47.1
   ]
  }
 }

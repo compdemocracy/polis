@@ -51,3 +51,16 @@ expect_used = "deny"
 
 [patch.crates-io]
 postgres = { path = "vendor/postgres" }
+
+# Keep file-and-line backtraces in workspace crates while trimming DWARF
+# debug information from dependencies and dev test artifacts. Use
+# `--profile debugging` when variable-level debugger symbols are needed.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.debugging]
+inherits = "dev"
+debug = 2

@@ -114,5 +114,99 @@ class LatestAttempt(unittest.TestCase):
         self.assertIn('attempt.json names shard 2/3 but its manifest is shard 3/3', r.stderr)
 
 
+
+class PartitionBalance(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        part_path = Path(__file__).resolve().parents[2] / 'delphi' / 'tests' / 'ci_partition.py'
+        spec = importlib.util.spec_from_file_location('delphi_ci_partition', part_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.cp = mod
+
+    def test_partition_covers_every_unit_deterministically(self):
+        units = {f'file:tests/test_{i:02d}.py': (i % 7) + 1 for i in range(24)}
+        durations = {u: (float((i * 11) % 50), 0.0, float((i * 3) % 10))
+                     for i, u in enumerate(sorted(units))}
+        for count in (1, 2, 3, 6):
+            plan_a = self.cp.assign_shards(units, durations, count)
+            plan_b = self.cp.assign_shards(dict(reversed(list(units.items()))), durations, count)
+            self.assertEqual(plan_a, plan_b)
+            self.assertEqual(set(plan_a), set(units))
+            self.assertTrue(all(1 <= s <= count for s in plan_a.values()))
+            self.assertEqual(set(plan_a.values()), set(range(1, count + 1)))
+
+    def test_group_unit_uses_full_parallel_sum_as_single_worker_floor(self):
+        self.assertEqual(self.cp.unit_floor('group:dataset-sample', 60.0, 5.0), 60.0)
+        self.assertEqual(self.cp.unit_floor('file:tests/test_sample.py', 60.0, 5.0), 5.0)
+
+    def test_unlisted_units_spread_across_distinct_shards(self):
+        known = {f'file:tests/known_{i}.py': 10 for i in range(6)}
+        unknown = {f'file:tests/new_{i}.py': 4 for i in range(6)}
+        units = {**known, **unknown}
+        durations = {u: (40.0, 0.0, 5.0) for u in known}
+        plan = self.cp.assign_shards(units, durations, 6)
+        unknown_shards = [plan[u] for u in unknown]
+        self.assertEqual(sorted(unknown_shards), [1, 2, 3, 4, 5, 6])
+
+    def test_tiny_serial_units_colocate_with_existing_serial_pass(self):
+        units = {
+            'file:tests/big_par_1.py': 20,
+            'file:tests/big_par_2.py': 20,
+            'file:tests/big_ser.py': 10,
+            'file:tests/tiny_ser.py': 1,
+        }
+        durations = {
+            'file:tests/big_par_1.py': (200.0, 0.0, 10.0),
+            'file:tests/big_par_2.py': (200.0, 0.0, 10.0),
+            'file:tests/big_ser.py': (0.0, 35.0, 0.0),
+            'file:tests/tiny_ser.py': (0.0, 0.1, 0.0),
+        }
+        plan = self.cp.assign_shards(
+            units,
+            durations,
+            3,
+            serial_counts={'file:tests/big_ser.py': 10, 'file:tests/tiny_ser.py': 1},
+        )
+        self.assertEqual(plan['file:tests/tiny_ser.py'], plan['file:tests/big_ser.py'])
+
+    def test_shard_overhead_keeps_shard_one_light_and_non_empty(self):
+        units = {f'file:tests/u_{i}.py': 5 for i in range(12)}
+        durations = {u: (80.0, 0.0, 5.0) for u in units}
+        plan = self.cp.assign_shards(units, durations, 6, shard_overhead={1: 75.0})
+        shard_counts = {s: sum(1 for v in plan.values() if v == s) for s in range(1, 7)}
+        self.assertGreaterEqual(shard_counts[1], 1)
+        self.assertLess(shard_counts[1], max(shard_counts.values()))
+
+    def test_shared_worker_groups_keep_heavy_multi_run_file_ungrouped(self):
+        self.assertEqual(
+            self.cp.shared_worker_group_of('tests/test_embedding_reuse.py::test_a'),
+            'run-pipeline',
+        )
+        self.assertEqual(
+            self.cp.shared_worker_group_of('tests/test_shadow_comment_rules.py::test_a'),
+            'run-pipeline',
+        )
+        self.assertEqual(
+            self.cp.shared_worker_group_of('tests/job_graph/test_cluster_seed.py::ClusterSeed::test_a'),
+            'cluster-seed',
+        )
+        self.assertEqual(
+            self.cp.shared_worker_group_of('tests/test_named_runs_of_one_conversation.py::test_a'),
+            '',
+        )
+
+    def test_checked_in_durations_file_loads_and_balances_six_shards(self):
+        dur_path = Path(__file__).resolve().parents[1] / 'local' / 'delphi-test-durations.json'
+        durations, overhead = self.cp.load_duration_table(dur_path)
+        self.assertGreater(len(durations), 150)
+        self.assertIn('group:run-pipeline', durations)
+        self.assertIn('group:cluster-seed', durations)
+        units = {u: 1 for u in durations}
+        plan = self.cp.assign_shards(units, durations, 6, shard_overhead=overhead)
+        self.assertEqual(set(plan), set(units))
+        self.assertEqual(set(plan.values()), {1, 2, 3, 4, 5, 6})
+
 if __name__ == '__main__':
     unittest.main()

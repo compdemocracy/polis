@@ -1,3 +1,4 @@
+import { decodeJwtSegment } from '../../support/auth-helpers.js'
 /**
  * Alpha client XID (external ID) participant authentication
  *
@@ -44,7 +45,7 @@ describe('Alpha Client: XID Participant Authentication', function () {
         const parts = token.split('.')
         expect(parts).to.have.length(3)
         cy.window().then((win) => {
-          const payload = JSON.parse(win.atob(parts[1]))
+          const payload = decodeJwtSegment(parts[1], win.atob.bind(win))
           expect(payload.xid).to.equal(xid)
           expect(payload.pid).to.exist
           pid1 = payload.pid
@@ -82,7 +83,7 @@ describe('Alpha Client: XID Participant Authentication', function () {
         const parts = token.split('.')
         expect(parts).to.have.length(3)
         cy.window().then((win) => {
-          const payload = JSON.parse(win.atob(parts[1]))
+          const payload = decodeJwtSegment(parts[1], win.atob.bind(win))
           expect(payload.xid).to.equal(xid)
           expect(payload.pid).to.equal(pid1)
         })
