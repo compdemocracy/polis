@@ -1144,3 +1144,25 @@ mod database {
         assert_eq!(db.written(), before, "the check wrote something");
     }
 }
+
+#[test]
+fn topical_ratio_checks_topic_agenda_right_only_when_positive_and_never_leaks_value() {
+    let (_, public) = key_pair();
+    let base = writer(&url(closed_port(), "votes"), &public);
+    let absent: Vec<_> = base
+        .iter()
+        .filter(|(k, _)| *k != "TOPICAL_COMMENT_RATIO")
+        .cloned()
+        .collect();
+    answered(
+        &check(&absent),
+        "vote writer check: refused: TOPICAL_COMMENT_RATIO",
+        3,
+    );
+    for bad in ["", "-0.1", "1.5", "NaN", "inf", "secret-bad-ratio"] {
+        let ran = check(&with(base.clone(), "TOPICAL_COMMENT_RATIO", bad));
+        answered(&ran, "vote writer check: refused: TOPICAL_COMMENT_RATIO", 3);
+        assert!(!ran.stdout.contains("secret-bad-ratio"));
+        assert!(!ran.stderr.contains("secret-bad-ratio"));
+    }
+}

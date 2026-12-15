@@ -190,6 +190,7 @@ pub struct Pool {
     limits: Limits,
     bounds: ConnectionBounds,
     writable: bool,
+    lock_timeout: Option<Duration>,
     #[cfg(all(test, feature = "db-tests"))]
     pub(crate) evidence: PoolEvidence,
 }
@@ -252,17 +253,32 @@ impl Pool {
     }
 
     pub fn new(connector: Connector, limits: Limits) -> Arc<Self> {
-        Self::configured(connector, limits, false)
+        Self::configured(connector, limits, false, None)
+    }
+
+    /// Read-only admission pool whose lock waits are bounded below its
+    /// statement timeout so table-level locks hand votes back promptly.
+    pub(crate) fn read_bounded_lock(
+        connector: Connector,
+        limits: Limits,
+        lock_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::configured(connector, limits, false, Some(lock_timeout))
     }
 
     /// Only explicitly configured writers use independent instances of this pool.
     pub(crate) fn writer(connector: Connector, limits: Limits) -> Arc<Self> {
         #[cfg(test)]
         WRITER_POOLS_BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self::configured(connector, limits, true)
+        Self::configured(connector, limits, true, None)
     }
 
-    fn configured(connector: Connector, limits: Limits, writable: bool) -> Arc<Self> {
+    fn configured(
+        connector: Connector,
+        limits: Limits,
+        writable: bool,
+        lock_timeout: Option<Duration>,
+    ) -> Arc<Self> {
         #[cfg(test)]
         POOLS_BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Arc::new(Self {
@@ -272,6 +288,7 @@ impl Pool {
             bounds: limits.connection_bounds(),
             limits,
             writable,
+            lock_timeout,
             #[cfg(all(test, feature = "db-tests"))]
             evidence: PoolEvidence::default(),
         })
@@ -294,6 +311,8 @@ impl Pool {
             client.batch_execute(
                 "SET lock_timeout = 100; SET idle_in_transaction_session_timeout = 1000",
             )?;
+        } else if let Some(lock_timeout) = self.lock_timeout {
+            client.batch_execute(&format!("SET lock_timeout = {}", lock_timeout.as_millis()))?;
         }
         client.set_deadline(None);
         Ok(client)

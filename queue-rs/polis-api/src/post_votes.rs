@@ -88,6 +88,10 @@ pub(crate) struct Writer {
     /// other vote it does not list is handed back before this writer verifies
     /// its token or membership or takes any connection (`prepare`).
     pub(crate) conversations: Conversations,
+    /// Effective topic-selection check: true for any valid `TOPICAL_COMMENT_RATIO`
+    /// other than literal `"0"`, so votes with a saved topic agenda row are handed
+    /// back to Node during admission. Literal `"0"` skips the SQL entirely.
+    pub(crate) hand_back_topic_selections: bool,
 }
 
 /// What a first contact writes with: a pool of its own on the primary, and the
@@ -190,6 +194,7 @@ impl Writer {
             first_contact: _,
             wait: _,
             conversations: _,
+            hand_back_topic_selections: _,
         } = self;
         let NotificationPool {
             pool: background_pool,
@@ -234,6 +239,7 @@ impl Writer {
             identity_reads: self.identity_reads.as_ref(),
             first_contact: self.first_contact.is_some(),
             conversations: Some(&self.conversations),
+            check_topic_selections: self.hand_back_topic_selections,
             deadline: if self.wait {
                 wait::ADMISSION
             } else {
@@ -251,6 +257,55 @@ enum Switch {
     Off,
     Live,
     Observe,
+}
+
+fn is_unsigned_decimal(raw: &str) -> bool {
+    let (mantissa, exponent) = match raw.find(['e', 'E']) {
+        Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
+        None => (raw, None),
+    };
+    if let Some(exp) = exponent {
+        let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if let Some(frac) = mantissa.strip_prefix('.') {
+        return !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit());
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    let valid_int = int_part == "0"
+        || (int_part.starts_with(|c: char| ('1'..='9').contains(&c))
+            && int_part.bytes().all(|b| b.is_ascii_digit()));
+    let valid_frac =
+        frac_part.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    valid_int && valid_frac
+}
+
+/// Whether live votes with a saved topic agenda must be handed back to Node.
+/// Accepts explicit finite ratios in `[0, 1]`; absent, empty, padded or
+/// malformed values refuse startup so a missing setting never disables the
+/// check. Only literal `"0"` skips the SQL check.
+pub(crate) fn topical_selection_handback(raw: Option<&str>) -> Result<bool> {
+    let raw = raw.filter(|value| !value.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!("post votes requires explicit TOPICAL_COMMENT_RATIO in [0, 1]")
+    })?;
+    if raw == "0" {
+        return Ok(false);
+    }
+    let valid = is_unsigned_decimal(raw)
+        && raw
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+    anyhow::ensure!(
+        valid,
+        "post votes requires TOPICAL_COMMENT_RATIO to be a finite number in [0, 1]"
+    );
+    Ok(true)
 }
 
 fn switch() -> Result<Switch> {
@@ -524,15 +579,29 @@ pub(crate) fn configure_with(
         ),
         _ => {}
     }
-    // Topical selection and translation providers cannot be part of this
-    // admitted slice. An absent setting does not imply ordinary selection.
-    anyhow::ensure!(
-        std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0"),
-        diagnostics.input(
-            "TOPICAL_COMMENT_RATIO",
-            anyhow::anyhow!("post votes requires explicit ordinary next-statement selection")
-        )
-    );
+    // Topical selection: observe keeps its literal-zero pin; live accepts any
+    // explicit finite ratio in [0, 1] and hands back votes with a saved agenda
+    // row unless the setting is literally "0". An absent setting never disables
+    // the check. Translation remains required explicitly off.
+    let hand_back_topic_selections = match switch {
+        Switch::Observe => {
+            anyhow::ensure!(
+                std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0"),
+                diagnostics.input(
+                    "TOPICAL_COMMENT_RATIO",
+                    anyhow::anyhow!(
+                        "post votes requires explicit ordinary next-statement selection"
+                    )
+                )
+            );
+            false
+        }
+        Switch::Live => {
+            topical_selection_handback(std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref())
+                .map_err(|e| diagnostics.input("TOPICAL_COMMENT_RATIO", e))?
+        }
+        Switch::Off => unreachable!(),
+    };
     anyhow::ensure!(
         std::env::var("SHOULD_USE_TRANSLATION_API").ok().as_deref() == Some("false"),
         diagnostics.input(
@@ -659,18 +728,20 @@ pub(crate) fn configure_with(
             },
         )),
         verifier,
-        reads: db::Pool::new(
+        reads: db::Pool::read_bounded_lock(
             diagnostics.connector(&dsn, "polis-api-vote-reads/1")?,
             admission_limits(read_limits()),
+            ADMISSION_LOCK_TIMEOUT,
         ),
         admins,
         priorities,
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write,
         identity_reads: if identity_no_write {
-            Some(db::Pool::new(
+            Some(db::Pool::read_bounded_lock(
                 diagnostics.connector(&dsn, "polis-api-vote-identity-reads/1")?,
                 admission_limits(identity_read_limits()),
+                ADMISSION_LOCK_TIMEOUT,
             ))
         } else {
             None
@@ -678,6 +749,7 @@ pub(crate) fn configure_with(
         first_contact,
         wait: waiting,
         conversations,
+        hand_back_topic_selections,
     }))
 }
 
@@ -696,6 +768,9 @@ struct Admission<'a> {
     first_contact: bool,
     /// The live writer's conversation list; always None in observe mode.
     conversations: Option<&'a Conversations>,
+    /// Hand back votes whose resolved member has a topic agenda row; always
+    /// false when `TOPICAL_COMMENT_RATIO` is literal `"0"` or in observe mode.
+    check_topic_selections: bool,
     /// How long admission may take: `ADMISSION_DEADLINE`, or with the wait
     /// switch `wait::ADMISSION`.
     deadline: Duration,
@@ -848,6 +923,10 @@ struct Admitted {
     follow_on: Arc<FollowOnLane>,
 }
 
+// Bound lock waits on the live admission read pools well below the 100 ms
+// statement cap so table locks fail fast before stalling the pool.
+pub(crate) const ADMISSION_LOCK_TIMEOUT: Duration = Duration::from_millis(25);
+
 fn read_limits() -> db::Limits {
     db::Limits {
         size: 2,
@@ -972,6 +1051,7 @@ fn admit(
     caller: &Caller,
     identity_on: bool,
     first_contact: bool,
+    check_topic_selections: bool,
     admins: &[i32],
     env: &str,
     cache: Arc<writer_priorities::Cache>,
@@ -1049,13 +1129,29 @@ fn admit(
     {
         return Ok(Err(turned));
     }
-    let row = c.query_one(
-        "select c.is_active, c.xid_required, c.use_xid_whitelist,
-         u.site_id is not null and u.site_id = owner_user.site_id
-         from conversations c left join users owner_user on owner_user.uid=c.owner
-         left join users u on u.uid=$2 where c.zid=$1",
-        &[&zid, &identity.uid().0],
-    )?;
+    let resolved_pid =
+        i32::try_from(pid.0).map_err(|_| anyhow::anyhow!("participant id out of range"))?;
+    let (row, has_topic_selections) = if check_topic_selections {
+        let row = c.query_one(
+            "select c.is_active, c.xid_required, c.use_xid_whitelist,
+             u.site_id is not null and u.site_id = owner_user.site_id,
+             exists (select 1 from topic_agenda_selections where zid = c.zid and pid = $3)
+             from conversations c left join users owner_user on owner_user.uid=c.owner
+             left join users u on u.uid=$2 where c.zid=$1",
+            &[&zid, &identity.uid().0, &resolved_pid],
+        )?;
+        let has = row.try_get::<_, bool>(4)?;
+        (row, has)
+    } else {
+        let row = c.query_one(
+            "select c.is_active, c.xid_required, c.use_xid_whitelist,
+             u.site_id is not null and u.site_id = owner_user.site_id
+             from conversations c left join users owner_user on owner_user.uid=c.owner
+             left join users u on u.uid=$2 where c.zid=$1",
+            &[&zid, &identity.uid().0],
+        )?;
+        (row, false)
+    };
     // The same three tests, in the same order, as one disjunction before.
     if identity.kind == participant::Kind::StandardUser
         && row.try_get::<_, Option<bool>>(3)?.unwrap_or(false)
@@ -1072,6 +1168,9 @@ fn admit(
         if row.try_get::<_, Option<bool>>(2)?.unwrap_or(false) {
             return Ok(Err(Turned::Back("xid_allowlist")));
         }
+    }
+    if has_topic_selections {
+        return Ok(Err(Turned::Back("topic_agenda_selections")));
     }
     // Carry a remembered budget refusal through the pool as an admission
     // decision. The pool maps query and connection errors to unavailable.
@@ -1886,6 +1985,7 @@ async fn prepare_read_only(
         let follow_on = writer.follow_on.clone();
         let identity_on = writer.identity;
         let first_contact_on = writer.first_contact;
+        let check_topic_selections = writer.check_topic_selections;
         let admins = writer.admins.to_vec();
         let admit_caller = caller.clone();
         let prepared = pool
@@ -1896,6 +1996,7 @@ async fn prepare_read_only(
                     &admit_caller,
                     identity_on,
                     first_contact_on,
+                    check_topic_selections,
                     &admins,
                     &env,
                     cache,
@@ -3962,6 +4063,10 @@ pub(crate) fn health(app: &App) -> Js {
         switches.set("firstContact", Js::Bool(writer.first_contact.is_some()));
         switches.set("wait", Js::Bool(writer.wait));
         body.set("switches", Js::Obj(switches));
+        body.set(
+            "handBackTopicSelections",
+            Js::Bool(writer.hand_back_topic_selections),
+        );
         body.set("conversations", writer.conversations.health());
         body.set(
             "startupCheck",
