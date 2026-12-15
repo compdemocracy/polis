@@ -1281,6 +1281,15 @@ fn a_document_whose_representativeness_has_another_shape_is_not_compared() {
     unequal_is_expected(&r.update(3, |_| {}));
 }
 
+fn job_rows_and_versions(db: &mut Db) -> i64 {
+    let sql =
+        "SELECT (SELECT count(*) FROM math_job_inputs) + (SELECT count(*) FROM math_job_results)
+       + (SELECT count(*) FROM math_job_admissions) + (SELECT count(*) FROM math_job_chains)
+       + (SELECT count(*) FROM polis_queue_logs) + (SELECT count(*) FROM polis_queue_attempts)
+       + (SELECT sum(version) FROM polis_queue_jobs)::bigint";
+    db.count(sql)
+}
+
 #[test]
 fn the_comparison_writes_nothing() {
     let mut r = Replay::new(KSWITCH);
@@ -1288,12 +1297,7 @@ fn the_comparison_writes_nothing() {
     let repness = r.db.result(MathKind::Repness, 2);
     // Everything the database holds of the jobs, before and after comparing
     // the same update again on the worker's login.
-    let sql =
-        "SELECT (SELECT count(*) FROM math_job_inputs) + (SELECT count(*) FROM math_job_results)
-       + (SELECT count(*) FROM math_job_admissions) + (SELECT count(*) FROM math_job_chains)
-       + (SELECT count(*) FROM polis_queue_logs) + (SELECT count(*) FROM polis_queue_attempts)
-       + (SELECT sum(version) FROM polis_queue_jobs)::bigint";
-    let before = r.db.count(sql);
+    let before = job_rows_and_versions(&mut r.db);
     let ctx = repness_ctx(&mut r.db, repness.job_id);
     let mut db = r.db.login();
     let again: Value = serde_json::from_str(&observe::observation(Some(&mut db), &ctx)).unwrap();
@@ -1308,7 +1312,7 @@ fn the_comparison_writes_nothing() {
         again_without_times, first,
         "the same stored rows give the same line"
     );
-    assert_eq!(r.db.count(sql), before);
+    assert_eq!(job_rows_and_versions(&mut r.db), before);
     assert!(!db.is_closed());
 }
 
@@ -1844,7 +1848,7 @@ fn a_finish_sends_no_statement_for_the_history_even_after_a_result_stored_before
         "START TRANSACTION ISOLATION LEVEL READ COMMITTED",
         store::BOUNDS,
         "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array('polis-math:job', $1::text, $2::text)::text, 0))",
-        "SELECT COALESCE((s->>'job_id') IS NOT NULL AND (s->>'state') = 'running' AND (s->>'owner_id') = $3::text AND (s->>'attempt_id') = $4::text AND (s->>'lease_epoch') = $5::text AND (s->>'locked_until')::timestamptz > clock_timestamp(), false) FROM public.pq_job_status($1::text, $2::uuid) s",
+        "SELECT COALESCE((s->>'job_id') IS NOT NULL AND (s->>'state') = 'running' AND (s->>'owner_id') = $3::text AND (s->>'attempt_id') = $4::text AND (s->>'lease_epoch') = $5::text AND (s->>'run_id')::uuid = $6 AND (s->'input'->>'config_sha256') = $7::text AND (s->'input'->>'sha256') = $8::text AND (s->>'locked_until')::timestamptz > clock_timestamp(), false) FROM public.pq_job_status($1::text, $2::uuid) s",
         "SELECT a.zid,a.root_job_id,a.source_id,a.previous_job_id,c.kind,c.chain_key,i.body FROM public.math_job_admissions a JOIN public.math_job_chains c ON c.env=a.env AND c.root_job_id=a.root_job_id JOIN public.math_job_inputs i ON i.env=a.env AND i.zid=a.zid AND i.digest=$3 WHERE a.env=$1 AND a.job_id=$2",
         "INSERT INTO public.math_job_inputs(env,zid,digest,body) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
         "INSERT INTO public.math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,code_digest,input_digest,output,output_sha256,facts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
@@ -1908,6 +1912,62 @@ fn a_finish_sends_no_statement_for_the_history_even_after_a_result_stored_before
         assert_eq!(c.incomplete, Some(Incomplete::NotCarried), "{kind:?}");
         assert_eq!(c.updates_since_seed, 1);
     }
+}
+
+#[test]
+fn a_pca_finish_with_a_changed_lease_digest_is_fenced_without_writes() {
+    let mut db = Db::new();
+    let mut c = db.login();
+    let req = store::AdmitRequest {
+        zid: ZID,
+        kind: MathKind::Pca,
+        chain_key: &store::ChainKey::of(b"pca"),
+        source_id: "1",
+        order_key: 1,
+        expected_previous: None,
+        code_digest: math::steps::code_digest(),
+        manifest: b"{}",
+        inputs: &[],
+        priority: 1,
+        max_attempts: 3,
+        refused: None,
+    };
+    store::admit(&mut c, ENV, &req).unwrap().admitted().unwrap();
+    let mut worker = db.worker_with("math_pca", Steps::built());
+    let lease = worker.claim().unwrap().unwrap();
+    let genuine = store::job_context(&mut c, &lease).unwrap().unwrap();
+    assert_eq!(genuine.kind(), MathKind::Pca);
+    let out = Output {
+        input: Some(b"step input".to_vec()),
+        output: b"step output".to_vec(),
+        facts: json!({}),
+        code_digest: req.code_digest.into(),
+    };
+
+    // Load a matching context so only the run can disprove the copied lease.
+    let body = store::input(&mut c, ENV, ZID, &lease.config_sha256)
+        .unwrap()
+        .unwrap();
+    let mut frame: store::AdmissionFrame = serde_json::from_slice(&body).unwrap();
+    frame.order_key = i64::MAX;
+    let mut altered = lease.clone();
+    altered.config_sha256 =
+        store::put_input(&mut c, ENV, ZID, &serde_json::to_vec(&frame).unwrap()).unwrap();
+    let alternate = store::job_context(&mut c, &altered).unwrap().unwrap();
+    assert_eq!(alternate.order_key(), i64::MAX);
+
+    let before = job_rows_and_versions(&mut db);
+    assert_eq!(
+        store::finish(&mut c, &altered, &alternate, &out).unwrap(),
+        store::Finish::Fenced
+    );
+    assert_eq!(job_rows_and_versions(&mut db), before);
+    assert!(store::result(&mut c, ENV, lease.job_id).unwrap().is_none());
+    assert!(matches!(
+        store::finish(&mut c, &lease, &genuine, &out).unwrap(),
+        store::Finish::Succeeded { .. }
+    ));
+    assert_eq!(db.result(MathKind::Pca, 1).job_id, lease.job_id);
 }
 
 /// The history a result carries on is that of the result its step bound and
