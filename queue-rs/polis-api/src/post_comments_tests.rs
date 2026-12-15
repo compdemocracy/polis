@@ -3219,7 +3219,7 @@ fn post_comments_classify_contract_and_safety() {
         .build()
         .unwrap();
 
-    // 1. Writer off: classify, raw POST and envelope POST all decline with 502.
+    // 1. Writer off: classify and raw POST decline with 502.
     let off_app = build_app(None);
     let writer_a = build_writer(
         keys.verifier("fixture", "fixture").unwrap(),
@@ -3255,15 +3255,6 @@ fn post_comments_classify_contract_and_safety() {
     assert_eq!(
         rt.block_on(crate::dispatch(off_app.clone(), None, make_raw_post()))
             .status,
-        502
-    );
-    assert_eq!(
-        rt.block_on(crate::dispatch(
-            off_app.clone(),
-            None,
-            comment_write_envelope_call(listed_env.clone(), None)
-        ))
-        .status,
         502
     );
 
@@ -3312,10 +3303,13 @@ fn post_comments_classify_contract_and_safety() {
     );
 
     // 4. Unlisted, admin, extra/xid field, malformed JSON, bad signature and malformed envelopes -> 204.
+    let mut skew_config = listed_env.clone();
+    skew_config[32..96].copy_from_slice(&[b'f'; 64]);
     let unlisted_tok = mint_with(&key, 2, 1, "2other");
     let admin_tok = mint_with(&key, 99, 0, "2listed");
     let wrong_key_tok = mint_with(&other_key, 2, 1, "2listed");
     let declines = vec![
+        skew_config.clone(),
         comment_classify_envelope(
             4,
             &digest_a,
@@ -3364,8 +3358,6 @@ fn post_comments_classify_contract_and_safety() {
     } else {
         b't'
     };
-    let mut skew_config = listed_env.clone();
-    skew_config[32..96].copy_from_slice(&[b'f'; 64]);
     let wrong_gen = "a".repeat(64);
     assert_ne!(wrong_gen, gen_a);
 
@@ -3381,6 +3373,14 @@ fn post_comments_classify_contract_and_safety() {
         assert_eq!(out.status, 502);
         assert!(has_comment_not_started(&out));
     }
+
+    let off = rt.block_on(crate::dispatch(
+        off_app,
+        None,
+        comment_write_envelope_call(listed_env.clone(), Some(&gen_a)),
+    ));
+    assert_eq!(off.status, 502);
+    assert!(has_comment_not_started(&off));
 
     // 6. Key rotation: a second separately keyed writer declines tokens signed by writer A's key.
     let writer_b = build_writer(
@@ -3413,9 +3413,15 @@ fn post_comments_classify_contract_and_safety() {
     );
 
     // 7. All 64 classify permits held -> immediate 204 shed without touching DB, recovers on drop.
-    let held: Vec<_> = (0..64)
-        .map(|_| classify::slots().try_acquire().expect("permit"))
-        .collect();
+    let slots = tokio::sync::Semaphore::new(64);
+    let held = slots.try_acquire_many(64).unwrap();
+    let classify = || {
+        rt.block_on(classify::Reader::new(&app_a).unwrap().answer_with_hook(
+            comment_classify_call(listed_env.clone()),
+            &slots,
+            || {},
+        ))
+    };
     let shed_before = match health(&app_a) {
         Js::Obj(ref o) => o.get("classifyShed").and_then(|v| match v {
             Js::Num(n) => Some(*n as u64),
@@ -3424,12 +3430,7 @@ fn post_comments_classify_contract_and_safety() {
         _ => None,
     }
     .unwrap();
-    let shed_out = rt.block_on(crate::dispatch(
-        app_a.clone(),
-        None,
-        comment_classify_call(listed_env.clone()),
-    ));
-    assert_eq!(shed_out.status, 204);
+    assert_eq!(classify().status, 204);
     let shed_after = match health(&app_a) {
         Js::Obj(ref o) => o.get("classifyShed").and_then(|v| match v {
             Js::Num(n) => Some(*n as u64),
@@ -3440,12 +3441,7 @@ fn post_comments_classify_contract_and_safety() {
     .unwrap();
     assert!(shed_after > shed_before);
     drop(held);
-    let recovered = rt.block_on(crate::dispatch(
-        app_a,
-        None,
-        comment_classify_call(listed_env),
-    ));
-    assert_eq!(recovered.status, 200);
+    assert_eq!(classify().status, 200);
 }
 
 #[cfg(feature = "db-tests")]
@@ -3459,9 +3455,6 @@ fn post_comments_classify_withdrawal_snapshot_race_returns_401() {
              INSERT INTO treevite_login_codes(zid, pid, revoked) VALUES (1, 2, true);",
         )
         .unwrap();
-    let revoked_snapshot = polis_auth::revocation::Snapshot::load(&mut client).unwrap();
-    assert!(!revoked_snapshot.is_empty());
-
     let (mut writer, key) = database::writer(&db, vec![]);
     let live_revocations =
         polis_auth::revocation::Revocations::new(polis_auth::revocation::Snapshot::default());
@@ -3470,30 +3463,37 @@ fn post_comments_classify_withdrawal_snapshot_race_returns_401() {
     let fx = database::fixture_of(&db, writer, key);
     let tok = mint_comment_token(&fx.key, 3, 2, CID);
     let body = format!(r#"{{"conversation_id":"{CID}","txt":"withdrawn race comment"}}"#);
-    let env_bytes = comment_classify_envelope(100, &digest, PATH, Some(&tok), &body);
+    let extra =
+        format!(r#"{{"conversation_id":"{CID}","txt":"withdrawn race comment","unexpected":1}}"#);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    // Force the exact snapshot transition: early refusal sees the empty snapshot,
-    // then refresh installs the withdrawal immediately before verify runs.
-    let race_out = rt.block_on(classify::Reader::new(&fx.app).unwrap().answer_with_hook(
-        comment_classify_call(env_bytes.clone()),
-        || {
-            live_revocations.replace(revoked_snapshot);
-        },
-    ));
-    assert_eq!(race_out.status, 401);
-    assert_eq!(
-        header_value(&race_out, classify::CLASSIFY_HEADER),
-        Some(expected_refuse_header(&env_bytes).as_str())
-    );
-    let race_json: serde_json::Value =
-        serde_json::from_slice(outgoing_fixed_bytes(&race_out)).unwrap();
-    assert_eq!(race_json["error"], "polis_err_treevite_session_revoked");
-    assert_eq!(race_json["status"], 401);
+    // Refresh after the empty snapshot check, before either shape can be declined.
+    let slots = tokio::sync::Semaphore::new(1);
+    for (idx, form) in [&body, &extra].into_iter().enumerate() {
+        live_revocations.replace(polis_auth::revocation::Snapshot::default());
+        let revoked = polis_auth::revocation::Snapshot::load(&mut client).unwrap();
+        assert!(!revoked.is_empty());
+        let env_bytes =
+            comment_classify_envelope(100 + idx as u128, &digest, PATH, Some(&tok), form);
+        let race_out = rt.block_on(classify::Reader::new(&fx.app).unwrap().answer_with_hook(
+            comment_classify_call(env_bytes.clone()),
+            &slots,
+            || live_revocations.replace(revoked),
+        ));
+        assert_eq!(race_out.status, 401, "form {idx}");
+        assert_eq!(
+            header_value(&race_out, classify::CLASSIFY_HEADER),
+            Some(expected_refuse_header(&env_bytes).as_str())
+        );
+        let race_json: serde_json::Value =
+            serde_json::from_slice(outgoing_fixed_bytes(&race_out)).unwrap();
+        assert_eq!(race_json["error"], "polis_err_treevite_session_revoked");
+        assert_eq!(race_json["status"], 401);
+    }
 
     // Subsequent requests across all five shapes (listed, unlisted, query string,
     // extra field, invalid JSON) must also return canonical digest-bound 401.

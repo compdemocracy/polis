@@ -26,11 +26,6 @@ static FALLBACK: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static SHED: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-pub(crate) fn slots() -> &'static tokio::sync::Semaphore {
-    &SLOTS
-}
-
 pub(crate) fn health(body: &mut js::Obj) {
     for (key, count) in [
         ("classifyYes", &YES),
@@ -95,15 +90,16 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) async fn answer(self, outer: Request) -> Outgoing {
-        self.answer_with_hook(outer, || {}).await
+        self.answer_with_hook(outer, &SLOTS, || {}).await
     }
 
     pub(crate) async fn answer_with_hook(
         self,
         outer: Request,
-        before_verify: impl FnOnce(),
+        slots: &tokio::sync::Semaphore,
+        after_early_check: impl FnOnce(),
     ) -> Outgoing {
-        let Ok(_permit) = SLOTS.try_acquire() else {
+        let Ok(_permit) = slots.try_acquire() else {
             SHED.fetch_add(1, Ordering::Relaxed);
             return no();
         };
@@ -114,16 +110,22 @@ impl<'a> Reader<'a> {
         };
         let now = (crate::clock::now_ms() / 1000.0) as u64;
         let auth = req.headers.get("authorization");
-        // Terminal before shape, allowlist and shutdown hand-back branches: a
-        // withdrawn session must receive 401 for both listed and unlisted
-        // conversations and must never fall back to Node.
-        if let Some(raw) = auth
-            && self.revocations.refusal(raw, now).is_some()
-        {
+        let withdrawn = || auth.is_some_and(|raw| self.revocations.refusal(raw, now).is_some());
+        if withdrawn() {
             return self.revoked(&outer, &req);
         }
+        after_early_check();
+        // A refresh may have installed a withdrawal since the early check,
+        // even for a request whose shape prevents verification.
+        let decline = || {
+            if withdrawn() {
+                self.revoked(&outer, &req)
+            } else {
+                fallback()
+            }
+        };
         let Ok((cid, _)) = eligible_request(&req, self.seeds, self.production, self.local) else {
-            return fallback();
+            return decline();
         };
         let content = req.headers.get("content-type");
         if shutdown::is_stopping()
@@ -134,29 +136,22 @@ impl<'a> Reader<'a> {
                 params::Body::Invalid
             )
         {
-            return fallback();
+            return decline();
         }
-        before_verify();
         match auth {
             None if self.first => {}
             Some(raw) => {
                 let Some(identity) = self.verifier.verify(raw, &cid, now) else {
-                    // A revocation refresh can install a withdrawal between
-                    // the early refusal check and verify; refuse with 401
-                    // instead of handing back to Node.
-                    if self.revocations.refusal(raw, now).is_some() {
-                        return self.revoked(&outer, &req);
-                    }
-                    return fallback();
+                    return decline();
                 };
                 if self.admins.contains(&identity.uid().0) {
-                    return fallback();
+                    return decline();
                 }
             }
-            None => return fallback(),
+            None => return decline(),
         }
         if shutdown::is_stopping() {
-            return fallback();
+            return decline();
         }
         YES.fetch_add(1, Ordering::Relaxed);
         let generation = binding(&outer);

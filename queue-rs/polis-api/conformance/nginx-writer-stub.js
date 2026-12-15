@@ -27,11 +27,6 @@ function reply(r) {
         if (classify) {
             if (stub === 'decline') return r.return(204);
             if (stub === 'classify-502') return r.return(502, 'old-binary');
-            if (stub === 'classify-slow') {
-                r.error('stub-classify-slow-seen');
-                setTimeout(() => r.return(204), 250);
-                return;
-            }
             const hash = crypto.createHash('sha256').update(bytes);
             if (stub === 'revoked' || stub === 'classify-damaged-401') {
                 r.headersOut['Content-Type'] = 'application/json; charset=utf-8';
@@ -51,7 +46,13 @@ function reply(r) {
             }
             r.headersOut[prefix + 'Writer-Gen'] = STUB_GEN;
             if (comment) hash.update(STUB_GEN);
-            return r.return(200, 'yes-v1 ' + hash.digest('hex'));
+            const yes = 'yes-v1 ' + hash.digest('hex');
+            if (stub === 'classify-slow') {
+                r.error('stub-classify-slow-seen');
+                setTimeout(() => r.return(200, yes), 250);
+                return;
+            }
+            return r.return(200, yes);
         }
         if (r.headersIn[prefix + 'Writer-Gen'] !== STUB_GEN) {
             r.headersOut[prefix + 'Dispatch'] = 'not-started';
@@ -60,6 +61,11 @@ function reply(r) {
         if (stub === 'stall') {
             setTimeout(() => r.return(200, 'late'), 15000);
             return;
+        }
+        if (stub === 'comment-marked-504') {
+            r.error('stub-comment-marked-504-received');
+            r.headersOut[prefix + 'Dispatch'] = 'not-started';
+            return r.return(504, 'late');
         }
     }
     if (stub === 'closed') return r.return(444);
