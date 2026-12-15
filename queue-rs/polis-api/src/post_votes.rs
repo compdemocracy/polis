@@ -341,9 +341,13 @@ pub(crate) enum Conversations {
 impl Conversations {
     /// Reads `CONVERSATIONS_SETTING`'s value: None when it is unset.
     pub(crate) fn parse(value: Option<&str>) -> Result<Self> {
+        Self::parse_setting(CONVERSATIONS_SETTING, value)
+    }
+
+    pub(crate) fn parse_setting(setting: &str, value: Option<&str>) -> Result<Self> {
         let malformed = || {
             anyhow::anyhow!(
-                "{CONVERSATIONS_SETTING} must be unset, empty, or conversation codes (ASCII letters and digits, at most {CONVERSATION_CODE_MAX} each) separated by commas, each named once"
+                "{setting} must be unset, empty, or conversation codes (ASCII letters and digits, at most {CONVERSATION_CODE_MAX} each) separated by commas, each named once"
             )
         };
         let value = match value {

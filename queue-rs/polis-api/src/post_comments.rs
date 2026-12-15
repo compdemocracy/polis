@@ -1,9 +1,9 @@
 //! POST /api/v3/comments for an existing member of a conversation: an
 //! ordinary comment and, when the request carries one, its author's vote.
 //!
-//! Switched off unless `POLIS_API_POST_COMMENTS` is set, and never routed
-//! here by nginx. Every request this handler does not model is handed back to
-//! Node (502) before anything is written, with a named reason. The comment
+//! Switched off unless `POLIS_API_POST_COMMENTS` is set, and a conversation
+//! is listed in `POLIS_API_POST_COMMENTS_CONVERSATIONS`. Requests outside
+//! this model go back to Node (502) before anything is written, with a named reason. The comment
 //! and its author's vote are one transaction. Once it is dispatched a failure
 //! is a hand-back only when PostgreSQL itself refused a statement of it
 //! before any commit was asked for, which proves nothing is stored
@@ -42,6 +42,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "post_comments_classify.rs"]
+pub(crate) mod classify;
+
 pub const PATH: &str = contract::PATH;
 pub(crate) const MAX_BODY_BYTES: usize = 65536;
 pub(crate) const ADMISSION_DEADLINE: Duration = Duration::from_millis(250);
@@ -61,6 +64,8 @@ pub(crate) struct Writer {
     /// `POLIS_API_POST_COMMENTS_SEEDS`: a moderator's seed comment is
     /// written here, not handed back.
     seeds: bool,
+    conversations: post_votes::Conversations,
+    config_digest: String,
     /// `POLIS_API_POST_COMMENTS_MODERATION_EMAIL`: a strict conversation's
     /// comment is written here, and its moderators emailed after it is stored
     /// (`email`). None, it is handed back.
@@ -130,7 +135,7 @@ impl Writer {
         } else {
             (writer_limits(), read_limits())
         };
-        Ok(Self {
+        let mut writer = Self {
             pool: db::Pool::writer(connector("polis-api-post-comments/1")?, insert),
             reads: db::Pool::new(connector("polis-api-comment-reads/1")?, admission),
             background: Background::new(db::Pool::writer(
@@ -140,13 +145,17 @@ impl Writer {
             verifier,
             admins,
             seeds,
+            conversations: post_votes::Conversations::Listed(Default::default()),
+            config_digest: String::new(),
             email: None,
             identity: false,
             first_contact: None,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
             wait: waiting,
-        })
+        };
+        writer.refresh_config_digest();
+        Ok(writer)
     }
 
     /// The first contact's pool, for the tests.
@@ -162,6 +171,19 @@ impl Writer {
     }
 
     /// The live handler with its identity switches, for the tests.
+    pub(crate) fn refresh_config_digest(&mut self) {
+        self.config_digest = post_votes::classify::config_digest(
+            &self.conversations,
+            &[
+                self.identity,
+                self.first_contact.is_some(),
+                self.wait,
+                self.seeds,
+                self.email.is_some(),
+            ],
+        );
+    }
+
     #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn with_identity(
         mut self,
@@ -170,12 +192,14 @@ impl Writer {
     ) -> Self {
         self.identity = identity;
         self.first_contact = first_contact;
+        self.refresh_config_digest();
         self
     }
 
     /// The live handler with the moderators' email (`email::SWITCH`).
     fn with_email(mut self, mailer: Arc<email::Mailer>) -> Self {
         self.email = Some(mailer);
+        self.refresh_config_digest();
         self
     }
 
@@ -191,6 +215,8 @@ impl Writer {
             verifier: _,
             admins: _,
             seeds: _,
+            conversations: _,
+            config_digest: _,
             // Built only with the email switch, which these inventories never
             // set; its own pool is counted by its own tests.
             email: _,
@@ -468,6 +494,12 @@ pub(crate) fn configure(
             config::connector_for_dsn(&dsn, name)
         })?);
     }
+    const LIST: &str = "POLIS_API_POST_COMMENTS_CONVERSATIONS";
+    let codes = std::env::var_os(LIST);
+    writer.conversations = post_votes::Conversations::parse_setting(
+        LIST,
+        codes.as_ref().map(|v| v.to_str().unwrap_or(",")),
+    )?;
     writer.identity = identity;
     if first_contact {
         let keys = polis_auth::keys::Keys::from_env()
@@ -494,6 +526,7 @@ pub(crate) fn configure(
             audience,
         });
     }
+    writer.refresh_config_digest();
     Ok(Configured::Live(Box::new(writer)))
 }
 
@@ -617,19 +650,29 @@ fn ineligible(app: &App, req: &Request) -> Option<&'static str> {
     if app.post_comments.is_none() && app.post_comments_observe.is_none() {
         return Some("unconfigured");
     }
-    if !app.production {
-        return Some("not_production");
+    eligible_request(
+        req,
+        seeds_accepted(app),
+        app.production,
+        app.dev_mode || app.use_network_host,
+    )
+    .err()
+}
+
+fn eligible_request(
+    req: &Request,
+    seeds: bool,
+    production: bool,
+    local: bool,
+) -> Result<(String, Comment), &'static str> {
+    if !production {
+        return Err("not_production");
     }
-    if let Err(reason) = request_reasoned_with(req, seeds_accepted(app)) {
-        return Some(reason);
+    let parsed = request_reasoned_with(req, seeds)?;
+    if !(local || req.headers.get("x-forwarded-proto") == Some("https")) {
+        return Err("not_https");
     }
-    if !(app.dev_mode
-        || app.use_network_host
-        || req.headers.get("x-forwarded-proto") == Some("https"))
-    {
-        return Some("not_https");
-    }
-    None
+    Ok(parsed)
 }
 
 pub(crate) fn eligible(app: &App, req: &Request) -> bool {
@@ -2232,6 +2275,10 @@ pub(crate) fn health(app: &App) -> Js {
             .into(),
         ),
     );
+    if let Some(writer) = &app.post_comments {
+        body.set("conversations", writer.conversations.health());
+        classify::health(&mut body);
+    }
     // Only with the wait switch on: off, the body is unchanged.
     if app.post_comments.as_ref().is_some_and(|w| w.wait) {
         body.set("wait", Js::Bool(true));
