@@ -1008,7 +1008,7 @@ candidate_routes_match() {
           }' || exit 1
       if [ "$VOTE_WRITER_COMPOSED" = on ] && [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ]; then
         bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --upstreams |
-          grep -Eq 'default "[0-9a-f]{64}";' || exit 1
+          grep -E 'default "[0-9a-f]{64}";' >/dev/null || exit 1
       fi
     )
 }
