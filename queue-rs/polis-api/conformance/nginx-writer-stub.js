@@ -26,15 +26,33 @@ function reply(r) {
         stub = match ? match[1] : '';
         if (classify) {
             if (stub === 'decline') return r.return(204);
+            if (stub === 'classify-502') return r.return(502, 'old-binary');
             const hash = crypto.createHash('sha256').update(bytes);
-            if (stub === 'revoked') {
+            if (stub === 'revoked' || stub === 'classify-damaged-401') {
                 r.headersOut['Content-Type'] = 'application/json; charset=utf-8';
                 r.headersOut[prefix + 'Classify'] = 'refuse-v1 ' + hash.digest('hex');
+                const body401 = stub === 'classify-damaged-401'
+                    ? 'not-json-damaged'
+                    : '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}';
+                return r.return(401, body401);
+            }
+            if (stub === 'classify-bad-401') {
+                r.headersOut[prefix + 'Classify'] = 'refuse-v1 ' + '0'.repeat(64);
                 return r.return(401, '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}');
+            }
+            if (stub === 'classify-bad-yes') {
+                r.headersOut[prefix + 'Writer-Gen'] = STUB_GEN;
+                return r.return(200, 'yes-v1 ' + '0'.repeat(64));
             }
             r.headersOut[prefix + 'Writer-Gen'] = STUB_GEN;
             if (comment) hash.update(STUB_GEN);
-            return r.return(200, 'yes-v1 ' + hash.digest('hex'));
+            const yes = 'yes-v1 ' + hash.digest('hex');
+            if (stub === 'classify-slow') {
+                r.error('stub-classify-slow-seen');
+                setTimeout(() => r.return(200, yes), 250);
+                return;
+            }
+            return r.return(200, yes);
         }
         if (r.headersIn[prefix + 'Writer-Gen'] !== STUB_GEN) {
             r.headersOut[prefix + 'Dispatch'] = 'not-started';
@@ -43,6 +61,11 @@ function reply(r) {
         if (stub === 'stall') {
             setTimeout(() => r.return(200, 'late'), 15000);
             return;
+        }
+        if (stub === 'comment-marked-504') {
+            r.error('stub-comment-marked-504-received');
+            r.headersOut[prefix + 'Dispatch'] = 'not-started';
+            return r.return(504, 'late');
         }
     }
     if (stub === 'closed') return r.return(444);

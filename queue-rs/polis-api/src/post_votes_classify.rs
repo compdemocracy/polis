@@ -127,10 +127,7 @@ impl<'a> Reader<'a> {
             identity: writer.identity_no_write,
             first_contact: writer.first_contact.is_some(),
             conversations: &writer.conversations,
-            revocations: revocation::Checker::for_writer(
-                app.participant_verifier.as_deref(),
-                &writer.verifier,
-            ),
+            revocations: revocation::Checker::for_writer(app, &writer.verifier),
             cors: &app.cors,
             production: app.production,
             local: app.dev_mode || app.use_network_host,

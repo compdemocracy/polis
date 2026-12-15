@@ -64,8 +64,8 @@ pub(crate) struct Writer {
     /// `POLIS_API_POST_COMMENTS_SEEDS`: a moderator's seed comment is
     /// written here, not handed back.
     seeds: bool,
-    conversations: Arc<post_votes::Conversations>,
-    pending: classify::Pending,
+    conversations: post_votes::Conversations,
+    config_digest: String,
     /// `POLIS_API_POST_COMMENTS_MODERATION_EMAIL`: a strict conversation's
     /// comment is written here, and its moderators emailed after it is stored
     /// (`email`). None, it is handed back.
@@ -135,7 +135,7 @@ impl Writer {
         } else {
             (writer_limits(), read_limits())
         };
-        Ok(Self {
+        let mut writer = Self {
             pool: db::Pool::writer(connector("polis-api-post-comments/1")?, insert),
             reads: db::Pool::new(connector("polis-api-comment-reads/1")?, admission),
             background: Background::new(db::Pool::writer(
@@ -145,15 +145,17 @@ impl Writer {
             verifier,
             admins,
             seeds,
-            conversations: Arc::new(post_votes::Conversations::Listed(Default::default())),
-            pending: classify::Pending::default(),
+            conversations: post_votes::Conversations::Listed(Default::default()),
+            config_digest: String::new(),
             email: None,
             identity: false,
             first_contact: None,
             budget: writer_limits().statement_timeout,
             reasons: Mutex::default(),
             wait: waiting,
-        })
+        };
+        writer.refresh_config_digest();
+        Ok(writer)
     }
 
     /// The first contact's pool, for the tests.
@@ -169,6 +171,19 @@ impl Writer {
     }
 
     /// The live handler with its identity switches, for the tests.
+    pub(crate) fn refresh_config_digest(&mut self) {
+        self.config_digest = post_votes::classify::config_digest(
+            &self.conversations,
+            &[
+                self.identity,
+                self.first_contact.is_some(),
+                self.wait,
+                self.seeds,
+                self.email.is_some(),
+            ],
+        );
+    }
+
     #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn with_identity(
         mut self,
@@ -177,12 +192,14 @@ impl Writer {
     ) -> Self {
         self.identity = identity;
         self.first_contact = first_contact;
+        self.refresh_config_digest();
         self
     }
 
     /// The live handler with the moderators' email (`email::SWITCH`).
     fn with_email(mut self, mailer: Arc<email::Mailer>) -> Self {
         self.email = Some(mailer);
+        self.refresh_config_digest();
         self
     }
 
@@ -199,7 +216,7 @@ impl Writer {
             admins: _,
             seeds: _,
             conversations: _,
-            pending: _,
+            config_digest: _,
             // Built only with the email switch, which these inventories never
             // set; its own pool is counted by its own tests.
             email: _,
@@ -479,10 +496,10 @@ pub(crate) fn configure(
     }
     const LIST: &str = "POLIS_API_POST_COMMENTS_CONVERSATIONS";
     let codes = std::env::var_os(LIST);
-    writer.conversations = Arc::new(post_votes::Conversations::parse_setting(
+    writer.conversations = post_votes::Conversations::parse_setting(
         LIST,
         codes.as_ref().map(|v| v.to_str().unwrap_or(",")),
-    )?);
+    )?;
     writer.identity = identity;
     if first_contact {
         let keys = polis_auth::keys::Keys::from_env()
@@ -509,6 +526,7 @@ pub(crate) fn configure(
             audience,
         });
     }
+    writer.refresh_config_digest();
     Ok(Configured::Live(Box::new(writer)))
 }
 
@@ -992,11 +1010,11 @@ async fn check(writer: Admission<'_>, req: &Request) -> Result<Checked, Refused>
         None if writer.first_contact => Caller::New,
         None => return Err(Refused::before_admission("no_token")),
         Some(auth) => {
-            let now = (crate::clock::now_ms() / 1000.0) as u64;
-            // Only the exact envelope can supply this verified identity.
-            // Observe mode and direct handler tests still verify here.
-            let identity = classify::member(&cid, now, || writer.verifier.verify(auth, &cid, now));
-            let Some(identity) = identity else {
+            let Some(identity) =
+                writer
+                    .verifier
+                    .verify(auth, &cid, (crate::clock::now_ms() / 1000.0) as u64)
+            else {
                 return Err(Refused::before_admission(token_reason(auth, &cid)));
             };
             if writer.admins.contains(&identity.uid().0) {

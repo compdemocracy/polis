@@ -19,12 +19,17 @@ lock waits, aggregate numbers and the unchanged guard's output. Cleanup removes
 only the owned compose project and native processes, and deletes private keys.
 
 The Rust worker calls `polis_auth::admission::admit` and `oidc::provision` with
-16 primary connections. There is no Rust first-vote serving handler on this
-base. The test mints tokens after admission commits, using the real key loader
-and the recorded Node claim set. Both writers' votes go through the real Node
-route and vote convention module. The unchanged polis-api reads back anonymous
-participants' votes. This is admission-library interoperability under load,
-not a claim of Rust first-write HTTP parity or serving readiness.
+16 primary connections. The test mints tokens after admission commits, using
+the real key loader and the recorded Node claim set. Both writers' votes go
+through the real Node route and vote convention module.
+
+For each anonymous participant token, the test calls both servers directly.
+With participant reads enabled, polis-api hands `GET /votes/me` back to Node
+with an internal 502. Node must return just that participant's agree vote on
+the initial comment. Both servers must answer `GET /comments` with 200 and
+byte-identical bodies containing the initial comment and all twelve new
+comments. The test also compares both lists without a token. `apiReadbacks`
+counts successful comment list comparisons for issued tokens.
 
 Anonymous and unique bare-XID callers must have a one-to-one token/member
 relationship. Repeated calls for the same OIDC subject must converge on one

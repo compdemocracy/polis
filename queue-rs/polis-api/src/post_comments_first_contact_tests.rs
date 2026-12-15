@@ -659,7 +659,16 @@ fn two_lost_acknowledgements_at_once_leave_comments_admitted() {
             .expect("a connection of the look pool held");
         release.push(go);
     }
-    let [_, _, _, unresolved] = post_comments::first_contact_counts();
+    let first_pool = app
+        .post_comments
+        .as_ref()
+        .unwrap()
+        .first_contact_pool()
+        .unwrap()
+        .clone();
+    let first_completed = first_pool.evidence.snapshot()[3];
+    let looks_pending = looks.evidence.snapshot()[1];
+    let [_, unknown, _, unresolved] = post_comments::first_contact_counts();
     let lost = [
         "A generated first comment whose acknowledgement was lost, one",
         "A generated first comment whose acknowledgement was lost, two",
@@ -675,7 +684,26 @@ fn two_lost_acknowledgements_at_once_leave_comments_admitted() {
                 s.spawn(move || faulted(rt, app, text, None, "lose_ack_committed"))
             })
             .collect();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Wait until both lost-acknowledgement workers have released the
+        // first-contact write pool and are actively blocked asking on the look
+        // pool, rather than sleeping a fixed 50 ms that can send a third first
+        // comment while both first-contact slots are still held.
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while post_comments::first_contact_counts()[1] < unknown + 2
+            || first_pool.evidence.snapshot()[3] < first_completed + 2
+            || looks.evidence.snapshot()[1] < looks_pending + 2
+        {
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "both lost acknowledgements did not enter their second looks in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            post_comments::first_contact_counts()[3],
+            unresolved,
+            "both second looks must still be asking when admitted comments are sent"
+        );
         let admitted = [
             comment(
                 &rt,

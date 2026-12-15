@@ -122,7 +122,6 @@ struct Claims {
     #[serde(default, deserialize_with = "present")]
     xid: Option<String>,
 }
-#[derive(Clone)]
 pub struct Verifier {
     key: DecodingKey,
     validation: Validation,
@@ -248,35 +247,16 @@ impl Verifier {
         conversation: &str,
         now: u64,
     ) -> Option<Verified> {
-        self.verify_until(authorization, conversation, now)
-            .ok()?
-            .map(|(member, _)| member)
-    }
-
-    /// The serving identity and its exclusive expiry for a two-step dispatch.
-    /// Carry it only for the same authenticated request. Check the clock and
-    /// the current revocation snapshot again before admitting the write.
-    pub fn verify_until(
-        &self,
-        authorization: &str,
-        conversation: &str,
-        now: u64,
-    ) -> Result<Option<(Verified, u64)>, crate::Refusal> {
-        self.check_revocation(authorization, now)?;
-        let Some((c, kind)) = self.verify_claims(authorization, now) else {
-            return Ok(None);
-        };
+        self.check_revocation(authorization, now).ok()?;
+        let (c, kind) = self.verify_claims(authorization, now)?;
         if kind == Kind::Xid || c.conversation_id != conversation {
-            return Ok(None);
+            return None;
         }
-        Ok(Some((
-            Verified {
-                uid: Uid(c.uid),
-                pid: Pid(c.pid as u32),
-                kind,
-            },
-            c.exp,
-        )))
+        Some(Verified {
+            uid: Uid(c.uid),
+            pid: Pid(c.pid as u32),
+            kind,
+        })
     }
 
     /// Opt-in identity scoping and XID account check; not used by serving routes. The request's

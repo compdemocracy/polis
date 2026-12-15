@@ -702,3 +702,191 @@ fn the_comparison_is_not_in_the_steps_code_identity() {
         assert!(!list.contains(file), "{file}");
     }
 }
+
+/// A chain whose carried history is incomplete is read as inside its window:
+/// what its past could explain is explained, the update is not judged, and
+/// the line says null for the counts since the seed.
+#[test]
+fn an_incomplete_history_is_inside_its_window_and_its_counts_are_null() {
+    let cut = ChainPast {
+        history_incomplete: true,
+        updates_since_seed: 3,
+        recent: vec![PastUpdate::default(); 3],
+        ..ChainPast::default()
+    };
+    let mut d = fixture::document();
+    fixture::move_a_base_cluster(&mut d);
+    let j = judge(&material(&d, cut.clone())).unwrap();
+    assert_eq!((j.verdict(), j.is_judged()), ("differs_in_window", false));
+    assert!(j.reasons.contains_key(&Reason::HistoryIncomplete));
+    let l = line(&ctx(), Some(FIRST), &Ok(j), 3, 1);
+    let v = held_to_the_list(&l);
+    assert!(v["updates_since_seed"].is_null(), "{l}");
+    assert!(v["skipped_since_seed"].is_null(), "{l}");
+    assert_eq!(v["skipped_updates"], 0);
+    assert_eq!(v["window_reasons"], "history_incomplete");
+    assert_eq!(v["judged"], 0);
+    // By the k-means chain, with nothing different: agrees, not judged.
+    let j = judge(&material_with(&fixture::document(), quiet(), cut)).unwrap();
+    assert_eq!((j.verdict(), j.is_judged()), ("agrees", false));
+    // A whole history says its counts as before.
+    let whole = judge(&material(&fixture::document(), quiet())).unwrap();
+    let v = held_to_the_list(&line(&ctx(), None, &Ok(whole), 3, 1));
+    assert_eq!(v["updates_since_seed"], 9);
+    assert_eq!(v["skipped_since_seed"], 0);
+}
+
+/// Unknown history stays explicit past the five-update window (never silently
+/// promoted to whole or given numeric lifetime counts), and a proper re-seed
+/// driven by the due rule restores whole history and judged updates; also
+/// confirms `not_carried` applies only to a continuation whose predecessor
+/// lacks `chain_past` (a pre-admitted root starts whole, and representativeness
+/// carries no history).
+#[test]
+fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
+    use super::carried::{self, Carried, Incomplete, Stored};
+    use crate::jobs::math::{
+        MathKind,
+        due::{self, ChainRead, Decision, End, Start, Tail, View},
+        store::{self, ChainKey, ChainState, JobContext},
+    };
+
+    let root = Uuid::from_u128(0x100);
+    let cont = Uuid::from_u128(0x101);
+    let new_root = Uuid::from_u128(0x200);
+    let mk_ctx = |kind: MathKind, job: Uuid, r: Uuid, tick: i64| JobContext {
+        env: "test".into(),
+        job_id: job,
+        zid: 1,
+        kind,
+        root_job_id: r,
+        chain_key: ChainKey::of(b"pca"),
+        source_id: format!("tick:{tick};capture:{}", "e".repeat(64)),
+        order_key: tick,
+        previous_job_id: (job != r).then_some(r),
+        manifest: vec![],
+    };
+
+    // A pre-admitted root starts whole; representativeness carries no history.
+    let pre_root = store::carried_facts(&mk_ctx(MathKind::Pca, root, root, 1), None, json!({}));
+    assert_eq!(pre_root.new_mark, None);
+    assert!(Stored::of(&pre_root.facts).is_whole());
+    let rep = store::carried_facts(
+        &mk_ctx(MathKind::Repness, cont, root, 2),
+        Some(&json!({})),
+        json!({"ok": true}),
+    );
+    assert_eq!(rep.new_mark, None);
+    assert_eq!(rep.facts, json!({"ok": true}));
+
+    // A continuation whose predecessor lacks `chain_past` gets `not_carried`
+    // as a new mark; subsequent continuations carry it on with no new mark and
+    // stay incomplete past WINDOW + 1 updates.
+    let first = store::carried_facts(
+        &mk_ctx(MathKind::Pca, cont, root, 2),
+        Some(&json!({"comments": 10})),
+        json!({"skipped_updates": 0, "in_conv": 30}),
+    );
+    assert_eq!(first.new_mark, Some(Incomplete::NotCarried));
+    let mut prev_facts = first.facts;
+    for tick in 3..=10_i64 {
+        let next = store::carried_facts(
+            &mk_ctx(MathKind::Pca, cont, root, tick),
+            Some(&prev_facts),
+            json!({"skipped_updates": 0, "in_conv": 30}),
+        );
+        assert_eq!(
+            next.new_mark, None,
+            "carried mark is not new at tick {tick}"
+        );
+        let stored = Stored::of(&next.facts);
+        assert!(!stored.is_whole(), "tick {tick}");
+        let past = stored.present().unwrap().past(tick);
+        assert!(past.history_incomplete, "tick {tick}");
+        let j = judge(&material(&fixture::document(), past)).unwrap();
+        assert!(!j.is_judged(), "tick {tick}");
+        assert!(
+            j.reasons.contains_key(&Reason::HistoryIncomplete),
+            "tick {tick}"
+        );
+        let v = held_to_the_list(&line(&ctx(), Some(FIRST), &Ok(j), 1, 1));
+        assert!(v["updates_since_seed"].is_null(), "tick {tick}: {v}");
+        assert!(v["skipped_since_seed"].is_null(), "tick {tick}: {v}");
+        assert_eq!(v["judged"], 0, "tick {tick}: {v}");
+        prev_facts = next.facts;
+    }
+
+    // The due rule supersedes the incomplete chain and starts a new root.
+    let tail_whole = Stored::of(&prev_facts).is_whole();
+    assert!(!tail_whole);
+    let d = due::decide(&View {
+        kind: MathKind::Pca,
+        zid: 1,
+        chain_key: ChainKey::of(b"pca"),
+        math_tick: Some(11),
+        modified: Some(11),
+        chain: Some(ChainRead {
+            root_job_id: root,
+            state: ChainState::Active,
+            refused_order_key: None,
+            refused_reason: None,
+            retry_ready: false,
+            tail: Some(Tail {
+                job_id: cont,
+                tick: 10,
+                capture_timeout_placeholder: false,
+                state: Some("succeeded".into()),
+                output_sha256: Some("ab".repeat(32)),
+                whole_history: tail_whole,
+            }),
+        }),
+        upstream_root: None,
+        upstream: None,
+        strays: vec![],
+    });
+    assert!(
+        matches!(
+            d,
+            Decision::Act {
+                ref ends,
+                start: Some(Start::Root)
+            } if matches!(ends.as_slice(), [End::Supersede { root_job_id, .. }] if *root_job_id == root)
+        ),
+        "{d:?}"
+    );
+
+    // Re-seeding at a new root restores whole history and judged updates once
+    // past the five-update seed window.
+    let reseed = store::carried_facts(
+        &mk_ctx(MathKind::Pca, new_root, new_root, 11),
+        Some(&prev_facts),
+        json!({"comments": 12, "in_conv": 30}),
+    );
+    assert_eq!(reseed.new_mark, None);
+    let mut c: Carried = serde_json::from_value(reseed.facts[carried::KEY].clone()).unwrap();
+    assert!(c.is_whole());
+    for tick in 12..=16_i64 {
+        let next = store::carried_facts(
+            &mk_ctx(
+                MathKind::Pca,
+                Uuid::from_u128(0x200 + tick as u128),
+                new_root,
+                tick,
+            ),
+            Some(&json!({carried::KEY: serde_json::to_value(&c).unwrap()})),
+            json!({"skipped_updates": 0, "in_conv": 30}),
+        );
+        assert_eq!(next.new_mark, None);
+        c = Stored::of(&next.facts).present().unwrap();
+        assert!(c.is_whole());
+    }
+    let past = c.past(16);
+    assert!(!past.history_incomplete);
+    let j = judge(&material(&fixture::document(), past)).unwrap();
+    assert_eq!((j.verdict(), j.is_judged()), ("agrees", true));
+    let v = held_to_the_list(&line(&ctx(), Some(FIRST), &Ok(j), 1, 1));
+    assert_eq!(v["updates_since_seed"], 5);
+    assert_eq!(v["skipped_since_seed"], 0);
+    assert_eq!(v["window_reasons"], "none");
+    assert_eq!(v["judged"], 1);
+}

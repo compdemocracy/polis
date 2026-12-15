@@ -3,6 +3,7 @@
 use super::math::MathKind;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     path::PathBuf,
     time::Duration,
 };
@@ -28,6 +29,61 @@ pub const MATH_POLL_DEFAULT_SECONDS: u64 = 30;
 /// The longest one math step may run, for a kind that
 /// `POLIS_JOBS_MATH_STEP_MAX_SECONDS` does not name.
 pub const MATH_STEP_MAX_DEFAULT: Duration = Duration::from_secs(900);
+
+/// Largest explicit count accepted by `POLIS_JOBS_MATH_KEEP_RESULTS`.
+pub const MATH_KEEP_RESULTS_MAX: usize = 100;
+
+/// Stored math results kept per conversation per math kind
+/// (`POLIS_JOBS_MATH_KEEP_RESULTS`).
+///
+/// Removal ships OFF by default: unset, empty (`""`), and explicit `"all"` all
+/// select [`KeepResults::All`] (zero cleanup SQL). Removal runs only when an
+/// operator deliberately sets a canonical decimal count `"1"`..`"100"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepResults {
+    /// Keep every stored result and run zero cleanup SQL (default: unset, `""`, or `"all"`).
+    All,
+    /// Keep the newest `N` results (`1..=100`, deliberate opt-in only).
+    Newest(NonZeroUsize),
+}
+
+impl KeepResults {
+    /// Default retention setting (`All` — removal off) when
+    /// `POLIS_JOBS_MATH_KEEP_RESULTS` is unset or empty.
+    pub const DEFAULT: Self = Self::All;
+
+    /// Strict parser for `POLIS_JOBS_MATH_KEEP_RESULTS`: unset, empty, and
+    /// `"all"` all disable cleanup (`All`, zero cleanup SQL); canonical decimal
+    /// `"1"`..`"100"` keeps `N`; every other value (including whitespace,
+    /// leading zeros, signs, `0`, or values above `100`) is refused.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("") | Some("all") => Ok(Self::All),
+            Some(s) => {
+                let parsed = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=MATH_KEEP_RESULTS_MAX).contains(n) && s == n.to_string())
+                    .and_then(NonZeroUsize::new);
+                match parsed {
+                    Some(n) => Ok(Self::Newest(n)),
+                    None => Err(format!(
+                        "POLIS_JOBS_MATH_KEEP_RESULTS must be empty, 'all', or an integer 1..={MATH_KEEP_RESULTS_MAX}"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for KeepResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Newest(n) => write!(f, "{n}"),
+        }
+    }
+}
 
 /// The worker class the daemon claims as (`POLIS_JOBS_WORKER_CLASS`). Each
 /// class has its own closed stage list and the contracts it may run on:
@@ -129,6 +185,10 @@ pub struct Config {
     /// waits after it (`POLIS_JOBS_DATABASE_PACE`, `jobs::math::pace`). Read by
     /// class `math_compute` only.
     pub math_pace: u32,
+    /// Stored math results kept per conversation per math kind
+    /// (`POLIS_JOBS_MATH_KEEP_RESULTS`). Read and validated by class
+    /// `math_compute`; `KeepResults::All` runs zero cleanup SQL.
+    pub math_keep_results: KeepResults,
     /// One switch, default off: when on, comment embeddings are written to and
     /// read from the per-row `delphi_comment_embeddings` table instead of the
     /// `Delphi_CommentEmbeddings` result family. Shared with the Delphi Python
@@ -355,19 +415,24 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         7 * 86400,
     )?;
     let max_attempts = number(&get, "POLIS_JOBS_MAX_ATTEMPTS", 3, 1, 100)?;
-    let (idle, pace) = match worker_class {
+    let (idle, pace, math_keep_results) = match worker_class {
         // Compose passes an empty pace when it is not set: the default.
-        WorkerClass::MathCompute => (
-            MATH_POLL_DEFAULT_SECONDS,
-            number(
-                &|k: &str| get(k).filter(|v| !v.trim().is_empty()),
-                "POLIS_JOBS_DATABASE_PACE",
-                MATH_PACE_DEFAULT,
-                1,
-                1000,
-            )?,
-        ),
-        _ => (5, MATH_PACE_DEFAULT),
+        WorkerClass::MathCompute => {
+            let keep = KeepResults::parse(get("POLIS_JOBS_MATH_KEEP_RESULTS").as_deref())
+                .map_err(|msg| ConfigError(format!("polis_jobs config refused: {msg}")))?;
+            (
+                MATH_POLL_DEFAULT_SECONDS,
+                number(
+                    &|k: &str| get(k).filter(|v| !v.trim().is_empty()),
+                    "POLIS_JOBS_DATABASE_PACE",
+                    MATH_PACE_DEFAULT,
+                    1,
+                    1000,
+                )?,
+                keep,
+            )
+        }
+        _ => (5, MATH_PACE_DEFAULT, KeepResults::All),
     };
     let poll = number(&get, "POLIS_JOBS_POLL_SECONDS", idle, 1, 3600)?;
     let log_max_lines = number(&get, "POLIS_JOBS_LOG_MAX_LINES", 20000, 1, 100_000_000)?;
@@ -424,6 +489,7 @@ pub fn load<F: Fn(&str) -> Option<String>>(get: F) -> Result<Load, ConfigError> 
         math_kinds,
         math_step_max,
         math_pace: pace as u32,
+        math_keep_results,
         embeddings_table,
         input_bundle_dsn,
         embeddings_reuse,
@@ -904,5 +970,43 @@ mod tests {
             "host=db port=5432 dbname=x user=jobs"
         );
         assert_eq!(redact("postgresql://u:p@[bad"), "<unparseable DSN>");
+    }
+
+    #[test]
+    fn math_keep_results_defaults_to_all_accepts_range_and_refuses_invalid() {
+        let math = |val: Option<&'static str>| {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("POLIS_JOBS_WORKER_CLASS", "math_compute"));
+            pairs.push(("POLIS_JOBS_MATH_WORKER", "1"));
+            pairs.push(("POLIS_JOBS_MATH_KINDS", "math_pca,math_kmeans,math_repness"));
+            if let Some(v) = val {
+                pairs.push(("POLIS_JOBS_MATH_KEEP_RESULTS", v));
+            }
+            with(&pairs)
+        };
+        let got = |val: Option<&'static str>| match math(val) {
+            Ok(Load::Ready(c)) => c.math_keep_results,
+            other => panic!("{val:?} -> {other:?}"),
+        };
+        assert_eq!(KeepResults::DEFAULT, KeepResults::All);
+        assert_eq!(got(None), KeepResults::All);
+        assert_eq!(got(Some("")), KeepResults::All);
+        assert_eq!(got(Some("all")), KeepResults::All);
+        let newest = |v: Option<&'static str>| match got(v) {
+            KeepResults::Newest(n) => n.get(),
+            KeepResults::All => panic!("expected Newest for {v:?}"),
+        };
+        assert_eq!(newest(Some("1")), 1);
+        assert_eq!(newest(Some("7")), 7);
+        assert_eq!(newest(Some("100")), 100);
+        for bad in [
+            "0", "-1", "101", "foo", " ", " 1", "1 ", " all", "all ", "ALL", "01", "+1", "	",
+        ] {
+            assert!(math(Some(bad)).is_err(), "expected refusal for {bad:?}");
+        }
+        // Non-math classes are unaffected by the shared env file.
+        let mut pairs = BASE.to_vec();
+        pairs.push(("POLIS_JOBS_MATH_KEEP_RESULTS", "1"));
+        assert_eq!(ready(&pairs).math_keep_results, KeepResults::All);
     }
 }

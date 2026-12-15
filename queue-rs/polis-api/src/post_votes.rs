@@ -54,6 +54,7 @@ pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
 const DISPATCH_ACQUIRE_ALARM: Duration = Duration::from_secs(1);
 
 pub(crate) struct Writer {
+    slots: Arc<VoteSlots>,
     pool: Arc<db::Pool>,
     background: Arc<NotificationPool>,
     verifier: participant::Verifier,
@@ -174,6 +175,7 @@ impl Writer {
     pub(crate) fn startup_pools(&self) -> [&Arc<db::Pool>; 3] {
         // No rest pattern: new fields must be classified for this inventory.
         let Self {
+            slots: _,
             pool,
             background,
             verifier: _,
@@ -237,15 +239,6 @@ impl Writer {
             } else {
                 ADMISSION_DEADLINE
             },
-        }
-    }
-
-    /// How long a dispatched vote's reply waits for it.
-    fn reply_deadline(&self) -> Duration {
-        if self.wait {
-            wait::VOTE_REPLY
-        } else {
-            DISPATCH_DEADLINE
         }
     }
 }
@@ -655,6 +648,7 @@ pub(crate) fn configure_with(
         None
     };
     Ok(Configured::Live(Writer {
+        slots: Arc::default(),
         pool: db::Pool::writer(
             diagnostics.connector(&dsn, "polis-api-post-votes/1")?,
             writer_limits(),
@@ -1525,6 +1519,10 @@ fn stored_translations(c: &mut Client, zid: i32, tid: i32) -> Result<Vec<Js>> {
     .collect()
 }
 
+#[path = "vote_slots.rs"]
+mod vote_slots;
+use vote_slots::{Attempt, VotePlan, VoteSlots};
+
 enum Outcome {
     Success(DurableSuccess),
     Failure(u16, &'static str),
@@ -1558,19 +1556,36 @@ fn append_in_transaction(
     a: &Admitted,
     fields: &ParsedFields,
 ) -> Result<AcceptedVote> {
+    append_choice(tx, a, fields, false, |_| Ok(()))
+}
+
+fn append_choice(
+    tx: &mut postgres::Transaction<'_>,
+    a: &Admitted,
+    fields: &ParsedFields,
+    nowait: bool,
+    mut before_statement: impl FnMut(&mut postgres::Transaction<'_>) -> Result<()>,
+) -> Result<AcceptedVote> {
     let storage = i16::try_from(contract::stored_vote(fields.vote))?;
     let tid = fields.tid as i32;
     // Establish a missing key so concurrent first votes serialize too. This
     // provisional row is invisible until commit and rolls back on any failure.
+    before_statement(tx)?;
     let inserted = tx.execute(
         "insert into votes_latest_unique(zid,pid,tid,vote,weight_x_32767,modified)
          values($1,$2,$3,$4,0,now_as_millis())
          on conflict (zid,pid,tid) do nothing",
         &[&a.zid, &a.pid, &tid, &storage],
     )?;
+    before_statement(tx)?;
     let latest = tx.query_one(
-        "select vote,modified from votes_latest_unique
-         where zid=$1 and pid=$2 and tid=$3 for update",
+        if nowait {
+            "select vote,modified from votes_latest_unique
+             where zid=$1 and pid=$2 and tid=$3 for update nowait"
+        } else {
+            "select vote,modified from votes_latest_unique
+             where zid=$1 and pid=$2 and tid=$3 for update"
+        },
         &[&a.zid, &a.pid, &tid],
     )?;
     let replayed = inserted == 0 && latest.try_get::<_, Option<i16>>(0)? == Some(storage);
@@ -1579,6 +1594,7 @@ fn append_in_transaction(
     } else {
         // The existing INSERT rule updates latest choice/time and retains its
         // weight. No history scan, participant lock or conversation lock.
+        before_statement(tx)?;
         tx.query_one(
             "insert into votes(pid,zid,tid,vote,weight_x_32767,high_priority)
              values($1,$2,$3,$4,0,$5) returning created",
@@ -2043,6 +2059,9 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let Some(writer) = &app.post_votes else {
         return route::bad_gateway();
     };
+    let ingress = crate::http::REQUEST_START
+        .try_with(|at| *at)
+        .unwrap_or_else(|_| tokio::time::Instant::now());
     let Prepared {
         admitted,
         fields,
@@ -2094,9 +2113,24 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     // deadline without a receipt is explicitly unknown (202), never a failure
     // that nginx may replay.
     let fallback_pid = admitted.pid;
-    let reply_deadline = tokio::time::Instant::now() + writer.reply_deadline();
-    let task = tokio::spawn(lane.run(admitted, fields, reply_deadline));
-    match tokio::time::timeout_at(reply_deadline, task).await {
+    let end = ingress + wait::VOTE_REPLY;
+    let reply_deadline = if writer.wait {
+        end
+    } else {
+        end.min(tokio::time::Instant::now() + DISPATCH_DEADLINE)
+    };
+    let plan = VotePlan::new(writer, ingress);
+    let waiting = plan.waiting.clone();
+    // Keep the existing stop counter through a blocked response write too.
+    crate::http::hold_until_written(());
+    let mut task = tokio::spawn(lane.run(admitted, fields, reply_deadline, plan));
+    let mut answer = tokio::time::timeout_at(reply_deadline, &mut task).await;
+    // Without WAIT keep the old one-second reply for ordinary dispatch.
+    // A confirmed lock conflict gets the same protected wait either way.
+    if answer.is_err() && !writer.wait && waiting.load(Ordering::Acquire) {
+        answer = tokio::time::timeout_at(end, task).await;
+    }
+    match answer {
         Ok(Ok(Ok(Outcome::Success(body)))) => accepted(req, res, body),
         Ok(Ok(Ok(Outcome::Failure(status, code)))) => {
             route::fail_json(req, res, status, Js::Str(code.into()))
@@ -2132,6 +2166,7 @@ impl Dispatch {
         admitted: Admitted,
         fields: ParsedFields,
         reply_deadline: tokio::time::Instant,
+        plan: VotePlan,
     ) -> Result<Outcome> {
         dispatch(
             self.pool,
@@ -2144,6 +2179,7 @@ impl Dispatch {
             self.receipt,
             reply_deadline,
             self.active_dispatch,
+            plan,
         )
         .await
     }
@@ -2793,6 +2829,7 @@ async fn first_contact_vote(
     let reply_deadline = (tokio::time::Instant::now() + DISPATCH_DEADLINE).min(wait_until);
     let mut body = follow_on(
         lane.pool.clone(),
+        None,
         dispatch.reads.clone(),
         dispatch.background.clone(),
         admitted,
@@ -3431,9 +3468,8 @@ async fn dispatch(
     receipt: Arc<Mutex<Option<AcceptedVote>>>,
     reply_deadline: tokio::time::Instant,
     active_dispatch: ActiveDispatch,
+    plan: VotePlan,
 ) -> Result<Outcome> {
-    let a = admitted.clone();
-    let f = fields.clone();
     let alarm_after = DISPATCH_ACQUIRE_ALARM;
     #[cfg(all(test, feature = "db-tests"))]
     let observation = active_dispatch.observation.clone();
@@ -3443,38 +3479,18 @@ async fn dispatch(
         .and_then(|o| o.lock().unwrap().acquire_alarm_after)
         .unwrap_or(alarm_after);
     let (zid, tid) = (admitted.zid, fields.tid);
-    let alarm = Box::new(move || {
+    let alarm = move || {
         ACQUIRE_ALARM_HITS.fetch_add(1, Ordering::Relaxed);
         eprintln!(
             "{{\"event\":\"post_votes_writer_acquire_alarm\",\"alarmMs\":{},\"zid\":{zid},\"tid\":{tid}}}",
             alarm_after.as_millis()
         );
         #[cfg(all(test, feature = "db-tests"))]
-        if let Some(observation) = observation {
+        if let Some(observation) = &observation {
             observation.lock().unwrap().acquire_alarms += 1;
         }
-    });
-    let created = pool
-        .with_writer_transaction(Some((alarm_after, alarm)), TRANSACTION_BOUNDS, move |tx| {
-            match append_in_transaction(tx, &a, &f) {
-                Ok(vote) => Ok(db::WriterTx::Commit(Ok(vote))),
-                Err(error) => match error
-                    .downcast_ref::<postgres::Error>()
-                    .and_then(postgres::Error::code)
-                {
-                    Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => Ok(db::WriterTx::Abort(
-                        Err(Outcome::Failure(406, "polis_err_vote_duplicate")),
-                    )),
-                    Some(_) => Ok(db::WriterTx::Abort(Err(Outcome::Failure(
-                        500,
-                        "polis_err_vote",
-                    )))),
-                    // A broken connection can hide a write in flight.
-                    None => Err(error),
-                },
-            }
-        })
-        .await
+    };
+    let created = match plan.append(&pool, &admitted, &fields, (alarm_after, alarm)).await
         .inspect_err(|error| {
             if let Some(timeout) = error.downcast_ref::<db::DispatchedAcquireTimeout>() {
                 eprintln!(
@@ -3482,26 +3498,35 @@ async fn dispatch(
                     timeout.waited.as_millis()
                 );
             }
-        })?;
-    let created = match created {
-        Ok(created) => created,
-        Err(outcome) => return Ok(outcome),
+        })? {
+        Attempt::Stored(created) => created,
+        Attempt::Failed(outcome) => return Ok(outcome),
+        Attempt::Locked => return Ok(Outcome::Failure(500, FAILED_WRITE)),
     };
     *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(created.clone());
+    let fallback = degraded(admitted.pid, created.clone(), fields.starred.is_some());
+    let reply_deadline = if plan.waiting.load(Ordering::Acquire) {
+        plan.ingress + wait::VOTE_REPLY
+    } else {
+        reply_deadline
+    };
+    let follow = follow_on(
+        pool,
+        Some(&plan.slots),
+        reads,
+        background,
+        admitted,
+        fields,
+        created,
+        env,
+        unit,
+        reply_deadline,
+        &active_dispatch,
+    );
     Ok(Outcome::Success(
-        follow_on(
-            pool,
-            reads,
-            background,
-            admitted,
-            fields,
-            created,
-            env,
-            unit,
-            reply_deadline,
-            &active_dispatch,
-        )
-        .await,
+        tokio::time::timeout_at(plan.ingress + wait::VOTE_REPLY, follow)
+            .await
+            .unwrap_or(fallback),
     ))
 }
 
@@ -3513,6 +3538,7 @@ async fn dispatch(
 #[allow(clippy::too_many_arguments)]
 async fn follow_on(
     star_pool: Arc<db::Pool>,
+    slots: Option<&VoteSlots>,
     reads: Arc<db::Pool>,
     background: Arc<NotificationPool>,
     admitted: Admitted,
@@ -3535,8 +3561,21 @@ async fn follow_on(
     let lang = fields.lang.clone();
     if fields.starred.is_some() {
         let a = admitted.clone();
+        // Optional work must never take the connection reserved for a
+        // lock wait. Keep the permit through the blocking call even if
+        // the response deadline drops the awaiting future.
+        let permit = match slots {
+            Some(slots) => match slots.fast.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return body,
+            },
+            None => None,
+        };
         if star_pool
-            .with(move |c| star(c, &a, &fields, created.created))
+            .with(move |c| {
+                let _permit = permit;
+                star(c, &a, &fields, created.created)
+            })
             .await
             .is_err()
         {

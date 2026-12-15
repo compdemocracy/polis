@@ -32,9 +32,10 @@ use crate::settings::{RoutingSettings, rule_hex};
 use crate::{CODE_DIGEST, KIND};
 use anyhow::{Result, anyhow};
 use polis_pca_kmeans::votes::StorageConvention;
+use polis_queue_adapter::jobs::math::admission::{Contention, LOCK_HELD_PREFIX};
 use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::{
-    self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
+    self, Admit, AdmitRequest, ChainKey, ChainState, LockedAdmit, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::{
@@ -44,7 +45,7 @@ use polis_routing_plan::RuleConfig;
 use postgres::{Client, GenericClient, IsolationLevel, Transaction};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// The schema of the admission manifest of a routing weights job.
@@ -197,6 +198,7 @@ pub(crate) struct Repairs {
     /// The retained terminal roots from a complete survey. A continuation
     /// pass does not observe the other keys.
     pub observed: Option<BTreeSet<(i32, ChainKey, Uuid)>>,
+    pub contention: Contention,
 }
 
 /// Deferred repairs are scheduling hints only. Begin a fresh pass with the
@@ -228,10 +230,11 @@ pub(crate) fn pass_with_repairs(
             continue;
         }
         let started = Instant::now();
-        let acted = act(db, pool, settings, &d);
-        let go_on = pace.after(started.elapsed());
+        let acted = act_with_contention(db, pool, settings, &d, &mut repairs.contention);
+        let lock_wait = acted.as_ref().map_or(Duration::ZERO, |(_, w)| *w);
+        let go_on = pace.after(started.elapsed().saturating_sub(lock_wait));
         match acted {
-            Ok(acted) => {
+            Ok((acted, _)) => {
                 pace.is_well(&about);
                 let slow = matches!(&acted.outcome, Outcome::Refused(r) if r.timed_out());
                 if d.end.is_some() || d.start.is_some() {
@@ -340,6 +343,19 @@ pub fn act(
     settings: &RoutingSettings,
     due: &Due,
 ) -> Result<Acted> {
+    let mut contention = Contention::default();
+    Ok(act_with_contention(db, pool, settings, due, &mut contention)?.0)
+}
+
+/// Like [`act`], tracking consecutive conversation-lock skips across passes
+/// and returning lock-wait duration separately so pacing does not multiply it.
+pub fn act_with_contention(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &RoutingSettings,
+    due: &Due,
+    contention: &mut Contention,
+) -> Result<(Acted, Duration)> {
     let view = &due.view;
     let acted = |ended: Option<End>, outcome| Acted {
         zid: view.zid,
@@ -347,20 +363,32 @@ pub fn act(
         ended,
         outcome,
     };
+    let mut lock_wait = Duration::ZERO;
     if due.end.is_some() || unresolved_tail(view).is_some() {
-        let Some(mut tx) = checked_transaction(db, settings, due, None)? else {
-            return Ok(acted(None, moved()));
+        let mut tx = match checked_transaction(db, settings, due, None, contention, &mut lock_wait)?
+        {
+            Checked::Ready(tx) => tx,
+            Checked::Moved => return Ok((acted(None, moved()), lock_wait)),
+            Checked::LockHeld(n) => {
+                return Ok((
+                    acted(
+                        None,
+                        Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")),
+                    ),
+                    lock_wait,
+                ));
+            }
         };
         if let Some(end) = &due.end
             && !end_chain(&mut tx, &settings.env, end)?
         {
-            return Ok(acted(None, moved()));
+            return Ok((acted(None, moved()), lock_wait));
         }
         tx.commit()?;
     }
     let ended = due.end.clone();
     let Some(start) = &due.start else {
-        return Ok(acted(ended, Outcome::Ended));
+        return Ok((acted(ended, Outcome::Ended), lock_wait));
     };
     let rule = *settings
         .rule_of(view.zid, &view.chain_key)
@@ -374,10 +402,16 @@ pub fn act(
     let capture = match read {
         Ok(c) => c,
         Err(CaptureError::Absent) => {
-            return Ok(acted(ended, Outcome::Skipped("no math_main row".into())));
+            return Ok((
+                acted(ended, Outcome::Skipped("no math_main row".into())),
+                lock_wait,
+            ));
         }
         Err(CaptureError::Uncommitted { .. }) => {
-            return Ok(acted(ended, Outcome::Skipped("uncommitted math".into())));
+            return Ok((
+                acted(ended, Outcome::Skipped("uncommitted math".into())),
+                lock_wait,
+            ));
         }
         Err(CaptureError::TooLarge {
             bytes,
@@ -385,7 +419,10 @@ pub fn act(
             math_tick,
         }) => {
             if !still_due(due, math_tick, settings) {
-                return Ok(acted(ended, Outcome::Skipped(no_newer(math_tick))));
+                return Ok((
+                    acted(ended, Outcome::Skipped(no_newer(math_tick))),
+                    lock_wait,
+                ));
             }
             let refused = refuse(
                 db,
@@ -396,13 +433,18 @@ pub fn act(
                 &format!("tick:{math_tick};too-large:{bytes}"),
                 &format!("capture_too_large: {bytes} bytes, limit {limit}"),
                 &rule,
+                contention,
+                &mut lock_wait,
             )?;
-            return Ok(acted(ended, refused));
+            return Ok((acted(ended, refused), lock_wait));
         }
         Err(CaptureError::Shape { field, math_tick }) => {
             // The tick the capture read, as for any other refusal.
             if !still_due(due, math_tick, settings) {
-                return Ok(acted(ended, Outcome::Skipped(no_newer(math_tick))));
+                return Ok((
+                    acted(ended, Outcome::Skipped(no_newer(math_tick))),
+                    lock_wait,
+                ));
             }
             let refused = refuse(
                 db,
@@ -413,8 +455,10 @@ pub fn act(
                 &format!("tick:{math_tick};shape:{field}"),
                 &format!("capture_shape: {field}"),
                 &rule,
+                contention,
+                &mut lock_wait,
             )?;
-            return Ok(acted(ended, refused));
+            return Ok((acted(ended, refused), lock_wait));
         }
         Err(CaptureError::Database(e)) if of_the_document(&e) => {
             // The database could not read this document (the statement ran
@@ -436,8 +480,10 @@ pub fn act(
                 &format!("tick:{tick};unread:{code}"),
                 &format!("capture_unreadable: SQLSTATE {code}"),
                 &rule,
+                contention,
+                &mut lock_wait,
             )?;
-            return Ok(acted(ended, refused));
+            return Ok((acted(ended, refused), lock_wait));
         }
         Err(CaptureError::Database(e)) => {
             return Err(anyhow::Error::new(e).context("routing_capture_database"));
@@ -445,7 +491,7 @@ pub fn act(
     };
     let tick = capture.math_tick();
     if !still_due(due, tick, settings) {
-        return Ok(acted(ended, Outcome::Skipped(no_newer(tick))));
+        return Ok((acted(ended, Outcome::Skipped(no_newer(tick))), lock_wait));
     }
     // What is stored is what is decoded: the capture read back from the
     // bytes the admission stores, as the run will read it.
@@ -461,11 +507,23 @@ pub fn act(
             &capture.source_id(),
             &format!("capture_refused: {}", decode::refusal_name(&refusal)),
             &rule,
+            contention,
+            &mut lock_wait,
         )?;
-        return Ok(acted(ended, refused));
+        return Ok((acted(ended, refused), lock_wait));
     }
-    let outcome = admit(db, settings, due, start, &capture, &stored, &rule)?;
-    Ok(acted(ended, outcome))
+    let outcome = admit(
+        db,
+        settings,
+        due,
+        start,
+        &capture,
+        &stored,
+        &rule,
+        contention,
+        &mut lock_wait,
+    )?;
+    Ok((acted(ended, outcome), lock_wait))
 }
 
 fn no_newer(tick: i64) -> String {
@@ -560,17 +618,45 @@ fn reconcile_dead(tx: &mut Transaction<'_>, env: &str, view: &ChainView) -> Resu
 /// a captured root after that end. Serialize even an absent predecessor:
 /// a row lock alone cannot protect the first root. The lock ends with this
 /// transaction and covers only this environment, conversation and rule.
+enum Checked<'a> {
+    Ready(Transaction<'a>),
+    Moved,
+    LockHeld(u32),
+}
+
 fn checked_transaction<'a>(
     db: &'a mut Client,
     settings: &RoutingSettings,
     due: &Due,
     captured: Option<i64>,
-) -> Result<Option<Transaction<'a>>> {
+    contention: &mut Contention,
+    lock_wait: &mut Duration,
+) -> Result<Checked<'a>> {
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()?;
     tx.batch_execute(store::BOUNDS)?;
+    // Acquire the shared conversation advisory lock FIRST (before the
+    // routing_weights chain lock) so math retention and routing admissions
+    // serialize consistently without conflicting on shared inputs.
+    let started = Instant::now();
+    let granted = if contention.should_wait(due.view.zid) {
+        store::lock_conversation_wait(
+            &mut tx,
+            &settings.env,
+            due.view.zid,
+            store::CONVERSATION_LOCK_WAIT_MS,
+        )?
+    } else {
+        store::try_lock_conversation(&mut tx, &settings.env, due.view.zid)?
+    };
+    *lock_wait = lock_wait.saturating_add(started.elapsed());
+    if !granted {
+        drop(tx);
+        return Ok(Checked::LockHeld(contention.record_miss(due.view.zid)));
+    }
+    contention.record_grant(due.view.zid);
     let key = due.view.chain_key.as_str();
     tx.query_one(
         "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
@@ -605,11 +691,11 @@ fn checked_transaction<'a>(
     .pop()
     .ok_or_else(|| anyhow!("routing_key_missing"))?;
     if view.chain != expected {
-        return Ok(None);
+        return Ok(Checked::Moved);
     }
     if reconcile_dead(&mut tx, &settings.env, &view)? {
         tx.commit()?;
-        return Ok(None);
+        return Ok(Checked::Moved);
     }
     let decision = |v: &ChainView| due::decide(v, settings.every_updates, CODE_DIGEST);
     let wanted = Decision::Act {
@@ -621,15 +707,15 @@ fn checked_transaction<'a>(
         start: due.start.clone(),
     };
     if decision(&view) != wanted {
-        return Ok(None);
+        return Ok(Checked::Moved);
     }
     if let Some(tick) = captured {
         view.math_tick = Some(tick);
         if decision(&view) != wanted {
-            return Ok(None);
+            return Ok(Checked::Moved);
         }
     }
-    Ok(Some(tx))
+    Ok(Checked::Ready(tx))
 }
 
 /// Ends a chain as the due query saw it: only if it is still active and
@@ -706,6 +792,7 @@ fn manifest(
 /// Admits the job for one captured update: the capture's bytes (`stored`,
 /// the ones it was decoded from) stored by their digest and the manifest, in
 /// one transaction with the queue's admission.
+#[allow(clippy::too_many_arguments)]
 fn admit(
     db: &mut Client,
     settings: &RoutingSettings,
@@ -714,6 +801,8 @@ fn admit(
     capture: &RoutingCapture,
     stored: &[u8],
     rule: &RuleConfig,
+    contention: &mut Contention,
+    lock_wait: &mut Duration,
 ) -> Result<Outcome> {
     let view = &due.view;
     let tick = capture.math_tick();
@@ -762,12 +851,50 @@ fn admit(
         refused: None,
     };
     let admitted = match start {
-        Start::After(_) => store::admit(db, &settings.env, &req)?.admitted(),
+        Start::After(p) => {
+            let wait_ms = contention
+                .should_wait(view.zid)
+                .then_some(store::CONVERSATION_LOCK_WAIT_MS);
+            let started = Instant::now();
+            let bound: Vec<(Uuid, String)> = p
+                .output_sha256
+                .clone()
+                .map(|s| (p.job_id, s))
+                .into_iter()
+                .collect();
+            let res = store::admit_locked(db, &settings.env, &req, &bound, wait_ms)?;
+            if wait_ms.is_some() || matches!(res, LockedAdmit::LockHeld) {
+                *lock_wait = lock_wait.saturating_add(started.elapsed());
+            }
+            match res {
+                LockedAdmit::Admitted(a) => {
+                    contention.record_grant(view.zid);
+                    Some(a)
+                }
+                LockedAdmit::Stale(_) => {
+                    contention.record_grant(view.zid);
+                    None
+                }
+                LockedAdmit::BoundMissing => {
+                    contention.record_grant(view.zid);
+                    return Ok(Outcome::Skipped(
+                        "a result this admission is bound to is gone".into(),
+                    ));
+                }
+                LockedAdmit::LockHeld => {
+                    let n = contention.record_miss(view.zid);
+                    return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
+                }
+            }
+        }
         Start::Root => {
-            let Some(tx) = checked_transaction(db, settings, due, Some(tick))? else {
-                return Ok(moved());
-            };
-            admit_root(tx, &settings.env, &req)?
+            match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
+                Checked::Ready(tx) => admit_root(tx, &settings.env, &req)?,
+                Checked::Moved => return Ok(moved()),
+                Checked::LockHeld(n) => {
+                    return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
+                }
+            }
         }
     };
     Ok(match admitted {
@@ -826,6 +953,8 @@ fn refuse(
     source_id: &str,
     reason: &str,
     rule: &RuleConfig,
+    contention: &mut Contention,
+    lock_wait: &mut Duration,
 ) -> Result<Outcome> {
     let view = &due.view;
     let source_id: String = source_id.chars().take(256).collect();
@@ -842,7 +971,30 @@ fn refuse(
     };
     match start {
         Start::After(p) => {
-            let n = db.execute(
+            let mut tx = db
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()?;
+            tx.batch_execute(store::BOUNDS)?;
+            let started = Instant::now();
+            let granted = if contention.should_wait(view.zid) {
+                store::lock_conversation_wait(
+                    &mut tx,
+                    &settings.env,
+                    view.zid,
+                    store::CONVERSATION_LOCK_WAIT_MS,
+                )?
+            } else {
+                store::try_lock_conversation(&mut tx, &settings.env, view.zid)?
+            };
+            *lock_wait = lock_wait.saturating_add(started.elapsed());
+            if !granted {
+                drop(tx);
+                let n = contention.record_miss(view.zid);
+                return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
+            }
+            contention.record_grant(view.zid);
+            let n = tx.execute(
                 "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
                  refused_reason = $5, updated_at = clock_timestamp() \
                  WHERE env = $1 AND root_job_id = $2 AND state = 'active' \
@@ -858,16 +1010,25 @@ fn refuse(
                     &p.job_id,
                 ],
             )?;
-            Ok(if n == 1 {
-                refused(p.root_job_id)
+            if n == 1 {
+                tx.commit()?;
+                Ok(refused(p.root_job_id))
             } else {
-                Outcome::Skipped("the chain moved since the due query".into())
-            })
+                tx.rollback()?;
+                Ok(Outcome::Skipped(
+                    "the chain moved since the due query".into(),
+                ))
+            }
         }
         Start::Root => {
-            let Some(mut tx) = checked_transaction(db, settings, due, Some(tick))? else {
-                return Ok(moved());
-            };
+            let mut tx =
+                match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
+                    Checked::Ready(tx) => tx,
+                    Checked::Moved => return Ok(moved()),
+                    Checked::LockHeld(n) => {
+                        return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
+                    }
+                };
             if let Some((root, state)) =
                 due::refusal_home(due, tick, settings.every_updates, CODE_DIGEST)
             {

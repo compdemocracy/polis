@@ -742,7 +742,6 @@ async fn dispatch_at_clock(
 ) -> Outgoing {
     // Construct the shared route future once. Repeating it in each match
     // arm consumes the stack in debug builds of nested requests.
-    let mut classified = None;
     let request = match req.path() {
         post_comments::classify::CHECK if app.post_comments.is_some() => {
             let Some(reader) = post_comments::classify::Reader::new(&app) else {
@@ -752,14 +751,13 @@ async fn dispatch_at_clock(
         }
         comments::PATH if req.method == "POST" && app.post_comments.is_some() => {
             // A retained proxy sending an ordinary POST cannot bypass the list.
-            let Some((comment, identity)) = post_comments::classify::Reader::new(&app)
+            let Some(comment) = post_comments::classify::Reader::new(&app)
                 .and_then(|reader| reader.for_write(&req))
             else {
                 let mut out = route::bad_gateway();
                 post_comments::mark_handback(&mut out);
                 return out;
             };
-            classified = identity;
             comment
         }
         post_votes::classify::CHECK if app.post_votes.is_some() => {
@@ -861,15 +859,7 @@ async fn dispatch_at_clock(
         // Not a path this process serves: nginx gives the request to Node.
         _ => return route::bad_gateway(),
     };
-    let response = route::handle(app, request);
-    match classified {
-        Some(member) => {
-            post_comments::classify::MEMBER
-                .scope(member, response)
-                .await
-        }
-        None => response.await,
-    }
+    route::handle(app, request).await
 }
 
 struct Startup {
@@ -1157,7 +1147,10 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     }
     state.topic_selection_writer = topic_selection_writes::Writer::from_env()?;
     if std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1") {
-        state.participant_verifier = Some(Arc::new(
+        // Scope the participant verifier enabled by POLIS_API_PARTICIPANT_READS=1
+        // exclusively to GET/HEAD /api/v3/comments (and its Treevite revocation
+        // checks) so every other route stays byte-for-byte identical to off.
+        state.comment_participant_verifier = Some(Arc::new(
             state
                 .participant_keys
                 .as_ref()
@@ -2580,6 +2573,9 @@ mod startup_wiring_tests;
 
 #[cfg(all(test, feature = "db-tests"))]
 mod older_database_shape_tests;
+
+#[cfg(all(test, feature = "db-tests"))]
+mod comment_list_participant_reads_tests;
 
 #[cfg(test)]
 mod writer_reply_bounds_tests;

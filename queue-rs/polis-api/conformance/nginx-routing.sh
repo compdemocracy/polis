@@ -1340,7 +1340,7 @@ echo_node() {
   docker rm -f "$p-node" >/dev/null 2>&1 || true
   docker run -d --name "$p-node" --network "$net" --network-alias server --entrypoint sh nginx:1.21.5-alpine -c '
     sed -i "1i load_module /usr/lib/nginx/modules/ngx_http_js_module.so;" /etc/nginx/nginx.conf
-    printf "%s\n" "function echo(r) { r.return(200, r.method + \" \" + (r.requestText || \"\")); }" "export default {echo};" >/etc/nginx/echo.js
+    printf "%s\n" "function echo(r) { const auth = r.headersIn.Authorization; r.return(200, r.method + \" \" + (auth ? auth + \" \" : \"\") + (r.requestText || \"\")); }" "export default {echo};" >/etc/nginx/echo.js
     printf "%s\n" "js_import echo from /etc/nginx/echo.js;" "server { listen 5000; client_body_buffer_size 128k; client_body_in_single_buffer on; location / { add_header X-Upstream server always; js_content echo.echo; } }" >/etc/nginx/conf.d/default.conf
     exec nginx -g "daemon off;"' >/dev/null
 }
@@ -1548,7 +1548,20 @@ expect_vote "comment classification decline" 200 server "POST $comment_body" POS
 [[ $(comment_posts) == $((before + 1)) ]] || fail "a declined comment must reach Node once"
 before=$(comment_posts)
 expect_vote "comment revoked session" 401 "" '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}' POST "$comment_json"$'X-Stub: revoked\r\n' "$comment_body"
+expect_vote "comment damaged 401 body emits canonical 401" 401 "" '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}' POST "$comment_json"$'X-Stub: classify-damaged-401\r\n' "$comment_body"
 [[ $(comment_posts) == "$before" ]] || fail "a revoked comment reached Node"
+before=$(comment_posts)
+expect_vote "comment classify 502 (old binary) hands back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: classify-502\r\n' "$comment_body"
+expect_vote "comment classify wrong yes digest hands back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: classify-bad-yes\r\n' "$comment_body"
+expect_vote "comment classify wrong 401 digest hands back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: classify-bad-401\r\n' "$comment_body"
+[[ $(comment_posts) == $((before + 3)) ]] || fail "classify fault hand-back count mismatch"
+before=$(comment_posts)
+comment_auth=$'Authorization: Bearer fixture\r\n'
+expect_vote "comment classify deadline preserves request" 200 server "POST Bearer fixture $comment_body" POST "$comment_json$comment_auth"$'X-Stub: classify-slow\r\n' "$comment_body"
+[[ $(comment_posts) == $((before + 1)) ]] || fail "a delayed yes must send the original to Node once"
+writer_logs=$(docker logs "$p-writers" 2>&1)
+grep -qF 'stub-classify-slow-seen' <<<"$writer_logs" || fail "slow classify test did not exercise classifier"
+before=$(comment_posts)
 expect_vote "comment hand-back, not started" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
 expect_vote "comment hand-back, refused before commit" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-refused\r\n' "$comment_body"
 expect_vote "comment hand-back of the largest body" 200 server "POST $largest" POST $'Content-Length: 9999\r\nX-Stub: comment-marked\r\n' "$largest"
@@ -1586,11 +1599,25 @@ comment_proxy postComments
 before=$(comment_posts)
 expect_vote "comment: no reply within the read timeout" 504 "" '*' POST "$comment_json"$'X-Stub: stall\r\n' "$comment_body"
 [[ $(comment_posts) == "$before" ]] || fail "a comment without a reply was replayed to Node"
-# Nothing reached polis-api-writers: refused, then no such host.
-docker rm -f "$p-writers" >/dev/null
-docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sleep nginx:1.21.5-alpine 3600 >/dev/null
-comment_proxy postComments
-expect_vote "comment: connection refused" 200 server "POST $comment_body" POST "$comment_json" "$comment_body"
+before=$(comment_posts)
+expect_vote "comment: marked 504 after receipt" 504 "" '*' POST "$comment_json"$'X-Stub: comment-marked-504\r\n' "$comment_body"
+[[ $(comment_posts) == "$before" ]] || fail "a marked 504 replayed a comment to Node"
+writer_logs=$(docker logs "$p-writers" 2>&1)
+grep -qF 'stub-comment-marked-504-received' <<<"$writer_logs" || fail "writer did not receive the comment"
+
+# Keep classification live. Only the write after a yes hits a closed port.
+target=postComments-target.conf.template
+refused=$(mktemp "$root/comment-target.XXXXXX")
+trap 'rm -f "$refused"; cleanup' EXIT
+sed 's|^    /api/v3/comments .*;|    /api/v3/comments 127.0.0.1:5193;|' "$root/file-server/nginx/rust-api/$target" >"$refused"
+start postComments -e POLIS_API_POST_COMMENTS_CONVERSATIONS=2fixture -v "$refused:/etc/nginx/rust-api-templates/$target:ro"
+rm -f "$refused"
+trap cleanup EXIT
+before=$(comment_posts)
+expect_vote "comment: write connection refused after yes" 200 server "POST Bearer fixture $comment_body" POST "$comment_json$comment_auth" "$comment_body"
+[[ $(comment_posts) == $((before + 1)) ]] || fail "a refused write connection must send the original to Node once"
+logged 'upstream: "http://127.0.0.1:5193/api/v3/comments"' "no write connection attempted after yes"
+# No classifier or writer.
 docker rm -f "$p-writers" >/dev/null
 comment_proxy postComments
 expect_vote "comment: polis-api-writers absent" 200 server "POST $comment_body" POST "$comment_json" "$comment_body"

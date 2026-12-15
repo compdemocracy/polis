@@ -84,7 +84,8 @@ pub(crate) fn limits() -> db::Limits {
     }
 }
 pub(crate) async fn configure(app: &mut App) -> Result<Option<tokio::task::JoinHandle<()>>> {
-    if app.participant_verifier.is_none()
+    if app.comment_participant_verifier.is_none()
+        && app.participant_verifier.is_none()
         && app.post_votes.is_none()
         && app.post_votes_observe.is_none()
         && app.topic_selection_writer.is_none()
@@ -102,6 +103,11 @@ pub(crate) async fn configure(app: &mut App) -> Result<Option<tokio::task::JoinH
         limits(),
     ))
     .await?;
+    if let Some(verifier) = &mut app.comment_participant_verifier {
+        Arc::get_mut(verifier)
+            .context("comment participant verifier already shared at boot")?
+            .set_revocations(refresh.snapshot.clone());
+    }
     if let Some(verifier) = &mut app.participant_verifier {
         Arc::get_mut(verifier)
             .context("participant verifier already shared at boot")?
@@ -133,12 +139,9 @@ pub(crate) struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    pub(crate) fn for_writer(
-        participant: Option<&'a polis_auth::participant::Verifier>,
-        writer: &'a polis_auth::participant::Verifier,
-    ) -> Self {
+    pub(crate) fn for_writer(app: &'a App, writer: &'a polis_auth::participant::Verifier) -> Self {
         Self {
-            verifiers: [participant, Some(writer)],
+            verifiers: [app.participant_verifier.as_deref(), Some(writer)],
         }
     }
 
@@ -150,16 +153,27 @@ impl<'a> Checker<'a> {
     }
 }
 
+/// Revocation check for `req`. The verifier installed by
+/// `POLIS_API_PARTICIPANT_READS=1` (`comment_participant_verifier`) applies
+/// exclusively to `GET`/`HEAD /api/v3/comments` so other routes keep their
+/// off-switch behavior, while independent writer/observer verifiers continue
+/// enforcing revocation unchanged.
+pub(crate) fn refusal_for_request(
+    app: &App,
+    req: &crate::http::Request,
+    raw: &str,
+    now: u64,
+) -> Option<polis_auth::Refusal> {
+    let comment_list =
+        req.path() == crate::comments::PATH && matches!(req.method.as_str(), "GET" | "HEAD");
+    comment_list
+        .then_some(app.comment_participant_verifier.as_ref())
+        .flatten()
+        .and_then(|v| v.check_revocation(raw, now).err())
+        .or_else(|| refusal(app, raw, now))
+}
+
 pub(crate) fn refusal(app: &App, raw: &str, now: u64) -> Option<polis_auth::Refusal> {
-    if app.post_comments.is_some()
-        && let Some(refresh) = &app.revocations
-        && let Some(revoked) = crate::post_comments::classify::revoked(&refresh.snapshot, raw, now)
-    {
-        return revoked.then_some(polis_auth::Refusal {
-            status: 401,
-            code: "polis_err_treevite_session_revoked",
-        });
-    }
     app.participant_verifier
         .as_ref()
         .and_then(|v| v.check_revocation(raw, now).err())
