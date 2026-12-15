@@ -180,6 +180,7 @@ impl Observer {
             identity_reads: None,
             first_contact: false,
             conversations: None,
+            check_topic_selections: false,
             deadline: super::ADMISSION_DEADLINE,
         }
     }

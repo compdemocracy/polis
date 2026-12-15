@@ -55,6 +55,7 @@ fn writer(
         conversations,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        hand_back_topic_selections: false,
     }
 }
 
@@ -426,8 +427,9 @@ fn health_of(app: &App) -> serde_json::Value {
     serde_json::from_str(&js::stringify(&health(app))).unwrap()
 }
 
-const LIVE_ONLY: [&str; 8] = [
+const LIVE_ONLY: [&str; 9] = [
     "switches",
+    "handBackTopicSelections",
     "conversations",
     "startupCheck",
     "handedBackUnlisted",
@@ -472,6 +474,7 @@ fn health_says_what_the_live_writer_runs_and_nothing_more_when_it_is_off() {
                 body["switches"],
                 serde_json::json!({"identityNoWrite": identity, "firstContact": first, "wait": wait})
             );
+            assert_eq!(body["handBackTopicSelections"], false);
             assert_eq!(body["conversations"], expected);
             // The codes are never said.
             for code in ["2demo1", "7samplecode", "abc"] {

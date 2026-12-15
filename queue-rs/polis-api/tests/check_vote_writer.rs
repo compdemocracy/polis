@@ -1144,3 +1144,29 @@ mod database {
         assert_eq!(db.written(), before, "the check wrote something");
     }
 }
+
+#[test]
+fn topical_ratio_accepts_complete_decimals_or_names_the_setting() {
+    let (_, public) = key_pair();
+    let mut base = writer(&url(closed_port(), "votes"), &public);
+    base.retain(|(k, _)| *k != "TOPICAL_COMMENT_RATIO");
+    let cases: Vec<(Option<String>, Option<bool>)> =
+        serde_json::from_str(include_str!("topical_ratios.json")).unwrap();
+    for (ratio, expected) in cases {
+        let mut settings = base.clone();
+        if let Some(raw) = ratio {
+            settings = with(settings, "TOPICAL_COMMENT_RATIO", &raw);
+        }
+        // Only accepted settings reach the deliberately unreachable pool.
+        let reason = if expected.is_some() {
+            "vote append pool"
+        } else {
+            "TOPICAL_COMMENT_RATIO"
+        };
+        answered(
+            &check(&settings),
+            &format!("vote writer check: refused: {reason}"),
+            3,
+        );
+    }
+}

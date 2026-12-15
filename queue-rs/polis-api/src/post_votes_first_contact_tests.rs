@@ -121,6 +121,7 @@ fn app_listing(
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write: true,
+        hand_back_topic_selections: false,
         conversations,
         identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
         first_contact: first_contact.then(|| FirstContact {

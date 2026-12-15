@@ -303,7 +303,7 @@ def _writer_settings(environment):
     source = VALIDATE_SERVICE_PATH.read_text()
     program = (_program(source, "VOTE_WRITER_CODES='")
                + _program(source, 'POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_CODES"' + "'"))
-    model = {"services": {"polis-api-writers": {"environment": environment}}}
+    model = json.loads(_model(environment))
     done = subprocess.run(["jq", "-r", program], input=json.dumps(model),
                           capture_output=True, text=True, check=True)
     out = done.stdout.strip()
@@ -317,11 +317,12 @@ def _writer_settings(environment):
     ("2demo1,7samplecode", {"mode": "list", "count": 2}),
 ])
 def test_the_settings_passed_name_no_mode_for_every_conversation(value, conversations):
-    environment = {"POLIS_API_POST_VOTES": "1"}
+    environment = {"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0"}
     if value is not None:
         environment["POLIS_API_POST_VOTES_CONVERSATIONS"] = value
     assert _writer_settings(environment) == {
         "identityNoWrite": False, "firstContact": False, "wait": False,
+        "handBackTopicSelections": False,
         "conversations": conversations}
 
 
@@ -329,7 +330,7 @@ def test_the_settings_passed_name_no_mode_for_every_conversation(value, conversa
                                    "2demo1,all-conversations,7sample", "2demo1,2demo1", "2demo1,", ",2demo1",
                                    "2demo1,,7sample", ",", " 2demo1", "2demo1 ", "2de-mo1", "2demo1\n", "x" * 101])
 def test_a_malformed_list_is_refused_by_name(value):
-    environment = {"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_CONVERSATIONS": value}
+    environment = {"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0", "POLIS_API_POST_VOTES_CONVERSATIONS": value}
     assert _writer_settings(environment) == "refused POLIS_API_POST_VOTES_CONVERSATIONS"
 
 
@@ -340,7 +341,7 @@ def test_a_malformed_list_is_refused_by_name(value):
                                       ("POLIS_API_POST_VOTES_WAIT", "wait")])
 @pytest.mark.parametrize("value", ["true", "false", "yes", "no", "on", "off", " 0", "0 ", "00", "1\n", "observe"])
 def test_a_malformed_sub_switch_is_refused_not_read_as_off(name, key, value):
-    environment = {"POLIS_API_POST_VOTES": "1", name: value}
+    environment = {"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0", name: value}
     if name == "POLIS_API_POST_VOTES_FIRST_CONTACT":
         environment["POLIS_API_POST_VOTES_IDENTITY_NO_WRITE"] = "1"
     assert _writer_settings(environment) == f"refused {name}"
@@ -350,7 +351,7 @@ def test_a_malformed_sub_switch_is_refused_not_read_as_off(name, key, value):
 def test_a_sub_switch_reads_as_the_writer_reads_it(value, on):
     for name, key in (("POLIS_API_POST_VOTES_IDENTITY_NO_WRITE", "identityNoWrite"),
                       ("POLIS_API_POST_VOTES_WAIT", "wait")):
-        environment = {"POLIS_API_POST_VOTES": "1"}
+        environment = {"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0"}
         if value is not None:
             environment[name] = value
         assert _writer_settings(environment)[key] is on
@@ -367,7 +368,10 @@ def test_the_writer_and_first_contact_need_what_they_need(environment, name):
 
 
 def _model(environment):
-    return json.dumps({"services": {"polis-api-writers": {"environment": environment}}})
+    return json.dumps({"services": {
+        "polis-api-writers": {"environment": environment},
+        "server": {"environment": {"TOPICAL_COMMENT_RATIO": environment.get("TOPICAL_COMMENT_RATIO")}},
+    }})
 
 
 def _env(value):
@@ -380,7 +384,7 @@ def _env(value):
 # naming the setting, beside a healthy process that reports the switch off.
 def test_a_malformed_sub_switch_beside_a_healthy_process_reporting_it_off_fails(tmp_path):
     p = probe(tmp_path, routes='postVotes', real_writer_jq=True,
-              writer_model=_model({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_WAIT": "false"}),
+              writer_model=_model({"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0", "POLIS_API_POST_VOTES_WAIT": "false"}),
               running_env=_env(None))
     assert p.returncode != 0
     assert "The vote writer's requested setting POLIS_API_POST_VOTES_WAIT is malformed" in p.stderr
@@ -389,11 +393,12 @@ def test_a_malformed_sub_switch_beside_a_healthy_process_reporting_it_off_fails(
 
 def test_a_legitimately_disabled_sub_switch_passes(tmp_path):
     p = probe(tmp_path, routes='postVotes', real_writer_jq=True,
-              writer_model=_model({"POLIS_API_POST_VOTES": "1", "POLIS_API_POST_VOTES_WAIT": "0"}),
+              writer_model=_model({"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0", "POLIS_API_POST_VOTES_WAIT": "0"}),
               running_env=_env(None))
     assert p.returncode == 0, p.stderr
     assert rust_arguments(tmp_path) == ['9 2.0.0'] * 3
     assert writers_arguments(tmp_path) == ['10 {"identityNoWrite":false,"firstContact":false,"wait":false,'
+                                           '"handBackTopicSelections":false,'
                                            '"conversations":{"mode":"none","count":0}}'] * 3
 
 
@@ -691,3 +696,35 @@ def test_server_ready_fails_when_selected_writers_service_is_absent(tmp_path, ro
     assert p.returncode != 0
     assert 'polis-api-writers health failed' in p.stderr
     assert 'ValidateService failed' in p.stderr
+
+
+@pytest.mark.parametrize("ratio,expect", json.loads(
+    (VALIDATE_SERVICE_PATH.parents[1] / "queue-rs/polis-api/tests/topical_ratios.json").read_text()
+))
+def test_topical_ratio_sets_expected_topic_handback_check(ratio, expect):
+    env = {"POLIS_API_POST_VOTES": "1"}
+    if ratio is not None:
+        env["TOPICAL_COMMENT_RATIO"] = ratio
+    got = _writer_settings(env)
+    if expect is None:
+        assert got == "refused TOPICAL_COMMENT_RATIO"
+    else:
+        assert got["handBackTopicSelections"] is expect
+
+
+@pytest.mark.parametrize("server", [None, {}, {"environment": {}},
+                                    {"environment": {"TOPICAL_COMMENT_RATIO": "0.36"}}])
+def test_topical_ratio_mismatch_between_server_and_writer_is_refused(server):
+    source = VALIDATE_SERVICE_PATH.read_text()
+    program = (_program(source, "VOTE_WRITER_CODES='")
+               + _program(source, 'POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_CODES"' + "'"))
+    model = {
+        "services": {
+            "polis-api-writers": {"environment": {"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0"}},
+        }
+    }
+    if server is not None:
+        model["services"]["server"] = server
+    done = subprocess.run(["jq", "-r", program], input=json.dumps(model),
+                          capture_output=True, text=True, check=True)
+    assert done.stdout.strip() == "refused TOPICAL_COMMENT_RATIO"

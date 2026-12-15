@@ -308,6 +308,7 @@ impl Fixture {
             follow_on: Arc::new(FollowOnLane::default()),
             identity_no_write: true,
             conversations: Conversations::of(&["2fixture"]),
+            hand_back_topic_selections: false,
             identity_reads: Some(db::Pool::new(
                 direct(),
                 wait::admission_reads(identity_read_limits()),

@@ -112,6 +112,7 @@ fn setup_full(
         verifier: participant::Verifier::new(&public, "fixture", "fixture").unwrap(),
         admins: vec![],
         identity_no_write: false,
+        hand_back_topic_selections: false,
         identity_reads: None,
         first_contact: None,
         conversations,
