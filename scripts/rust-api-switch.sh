@@ -21,7 +21,25 @@ cleanup() { docker exec "$proxy" rmdir /var/lib/polis-routing/switch.lock >/dev/
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 apply() {
-  docker exec -e "RUST_API_ROUTES=$1" "$proxy" /usr/local/bin/polis-rust-routes "$2"
+  local target_routes=$1 action=$2
+  shift 2
+  if [[ $# -gt 0 ]]; then
+    docker exec "$@" -e "RUST_API_ROUTES=$target_routes" "$proxy" /usr/local/bin/polis-rust-routes "$action"
+  else
+    docker exec -e "RUST_API_ROUTES=$target_routes" "$proxy" /usr/local/bin/polis-rust-routes "$action"
+  fi
+}
+vote_writer_env_args() {
+  local wid=$1 line key
+  VOTE_ENV_ARGS=()
+  while IFS= read -r line; do
+    key=${line%%=*}
+    case "$key" in
+      POLIS_API_POST_VOTES_CONVERSATIONS|POLIS_API_POST_VOTES_IDENTITY_NO_WRITE|POLIS_API_POST_VOTES_FIRST_CONTACT|POLIS_API_POST_VOTES_WAIT)
+        VOTE_ENV_ARGS+=(-e "$line")
+        ;;
+    esac
+  done < <(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$wid")
 }
 # Reject unknown routes before changing the current selection or any service.
 apply "$routes" --check
@@ -35,10 +53,13 @@ stop_writers_if_running() {
   fi
 }
 writers_selected=0
+post_votes_selected=0
 for route in ${routes//,/ }; do
-  if [[ "$route" = postVotes || "$route" = postComments ]]; then
+  if [[ "$route" = postVotes ]]; then
     writers_selected=1
-    break
+    post_votes_selected=1
+  elif [[ "$route" = postComments ]]; then
+    writers_selected=1
   fi
 done
 if [[ -z "${routes//[,$' \t\r\n']/}" ]]; then
@@ -71,7 +92,16 @@ else
   else
     stop_writers_if_running
   fi
-  apply "$routes" --reload
+  VOTE_ENV_ARGS=()
+  if [[ "$post_votes_selected" = 1 ]]; then
+    wid=$("${compose[@]}" ps -q polis-api-writers)
+    [[ -n "$wid" ]] && vote_writer_env_args "$wid"
+  fi
+  if [[ "${#VOTE_ENV_ARGS[@]}" -gt 0 ]]; then
+    apply "$routes" --reload "${VOTE_ENV_ARGS[@]}"
+  else
+    apply "$routes" --reload
+  fi
 fi
 [[ "$proxy" = "$("${compose[@]}" ps -q nginx-proxy)" ]] || { echo 'nginx identity changed unexpectedly' >&2; exit 1; }
 echo 'Route switch complete; nginx container retained'

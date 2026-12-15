@@ -547,6 +547,27 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   if [ -n "$rust_api_read_shadows" ]; then
     cat "${templates}shadow-read-http.conf.template" >>"$upstreams"
   fi
+  # Bind the private vote protocol to the effective list and switches.
+  # Only the digest enters nginx syntax. Missing settings leave votes on Node.
+  case " $rust_api_locations " in
+    *" postVotes "*)
+      VOTE_CONFIG=
+      codes=${POLIS_API_POST_VOTES_CONVERSATIONS:-}
+      identity=${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-0}
+      first=${POLIS_API_POST_VOTES_FIRST_CONTACT:-0}
+      wait_for_vote=${POLIS_API_POST_VOTES_WAIT:-0}
+      case "$identity:$first:$wait_for_vote:$codes" in
+        *[!A-Za-z0-9,:]*|*:) ;;
+        [01]:[01]:[01]:*)
+          VOTE_CONFIG=$({
+            printf '%s\n' "$identity" "$first" "$wait_for_vote"
+            printf '%s\n' "$codes" | tr ',' '\n' | LC_ALL=C sort
+          } | sha256sum | cut -d' ' -f1) ;;
+      esac
+      export VOTE_CONFIG
+      envsubst '${VOTE_CONFIG} ${RUST_API_WRITERS_UPSTREAM}' \
+        <"${templates}vote-classify.conf.template" >>"$upstreams" ;;
+  esac
   # The topic map's rate zone, used by its location alone.
   case " $rust_api_locations " in
     *" delphiTopicMap "*)

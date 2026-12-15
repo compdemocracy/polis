@@ -6,6 +6,7 @@
 // `--network none` stdio bridge to nginx's container-local loopback ports).
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -35,7 +36,9 @@ const node = http.createServer(async (req, res) => {
   res.setHeader("connection", "close");
   res.end(Buffer.concat(chunks));
 });
+let checks = 0;
 const writer = net.createServer(client => {
+  checks++;
   const upstream = net.connect(Number(readFileSync(path.join(dir, "writer-port"), "utf8")), "127.0.0.1");
   upstream.on("error", () => client.destroy());
   client.on("error", () => upstream.destroy());
@@ -114,11 +117,18 @@ let writerBridge;
 let nodeBridge;
 try {
   const templates = fileURLToPath(new URL("../../../file-server/nginx/rust-api/", import.meta.url));
+  const config = createHash("sha256").update("1\n1\n0\n2other\n").digest("hex");
+  const classifyJs = readFileSync(path.join(templates, "vote-classify.js"), "utf8");
+  const classify = readFileSync(path.join(templates, "vote-classify.conf.template"), "utf8")
+    .replace("/etc/nginx/rust-api-templates/", useBridge ? "/tmp/" : "/run/test/")
+    .replace('${RUST_API_WRITERS_UPSTREAM}', "writer_fixture")
+    .replace('${VOTE_CONFIG}', config);
   const vote = readFileSync(path.join(templates, "postVotes.location.conf.template"), "utf8");
   const fallback = readFileSync(path.join(templates, "node.location.conf.template"), "utf8")
     .replace('http://server:${API_SERVER_PORT}', 'http://node_fixture');
 
   const nginxConf = `pid /tmp/nginx.pid;
+load_module /usr/lib/nginx/modules/ngx_http_js_module.so;
 events {}
 http {
   access_log off;
@@ -129,6 +139,7 @@ http {
   scgi_temp_path /tmp/scgi;
   upstream writer_fixture { server ${useBridge ? `127.0.0.1:${WRITER_PORT}` : "unix:/run/test/writer.sock"}; }
   upstream node_fixture { server ${useBridge ? `127.0.0.1:${NODE_PORT}` : "unix:/run/test/node.sock"}; }
+  ${classify}
   server {
     listen ${useBridge ? `127.0.0.1:${PROXY_PORT}` : "unix:/run/test/proxy.sock"};
     set $polis_api_target writer_fixture;
@@ -150,9 +161,9 @@ http {
     container = execFileSync("docker", [
       "run", "--detach", "--network", "none",
       "--user", `${process.getuid()}:${process.getgid()}`,
-      "-e", `NGINX_CONF=${nginxConf}`,
-      "--entrypoint", "sh", "nginx:1.21.5-alpine", "-c",
-      'printf "%s" "$NGINX_CONF" > /tmp/nginx.conf && exec nginx -c /tmp/nginx.conf -g "daemon off; master_process off;"',
+      "-e", `NGINX_CONF=${nginxConf}`, "-e", `CLASSIFY_JS=${classifyJs}`,
+      "--entrypoint", "sh", "nginx:1.30.7-alpine", "-c",
+      'printf "%s" "$CLASSIFY_JS" > /tmp/vote-classify.js && printf "%s" "$NGINX_CONF" > /tmp/nginx.conf && exec nginx -c /tmp/nginx.conf -g "daemon off; master_process off;"',
     ], { encoding: "utf8" }).trim();
 
     await waitContainerListen(container, PROXY_PORT);
@@ -183,10 +194,11 @@ http {
       server.listen(socket(name));
       await once(server, "listening");
     }));
+    writeFileSync(path.join(dir, "vote-classify.js"), classifyJs);
     writeFileSync(path.join(dir, "nginx.conf"), nginxConf);
     container = execFileSync("docker", ["run", "--detach", "--network", "none",
       "--user", `${process.getuid()}:${process.getgid()}`, "--volume", `${dir}:/run/test`,
-      "--entrypoint", "nginx", "nginx:1.21.5-alpine", "-c", "/run/test/nginx.conf",
+      "--entrypoint", "nginx", "nginx:1.30.7-alpine", "-c", "/run/test/nginx.conf",
       "-g", "daemon off; master_process off;"], { encoding: "utf8" }).trim();
     for (let i = 0; ; i++) {
       const probe = net.connect(socket("proxy"));
@@ -203,6 +215,7 @@ http {
     stdio: "inherit",
   });
   assert.equal((await once(child, "exit"))[0], 0);
+  assert.equal(checks, 2);
   assert.deepEqual(calls, [["POST", "/api/v3/votes"]]);
 } finally {
   if (writerBridge) writerBridge.close();

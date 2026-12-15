@@ -132,6 +132,30 @@ pub(crate) async fn configure(app: &mut App) -> Result<Option<tokio::task::JoinH
     Ok(Some(tokio::spawn(refresh.run())))
 }
 
+/// Read-only view of the participant verifiers that carry the revocation
+/// snapshot, without borrowing any writable service handle or database pool.
+pub(crate) struct Checker<'a> {
+    verifiers: [Option<&'a polis_auth::participant::Verifier>; 2],
+}
+
+impl<'a> Checker<'a> {
+    pub(crate) fn for_vote_writer(
+        app: &'a App,
+        writer: &'a polis_auth::participant::Verifier,
+    ) -> Self {
+        Self {
+            verifiers: [app.participant_verifier.as_deref(), Some(writer)],
+        }
+    }
+
+    pub(crate) fn refusal(&self, raw: &str, now: u64) -> Option<polis_auth::Refusal> {
+        self.verifiers
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.check_revocation(raw, now).err())
+    }
+}
+
 /// Revocation check for `req`. The verifier installed by
 /// `POLIS_API_PARTICIPANT_READS=1` (`comment_participant_verifier`) applies
 /// exclusively to `GET`/`HEAD /api/v3/comments` so other routes keep their

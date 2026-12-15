@@ -41,14 +41,18 @@ class Handler(BaseHTTPRequestHandler):
    self.send_response(503); self.end_headers(); return
   self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
  def do_POST(self):
+  import hashlib
   n=int(self.headers.get('Content-Length','0') or '0')
-  if n: self.rfile.read(n)
+  body=self.rfile.read(n) if n else b''
+  if self.path=='/_polis/v1/votes/classify':
+   ans=b'yes-v1 '+hashlib.sha256(body).hexdigest().encode()
+   self.send_response(200); self.send_header('Content-Length',str(len(ans))); self.send_header('X-Polis-Vote-Writer-Gen','0'*64); self.end_headers(); self.wfile.write(ans); return
   self.send_response(200); self.send_header('Content-Length','7'); self.end_headers(); self.wfile.write(b'writers')
  def log_message(self,*args): pass
 ThreadingHTTPServer(('0.0.0.0',5103),Handler).serve_forever()
 """
 config['services']['polis-api']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',rust_code],'environment':{'FAIL_HEALTH':'${FAIL_HEALTH:-0}'}}
-config['services']['polis-api-writers']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',writers_code],'environment':{'FAIL_WRITERS_HEALTH':'${FAIL_WRITERS_HEALTH:-0}'}}
+config['services']['polis-api-writers']={'image':'python:3.12-alpine','entrypoint':['python','-u','-c',writers_code],'environment':{'FAIL_WRITERS_HEALTH':'${FAIL_WRITERS_HEALTH:-0}','POLIS_API_POST_VOTES_CONVERSATIONS':'${TEST_VOTE_CODES:-}'}}
 (work/'compose.json').write_text(json.dumps(config))
 PY
 if ! docker image inspect python:3.12-alpine >/dev/null 2>&1; then
@@ -199,7 +203,8 @@ assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.s
 flip('pca2,postVotes,postComments')
 assert run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
 assert req('/api/v3/math/pca2','GET')==(200,'rust')
-assert req('/api/v3/votes','POST')==(200,'writers')
+# This deployment has no listed conversations.
+assert req('/api/v3/votes','POST')==(200,'node')
 assert req('/api/v3/comments','POST')==(200,'writers')
 flip('pca2')
 assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
@@ -215,6 +220,13 @@ flip('')
 assert not run(dc+['ps','--status','running','-q','polis-api']).stdout.strip()
 assert not run(dc+['ps','--status','running','-q','polis-api-writers']).stdout.strip()
 print('ok 11 writer routes start/check/stop polis-api-writers without recreating nginx',flush=True)
+# Switching postVotes on propagates POLIS_API_POST_VOTES_CONVERSATIONS from polis-api-writers into a retained off-state nginx-proxy.
+r=run(['bash',str(root/'scripts/rust-api-switch.sh'),'pca2,postVotes',*opts],False,env=dict(os.environ,TEST_VOTE_CODES='2demo1'))
+assert r.returncode==0,r.stdout+r.stderr
+assert run(dc+['ps','-q','nginx-proxy']).stdout.strip()==proxy
+assert req('/api/v3/votes','POST')==(200,'writers')
+flip('')
+print('ok 12 live switch to postVotes propagates writer conversation list into retained nginx',flush=True)
 
-print('PASS: 11 reload groups',flush=True)
+print('PASS: 12 reload groups',flush=True)
 PY

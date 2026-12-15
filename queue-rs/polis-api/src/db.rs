@@ -222,6 +222,10 @@ impl Pool {
             .try_acquire_many_owned(self.limits.size as u32)?)
     }
 
+    pub(crate) fn statement_timeout(&self) -> Duration {
+        self.limits.statement_timeout
+    }
+
     pub(crate) fn refresh_timeout(&self) -> Duration {
         self.limits
             .acquire_timeout
@@ -382,7 +386,8 @@ impl Pool {
                     Some((client, born))
                 }
             }
-            Some((client, _, _)) => {
+            Some((mut client, _, _)) => {
+                client.close_now();
                 drop(client);
                 None
             }
@@ -427,13 +432,39 @@ impl Pool {
         T: Send + 'static,
         W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>> + Send + 'static,
     {
+        self.with_writer_transaction_until(alarm, set_local, None, write)
+            .await
+    }
+
+    /// The optional absolute deadline spans acquisition, both setup attempts,
+    /// every statement and the COMMIT or explicit ROLLBACK acknowledgement.
+    pub(crate) async fn with_writer_transaction_until<T, W>(
+        self: &Arc<Self>,
+        alarm: Option<(Duration, Box<dyn FnOnce() + Send>)>,
+        set_local: &'static str,
+        until: Option<Instant>,
+        write: W,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>> + Send + 'static,
+    {
         debug_assert!(self.writable);
-        let permit = self.acquire_writer_permit(alarm).await?;
+        let permit = match until {
+            Some(end) => tokio::time::timeout_at(end.into(), self.acquire_writer_permit(alarm))
+                .await
+                .map_err(|_| unavailable("writer deadline"))??,
+            None => self.acquire_writer_permit(alarm).await?,
+        };
         let pool = self.clone();
         let observation = crate::db_connect::OBSERVATION.try_with(Arc::clone).ok();
         tokio::task::spawn_blocking(move || -> Result<T> {
             let _permit = permit;
-            let setup_deadline = Instant::now() + pool.bounds.setup;
+            let setup = Instant::now() + pool.bounds.setup;
+            let setup_deadline = until.map_or(setup, |end| end.min(setup));
+            if Instant::now() >= setup_deadline {
+                return Err(unavailable("writer deadline"));
+            }
             #[cfg(all(test, feature = "db-tests"))]
             struct Completion<'a>(&'a PoolEvidence, bool);
             #[cfg(all(test, feature = "db-tests"))]
@@ -452,7 +483,14 @@ impl Pool {
             let cached = pool.pop_writer_cached(setup_deadline)?;
             let (client, born, out) = match cached {
                 Some((mut client, born)) => {
-                    match run_writer_tx(&mut client, setup_deadline, set_local, true, &mut write) {
+                    match run_writer_tx(
+                        &mut client,
+                        setup_deadline,
+                        until,
+                        set_local,
+                        true,
+                        &mut write,
+                    ) {
                         WriterAttempt::Done(res) => (client, born, res.map_err(unavailable)),
                         WriterAttempt::RetryCached(first_err) => {
                             // Dead cached idle socket failed at BEGIN / SET LOCAL before
@@ -469,6 +507,7 @@ impl Pool {
                             let res = match run_writer_tx(
                                 &mut fresh,
                                 setup_deadline,
+                                until,
                                 set_local,
                                 false,
                                 &mut write,
@@ -489,6 +528,7 @@ impl Pool {
                     let res = match run_writer_tx(
                         &mut fresh,
                         setup_deadline,
+                        until,
                         set_local,
                         false,
                         &mut write,
@@ -499,6 +539,13 @@ impl Pool {
                     (fresh, fresh_born, res.map_err(unavailable))
                 }
             };
+            let mut client = client;
+            if until.is_some() {
+                client.set_io_timeout(Some(pool.bounds.io));
+                if out.is_err() || born.elapsed() >= pool.limits.max_lifetime {
+                    client.close_now();
+                }
+            }
             if !client.is_closed() && born.elapsed() < pool.limits.max_lifetime {
                 let mut idle = pool.idle.lock().map_err(|_| unavailable("pool lock"))?;
                 if idle.len() < pool.limits.size {
@@ -913,6 +960,7 @@ enum WriterTxFail {
 fn run_writer_tx<T, W>(
     client: &mut Client,
     setup_deadline: Instant,
+    until: Option<Instant>,
     set_local: &str,
     cached: bool,
     write: &mut Option<W>,
@@ -921,6 +969,11 @@ where
     W: FnOnce(&mut postgres::Transaction<'_>) -> Result<WriterTx<T>>,
 {
     client.set_deadline(Some(setup_deadline));
+    // A real row wait may exceed the ordinary five-second I/O limit.
+    // Setup is still capped above. Restore the session limit before reuse.
+    if until.is_some() {
+        client.set_io_timeout(None);
+    }
     let outcome: std::result::Result<Result<T>, WriterTxFail> = match client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
@@ -934,8 +987,7 @@ where
                 Err(WriterTxFail::Phase1(error))
             }
             Ok(()) => {
-                // Phase 1 finished inside setup_deadline; restore normal per-I/O timeout for Phase 2.
-                tx.set_deadline(None);
+                tx.set_deadline(until);
                 match write.take() {
                     None => Ok(Err(anyhow::anyhow!("writer closure already consumed"))),
                     Some(write) => match write(&mut tx) {
@@ -943,6 +995,11 @@ where
                             Ok(()) => Ok(Ok(value)),
                             Err(error) => Err(WriterTxFail::Commit(error)),
                         },
+                        // A caller may act on the abort only after PostgreSQL
+                        // confirms it. A lost reply discards the socket.
+                        Ok(WriterTx::Abort(value)) if until.is_some() => {
+                            Ok(tx.rollback().map(|()| value).map_err(Into::into))
+                        }
                         Ok(WriterTx::Abort(value)) => {
                             drop(tx);
                             Ok(Ok(value))

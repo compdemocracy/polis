@@ -77,7 +77,7 @@ def has_rust_upstream(text, ports=RUST_PORTS):
 
 
 def routing_counts(lines, *, ports=RUST_PORTS):
-    served = fallback = 0
+    served = fallback = direct = 0
     for line in lines:
         fields = line.split()
         if len(fields) < 4:
@@ -85,9 +85,11 @@ def routing_counts(lines, *, ports=RUST_PORTS):
         # A named-location handoff separates upstream groups with a colon;
         # within-group retries use commas. Neither is a Rust success.
         sole_rust = len(fields) == 4 and any(fields[2].endswith(port) for port in ports)
+        direct += len(fields) == 4 and fields[2].endswith(':5000') and fields[3] == '200'
         served += sole_rust and fields[3] == '200'
         fallback += has_rust_upstream(line, ports) and not sole_rust
-    return {'requests': len(lines), 'rust_200': served, 'rust_fallbacks': fallback}
+    return {'requests': len(lines), 'rust_200': served, 'rust_fallbacks': fallback,
+            'direct_node_200': direct}
 
 
 RUST_ONLY = {
@@ -131,6 +133,8 @@ def rust_only_checks(row, node, rust):
 def serving_matches(counts, contract):
     return (counts['rust_200'] >= contract['minimum_rust_successes']
             and counts['rust_fallbacks'] == contract.get('expected_node_handoffs', 0)
+            and ('expected_direct_node_200' not in contract
+                 or counts['direct_node_200'] == contract['expected_direct_node_200'])
             and counts['requests'] == contract['expected_requests'])
 
 

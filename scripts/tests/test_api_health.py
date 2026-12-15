@@ -315,7 +315,9 @@ class DeployHealthCheck(unittest.TestCase):
                 self.check_comments_health('delphiEntitlements', [self.ENTITLEMENTS, extra],
                                            False)
 
-    WRITER_COUNTERS = ('served', 'handedBack', 'durableAcceptedWithDegradedFollowOn', 'unknown',
+    WRITER_COUNTERS = ('served', 'handedBack', 'classifyYes', 'classifyFallback',
+                       'classifyRefused401', 'classifyShed',
+                       'durableAcceptedWithDegradedFollowOn', 'unknown',
                        'writerAcquireAlarmHits', 'inFlight', 'notificationsInFlight',
                        'notificationDropped')
 

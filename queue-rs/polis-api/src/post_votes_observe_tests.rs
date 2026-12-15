@@ -1717,6 +1717,7 @@ mod database_tests {
         assert!(refused.starts_with("err "), "{refused}");
         let db = fixture("observe_never_live");
         let live = || Writer {
+            slots: Arc::default(),
             wait: false,
             pool: db::Pool::writer(connector(&db)(), read_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(&db)(), read_limits())),
@@ -2019,6 +2020,7 @@ mod database_tests {
         let mut app = App::new(&cfg(true), common.clone());
         app.version_reads = true;
         app.post_votes = Some(Writer {
+            slots: Arc::default(),
             wait: false,
             pool: db::Pool::writer(connector(&db)(), read_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(&db)(), read_limits())),

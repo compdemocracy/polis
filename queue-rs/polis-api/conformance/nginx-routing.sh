@@ -1332,14 +1332,10 @@ expect /api/v3/votes node "vote reads handoff"
 expect /api/v3/votes/me node "personal reads handoff"
 echo "ok vote read routes: off/on/deduplicated, methods/body, fallback"
 
-# The vote write has its own default-off selector, postVotes. Only a POST with
-# a small body of known length reaches polis-api; GET and HEAD keep the
-# votesRead selection. Node takes a POST back, with its whole body, only when
-# the vote cannot have been written: polis-api marked its 502 (it does so only
-# before dispatch) or no byte of the request reached polis-api. Any other
-# failure may follow a written vote, so nginx answers it and Node is not
-# called. Here Node answers with the method and the body it received, and the
-# polis-api stand-in picks its reply from the request's X-Stub header.
+# A small POST with a configured list can reach the writer only after
+# classification. A decline keeps the original bytes for Node. A marked
+# pre-dispatch 502 or zero-bytes-sent failure hands back to Node; post-dispatch
+# failures are final and never replayed.
 echo_node() {
   docker rm -f "$p-node" >/dev/null 2>&1 || true
   docker run -d --name "$p-node" --network "$net" --network-alias server --entrypoint sh nginx:1.21.5-alpine -c '
@@ -1351,16 +1347,9 @@ echo_node() {
 vote_rust_service() { # container alias port: reads the whole body, as polis-api does, before it answers
   local container=$1 alias=$2 port=$3
   docker rm -f "$container" >/dev/null 2>&1 || true
-  docker run -d --name "$container" --network "$net" --network-alias "$alias" --entrypoint sh nginx:1.21.5-alpine -c '
-    sed -i "1i load_module /usr/lib/nginx/modules/ngx_http_js_module.so;" /etc/nginx/nginx.conf
-    printf "%s\n" "function reply(r) {" \
-      "  var stub = r.headersIn[\"X-Stub\"] || \"\";" \
-      "  if (stub === \"marked\") r.headersOut[\"X-Polis-Vote-Dispatch\"] = \"not-started\";" \
-      "  if (stub === \"comment-marked\") r.headersOut[\"X-Polis-Comment-Dispatch\"] = \"not-started\";" \
-      "  if (stub === \"comment-refused\") r.headersOut[\"X-Polis-Comment-Dispatch\"] = \"refused\";" \
-      "  var status = {marked: 502, unmarked: 502, \"comment-marked\": 502, \"comment-refused\": 502, \"202\": 202, \"403\": 403, \"500\": 500}[stub] || 200;" \
-      "  r.return(status, stub ? stub : \"writer\");" \
-      "}" "export default {reply};" >/etc/nginx/reply.js
+  docker run -d --name "$container" --network "$net" --network-alias "$alias" \
+    -v "$root/queue-rs/polis-api/conformance/nginx-writer-stub.js:/etc/nginx/reply.js:ro" \
+    --entrypoint sh "$image" -c '
     printf "%s\n" "js_import reply from /etc/nginx/reply.js;" "server { listen '"$port"'; client_body_buffer_size 64k; client_body_in_single_buffer on; location / { add_header X-Upstream '"$alias"' always; if (\$http_x_stub = closed) { return 444; } js_content reply.reply; } }" >/etc/nginx/conf.d/default.conf
     exec nginx -g "daemon off;"' >/dev/null
 }
@@ -1427,6 +1416,11 @@ echo_node
 start ""
 expect_vote "vote write off" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 start postVotes,postVotes
+expect_vote "no list" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
+vote_proxy() {
+  start "$1" -e POLIS_API_POST_VOTES_CONVERSATIONS=2fixture
+}
+vote_proxy postVotes,postVotes
 [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "vote write duplicated"
 [[ $(included | grep -c 'location = /api/v3/votes/me {') == 0 ]] || fail "vote write alone selected the personal vote read"
 expect_vote "vote write on" 200 polis-api-writers writer POST "$vote_json" "$vote_body"
@@ -1447,20 +1441,25 @@ for status in 202 403 500; do
   expect_vote "writer $status passes through" "$status" polis-api-writers '*' POST "$vote_json"$'X-Stub: '"$status"$'\r\n' "$vote_body"
 done
 before=$(node_posts)
-expect_vote "marked hand-back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
-expect_vote "marked hand-back of the largest body" 200 server "POST $largest" POST $'Content-Length: 9999\r\nX-Stub: marked\r\n' "$largest"
+expect_vote "classification decline" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: decline\r\n' "$vote_body"
+expect_vote "classification decline of the largest body" 200 server "POST $largest" POST $'Content-Length: 9999\r\nX-Stub: decline\r\n' "$largest"
 vote_split=1
-expect_vote "marked hand-back of a body that arrives in two parts" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+expect_vote "classification decline of a body that arrives in two parts" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: decline\r\n' "$vote_body"
 vote_split=0
-[[ $(node_posts) == $((before + 3)) ]] || fail "marked hand-back: Node saw $(( $(node_posts) - before )) of 3 POSTs"
+[[ $(node_posts) == $((before + 3)) ]] || fail "classification decline: Node saw $(( $(node_posts) - before )) of 3 POSTs"
+before=$(node_posts)
+expect_vote "revoked session 401" 401 "" '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}' POST "$vote_json"$'X-Stub: revoked\r\n' "$vote_body"
+[[ $(node_posts) == "$before" ]] || fail "a revoked session reached Node"
+expect_vote "marked write 502 hands back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+[[ $(node_posts) == $((before + 1)) ]] || fail "marked pre-dispatch 502 did not hand back to Node"
 before=$(node_posts)
 expect_vote "unmarked 502" 502 "" '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
 expect_vote "closed without a reply" 502 "" '*' POST "$vote_json"$'X-Stub: closed\r\n' "$vote_body"
 [[ $(node_posts) == "$before" ]] || fail "a possibly written vote was replayed to Node"
-echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, marked hand-back replays the whole body, other failures are not replayed"
+echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, revoked 401 terminal, marked pre-dispatch 502 hands back, post-dispatch failures are not replayed"
 
 for routes in votesRead,postVotes postVotes,votesRead; do
-  start "$routes"
+  vote_proxy "$routes"
   [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "$routes: vote path rendered more than once"
   [[ $(included | grep -c 'location = /api/v3/votes/me {') == 1 ]] || fail "$routes: personal vote read not rendered once"
   # The shared location's GET and HEAD branch keeps every vote read directive.
@@ -1478,7 +1477,9 @@ for routes in votesRead,postVotes postVotes,votesRead; do
   expect_upstream server GET /api/v3/votes $'Content-Length: 2\r\n' '{}'
   expect_upstream server GET /api/v3/votes $'X-Stub: unmarked\r\n'
   expect_upstream server GET /api/v3/votes/me $'X-Stub: unmarked\r\n'
-  expect_vote "$routes: marked hand-back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+  before=$(node_posts)
+  expect_vote "$routes: marked write 502 hands back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+  [[ $(node_posts) == $((before + 1)) ]] || fail "$routes: marked pre-dispatch 502 did not hand back to Node"
   before=$(node_posts)
   expect_vote "$routes: unmarked 502" 502 "" '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
   [[ $(node_posts) == "$before" ]] || fail "$routes: a possibly written vote was replayed to Node"
@@ -1486,20 +1487,17 @@ done
 echo "ok vote read and write together: one vote location, reads keep their directives and hand-back, the write keeps its own"
 
 # polis-api-writers received the vote and has not answered by the writer location's 9 s read timeout.
-docker rm -f "$p-writers" >/dev/null
-docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sh nginx:1.21.5-alpine -c \
-  'sleep 3600 | nc -l -p 5103 >/dev/null' >/dev/null
-start postVotes
+vote_proxy postVotes
 before=$(node_posts)
-expect_vote "no reply within the read timeout" 504 "" '*' POST "$vote_json" "$vote_body"
+expect_vote "no write reply within the read timeout" 504 "" '*' POST "$vote_json"$'X-Stub: stall\r\n' "$vote_body"
 [[ $(node_posts) == "$before" ]] || fail "a vote without a reply was replayed to Node"
-# Nothing reached polis-api-writers: refused, then no such host.
+# Classification failed: refused, then no such host.
 docker rm -f "$p-writers" >/dev/null
 docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sleep nginx:1.21.5-alpine 3600 >/dev/null
-start postVotes
+vote_proxy postVotes
 expect_vote "connection refused" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 docker rm -f "$p-writers" >/dev/null
-start postVotes
+vote_proxy postVotes
 expect_vote "polis-api-writers absent" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 echo "ok vote write hand-back: no reply is answered 504 without Node; refused and absent polis-api hand the whole vote to Node"
 
@@ -1571,7 +1569,7 @@ for routes in comments,postComments postComments,comments; do
   expect_upstream server GET /api/v3/comments $'X-Stub: unmarked\r\n'
   expect_vote "$routes: comment hand-back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
 done
-start postComments,postVotes
+vote_proxy postComments,postVotes
 expect_vote "comment write beside the vote write" 200 polis-api-writers writer POST "$comment_json" "$comment_body"
 vote_path=/api/v3/votes expect_vote "vote write beside the comment write" 200 polis-api-writers writer POST "$vote_json" "$vote_body"
 # polis-api-writers received the comment and has not answered by the writer location's 9 s read timeout.
@@ -2088,17 +2086,17 @@ for routes in commentsShadow,commentsReadShadow commentsReadShadow,commentsShado
   comment_post
   expect_upstream server GET /api/v3/comments
 done
-stub "$p-writers" polis-api-writers 5103 200 writers
-start postVotes
+vote_rust_service "$p-writers" polis-api-writers 5103
+vote_proxy postVotes
 vote_writer=$(block '= \/api\/v3\/votes')
 vote_writer_all=$(included)
 for routes in postVotes,votesReadShadow votesReadShadow,postVotes; do
-  start "$routes"
+  vote_proxy "$routes"
   [[ $(included | grep -c '^location = /api/v3/votes {$') == 1 ]] || fail "$routes: vote path not rendered once"
   [[ $(block '= \/api\/v3\/votes') == "$(with_first "$(read_diversion_lines votesReadShadow)" <<<"$vote_writer")" ]] \
     || fail "$routes: the vote writer's location is not its own with the GET diversion first"
-  for name in '@polis_api_vote_write' '@polis_api_vote_handback'; do
-    [[ $(block "$name") == "$(sed -n "/^location $name {\$/,/^}\$/p" <<<"$vote_writer_all")" ]] || fail "$routes: $name changed"
+  for name in '@polis_api_vote_write' '@polis_api_vote_classify' '@polis_api_vote_handback'; do
+    [[ -n $(block "$name") && $(block "$name") == "$(sed -n "/^location $name {\$/,/^}\$/p" <<<"$vote_writer_all")" ]] || fail "$routes: $name changed"
   done
   [[ $(block '= \/_polis_shadow\/votesReadShadow') == "$(alone votesReadShadow mirror)" ]] || fail "$routes: the read copy location changed"
   expect_upstream polis-api-writers POST /api/v3/votes $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'

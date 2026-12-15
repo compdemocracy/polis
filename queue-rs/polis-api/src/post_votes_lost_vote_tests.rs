@@ -293,6 +293,7 @@ impl Fixture {
         };
         let mut app = App::new(&cfg, db::Pool::new(direct(), read_limits()));
         app.post_votes = Some(Writer {
+            slots: Arc::default(),
             wait: true,
             pool: db::Pool::writer(writer_conn("polis-api-post-votes/1"), limits.clone()),
             reads: db::Pool::new(direct(), wait::admission_reads(read_limits())),
