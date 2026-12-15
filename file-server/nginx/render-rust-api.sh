@@ -46,12 +46,18 @@ COMMENTS_SHADOW_RATE=2
 COMMENTS_SHADOW_BURST=4
 READ_SHADOW_RATE=4
 templates=/etc/nginx/rust-api-templates/
-if [ "$1" = --locations ]; then
-  # The release hook only reads locations. Stream them before web replacement
-  # using the templates from the same bundle, without a writable render tree.
+if [ "$1" = --locations ] || [ "$1" = --upstreams ]; then
+  # The release hook only reads locations or upstreams. Stream the requested
+  # file before web replacement using the templates from the same bundle,
+  # without a writable render tree.
   templates="$(dirname "$0")/rust-api/"
-  locations=/dev/stdout
-  upstreams=/dev/null
+  if [ "$1" = --locations ]; then
+    locations=/dev/stdout
+    upstreams=/dev/null
+  else
+    locations=/dev/null
+    upstreams=/dev/stdout
+  fi
   # The deploy host already runs Python. Expand only the named template
   # variables so checking a release has no dependency on host gettext.
   envsubst() {
