@@ -552,7 +552,7 @@ fn startup_conditions_and_roles() {
         "observe reads:true,readback:true"
     );
     assert_eq!(run("shadow", &shadow_env(writer_env("0"))), "off");
-    // Live and observe keep the same startup conditions.
+    // Only live accepts complete decimal spellings other than literal zero.
     for switch in ["1", "observe"] {
         let base = if switch == "1" {
             keyed(writer_env(switch))
@@ -560,15 +560,40 @@ fn startup_conditions_and_roles() {
             shadow_env(writer_env(switch))
         };
         let scenario = if switch == "1" { "main" } else { "shadow" };
-        for topical in [None, Some(""), Some("1"), Some("0.5")] {
+        let refused_ratios: &[Option<&str>] = if switch == "1" {
+            &[
+                None,
+                Some(""),
+                Some("-0.1"),
+                Some("1.5"),
+                Some("NaN"),
+                Some("inf"),
+            ]
+        } else {
+            &[
+                None,
+                Some(""),
+                Some("1"),
+                Some("0.5"),
+                Some("0.0"),
+                Some(" 0"),
+            ]
+        };
+        for topical in refused_ratios {
             let result = run(
                 scenario,
-                &with(base.clone(), "TOPICAL_COMMENT_RATIO", topical),
+                &with(base.clone(), "TOPICAL_COMMENT_RATIO", *topical),
             );
-            assert!(
-                result.contains("ordinary next-statement selection"),
-                "{switch} {topical:?}: {result}"
-            );
+            assert!(result.contains("TOPICAL_COMMENT_RATIO"), "{switch}");
+        }
+        if switch == "1" {
+            for topical in ["0", "0.33", "1"] {
+                let result = run(
+                    scenario,
+                    &with(base.clone(), "TOPICAL_COMMENT_RATIO", Some(topical)),
+                );
+                assert!(result == "live", "{switch} {topical:?}: {result}");
+            }
         }
         for translation in [None, Some(""), Some("true"), Some("0")] {
             let result = run(
@@ -1730,6 +1755,7 @@ mod database_tests {
             first_contact: None,
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
+            hand_back_topic_selections: false,
         };
         let before = digest(&db.config);
         let member = token(&keys, "2fixture");
@@ -1981,6 +2007,7 @@ mod database_tests {
                         &Caller::Member(identity.clone()),
                         false,
                         false,
+                        false,
                         &[],
                         "test",
                         cache,
@@ -2033,6 +2060,7 @@ mod database_tests {
             first_contact: None,
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
+            hand_back_topic_selections: false,
         });
         let app = Arc::new(app);
         runtime().block_on(async {

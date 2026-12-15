@@ -87,6 +87,7 @@ fn stalled_comment_inserts_do_not_delay_votes() {
         first_contact: None,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        hand_back_topic_selections: false,
     });
     // The comment handler, with only its statement bound lifted so that an
     // insert held at the comment-number lock stays held.

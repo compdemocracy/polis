@@ -195,6 +195,11 @@ pub(crate) const PRIORITIES: &[Right] = &[
     Right::ConditionalFunction("pg_catalog.jsonb_object_field(jsonb,text)", "jsonb"),
 ];
 
+/// Checked on both admission pools only when `TOPICAL_COMMENT_RATIO` can be
+/// positive (`hand_back_topic_selections`).
+pub(crate) const TOPIC_AGENDA_SELECTIONS: Right =
+    Right::Columns("topic_agenda_selections", "SELECT", "zid,pid");
+
 /// The identity reads (the identity switch): who an external id's token, a
 /// request with no token or a first contact is, an external id's account
 /// (`xid_account`, which reads whether the user signs in with an account),
@@ -393,15 +398,25 @@ impl Writer {
             Step {
                 pool: "admission reads pool",
                 connections: &self.reads,
-                rights: [READS, PRIORITIES].concat(),
+                rights: {
+                    let mut rights = [READS, PRIORITIES].concat();
+                    if self.hand_back_topic_selections {
+                        rights.push(TOPIC_AGENDA_SELECTIONS);
+                    }
+                    rights
+                },
                 writes: false,
             },
         ];
         if let Some(identity_reads) = &self.identity_reads {
+            let mut rights = [IDENTITY_READS, PRIORITIES].concat();
+            if self.hand_back_topic_selections {
+                rights.push(TOPIC_AGENDA_SELECTIONS);
+            }
             plan.push(Step {
                 pool: "identity reads pool",
                 connections: identity_reads,
-                rights: [IDENTITY_READS, PRIORITIES].concat(),
+                rights,
                 writes: false,
             });
         }
