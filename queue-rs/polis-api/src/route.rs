@@ -293,6 +293,10 @@ pub struct App {
     pub perf_stats_fallback: AtomicU64,
     pub participant_keys: Option<polis_auth::keys::Keys>,
     pub participant_verifier: Option<Arc<polis_auth::participant::Verifier>>,
+    /// Participant verifier enabled by `POLIS_API_PARTICIPANT_READS=1` in the
+    /// main role: scoped exclusively to `GET`/`HEAD /api/v3/comments` and its
+    /// Treevite revocation checks so other routes stay unchanged.
+    pub comment_participant_verifier: Option<Arc<polis_auth::participant::Verifier>>,
     pub participant_served: AtomicU64,
     pub participant_fallback: AtomicU64,
     pub next_comment_served: AtomicU64,
@@ -577,6 +581,7 @@ impl App {
             perf_stats_fallback: AtomicU64::new(0),
             participant_keys: None,
             participant_verifier: None,
+            comment_participant_verifier: None,
             participant_served: AtomicU64::new(0),
             participant_fallback: AtomicU64::new(0),
             next_comment_served: AtomicU64::new(0),
@@ -665,7 +670,7 @@ impl Res {
 
 /// `writeDefaultHead` (domain.ts) followed by `addCorsHeader`'s headers, which
 /// it writes only when `cors` (see [`Cors::applies`]).
-fn default_head(cors: bool) -> Res {
+pub(crate) fn default_head(cors: bool) -> Res {
     let mut res = Res::new(200);
     res.set("Content-Type", "application/json");
     res.set("Cache-Control", "no-cache");
@@ -1283,7 +1288,13 @@ pub fn bad_gateway() -> Outgoing {
 pub(crate) fn revoked_rewrite(app: &App, req: &Request, out: Outgoing) -> Outgoing {
     if out.status == 502
         && let Some(raw) = req.headers.get("authorization")
-        && crate::revocation::refusal(app, raw, (crate::clock::now_ms() / 1000.0) as u64).is_some()
+        && crate::revocation::refusal_for_request(
+            app,
+            req,
+            raw,
+            (crate::clock::now_ms() / 1000.0) as u64,
+        )
+        .is_some()
     {
         return crate::treevite_codes::session_revoked(
             req,
@@ -1923,7 +1934,13 @@ pub(crate) async fn serve(app: &App, req: &Request) -> Outgoing {
     // Terminal before every route's hand-back branches. A Node fallback cannot
     // enforce this snapshot, even for credentials unsupported by a read route.
     if let Some(raw) = req.headers.get("authorization")
-        && crate::revocation::refusal(app, raw, (crate::clock::now_ms() / 1000.0) as u64).is_some()
+        && crate::revocation::refusal_for_request(
+            app,
+            req,
+            raw,
+            (crate::clock::now_ms() / 1000.0) as u64,
+        )
+        .is_some()
     {
         return crate::treevite_codes::session_revoked(
             req,

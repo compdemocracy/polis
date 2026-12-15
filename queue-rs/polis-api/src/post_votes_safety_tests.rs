@@ -94,6 +94,7 @@ fn setup_full(
     };
     let mut app = App::new(&cfg, db::Pool::new(connector(), read_limits()));
     app.post_votes = Some(Writer {
+        slots: Arc::default(),
         wait: waiting,
         pool: db::Pool::writer(connector(), limits.clone()),
         reads: db::Pool::new(
@@ -942,9 +943,13 @@ fn blocked_notification_lane_drops_soft_without_occupying_writer_slots() {
             "same-choice retries share one history row"
         );
         let evidence = writer.pool.evidence.snapshot();
+        let dispatches = originals + replays;
+        let transfers = writer.slots.transfers.load(Ordering::SeqCst);
+        assert!(transfers <= dispatches);
         assert_eq!(
-            evidence[0], 12,
-            "four warmups, then only append uses writer slots"
+            evidence[0],
+            4 + dispatches + transfers,
+            "only warmups, vote dispatches and transfers may acquire writer slots"
         );
         assert_eq!(evidence[0], evidence[3], "all writer slots released");
         assert!(
@@ -1330,7 +1335,9 @@ fn concurrent_same_choice_retries_append_once_and_priority_is_not_a_new_vote() {
             assert_eq!(dispatches, appended + replayed, "every handback created no dispatch");
             wait_for_idle(writer).await;
             let evidence = writer.pool.evidence.snapshot();
-            assert_eq!(evidence[0], 4 + dispatches, "four warmups and one acquisition per dispatch");
+            let transfers = writer.slots.transfers.load(Ordering::SeqCst);
+            assert!(transfers <= dispatches);
+            assert_eq!(evidence[0], 4 + dispatches + transfers, "four warmups, one acquisition per dispatch and one per confirmed lock abort");
             assert_eq!(evidence[0], evidence[3]);
             assert_eq!(evidence[2], 0, "no unaccounted writer acquisition timeout");
             if handed_back == 16 {
@@ -2250,6 +2257,7 @@ fn stored_translation_dispatch_uses_reads_after_commit_and_keeps_receipt_on_time
                 receipt.clone(),
                 tokio::time::Instant::now() + DISPATCH_DEADLINE,
                 ActiveDispatch::new(),
+                VotePlan::new(writer, tokio::time::Instant::now()),
             )
             .await
             .unwrap();

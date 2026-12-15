@@ -544,9 +544,31 @@ fn the_finish_writes_the_result_and_succeeds_in_one_transaction() {
     assert_eq!((r.order_key, r.root_job_id, r.zid), (3, a.root_job_id, 1));
     assert_eq!(r.chain_key, k);
     assert_eq!(r.code_digest, CODE);
+    // The step's facts are stored as it gave them, beside the chain's history
+    // for the comparison with Python, which a chain's first result carries
+    // from its own facts and tick.
+    let mut facts = r.facts.clone();
+    let carried = facts.as_object_mut().unwrap().remove("chain_past");
     assert_eq!(
-        r.facts,
+        facts,
         json!({"source_id": "tick:3;capture:ee", "order_key": 3})
+    );
+    assert_eq!(
+        carried,
+        Some(json!({
+            "updates_since_seed": 0,
+            "root_tick": 3,
+            "recent": [{
+                "root": true,
+                "skipped": 0,
+                "row_order_differs": false,
+                "reseed": null,
+                "in_conv": null
+            }],
+            "comments_at_root": null,
+            "in_conv_at_root": null,
+            "root_started_from_an_older_update": false
+        }))
     );
     // The step was handed the admission manifest, exactly; it stored it as its input.
     assert_eq!(

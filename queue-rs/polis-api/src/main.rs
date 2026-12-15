@@ -740,11 +740,36 @@ async fn dispatch_at_clock(
     owner: Option<Arc<owner::App>>,
     req: Request,
 ) -> Outgoing {
-    match req.path() {
-        owner::PATH => match owner {
-            Some(owner) => owner.handle(req).await,
-            None => owner::error(503, "owner_list_unavailable"),
-        },
+    // Construct the shared route future once. Repeating it in each match
+    // arm consumes the stack in debug builds of nested requests.
+    let request = match req.path() {
+        post_votes::classify::CHECK if app.post_votes.is_some() => {
+            let Some(reader) = post_votes::classify::Reader::new(&app) else {
+                return route::bad_gateway();
+            };
+            return reader.answer(req).await;
+        }
+        votes_read::PATH if post_votes::classify::is_envelope(&req) => {
+            let Some(vote) = post_votes::classify::Reader::new(&app)
+                .filter(|reader| reader.matches_generation(&req))
+                .and_then(|reader| reader.unpack(&req))
+            else {
+                // Nothing was dispatched: mark so nginx can hand the original
+                // request to Node (for example, votes disabled, a different
+                // build or process generation, or a list change between calls).
+                let mut out = route::bad_gateway();
+                post_votes::mark_handback(&mut out);
+                return out;
+            };
+            // Re-run the ordinary route, including revocation and admission.
+            vote
+        }
+        owner::PATH => {
+            return match owner {
+                Some(owner) => owner.handle(req).await,
+                None => owner::error(503, "owner_list_unavailable"),
+            };
+        }
         route::PATH
         | comments::PATH
         | next_comment::PATH
@@ -803,20 +828,21 @@ async fn dispatch_at_clock(
         | delphi_blocs::PATH
         | delphi_entitlements::PATH
         | delphi_narrative_keys::PATH
-        | metadata_answers::PATH => route::handle(app, req).await,
-        path if treevite_write::matches(path) => route::handle(app, req).await,
-        path if conversation_pages::matches(path) => route::handle(app, req).await,
-        path if delphi_result_read::matches(path) => route::handle(app, req).await,
-        path if ops_page::matches(path) => route::handle(app, req).await,
-        path if ops_catchall::matches(path) => route::handle(app, req).await,
-        path if integrate_page::matches(path) => route::handle(app, req).await,
-        path if admin_page::matches(path) => route::handle(app, req).await,
-        path if report_export::matches(path) => route::handle(app, req).await,
-        path if xid_report::matches(path) => route::handle(app, req).await,
-        "/health" if req.method == "GET" => health(&app).await,
+        | metadata_answers::PATH => req,
+        path if treevite_write::matches(path) => req,
+        path if conversation_pages::matches(path) => req,
+        path if delphi_result_read::matches(path) => req,
+        path if ops_page::matches(path) => req,
+        path if ops_catchall::matches(path) => req,
+        path if integrate_page::matches(path) => req,
+        path if admin_page::matches(path) => req,
+        path if report_export::matches(path) => req,
+        path if xid_report::matches(path) => req,
+        "/health" if req.method == "GET" => return health(&app).await,
         // Not a path this process serves: nginx gives the request to Node.
-        _ => route::bad_gateway(),
-    }
+        _ => return route::bad_gateway(),
+    };
+    route::handle(app, request).await
 }
 
 struct Startup {
@@ -1104,7 +1130,10 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     }
     state.topic_selection_writer = topic_selection_writes::Writer::from_env()?;
     if std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1") {
-        state.participant_verifier = Some(Arc::new(
+        // Scope the participant verifier enabled by POLIS_API_PARTICIPANT_READS=1
+        // exclusively to GET/HEAD /api/v3/comments (and its Treevite revocation
+        // checks) so every other route stays byte-for-byte identical to off.
+        state.comment_participant_verifier = Some(Arc::new(
             state
                 .participant_keys
                 .as_ref()
@@ -2527,6 +2556,9 @@ mod startup_wiring_tests;
 
 #[cfg(all(test, feature = "db-tests"))]
 mod older_database_shape_tests;
+
+#[cfg(all(test, feature = "db-tests"))]
+mod comment_list_participant_reads_tests;
 
 #[cfg(test)]
 mod writer_reply_bounds_tests;

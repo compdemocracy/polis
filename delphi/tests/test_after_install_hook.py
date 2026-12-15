@@ -912,6 +912,15 @@ SHADOW_IMAGE_LINES = f"  polis-api-shadow:\n    image: {IMAGES['polis-api']}\n"
 SHADOW_OBSERVE_LINES = "    environment:\n      - POLIS_API_POST_COMMENTS=observe\n"
 
 
+VOTE_PROXY_LINES = (
+    "    environment:\n"
+    "      - POLIS_API_POST_VOTES_CONVERSATIONS=${POLIS_API_POST_VOTES_CONVERSATIONS:-}\n"
+    "      - POLIS_API_POST_VOTES_IDENTITY_NO_WRITE=${POLIS_API_POST_VOTES_IDENTITY_NO_WRITE:-}\n"
+    "      - POLIS_API_POST_VOTES_FIRST_CONTACT=${POLIS_API_POST_VOTES_FIRST_CONTACT:-}\n"
+    "      - POLIS_API_POST_VOTES_WAIT=${POLIS_API_POST_VOTES_WAIT:-}\n"
+)
+
+
 def _override(tmp_path):
     return (tmp_path / "root/opt/polis/polis/docker-compose.images.yml").read_text()
 
@@ -937,9 +946,13 @@ def test_the_shadow_service_starts_with_the_comment_observer_when_selected(tmp_p
     # says nothing else about the service.
     override = _override(tmp_path)
     assert override.endswith(SHADOW_IMAGE_LINES + SHADOW_OBSERVE_LINES)
-    # (With postVotes the main polis-api has the vote writer's environment too.)
+    # Only the proxy and the dedicated writer gain settings with postVotes.
+    proxy = f"  nginx-proxy:\n    image: {IMAGES['nginx-proxy']}\n"
+    assert _service_block(override, "nginx-proxy") == proxy + (VOTE_PROXY_LINES if has_writer else "")
+    if has_writer:
+        assert _service_block(override, "polis-api-writers") == WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES
     assert override.count("POLIS_API_POST_COMMENTS") == 1
-    assert override.count("environment:") == 1 + ("postVotes" in routes.split(","))
+    assert override.count("environment:") == 1 + 2 * has_writer
     # The composed switch is read back before anything is replaced.
     assert SHADOW_COMMENTS_SWITCH in _calls(log, "jq")
     assert log.index(f"jq {SHADOW_COMMENTS_SWITCH}") < log.index(
@@ -1414,8 +1427,12 @@ def test_no_read_shadow_selected_starts_no_read_shadow_and_writes_nothing_of_it(
     assert "polis-api-shadow-reads" not in override and "_READS=" not in override
     words = routes.replace(",", " ").split()
     writer = (WRITERS_IMAGE_LINES + "    environment:\n" + WRITER_LINES) if "postVotes" in words else ""
-    expected = "services:\n" + "".join(f"  {name}:\n    image: {IMAGES[name]}\n" for name in ROLE_IMAGES["server"]) + \
-        writer + SHADOW_IMAGE_LINES + (SHADOW_OBSERVE_LINES if "commentsShadow" in words else "")
+    expected = "services:\n"
+    for name in ROLE_IMAGES["server"]:
+        expected += f"  {name}:\n    image: {IMAGES[name]}\n"
+        if name == "nginx-proxy" and "postVotes" in words:
+            expected += VOTE_PROXY_LINES
+    expected += writer + SHADOW_IMAGE_LINES + (SHADOW_OBSERVE_LINES if "commentsShadow" in words else "")
     assert override == expected
 
 

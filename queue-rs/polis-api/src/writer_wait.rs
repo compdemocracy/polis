@@ -6,47 +6,12 @@
 //! 100 ms or does not finish within 250 ms, and the comment writer also when its
 //! insert cannot get a connection within 100 ms. With its switch on, each of
 //! those waits instead, on the writer's own pools only, for the bounds below.
-//! Past a bound the writer does what it did before (a hand-back before
-//! dispatch; after dispatch the unknown answer), because Node is still there.
-//!
-//! # The bound that ends a participant's wait is nginx's, not the client's
-//!
-//! nginx sends a vote to the writer from `location @polis_api_vote_write`
-//! (`file-server/nginx/rust-api/postVotes.location.conf.template`), whose
-//! `proxy_read_timeout` is 9 s. A reply that has not begun by then is nginx's
-//! own 504: the request reached polis-api, so nginx does not give it to Node
-//! (it could have been stored), and the participant is told the vote failed
-//! while the writer usually goes on to store it. So admission and the reply
-//! together stay under that timeout, with `OUTSIDE_BOUNDS` left for the work
-//! neither bound covers (verifying the token, parsing, scheduling the task,
-//! writing the answer): 1.5 s + 2.5 s + 1 s = 5 s, well inside it. The 9 s is
-//! set by a first vote, whose request waits for a claimed COMMIT
-//! (`writer_reply_bounds_tests` checks every path, with the switch on and
-//! off). The client's own 10 s (`CLIENT_TIMEOUT`) is further out and never
-//! reached. The constants
-//! `NGINX_VOTE_READ_TIMEOUT` and `NGINX_COMMENT_READ_TIMEOUT` copy the
-//! templates' values, and a test here reads each template so the two cannot
-//! drift.
-//!
-//! A location for the comment writer must give the same guarantee: a read
-//! timeout above `ADMISSION + COMMENT_REPLY + OUTSIDE_BOUNDS`, and no replay to
-//! Node of a request polis-api received unless polis-api marked it
-//! not-started (or refused before any commit). A plain `error_page 504 =
-//! @polis_node_api` would store a comment twice: the dispatched insert is never
-//! cancelled by a reply deadline or a disconnect.
-//!
-//! # A stop
-//!
-//! Waiting holds no connection: a request waits for a permit of the writer's own
-//! pool, and no other pool in the process is touched. A process that is stopping
-//! dispatches nothing new (`crate::shutdown`); the drain then waits for
-//! dispatched work, not for replies. The vote switch does not change the vote's
-//! dispatched write (its connection wait is the pool's dispatched bound, 5 s,
-//! with or without the switch). The comment switch does lengthen the comment's
-//! dispatched insert (`COMMENT_INSERT_ACQUIRE`), so the switch is refused at
-//! startup unless the drain covers that insert at its longest
-//! (`dispatched_worst`): its wait for a connection, a new connection's setup and
-//! its protocol bound.
+//! A member vote charges admission, both permit queues, connection setup
+//! and SQL to one clock, from the first HTTP byte at the writer. Only a
+//! confirmed pre-commit lock abort can move it to the single wait slot.
+//! Admission can still hand back. After dispatch a known abort fails and
+//! uncertain I/O gives the existing unknown reply. A stop drains both slots.
+//! The comment and first-contact budgets remain independent.
 use crate::db;
 use anyhow::Result;
 use std::time::Duration;
@@ -64,10 +29,13 @@ pub(crate) const NGINX_COMMENT_READ_TIMEOUT: Duration = Duration::from_secs(9);
 pub(crate) const OUTSIDE_BOUNDS: Duration = Duration::from_secs(1);
 /// How long admission may take, its wait for a read connection included.
 pub(crate) const ADMISSION: Duration = Duration::from_millis(1500);
-/// How long a dispatched vote's reply waits for the vote (the writer's own
-/// wait for a connection is the pool's dispatched bound, five seconds; past
-/// this the answer is the 202 "acceptance unknown").
-pub(crate) const VOTE_REPLY: Duration = Duration::from_millis(2500);
+/// From ingress to the last decision to commit. Of the remaining 300 ms
+/// before nginx, allow 150 for COMMIT or ROLLBACK, 50 to publish the
+/// result, and 100 for serialization and delivery to the proxy.
+pub(crate) const VOTE_BOUND: Duration =
+    NGINX_VOTE_READ_TIMEOUT.saturating_sub(Duration::from_millis(300));
+pub(crate) const VOTE_IO: Duration = VOTE_BOUND.saturating_add(Duration::from_millis(150));
+pub(crate) const VOTE_REPLY: Duration = VOTE_IO.saturating_add(Duration::from_millis(50));
 /// How long the comment insert waits for a writer connection.
 pub(crate) const COMMENT_INSERT_ACQUIRE: Duration = Duration::from_secs(1);
 /// How long a dispatched comment's reply waits: above the insert's wait for a
@@ -80,7 +48,7 @@ const fn ms(d: Duration) -> u128 {
 }
 // The writer answers before nginx gives up on it, with a margin.
 const _: () =
-    assert!(ms(ADMISSION) + ms(VOTE_REPLY) + ms(OUTSIDE_BOUNDS) <= ms(NGINX_VOTE_READ_TIMEOUT));
+    assert!(ms(ADMISSION) < ms(VOTE_BOUND) && ms(VOTE_REPLY) + 100 <= ms(NGINX_VOTE_READ_TIMEOUT));
 const _: () = assert!(
     ms(ADMISSION) + ms(COMMENT_REPLY) + ms(OUTSIDE_BOUNDS) <= ms(NGINX_COMMENT_READ_TIMEOUT)
 );
@@ -168,7 +136,7 @@ mod tests {
         let template = read_timeout("postVotes.location.conf.template", "@polis_api_vote_write")
             .expect("the vote writer's location template exists");
         assert_eq!(template, NGINX_VOTE_READ_TIMEOUT);
-        assert!(ADMISSION + VOTE_REPLY + OUTSIDE_BOUNDS <= template);
+        assert!(VOTE_REPLY + Duration::from_millis(100) <= template);
     }
 
     #[test]

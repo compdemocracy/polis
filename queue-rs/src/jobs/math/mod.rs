@@ -51,16 +51,17 @@ pub mod due;
 pub mod observe;
 pub mod pace;
 pub mod phase;
+pub mod retention;
 pub mod steps;
 pub mod store;
 
 use super::{
-    config::{Config, WorkerClass},
+    config::{Config, KeepResults, WorkerClass},
     lease::Heartbeat,
     readiness::{self, Counters, Transition},
     reaper::Reaper,
     rpc::Rpc,
-    scope, shutdown, task,
+    scope, shutdown,
     transport::Connector,
 };
 use crate::Completion;
@@ -69,7 +70,7 @@ use anyhow::{Result, anyhow, bail};
 use pace::{Pace, Trouble};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -363,6 +364,8 @@ pub struct Worker {
     after_commit: Option<AfterCommit>,
     /// How long an unanswered COMMIT is waited for (`store::SETTLE_WAIT`).
     settle_wait: Duration,
+    /// Conversation of the most recent confirmed math job success in `pass()`.
+    last_succeeded_math: Option<i32>,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -429,6 +432,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         observations: Box::new(readiness::emit),
         after_commit: None,
         settle_wait: store::SETTLE_WAIT,
+        last_succeeded_math: None,
         cfg: cfg.clone(),
     })
 }
@@ -617,12 +621,19 @@ impl Worker {
 
     /// Claim one job and run it.
     pub fn pass(&mut self) -> Result<Pass> {
+        self.last_succeeded_math = None;
         let Some(lease) = self.claim()? else {
             return Ok(Pass::Idle);
         };
         let job_id = lease.job_id;
         let outcome = self.run_claimed(&lease)?;
         Ok(Pass::Ran { job_id, outcome })
+    }
+
+    /// Returns and clears the conversation ID of the most recent confirmed
+    /// math job success (`math_pca`, `math_kmeans`, or `math_repness`).
+    pub fn take_succeeded_math_zid(&mut self) -> Option<i32> {
+        self.last_succeeded_math.take()
     }
 
     fn transition(&self, lease: &Lease, from: &str, to: &str, reason: Option<String>) {
@@ -699,10 +710,14 @@ impl Worker {
             Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
         );
         let max = self.cfg.math_step_max(ctx.kind);
+        // The result this job continued from, as its step bound it: the
+        // history the finish carries on for the comparison.
+        let mut previous = None;
         let ran = match self.steps.get(ctx.kind) {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
-                Ok(read) => {
+                Ok((read, bound)) => {
+                    previous = bound;
                     let _phase = phase::enter(phase::Phase::Step);
                     let started = Instant::now();
                     let ran = run_step(step, &ctx, read, max);
@@ -740,8 +755,18 @@ impl Worker {
             self.transition(lease, "running", "fenced", Some("lease_lost".into()));
             return Ok(Outcome::Fenced);
         }
+        // A mark newly carried by this result's history for the comparison.
+        let became;
         let outcome = match ran {
             Ok(out) => {
+                // The comparison's history, in memory, from the predecessor
+                // the step bound: no statement, and never a failure.
+                let carried = store::carried_facts(&ctx, previous.as_ref(), out.facts);
+                became = carried.new_mark;
+                let out = Output {
+                    facts: carried.facts,
+                    ..out
+                };
                 let finished = store::finish(self.db()?, lease, &ctx, &out);
                 heartbeat.stop();
                 match finished {
@@ -787,6 +812,20 @@ impl Worker {
         };
         drop(write_phase);
         let _phase = phase::enter(phase::Phase::Idle);
+        if outcome == Outcome::Succeeded
+            && let Some(why) = became
+        {
+            // Said once the result is known to be stored, and only where this
+            // finish newly introduced the mark (for example a successful PCA or
+            // k-means continuation whose bound predecessor lacked `chain_past`),
+            // never again for a mark carried on from the predecessor.
+            line(&format!(
+                "job {} {} result stored with its history for the comparison incomplete: {}",
+                lease.job_id,
+                ctx.kind.name(),
+                why.name()
+            ));
+        }
         if outcome == Outcome::Succeeded {
             if due::KINDS.contains(&ctx.kind) {
                 line(&format!(
@@ -801,6 +840,9 @@ impl Worker {
                 self.observe(&ctx);
             }
             self.committed(&ctx);
+            if due::KINDS.contains(&ctx.kind) {
+                self.last_succeeded_math = Some(ctx.zid);
+            }
         }
         Ok(outcome)
     }
@@ -835,11 +877,18 @@ impl Worker {
 
     /// A step's reads on the worker's connection; a connection that cannot
     /// be had, or a read that panics, is a failed attempt to retry.
+    ///
+    /// What the step read, and for a PCA or k-means job that continues its
+    /// chain the facts of the result it continued from, exactly as the step
+    /// read and checked it (`store::keeping_the_bound`): kept only when the
+    /// step bound its inputs, and only when that result is of the job's own
+    /// chain, at an earlier tick, and the one its admission names. Nothing is
+    /// read for it.
     fn read_for(
         &mut self,
         step: &Arc<dyn Step>,
         ctx: &JobContext,
-    ) -> std::result::Result<Read, StepFailure> {
+    ) -> std::result::Result<(Read, Option<Value>), StepFailure> {
         let db = self.db().map_err(|e| {
             line(&format!(
                 "job {} reads: no connection: {}",
@@ -848,8 +897,19 @@ impl Worker {
             ));
             StepFailure::retry("math_reads_failed")
         })?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
-            .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        let wanted = ctx.previous_job_id.filter(|_| store::carries(ctx.kind));
+        let (read, kept) = store::keeping_the_bound(wanted, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
+                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+        });
+        let previous = kept
+            .filter(|k| {
+                Some(k.job_id) == ctx.previous_job_id
+                    && k.root_job_id == ctx.root_job_id
+                    && k.order_key < ctx.order_key
+            })
+            .map(|k| k.facts);
+        Ok((read?, previous))
     }
 
     /// One admission pass (`admission::pass`: the due query, then each due
@@ -865,8 +925,33 @@ impl Worker {
         settings: &due::MathSettings,
         pace: &mut Pace,
     ) -> Result<admission::PassReport> {
+        let mut contention = admission::Contention::default();
+        self.admit_paced_with_contention(settings, pace, &mut contention)
+    }
+
+    /// `admit_paced`, carrying per-conversation lock-skip counts across passes.
+    pub fn admit_paced_with_contention(
+        &mut self,
+        settings: &due::MathSettings,
+        pace: &mut Pace,
+        contention: &mut admission::Contention,
+    ) -> Result<admission::PassReport> {
         self.conversations = Some(settings.conversations.iter().copied().collect());
-        admission::pass_paced(self.db()?, settings, pace)
+        admission::pass_paced_with_contention(self.db()?, settings, pace, contention)
+    }
+
+    /// Runs one bounded, paced retention pass for one conversation on this
+    /// worker's isolated connection.
+    pub fn retain_pass(
+        &mut self,
+        env: &str,
+        label: &str,
+        zid: i32,
+        policy: retention::exec::PassPolicy,
+        state: &mut retention::exec::RetentionState,
+        pace: &mut Pace,
+    ) -> Result<(retention::exec::PassReport, bool)> {
+        retention::exec::run_pass_paced(self.db()?, env, label, zid, policy, state, pace)
     }
 
     fn succeeded(&mut self, lease: &Lease) -> Outcome {
@@ -941,17 +1026,12 @@ impl Worker {
     ) -> Result<Outcome> {
         let _phase = phase::enter(phase::Phase::Write);
         let code = failure.checked_code();
-        let mut args = lease.identity();
-        args.extend([
-            json!(if failure.permanent {
-                "permanent"
-            } else {
-                "retry"
-            }),
-            json!(code),
-            json!(true),
-        ]);
-        let reply = task::terminal(&mut self.rpc, "pq_end_attempt", &args)?;
+        let action = if failure.permanent {
+            "permanent"
+        } else {
+            "retry"
+        };
+        let reply = self.end_attempt_locked(lease, action, &code)?;
         let state = reply["state"]
             .as_str()
             .or(reply["outcome"].as_str())
@@ -980,6 +1060,67 @@ impl Worker {
             ));
         }
         Ok(Outcome::Failed { code, state })
+    }
+
+    /// Ends one attempt under the per-job advisory lock with a single bounded
+    /// retry ceiling (`END_ATTEMPT_TRIES`, matching `task::terminal`) for
+    /// transient connection, timeout, or deadlock errors.
+    fn end_attempt_locked(&mut self, lease: &Lease, action: &str, code: &str) -> Result<Value> {
+        const END_ATTEMPT_TRIES: u32 = 8;
+        let mut uncertain = false;
+        let mut last_err = None;
+        for attempt in 0..END_ATTEMPT_TRIES {
+            let ended = self
+                .db()
+                .and_then(|db| store::prune::end_attempt_once(db, lease, action, code, true));
+            match ended {
+                Ok(reply) => {
+                    if uncertain && reply["outcome"] == "fenced" {
+                        let view = self
+                            .rpc
+                            .committed(
+                                "pd_job_view",
+                                &[json!(lease.env), json!(lease.job_id.to_string())],
+                            )
+                            .unwrap_or(Value::Null);
+                        return Ok(json!({
+                            "outcome": "resolved_after_uncertain_commit",
+                            "state": view["state"],
+                            "last_error_code": view["last_error_code"],
+                            "attempt_count": view["attempt_count"],
+                            "max_attempts": view["max_attempts"],
+                        }));
+                    }
+                    return Ok(reply);
+                }
+                Err(err) => {
+                    let is_pg_db = err
+                        .downcast_ref::<postgres::Error>()
+                        .and_then(postgres::Error::as_db_error);
+                    let transient = match is_pg_db {
+                        None => {
+                            uncertain = true;
+                            true
+                        }
+                        Some(db) => {
+                            let s = db.code().code();
+                            s.starts_with("08")
+                                || s.starts_with("40")
+                                || s.starts_with("53")
+                                || s.starts_with("57P0")
+                                || s == "55P03"
+                                || s == "57014"
+                        }
+                    };
+                    if !transient {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250 << attempt.min(4)));
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("uncertain commit for pq_end_attempt")))
     }
 
     fn fail_routing(
@@ -1054,6 +1195,10 @@ impl Worker {
         // Give the released cancel RPC, which takes run before job, the
         // chance to finish even when its deadlock detector has not fired.
         tx.batch_execute("SET LOCAL lock_timeout='400ms'")?;
+        // Routing jobs share the computed-job tables and worker loop with math
+        // jobs, so failing a routing attempt takes the same per-job advisory
+        // lock first to stay serialized against cooperating pruners.
+        store::prune::lock_job(&mut tx, &lease.env, lease.job_id)?;
         // Retention locks the job, its chain, then the queue run. Take the
         // job before either of the other rows: end_attempt takes the run
         // before it revisits the job. A pruned job still gets a queue fence.
@@ -1243,39 +1388,19 @@ impl Worker {
     /// management version), retrying a version that moved. True when this
     /// call cancelled it.
     fn cancel(&mut self, env: &str, job: Uuid) -> Result<bool> {
-        for _ in 0..4 {
-            let view = self
-                .rpc
-                .committed("pd_job_view", &[json!(env), json!(job.to_string())])?;
-            if scope::TERMINAL.contains(&view["state"].as_str().unwrap_or_default()) {
-                return Ok(false);
-            }
-            let reply = self.rpc.committed(
-                "pq_cancel",
-                &[
-                    json!(env),
-                    json!(job.to_string()),
-                    view["mgmt_version"].clone(),
-                ],
-            )?;
-            match reply["outcome"].as_str() {
-                Some("cancelled") => {
-                    let owner = self.owner.to_string();
-                    scope::after_terminal(
-                        &mut self.rpc,
-                        &self.counters,
-                        &owner,
-                        env,
-                        &job.to_string(),
-                        "cancelled",
-                    );
-                    return Ok(true);
-                }
-                Some("terminal") => return Ok(false),
-                _ => continue,
-            }
+        if !store::prune::cancel_job(self.db()?, env, job)? {
+            return Ok(false);
         }
-        Err(anyhow!("math_cancel_contended {job}"))
+        let owner = self.owner.to_string();
+        scope::after_terminal(
+            &mut self.rpc,
+            &self.counters,
+            &owner,
+            env,
+            &job.to_string(),
+            "cancelled",
+        );
+        Ok(true)
     }
 
     /// One reaper pass over class `math_compute`, then the dead-chain sweep
@@ -1338,6 +1463,19 @@ pub trait Program {
     fn after_commit(&mut self) -> Option<AfterCommit> {
         None
     }
+    /// Bounded post-commit or idle-turn retention work on the worker's own
+    /// connection, using an independent `Pace`. Returns `true` when more
+    /// retention work remains immediately on an idle turn (so the loop paces
+    /// via `retain_pace` rather than sleeping the full poll interval). Never
+    /// alters the outcome of any completed job.
+    fn retain(
+        &mut self,
+        _worker: &mut Worker,
+        _pace: &mut Pace,
+        _just_succeeded: Option<i32>,
+    ) -> bool {
+        false
+    }
 }
 
 /// What an admission pass could not do, by what it was about, so that a
@@ -1361,22 +1499,103 @@ impl Said {
     }
 }
 
+/// Quiet-conversation recheck interval once every listed conversation has
+/// reported clean on idle passes.
+const QUIET_RECHECK_INTERVAL: Duration = Duration::from_secs(600);
+
 /// `polis-jobs`' program: the steps given, admitted by `admission::pass` for
-/// the listed conversations.
+/// the listed conversations, with bounded post-commit and quiet-conversation
+/// retention governed by `POLIS_JOBS_MATH_KEEP_RESULTS`.
 pub struct Built {
     steps: fn() -> Steps,
     settings: Option<due::MathSettings>,
+    keep: KeepResults,
+    contention: admission::Contention,
+    retention: retention::exec::RetentionState,
     said: Said,
 }
 
 impl Built {
     /// The program with its settings given, for a caller that does not read
-    /// them from the environment (`Program::configure`).
+    /// them from the environment (`Program::configure`); retention defaults to
+    /// `KeepResults::All` unless set via [`Self::with_keep`] or `configure`.
     pub fn with(steps: fn() -> Steps, settings: Option<due::MathSettings>) -> Self {
+        Self::with_keep(steps, settings, KeepResults::All)
+    }
+
+    /// Like [`Self::with`], specifying the `KeepResults` retention policy.
+    pub fn with_keep(
+        steps: fn() -> Steps,
+        settings: Option<due::MathSettings>,
+        keep: KeepResults,
+    ) -> Self {
         Self {
             steps,
             settings,
+            keep,
+            contention: admission::Contention::default(),
+            retention: retention::exec::RetentionState::default(),
             said: Said::default(),
+        }
+    }
+
+    /// Current process-local retention scheduler state (for tests).
+    pub fn retention_state(&self) -> &retention::exec::RetentionState {
+        &self.retention
+    }
+
+    /// Runs one bounded retention turn (either post-commit for `Some(zid)` or
+    /// one quiet idle turn for `None`), returning whether the caller should
+    /// bypass the ordinary poll delay on the next turn.
+    pub fn retain_turn(
+        &mut self,
+        worker: &mut Worker,
+        pace: &mut Pace,
+        just_succeeded: Option<i32>,
+    ) -> bool {
+        <Self as Program>::retain(self, worker, pace, just_succeeded)
+    }
+
+    fn run_one_retain(
+        &mut self,
+        worker: &mut Worker,
+        pace: &mut Pace,
+        env: &str,
+        label: &str,
+        zid: i32,
+        policy: retention::exec::PassPolicy,
+    ) -> (Option<retention::exec::PassReport>, bool) {
+        match worker.retain_pass(env, label, zid, policy, &mut self.retention, pace) {
+            Ok((rep, go_on)) => {
+                if let Some((job_id, ref code)) = rep.stopped_on_refusal
+                    && self.retention.said_refused_jobs.insert(job_id)
+                {
+                    line(&format!(
+                        "retention conv={zid} stopped on job {job_id}: {code}"
+                    ));
+                }
+                for digest in &self.retention.refused_digests {
+                    if self.retention.said_refused_digests.insert(digest.clone()) {
+                        line(&format!(
+                            "retention conv={zid} skipped refused input {digest}"
+                        ));
+                    }
+                }
+                if !matches!(
+                    rep.outcome,
+                    retention::exec::PassOutcome::Disabled | retention::exec::PassOutcome::NoChains
+                ) {
+                    line(&rep.summary_line());
+                }
+                (Some(rep), go_on)
+            }
+            Err(e) => {
+                line(&format!(
+                    "retention conv={zid} pass failed (job outcome unaffected): {}",
+                    described(&e)
+                ));
+                (None, true)
+            }
         }
     }
 }
@@ -1386,14 +1605,16 @@ impl Program for Built {
         (self.steps)()
     }
 
-    /// The listed conversations and the served math label: an unset or
-    /// empty list admits nothing.
+    /// The listed conversations, served math label, and retention policy: an
+    /// unset or empty conversation list admits nothing.
     fn configure(&mut self, cfg: &Config) -> Result<()> {
         let settings = due::MathSettings::from_env(&cfg.env, |k| std::env::var(k).ok())?;
+        self.keep = cfg.math_keep_results;
         line(&format!(
-            "admitting {} listed conversation(s) under label {:?}",
+            "admitting {} listed conversation(s) under label {:?} (keep_results={})",
             settings.conversations.len(),
-            settings.math_env
+            settings.math_env,
+            self.keep
         ));
         self.settings = Some(settings);
         Ok(())
@@ -1404,7 +1625,7 @@ impl Program for Built {
             .settings
             .as_ref()
             .ok_or_else(|| anyhow!("math_settings_missing"))?;
-        let report = worker.admit_paced(settings, pace);
+        let report = worker.admit_paced_with_contention(settings, pace, &mut self.contention);
         // What failed, also when the pass itself did.
         for (about, e) in self.said.new_ones(pace.failing()) {
             line(&format!("admission of {about} failed this pass: {e}"));
@@ -1444,6 +1665,99 @@ impl Program for Built {
         }
         Ok(())
     }
+
+    fn retain(
+        &mut self,
+        worker: &mut Worker,
+        pace: &mut Pace,
+        just_succeeded: Option<i32>,
+    ) -> bool {
+        if self.keep == KeepResults::All {
+            return false;
+        }
+        let Some(settings) = self.settings.clone() else {
+            return false;
+        };
+        if settings.conversations.is_empty() {
+            return false;
+        }
+        let listed: BTreeSet<i32> = settings.conversations.iter().copied().collect();
+        let policy = retention::exec::PassPolicy::new(self.keep);
+
+        if let Some(zid) = just_succeeded {
+            if listed.contains(&zid) {
+                self.retention.quiet_clean.remove(&zid);
+                self.retention.quiet_checked_at = None;
+                self.retention.busy_skipped.remove(&zid);
+                let (_, go_on) = self.run_one_retain(
+                    worker,
+                    pace,
+                    &settings.env,
+                    &settings.math_env,
+                    zid,
+                    policy,
+                );
+                if !go_on {
+                    self.retention.arm_recheck_if_all_clean(&listed);
+                    return false;
+                }
+            }
+            if let Some(owed_zid) = self.retention.pop_owed(&listed, Some(zid)) {
+                let _ = self.run_one_retain(
+                    worker,
+                    pace,
+                    &settings.env,
+                    &settings.math_env,
+                    owed_zid,
+                    policy,
+                );
+            }
+            // Arm quiet recheck timer when success passes leave all listed
+            // conversations clean so future rechecks are never disabled.
+            self.retention.arm_recheck_if_all_clean(&listed);
+            return false;
+        }
+
+        // Idle turn: give quiet listed conversations bounded recovery passes
+        // without requiring another math job success, rotating past any busy
+        // conversation before backing off to the ordinary poll interval.
+        let Some(zid) = self.retention.next_quiet(&listed, QUIET_RECHECK_INTERVAL) else {
+            self.retention.arm_recheck_if_all_clean(&listed);
+            return false;
+        };
+        let (rep, go_on) =
+            self.run_one_retain(worker, pace, &settings.env, &settings.math_env, zid, policy);
+        if !go_on {
+            return false;
+        }
+        if rep
+            .as_ref()
+            .is_none_or(|r| matches!(r.outcome, retention::exec::PassOutcome::NoPlan(_)))
+        {
+            return false;
+        }
+        if self.retention.arm_recheck_if_all_clean(&listed) {
+            return false;
+        }
+        if rep
+            .as_ref()
+            .is_some_and(|r| matches!(r.outcome, retention::exec::PassOutcome::LockHeld { .. }))
+        {
+            if self.retention.has_non_busy_quiet_work(&listed) {
+                return true;
+            }
+            self.retention.busy_skipped.clear();
+            return false;
+        }
+        if rep.as_ref().is_some_and(|r| r.more_work()) {
+            return true;
+        }
+        if self.retention.has_non_busy_quiet_work(&listed) {
+            return true;
+        }
+        self.retention.busy_skipped.clear();
+        false
+    }
 }
 
 /// Runs the math mode of `polis-jobs` until SIGTERM or SIGINT; returns the
@@ -1474,7 +1788,7 @@ fn sleep_unless(stop: &Stop, wait: Duration) -> bool {
 pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
     shutdown::install();
     line(&format!(
-        "starting env={} class={} kinds={} transport={} dsn={}",
+        "starting env={} class={} kinds={} keep_results={} transport={} dsn={}",
         cfg.env,
         cfg.worker_class.name(),
         cfg.math_kinds
@@ -1482,6 +1796,7 @@ pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
             .map(|k| k.name())
             .collect::<Vec<_>>()
             .join(","),
+        cfg.math_keep_results,
         cfg.transport.name(),
         cfg.redacted_dsn()
     ));
@@ -1543,6 +1858,12 @@ pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop:
         cfg.math_pace,
         Box::new(move |wait| sleep_unless(&sleeper, wait)),
     );
+    let retain_sleeper = stop.clone();
+    let mut retain_pace = Pace::new(
+        cfg.math_pace,
+        Box::new(move |wait| sleep_unless(&retain_sleeper, wait)),
+    )
+    .with_bounds(retention::exec::RETAIN_PASS_LIMIT, pace::FIRST_ASIDE);
     let mut trouble = Trouble::new(cfg.poll);
     let mut next_reap = Instant::now();
     while !stop() {
@@ -1577,18 +1898,34 @@ pub fn drive(cfg: &Config, worker: &mut Worker, program: &mut dyn Program, stop:
             .elapsed()
             .saturating_sub(worker.computing() - computed);
         let mut wait = pace.wait_for(spent);
+        let just_succeeded = worker.take_succeeded_math_zid();
+        let mut idle_needs_retain = false;
         match passed {
             Ok(Pass::Ran { .. }) => {}
             Ok(Pass::Idle) if worker.more_to_park => {}
-            Ok(Pass::Idle) => wait = wait.max(cfg.poll),
+            Ok(Pass::Idle) => idle_needs_retain = errors.is_empty(),
             Err(e) => errors.push(format!("pass failed: {}", described(&e))),
+        }
+        let mut more_retain = false;
+        if idle_needs_retain && !stop() {
+            more_retain = program.retain(worker, &mut retain_pace, None);
+        }
+        if idle_needs_retain && !more_retain {
+            wait = wait.max(cfg.poll);
         }
         if !errors.is_empty() {
             wait = wait.max(longer(&mut trouble, errors));
         } else if !failed && let Some(text) = trouble.over() {
             line(&text);
         }
-        pace.wait(wait);
+        if !pace.wait(wait) {
+            break;
+        }
+        if let Some(zid) = just_succeeded
+            && !stop()
+        {
+            program.retain(worker, &mut retain_pace, Some(zid));
+        }
     }
     line("stopped");
     0

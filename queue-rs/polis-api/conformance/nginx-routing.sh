@@ -34,8 +34,21 @@ if [[ -z ${X54_NGINX_IMAGE:-} ]]; then
 fi
 docker network create "$net" >/dev/null
 stub() { # container alias port status body
+  local rule=""
+  if [[ $2 == polis-api && $4 == 200 && $5 == rust ]]; then
+    rule='if (-f /tmp/handoff) { return 502 "handoff\\n"; }'
+  fi
   docker run -d --name "$1" --network "$net" --network-alias "$2" --entrypoint sh nginx:1.21.5-alpine -c \
-    "printf 'server { listen $3; location / { add_header X-Upstream $2 always; return $4 \"$5\\\\n\"; } }' > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'" >/dev/null
+    "printf 'server { listen $3; location / { add_header X-Upstream $2 always; $rule return $4 \"$5\\\\n\"; } }' > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'" >/dev/null
+}
+# Change only the reply for route-specific fallback tests. Keep the service
+# and its address live, and prove a real 502 before checking the proxy.
+# Absence, disappearance and DNS expiry are still tested separately.
+handoff() {
+  docker exec "$p-rust" sh -ec '
+    touch /tmp/handoff
+    wget -S -O /dev/null http://127.0.0.1:5100/ 2>&1 | grep -q "HTTP/1[.]1 502 "
+  ' || fail "the API stub did not switch to HTTP 502"
 }
 stub "$p-node" server 5000 200 node
 stub "$p-alpha" client-participation-alpha 4321 200 alpha
@@ -251,9 +264,7 @@ expect_upstream polis-api HEAD /api/v3/nextComment
 expect_upstream server OPTIONS /api/v3/nextComment
 expect_upstream server POST /api/v3/nextComment $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/nextComment $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/nextComment node "next comment handoff"
 echo "ok 13 next comment off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -272,9 +283,7 @@ expect_upstream polis-api HEAD /api/v3/version
 expect_upstream server OPTIONS /api/v3/version
 expect_upstream server POST /api/v3/version $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/version $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/version node "version handoff"
 echo "ok version version off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -293,9 +302,7 @@ expect_upstream polis-api HEAD /api/v3/testConnection
 expect_upstream server OPTIONS /api/v3/testConnection
 expect_upstream server POST /api/v3/testConnection $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/testConnection $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/testConnection node "connection probe handoff"
 echo "ok 14 connection probe off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -314,9 +321,7 @@ expect_upstream polis-api HEAD /robots.txt
 expect_upstream server OPTIONS /robots.txt
 expect_upstream server POST /robots.txt $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /robots.txt $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /robots.txt node "robots handoff"
 echo "ok 15 robots off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -336,9 +341,7 @@ expect_upstream polis-api HEAD /api/v3/testDatabase
 expect_upstream server OPTIONS /api/v3/testDatabase
 expect_upstream server POST /api/v3/testDatabase $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/testDatabase $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/testDatabase node "database probe handoff"
 echo "ok 17 database probe off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -356,9 +359,7 @@ expect_upstream polis-api HEAD /api/v3/contexts
 expect_upstream server OPTIONS /api/v3/contexts
 expect_upstream server POST /api/v3/contexts $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/contexts $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/contexts node "contexts handoff"
 echo "ok 18 contexts off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -376,9 +377,7 @@ expect_upstream polis-api HEAD /api/v3/domainWhitelist
 expect_upstream server OPTIONS /api/v3/domainWhitelist
 expect_upstream server POST /api/v3/domainWhitelist $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/domainWhitelist $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/domainWhitelist node "domainWhitelist handoff"
 echo "ok 19 domainWhitelist off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -396,9 +395,7 @@ expect_upstream polis-api HEAD /api/v3/metadata/questions
 expect_upstream server OPTIONS /api/v3/metadata/questions
 expect_upstream server POST /api/v3/metadata/questions $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/metadata/questions $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/metadata/questions node "metadataQuestions handoff"
 echo "ok 20 metadataQuestions off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -416,9 +413,7 @@ expect_upstream polis-api HEAD /api/v3/metadata/answers
 expect_upstream server OPTIONS /api/v3/metadata/answers
 expect_upstream server POST /api/v3/metadata/answers $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/metadata/answers $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/metadata/answers node "metadataAnswers handoff"
 echo "ok 21 metadataAnswers off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -436,9 +431,7 @@ expect_upstream polis-api HEAD /api/v3/metadata
 expect_upstream server OPTIONS /api/v3/metadata
 expect_upstream server POST /api/v3/metadata $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/metadata $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/metadata node "metadataRead handoff"
 echo "ok 22 metadataRead off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -457,9 +450,7 @@ expect_upstream polis-api HEAD /api/v3/metadata/choices
 expect_upstream server OPTIONS /api/v3/metadata/choices
 expect_upstream server POST /api/v3/metadata/choices $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/metadata/choices $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/metadata/choices node "metadataChoices handoff"
 echo "ok 23 metadataChoices off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -478,9 +469,7 @@ expect_upstream polis-api HEAD /api/v3/conversations/recently_started
 expect_upstream server OPTIONS /api/v3/conversations/recently_started
 expect_upstream server POST /api/v3/conversations/recently_started $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/conversations/recently_started $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/conversations/recently_started node "recentStarted handoff"
 echo "ok 24 recentStarted off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -499,9 +488,7 @@ expect_upstream polis-api HEAD /api/v3/conversations/recent_activity
 expect_upstream server OPTIONS /api/v3/conversations/recent_activity
 expect_upstream server POST /api/v3/conversations/recent_activity $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/conversations/recent_activity $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/conversations/recent_activity node "recentActivity handoff"
 echo "ok 25 recentActivity off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -520,9 +507,7 @@ expect_upstream polis-api HEAD /api/v3/treevite/waves
 expect_upstream server OPTIONS /api/v3/treevite/waves
 expect_upstream server POST /api/v3/treevite/waves $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/treevite/waves $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/treevite/waves node "treeviteWaves handoff"
 echo "ok 27 treeviteWaves off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -541,9 +526,7 @@ expect_upstream polis-api HEAD /api/v3/treevite/invites
 expect_upstream server OPTIONS /api/v3/treevite/invites
 expect_upstream server POST /api/v3/treevite/invites $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/treevite/invites $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/treevite/invites node "treeviteInvites handoff"
 echo "ok 28 treeviteInvites off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -562,9 +545,7 @@ expect_upstream polis-api HEAD /api/v3/treevite/invites/csv
 expect_upstream server OPTIONS /api/v3/treevite/invites/csv
 expect_upstream server POST /api/v3/treevite/invites/csv $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/treevite/invites/csv $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/treevite/invites/csv node "treeviteCsv handoff"
 echo "ok 29 treeviteCsv off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -584,9 +565,7 @@ expect_upstream polis-api HEAD /api/v3/conversations/preload
 expect_upstream server OPTIONS /api/v3/conversations/preload
 expect_upstream server POST /api/v3/conversations/preload $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/conversations/preload $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/conversations/preload node "conversationPreload handoff"
 echo "ok 30 conversationPreload off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -606,9 +585,7 @@ expect_upstream polis-api HEAD /api/v3/participation
 expect_upstream server OPTIONS /api/v3/participation
 expect_upstream server POST /api/v3/participation $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/participation $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/participation node "participationRead handoff"
 echo "ok 31 participationRead off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -628,9 +605,7 @@ expect_upstream polis-api HEAD /api/v3/all_conversations
 expect_upstream server OPTIONS /api/v3/all_conversations
 expect_upstream server POST /api/v3/all_conversations $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/all_conversations $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/all_conversations node "allConversations handoff"
 echo "ok 32 allConversations off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -650,9 +625,7 @@ expect_upstream polis-api HEAD /api/v3/reports
 expect_upstream server OPTIONS /api/v3/reports
 expect_upstream server POST /api/v3/reports $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/reports $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/reports node "reportsRead handoff"
 echo "ok 33 reportsRead off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -672,9 +645,7 @@ expect_upstream polis-api HEAD /api/v3/bidToPid
 expect_upstream server OPTIONS /api/v3/bidToPid
 expect_upstream server POST /api/v3/bidToPid $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/bidToPid $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/bidToPid node "bidToPid handoff"
 echo "ok 34 bidToPid off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -694,9 +665,7 @@ expect_upstream polis-api HEAD /api/v3/conversationStats
 expect_upstream server OPTIONS /api/v3/conversationStats
 expect_upstream server POST /api/v3/conversationStats $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/conversationStats $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/conversationStats node "conversationStats handoff"
 echo "ok 35 conversationStats off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -716,9 +685,7 @@ expect_upstream polis-api HEAD /api/v3/topicAgenda/selections
 expect_upstream server OPTIONS /api/v3/topicAgenda/selections
 expect_upstream server POST /api/v3/topicAgenda/selections $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/topicAgenda/selections $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/topicAgenda/selections node "topicSelections handoff"
 echo "ok 36 topicSelections off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -738,9 +705,7 @@ expect_upstream polis-api HEAD /api/v3/treevite/myInvites
 expect_upstream server OPTIONS /api/v3/treevite/myInvites
 expect_upstream server POST /api/v3/treevite/myInvites $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/treevite/myInvites $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/treevite/myInvites node "treeviteMyInvites handoff"
 echo "ok 37 treeviteMyInvites off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -760,9 +725,7 @@ expect_upstream polis-api HEAD /api/v3/participation/topicPrioritize
 expect_upstream server OPTIONS /api/v3/participation/topicPrioritize
 expect_upstream server POST /api/v3/participation/topicPrioritize $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/participation/topicPrioritize $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/participation/topicPrioritize node "topicPrioritize handoff"
 echo "ok 38 topicPrioritize off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -782,9 +745,7 @@ expect_upstream polis-api HEAD /api/v3/conversations
 expect_upstream server OPTIONS /api/v3/conversations
 expect_upstream server POST /api/v3/conversations $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/conversations $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/conversations node "legacyConversations handoff"
 echo "ok 39 legacyConversations off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -804,9 +765,7 @@ expect_upstream polis-api HEAD /api/v3/treevite/me
 expect_upstream server OPTIONS /api/v3/treevite/me
 expect_upstream server POST /api/v3/treevite/me $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/treevite/me $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/treevite/me node "treeviteMe handoff"
 echo "ok 40 treeviteMe off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -828,9 +787,7 @@ expect_upstream polis-api HEAD /api/v3/xid/12345678-1234-1234-1234-123456789abc-
 expect_upstream server OPTIONS /api/v3/xid/12345678-1234-1234-1234-123456789abc-xid.csv
 expect_upstream server POST /api/v3/xid/12345678-1234-1234-1234-123456789abc-xid.csv $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/xid/12345678-1234-1234-1234-123456789abc-xid.csv $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/xid/12345678-1234-1234-1234-123456789abc-xid.csv node "xidReport handoff"
 echo "ok 41 xidReport off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -850,9 +807,7 @@ expect_upstream polis-api HEAD /api/v3/einvites
 expect_upstream server OPTIONS /api/v3/einvites
 expect_upstream server POST /api/v3/einvites $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/einvites $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/einvites node "einvitesRead handoff"
 echo "ok 42 einvitesRead off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -896,9 +851,7 @@ expect_upstream polis-api HEAD /m/2fixture
 expect_upstream server OPTIONS /m/2fixture
 expect_upstream server POST /m/2fixture $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /m/2fixture $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /m/2fixture node "adminPage handoff"
 echo "ok 48 adminPage off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -921,9 +874,7 @@ expect_upstream polis-api HEAD /integrate
 expect_upstream server OPTIONS /integrate
 expect_upstream server POST /integrate $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /integrate $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /integrate node "integratePage handoff"
 echo "ok 49 integratePage off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -948,9 +899,7 @@ expect_upstream polis-api HEAD /api/v3/delphi
 expect_upstream server OPTIONS /api/v3/delphi
 expect_upstream server POST /api/v3/delphi $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/delphi $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/delphi node "Delphi report validation handoff"
 echo "ok 51 Delphi report validation off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -969,9 +918,7 @@ expect_upstream polis-api HEAD /api/v3/delphi/reports
 expect_upstream server OPTIONS /api/v3/delphi/reports
 expect_upstream server POST /api/v3/delphi/reports $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/delphi/reports $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/delphi/reports node "Delphi narrative report validation handoff"
 echo "ok 52 Delphi narrative report validation off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -989,9 +936,7 @@ expect_upstream polis-api HEAD /api/v3/delphi/visualizations
 expect_upstream server OPTIONS /api/v3/delphi/visualizations
 expect_upstream server POST /api/v3/delphi/visualizations $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/delphi/visualizations $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/delphi/visualizations node "Delphi visualization validation handoff"
 # Query filters and arbitrary Authorization stay intact on this public route.
 docker rm -f "$p-rust" >/dev/null
@@ -1014,9 +959,7 @@ expect_upstream polis-api HEAD /api/v3/topicStats
 expect_upstream server OPTIONS /api/v3/topicStats
 expect_upstream server POST /api/v3/topicStats $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/topicStats $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/topicStats node "Topic statistics validation handoff"
 echo "ok 54 Topic statistics validation off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -1034,9 +977,7 @@ expect_upstream polis-api HEAD /api/v3/collectiveStatement
 expect_upstream server OPTIONS /api/v3/collectiveStatement
 expect_upstream server POST /api/v3/collectiveStatement $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/collectiveStatement $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/collectiveStatement node "Collective statement validation handoff"
 echo "ok 55 Collective statement validation off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -1054,9 +995,7 @@ expect_upstream polis-api HEAD /api/v3/ops/whoami
 expect_upstream server OPTIONS /api/v3/ops/whoami
 expect_upstream server POST /api/v3/ops/whoami $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/ops/whoami $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/ops/whoami node "Disabled operations identity handoff"
 echo "ok 56 Disabled operations identity off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -1075,9 +1014,7 @@ expect_upstream polis-api HEAD /api/v3/ops/page/fixture
 expect_upstream server OPTIONS /api/v3/ops/page/fixture
 expect_upstream server POST /api/v3/ops/page/fixture $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/ops/page/fixture $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/ops/page/fixture node "Disabled operations page handoff"
 echo "ok 57 Disabled operations page off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -1101,9 +1038,7 @@ expect_upstream polis-api HEAD /api/v3/ops/unknown
 expect_upstream server OPTIONS /api/v3/ops/unknown
 expect_upstream server POST /api/v3/ops/unknown $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/ops/unknown $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/ops/unknown node "Operations catch-all handoff"
 echo "ok 58 Operations catch-all off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -1307,9 +1242,7 @@ expect_upstream polis-api HEAD /api/v3/delphi/logs
 expect_upstream server OPTIONS /api/v3/delphi/logs
 expect_upstream server POST /api/v3/delphi/logs $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/delphi/logs $'Content-Length: 2\r\n' '{}'
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/delphi/logs node "Logs handoff"
 echo "ok 62 Logs off/on/deduplicated; method/body guards; 502 hands back to Node"
 
@@ -1394,21 +1327,15 @@ done
 [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "vote reads duplicated"
 [[ $(included | grep -c 'location = /api/v3/votes/me {') == 1 ]] || fail "personal reads duplicated"
 expect /api/v3/nextComment node "vote reads leave participation alone"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/votes node "vote reads handoff"
 expect /api/v3/votes/me node "personal reads handoff"
 echo "ok vote read routes: off/on/deduplicated, methods/body, fallback"
 
-# The vote write has its own default-off selector, postVotes. Only a POST with
-# a small body of known length reaches polis-api; GET and HEAD keep the
-# votesRead selection. Node takes a POST back, with its whole body, only when
-# the vote cannot have been written: polis-api marked its 502 (it does so only
-# before dispatch) or no byte of the request reached polis-api. Any other
-# failure may follow a written vote, so nginx answers it and Node is not
-# called. Here Node answers with the method and the body it received, and the
-# polis-api stand-in picks its reply from the request's X-Stub header.
+# A small POST with a configured list can reach the writer only after
+# classification. A decline keeps the original bytes for Node. A marked
+# pre-dispatch 502 or zero-bytes-sent failure hands back to Node; post-dispatch
+# failures are final and never replayed.
 echo_node() {
   docker rm -f "$p-node" >/dev/null 2>&1 || true
   docker run -d --name "$p-node" --network "$net" --network-alias server --entrypoint sh nginx:1.21.5-alpine -c '
@@ -1420,16 +1347,9 @@ echo_node() {
 vote_rust_service() { # container alias port: reads the whole body, as polis-api does, before it answers
   local container=$1 alias=$2 port=$3
   docker rm -f "$container" >/dev/null 2>&1 || true
-  docker run -d --name "$container" --network "$net" --network-alias "$alias" --entrypoint sh nginx:1.21.5-alpine -c '
-    sed -i "1i load_module /usr/lib/nginx/modules/ngx_http_js_module.so;" /etc/nginx/nginx.conf
-    printf "%s\n" "function reply(r) {" \
-      "  var stub = r.headersIn[\"X-Stub\"] || \"\";" \
-      "  if (stub === \"marked\") r.headersOut[\"X-Polis-Vote-Dispatch\"] = \"not-started\";" \
-      "  if (stub === \"comment-marked\") r.headersOut[\"X-Polis-Comment-Dispatch\"] = \"not-started\";" \
-      "  if (stub === \"comment-refused\") r.headersOut[\"X-Polis-Comment-Dispatch\"] = \"refused\";" \
-      "  var status = {marked: 502, unmarked: 502, \"comment-marked\": 502, \"comment-refused\": 502, \"202\": 202, \"403\": 403, \"500\": 500}[stub] || 200;" \
-      "  r.return(status, stub ? stub : \"writer\");" \
-      "}" "export default {reply};" >/etc/nginx/reply.js
+  docker run -d --name "$container" --network "$net" --network-alias "$alias" \
+    -v "$root/queue-rs/polis-api/conformance/nginx-writer-stub.js:/etc/nginx/reply.js:ro" \
+    --entrypoint sh "$image" -c '
     printf "%s\n" "js_import reply from /etc/nginx/reply.js;" "server { listen '"$port"'; client_body_buffer_size 64k; client_body_in_single_buffer on; location / { add_header X-Upstream '"$alias"' always; if (\$http_x_stub = closed) { return 444; } js_content reply.reply; } }" >/etc/nginx/conf.d/default.conf
     exec nginx -g "daemon off;"' >/dev/null
 }
@@ -1496,6 +1416,11 @@ echo_node
 start ""
 expect_vote "vote write off" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 start postVotes,postVotes
+expect_vote "no list" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
+vote_proxy() {
+  start "$1" -e POLIS_API_POST_VOTES_CONVERSATIONS=2fixture
+}
+vote_proxy postVotes,postVotes
 [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "vote write duplicated"
 [[ $(included | grep -c 'location = /api/v3/votes/me {') == 0 ]] || fail "vote write alone selected the personal vote read"
 expect_vote "vote write on" 200 polis-api-writers writer POST "$vote_json" "$vote_body"
@@ -1516,20 +1441,25 @@ for status in 202 403 500; do
   expect_vote "writer $status passes through" "$status" polis-api-writers '*' POST "$vote_json"$'X-Stub: '"$status"$'\r\n' "$vote_body"
 done
 before=$(node_posts)
-expect_vote "marked hand-back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
-expect_vote "marked hand-back of the largest body" 200 server "POST $largest" POST $'Content-Length: 9999\r\nX-Stub: marked\r\n' "$largest"
+expect_vote "classification decline" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: decline\r\n' "$vote_body"
+expect_vote "classification decline of the largest body" 200 server "POST $largest" POST $'Content-Length: 9999\r\nX-Stub: decline\r\n' "$largest"
 vote_split=1
-expect_vote "marked hand-back of a body that arrives in two parts" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+expect_vote "classification decline of a body that arrives in two parts" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: decline\r\n' "$vote_body"
 vote_split=0
-[[ $(node_posts) == $((before + 3)) ]] || fail "marked hand-back: Node saw $(( $(node_posts) - before )) of 3 POSTs"
+[[ $(node_posts) == $((before + 3)) ]] || fail "classification decline: Node saw $(( $(node_posts) - before )) of 3 POSTs"
+before=$(node_posts)
+expect_vote "revoked session 401" 401 "" '{"error":"polis_err_treevite_session_revoked","message":"polis_err_treevite_session_revoked","status":401}' POST "$vote_json"$'X-Stub: revoked\r\n' "$vote_body"
+[[ $(node_posts) == "$before" ]] || fail "a revoked session reached Node"
+expect_vote "marked write 502 hands back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+[[ $(node_posts) == $((before + 1)) ]] || fail "marked pre-dispatch 502 did not hand back to Node"
 before=$(node_posts)
 expect_vote "unmarked 502" 502 "" '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
 expect_vote "closed without a reply" 502 "" '*' POST "$vote_json"$'X-Stub: closed\r\n' "$vote_body"
 [[ $(node_posts) == "$before" ]] || fail "a possibly written vote was replayed to Node"
-echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, marked hand-back replays the whole body, other failures are not replayed"
+echo "ok vote write alone: off/on/deduplicated, body and method checks, writer replies pass through, revoked 401 terminal, marked pre-dispatch 502 hands back, post-dispatch failures are not replayed"
 
 for routes in votesRead,postVotes postVotes,votesRead; do
-  start "$routes"
+  vote_proxy "$routes"
   [[ $(included | grep -c 'location = /api/v3/votes {') == 1 ]] || fail "$routes: vote path rendered more than once"
   [[ $(included | grep -c 'location = /api/v3/votes/me {') == 1 ]] || fail "$routes: personal vote read not rendered once"
   # The shared location's GET and HEAD branch keeps every vote read directive.
@@ -1547,7 +1477,9 @@ for routes in votesRead,postVotes postVotes,votesRead; do
   expect_upstream server GET /api/v3/votes $'Content-Length: 2\r\n' '{}'
   expect_upstream server GET /api/v3/votes $'X-Stub: unmarked\r\n'
   expect_upstream server GET /api/v3/votes/me $'X-Stub: unmarked\r\n'
-  expect_vote "$routes: marked hand-back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+  before=$(node_posts)
+  expect_vote "$routes: marked write 502 hands back" 200 server "POST $vote_body" POST "$vote_json"$'X-Stub: marked\r\n' "$vote_body"
+  [[ $(node_posts) == $((before + 1)) ]] || fail "$routes: marked pre-dispatch 502 did not hand back to Node"
   before=$(node_posts)
   expect_vote "$routes: unmarked 502" 502 "" '*' POST "$vote_json"$'X-Stub: unmarked\r\n' "$vote_body"
   [[ $(node_posts) == "$before" ]] || fail "$routes: a possibly written vote was replayed to Node"
@@ -1555,20 +1487,17 @@ done
 echo "ok vote read and write together: one vote location, reads keep their directives and hand-back, the write keeps its own"
 
 # polis-api-writers received the vote and has not answered by the writer location's 9 s read timeout.
-docker rm -f "$p-writers" >/dev/null
-docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sh nginx:1.21.5-alpine -c \
-  'sleep 3600 | nc -l -p 5103 >/dev/null' >/dev/null
-start postVotes
+vote_proxy postVotes
 before=$(node_posts)
-expect_vote "no reply within the read timeout" 504 "" '*' POST "$vote_json" "$vote_body"
+expect_vote "no write reply within the read timeout" 504 "" '*' POST "$vote_json"$'X-Stub: stall\r\n' "$vote_body"
 [[ $(node_posts) == "$before" ]] || fail "a vote without a reply was replayed to Node"
-# Nothing reached polis-api-writers: refused, then no such host.
+# Classification failed: refused, then no such host.
 docker rm -f "$p-writers" >/dev/null
 docker run -d --name "$p-writers" --network "$net" --network-alias polis-api-writers --entrypoint sleep nginx:1.21.5-alpine 3600 >/dev/null
-start postVotes
+vote_proxy postVotes
 expect_vote "connection refused" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 docker rm -f "$p-writers" >/dev/null
-start postVotes
+vote_proxy postVotes
 expect_vote "polis-api-writers absent" 200 server "POST $vote_body" POST "$vote_json" "$vote_body"
 echo "ok vote write hand-back: no reply is answered 504 without Node; refused and absent polis-api hand the whole vote to Node"
 
@@ -1640,7 +1569,7 @@ for routes in comments,postComments postComments,comments; do
   expect_upstream server GET /api/v3/comments $'X-Stub: unmarked\r\n'
   expect_vote "$routes: comment hand-back" 200 server "POST $comment_body" POST "$comment_json"$'X-Stub: comment-marked\r\n' "$comment_body"
 done
-start postComments,postVotes
+vote_proxy postComments,postVotes
 expect_vote "comment write beside the vote write" 200 polis-api-writers writer POST "$comment_json" "$comment_body"
 vote_path=/api/v3/votes expect_vote "vote write beside the comment write" 200 polis-api-writers writer POST "$vote_json" "$vote_body"
 # polis-api-writers received the comment and has not answered by the writer location's 9 s read timeout.
@@ -2157,17 +2086,17 @@ for routes in commentsShadow,commentsReadShadow commentsReadShadow,commentsShado
   comment_post
   expect_upstream server GET /api/v3/comments
 done
-stub "$p-writers" polis-api-writers 5103 200 writers
-start postVotes
+vote_rust_service "$p-writers" polis-api-writers 5103
+vote_proxy postVotes
 vote_writer=$(block '= \/api\/v3\/votes')
 vote_writer_all=$(included)
 for routes in postVotes,votesReadShadow votesReadShadow,postVotes; do
-  start "$routes"
+  vote_proxy "$routes"
   [[ $(included | grep -c '^location = /api/v3/votes {$') == 1 ]] || fail "$routes: vote path not rendered once"
   [[ $(block '= \/api\/v3\/votes') == "$(with_first "$(read_diversion_lines votesReadShadow)" <<<"$vote_writer")" ]] \
     || fail "$routes: the vote writer's location is not its own with the GET diversion first"
-  for name in '@polis_api_vote_write' '@polis_api_vote_handback'; do
-    [[ $(block "$name") == "$(sed -n "/^location $name {\$/,/^}\$/p" <<<"$vote_writer_all")" ]] || fail "$routes: $name changed"
+  for name in '@polis_api_vote_write' '@polis_api_vote_classify' '@polis_api_vote_handback'; do
+    [[ -n $(block "$name") && $(block "$name") == "$(sed -n "/^location $name {\$/,/^}\$/p" <<<"$vote_writer_all")" ]] || fail "$routes: $name changed"
   done
   [[ $(block '= \/_polis_shadow\/votesReadShadow') == "$(alone votesReadShadow mirror)" ]] || fail "$routes: the read copy location changed"
   expect_upstream polis-api-writers POST /api/v3/votes $'Content-Type: application/json\r\nContent-Length: 2\r\n' '{}'
@@ -2244,9 +2173,7 @@ expect_upstream server POST /perfStats_9182738127 $'Content-Length: 0\r\n'
 expect_upstream server GET /perfStats_9182738127 $'Content-Length: 2\r\n' '{}'
 echo "ok metrics off/on/deduplicated and method/body gate"
 
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /perfStats_9182738127 node "metrics handoff"
 echo "ok metrics unavailable hands back to Node"
 
@@ -2260,9 +2187,7 @@ expect_upstream server GET /api/v3/query_participants_by_metadata
 expect_upstream server OPTIONS /api/v3/query_participants_by_metadata
 expect /api/v3/nextComment node "metadata query leaves participation alone"
 [[ $(included | grep -c 'location = /api/v3/query_participants_by_metadata') == 1 ]] || fail "metadata query duplicated"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect_upstream server POST /api/v3/query_participants_by_metadata $'Content-Length: 2\r\n' '{}'
 echo "ok metadata query off/on/deduplicated, POST read admission, fallback"
 
@@ -2280,9 +2205,7 @@ expect /api/v3/reportExport/generated/comment-clusters.csv node "external subtyp
 expect /api/v3/dataExport/results node "S3 path stays on Node"
 expect /api/v3/nextComment node "report selector leaves participation alone"
 [[ $(included | grep -c 'location ~ \^/api/v3/reportExport/') == 1 ]] || fail "report selector duplicated"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 "handoff"
-sleep 6
+handoff
 expect /api/v3/reportExport/generated/format.json node "report export handoff"
 echo "ok Postgres report export subtypes off/on/deduplicated, excluded external routes, methods and fallback"
 
@@ -2300,9 +2223,7 @@ expect_upstream server POST /api/v3/participants $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/participants $'Content-Length: 2\r\n' '{}'
 expect /api/v3/votes node "participants leave votes alone"
 expect /api/v3/nextComment node "participants leave next statement alone"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 handoff
-sleep 6
+handoff
 expect /api/v3/participants node "participants fallback"
 echo "ok current participant: off/on/deduplicated, methods/body, fallback"
 
@@ -2321,9 +2242,7 @@ expect_upstream server POST /api/v3/ptptois $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/ptptois $'Content-Length: 2\r\n' '{}'
 expect /api/v3/votes node "social leave votes alone"
 expect /api/v3/nextComment node "social leave next statement alone"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 handoff
-sleep 6
+handoff
 expect /api/v3/ptptois node "social fallback"
 echo "ok social participant: off/on/deduplicated, methods/body, fallback"
 
@@ -2375,9 +2294,7 @@ expect_upstream server POST /api/v3/treevite/myInvites/csv $'Content-Length: 2\r
 expect_upstream server GET /api/v3/treevite/myInvites/csv $'Content-Length: 2\r\n' '{}'
 expect /api/v3/votes node "invitation CSV leave votes alone"
 expect /api/v3/nextComment node "invitation CSV leave next statement alone"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 handoff
-sleep 6
+handoff
 expect /api/v3/treevite/myInvites/csv node "invitation CSV fallback"
 echo "ok participant invitation CSV: off/on/deduplicated, methods/body, fallback"
 
@@ -2396,9 +2313,7 @@ expect_upstream server POST /api/v3/bid $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/bid $'Content-Length: 2\r\n' '{}'
 expect /api/v3/votes node "bid leave votes alone"
 expect /api/v3/nextComment node "bid leave next statement alone"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 handoff
-sleep 6
+handoff
 expect /api/v3/bid node "bid fallback"
 echo "ok bid: off/on/deduplicated, methods/body, fallback"
 
@@ -2417,9 +2332,7 @@ expect_upstream server POST /api/v3/locations $'Content-Length: 2\r\n' '{}'
 expect_upstream server GET /api/v3/locations $'Content-Length: 2\r\n' '{}'
 expect /api/v3/votes node "locations leave votes alone"
 expect /api/v3/nextComment node "locations leave next statement alone"
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 handoff
-sleep 6
+handoff
 expect /api/v3/locations node "locations fallback"
 echo "ok locations: off/on/deduplicated, methods/body, fallback"
 
@@ -2440,9 +2353,7 @@ for selector in conversationPage; do
  expect /api/v3/votes node "page leaves votes alone"
  expect /api/v3/nextComment node "page leaves next statement alone"
 done
-docker rm -f "$p-rust" >/dev/null
-stub "$p-rust" polis-api 5100 502 handoff
-sleep 6
+handoff
 start conversationPage
 for prefix in /; do expect "${prefix}4fixture" node "conversation page handback"; done
 echo "ok conversation HTML: default-off switch, suffix, methods/body, fallback"

@@ -322,6 +322,7 @@ impl App {
                 perf_stats_fallback,
                 participant_keys,
                 participant_verifier,
+                comment_participant_verifier,
                 participant_served,
                 participant_fallback,
                 next_comment_served,

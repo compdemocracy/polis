@@ -867,6 +867,10 @@ services:
       # How many times as long as its database work took it waits after it, so
       # that the votes have the database; empty is the worker's own 3.
       - POLIS_JOBS_DATABASE_PACE=${POLIS_JOBS_DATABASE_PACE:-}
+      # Stored results kept per conversation per math kind: empty/unset or
+      # 'all' keeps every result and runs zero cleanup SQL (removal off by
+      # default); set 1..100 deliberately to turn removal on.
+      - POLIS_JOBS_MATH_KEEP_RESULTS=${POLIS_JOBS_MATH_KEEP_RESULTS:-}
       # The env its jobs and results are kept under. Never a shadow- env (the
       # Delphi shadow's storage budget counts the jobs of every one) and never
       # another service's, so no other daemon or scheduler reads its rows.

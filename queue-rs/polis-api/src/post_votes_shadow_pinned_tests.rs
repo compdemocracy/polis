@@ -276,7 +276,8 @@ fn the_production_shadow_builds_three_read_only_pools() {
                     .iter()
                     .filter(|pool| pool.is_some())
                     .count(),
-                    app.participant_verifier.is_some(),
+                    app.participant_verifier.is_some()
+                        || app.comment_participant_verifier.is_some(),
                     app.read_oidc.is_some(),
                     crate::js::stringify(&app.db.health(true)),
                 )

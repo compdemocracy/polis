@@ -88,7 +88,8 @@ fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
         (
             "a member's vote",
             VOTE,
-            post_votes::ADMISSION_DEADLINE + post_votes::DISPATCH_DEADLINE + OUTSIDE_BOUNDS,
+            // A confirmed lock abort extends even the ordinary dispatch.
+            writer_wait::VOTE_REPLY + Duration::from_millis(100),
         ),
         (
             "a first vote (POLIS_API_POST_VOTES_FIRST_CONTACT), claimed at the end of its wait",
@@ -106,7 +107,8 @@ fn paths() -> Vec<(&'static str, (&'static str, &'static str), Duration)> {
         (
             "a member's vote with POLIS_API_POST_VOTES_WAIT",
             VOTE,
-            writer_wait::ADMISSION + writer_wait::VOTE_REPLY + OUTSIDE_BOUNDS,
+            // Includes admission, parsing and verification from ingress.
+            writer_wait::VOTE_REPLY + Duration::from_millis(100),
         ),
         (
             "a first vote with POLIS_API_POST_VOTES_WAIT, admission at its longest, claimed at the end of its wait",

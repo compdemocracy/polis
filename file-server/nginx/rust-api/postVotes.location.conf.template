@@ -1,4 +1,4 @@
-# POST /api/v3/votes goes to polis-api's vote writer (RUST_API_ROUTES contains
+# POST /api/v3/votes asks the vote writer (RUST_API_ROUTES contains
 # postVotes) when its body is small and of known length: a Content-Length from
 # 1 to 9999. Any other POST goes straight to Node.
 # GET and HEAD without a body follow the votesRead selection: polis-api, with
@@ -6,11 +6,10 @@
 # selected (it maps this path), otherwise Node. Every other request goes to
 # Node. 418 and 419 here are only internal hand-overs, never sent.
 location = /api/v3/votes {
-    # The write is answered from a named location that has its own
-    # hand-back, so a second error_page redirect must be allowed.
+    # Classification can itself decline before reading the body.
     recursive_error_pages on;
     error_page 418 = @polis_node_api;
-    error_page 419 = @polis_api_vote_write;
+    error_page 419 = @polis_api_vote_classify;
     if ($request_method = POST) {
         return 419;
     }
@@ -33,31 +32,40 @@ location = /api/v3/votes {
     proxy_request_buffering off;
 }
 
-# The vote writer. nginx reads the whole body before it contacts polis-api,
-# so a hand-back can give Node the complete request. polis-api answers within
-# its own deadlines (250 ms to admit the vote, then 1 s for the dispatched
-# write, after which it answers 202 "acceptance unknown" instead of failing;
-# with POLIS_API_POST_VOTES_WAIT=1, 1.5 s and 2.5 s). A first vote (no token)
-# can take longer: once its worker has begun the COMMIT of the new participant
-# and the vote, the request waits for the outcome, so that the token is never
-# lost. The 9 s read timeout is above every writer path's worst case and below
-# the participation client's 10 s; polis-api's writer_reply_bounds_tests and
-# writer_wait.rs read this value and check each path against it, with either
-# switch state. A timeout here is nginx's own 504, never a replay to Node, so a
-# reply that came after it would be lost. polis-api's own answers, 202 and the
-# 4xx and 500 refusals included, pass through.
-location @polis_api_vote_write {
+# Classification runs in-memory on the writers' service via the loopback relay,
+# which bounds active classify concurrency without holding slots across Node
+# responses.
+location @polis_api_vote_classify {
     recursive_error_pages on;
-    error_page 418 = @polis_node_api;
-    # A chunked body has no Content-Length, so it goes to Node too.
+    error_page 418 429 500 503 = @polis_node_api;
     if ($http_content_length !~ "^[1-9][0-9]{0,3}$") {
         return 418;
     }
-    proxy_pass http://$polis_api_vote_target;
+    if ($polis_vote_config = "") {
+        return 418;
+    }
+    client_body_buffer_size 16k;
+    js_fetch_timeout 10ms;
+    js_content vote_classify.choose;
+}
+
+# Only a complete positive classification reaches this location, carrying the
+# envelope on POST /api/v3/votes with its own Content-Type and the classifier's
+# X-Polis-Vote-Writer-Gen token. An older binary does not model this
+# Content-Type and a mismatched or votes-disabled new binary rejects the
+# generation/unpack before dispatch; both return 502 marked
+# X-Polis-Vote-Dispatch: not-started. Keep the writer's 9 s window.
+location @polis_api_vote_write {
+    recursive_error_pages on;
+    proxy_pass http://$polis_api_vote_target/api/v3/votes;
+    proxy_pass_request_headers off;
+    proxy_set_header Content-Type application/vnd.polis.vote-envelope+http;
+    proxy_set_header X-Polis-Vote-Writer-Gen $polis_vote_gen;
+    proxy_set_body $polis_vote_envelope;
     proxy_intercept_errors on;
     error_page 502 504 = @polis_api_vote_handback;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header Host $host;
+    proxy_next_upstream off;
+    proxy_ignore_headers X-Accel-Redirect;
     proxy_set_header Connection close;
     proxy_connect_timeout 100ms;
     proxy_send_timeout 5s;
@@ -66,17 +74,15 @@ location @polis_api_vote_write {
     proxy_request_buffering on;
 }
 
-# Node takes a vote back only when polis-api said so (it marks every hand-back
-# X-Polis-Vote-Dispatch: not-started, and hands back only a vote with nothing
-# stored: before the write has begun, or a first vote whose claimed COMMIT
-# the database reports aborted; a claimed COMMIT it cannot tell about is
-# answered with Node's error for a failed write, 500, never handed back), or
-# no byte of the request reached
-# polis-api (no such host, connection refused, connect timeout). Any other
-# failure (a reset, a close or a timeout after polis-api received the request)
-# can follow a committed vote, and Node would record it a second time, so
-# nginx answers its own 502 or 504 and Node is not called.
+# Node takes a vote back only when polis-api proved it cannot commit this vote
+# (X-Polis-Vote-Dispatch: not-started — either write dispatch never began, or a
+# first-contact task was abandoned before the exclusive commit claim or
+# PostgreSQL confirmed rollback/abort) or no byte of the request reached
+# polis-api (connection refused, connect timeout, DNS failure). Any unmarked
+# failure after bytes were sent can follow a committed vote, so nginx returns
+# 502 or 504 directly without calling Node.
 location @polis_api_vote_handback {
+    recursive_error_pages on;
     error_page 418 = @polis_node_api;
     set $polis_api_vote_dispatch unknown;
     if ($upstream_http_x_polis_vote_dispatch = "not-started") {

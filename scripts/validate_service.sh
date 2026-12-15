@@ -172,6 +172,33 @@ writers_list_as_asked() {
   after=$(ready_container_ids polis-api-writers) || return 1
   [ "$after" = "$id" ]
 }
+# The running nginx-proxy container's vote classification settings (conversation
+# list and the three writer sub-switches) must match what Compose asks of
+# polis-api-writers, so classify digests agree and listed votes are never
+# silently dropped to Node. Neither list leaves jq.
+proxy_vote_settings_as_asked() {
+  local id after
+  id=$(ready_container_ids nginx-proxy) || return 1
+  case "$id" in ""|*$'\n'*) return 1 ;; esac
+  { compose --profile rust-api config --format json &&
+    sudo docker inspect --format '{{json .Config.Env}}' "$id"; } |
+    jq -se "$VOTE_WRITER_CODES"'
+      def envval($list; $k):
+        ([$list[]? | select(startswith($k + "=")) | .[($k | length) + 1:]] | last);
+      def flag:
+        if . == null or . == "" or . == "0" then false
+        elif . == "1" then true
+        else null end;
+      (.[0].services["polis-api-writers"].environment // {}) as $asked
+      | (.[1] // []) as $proxy
+      | ($asked.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $asked_codes
+      | (envval($proxy; "POLIS_API_POST_VOTES_CONVERSATIONS") | codes) as $proxy_codes
+      | $asked_codes != null and $proxy_codes != null and $asked_codes == $proxy_codes
+      and (["POLIS_API_POST_VOTES_IDENTITY_NO_WRITE", "POLIS_API_POST_VOTES_FIRST_CONTACT", "POLIS_API_POST_VOTES_WAIT"]
+           | all(. as $k | ($asked[$k] | flag) as $a | (envval($proxy; $k) | flag) as $p | $a != null and $p != null and $a == $p))' > /dev/null 2>&1 || return 1
+  after=$(ready_container_ids nginx-proxy) || return 1
+  [ "$after" = "$id" ]
+}
 polis_api_ready() {
     if ! containers_ready polis-api; then
       echo "polis-api health failed (container absent, stopped or restarting)" >&2
@@ -345,6 +372,7 @@ writers_ready() {
             w.conversations.count === asked.conversations.count;
           const writerReady = selected.includes("postVotes") ?
             writer?.enabled === true && ["served", "handedBack",
+              "classifyYes", "classifyFallback", "classifyRefused401", "classifyShed",
               "durableAcceptedWithDegradedFollowOn", "unknown", "writerAcquireAlarmHits",
               "inFlight", "notificationsInFlight", "notificationDropped"]
               .every(key => Number.isSafeInteger(writer[key]) && writer[key] >= 0) &&
@@ -370,6 +398,10 @@ writers_ready() {
     fi
     if [ -n "$POST_VOTES_EXPECTED" ] && ! writers_list_as_asked; then
       echo "polis-api-writers health failed (POLIS_API_POST_VOTES_CONVERSATIONS is not the list the running vote writer started with)" >&2
+      return 1
+    fi
+    if [ -n "$POST_VOTES_EXPECTED" ] && ! proxy_vote_settings_as_asked; then
+      echo "nginx-proxy vote settings failed (POLIS_API_POST_VOTES_* on nginx-proxy do not match polis-api-writers)" >&2
       return 1
     fi
     echo "polis-api-writers health ok"

@@ -21,19 +21,19 @@
   },
   "comments": {
     "path": "/api/v3/comments",
-    "minimum_rust_successes": 6,
+    "minimum_rust_successes": 4,
     "commands": [],
     "expected_requests": 17,
-    "expected_node_handoffs": 9,
-    "scope": "Mapped OIDC plain reads and supported moderation reads use verified caller visibility. Report enrichment and unsupported identities remain Node handoffs. The participant's comment POST reaches polis-api through postComments, whose writer is off in this fixture, and hands back to Node; it is the ninth handoff. Other non-read methods stay on Node."
+    "expected_node_handoffs": 11,
+    "scope": "Anonymous plain reads, participant-token plain reads, and supported moderation reads serve from Rust. Plain OIDC account reads remain Node handoffs alongside report enrichment and unsupported identities. The participant's comment POST reaches polis-api through postComments, whose writer is off in this fixture, and hands back to Node. Other non-read methods stay on Node."
   },
   "nextComment": {
     "path": "/api/v3/nextComment",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Generated CLI requests exercise the admitted staged route; refusals and non-read methods are counted separately from Rust HTTP200.",
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so this participant-token read hands back to Node.",
     "expected_requests": 1,
-    "expected_node_handoffs": 0
+    "expected_node_handoffs": 1
   },
   "testConnection": {
     "path": "/api/v3/testConnection",
@@ -101,19 +101,19 @@
   },
   "metadataRead": {
     "path": "/api/v3/metadata",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Generated CLI requests exercise the admitted staged route; refusals and non-read methods are counted separately from Rust HTTP200.",
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so this participant-token read hands back to Node.",
     "expected_requests": 1,
-    "expected_node_handoffs": 0
+    "expected_node_handoffs": 1
   },
   "metadataChoices": {
     "path": "/api/v3/metadata/choices",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Generated CLI requests exercise the admitted staged route; refusals and non-read methods are counted separately from Rust HTTP200.",
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so this participant-token read hands back to Node.",
     "expected_requests": 1,
-    "expected_node_handoffs": 0
+    "expected_node_handoffs": 1
   },
   "recentStarted": {
     "path": "/api/v3/conversations/recently_started",
@@ -205,19 +205,19 @@
   },
   "topicSelections": {
     "path": "/api/v3/topicAgenda/selections",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Generated CLI requests exercise the admitted staged route; refusals and non-read methods are counted separately from Rust HTTP200.",
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so participant-token reads hand back to Node.",
     "expected_requests": 5,
-    "expected_node_handoffs": 0
+    "expected_node_handoffs": 2
   },
   "treeviteMyInvites": {
     "path": "/api/v3/treevite/myInvites",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Generated CLI requests exercise the admitted staged route; refusals and non-read methods are counted separately from Rust HTTP200.",
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so this participant-token read hands back to Node.",
     "expected_requests": 1,
-    "expected_node_handoffs": 0
+    "expected_node_handoffs": 1
   },
   "topicPrioritize": {
     "path": "/api/v3/participation/topicPrioritize",
@@ -237,11 +237,11 @@
   },
   "treeviteMe": {
     "path": "/api/v3/treevite/me",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "commands": [],
-    "scope": "Generated CLI requests exercise the admitted staged route; refusals and non-read methods are counted separately from Rust HTTP200.",
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so this participant-token read hands back to Node.",
     "expected_requests": 1,
-    "expected_node_handoffs": 0
+    "expected_node_handoffs": 1
   },
   "xidReport": {
     "path": "^/api/v3/xid/[^/]+$",
@@ -413,27 +413,43 @@
   },
   "votesRead": {
     "path": "^/api/v3/votes(/me)?$",
-    "minimum_rust_successes": 4,
+    "minimum_rust_successes": 3,
     "expected_requests": 8,
-    "expected_node_handoffs": 4,
-    "commands": ["vote list", "vote mine", "vote"],
-    "scope": "Empty and single-row reads serve from Rust. Each path hands its multi-row read to Node because the source query promises no row order. The two vote POSTs reach polis-api through postVotes, whose writer is off in this fixture, and hand back to Node; they are the other two handoffs.",
+    "expected_node_handoffs": 3,
+    "expected_direct_node_200": 2,
+    "commands": [
+      "vote list",
+      "vote mine",
+      "vote"
+    ],
+    "scope": "Account-authenticated empty and single-row reads serve from Rust. The multi-row latest read and both participant-token history reads hand back to Node. With no writer list both vote POSTs go directly to Node.",
     "paths": [
       {
         "path": "/api/v3/votes",
         "minimum_rust_successes": 2,
         "expected_requests": 5,
-        "expected_node_handoffs": 3,
-        "commands": ["vote list", "vote list single", "vote list multiple", "vote", "vote important"],
-        "scope": "The original owner read is empty; account-authenticated reads target the PID returned by the participant's vote after one and two votes. Empty and single-row latest reads serve from Rust; the multi-row read hands to Node. Both POSTs hand back to Node from the vote writer, which is off in this fixture."
+        "expected_node_handoffs": 1,
+        "expected_direct_node_200": 2,
+        "commands": [
+          "vote list",
+          "vote list single",
+          "vote list multiple",
+          "vote",
+          "vote important"
+        ],
+        "scope": "The original owner read is empty; account-authenticated reads target the PID returned by the participant's vote after one and two votes. Rust serves the empty and single-row latest reads and hands the multi-row read to Node. Both POSTs go directly to Node."
       },
       {
         "path": "/api/v3/votes/me",
-        "minimum_rust_successes": 2,
+        "minimum_rust_successes": 1,
         "expected_requests": 3,
-        "expected_node_handoffs": 1,
-        "commands": ["vote mine empty", "vote mine single", "vote mine"],
-        "scope": "The owner's empty history and the participant's single-row history serve from Rust. The existing later participant history scenario has two rows and must hand to Node without inventing an order."
+        "expected_node_handoffs": 2,
+        "commands": [
+          "vote mine empty",
+          "vote mine single",
+          "vote mine"
+        ],
+        "scope": "The owner's OIDC empty history serves from Rust. Participant-token reads hand back to Node because POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only."
       }
     ]
   },
@@ -442,7 +458,9 @@
     "minimum_rust_successes": 0,
     "expected_requests": 1,
     "expected_node_handoffs": 1,
-    "commands": ["vote famous"],
+    "commands": [
+      "vote famous"
+    ],
     "scope": "The participant's featured-participants read reaches Node with the selector off. With it and the handler switch on, the request reaches polis-api and hands back to Node: the fixture's math has math_main and math_bidtopid rows but no math_ptptstats or math_ticks row, which the handler reads as incoherent math. Both phases must give the same CLI JSON; no Rust answer is claimed. The route's own conformance replay counts its Rust-served cases."
   },
   "postVotes": {
@@ -450,9 +468,10 @@
     "method": "POST",
     "minimum_rust_successes": 0,
     "expected_requests": 2,
-    "expected_node_handoffs": 2,
+    "expected_node_handoffs": 0,
+    "expected_direct_node_200": 2,
     "commands": ["vote", "vote important"],
-    "scope": "The vote writer is off in this fixture, so each CLI vote POST reaches polis-api through the write selector and hands back before dispatch with its marked 502; nginx replays the whole body to Node, which records the vote. Only POST lines count here; no Rust write is claimed."
+    "scope": "The selector is on but there is no writer list. Both CLI vote POSTs must have a single Node upstream and a 200, with no writer attempt or replay."
   },
   "postComments": {
     "path": "/api/v3/comments",
@@ -460,7 +479,9 @@
     "minimum_rust_successes": 0,
     "expected_requests": 1,
     "expected_node_handoffs": 1,
-    "commands": ["comment"],
+    "commands": [
+      "comment"
+    ],
     "scope": "The comment writer is off in this fixture, so the participant's CLI comment POST reaches polis-api through the write selector and hands back before dispatch with its marked 502; nginx replays the whole body to Node, which records the comment. Seeds go to /api/v3/comments-bulk and are not counted here. Only POST lines count; no Rust write is claimed."
   },
   "delphiEntitlements": {
@@ -468,7 +489,13 @@
     "minimum_rust_successes": 0,
     "expected_requests": 5,
     "expected_node_handoffs": 5,
-    "commands": ["delphi access list", "delphi access grant", "delphi access revoke", "auth login", "auth status"],
+    "commands": [
+      "delphi access list",
+      "delphi access grant",
+      "delphi access revoke",
+      "auth login",
+      "auth status"
+    ],
     "scope": "Rust-only Polis 2 permission route (GET, POST, DELETE), and the question auth login and auth status each ask it once (GET ?caller=me). Its write switch is unset in this fixture, so polis-api has no handler and each of the five CLI requests hands back with its 502; nginx sends it to Node, whose answer for this path is 404, and the CLI exits 8 in both phases. No Rust answer is claimed; polis-api's database tests and the route's conformance run serve it with the switch on, and the nginx routing test covers its selector."
   },
   "delphiLogs": {
@@ -609,14 +636,14 @@
   },
   "bid": {
     "path": "/api/v3/bid",
-    "minimum_rust_successes": 2,
+    "minimum_rust_successes": 1,
     "expected_requests": 2,
-    "expected_node_handoffs": 0,
+    "expected_node_handoffs": 1,
     "commands": [
       "participant group",
       "participant group owner"
     ],
-    "scope": "Participant and owner reads preserve the missing-bundle null bucket."
+    "scope": "Owner OIDC reads serve from Rust with the missing-bundle null bucket; participant-token reads hand back to Node because POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only."
   },
   "locations": {
     "path": "/api/v3/locations",
@@ -631,11 +658,14 @@
   },
   "myInvitesCsv": {
     "path": "/api/v3/treevite/myInvites/csv",
-    "minimum_rust_successes": 1,
+    "minimum_rust_successes": 0,
     "expected_requests": 2,
-    "expected_node_handoffs": 1,
-    "commands": ["invite mine export empty", "invite mine export"],
-    "scope": "Before another conversation code is created, the participant's empty CSV serves from Rust. The later download hands to Node because multiple reverse codes are ambiguous. Both file hashes must match across phases."
+    "expected_node_handoffs": 2,
+    "commands": [
+      "invite mine export empty",
+      "invite mine export"
+    ],
+    "scope": "POLIS_API_PARTICIPANT_READS=1 is scoped to GET/HEAD /api/v3/comments only, so participant-token CSV reads hand back to Node. Both file hashes must match across phases."
   },
   "conversationPage": {
     "path": "^/[0-9][0-9A-Za-z]+",

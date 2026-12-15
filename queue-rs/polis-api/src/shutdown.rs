@@ -26,17 +26,10 @@ use std::{
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-/// The longest the main role waits for work in flight: a dispatched vote's
-/// worst case on its writer, and half a second more. A vote dispatched just
-/// before the stop resolves (commits or rolls back) within 14 s: up to 5 s
-/// waiting for a writer connection (the pool's dispatched acquisition), up to
-/// 5 s setting one up or checking an idle one, then the vote transaction's
-/// statements that can wait (the provisional latest row, its row lock, the
-/// history row, COMMIT), each at most the writer pool's statement timeout,
-/// 1 s (`post_votes::writer_limits`). So the stop never cuts a dispatched
-/// vote before its COMMIT: a vote answered 202 (outcome unknown) at its 1 s
-/// deadline is stored, or not, before the process exits. Nothing waits this
-/// long unless a dispatch is still running; an idle process exits at once.
+/// Member votes charge admission, queues, setup, both transactions and
+/// publication to one clock from ingress. Even a full held response write
+/// and one drain poll fit after the reply deadline. A caller can disconnect
+/// or get an unknown reply while its detached dispatch remains counted.
 pub(crate) const DRAIN_BOUND: Duration = Duration::from_millis(14_500);
 /// The longest the process waits for blocking work still running once its
 /// tasks are dropped.
@@ -162,6 +155,10 @@ fn current() -> &'static Stop {
     &PROCESS
 }
 
+pub(crate) fn is_stopping() -> bool {
+    current().stopping.load(SeqCst)
+}
+
 /// The process's stop has begun: from here no write is dispatched.
 pub(crate) fn stopping() {
     PROCESS.stop();
@@ -248,25 +245,12 @@ mod tests {
         assert!(DRAIN_BOUND + RUNTIME_BOUND + Duration::from_secs(1) <= STOP_WINDOW);
     }
 
-    /// A vote dispatched just before the stop resolves on its writer inside
-    /// the drain bound, by the writer's own limits: the dispatched
-    /// acquisition, the writer's single setup bound (covering any idle
-    /// connection check, stale-socket replacement, and Phase 1 BEGIN/SET LOCAL),
-    /// and each statement of the vote transaction that can wait, at the writer
-    /// pool's statement timeout.
+    /// The held response can start at the last possible reply instant.
     #[test]
     fn the_drain_bound_covers_a_dispatched_votes_worst_case() {
-        let limits = crate::post_votes::writer_limits();
-        let bounds = limits.connection_bounds();
-        // `post_votes::append`: the provisional latest row, the latest row
-        // FOR UPDATE, the history row, and COMMIT. BEGIN and the SET LOCAL
-        // batch wait on no lock.
-        let waits = 4;
-        let worst = bounds.dispatched_acquire
-            + bounds.setup.max(bounds.io)
-            + limits.statement_timeout * waits;
-        assert_eq!(worst, Duration::from_secs(14));
-        assert!(worst < DRAIN_BOUND, "{worst:?} {DRAIN_BOUND:?}");
+        let reply = crate::post_votes::wait::VOTE_REPLY;
+        assert!(reply + crate::http::HELD_WRITE_DEADLINE + POLL < DRAIN_BOUND);
+        assert!(DRAIN_BOUND + RUNTIME_BOUND < STOP_WINDOW);
     }
 
     /// docker-compose.yml gives polis-api `STOP_WINDOW` before SIGKILL. The

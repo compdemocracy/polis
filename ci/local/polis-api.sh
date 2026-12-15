@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 . "$(dirname "$0")/runtime.sh"
 
+# No arguments runs the complete serial check. A single part does not replace the full check.
+part=all
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != --part ]; then
+    echo "Usage: $0 [--part native|native-ordinary|native-older|native-release|images|routing|shadow]" >&2
+    exit 2
+  fi
+  case "$2" in
+    native|native-ordinary|native-older|native-release|images|routing|shadow) part="$2" ;;
+    *) echo "Unknown polis-api part" >&2; exit 2 ;;
+  esac
+fi
+selected() {
+  [ "$part" = all ] || [ "$part" = "$1" ] || {
+    [ "$part" = native ] && case "$1" in native-*) true ;; *) false ;; esac
+  }
+}
+
+if selected native-release; then
 # polis-api draws from stored weights and never computes them: no crate that
 # evaluates a routing rule (polis-routing-equation, polis-routing-plan) may be
 # in its dependency tree, normal, build or dev, and no .rs or Cargo.toml file
@@ -28,11 +47,14 @@
 )
 python3 "$CHECK_ROOT/ci/vendor_postgres.py"
 python3 -m unittest discover -s "$CHECK_ROOT/ci" -p test_vendor_postgres.py -v
+fi
 python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
 GITHUB_SHA="${GITHUB_SHA:-$(git rev-parse --verify HEAD)}"
 export GITHUB_SHA
+if selected native-ordinary || selected native-older || selected native-release; then
  : "${POLIS_API_TEST_DATABASE_URL:?provide an isolated PostgreSQL 17 database}"
 : "${POLIS_AUTH_TEST_DATABASE_URL:?provide the authority test database}"
+fi
 export POLIS_API_TEST_IMAGE="${POLIS_API_TEST_IMAGE:-polis-api:ci}"
 export IMPORTANCE_API_IMAGE="${IMPORTANCE_API_IMAGE:-$POLIS_API_TEST_IMAGE}"
 export POLIS_VERSION_SERVER_IMAGE="${POLIS_VERSION_SERVER_IMAGE:-polis-version-server:ci}"
@@ -41,11 +63,13 @@ export IMPORTANCE_PG_PORT="${IMPORTANCE_PG_PORT:-25463}"
 export IMPORTANCE_API_PORT="${IMPORTANCE_API_PORT:-25464}"
 export IMPORTANCE_OFF_PORT="${IMPORTANCE_OFF_PORT:-25465}"
 python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_API_TEST_DATABASE_URL POLIS_AUTH_TEST_DATABASE_URL IMPORTANCE_PG_PORT IMPORTANCE_API_PORT IMPORTANCE_OFF_PORT X54_NGINX_PORT X54_FILES_PORT SHADOW_STACK_PORT SHADOW_STACK_TLS_PORT
+if selected images; then
 check_project "$IMPORTANCE_PROJECT"
 export SHADOW_STACK_PROJECT="${SHADOW_STACK_PROJECT:-shadow-stack-ci}"
 check_project "$SHADOW_STACK_PROJECT"
+fi
 
-
+if selected native-release; then
 (
   cd "$CHECK_ROOT/queue-rs"
   rustup show active-toolchain
@@ -61,12 +85,14 @@ check_project "$SHADOW_STACK_PROJECT"
   cargo clippy --locked -p polis-api --all-targets -- -D warnings
   cargo clippy --locked -p polis-api --all-targets --features db-tests -- -D warnings
 )
+fi
 
+if selected native-ordinary; then
 (
   cd "$CHECK_ROOT/queue-rs"
   export POLIS_API_TEST_DATABASE_URL
   export POLIS_AUTH_TEST_DATABASE_URL
-  # Keep aggregate test pools below PostgreSQL's default connection limit.
+  # Keep combined test pools below PostgreSQL's default connection limit.
   # Pin this here so local and hosted checks use the same database budget.
   export RUST_TEST_THREADS=2
   # The first pass runs on test databases as PostgreSQL creates them. An
@@ -74,11 +100,22 @@ check_project "$SHADOW_STACK_PROJECT"
   cargo run --locked -p polis-api --example older_database_shape -- remove
   cargo test --locked -p polis-api --features db-tests
   node polis-api/conformance/unlisted-vote-exit.mjs
+)
+fi
+
+if selected native-release; then
+(
+  cd "$CHECK_ROOT/queue-rs"
+  export POLIS_API_TEST_DATABASE_URL
+  export POLIS_AUTH_TEST_DATABASE_URL
+  export RUST_TEST_THREADS=2
   # Compare timely replies with full selections from the same run. Execute
   # the optimized queue test in both local and hosted CI.
   cargo test --release --locked -p polis-api --features db-tests sustained_votes_keep_delivering -- --nocapture
 )
+fi
 
+if selected native-older; then
 (
   cd "$CHECK_ROOT/queue-rs"
   export POLIS_API_TEST_DATABASE_URL
@@ -94,12 +131,16 @@ check_project "$SHADOW_STACK_PROJECT"
   cargo run --locked -p polis-api --example older_database_shape -- install
   POLIS_API_TEST_DATABASE_SHAPE=older cargo test --locked -p polis-api --features db-tests
 )
+fi
 
+if selected native-release; then
 (
   cd "$CHECK_ROOT/queue-rs"
   cargo build --locked --release -p polis-api
 )
+fi
 
+if selected images; then
 (
   cd "$CHECK_ROOT/queue-rs"
   docker build --build-arg GIT_HASH="$GITHUB_SHA" -t "$POLIS_API_TEST_IMAGE" -f polis-api/Dockerfile ..
@@ -116,19 +157,25 @@ check_project "$SHADOW_STACK_PROJECT"
   bash queue-rs/polis-api/conformance/image-start.sh
   python3 -m unittest discover -s scripts/tests -p test_api_health.py -v
 )
+fi
 
+if selected routing; then
 (
   cd "$CHECK_ROOT/."
   queue-rs/polis-api/conformance/nginx-routing.sh
 )
+fi
 
+if selected shadow; then
 (
   cd "$CHECK_ROOT/."
   # The vote shadow's behaviour in every failure mode. Its load series
   # (--load) measures latency and runs on a quiet box.
   queue-rs/polis-api/conformance/nginx-shadow.sh
 )
+fi
 
+if selected images; then
 (
   cd "$CHECK_ROOT/."
   # The shadow service as docker-compose.yml defines it, with the override
@@ -146,3 +193,4 @@ check_project "$SHADOW_STACK_PROJECT"
   export IMPORTANCE_OFF_PORT="${IMPORTANCE_OFF_PORT:-${IMPORTANCE_OFF_PORT}}"
   queue-rs/polis-api/conformance/statement-importance-run.sh
 )
+fi

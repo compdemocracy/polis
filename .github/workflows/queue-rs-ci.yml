@@ -12,6 +12,7 @@ name: queue-rs
 on:
   pull_request:
     paths:
+      - 'ci/tests/test_polis_api_parts.py'
       - 'ci/host_ports.py'
       - 'ci/test_host_ports.py'
       - 'ci/vendor_postgres.py'
@@ -53,6 +54,7 @@ on:
   push:
     branches: [edge, stable]
     paths:
+      - 'ci/tests/test_polis_api_parts.py'
       - 'ci/host_ports.py'
       - 'ci/test_host_ports.py'
       - 'ci/vendor_postgres.py'
@@ -113,6 +115,7 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install psycopg2-binary==2.9.11
       - run: make check-host-ports
+      - run: python3 -m unittest ci/tests/test_polis_api_parts.py -v
   queue-rs:
     name: queue-rs build, clippy and tests
     runs-on: ubuntu-24.04
@@ -169,10 +172,9 @@ jobs:
           POLIS_AUTH_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/authority_test?sslmode=disable
         run: bash scripts/test-polis-auth.sh
 
-  polis-api:
-    name: polis-api build, clippy, tests, image and nginx routing
+  api-native-ordinary:
+    name: API native ordinary
     runs-on: ubuntu-24.04
-    # Both database shapes and the image and routing checks run in sequence.
     timeout-minutes: 90
     services:
       postgres:
@@ -186,13 +188,8 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d polis_api_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
-    defaults:
-      run:
-        working-directory: queue-rs
     steps:
-      # Some runners arrive with too little free disk for the release build, the test targets and
-      # three images (the image step failed with "No space left on device"). Below 40 GB free, remove
-      # preinstalled SDKs this job never uses; the removal takes about three minutes, so only then.
+      # Free disk for compilation or image builds when short.
       - name: Free runner disk when short
         working-directory: .
         run: |
@@ -204,14 +201,181 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Run polis-api checks
-        run: make check-polis-api
+      - name: Run API ordinary database tests
+        run: make check-polis-api-native-ordinary
         working-directory: .
         env:
           POLIS_API_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/polis_api_test
           POLIS_AUTH_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/polis_api_test
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  api-native-older:
+    name: API native older
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: polis_api_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25462:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d polis_api_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      # Free disk for compilation or image builds when short.
+      - name: Free runner disk when short
+        working-directory: .
+        run: |
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run API older database tests
+        run: make check-polis-api-native-older
+        working-directory: .
+        env:
+          POLIS_API_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/polis_api_test
+          POLIS_AUTH_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/polis_api_test
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  api-native-release:
+    name: API native release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: polis_api_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25462:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d polis_api_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      # Free disk for compilation or image builds when short.
+      - name: Free runner disk when short
+        working-directory: .
+        run: |
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run API lint and release checks
+        run: make check-polis-api-native-release
+        working-directory: .
+        env:
+          POLIS_API_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/polis_api_test
+          POLIS_AUTH_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:25462/polis_api_test
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  api-images:
+    name: API images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # Free disk for compilation or image builds when short.
+      - name: Free runner disk when short
+        working-directory: .
+        run: |
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run API images checks
+        run: make check-polis-api-images
+        working-directory: .
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  api-routing:
+    name: API routing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # Free disk for compilation or image builds when short.
+      - name: Free runner disk when short
+        working-directory: .
+        run: |
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 40 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run API routing checks
+        run: make check-polis-api-routing
+        working-directory: .
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  api-shadow:
+    name: API shadow
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run API shadow checks
+        run: make check-polis-api-shadow
+        working-directory: .
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CHECK_BASE_REF: origin/${{ github.base_ref }}
+
+  polis-api:
+    name: polis-api build, clippy, tests, image and nginx routing
+    runs-on: ubuntu-24.04
+    needs: [api-native-ordinary, api-native-older, api-native-release, api-images, api-routing, api-shadow]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    steps:
+      - name: Require every API part
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os
+          expected = {
+              "api-native-ordinary",
+              "api-native-older",
+              "api-native-release",
+              "api-images",
+              "api-routing",
+              "api-shadow",
+          }
+          statuses = {k: v["result"] for k, v in json.loads(os.environ["RESULTS"]).items()}
+          print(statuses)
+          if set(statuses) != expected or any(v != "success" for v in statuses.values()):
+              raise SystemExit(1)
+          PYTHON
+
   polis-migrate:
     name: migration runner and startup refusal
     runs-on: ubuntu-24.04

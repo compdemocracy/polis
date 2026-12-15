@@ -448,6 +448,34 @@ check-polis-cli-differential: ## Run polis-cli-differential checks
 check-polis-api: ## Run polis-api checks
 	@bash ci/local/polis-api.sh
 
+.PHONY: check-polis-api-native
+check-polis-api-native:
+	@bash ci/local/polis-api.sh --part native
+
+.PHONY: check-polis-api-native-ordinary
+check-polis-api-native-ordinary:
+	@bash ci/local/polis-api.sh --part native-ordinary
+
+.PHONY: check-polis-api-native-older
+check-polis-api-native-older:
+	@bash ci/local/polis-api.sh --part native-older
+
+.PHONY: check-polis-api-native-release
+check-polis-api-native-release:
+	@bash ci/local/polis-api.sh --part native-release
+
+.PHONY: check-polis-api-images
+check-polis-api-images:
+	@bash ci/local/polis-api.sh --part images
+
+.PHONY: check-polis-api-routing
+check-polis-api-routing:
+	@bash ci/local/polis-api.sh --part routing
+
+.PHONY: check-polis-api-shadow
+check-polis-api-shadow:
+	@bash ci/local/polis-api.sh --part shadow
+
 .PHONY: check-collective-statement-recordings
 check-collective-statement-recordings: ## Run collective-statement-recordings checks
 	@bash ci/local/collective-statement-recordings.sh

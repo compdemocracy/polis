@@ -21,6 +21,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "post_votes_classify.rs"]
+pub(crate) mod classify;
+
 #[path = "writer_priorities.rs"]
 mod writer_priorities;
 
@@ -51,6 +54,7 @@ pub(crate) const DISPATCH_DEADLINE: Duration = Duration::from_secs(1);
 const DISPATCH_ACQUIRE_ALARM: Duration = Duration::from_secs(1);
 
 pub(crate) struct Writer {
+    slots: Arc<VoteSlots>,
     pool: Arc<db::Pool>,
     background: Arc<NotificationPool>,
     verifier: participant::Verifier,
@@ -171,6 +175,7 @@ impl Writer {
     pub(crate) fn startup_pools(&self) -> [&Arc<db::Pool>; 3] {
         // No rest pattern: new fields must be classified for this inventory.
         let Self {
+            slots: _,
             pool,
             background,
             verifier: _,
@@ -234,15 +239,6 @@ impl Writer {
             } else {
                 ADMISSION_DEADLINE
             },
-        }
-    }
-
-    /// How long a dispatched vote's reply waits for it.
-    fn reply_deadline(&self) -> Duration {
-        if self.wait {
-            wait::VOTE_REPLY
-        } else {
-            DISPATCH_DEADLINE
         }
     }
 }
@@ -648,6 +644,7 @@ pub(crate) fn configure_with(
         None
     };
     Ok(Configured::Live(Writer {
+        slots: Arc::default(),
         pool: db::Pool::writer(
             diagnostics.connector(&dsn, "polis-api-post-votes/1")?,
             writer_limits(),
@@ -820,16 +817,23 @@ fn request_identity(
 pub(crate) fn eligible(app: &App, req: &Request) -> bool {
     // Cookies neither authenticate nor disqualify a caller. handle still
     // requires a supported verified Bearer and membership before dispatch.
-    let shape = match &app.post_votes {
-        Some(writer) if writer.identity_no_write => request_identity(req).is_ok(),
-        _ => request(req).is_some(),
-    };
     (app.post_votes.is_some() || app.post_votes_observe.is_some())
-        && app.production
-        && shape
-        && (app.dev_mode
-            || app.use_network_host
-            || req.headers.get("x-forwarded-proto") == Some("https"))
+        && eligible_request(
+            req,
+            app.post_votes.as_ref().is_some_and(|w| w.identity_no_write),
+            app.production,
+            app.dev_mode || app.use_network_host,
+        )
+}
+
+fn eligible_request(req: &Request, identity: bool, production: bool, local: bool) -> bool {
+    production
+        && (local || req.headers.get("x-forwarded-proto") == Some("https"))
+        && if identity {
+            request_identity(req).is_ok()
+        } else {
+            request(req).is_some()
+        }
 }
 
 #[derive(Clone)]
@@ -1511,6 +1515,10 @@ fn stored_translations(c: &mut Client, zid: i32, tid: i32) -> Result<Vec<Js>> {
     .collect()
 }
 
+#[path = "vote_slots.rs"]
+mod vote_slots;
+use vote_slots::{Attempt, VotePlan, VoteSlots};
+
 enum Outcome {
     Success(DurableSuccess),
     Failure(u16, &'static str),
@@ -1544,19 +1552,36 @@ fn append_in_transaction(
     a: &Admitted,
     fields: &ParsedFields,
 ) -> Result<AcceptedVote> {
+    append_choice(tx, a, fields, false, |_| Ok(()))
+}
+
+fn append_choice(
+    tx: &mut postgres::Transaction<'_>,
+    a: &Admitted,
+    fields: &ParsedFields,
+    nowait: bool,
+    mut before_statement: impl FnMut(&mut postgres::Transaction<'_>) -> Result<()>,
+) -> Result<AcceptedVote> {
     let storage = i16::try_from(contract::stored_vote(fields.vote))?;
     let tid = fields.tid as i32;
     // Establish a missing key so concurrent first votes serialize too. This
     // provisional row is invisible until commit and rolls back on any failure.
+    before_statement(tx)?;
     let inserted = tx.execute(
         "insert into votes_latest_unique(zid,pid,tid,vote,weight_x_32767,modified)
          values($1,$2,$3,$4,0,now_as_millis())
          on conflict (zid,pid,tid) do nothing",
         &[&a.zid, &a.pid, &tid, &storage],
     )?;
+    before_statement(tx)?;
     let latest = tx.query_one(
-        "select vote,modified from votes_latest_unique
-         where zid=$1 and pid=$2 and tid=$3 for update",
+        if nowait {
+            "select vote,modified from votes_latest_unique
+             where zid=$1 and pid=$2 and tid=$3 for update nowait"
+        } else {
+            "select vote,modified from votes_latest_unique
+             where zid=$1 and pid=$2 and tid=$3 for update"
+        },
         &[&a.zid, &a.pid, &tid],
     )?;
     let replayed = inserted == 0 && latest.try_get::<_, Option<i16>>(0)? == Some(storage);
@@ -1565,6 +1590,7 @@ fn append_in_transaction(
     } else {
         // The existing INSERT rule updates latest choice/time and retains its
         // weight. No history scan, participant lock or conversation lock.
+        before_statement(tx)?;
         tx.query_one(
             "insert into votes(pid,zid,tid,vote,weight_x_32767,high_priority)
              values($1,$2,$3,$4,0,$5) returning created",
@@ -1689,6 +1715,122 @@ async fn prepare(
     req: &Request,
     res: Res,
 ) -> Result<Prepared, Box<Refused>> {
+    prepare_read_only(&app.math_env, writer, req, res, |res| {
+        route::parameter_error(app, req, res)
+    })
+    .await
+}
+
+struct ClassifiedCaller {
+    caller: Caller,
+    account: Option<(Uid, String)>,
+    rejoin: Option<NewParticipant>,
+}
+
+/// Pure in-memory caller classification shared by the private classify path
+/// and `prepare_read_only`. Performs zero SQL and borrows no database pool.
+#[allow(clippy::too_many_arguments)]
+fn classify_caller(
+    verifier: &participant::Verifier,
+    admins: &[i32],
+    identity: bool,
+    first_contact: bool,
+    auth: Option<&str>,
+    cid: &str,
+    named: Option<String>,
+    now: u64,
+) -> Result<ClassifiedCaller, &'static str> {
+    let mut account = None;
+    let mut rejoin = None;
+    let caller = match auth {
+        None if first_contact && named.is_none() => Caller::FirstContact { other: None },
+        None if identity => Caller::Tokenless(named),
+        None => return Err("no_token"),
+        Some(auth) if identity => 'caller: {
+            let mut deferred =
+                |_: Uid| Ok::<Option<xid_account::Account>, polis_auth::Unavailable>(None);
+            let scoped = verifier
+                .verify_for_request(
+                    auth,
+                    cid,
+                    named.as_deref(),
+                    now,
+                    &mut xid_account::Check {
+                        db: &mut deferred,
+                        admin_uids: &[],
+                    },
+                )
+                .ok()
+                .flatten();
+            if first_contact
+                && named.is_none()
+                && let Some(scoped) = scoped.as_ref().filter(|s| !s.same_conversation())
+            {
+                let other = scoped.token_conversation().to_owned();
+                match (scoped.kind, scoped.uid(), scoped.subject()) {
+                    (participant::Kind::Anonymous, None, _) => {
+                        break 'caller Caller::FirstContact { other: Some(other) };
+                    }
+                    (participant::Kind::StandardUser, Some(uid), Some(subject)) => {
+                        if admins.contains(&uid.0) {
+                            return Err("admin");
+                        }
+                        account = Some((uid, subject.to_owned()));
+                        break 'caller Caller::Account { uid, other };
+                    }
+                    _ => {}
+                }
+            }
+            let Some((member, xid)) = scoped
+                .as_ref()
+                .and_then(|scoped| Some((scoped.member()?, scoped.xid().map(str::to_owned))))
+            else {
+                return Err("token_refused");
+            };
+            match (member.kind, xid) {
+                (participant::Kind::Xid, Some(xid)) => Caller::Xid { member, xid },
+                (participant::Kind::Xid, None) => return Err("token_refused"),
+                _ => {
+                    let subject = scoped.as_ref().and_then(|s| s.subject());
+                    rejoin = match (member.kind, subject) {
+                        (participant::Kind::Anonymous, _) => Some(NewParticipant {
+                            account: None,
+                            user: Some(member.uid()),
+                        }),
+                        (participant::Kind::StandardUser, Some(subject)) => Some(NewParticipant {
+                            account: Some((member.uid(), subject.to_owned())),
+                            user: Some(member.uid()),
+                        }),
+                        _ => None,
+                    };
+                    Caller::Member(member)
+                }
+            }
+        }
+        Some(auth) => match verifier.verify(auth, cid, now) {
+            Some(identity) => Caller::Member(identity),
+            None => return Err("token_refused"),
+        },
+    };
+    if let Caller::Member(identity) = &caller
+        && admins.contains(&identity.uid().0)
+    {
+        return Err("admin");
+    }
+    Ok(ClassifiedCaller {
+        caller,
+        account,
+        rejoin,
+    })
+}
+
+async fn prepare_read_only(
+    math_env: &str,
+    writer: Admission<'_>,
+    req: &Request,
+    res: Res,
+    parameter_error: impl FnOnce(Res) -> Outgoing,
+) -> Result<Prepared, Box<Refused>> {
     let (cid, raw, named) = if writer.identity {
         request_identity(req)
     } else {
@@ -1707,98 +1849,22 @@ async fn prepare(
     {
         return Err(Refused::handback(UNLISTED));
     }
-    let auth = req.headers.get("authorization");
     let now = (crate::clock::now_ms() / 1000.0) as u64;
-    let mut account = None;
-    // A member token's user and subject, should its row be gone (`Rejoin`).
-    let mut rejoin = None;
-    let caller = match auth {
-        None if writer.first_contact && named.is_none() => Caller::FirstContact { other: None },
-        None if writer.identity => Caller::Tokenless(named),
-        None => return Err(Refused::handback("no_token")),
-        Some(auth) if writer.identity => 'caller: {
-            // The account check of an external-id token runs with
-            // admission's reads (`xid_member`), on the signed user.
-            let mut deferred =
-                |_: Uid| Ok::<Option<xid_account::Account>, polis_auth::Unavailable>(None);
-            let scoped = writer
-                .verifier
-                .verify_for_request(
-                    auth,
-                    &cid,
-                    named.as_deref(),
-                    now,
-                    &mut xid_account::Check {
-                        db: &mut deferred,
-                        admin_uids: &[],
-                    },
-                )
-                .ok()
-                .flatten();
-            // A token for another conversation code, with the first-contact
-            // switch on and no external id named: an anonymous token is a
-            // new person, a signed-in account's keeps its user. Whether the
-            // code is another conversation is decided in admission, by
-            // resolved conversation.
-            if writer.first_contact
-                && named.is_none()
-                && let Some(scoped) = scoped.as_ref().filter(|s| !s.same_conversation())
-            {
-                let other = scoped.token_conversation().to_owned();
-                match (scoped.kind, scoped.uid(), scoped.subject()) {
-                    (participant::Kind::Anonymous, None, _) => {
-                        break 'caller Caller::FirstContact { other: Some(other) };
-                    }
-                    (participant::Kind::StandardUser, Some(uid), Some(subject)) => {
-                        if writer.admins.contains(&uid.0) {
-                            return Err(Refused::handback("admin"));
-                        }
-                        account = Some((uid, subject.to_owned()));
-                        break 'caller Caller::Account { uid, other };
-                    }
-                    _ => {}
-                }
-            }
-            let Some((member, xid)) = scoped
-                .as_ref()
-                .and_then(|scoped| Some((scoped.member()?, scoped.xid().map(str::to_owned))))
-            else {
-                return Err(Refused::handback("token_refused"));
-            };
-            match (member.kind, xid) {
-                // Node's hybrid auth refuses an administrator's external-id
-                // token before it reads the conversation. Here that refusal
-                // (`xid_member`) waits for the token's membership: one whose
-                // row is gone, or an unknown conversation, is handed back.
-                (participant::Kind::Xid, Some(xid)) => Caller::Xid { member, xid },
-                (participant::Kind::Xid, None) => return Err(Refused::handback("token_refused")),
-                _ => {
-                    let subject = scoped.as_ref().and_then(|s| s.subject());
-                    rejoin = match (member.kind, subject) {
-                        (participant::Kind::Anonymous, _) => Some(NewParticipant {
-                            account: None,
-                            user: Some(member.uid()),
-                        }),
-                        (participant::Kind::StandardUser, Some(subject)) => Some(NewParticipant {
-                            account: Some((member.uid(), subject.to_owned())),
-                            user: Some(member.uid()),
-                        }),
-                        _ => None,
-                    };
-                    Caller::Member(member)
-                }
-            }
-        }
-        Some(auth) => match writer.verifier.verify(auth, &cid, now) {
-            Some(identity) => Caller::Member(identity),
-            None => return Err(Refused::handback("token_refused")),
-        },
-    };
-    if let Caller::Member(identity) = &caller
-        && writer.admins.contains(&identity.uid().0)
-    {
-        return Err(Refused::handback("admin"));
-    }
+    let ClassifiedCaller {
+        caller,
+        mut account,
+        mut rejoin,
+    } = classify_caller(
+        writer.verifier,
+        writer.admins,
+        writer.identity,
+        writer.first_contact,
+        req.headers.get("authorization"),
+        &cid,
+        named,
+        now,
+    )
+    .map_err(Refused::handback)?;
     // An ordinary member token's admission reads on the members' pool, as
     // before the identity switch existed. Every other caller reads on the
     // identity pool, whose work, finished or cut by the deadline, can never
@@ -1813,7 +1879,7 @@ async fn prepare(
         (_, None) => return Err(Refused::handback("identity_reads_unconfigured")),
     };
     let caller = Arc::new(caller);
-    let env = app.math_env.clone();
+    let env = math_env.to_owned();
     let started = tokio::time::Instant::now();
     let admission = tokio::time::timeout(writer.deadline, async {
         let cache = writer.priorities.clone();
@@ -1952,7 +2018,7 @@ async fn prepare(
     };
     let fields = match raw.parse_fields() {
         Ok(fields) => fields,
-        Err(_) => return Err(refused(route::parameter_error(app, req, res), "parameter")),
+        Err(_) => return Err(refused(parameter_error(res), "parameter")),
     };
     if !(i32::MIN as f64..=i32::MAX as f64).contains(&fields.tid) {
         return Err(refused(route::bad_gateway(), "tid_range"));
@@ -1989,6 +2055,9 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let Some(writer) = &app.post_votes else {
         return route::bad_gateway();
     };
+    let ingress = crate::http::REQUEST_START
+        .try_with(|at| *at)
+        .unwrap_or_else(|_| tokio::time::Instant::now());
     let Prepared {
         admitted,
         fields,
@@ -2040,9 +2109,24 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     // deadline without a receipt is explicitly unknown (202), never a failure
     // that nginx may replay.
     let fallback_pid = admitted.pid;
-    let reply_deadline = tokio::time::Instant::now() + writer.reply_deadline();
-    let task = tokio::spawn(lane.run(admitted, fields, reply_deadline));
-    match tokio::time::timeout_at(reply_deadline, task).await {
+    let end = ingress + wait::VOTE_REPLY;
+    let reply_deadline = if writer.wait {
+        end
+    } else {
+        end.min(tokio::time::Instant::now() + DISPATCH_DEADLINE)
+    };
+    let plan = VotePlan::new(writer, ingress);
+    let waiting = plan.waiting.clone();
+    // Keep the existing stop counter through a blocked response write too.
+    crate::http::hold_until_written(());
+    let mut task = tokio::spawn(lane.run(admitted, fields, reply_deadline, plan));
+    let mut answer = tokio::time::timeout_at(reply_deadline, &mut task).await;
+    // Without WAIT keep the old one-second reply for ordinary dispatch.
+    // A confirmed lock conflict gets the same protected wait either way.
+    if answer.is_err() && !writer.wait && waiting.load(Ordering::Acquire) {
+        answer = tokio::time::timeout_at(end, task).await;
+    }
+    match answer {
         Ok(Ok(Ok(Outcome::Success(body)))) => accepted(req, res, body),
         Ok(Ok(Ok(Outcome::Failure(status, code)))) => {
             route::fail_json(req, res, status, Js::Str(code.into()))
@@ -2078,6 +2162,7 @@ impl Dispatch {
         admitted: Admitted,
         fields: ParsedFields,
         reply_deadline: tokio::time::Instant,
+        plan: VotePlan,
     ) -> Result<Outcome> {
         dispatch(
             self.pool,
@@ -2090,6 +2175,7 @@ impl Dispatch {
             self.receipt,
             reply_deadline,
             self.active_dispatch,
+            plan,
         )
         .await
     }
@@ -2739,6 +2825,7 @@ async fn first_contact_vote(
     let reply_deadline = (tokio::time::Instant::now() + DISPATCH_DEADLINE).min(wait_until);
     let mut body = follow_on(
         lane.pool.clone(),
+        None,
         dispatch.reads.clone(),
         dispatch.background.clone(),
         admitted,
@@ -3377,9 +3464,8 @@ async fn dispatch(
     receipt: Arc<Mutex<Option<AcceptedVote>>>,
     reply_deadline: tokio::time::Instant,
     active_dispatch: ActiveDispatch,
+    plan: VotePlan,
 ) -> Result<Outcome> {
-    let a = admitted.clone();
-    let f = fields.clone();
     let alarm_after = DISPATCH_ACQUIRE_ALARM;
     #[cfg(all(test, feature = "db-tests"))]
     let observation = active_dispatch.observation.clone();
@@ -3389,38 +3475,18 @@ async fn dispatch(
         .and_then(|o| o.lock().unwrap().acquire_alarm_after)
         .unwrap_or(alarm_after);
     let (zid, tid) = (admitted.zid, fields.tid);
-    let alarm = Box::new(move || {
+    let alarm = move || {
         ACQUIRE_ALARM_HITS.fetch_add(1, Ordering::Relaxed);
         eprintln!(
             "{{\"event\":\"post_votes_writer_acquire_alarm\",\"alarmMs\":{},\"zid\":{zid},\"tid\":{tid}}}",
             alarm_after.as_millis()
         );
         #[cfg(all(test, feature = "db-tests"))]
-        if let Some(observation) = observation {
+        if let Some(observation) = &observation {
             observation.lock().unwrap().acquire_alarms += 1;
         }
-    });
-    let created = pool
-        .with_writer_transaction(Some((alarm_after, alarm)), TRANSACTION_BOUNDS, move |tx| {
-            match append_in_transaction(tx, &a, &f) {
-                Ok(vote) => Ok(db::WriterTx::Commit(Ok(vote))),
-                Err(error) => match error
-                    .downcast_ref::<postgres::Error>()
-                    .and_then(postgres::Error::code)
-                {
-                    Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => Ok(db::WriterTx::Abort(
-                        Err(Outcome::Failure(406, "polis_err_vote_duplicate")),
-                    )),
-                    Some(_) => Ok(db::WriterTx::Abort(Err(Outcome::Failure(
-                        500,
-                        "polis_err_vote",
-                    )))),
-                    // A broken connection can hide a write in flight.
-                    None => Err(error),
-                },
-            }
-        })
-        .await
+    };
+    let created = match plan.append(&pool, &admitted, &fields, (alarm_after, alarm)).await
         .inspect_err(|error| {
             if let Some(timeout) = error.downcast_ref::<db::DispatchedAcquireTimeout>() {
                 eprintln!(
@@ -3428,26 +3494,35 @@ async fn dispatch(
                     timeout.waited.as_millis()
                 );
             }
-        })?;
-    let created = match created {
-        Ok(created) => created,
-        Err(outcome) => return Ok(outcome),
+        })? {
+        Attempt::Stored(created) => created,
+        Attempt::Failed(outcome) => return Ok(outcome),
+        Attempt::Locked => return Ok(Outcome::Failure(500, FAILED_WRITE)),
     };
     *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(created.clone());
+    let fallback = degraded(admitted.pid, created.clone(), fields.starred.is_some());
+    let reply_deadline = if plan.waiting.load(Ordering::Acquire) {
+        plan.ingress + wait::VOTE_REPLY
+    } else {
+        reply_deadline
+    };
+    let follow = follow_on(
+        pool,
+        Some(&plan.slots),
+        reads,
+        background,
+        admitted,
+        fields,
+        created,
+        env,
+        unit,
+        reply_deadline,
+        &active_dispatch,
+    );
     Ok(Outcome::Success(
-        follow_on(
-            pool,
-            reads,
-            background,
-            admitted,
-            fields,
-            created,
-            env,
-            unit,
-            reply_deadline,
-            &active_dispatch,
-        )
-        .await,
+        tokio::time::timeout_at(plan.ingress + wait::VOTE_REPLY, follow)
+            .await
+            .unwrap_or(fallback),
     ))
 }
 
@@ -3459,6 +3534,7 @@ async fn dispatch(
 #[allow(clippy::too_many_arguments)]
 async fn follow_on(
     star_pool: Arc<db::Pool>,
+    slots: Option<&VoteSlots>,
     reads: Arc<db::Pool>,
     background: Arc<NotificationPool>,
     admitted: Admitted,
@@ -3481,8 +3557,21 @@ async fn follow_on(
     let lang = fields.lang.clone();
     if fields.starred.is_some() {
         let a = admitted.clone();
+        // Optional work must never take the connection reserved for a
+        // lock wait. Keep the permit through the blocking call even if
+        // the response deadline drops the awaiting future.
+        let permit = match slots {
+            Some(slots) => match slots.fast.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return body,
+            },
+            None => None,
+        };
         if star_pool
-            .with(move |c| star(c, &a, &fields, created.created))
+            .with(move |c| {
+                let _permit = permit;
+                star(c, &a, &fields, created.created)
+            })
             .await
             .is_err()
         {
@@ -3889,6 +3978,7 @@ pub(crate) fn health(app: &App) -> Js {
             "handedBackUnlisted",
             Js::Num(UNLISTED_HANDED_BACK.load(Ordering::Relaxed) as f64),
         );
+        classify::write_health(&mut body);
     }
     for (key, value) in [
         ("served", &SERVED),
