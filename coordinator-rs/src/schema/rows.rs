@@ -571,6 +571,17 @@ row! {
 }
 
 row! {
+    MathRoutingLatestRow, "math_routing_latest", "server/postgres/migrations/000061_add_math_routing_latest.sql:31";
+    env: String => ("env", "text", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:32"),
+    zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:33"),
+    chain_key: String => ("chain_key", "text", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:34"),
+    job_id: PgUuid => ("job_id", "uuid", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:35"),
+    root_job_id: PgUuid => ("root_job_id", "uuid", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:36"),
+    order_key: i64 => ("order_key", "int8", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:37"),
+    updated_at: PgTimestamp => ("updated_at", "timestamptz", false, "server/postgres/migrations/000061_add_math_routing_latest.sql:38"),
+}
+
+row! {
     MathMainRow, "math_main", "server/postgres/migrations/000000_initial.sql:658";
     zid: i32 => ("zid", "int4", false, "server/postgres/migrations/000000_initial.sql:659"),
     math_env: String => ("math_env", "varchar", false, "server/postgres/migrations/000000_initial.sql:660"),
@@ -1601,6 +1612,12 @@ pub const TABLES: &[Table] = &[
         columns: MathReportCorrelationmatrixRow::COLUMNS,
         roundtrip: roundtrip::<MathReportCorrelationmatrixRow>,
         decode: decode::<MathReportCorrelationmatrixRow>,
+    },
+    Table {
+        name: "math_routing_latest",
+        columns: MathRoutingLatestRow::COLUMNS,
+        roundtrip: roundtrip::<MathRoutingLatestRow>,
+        decode: decode::<MathRoutingLatestRow>,
     },
     Table {
         name: "math_ticks",
