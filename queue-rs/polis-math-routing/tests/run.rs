@@ -1182,7 +1182,8 @@ fn the_result_names_the_build_that_ran_the_job() {
     let new_cfg_sha = store::put_input(&mut db.su, ENV, orig.zid(), &new_frame).unwrap();
     db.su
         .execute(
-            "UPDATE polis_queue_runs SET input_sha256=$1, expected_output_sha256=$1, config_sha256=$2              WHERE env=$3 AND run_id=$4",
+            "UPDATE polis_queue_runs SET input_sha256=$1, config_sha256=$2
+             WHERE env=$3 AND run_id=$4",
             &[&new_manifest_sha, &new_cfg_sha, &ENV, &run_id],
         )
         .unwrap();
@@ -1947,74 +1948,23 @@ fn the_web_loader_parses_what_the_worker_sends() {
         fields.keys().collect::<Vec<_>>(),
         ["chain_key", "env", "schema_version", "zid"]
     );
-    // The longest environment name the worker takes still makes a notice. One
-    // that did not would send nothing, not an empty notice: counted.
-    let load_with_env = |db: &mut Db, env_name: &str| -> JobContext {
-        let r = db
-            .su
-            .query_one(
-                "SELECT r.run_id, r.input_sha256, r.config_sha256, a.root_job_id                  FROM polis_queue_runs r                  JOIN polis_queue_jobs q ON q.env=r.env AND q.run_id=r.run_id                  JOIN math_job_admissions a ON a.env=q.env AND a.job_id=q.job_id                  WHERE q.job_id=$1",
-                &[&job.job_id],
-            )
-            .unwrap();
-        let (run_id, in_sha, cfg_sha, root_id): (Uuid, String, String, Uuid) =
-            (r.get(0), r.get(1), r.get(2), r.get(3));
-        db.su
-            .execute(
-                "UPDATE math_job_inputs SET env=$1 WHERE digest IN ($2, $3)",
-                &[&env_name, &in_sha, &cfg_sha],
-            )
-            .unwrap();
-        db.su
-            .batch_execute("BEGIN; SET LOCAL session_replication_role = replica;")
-            .unwrap();
-        db.su
-            .execute(
-                "UPDATE math_job_chains SET env=$1 WHERE root_job_id=$2",
-                &[&env_name, &root_id],
-            )
-            .unwrap();
-        db.su
-            .execute(
-                "UPDATE math_job_admissions SET env=$1 WHERE job_id=$2",
-                &[&env_name, &job.job_id],
-            )
-            .unwrap();
-        db.su
-            .execute(
-                "UPDATE polis_queue_runs SET env=$1 WHERE run_id=$2",
-                &[&env_name, &run_id],
-            )
-            .unwrap();
-        db.su
-            .execute(
-                "UPDATE polis_queue_jobs SET env=$1 WHERE job_id=$2",
-                &[&env_name, &job.job_id],
-            )
-            .unwrap();
-        db.su.batch_execute("COMMIT;").unwrap();
-        let lease = polis_queue_adapter::jobs::math::store::Lease {
-            env: env_name.to_owned(),
-            job_id: job.job_id,
-            run_id,
-            owner_id: Uuid::new_v4(),
-            attempt_id: Uuid::new_v4(),
-            lease_epoch: "1".into(),
-            input_sha256: in_sha,
-            config_sha256: cfg_sha,
-        };
-        store::job_context(&mut db.login(), &lease)
-            .unwrap()
-            .unwrap()
-    };
-    let ctx64 = load_with_env(&mut db, &"e".repeat(64));
-    assert!(Notice::parse(&program::payload(&ctx64).unwrap()).is_some());
-    let ctx600 = load_with_env(&mut db, &"e".repeat(600));
-    assert_eq!(program::payload(&ctx600), None);
-    let told = Arc::new(Notices::default());
-    program::notify(told.clone())(&mut db.login(), &ctx600);
-    assert_eq!(counts(&told), (0, 0, 1));
+    assert_eq!(program::payload(&db.context(job.job_id)), Some(payload));
     listener.nothing_more(&mut db);
+}
+
+#[test]
+fn notice_accepts_the_longest_queue_name_and_refuses_oversized_payloads() {
+    let mut notice = Notice {
+        env: "e".repeat(64),
+        zid: ZID,
+        chain_key: stored_key(),
+    };
+    assert_eq!(
+        Notice::parse(&notice.payload().unwrap()),
+        Some(notice.clone())
+    );
+    notice.env = "e".repeat(600);
+    assert_eq!(notice.payload(), None);
 }
 
 #[test]

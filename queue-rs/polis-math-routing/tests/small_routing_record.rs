@@ -11,6 +11,7 @@
 //! 2. Lease expiry, tied/lower order zero-row CAS rollback (never reporting
 //!    success and rolling back inputs/results/logs/finalize atomically), and
 //!    checked `i64::MAX` overflow refusal.
+//! 3. A second valid frame cannot change the order of a claimed job.
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -259,6 +260,63 @@ fn admit_pass(db: &Db, s: &RoutingSettings) -> admission::PassReport {
     let mut w = db.worker_client();
     let mut pool = db.pool();
     admission::pass(&mut w, &mut pool, s).unwrap()
+}
+
+#[test]
+fn alternate_frame_cannot_advance_the_admitted_order() {
+    let mut db = Db::new();
+    let s = settings_for(&[101]);
+    let key = s.chain_key(101, &RuleConfig::StoredWeights1);
+    db.write_python_tick(101, 5);
+    assert_eq!(admit_pass(&db, &s).admitted().len(), 1);
+    let (lease, genuine) = db.claim_one(Uuid::new_v4()).unwrap();
+    assert_eq!(genuine.order_key(), 5);
+    let out = db.compute_with(&genuine, polis_math_routing::CODE_DIGEST);
+
+    // Stage a second valid frame through the same login. Change only the
+    // config digest on a copy of the lease and load its matching context.
+    let mut c = db.worker_client();
+    let body = store::input(&mut c, ENV, 101, &lease.config_sha256)
+        .unwrap()
+        .unwrap();
+    let mut frame: store::AdmissionFrame = serde_json::from_slice(&body).unwrap();
+    frame.order_key = i64::MAX;
+    let mut altered = lease.clone();
+    altered.config_sha256 =
+        store::put_input(&mut c, ENV, 101, &serde_json::to_vec(&frame).unwrap()).unwrap();
+    let alternate = store::job_context(&mut c, &altered).unwrap().unwrap();
+    assert_eq!(alternate.order_key(), i64::MAX);
+
+    let counts = |db: &mut Db| {
+        [
+            db.count("SELECT count(*) FROM polis_queue_jobs WHERE state='running'"),
+            db.count("SELECT count(*) FROM math_job_results"),
+            db.count("SELECT count(*) FROM math_job_inputs"),
+            db.count("SELECT count(*) FROM polis_queue_logs"),
+            db.count("SELECT count(*) FROM math_routing_latest"),
+        ]
+    };
+    let before = counts(&mut db);
+    assert_eq!(
+        store::finish(&mut c, &altered, &alternate, &out).unwrap(),
+        Finish::Fenced
+    );
+    assert_eq!(counts(&mut db), before);
+    assert!(db.latest_view_row(101, &key).is_none());
+
+    db.write_python_tick(101, 6);
+    assert!(admit_pass(&db, &s).admitted().is_empty());
+    assert!(matches!(
+        store::finish(&mut c, &lease, &genuine, &out).unwrap(),
+        Finish::Succeeded { .. }
+    ));
+    let current = db.latest_view_row(101, &key).unwrap();
+    assert_eq!(
+        (current.0, current.2, current.4),
+        (lease.job_id, 5, Some(5))
+    );
+    assert_eq!(admit_pass(&db, &s).admitted().len(), 1);
+    assert!(admit_pass(&db, &s).admitted().is_empty());
 }
 
 /// Exercises the full section 6 rolling-upgrade scenario on real PostgreSQL:
@@ -514,7 +572,12 @@ fn expiry_ties_zero_row_cas_rollback_and_order_overflow() {
         // in the fixture while keeping the genuine admitted `ctx_tie` untouched.
         db.su
             .batch_execute(&format!(
-                "BEGIN;                  SET LOCAL session_replication_role = replica;                  UPDATE public.math_job_results SET order_key = {competing_order}                    WHERE env = '{ENV}' AND job_id = '{}';                  UPDATE public.math_routing_latest SET order_key = {competing_order}                    WHERE env = '{ENV}' AND zid = 101 AND chain_key = '{}';                  COMMIT;",
+                "BEGIN;
+                 UPDATE public.math_job_results SET order_key = {competing_order}
+                   WHERE env = '{ENV}' AND job_id = '{}';
+                 UPDATE public.math_routing_latest SET order_key = {competing_order}
+                   WHERE env = '{ENV}' AND zid = 101 AND chain_key = '{}';
+                 COMMIT;",
                 ctx50.job_id(),
                 key_101.as_str(),
             ))
@@ -550,7 +613,12 @@ fn expiry_ties_zero_row_cas_rollback_and_order_overflow() {
     // admitted order_key (52 > 50) commits cleanly!
     db.su
         .batch_execute(&format!(
-            "BEGIN;              SET LOCAL session_replication_role = replica;              UPDATE public.math_job_results SET order_key = 50                WHERE env = '{ENV}' AND job_id = '{}';              UPDATE public.math_routing_latest SET order_key = 50                WHERE env = '{ENV}' AND zid = 101 AND chain_key = '{}';              COMMIT;",
+            "BEGIN;
+             UPDATE public.math_job_results SET order_key = 50
+               WHERE env = '{ENV}' AND job_id = '{}';
+             UPDATE public.math_routing_latest SET order_key = 50
+               WHERE env = '{ENV}' AND zid = 101 AND chain_key = '{}';
+             COMMIT;",
             ctx50.job_id(),
             key_101.as_str(),
         ))
