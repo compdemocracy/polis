@@ -59,3 +59,4 @@
 000058_store_blocs_inputs.sql additive
 000059_derived_queue_by_operation.sql additive
 000060_add_report_page_readers.sql additive
+000061_add_math_routing_latest.sql additive
