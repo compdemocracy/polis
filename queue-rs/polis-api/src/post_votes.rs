@@ -844,6 +844,7 @@ struct Admitted {
     active: bool,
     // Retain the validated generation until the dispatched work completes.
     _priority_lease: Option<Arc<writer_priorities::Weights>>,
+    stored_plan: Option<crate::routing_weights::cache::PlanRef>,
     priorities: Arc<writer_priorities::Cache>,
     follow_on: Arc<FollowOnLane>,
 }
@@ -965,6 +966,7 @@ const TOKENLESS_BOUNDS: join::Bounds = join::Bounds {
 
 /// Admission's reads. A refusal is Ok(Err(turned)); with the identity switch
 /// off every one is handed back.
+#[cfg(all(test, feature = "db-tests"))]
 #[allow(clippy::too_many_arguments)]
 fn admit(
     c: &mut Client,
@@ -977,6 +979,37 @@ fn admit(
     cache: Arc<writer_priorities::Cache>,
     follow_on: Arc<FollowOnLane>,
 ) -> Result<Result<(Admitted, writer_priorities::Snapshot), Turned>> {
+    match admit_with_stored(
+        c,
+        cid,
+        caller,
+        identity_on,
+        first_contact,
+        admins,
+        env,
+        cache,
+        None,
+        follow_on,
+    )? {
+        Ok((admitted, Some(snapshot))) => Ok(Ok((admitted, snapshot))),
+        Ok((_, None)) => anyhow::bail!("missing priority snapshot without stored weights"),
+        Err(turned) => Ok(Err(turned)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_with_stored(
+    c: &mut Client,
+    cid: &str,
+    caller: &Caller,
+    identity_on: bool,
+    first_contact: bool,
+    admins: &[i32],
+    env: &str,
+    cache: Arc<writer_priorities::Cache>,
+    stored_weights: Option<&crate::routing_weights::start::StoredScores>,
+    follow_on: Arc<FollowOnLane>,
+) -> Result<Result<(Admitted, Option<writer_priorities::Snapshot>), Turned>> {
     let Some(zid) = db::zid_for_conversation_id(c, cid)? else {
         return Ok(Err(Turned::Back("unknown_conversation")));
     };
@@ -1073,13 +1106,16 @@ fn admit(
             return Ok(Err(Turned::Back("xid_allowlist")));
         }
     }
-    // Carry a remembered budget refusal through the pool as an admission
-    // decision. The pool maps query and connection errors to unavailable.
-    let snapshot = match cache.snapshot(c, zid, env) {
-        Err(error) if error.is::<writer_priorities::CacheOverBudget>() => {
-            return Ok(Err(Turned::Back(PRIORITIES_OVER_BUDGET)));
+    let stored_plan = stored_weights.and_then(|scores| scores.lookup_plan(zid).ok());
+    let snapshot = if stored_plan.is_some() {
+        None
+    } else {
+        match cache.snapshot(c, zid, env) {
+            Err(error) if error.is::<writer_priorities::CacheOverBudget>() => {
+                return Ok(Err(Turned::Back(PRIORITIES_OVER_BUDGET)));
+            }
+            result => Some(result?),
         }
-        result => result?,
     };
     Ok(Ok((
         Admitted {
@@ -1088,6 +1124,7 @@ fn admit(
             uid: identity.uid().0,
             active: row.try_get::<_, Option<bool>>(0)?.unwrap_or(false),
             _priority_lease: None,
+            stored_plan,
             priorities: cache,
             follow_on,
         },
@@ -1393,9 +1430,23 @@ fn next_selecting(
     if let Some(observed) = observed.as_deref() {
         tids.retain(|tid| *tid != observed.voted);
     }
-    let snapshot = a.priorities.snapshot(c, a.zid, env)?;
-    let weights_tick = snapshot.tick();
-    let weights = snapshot.validate()?;
+    let stored_draw = if observed.is_none() && !tids.is_empty() {
+        a.stored_plan
+            .as_ref()
+            .and_then(|held| held.plan().draw(&tids, unit).ok())
+            .map(|plan_draw| (plan_draw.drawn().index(), plan_draw.drawn().random_n()))
+    } else {
+        None
+    };
+    let use_stored_only =
+        observed.is_none() && a.stored_plan.is_some() && (tids.is_empty() || stored_draw.is_some());
+    let (weights_tick, weights) = if use_stored_only {
+        (None, None)
+    } else {
+        let snapshot = a.priorities.snapshot(c, a.zid, env)?;
+        let tick = snapshot.tick();
+        (tick, Some(snapshot.validate()?))
+    };
     let counts = match observed.as_deref() {
         None => c.query_one(
             "with v as (select * from votes_latest_unique where zid=$1 and pid=$2),
@@ -1417,14 +1468,22 @@ fn next_selecting(
     if let Some(observed) = observed.as_deref_mut() {
         observed.candidates.clone_from(&tids);
         observed.weights_tick = weights_tick;
-        if observed.compare {
+        if observed.compare
+            && let Some(weights) = &weights
+        {
             observed.weights = Some(observe::compare::DrawWeights(weights.clone()));
         }
     }
     if tids.is_empty() {
         return Ok(None);
     }
-    let (index, random) = weights.select(&tids, unit)?;
+    let (index, random) = match stored_draw {
+        Some(pair) => pair,
+        None => weights
+            .as_deref()
+            .context("missing fallback priority weights")?
+            .select(&tids, unit)?,
+    };
     let selected = c.query_one(
         "select * from comments where zid=$1 and tid=$2",
         &[&a.zid, &tids[index]],
@@ -1715,7 +1774,12 @@ async fn prepare(
     req: &Request,
     res: Res,
 ) -> Result<Prepared, Box<Refused>> {
-    prepare_read_only(&app.math_env, writer, req, res, |res| {
+    let stored_weights = if app.post_votes_observe.is_none() {
+        app.post_votes_stored_weights.clone()
+    } else {
+        None
+    };
+    prepare_read_only(&app.math_env, writer, stored_weights, req, res, |res| {
         route::parameter_error(app, req, res)
     })
     .await
@@ -1827,6 +1891,7 @@ fn classify_caller(
 async fn prepare_read_only(
     math_env: &str,
     writer: Admission<'_>,
+    stored_weights: Option<Arc<crate::routing_weights::start::StoredScores>>,
     req: &Request,
     res: Res,
     parameter_error: impl FnOnce(Res) -> Outgoing,
@@ -1888,9 +1953,10 @@ async fn prepare_read_only(
         let first_contact_on = writer.first_contact;
         let admins = writer.admins.to_vec();
         let admit_caller = caller.clone();
+        let admit_stored = stored_weights.clone();
         let prepared = pool
             .with(move |c| {
-                admit(
+                admit_with_stored(
                     c,
                     &cid,
                     &admit_caller,
@@ -1899,6 +1965,7 @@ async fn prepare_read_only(
                     &admins,
                     &env,
                     cache,
+                    admit_stored.as_deref(),
                     follow_on,
                 )
             })
@@ -1926,19 +1993,21 @@ async fn prepare_read_only(
         // Parsing, coalescing and shape validation hold no admission SQL
         // slot. A timed-out first caller can leave the generation warming,
         // but cannot retain a connection or dispatch a vote afterwards.
-        admitted._priority_lease = Some(
-            match tokio::task::spawn_blocking(move || snapshot.validate()).await {
-                Ok(Ok(weights)) => weights,
-                Ok(Err(error)) if error.is::<writer_priorities::CacheBusy>() => {
-                    return Err(Turned::Back("priorities_busy"));
-                }
-                Ok(Err(error)) if error.is::<writer_priorities::CacheOverBudget>() => {
-                    return Err(Turned::Back(PRIORITIES_OVER_BUDGET));
-                }
-                Ok(Err(_)) => return Err(Turned::Back("priorities_invalid")),
-                Err(_) => return Err(Turned::Back("admission_unavailable")),
-            },
-        );
+        if let Some(snapshot) = snapshot {
+            admitted._priority_lease = Some(
+                match tokio::task::spawn_blocking(move || snapshot.validate()).await {
+                    Ok(Ok(weights)) => weights,
+                    Ok(Err(error)) if error.is::<writer_priorities::CacheBusy>() => {
+                        return Err(Turned::Back("priorities_busy"));
+                    }
+                    Ok(Err(error)) if error.is::<writer_priorities::CacheOverBudget>() => {
+                        return Err(Turned::Back(PRIORITIES_OVER_BUDGET));
+                    }
+                    Ok(Err(_)) => return Err(Turned::Back("priorities_invalid")),
+                    Err(_) => return Err(Turned::Back("admission_unavailable")),
+                },
+            );
+        }
         Ok::<_, Turned>(admitted)
     })
     .await;
@@ -1959,6 +2028,9 @@ async fn prepare_read_only(
                 uid: 0,
                 active,
                 _priority_lease: None,
+                stored_plan: stored_weights
+                    .as_deref()
+                    .and_then(|scores| scores.lookup_plan(zid).ok()),
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }
@@ -1976,6 +2048,9 @@ async fn prepare_read_only(
                 uid: 0,
                 active,
                 _priority_lease: None,
+                stored_plan: stored_weights
+                    .as_deref()
+                    .and_then(|scores| scores.lookup_plan(zid).ok()),
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }

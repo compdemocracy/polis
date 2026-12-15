@@ -269,29 +269,30 @@ impl Db {
         store::chain(&mut self.su, ENV, root).unwrap().unwrap()
     }
 
-    /// The context a claim of this job gives its step.
+    /// The context a claim of this job gives its step, read through `store::job_context`.
     fn context(&mut self, job: Uuid) -> JobContext {
-        let a = store::admission(&mut self.su, ENV, job).unwrap().unwrap();
-        let chain = self.chain(a.root_job_id);
-        let digest: String = self.scalar(
-            "SELECT r.input_sha256 FROM polis_queue_runs r JOIN polis_queue_jobs q
-             ON q.env=r.env AND q.run_id=r.run_id WHERE q.env=$1 AND q.job_id=$2",
-            &[&ENV, &job],
-        );
-        let manifest = self.input(&digest);
-        let m: Value = serde_json::from_slice(&manifest).unwrap();
-        JobContext {
+        let row = self
+            .su
+            .query_one(
+                "SELECT r.run_id, r.input_sha256, r.config_sha256 FROM polis_queue_runs r
+                 JOIN polis_queue_jobs q ON q.env=r.env AND q.run_id=r.run_id
+                 WHERE q.env=$1 AND q.job_id=$2",
+                &[&ENV, &job],
+            )
+            .unwrap();
+        let lease = polis_queue_adapter::jobs::math::store::Lease {
             env: ENV.into(),
             job_id: job,
-            zid: a.zid,
-            kind: chain.kind,
-            root_job_id: a.root_job_id,
-            chain_key: chain.chain_key,
-            source_id: a.source_id,
-            order_key: m["capture"]["math_tick"].as_i64().unwrap(),
-            previous_job_id: a.previous_job_id,
-            manifest,
-        }
+            run_id: row.get(0),
+            owner_id: Uuid::new_v4(),
+            attempt_id: Uuid::new_v4(),
+            lease_epoch: "1".into(),
+            input_sha256: row.get(1),
+            config_sha256: row.get(2),
+        };
+        store::job_context(&mut self.login(), &lease)
+            .unwrap()
+            .unwrap()
     }
 }
 
@@ -592,7 +593,7 @@ fn a_lost_lease_write_writes_nothing() {
         let mut su = Client::connect(&su, NoTls).unwrap();
         su.execute(
             "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2",
-            &[&ENV, &job.job_id],
+            &[&ENV, &job.job_id()],
         )
         .unwrap();
         su.query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])
@@ -950,7 +951,7 @@ fn the_stored_output_is_read_by_the_web_loaders_statement_and_reader() {
     let statement = loader_statement();
     // As the loader's role: the view and nothing else.
     db.su
-        .batch_execute("SET ROLE polis_routing_reader")
+        .batch_execute("SET ROLE polis_routing_latest_reader")
         .unwrap();
     for rule in rules {
         let key = routing_chain_key(ZID, LABEL, &rule.digest()).to_hex();
@@ -1122,13 +1123,13 @@ fn what_runs_after_a_commit_sees_the_result_and_cannot_change_the_outcome() {
         let seen = store::result(
             &mut Client::connect(&other, NoTls).unwrap(),
             ENV,
-            job.job_id,
+            job.job_id(),
         )
         .unwrap()
         .is_some();
         to.lock()
             .unwrap()
-            .push((job.zid, job.chain_key.as_str().to_owned(), seen));
+            .push((job.zid(), job.chain_key().as_str().to_owned(), seen));
     }));
     for tick in [1, 2] {
         db.python(tick, &document(tick));
@@ -1156,13 +1157,36 @@ fn the_result_names_the_build_that_ran_the_job() {
     let mut db = Db::new();
     db.python(1, &document(1));
     let job = admit_one(&db);
-    // An earlier build admitted it: its manifest names that build.
-    let mut ctx = db.context(job.job_id);
-    let mut manifest: Value = serde_json::from_slice(&ctx.manifest).unwrap();
+    // An earlier build admitted it: update the stored manifest and bound frame
+    // in the fixture, then load the verified context through `store::job_context`.
+    let orig = db.context(job.job_id);
+    let mut manifest: Value = serde_json::from_slice(orig.manifest()).unwrap();
     let earlier = "ab".repeat(32);
     assert_eq!(manifest["code_digest"], json!(CODE_DIGEST));
     manifest["code_digest"] = json!(earlier);
-    ctx.manifest = serde_json::to_vec(&manifest).unwrap();
+    let new_manifest = serde_json::to_vec(&manifest).unwrap();
+    let new_manifest_sha = store::put_input(&mut db.su, ENV, orig.zid(), &new_manifest).unwrap();
+    let (run_id, old_cfg): (Uuid, String) = {
+        let r = db
+            .su
+            .query_one(
+                "SELECT r.run_id, r.config_sha256 FROM polis_queue_runs r                  JOIN polis_queue_jobs q ON q.env=r.env AND q.run_id=r.run_id                  WHERE q.env=$1 AND q.job_id=$2",
+                &[&ENV, &job.job_id],
+            )
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    let mut frame: Value = serde_json::from_slice(&db.input(&old_cfg)).unwrap();
+    frame["manifest_sha256"] = json!(new_manifest_sha);
+    let new_frame = serde_json::to_vec(&frame).unwrap();
+    let new_cfg_sha = store::put_input(&mut db.su, ENV, orig.zid(), &new_frame).unwrap();
+    db.su
+        .execute(
+            "UPDATE polis_queue_runs SET input_sha256=$1, expected_output_sha256=$1, config_sha256=$2              WHERE env=$3 AND run_id=$4",
+            &[&new_manifest_sha, &new_cfg_sha, &ENV, &run_id],
+        )
+        .unwrap();
+    let ctx = db.context(job.job_id);
     let step = RoutingStep::new(SourceLimits::default());
     let read = step.read(&mut db.login(), &ctx).unwrap();
     let out = step.run(&ctx, read).unwrap();
@@ -1216,7 +1240,7 @@ fn late_timeout_after_reaping_preserves_recovery() {
     let url = url_for(&db.name, "postgres");
     let mut late = db.worker_of(
         during(move |ctx| {
-            expire(&mut Client::connect(&url, NoTls).unwrap(), ctx.job_id);
+            expire(&mut Client::connect(&url, NoTls).unwrap(), ctx.job_id());
             std::thread::sleep(Duration::from_secs(2));
             None
         }),
@@ -1796,7 +1820,7 @@ impl Listener {
         let mut client = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
         client
             .batch_execute(&format!(
-                "SET ROLE polis_routing_reader; LISTEN {NOTIFY_CHANNEL}"
+                "SET ROLE polis_routing_latest_reader; LISTEN {NOTIFY_CHANNEL}"
             ))
             .unwrap();
         Self {
@@ -1925,13 +1949,70 @@ fn the_web_loader_parses_what_the_worker_sends() {
     );
     // The longest environment name the worker takes still makes a notice. One
     // that did not would send nothing, not an empty notice: counted.
-    let mut ctx = db.context(job.job_id);
-    ctx.env = "e".repeat(64);
-    assert!(Notice::parse(&program::payload(&ctx).unwrap()).is_some());
-    ctx.env = "e".repeat(600);
-    assert_eq!(program::payload(&ctx), None);
+    let load_with_env = |db: &mut Db, env_name: &str| -> JobContext {
+        let r = db
+            .su
+            .query_one(
+                "SELECT r.run_id, r.input_sha256, r.config_sha256, a.root_job_id                  FROM polis_queue_runs r                  JOIN polis_queue_jobs q ON q.env=r.env AND q.run_id=r.run_id                  JOIN math_job_admissions a ON a.env=q.env AND a.job_id=q.job_id                  WHERE q.job_id=$1",
+                &[&job.job_id],
+            )
+            .unwrap();
+        let (run_id, in_sha, cfg_sha, root_id): (Uuid, String, String, Uuid) =
+            (r.get(0), r.get(1), r.get(2), r.get(3));
+        db.su
+            .execute(
+                "UPDATE math_job_inputs SET env=$1 WHERE digest IN ($2, $3)",
+                &[&env_name, &in_sha, &cfg_sha],
+            )
+            .unwrap();
+        db.su
+            .batch_execute("BEGIN; SET LOCAL session_replication_role = replica;")
+            .unwrap();
+        db.su
+            .execute(
+                "UPDATE math_job_chains SET env=$1 WHERE root_job_id=$2",
+                &[&env_name, &root_id],
+            )
+            .unwrap();
+        db.su
+            .execute(
+                "UPDATE math_job_admissions SET env=$1 WHERE job_id=$2",
+                &[&env_name, &job.job_id],
+            )
+            .unwrap();
+        db.su
+            .execute(
+                "UPDATE polis_queue_runs SET env=$1 WHERE run_id=$2",
+                &[&env_name, &run_id],
+            )
+            .unwrap();
+        db.su
+            .execute(
+                "UPDATE polis_queue_jobs SET env=$1 WHERE job_id=$2",
+                &[&env_name, &job.job_id],
+            )
+            .unwrap();
+        db.su.batch_execute("COMMIT;").unwrap();
+        let lease = polis_queue_adapter::jobs::math::store::Lease {
+            env: env_name.to_owned(),
+            job_id: job.job_id,
+            run_id,
+            owner_id: Uuid::new_v4(),
+            attempt_id: Uuid::new_v4(),
+            lease_epoch: "1".into(),
+            input_sha256: in_sha,
+            config_sha256: cfg_sha,
+        };
+        store::job_context(&mut db.login(), &lease)
+            .unwrap()
+            .unwrap()
+    };
+    let ctx64 = load_with_env(&mut db, &"e".repeat(64));
+    assert!(Notice::parse(&program::payload(&ctx64).unwrap()).is_some());
+    let ctx600 = load_with_env(&mut db, &"e".repeat(600));
+    assert_eq!(program::payload(&ctx600), None);
     let told = Arc::new(Notices::default());
-    program::notify(told.clone())(&mut db.login(), &ctx);
+    program::notify(told.clone())(&mut db.login(), &ctx600);
     assert_eq!(counts(&told), (0, 0, 1));
     listener.nothing_more(&mut db);
 }
@@ -1964,7 +2045,7 @@ fn a_lost_lease_write_sends_no_notification() {
         let su = url_for(&db.name, "postgres");
         let mut w = db.worker_of(
             during(move |job| {
-                expire(&mut Client::connect(&su, NoTls).unwrap(), job.job_id);
+                expire(&mut Client::connect(&su, NoTls).unwrap(), job.job_id());
                 if early {
                     std::thread::sleep(Duration::from_secs(3));
                 }

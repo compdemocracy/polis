@@ -304,7 +304,9 @@ pub struct App {
     pub next_comment_priorities: Arc<crate::next_comment::Priorities>,
     pub next_comment_db: Option<Arc<Pool>>,
     pub next_comment_plain: bool,
+    pub next_comment_stored_weights: Option<Arc<crate::routing_weights::start::StoredScores>>,
     pub post_votes: Option<crate::post_votes::Writer>,
+    pub post_votes_stored_weights: Option<Arc<crate::routing_weights::start::StoredScores>>,
     /// The live comment handler. Off unless POLIS_API_POST_COMMENTS=1.
     pub post_comments: Option<crate::post_comments::Writer>,
     /// The vote writer in observe mode: built only by the shadow role.
@@ -589,7 +591,9 @@ impl App {
             next_comment_priorities: Arc::new(crate::next_comment::Priorities::new(cfg.cache_size)),
             next_comment_db: None,
             next_comment_plain: false,
+            next_comment_stored_weights: None,
             post_votes: None,
+            post_votes_stored_weights: None,
             post_comments: None,
             post_votes_observe: None,
             post_comments_observe: None,

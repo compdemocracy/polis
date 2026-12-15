@@ -51,7 +51,12 @@ fn store(scores: &Db, job: u8, order_key: i64) {
         job,
         order_key,
     };
-    insert_output(&mut su, at, &small(), &json!({"skipped_updates": 0}));
+    insert_output(
+        &mut su,
+        at,
+        &small(),
+        &json!({"math_tick": order_key, "skipped_updates": 0}),
+    );
     let notice = Notice {
         env: ENV.into(),
         zid: chain.zid,
@@ -93,7 +98,7 @@ fn started(
     (shadow_app(connector(db), Some(observer)), scores)
 }
 
-fn wait(what: &str, ok: impl Fn() -> bool) {
+fn wait(what: &str, mut ok: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(15);
     while !ok() {
         assert!(Instant::now() < until, "timed out waiting for {what}");
@@ -493,7 +498,7 @@ fn a_refused_login_leaves_todays_comparison() {
             let value: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(value["outcome"], "would_serve", "{line}");
             assert_eq!(value["agrees_with_today"], true, "{line}");
-            assert_eq!(value["routing_stored"], "no_plan", "{line}");
+            assert_eq!(value["routing_stored"], "stale_refresh", "{line}");
         }
         assert_eq!(said(&lines, "routing_weights_load"), 0);
         scores.stop();
@@ -530,5 +535,556 @@ fn the_codes_are_read_again_only_after_a_failure() {
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(said(&lines, not_read), failed);
     assert_eq!(said(&lines, "routing_weights_starting"), 1);
+    scores.stop();
+}
+
+/// Three-endpoint lock-witness test (kept intact, plus exact stored vote sign
+/// through `StorageConvention::CURRENT.encode(VoteChoice::Agree)` and exact
+/// loader backend PID change witness after `pg_terminate_backend`):
+/// 1. Simultaneous `POST /api/v3/votes`, `POST /api/v3/comments`, and
+///    `GET /api/v3/nextComment` under a real ungranted `ACCESS EXCLUSIVE` lock
+///    on `public.math_routing_latest` (`pg_locks` `NOT granted > 0` at both
+///    entry AND exit, finishing `< 500 ms`),
+/// 2. Busy cache write lock cold fallback returning valid `nextComment`,
+/// 3. Warm-to-invalid replacement eviction + cold fallback,
+/// 4. Exact durable vote rows (`StorageConvention::CURRENT.encode(VoteChoice::Agree)`)
+///    and comment texts, zero routing SQL on participation pools, zero stuck
+///    writer slots,
+/// 5. Lost notice recovery via periodic reconciliation,
+/// 6. Loader backend termination -> new backend PID -> post-reconnect notice.
+#[test]
+fn serving_reader_isolation_and_degraded_fallback_across_all_three_endpoints() {
+    use crate::post_comments::tests::database as comments;
+    use crate::votes::{StorageConvention, VoteChoice};
+    let expected_stored_agree = StorageConvention::CURRENT.encode(VoteChoice::Agree);
+    let keys = signing();
+    let db = fixture("serving_three_endpoints");
+    let scores_db = Db::new();
+    scores_db.chain_of(&chain(), 1, "active");
+    store(&scores_db, 10, 7);
+
+    let rt = runtime();
+    let (log, lines) = lines();
+    let lookup_pool = db::Pool::new(connector(&db)(), read_limits());
+    let start = Start::over(scores_db.connector(), ENV, "test", log)
+        .with_backoff(|_| Duration::from_millis(50))
+        .with_reconcile_interval(Duration::from_millis(400));
+    let scores = start.scores();
+    rt.spawn(start.run(lookup_pool, vec!["2fixture".into()]));
+    wait("initial serving plan installed", || installed(&lines) == 1);
+
+    let limits = writer_limits();
+    let cfg = crate::config::Config {
+        listen: String::new(),
+        math_env: "test".into(),
+        cache_size: 10,
+        pca_cache_size: 10,
+        pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+        dev_mode: false,
+        use_network_host: false,
+        production: true,
+        pool: limits.clone(),
+    };
+    let mut app = App::new(&cfg, db::Pool::new(connector(&db)(), read_limits()));
+    app.next_comment_db = Some(db::Pool::new(connector(&db)(), read_limits()));
+    app.next_comment_plain = true;
+    app.post_votes_stored_weights = Some(Arc::clone(&scores));
+    app.next_comment_stored_weights = Some(Arc::clone(&scores));
+    app.post_votes = Some(Writer {
+        slots: Arc::default(),
+        wait: false,
+        pool: db::Pool::writer(connector(&db)(), limits.clone()),
+        reads: db::Pool::new(connector(&db)(), read_limits()),
+        background: NotificationPool::new(db::Pool::writer(
+            connector(&db)(),
+            db::Limits { size: 2, ..limits },
+        )),
+        verifier: participant::Verifier::new(&keys.public, "fixture", "fixture").unwrap(),
+        admins: vec![],
+        identity_no_write: false,
+        conversations: Conversations::of(&["2fixture"]),
+        identity_reads: None,
+        first_contact: None,
+        priorities: Arc::default(),
+        follow_on: Arc::new(FollowOnLane::default()),
+    });
+    app.post_comments = Some(comments::writer_on(
+        &db.config,
+        &keys.public,
+        vec![],
+        comments::patient_insert_limits(),
+    ));
+    let app = Arc::new(app);
+    let member = token(&keys, "2fixture");
+
+    let vote_req = |tid: i32| crate::http::Request {
+        method: "POST".into(),
+        target: PATH.into(),
+        headers: crate::http::Headers::from_raw([
+            ("host", "localhost"),
+            ("content-type", "application/json"),
+            ("x-forwarded-proto", "https"),
+            ("authorization", &format!("Bearer {member}")),
+        ]),
+        body: json!({"conversation_id":"2fixture","tid":tid,"vote":crate::votes::WIRE_AGREE})
+            .to_string()
+            .into_bytes(),
+    };
+    let comment_req = |label: &str| crate::http::Request {
+        method: "POST".into(),
+        target: crate::post_comments::PATH.into(),
+        headers: crate::http::Headers::from_raw([
+            ("host", "localhost"),
+            ("content-type", "application/json"),
+            ("x-forwarded-proto", "https"),
+            ("authorization", &format!("Bearer {member}")),
+        ]),
+        body: json!({"conversation_id":"2fixture","txt":format!("Isolation comment {label}")})
+            .to_string()
+            .into_bytes(),
+    };
+    let next_req = || crate::http::Request {
+        method: "GET".into(),
+        target: format!("{}?conversation_id=2fixture", crate::next_comment::PATH),
+        headers: crate::http::Headers::from_raw([
+            ("host", "localhost"),
+            ("x-forwarded-proto", "https"),
+        ]),
+        body: vec![],
+    };
+
+    let app_routing_scans = |c: &mut postgres::Client| -> i64 {
+        c.query_opt(
+            "SELECT coalesce(seq_scan + idx_scan, 0) FROM pg_stat_user_tables \
+             WHERE schemaname = 'public' AND relname = 'math_routing_latest'",
+            &[],
+        )
+        .unwrap()
+        .map_or(0, |r| r.get(0))
+    };
+    let mut app_stat_db = db.connect();
+    let app_scans_before = app_routing_scans(&mut app_stat_db);
+
+    rt.block_on(async {
+        let (v, c, n) = tokio::join!(
+            route::handle(app.clone(), vote_req(2)),
+            route::handle(app.clone(), comment_req("warm")),
+            route::handle(app.clone(), next_req()),
+        );
+        assert_eq!(v.status, 200);
+        assert_eq!(c.status, 200);
+        assert_eq!(n.status, 200);
+    });
+
+    let ungranted = |c: &mut postgres::Client| -> i64 {
+        c.query_one(
+            "SELECT count(*) FROM pg_locks \
+             WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND relation = 'public.math_routing_latest'::regclass \
+               AND NOT granted",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+    };
+    let mut blocker = scores_db.su();
+    let mut btx = blocker.transaction().unwrap();
+    btx.batch_execute("LOCK TABLE public.math_routing_latest IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let notice = Notice {
+        env: ENV.into(),
+        zid: 1,
+        chain_key: chain().key().chain_key,
+    };
+    let mut notifier = scores_db.su();
+    notifier
+        .execute(
+            "SELECT pg_notify($1, $2)",
+            &[&NOTIFY_CHANNEL, &notice.payload().unwrap()],
+        )
+        .unwrap();
+    wait("reader actually blocked on math_routing_latest", || {
+        ungranted(&mut notifier) > 0
+    });
+    assert!(ungranted(&mut notifier) > 0, "blocked witness at entry");
+
+    let started_blocked = Instant::now();
+    rt.block_on(async {
+        let (v, c, n) = tokio::join!(
+            route::handle(app.clone(), vote_req(4)),
+            route::handle(app.clone(), comment_req("blocked")),
+            route::handle(app.clone(), next_req()),
+        );
+        assert_eq!(v.status, 200);
+        assert_eq!(c.status, 200);
+        assert_eq!(n.status, 200);
+        let crate::http::Body::Fixed(vb) = &v.body else {
+            panic!("expected fixed body")
+        };
+        let vj: serde_json::Value = serde_json::from_slice(vb).unwrap();
+        assert!(
+            vj.get("nextComment").is_some(),
+            "vote missing nextComment: {vj}"
+        );
+    });
+    let elapsed_blocked = started_blocked.elapsed();
+    assert!(
+        ungranted(&mut notifier) > 0,
+        "reader must STILL be blocked at exit (requests finished before 1s lock timeout)"
+    );
+    assert!(
+        elapsed_blocked < Duration::from_millis(500),
+        "simultaneous 3-endpoint participation took {elapsed_blocked:?} while reader blocked"
+    );
+    btx.rollback().unwrap();
+
+    scores.while_locked(|| {
+        rt.block_on(async {
+            let (v, n) = tokio::join!(
+                route::handle(app.clone(), vote_req(6)),
+                route::handle(app.clone(), next_req()),
+            );
+            assert_eq!(v.status, 200);
+            assert_eq!(n.status, 200);
+            let crate::http::Body::Fixed(vb) = &v.body else {
+                panic!("expected fixed body")
+            };
+            let vj: serde_json::Value = serde_json::from_slice(vb).unwrap();
+            assert!(
+                vj.get("nextComment").is_some(),
+                "cold fallback under busy cache must still return nextComment: {vj}"
+            );
+        });
+    });
+
+    insert_output(
+        &mut scores_db.su(),
+        At {
+            chain: &chain(),
+            root: 1,
+            job: 11,
+            order_key: 8,
+        },
+        b"corrupt-plan-bytes",
+        &json!({"math_tick": 8, "skipped_updates": 0}),
+    );
+    notifier
+        .execute(
+            "SELECT pg_notify($1, $2)",
+            &[&NOTIFY_CHANNEL, &notice.payload().unwrap()],
+        )
+        .unwrap();
+    wait("invalid replacement evicted", || {
+        scores.lookup_plan(1).is_err()
+    });
+    rt.block_on(async {
+        let (v, n) = tokio::join!(
+            route::handle(app.clone(), vote_req(7)),
+            route::handle(app.clone(), next_req()),
+        );
+        assert_eq!(v.status, 200);
+        assert_eq!(n.status, 200);
+        let crate::http::Body::Fixed(vb) = &v.body else {
+            panic!("expected fixed body")
+        };
+        let vj: serde_json::Value = serde_json::from_slice(vb).unwrap();
+        assert!(
+            vj.get("nextComment").is_some(),
+            "cold fallback after invalid eviction must return nextComment: {vj}"
+        );
+    });
+
+    let mut check_db = db.connect();
+    let vote_rows: Vec<(i32, i32)> = check_db
+        .query(
+            "SELECT tid, vote::int4 FROM public.votes WHERE zid = 1 AND tid IN (2, 4, 6, 7) ORDER BY tid",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        vote_rows,
+        vec![
+            (2, expected_stored_agree),
+            (4, expected_stored_agree),
+            (6, expected_stored_agree),
+            (7, expected_stored_agree),
+        ],
+        "all 4 vote rows must store StorageConvention::CURRENT.encode(VoteChoice::Agree)"
+    );
+    let comment_txts: Vec<String> = check_db
+        .query(
+            "SELECT txt FROM public.comments WHERE zid = 1 AND txt LIKE 'Isolation comment %' ORDER BY txt",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        comment_txts,
+        vec![
+            "Isolation comment blocked".to_owned(),
+            "Isolation comment warm".to_owned(),
+        ],
+        "both comment receipts must hold exact texts"
+    );
+    assert_eq!(
+        app_routing_scans(&mut app_stat_db),
+        app_scans_before,
+        "participation pools must execute ZERO queries on public.math_routing_latest"
+    );
+    assert_eq!(
+        app.post_votes
+            .as_ref()
+            .unwrap()
+            .slots
+            .fast
+            .available_permits(),
+        writer_limits().size - 1,
+        "no vote writer slot may remain held after requests finish"
+    );
+
+    let output9 = small();
+    insert_output(
+        &mut scores_db.su(),
+        At {
+            chain: &chain(),
+            root: 1,
+            job: 12,
+            order_key: 9,
+        },
+        &output9,
+        &json!({"math_tick": 9, "skipped_updates": 0}),
+    );
+    wait("lost notice recovered via periodic reconcile", || {
+        scores
+            .lookup_plan(1)
+            .is_ok_and(|p| p.update().order_key == 9)
+    });
+
+    let active_loader_pids = |c: &mut postgres::Client| -> Vec<i32> {
+        c.query(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+               AND application_name LIKE 'polis-api%'",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect()
+    };
+    let old_pids = active_loader_pids(&mut scores_db.su());
+    assert_eq!(old_pids.len(), 1, "expected 1 active loader backend");
+    let old_pid = old_pids[0];
+    let ends_before = said(&lines, "routing_weights_session_ended");
+    scores_db
+        .su()
+        .execute("SELECT pg_terminate_backend($1)", &[&old_pid])
+        .unwrap();
+    wait("loader logged session end after kill", || {
+        said(&lines, "routing_weights_session_ended") > ends_before
+    });
+    wait("loader reconnected on a NEW backend PID", || {
+        let now_pids = active_loader_pids(&mut scores_db.su());
+        now_pids.len() == 1 && now_pids[0] != old_pid
+    });
+    store(&scores_db, 13, 10);
+    wait("post-restart notice installed tick 10", || {
+        scores
+            .lookup_plan(1)
+            .is_ok_and(|p| p.update().order_key == 10)
+    });
+
+    scores.stop();
+}
+
+/// Forces a warm stored-plan HIT during vote admission (skipping `math_main`),
+/// then triggers a cold plan REFUSAL (`NeedsBaseline`) AFTER the vote commits
+/// because a brand-new eligible comment is newer than the `symmetric-gic-floor/2`
+/// plan, verifying that the post-commit fallback reads ordinary `math_main`
+/// priorities, returns an eligible `nextComment` drawn with them, and stores
+/// the vote through `StorageConvention::CURRENT.encode(VoteChoice::Agree)`.
+#[test]
+fn forced_hit_then_cold_refusal_after_commit_checks_ordinary_draw_and_vote_sign() {
+    use crate::votes::{StorageConvention, VoteChoice};
+    let expected_stored_agree = StorageConvention::CURRENT.encode(VoteChoice::Agree);
+    let floor_bytes: Vec<u8> = {
+        let raw: Value = serde_json::from_str(include_str!(
+            "../../polis-routing-draw/tests/fixtures/stored-draws-1.json"
+        ))
+        .unwrap();
+        let hex_s = raw["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "floor-exclude-meta")
+            .unwrap()["stored"]
+            .as_str()
+            .unwrap();
+        (0..hex_s.len() / 2)
+            .map(|i| u8::from_str_radix(&hex_s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    };
+    let floor_plan = polis_routing_draw::StoredPlan::read(&floor_bytes).unwrap();
+    let floor_rule_digest = *floor_plan.rule_digest();
+    let floor_chain = Chain {
+        zid: 1,
+        math_env: "test".into(),
+        rule_digest: floor_rule_digest,
+    };
+
+    let keys = signing();
+    let db = fixture("forced_hit_cold_refusal");
+    // Add an eligible comment absent from `floor_plan` (using an existing
+    // participant uid and a tid beyond floor_plan's known set), and give that
+    // new tid dominant ordinary priority in `math_main` so only the cold
+    // ordinary fallback draw selects it reliably.
+    let new_tid: i32 = {
+        let mut c = db.connect();
+        let inserted: i32 = c
+            .query_one(
+                "INSERT INTO public.comments(zid, pid, uid, txt, created, mod, active, velocity, is_seed) \
+                 SELECT 1, pid, uid, 'Brand new comment newer than floor plan', 999999999, 1, true, 1, false \
+                 FROM public.comments WHERE zid = 1 LIMIT 1 \
+                 RETURNING tid",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        // Shift tid above floor_plan's scored/unscored range (max ~80) so the
+        // floor plan strictly refuses it with NeedsBaseline after vote commit.
+        let high_tid = 999_i32;
+        c.execute(
+            "UPDATE public.comments SET tid = $1 WHERE zid = 1 AND tid = $2",
+            &[&high_tid, &inserted],
+        )
+        .unwrap();
+        let prio_doc = json!({
+            "comment-priorities": {
+                high_tid.to_string(): 1_000_000.0,
+                "0": 0.0001, "1": 0.0001, "2": 0.0001, "3": 0.0001, "4": 0.0001,
+                "5": 0.0001, "6": 0.0001, "7": 0.0001, "8": 0.0001, "9": 0.0001,
+                "10": 0.0001, "11": 0.0001, "12": 0.0001, "13": 0.0001
+            }
+        })
+        .to_string();
+        c.execute(
+            "UPDATE public.math_main SET math_tick = 12, data = $1::text::json WHERE zid = 1 AND math_env = 'test'",
+            &[&prio_doc],
+        )
+        .unwrap();
+        high_tid
+    };
+
+    // Confirm the floor plan genuinely REFUSES candidate list containing new_tid!
+    assert!(
+        floor_plan.draw(&[1, new_tid], 0.5).is_err(),
+        "floor plan must refuse unseen comment {new_tid}"
+    );
+
+    let scores_db = Db::new();
+    scores_db.chain_of(&floor_chain, 1, "active");
+    insert_output(
+        &mut scores_db.su(),
+        At {
+            chain: &floor_chain,
+            root: 1,
+            job: 21,
+            order_key: 12,
+        },
+        &floor_bytes,
+        &json!({"math_tick": 12, "skipped_updates": 0}),
+    );
+
+    let rt = runtime();
+    let (log, lines) = lines();
+    let lookup_pool = db::Pool::new(connector(&db)(), read_limits());
+    let start = Start::over_with_rule(scores_db.connector(), ENV, "test", floor_rule_digest, log)
+        .with_backoff(|_| Duration::from_millis(50));
+    let scores = start.scores();
+    rt.spawn(start.run(lookup_pool, vec!["2fixture".into()]));
+    wait("floor plan loaded", || installed(&lines) == 1);
+    assert!(
+        scores.lookup_plan(1).is_ok(),
+        "admission must see a warm stored-plan HIT before vote commit"
+    );
+
+    let limits = writer_limits();
+    let cfg = crate::config::Config {
+        listen: String::new(),
+        math_env: "test".into(),
+        cache_size: 10,
+        pca_cache_size: 10,
+        pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+        dev_mode: false,
+        use_network_host: false,
+        production: true,
+        pool: limits.clone(),
+    };
+    let mut app = App::new(&cfg, db::Pool::new(connector(&db)(), read_limits()));
+    app.post_votes_stored_weights = Some(Arc::clone(&scores));
+    app.post_votes = Some(Writer {
+        slots: Arc::default(),
+        wait: false,
+        pool: db::Pool::writer(connector(&db)(), limits.clone()),
+        reads: db::Pool::new(connector(&db)(), read_limits()),
+        background: NotificationPool::new(db::Pool::writer(
+            connector(&db)(),
+            db::Limits { size: 2, ..limits },
+        )),
+        verifier: participant::Verifier::new(&keys.public, "fixture", "fixture").unwrap(),
+        admins: vec![],
+        identity_no_write: false,
+        conversations: Conversations::of(&["2fixture"]),
+        identity_reads: None,
+        first_contact: None,
+        priorities: Arc::default(),
+        follow_on: Arc::new(FollowOnLane::default()),
+    });
+    let app = Arc::new(app);
+    let member = token(&keys, "2fixture");
+
+    let req = crate::http::Request {
+        method: "POST".into(),
+        target: PATH.into(),
+        headers: crate::http::Headers::from_raw([
+            ("host", "localhost"),
+            ("content-type", "application/json"),
+            ("x-forwarded-proto", "https"),
+            ("authorization", &format!("Bearer {member}")),
+        ]),
+        body: json!({"conversation_id":"2fixture","tid":2,"vote":crate::votes::WIRE_AGREE})
+            .to_string()
+            .into_bytes(),
+    };
+    let resp = rt.block_on(route::handle(app.clone(), req));
+    assert_eq!(resp.status, 200);
+    let crate::http::Body::Fixed(vb) = &resp.body else {
+        panic!("expected fixed body");
+    };
+    let vj: Value = serde_json::from_slice(vb).unwrap();
+    assert_eq!(
+        vj["nextComment"]["tid"].as_i64(),
+        Some(999),
+        "cold refusal after commit must draw from ordinary math_main priorities: {vj}"
+    );
+    // Confirm the stored vote uses StorageConvention::CURRENT.encode(VoteChoice::Agree)!
+    let mut c = db.connect();
+    let stored_vote: i32 = c
+        .query_one(
+            "SELECT vote::int4 FROM public.votes WHERE zid = 1 AND tid = 2 ORDER BY created DESC LIMIT 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stored_vote, expected_stored_agree);
+    assert_eq!(
+        StorageConvention::CURRENT.decode(Some(stored_vote)),
+        Some(VoteChoice::Agree)
+    );
     scores.stop();
 }

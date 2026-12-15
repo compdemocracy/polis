@@ -80,6 +80,7 @@ fn held(key: WeightsKey, job_n: u8, root_n: u8, order_key: i64, state: ChainStat
             job_id: job(job_n),
             root_job_id: job(root_n),
             order_key,
+            math_tick: Some(order_key),
             output_sha256: Sha256::digest(&bytes).into(),
             skipped_updates: None,
             chain_state: state,
@@ -142,12 +143,25 @@ fn older_order_key_superseded() {
         assert_eq!(c.budget().used(), used);
     }
     assert_eq!(order_of(&c, &k), Some(7));
-    // The tick went down; a new root's first result is served.
+    // Cross-root monotonic order_key: lower or tied order_key from another root is refused as Older.
+    for stale_order in [2, 7] {
+        match install(&mut c, held(k, 9, 9, stale_order, ChainState::Active)) {
+            Installed::Refused {
+                reservation,
+                reason: Refused::Older,
+                ..
+            } => c.release(reservation),
+            other => panic!("expected Refused::Older for {stale_order}, got {other:?}"),
+        }
+    }
+    // After a reset, the new root carries strictly higher order_key (8) and replaces 7.
     assert!(matches!(
-        install(&mut c, held(k, 9, 9, 2, ChainState::Active)),
+        install(&mut c, held(k, 9, 9, 8, ChainState::Active)),
         Installed::Held { replaced: true }
     ));
-    assert_eq!(order_of(&c, &k), Some(2));
+    assert_eq!(order_of(&c, &k), Some(8));
+    assert!(c.evict(&k));
+    assert_eq!(order_of(&c, &k), None);
 }
 
 /// A stopped chain's result is held with its state, and served.

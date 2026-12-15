@@ -307,6 +307,7 @@ fn read(
             math_env,
             unit,
             cache,
+            None,
             identity,
             Instant::now() + DEADLINE,
         )? {
@@ -371,18 +372,24 @@ fn read_until(
     math_env: &str,
     unit: f64,
     cache: &Priorities,
+    stored_weights: Option<&crate::routing_weights::start::StoredScores>,
     identity: Option<polis_auth::participant::Verified>,
     deadline: Instant,
 ) -> Result<Read> {
     let Some(zid) = db::zid_for_conversation_id(c, &q.cid)? else {
         return Ok(Read::Handback("unknown_conversation", None));
     };
-    let fresh = if q.initial.is_none() {
+    let stored_plan = if q.initial.is_none() {
+        stored_weights.and_then(|scores| scores.lookup_plan(zid).ok())
+    } else {
+        None
+    };
+    let fresh = if q.initial.is_none() && stored_plan.is_none() {
         cache.fresh(zid, math_env)?
     } else {
         None
     };
-    let conv = if q.initial.is_none() && fresh.is_none() {
+    let conv = if q.initial.is_none() && stored_plan.is_none() && fresh.is_none() {
         // Fetch just the generation beside the required conversation read.
         // A failed projection can then be attributed even if it returns no row.
         c.query_opt(
@@ -429,7 +436,9 @@ fn read_until(
     }
     // Node awaits its parallel math/count reads even when the candidate list
     // is empty. Preserve failure handoff instead of manufacturing an empty 200.
-    let (data, weights_tick) = if let Some((data, tick)) = fresh {
+    let (mut data, mut weights_tick) = if let Some(ref plan_ref) = stored_plan {
+        (None, plan_ref.update().math_tick)
+    } else if let Some((data, tick)) = fresh {
         (Some(data), Some(tick))
     } else if q.initial.is_none() {
         let tick = conv.try_get(1)?;
@@ -474,15 +483,15 @@ fn read_until(
     } else {
         None
     };
-    let facts = Facts {
-        zid,
-        selected: !tids.is_empty(),
-        remaining: counts.map(|(remaining, _)| remaining),
-        total: counts.map(|(_, total)| total),
-        weights_tick,
-    };
     let mut empty = Obj::new();
     if tids.is_empty() {
+        let facts = Facts {
+            zid,
+            selected: false,
+            remaining: counts.map(|(remaining, _)| remaining),
+            total: counts.map(|(_, total)| total),
+            weights_tick,
+        };
         if let Some(pid) = pid {
             empty.set("currentPid", Js::Num(f64::from(pid)));
         }
@@ -491,8 +500,64 @@ fn read_until(
         }
         return Ok(Read::Answer(Js::Obj(empty), facts));
     }
-    let (index, random) = if q.initial.is_some() {
-        (0, None)
+    let (chosen_tid, random) = if q.initial.is_some() {
+        (tids[0], None)
+    } else if let Some(plan_ref) = stored_plan.as_ref() {
+        match plan_ref.plan().draw(&tids, unit) {
+            Ok(plan_draw) => (plan_draw.tid(), Some(plan_draw.drawn().random_n())),
+            Err(_) => {
+                if let Some((fb_data, fb_tick)) = cache.fresh(zid, math_env)? {
+                    data = Some(fb_data);
+                    weights_tick = Some(fb_tick);
+                } else {
+                    let tick: Option<i64> = c
+                        .query_opt(
+                            "select math_tick from math_main where zid=$1 and math_env=$2 and math_tick>=0",
+                            &[&zid, &math_env],
+                        )?
+                        .and_then(|r| r.try_get::<_, Option<i64>>(0).ok().flatten());
+                    match cache.read_with_tick_until(c, zid, math_env, deadline, tick) {
+                        Err(error) => {
+                            if let Some(reason) =
+                                error.downcast_ref::<crate::next_priorities::Refusal>()
+                            {
+                                if *reason == crate::next_priorities::Refusal::Read {
+                                    reads::record(|record| record.database_failed = true);
+                                }
+                                return Ok(Read::Handback(reason.label(), Some(zid)));
+                            }
+                            return Err(error);
+                        }
+                        Ok(_) if Instant::now() >= deadline => {
+                            return Ok(Read::Handback("deadline", Some(zid)));
+                        }
+                        Ok(Some((fb_data, fb_tick))) => {
+                            data = Some(fb_data);
+                            weights_tick = Some(fb_tick);
+                        }
+                        Ok(None) => {
+                            data = None;
+                            weights_tick = None;
+                        }
+                    }
+                }
+                if data
+                    .as_ref()
+                    .and_then(|data| data.as_obj())
+                    .and_then(|o| o.get("comment-priorities"))
+                    .is_some_and(|v| matches!(v, Js::Arr(_)))
+                {
+                    bail!("unsupported priority shape");
+                }
+                let priorities = data
+                    .as_ref()
+                    .and_then(|data| data.as_obj())
+                    .and_then(|o| o.get("comment-priorities"))
+                    .and_then(|data| data.as_obj());
+                let (i, r) = select(&tids, priorities, unit)?;
+                (tids[i], Some(r))
+            }
+        }
     } else {
         if data
             .as_ref()
@@ -508,12 +573,19 @@ fn read_until(
             .and_then(|o| o.get("comment-priorities"))
             .and_then(|data| data.as_obj());
         let (i, r) = select(&tids, priorities, unit)?;
-        (i, Some(r))
+        (tids[i], Some(r))
+    };
+    let facts = Facts {
+        zid,
+        selected: true,
+        remaining: counts.map(|(remaining, _)| remaining),
+        total: counts.map(|(_, total)| total),
+        weights_tick,
     };
     let row = c
         .query_opt(
             "select * from comments where zid=$1 and tid=$2",
-            &[&zid, &tids[index]],
+            &[&zid, &chosen_tid],
         )?
         .ok_or_else(|| anyhow::anyhow!("selected comment missing"))?;
     let mut selected = comments::project(&row)?
@@ -532,7 +604,7 @@ fn read_until(
     // empty list; a language, whatever it is, the chosen comment's stored
     // translations in every language and source, as its SELECT * gives them.
     let translations = match &q.lang {
-        Some(_) => stored_translations(c, zid, tids[index])?,
+        Some(_) => stored_translations(c, zid, chosen_tid)?,
         None => vec![],
     };
     selected.set("translations", Js::Arr(translations));
@@ -586,10 +658,22 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
     let math_env = app.math_env.clone();
     let unit = draw(req);
     let cache = app.next_comment_priorities.clone();
+    let stored_weights = app.next_comment_stored_weights.clone();
     let deadline = Instant::now() + DEADLINE;
     match tokio::time::timeout(
         DEADLINE,
-        pool.with(move |c| read_until(c, q, &math_env, unit, &cache, identity, deadline)),
+        pool.with(move |c| {
+            read_until(
+                c,
+                q,
+                &math_env,
+                unit,
+                &cache,
+                stored_weights.as_deref(),
+                identity,
+                deadline,
+            )
+        }),
     )
     .await
     {

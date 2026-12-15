@@ -527,14 +527,14 @@ pub fn read(
     ctx: &JobContext,
     first_chain: &mut Option<Uuid>,
 ) -> Result<Material, NotCompared> {
-    let manifest = Manifest::parse(&ctx.manifest).map_err(|_| NotCompared::ManifestUnreadable)?;
+    let manifest = Manifest::parse(ctx.manifest()).map_err(|_| NotCompared::ManifestUnreadable)?;
     let upstream = manifest
         .upstream
         .as_ref()
         .filter(|_| manifest.kind == MathKind::Repness.name())
         .ok_or(NotCompared::ManifestUnreadable)?;
     let id = |text: &str| Uuid::parse_str(text).map_err(|_| NotCompared::ManifestUnreadable);
-    let tick = ctx.order_key;
+    let tick = ctx.order_key();
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -543,12 +543,12 @@ pub fn read(
     tx.batch_execute(BOUNDS)?;
     let mut reading = Reading {
         tx: &mut tx,
-        env: &ctx.env,
-        zid: ctx.zid,
+        env: ctx.env(),
+        zid: ctx.zid(),
         began: Instant::now(),
     };
     *first_chain = reading.first_chain(&manifest.math_env)?;
-    let repness = reading.result(ctx.job_id, None, tick)?;
+    let repness = reading.result(ctx.job_id(), None, tick)?;
     let kmeans = reading.result(
         id(&upstream.job_id)?,
         Some(upstream.output_sha256.as_str()),
@@ -713,11 +713,11 @@ pub fn line(
     };
     put("event", json!(EVENT));
     put("schema", json!(SCHEMA));
-    put("env", json!(ctx.env));
-    put("job_id", json!(ctx.job_id.to_string()));
+    put("env", json!(ctx.env()));
+    put("job_id", json!(ctx.job_id().to_string()));
     put("first_chain", json!(first_chain.map(|id| id.to_string())));
     put("chain", json!(j.map(|j| j.chain.to_string())));
-    put("math_tick", json!(ctx.order_key));
+    put("math_tick", json!(ctx.order_key()));
     put(
         "code",
         json!(j.map(|j| j.code_digest.chars().take(12).collect::<String>())),

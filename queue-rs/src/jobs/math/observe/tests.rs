@@ -10,18 +10,18 @@ const CHAIN: Uuid = Uuid::from_u128(0x2222_2222_2222_2222_2222_2222_2222_2222);
 const FIRST: Uuid = Uuid::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
 
 fn ctx() -> JobContext {
-    JobContext {
-        env: "test".into(),
-        job_id: JOB,
-        zid: fixture::ZID,
-        kind: MathKind::Repness,
-        root_job_id: CHAIN,
-        chain_key: ChainKey::of(b"key"),
-        source_id: "tick:41;capture:none".into(),
-        order_key: 41,
-        previous_job_id: None,
-        manifest: vec![],
-    }
+    JobContext::for_unit_test(
+        "test".into(),
+        JOB,
+        fixture::ZID,
+        MathKind::Repness,
+        CHAIN,
+        ChainKey::of(b"key"),
+        "tick:41;capture:none".into(),
+        41,
+        None,
+        vec![],
+    )
 }
 
 fn row(output: Vec<u8>) -> ResultRow {
@@ -634,9 +634,18 @@ fn the_longest_possible_line_is_within_the_bound() {
     j.updates_since_seed = i64::MIN;
     j.skipped_updates = i64::MIN;
     j.skipped_since_seed = i64::MIN;
-    let mut wide = ctx();
-    wide.env = "e".repeat(64);
-    wide.order_key = i64::MIN;
+    let wide = JobContext::for_unit_test(
+        "e".repeat(64),
+        JOB,
+        fixture::ZID,
+        MathKind::Repness,
+        CHAIN,
+        ChainKey::of(b"key"),
+        "tick:41;capture:none".into(),
+        i64::MIN,
+        None,
+        vec![],
+    );
     let l = line(&wide, Some(FIRST), &Ok(j), u64::MAX, u64::MAX);
     assert!(l.len() <= MAX_LINE_BYTES, "{} bytes", l.len());
 }
@@ -754,17 +763,19 @@ fn unknown_history_stays_explicit_past_window_until_reseed_restores_it() {
     let root = Uuid::from_u128(0x100);
     let cont = Uuid::from_u128(0x101);
     let new_root = Uuid::from_u128(0x200);
-    let mk_ctx = |kind: MathKind, job: Uuid, r: Uuid, tick: i64| JobContext {
-        env: "test".into(),
-        job_id: job,
-        zid: 1,
-        kind,
-        root_job_id: r,
-        chain_key: ChainKey::of(b"pca"),
-        source_id: format!("tick:{tick};capture:{}", "e".repeat(64)),
-        order_key: tick,
-        previous_job_id: (job != r).then_some(r),
-        manifest: vec![],
+    let mk_ctx = |kind: MathKind, job: Uuid, r: Uuid, tick: i64| {
+        JobContext::for_unit_test(
+            "test".into(),
+            job,
+            1,
+            kind,
+            r,
+            ChainKey::of(b"pca"),
+            format!("tick:{tick};capture:{}", "e".repeat(64)),
+            tick,
+            (job != r).then_some(r),
+            vec![],
+        )
     };
 
     // A pre-admitted root starts whole; representativeness carries no history.

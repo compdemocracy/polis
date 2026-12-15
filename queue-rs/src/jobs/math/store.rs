@@ -52,6 +52,34 @@ pub fn lock_routing_job(tx: &mut postgres::Transaction<'_>, env: &str, job: Uuid
     Ok(row.try_get(0)?)
 }
 
+/// Transaction-scoped advisory lock for one routing `(env, zid, chain_key)`
+/// scope. Acquired after the conversation lock and before any job or chain row
+/// lock so admission and finish share one lock order:
+/// `conversation -> routing scope -> job -> chain`.
+pub fn lock_routing_scope(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    zid: i32,
+    chain_key: &ChainKey,
+) -> Result<()> {
+    let key = chain_key.as_str();
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(         'routing_weights', $1::text, $2::integer, $3::text)::text, 0))",
+        &[&env, &zid, &key],
+    )?;
+    Ok(())
+}
+
+/// Whether `job` is the sole tail of chain `root`: present in `root`, has no
+/// successor, and no other admission of `root` is also without a successor.
+pub fn is_sole_tail(c: &mut impl GenericClient, env: &str, root: Uuid, job: Uuid) -> Result<bool> {
+    Ok(c.query_one(
+        "SELECT EXISTS(SELECT 1 FROM public.math_job_admissions a            WHERE a.env=$1 AND a.root_job_id=$2 AND a.job_id=$3)          AND NOT EXISTS(SELECT 1 FROM public.math_job_admissions b            WHERE b.env=$1 AND b.root_job_id=$2 AND b.previous_job_id=$3)          AND NOT EXISTS(SELECT 1 FROM public.math_job_admissions other            WHERE other.env=$1 AND other.root_job_id=$2 AND other.job_id<>$3              AND NOT EXISTS(SELECT 1 FROM public.math_job_admissions child                WHERE child.env=$1 AND child.root_job_id=$2 AND child.previous_job_id=other.job_id))",
+        &[&env, &root, &job],
+    )?
+    .try_get(0)?)
+}
+
 /// The same bounds for the whole session of the math worker's own
 /// connection (the startup `options`), so a statement outside a transaction
 /// is bounded too: ending a chain, recording a failure, the sweeps' reads.
@@ -945,12 +973,26 @@ fn admit_once(
 
 /// Stores bytes once per (env, zid, SHA-256): an insert that does nothing
 /// when the same bytes are already stored. Returns the digest.
-pub fn put_input(c: &mut impl GenericClient, env: &str, zid: i32, body: &[u8]) -> Result<String> {
-    let digest = sha256_hex(body);
+/// Stores bytes once per `(env, zid, SHA-256)` using a precomputed digest so
+/// callers can hash large inputs outside locked transactions while keeping the
+/// durable insert inside the transaction.
+pub fn put_input_with_digest(
+    c: &mut impl GenericClient,
+    env: &str,
+    zid: i32,
+    digest: &str,
+    body: &[u8],
+) -> Result<()> {
     c.execute(
         "INSERT INTO public.math_job_inputs(env,zid,digest,body) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
         &[&env, &zid, &digest, &body],
     )?;
+    Ok(())
+}
+
+pub fn put_input(c: &mut impl GenericClient, env: &str, zid: i32, body: &[u8]) -> Result<String> {
+    let digest = sha256_hex(body);
+    put_input_with_digest(c, env, zid, &digest, body)?;
     Ok(digest)
 }
 
@@ -1015,6 +1057,61 @@ pub fn result(c: &mut impl GenericClient, env: &str, job: Uuid) -> Result<Option
     })
 }
 
+/// Lightweight result metadata (no output bytes) for predecessor checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultMeta {
+    pub root_job_id: Uuid,
+    pub order_key: i64,
+    pub output_sha256: String,
+}
+
+/// Reads metadata of one stored result without fetching its output bytes.
+pub fn result_meta(c: &mut impl GenericClient, env: &str, job: Uuid) -> Result<Option<ResultMeta>> {
+    let row = c.query_opt(
+        "SELECT root_job_id, order_key, output_sha256 FROM public.math_job_results          WHERE env=$1 AND job_id=$2",
+        &[&env, &job],
+    )?;
+    row.map(|r| {
+        Ok(ResultMeta {
+            root_job_id: r.try_get(0)?,
+            order_key: r.try_get(1)?,
+            output_sha256: r.try_get(2)?,
+        })
+    })
+    .transpose()
+}
+
+/// Highest known `order_key` for one routing `(env, zid, chain_key)` across
+/// `public.math_routing_latest` and `public.math_job_results`, read under the
+/// admission lock.
+pub fn max_routing_order_key(
+    c: &mut impl GenericClient,
+    env: &str,
+    zid: i32,
+    key: &ChainKey,
+) -> Result<Option<i64>> {
+    let ck = key.as_str();
+    let row = c.query_one(
+        "SELECT GREATEST(           (SELECT order_key FROM public.math_routing_latest             WHERE env=$1 AND zid=$2 AND chain_key=$3),           (SELECT order_key FROM public.math_job_results             WHERE env=$1 AND chain_key=$3 ORDER BY order_key DESC, job_id ASC LIMIT 1)         )",
+        &[&env, &zid, &ck],
+    )?;
+    Ok(row.try_get(0)?)
+}
+
+/// Checked reset-safe routing `order_key`: `tick` on the first result,
+/// `max(tick, last_success_order + 1)` thereafter; refuses `i64::MAX` overflow.
+pub fn next_routing_order_key(tick: i64, last_success_order: Option<i64>) -> Result<i64> {
+    match last_success_order {
+        None => Ok(tick),
+        Some(last) => {
+            let next = last
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("routing_order_key_overflow"))?;
+            Ok(tick.max(next))
+        }
+    }
+}
+
 /// The newest result of a chain key (the index `math_job_results_newest`).
 pub fn newest_result(
     c: &mut impl GenericClient,
@@ -1022,8 +1119,7 @@ pub fn newest_result(
     key: &ChainKey,
 ) -> Result<Option<Uuid>> {
     Ok(c.query_opt(
-        "SELECT job_id FROM public.math_job_results WHERE env=$1 AND chain_key=$2 \
-             ORDER BY order_key DESC, job_id LIMIT 1",
+        "SELECT job_id FROM public.math_job_results WHERE env=$1 AND chain_key=$2              ORDER BY order_key DESC, job_id LIMIT 1",
         &[&env, &key.as_str()],
     )?
     .map(|r| r.try_get(0))
@@ -1100,20 +1196,135 @@ impl Lease {
 }
 
 /// Everything a step is told about the job it runs, read from Postgres.
+///
+/// Fields are private outside [`store`](self) so only [`job_context`] can
+/// construct a finishable context and no caller can alter a claimed job's
+/// identity, kind, chain or order key before [`finish`].
+///
+/// ```compile_fail,E0616
+/// use polis_queue_adapter::jobs::math::{MathKind, store::JobContext};
+/// fn change_kind(mut ctx: JobContext) {
+///     ctx.kind = MathKind::Pca;
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use polis_queue_adapter::jobs::math::store::JobContext;
+/// fn poison_order(mut ctx: JobContext) {
+///     ctx.order_key = i64::MAX;
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use polis_queue_adapter::jobs::math::{MathKind, store::{ChainKey, JobContext}};
+/// use uuid::Uuid;
+/// fn forge() -> JobContext {
+///     JobContext {
+///         env: "test".into(),
+///         job_id: Uuid::nil(),
+///         zid: 1,
+///         kind: MathKind::RoutingWeights,
+///         root_job_id: Uuid::nil(),
+///         chain_key: ChainKey::of(b"k"),
+///         source_id: "tick:1".into(),
+///         order_key: 1,
+///         previous_job_id: None,
+///         manifest: vec![],
+///         config_sha256: String::new(),
+///         input_sha256: String::new(),
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobContext {
-    pub env: String,
-    pub job_id: Uuid,
-    pub zid: i32,
-    pub kind: MathKind,
-    pub root_job_id: Uuid,
-    pub chain_key: ChainKey,
-    pub source_id: String,
-    pub order_key: i64,
-    pub previous_job_id: Option<Uuid>,
+    env: String,
+    job_id: Uuid,
+    zid: i32,
+    kind: MathKind,
+    root_job_id: Uuid,
+    chain_key: ChainKey,
+    source_id: String,
+    order_key: i64,
+    previous_job_id: Option<Uuid>,
     /// The admission manifest, exactly as the admitter stored it. A step
     /// decides what it reads from these bytes and nothing else.
-    pub manifest: Vec<u8>,
+    manifest: Vec<u8>,
+    config_sha256: String,
+    input_sha256: String,
+}
+
+impl JobContext {
+    pub fn env(&self) -> &str {
+        &self.env
+    }
+
+    pub fn job_id(&self) -> Uuid {
+        self.job_id
+    }
+
+    pub fn zid(&self) -> i32 {
+        self.zid
+    }
+
+    pub fn kind(&self) -> MathKind {
+        self.kind
+    }
+
+    pub fn root_job_id(&self) -> Uuid {
+        self.root_job_id
+    }
+
+    pub fn chain_key(&self) -> &ChainKey {
+        &self.chain_key
+    }
+
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub fn order_key(&self) -> i64 {
+        self.order_key
+    }
+
+    pub fn previous_job_id(&self) -> Option<Uuid> {
+        self.previous_job_id
+    }
+
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+
+    /// Unit-test fixture constructor inside this crate only. Carries blank
+    /// admission digests so it can never pass [`finish`].
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_unit_test(
+        env: String,
+        job_id: Uuid,
+        zid: i32,
+        kind: MathKind,
+        root_job_id: Uuid,
+        chain_key: ChainKey,
+        source_id: String,
+        order_key: i64,
+        previous_job_id: Option<Uuid>,
+        manifest: Vec<u8>,
+    ) -> Self {
+        Self {
+            env,
+            job_id,
+            zid,
+            kind,
+            root_job_id,
+            chain_key,
+            source_id,
+            order_key,
+            previous_job_id,
+            manifest,
+            config_sha256: String::new(),
+            input_sha256: String::new(),
+        }
+    }
 }
 
 /// Reads a claimed job's admission, chain, admission frame and manifest, in one
@@ -1163,6 +1374,8 @@ pub fn job_context(db: &mut Client, lease: &Lease) -> Result<Option<JobContext>>
         order_key: frame.order_key,
         previous_job_id: a.previous_job_id,
         manifest,
+        config_sha256: lease.config_sha256.clone(),
+        input_sha256: lease.input_sha256.clone(),
     }))
 }
 
@@ -1215,20 +1428,138 @@ pub fn output_uri(lease: &Lease) -> String {
 /// The facts are stored as given: for a PCA or k-means result the worker has
 /// already added the chain's history for the comparison ([`carried_facts`]),
 /// in memory, with no statement.
+#[derive(Debug)]
+struct FinishLockBusy;
+
+impl std::fmt::Display for FinishLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("routing_finish_lock_busy")
+    }
+}
+impl std::error::Error for FinishLockBusy {}
+
+fn is_retryable_finish_error(err: &anyhow::Error) -> bool {
+    if prune::is_deadlock(err) || err.downcast_ref::<FinishLockBusy>().is_some() {
+        return true;
+    }
+    if let Some(pg) = err.downcast_ref::<postgres::Error>() {
+        return matches!(
+            pg.as_db_error().map(|d| d.code().code()),
+            Some("40001" | "55P03")
+        );
+    }
+    false
+}
+
+/// Atomically advances `public.math_routing_latest` inside the common finishing
+/// transaction strictly when `order_key` increases. Returns `true` iff 1 row
+/// was inserted or updated.
+/// Verifies under the active job lock that `ctx`'s identity, kind, chain, root
+/// and order key match the authoritative admitted row and admission frame bound
+/// to `(lease.env, lease.job_id, lease.config_sha256, lease.input_sha256)`.
+fn verify_admitted_context(
+    tx: &mut postgres::Transaction<'_>,
+    lease: &Lease,
+    ctx: &JobContext,
+) -> Result<bool> {
+    let Some(row) = tx.query_opt(
+        "SELECT a.zid,a.root_job_id,a.source_id,a.previous_job_id,c.kind,c.chain_key,i.body \
+         FROM public.math_job_admissions a \
+         JOIN public.math_job_chains c ON c.env=a.env AND c.root_job_id=a.root_job_id \
+         JOIN public.math_job_inputs i ON i.env=a.env AND i.zid=a.zid AND i.digest=$3 \
+         WHERE a.env=$1 AND a.job_id=$2",
+        &[&lease.env, &lease.job_id, &lease.config_sha256],
+    )?
+    else {
+        return Ok(false);
+    };
+    let zid: i32 = row.try_get(0)?;
+    let root_job_id: Uuid = row.try_get(1)?;
+    let source_id: String = row.try_get(2)?;
+    let previous_job_id: Option<Uuid> = row.try_get(3)?;
+    let kind: String = row.try_get(4)?;
+    let chain_key: String = row.try_get(5)?;
+    let frame_body: Vec<u8> = row.try_get(6)?;
+    let Ok(frame) = serde_json::from_slice::<AdmissionFrame>(&frame_body) else {
+        return Ok(false);
+    };
+    Ok(zid == ctx.zid
+        && root_job_id == ctx.root_job_id
+        && source_id == ctx.source_id
+        && previous_job_id == ctx.previous_job_id
+        && kind == ctx.kind.name()
+        && chain_key == ctx.chain_key.as_str()
+        && frame.schema == ADMISSION_SCHEMA
+        && frame.kind == ctx.kind.name()
+        && frame.chain_key == ctx.chain_key.as_str()
+        && frame.source_id == ctx.source_id
+        && frame.previous_job_id == ctx.previous_job_id.map(|u| u.to_string())
+        && frame.order_key == ctx.order_key
+        && frame.manifest_sha256 == lease.input_sha256)
+}
+
+fn upsert_routing_latest(
+    tx: &mut postgres::Transaction<'_>,
+    env: &str,
+    ctx: &JobContext,
+) -> Result<bool> {
+    let n = tx.execute(
+        "INSERT INTO public.math_routing_latest(           env,zid,chain_key,job_id,root_job_id,order_key,updated_at         ) VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())          ON CONFLICT (env,zid,chain_key) DO UPDATE            SET job_id=EXCLUDED.job_id, root_job_id=EXCLUDED.root_job_id,                order_key=EXCLUDED.order_key, updated_at=clock_timestamp()            WHERE public.math_routing_latest.order_key < EXCLUDED.order_key",
+        &[
+            &env,
+            &ctx.zid,
+            &ctx.chain_key.as_str(),
+            &ctx.job_id,
+            &ctx.root_job_id,
+            &ctx.order_key,
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+struct PreparedFinish {
+    output_sha256: String,
+    input_digest: Option<String>,
+    manifest: String,
+    manifest_sha: String,
+}
+
 pub fn finish(db: &mut Client, lease: &Lease, ctx: &JobContext, out: &Output) -> Result<Finish> {
     check_code_digest(&out.code_digest)?;
     ensure!(out.facts.is_object(), "math_facts_not_an_object");
     ensure!(
-        lease.env == ctx.env && lease.job_id == ctx.job_id,
+        lease.env == ctx.env
+            && lease.job_id == ctx.job_id
+            && !ctx.config_sha256.is_empty()
+            && !ctx.input_sha256.is_empty()
+            && lease.config_sha256 == ctx.config_sha256
+            && lease.input_sha256 == ctx.input_sha256,
         "math_finish_identity"
     );
     let env = ctx.env.as_str();
-    let output_sha256 = sha256_hex(&out.output);
     let epoch = lease.epoch()?;
+    // Precompute independent hashes and manifest bytes before opening any
+    // locked transaction.
+    let output_sha256 = sha256_hex(&out.output);
+    let input_digest = out.input.as_deref().map(sha256_hex);
+    let manifest = output_manifest(
+        lease,
+        ctx,
+        &output_sha256,
+        input_digest.as_deref(),
+        &out.code_digest,
+    );
+    let manifest_sha = sha256_hex(manifest.as_bytes());
+    let prepared = PreparedFinish {
+        output_sha256,
+        input_digest,
+        manifest,
+        manifest_sha,
+    };
     for attempt in 1..=prune::DEADLOCK_RETRIES {
-        match finish_once(db, lease, ctx, out, env, &output_sha256, epoch) {
+        match finish_once(db, lease, ctx, out, env, &prepared, epoch) {
             Ok(done) => return Ok(done),
-            Err(err) if prune::is_deadlock(&err) && attempt < prune::DEADLOCK_RETRIES => {
+            Err(err) if is_retryable_finish_error(&err) && attempt < prune::DEADLOCK_RETRIES => {
                 prune::deadlock_backoff(attempt);
                 continue;
             }
@@ -1244,7 +1575,7 @@ fn finish_once(
     ctx: &JobContext,
     out: &Output,
     env: &str,
-    output_sha256: &str,
+    prepared: &PreparedFinish,
     epoch: i64,
 ) -> Result<Finish> {
     let mut tx = db
@@ -1252,15 +1583,50 @@ fn finish_once(
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()?;
     tx.batch_execute(BOUNDS)?;
+    // Routing jobs share the admission lock order:
+    // conversation -> routing scope -> job -> chain.
+    if ctx.kind == MathKind::RoutingWeights {
+        if !lock_conversation_wait(&mut tx, env, ctx.zid, CONVERSATION_LOCK_WAIT_MS)? {
+            tx.rollback()?;
+            return Err(FinishLockBusy.into());
+        }
+        lock_routing_scope(&mut tx, env, ctx.zid, &ctx.chain_key)?;
+    }
     prune::lock_job(&mut tx, env, lease.job_id)?;
     if !prune::lease_currently_owned(&mut tx, lease)? {
         tx.rollback()?;
         return Ok(Finish::Fenced);
     }
-    let input_digest = match &out.input {
-        Some(body) => Some(put_input(&mut tx, env, ctx.zid, body)?),
-        None => None,
-    };
+    if !verify_admitted_context(&mut tx, lease, ctx)? {
+        tx.rollback()?;
+        return Ok(Finish::Refused("math_finish_context_mismatch".into()));
+    }
+    if ctx.kind == MathKind::RoutingWeights {
+        let row = tx.query_opt(
+            "SELECT state, zid, kind, chain_key FROM public.math_job_chains              WHERE env=$1 AND root_job_id=$2 FOR NO KEY UPDATE",
+            &[&env, &ctx.root_job_id],
+        )?;
+        let active_chain = match row {
+            Some(r) => {
+                let state: String = r.try_get(0)?;
+                let zid: i32 = r.try_get(1)?;
+                let kind: String = r.try_get(2)?;
+                let ck: String = r.try_get(3)?;
+                state == ChainState::Active.name()
+                    && zid == ctx.zid
+                    && kind == MathKind::RoutingWeights.name()
+                    && ck == ctx.chain_key.as_str()
+            }
+            None => false,
+        };
+        if !active_chain || !is_sole_tail(&mut tx, env, ctx.root_job_id, ctx.job_id)? {
+            tx.rollback()?;
+            return Ok(Finish::Refused("routing_chain_not_active".into()));
+        }
+    }
+    if let (Some(body), Some(digest)) = (&out.input, &prepared.input_digest) {
+        put_input_with_digest(&mut tx, env, ctx.zid, digest, body)?;
+    }
     let inserted = tx.execute(
         "INSERT INTO public.math_job_results(env,job_id,zid,root_job_id,chain_key,order_key,\
          code_digest,input_digest,output,output_sha256,facts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
@@ -1272,9 +1638,9 @@ fn finish_once(
             &ctx.chain_key.as_str(),
             &ctx.order_key,
             &out.code_digest,
-            &input_digest,
+            &prepared.input_digest,
             &out.output,
-            &output_sha256,
+            &prepared.output_sha256,
             &out.facts,
         ],
     );
@@ -1287,18 +1653,10 @@ fn finish_once(
         }
         return Err(err.into());
     }
-    let manifest = output_manifest(
-        lease,
-        ctx,
-        output_sha256,
-        input_digest.as_deref(),
-        &out.code_digest,
-    );
-    let manifest_sha = sha256_hex(manifest.as_bytes());
     let logged = tx.execute(
         "INSERT INTO public.polis_queue_logs(env,attempt_id,seq,stream,line) \
          VALUES($1,$2,0,'manifest',$3) ON CONFLICT DO NOTHING",
-        &[&env, &lease.attempt_id, &manifest],
+        &[&env, &lease.attempt_id, &prepared.manifest],
     );
     if let Err(err) = logged {
         if prune::is_pruned_job_fk_violation(&err) {
@@ -1319,12 +1677,16 @@ fn finish_once(
                 &lease.attempt_id,
                 &epoch,
                 &output_uri(lease),
-                &manifest_sha,
+                &prepared.manifest_sha,
             ],
         )?
         .try_get(0)?;
     match reply["outcome"].as_str() {
         Some("succeeded") => {
+            if ctx.kind == MathKind::RoutingWeights && !upsert_routing_latest(&mut tx, env, ctx)? {
+                tx.rollback()?;
+                return Ok(Finish::Refused("routing_latest_not_advanced".into()));
+            }
             tx.execute(
                 "UPDATE public.math_job_chains SET consecutive_failures=0,updated_at=clock_timestamp() \
                  WHERE env=$1 AND root_job_id=$2 AND consecutive_failures<>0",
@@ -1332,7 +1694,7 @@ fn finish_once(
             )?;
             match tx.commit() {
                 Ok(()) => Ok(Finish::Succeeded {
-                    output_sha256: output_sha256.to_owned(),
+                    output_sha256: prepared.output_sha256.clone(),
                 }),
                 Err(_) => Ok(Finish::Uncertain),
             }
@@ -1644,3 +2006,170 @@ pub fn check_database(db: &mut Client) -> Result<String> {
 }
 
 pub mod prune;
+
+#[cfg(all(test, feature = "jobs-integration"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod finish_binding_tests {
+    use super::*;
+    use postgres::{Client, NoTls};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn admin_url() -> String {
+        std::env::var("POLIS_JOBS_TEST_DATABASE_URL")
+            .expect("POLIS_JOBS_TEST_DATABASE_URL is required with --features jobs-integration")
+    }
+
+    fn url_for(db: &str) -> String {
+        let base = admin_url();
+        let rest = base.split_once('@').map(|x| x.1).unwrap();
+        let host = rest.split('/').next().unwrap();
+        format!("postgresql://postgres@{host}/{db}")
+    }
+
+    #[test]
+    fn finish_refuses_mismatched_kind_order_root_and_key_with_zero_writes() {
+        let db_name = format!("math_finish_bind_{}", Uuid::new_v4().simple());
+        let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+        admin
+            .batch_execute(&format!("CREATE DATABASE {db_name}"))
+            .unwrap();
+        struct DropDb(String);
+        impl Drop for DropDb {
+            fn drop(&mut self) {
+                if let Ok(mut a) = Client::connect(&admin_url(), NoTls) {
+                    let _ = a
+                        .batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.0));
+                }
+            }
+        }
+        let _drop = DropDb(db_name.clone());
+
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dsn = url_for(&db_name);
+        let release = polis_migrate::load(&repo.join("server/postgres/migrations")).unwrap();
+        let mut runner = polis_migrate::connect(&format!("{dsn}?sslmode=disable")).unwrap();
+        polis_migrate::apply(&mut runner, &release).unwrap();
+        drop(runner);
+        let mut c = Client::connect(&dsn, NoTls).unwrap();
+        c.batch_execute(
+            "INSERT INTO public.users DEFAULT VALUES;
+             INSERT INTO public.conversations(zid, owner, topic) SELECT 101, max(uid), 'bind' FROM public.users;",
+        )
+        .unwrap();
+
+        let env = "bind-test";
+        let key = ChainKey::of(b"routing-bind-key");
+        let code = "ab".repeat(32);
+        let manifest = br#"{"schema":"polis-routing-manifest/1","math_tick":5,"order_key":5}"#;
+        let req = AdmitRequest {
+            zid: 101,
+            kind: MathKind::RoutingWeights,
+            chain_key: &key,
+            source_id: "tick:5;capture:00",
+            order_key: 5,
+            expected_previous: None,
+            code_digest: &code,
+            manifest,
+            inputs: &[],
+            priority: 1,
+            max_attempts: 1,
+            refused: None,
+        };
+        let admitted = match admit(&mut c, env, &req).unwrap() {
+            Admit::Admitted(a) => a,
+            other => panic!("expected admitted, got {other:?}"),
+        };
+        let owner = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let kinds = vec!["routing_weights"];
+        let reply: Value = c
+            .query_one(
+                "SELECT public.pq_claim($1::text,$2::smallint,$3::uuid,$4::uuid,$5::integer,'math_compute',$6::text[])",
+                &[&env, &1_i16, &owner, &attempt, &120_i32, &kinds],
+            )
+            .unwrap()
+            .get(0);
+        let lease = Lease::of_claim(&reply, owner).unwrap();
+        let verified = job_context(&mut c, &lease).unwrap().unwrap();
+        assert_eq!(verified.job_id(), admitted.job_id);
+        assert_eq!(verified.kind(), MathKind::RoutingWeights);
+        assert_eq!(verified.order_key(), 5);
+
+        let out = Output {
+            code_digest: code.clone(),
+            output: b"stored-plan-bytes".to_vec(),
+            input: Some(b"unique-run-record-must-rollback".to_vec()),
+            facts: json!({"math_tick": 5, "skipped_updates": 0}),
+        };
+
+        let inputs_before: i64 = c
+            .query_one("SELECT count(*) FROM public.math_job_inputs", &[])
+            .unwrap()
+            .get(0);
+
+        let mut bad_kind = verified.clone();
+        bad_kind.kind = MathKind::Pca;
+        let mut bad_order = verified.clone();
+        bad_order.order_key = i64::MAX;
+        let mut bad_root = verified.clone();
+        bad_root.root_job_id = Uuid::new_v4();
+        let mut bad_key = verified.clone();
+        bad_key.chain_key = ChainKey::of(b"wrong-chain-key");
+
+        for (label, tampered) in [
+            ("kind=Pca", bad_kind),
+            ("order_key=i64::MAX", bad_order),
+            ("wrong_root", bad_root),
+            ("wrong_key", bad_key),
+        ] {
+            let fin = finish(&mut c, &lease, &tampered, &out).unwrap();
+            assert_eq!(
+                fin,
+                Finish::Refused("math_finish_context_mismatch".into()),
+                "{label}"
+            );
+            let qstate: String = c
+                .query_one(
+                    "SELECT state FROM public.polis_queue_jobs WHERE env=$1 AND job_id=$2",
+                    &[&env, &verified.job_id()],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(qstate, "running", "{label}: queue must stay running");
+            let n_res: i64 = c
+                .query_one("SELECT count(*) FROM public.math_job_results", &[])
+                .unwrap()
+                .get(0);
+            let n_inp: i64 = c
+                .query_one("SELECT count(*) FROM public.math_job_inputs", &[])
+                .unwrap()
+                .get(0);
+            let n_log: i64 = c
+                .query_one("SELECT count(*) FROM public.polis_queue_logs", &[])
+                .unwrap()
+                .get(0);
+            let n_lat: i64 = c
+                .query_one("SELECT count(*) FROM public.math_routing_latest", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                (n_res, n_inp, n_log, n_lat),
+                (0, inputs_before, 0, 0),
+                "{label}"
+            );
+        }
+
+        // Genuine verified context succeeds and publishes order_key = 5.
+        let ok = finish(&mut c, &lease, &verified, &out).unwrap();
+        assert!(matches!(ok, Finish::Succeeded { .. }));
+        let published_order: i64 = c
+            .query_one(
+                "SELECT order_key FROM public.math_routing_latest WHERE env=$1 AND zid=101 AND chain_key=$2",
+                &[&env, &key.as_str()],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(published_order, 5);
+    }
+}

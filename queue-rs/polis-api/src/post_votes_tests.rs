@@ -292,6 +292,7 @@ pub(in crate::post_votes) mod database {
             uid: 1,
             active: true,
             _priority_lease: None,
+            stored_plan: None,
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
         }

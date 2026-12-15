@@ -78,6 +78,18 @@ pub(crate) const ENV_DATABASE_URL: &str = "POLIS_API_ROUTING_WEIGHTS_DATABASE_UR
 pub(crate) const ENV_PASSWORD_FILE: &str = "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE";
 /// The cache's byte budget (default `DEFAULT_CACHE_BYTES`, 256 MiB).
 pub(crate) const ENV_CACHE_BYTES: &str = "POLIS_API_ROUTING_PLAN_CACHE_BYTES";
+/// Maximum seconds cached plans may remain valid after the start of a complete
+/// read or reconciliation pass (default 60, range 1..=3600).
+pub(crate) const ENV_MAX_STALE_SECS: &str = "POLIS_API_ROUTING_MAX_STALE_SECS";
+/// Default verification bound (60 seconds).
+pub(crate) const DEFAULT_MAX_STALE: Duration = Duration::from_secs(60);
+/// Default interval between periodic metadata-only reconciliation passes so a
+/// missed notice never strands a box.
+pub(crate) const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+/// Upper bound on refused-refresh retries dispatched per `WAIT_SLICE`.
+const MAX_DIRTY_RETRIES_PER_SLICE: usize = 4;
+/// Maximum retry delay for a transiently refused cache refresh.
+const MAX_DIRTY_BACKOFF: Duration = Duration::from_secs(30);
 /// The name the loader's connection gives the database.
 pub(crate) const APPLICATION_NAME: &str = "polis-api-routing-weights/1";
 /// `statement_timeout` on the loader's connection.
@@ -102,7 +114,7 @@ pub(crate) const CONNECTION_FIXED: u64 = 64 * 1024;
 /// one relation read is named with its schema.
 fn session_settings() -> String {
     format!(
-        "SET search_path = pg_catalog; \
+        "SET search_path = pg_catalog; SET jit = off; \
          SET default_transaction_read_only = on; \
          SET statement_timeout = {ms}; SET lock_timeout = 1000; \
          SET idle_in_transaction_session_timeout = {ms}; \
@@ -126,28 +138,43 @@ pub(crate) const WIDE_LOGIN_STATEMENT: &str = "\
 SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
 WHERE n.nspname = 'public' AND c.relkind IN ('r','v','m','p','f') \
-AND c.relname NOT IN ('math_routing_weights','migrations') \
+AND c.relname NOT IN ('math_routing_weights','math_routing_weights_latest','migrations') \
 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
 WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid \
 AND d.deptype = 'e') \
 AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT') ORDER BY c.relname LIMIT 1";
 
-/// The one statement: for each wanted chain, the newest result among the
-/// chains of its key, the active chain's first, through the view; the
-/// output only when the reader would accept its length.
+/// Bounded metadata-only reconciliation statement by primary key through
+/// `public.math_routing_weights_latest` (migration 000061).
+pub(crate) const CHECK_STATEMENT: &str = "\
+WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
+SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, r.order_key::int8 AS order_key, \
+ r.output_sha256, r.chain_state, \
+ CASE WHEN jsonb_typeof(r.facts->'math_tick') = 'number' \
+ THEN left(r.facts->>'math_tick', 20) END AS math_tick \
+FROM want w CROSS JOIN LATERAL ( \
+ SELECT v.job_id, v.order_key, v.output_sha256, v.chain_state, v.facts \
+ FROM public.math_routing_weights_latest v \
+ WHERE v.env = $1::text AND v.zid = w.zid AND v.chain_key = w.chain_key \
+ LIMIT 1) r";
+
+/// Direct primary-key read through `public.math_routing_weights_latest`
+/// (migration 000061), enforcing exact alignment across all key columns so any
+/// mismatch returns a clean miss.
 pub(crate) const READ_STATEMENT: &str = "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
 SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, uuid_send(r.root_job_id) AS root_job_id, \
  r.order_key::int8 AS order_key, r.output_sha256, r.chain_state, \
+ CASE WHEN jsonb_typeof(r.facts->'math_tick') = 'number' \
+ THEN left(r.facts->>'math_tick', 20) END AS math_tick, \
  CASE WHEN jsonb_typeof(r.facts->'skipped_updates') = 'number' \
  THEN left(r.facts->>'skipped_updates', 20) END AS skipped_updates, \
  octet_length(r.output)::int8 AS output_len, \
  CASE WHEN octet_length(r.output) <= $4::int4 THEN r.output END AS output \
 FROM want w CROSS JOIN LATERAL ( \
  SELECT v.job_id, v.root_job_id, v.order_key, v.output_sha256, v.chain_state, v.facts, v.output \
- FROM public.math_routing_weights v \
- WHERE v.env = $1::text AND v.chain_key = w.chain_key AND v.zid = w.zid \
- ORDER BY (v.chain_state = 'active') DESC, v.order_key DESC, v.job_id \
+ FROM public.math_routing_weights_latest v \
+ WHERE v.env = $1::text AND v.zid = w.zid AND v.chain_key = w.chain_key \
  LIMIT 1) r";
 
 /// One configured chain: a conversation, the served math label and the
@@ -280,6 +307,11 @@ impl From<Poisoned> for Ended {
     }
 }
 
+struct DirtyRetry {
+    failures: u32,
+    next_at: Instant,
+}
+
 /// The loader.
 pub(crate) struct Loader {
     connector: Connector,
@@ -290,7 +322,12 @@ pub(crate) struct Loader {
     stop: Arc<AtomicBool>,
     hooks: Box<dyn Hooks>,
     backoff: fn(u32) -> Duration,
+    reconcile_interval: Duration,
+    max_stale: Duration,
+    last_verified: Option<Instant>,
     log: LogSink,
+    dirty: BTreeMap<WeightsKey, DirtyRetry>,
+    refused_meta: BTreeMap<WeightsKey, super::cache::HeldMeta>,
 }
 
 /// The named backoff after a failed read, with this process's jitter.
@@ -317,7 +354,12 @@ impl Loader {
             stop: Arc::new(AtomicBool::new(false)),
             hooks: Box::new(NoHooks),
             backoff,
+            reconcile_interval: DEFAULT_RECONCILE_INTERVAL,
+            max_stale: DEFAULT_MAX_STALE,
+            last_verified: None,
             log: Arc::new(to_stderr),
+            dirty: BTreeMap::new(),
+            refused_meta: BTreeMap::new(),
         }
     }
 
@@ -338,6 +380,14 @@ impl Loader {
     }
     pub(crate) fn with_backoff(mut self, backoff: fn(u32) -> Duration) -> Self {
         self.backoff = backoff;
+        self
+    }
+    pub(crate) fn with_max_stale(mut self, max_stale: Duration) -> Self {
+        self.max_stale = max_stale;
+        self
+    }
+    pub(crate) fn with_reconcile_interval(mut self, interval: Duration) -> Self {
+        self.reconcile_interval = interval;
         self
     }
 
@@ -363,11 +413,27 @@ impl Loader {
                     }));
                     let until = Instant::now() + wait;
                     while Instant::now() < until && !self.stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(WAIT_SLICE.min(until - Instant::now()));
+                        if self.enforce_staleness().is_err() {
+                            return;
+                        }
+                        std::thread::sleep(
+                            WAIT_SLICE.min(until.saturating_duration_since(Instant::now())),
+                        );
                     }
                 }
             }
         }
+    }
+
+    fn enforce_staleness(&mut self) -> Result<(), Poisoned> {
+        if self
+            .last_verified
+            .is_none_or(|last| last.elapsed() >= self.max_stale)
+        {
+            self.cache.set_stale(true);
+            let _ = self.cache.evict_all()?;
+        }
+        Ok(())
     }
 
     fn session(&mut self, failures: &mut u32) -> Ended {
@@ -430,9 +496,25 @@ impl Loader {
         }));
         self.hooks.at(Stage::Listening, backend);
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
-        self.read(client, &all, "connect")?;
+        let pass_started = Instant::now();
+        let pass_deadline = pass_started + self.max_stale;
+        if let Err(err) = self.read_bounded(client, &all, "connect", false, Some(pass_deadline)) {
+            if self.last_verified.is_none() {
+                self.cache.set_stale(true);
+                let _ = self.cache.evict_all();
+            }
+            return Err(err);
+        }
+        if Instant::now() >= pass_deadline {
+            self.cache.set_stale(true);
+            let _ = self.cache.evict_all()?;
+            return Err(Ended::Database("pass_budget".into()));
+        }
+        self.last_verified = Some(pass_started);
+        self.cache.set_verified_deadline(pass_deadline);
         *failures = 0;
         self.hooks.at(Stage::ReadAll, backend);
+        let mut last_reconcile = Instant::now();
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -479,45 +561,150 @@ impl Loader {
                 return Err(Ended::Database("connection".into()));
             }
             for key in pending {
-                self.read(client, &[key], "notice")?;
+                if self.chains.contains_key(&key) {
+                    self.read_bounded(client, &[key], "notice", false, None)?;
+                }
             }
             self.cache.reclaim()?;
+            self.retry_dirty(client)?;
+            if last_reconcile.elapsed() >= self.reconcile_interval && !self.chains.is_empty() {
+                last_reconcile = Instant::now();
+                self.reconcile_metadata(client)?;
+            }
+            self.enforce_staleness()?;
         }
     }
 
-    /// Reads `keys` in one statement, then each chain that found no room
-    /// beside the others once more, alone. Nothing a chain read alone answers
-    /// is read again, so no chain is read more than twice.
-    fn read(
-        &mut self,
-        client: &mut Client,
-        keys: &[WeightsKey],
-        trigger: &str,
-    ) -> Result<(), Ended> {
-        for key in self.read_once(client, keys, trigger)? {
-            self.read_once(client, &[key], trigger)?;
+    fn check_pass_budget(&mut self, pass_deadline: Option<Instant>) -> Result<(), Ended> {
+        if let Some(dl) = pass_deadline
+            && Instant::now() >= dl
+        {
+            self.cache.set_stale(true);
+            let _ = self.cache.evict_all()?;
+            return Err(Ended::Database("pass_budget".into()));
         }
         Ok(())
     }
 
-    /// One statement for `keys`, then each row checked and held; returns the
-    /// chains to read again alone. Before the statement runs it reserves every
-    /// row at its largest and one plan's read at its peak, and keeps both until
-    /// every row is gone, so the rows fetched and the plan being read are
-    /// charged; each plan read is held on a reservation of its own charge. A
-    /// budget that cannot take every row at once returns every chain, unread; a
-    /// plan that finds no room beside the others' rows is put aside and its
-    /// chain returned, once those rows are gone. A chain read alone is never
-    /// returned: what does not fit then is refused.
+    /// Periodic metadata-only reconciliation by primary key through
+    /// `public.math_routing_weights_latest` without requiring notices.
+    /// Bounds all batches and any fetched changes within `pass_started + max_stale`.
+    fn reconcile_metadata(&mut self, client: &mut Client) -> Result<(), Ended> {
+        let pass_started = Instant::now();
+        let pass_deadline = pass_started + self.max_stale;
+        let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
+        let mut changed = Vec::new();
+        for batch in all.chunks(64) {
+            self.check_pass_budget(Some(pass_deadline))?;
+            let zids: Vec<i32> = batch.iter().map(|k| k.zid).collect();
+            let chain_keys: Vec<String> = batch.iter().map(|k| k.chain_key.to_hex()).collect();
+            let io_dl = (Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT).min(pass_deadline);
+            client.set_deadline(Some(io_dl));
+            let rows = client.query(CHECK_STATEMENT, &[&self.env, &zids, &chain_keys]);
+            client.set_deadline(None);
+            let rows = rows?;
+            let mut seen = BTreeSet::new();
+            for row in &rows {
+                let Some(key) = row_key(row) else { continue };
+                seen.insert(key);
+                let Ok(job_bytes) = row.try_get::<_, Vec<u8>>("job_id") else {
+                    let _ = self.cache.evict(&key)?;
+                    continue;
+                };
+                let Ok(job_id): Result<[u8; 16], _> = job_bytes.try_into() else {
+                    let _ = self.cache.evict(&key)?;
+                    continue;
+                };
+                let Ok(sha_str) = row.try_get::<_, String>("output_sha256") else {
+                    let _ = self.cache.evict(&key)?;
+                    continue;
+                };
+                let Some(output_sha) = decode_sha256_hex(&sha_str) else {
+                    let _ = self.cache.evict(&key)?;
+                    continue;
+                };
+                let Some(chain_state) = row
+                    .try_get::<_, &str>("chain_state")
+                    .ok()
+                    .and_then(ChainState::parse)
+                else {
+                    let _ = self.cache.evict(&key)?;
+                    continue;
+                };
+                let meta = (job_id, output_sha, chain_state);
+                if chain_state != ChainState::Active || math_tick(row).is_none() {
+                    // Inactive or missing-tick record: withdraw immediately
+                    // (including same-job active -> stopped/superseded changes).
+                    let _ = self.cache.evict(&key)?;
+                    self.dirty.remove(&key);
+                    self.refused_meta.insert(key, meta);
+                    continue;
+                }
+                if self.cache.held_meta(&key)? != Some(meta)
+                    && self.refused_meta.get(&key) != Some(&meta)
+                {
+                    changed.push(key);
+                }
+            }
+            for key in batch {
+                if !seen.contains(key) {
+                    self.refused_meta.remove(key);
+                    let _ = self.cache.evict(key)?;
+                }
+            }
+        }
+        if !changed.is_empty() {
+            self.read_bounded(client, &changed, "reconcile", false, Some(pass_deadline))?;
+        }
+        self.check_pass_budget(Some(pass_deadline))?;
+        self.last_verified = Some(pass_started);
+        self.cache.set_verified_deadline(pass_deadline);
+        Ok(())
+    }
+
+    /// Reads `keys` in bounded batches, then each chain that found no room
+    /// beside the others once more, alone. Aggregate work across all batches
+    /// and serial retries is bounded by `pass_deadline` when set.
+    fn read_bounded(
+        &mut self,
+        client: &mut Client,
+        keys: &[WeightsKey],
+        trigger: &str,
+        allow_evict_on_pressure: bool,
+        pass_deadline: Option<Instant>,
+    ) -> Result<(), Ended> {
+        let aside = self.read_once(
+            client,
+            keys,
+            trigger,
+            allow_evict_on_pressure,
+            pass_deadline,
+        )?;
+        for key in aside {
+            self.check_pass_budget(pass_deadline)?;
+            self.read_once(
+                client,
+                &[key],
+                trigger,
+                allow_evict_on_pressure,
+                pass_deadline,
+            )?;
+        }
+        Ok(())
+    }
+
     fn read_once(
         &mut self,
         client: &mut Client,
         keys: &[WeightsKey],
         trigger: &str,
+        allow_evict_on_pressure: bool,
+        pass_deadline: Option<Instant>,
     ) -> Result<Vec<WeightsKey>, Ended> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_pass_budget(pass_deadline)?;
         let per_row = u64::try_from(MAX_STORED_BYTES)
             .unwrap_or(u64::MAX)
             .saturating_add(ROW_OVERHEAD);
@@ -525,17 +712,42 @@ impl Loader {
             .saturating_mul(u64::try_from(keys.len()).unwrap_or(u64::MAX))
             .saturating_add(MAX_READ_PEAK_BYTES);
         let cache = Arc::clone(&self.cache);
-        let Some(rows_and_read) = cache.reserve(all)? else {
+        let mut rows_and_read = cache.reserve(all)?;
+        if rows_and_read.is_none() {
             if keys.len() > 1 {
                 return Ok(keys.to_vec());
             }
-            self.stats.refused.fetch_add(1, Ordering::Relaxed);
+            let key = keys[0];
+            let needed = all.saturating_add(CONNECTION_FIXED);
+            if allow_evict_on_pressure
+                && cache.can_fit_with_fixed(needed)?
+                && let Some(bystander) = cache.evict_oldest_except(&key)?
+            {
+                self.mark_dirty(bystander);
+                rows_and_read = cache.reserve(all)?;
+            }
+            if rows_and_read.is_none() {
+                let _ = cache.evict(&key)?;
+                self.stats.refused.fetch_add(1, Ordering::Relaxed);
+                if cache.can_fit_with_fixed(needed)? {
+                    self.mark_dirty(key);
+                } else {
+                    self.dirty.remove(&key);
+                }
+                return Ok(Vec::new());
+            }
+        }
+        let Some(rows_and_read) = rows_and_read else {
             return Ok(Vec::new());
         };
         let zids: Vec<i32> = keys.iter().map(|k| k.zid).collect();
         let chain_keys: Vec<String> = keys.iter().map(|k| k.chain_key.to_hex()).collect();
         let max = i32::try_from(MAX_STORED_BYTES).unwrap_or(i32::MAX);
-        client.set_deadline(Some(Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT));
+        let io_dl = match pass_deadline {
+            Some(dl) => (Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT).min(dl),
+            None => Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT,
+        };
+        client.set_deadline(Some(io_dl));
         let rows = client.query(READ_STATEMENT, &[&self.env, &zids, &chain_keys, &max]);
         client.set_deadline(None);
         let rows = rows?;
@@ -543,25 +755,96 @@ impl Loader {
         let (mut found, mut installed, mut unchanged, mut refused) = (BTreeSet::new(), 0, 0, 0);
         let mut aside = Vec::new();
         for row in &rows {
-            if let Some(key) = row_key(row) {
+            let rk = row_key(row);
+            if let Some(key) = rk {
                 found.insert(key);
             }
             let Some(held) = self.held(row) else {
+                if let Some(key) = rk {
+                    // Withdraw active eligibility BEFORE memoizing refusal
+                    // (inactive chain, missing math_tick, oversize, bad SHA,
+                    // corrupt plan bytes, or rule mismatch).
+                    let _ = cache.evict(&key)?;
+                    self.dirty.remove(&key);
+                    if let Ok(jb) = row.try_get::<_, Vec<u8>>("job_id")
+                        && let Ok(jid) = <[u8; 16]>::try_from(jb)
+                        && let Ok(sha_s) = row.try_get::<_, String>("output_sha256")
+                        && let Some(sha) = decode_sha256_hex(&sha_s)
+                        && let Some(cs) = row
+                            .try_get::<_, &str>("chain_state")
+                            .ok()
+                            .and_then(ChainState::parse)
+                    {
+                        self.refused_meta.insert(key, (jid, sha, cs));
+                    }
+                }
                 refused += 1;
                 continue;
             };
-            let Some(part) = cache.reserve(held.charge())? else {
+            let key = *held.key();
+            let charge = held.charge();
+            let meta = (
+                held.update().job_id,
+                held.update().output_sha256,
+                held.update().chain_state,
+            );
+            let mut part = cache.reserve(charge)?;
+            if part.is_none() && keys.len() == 1 && allow_evict_on_pressure {
+                let needed = all.saturating_add(CONNECTION_FIXED).saturating_add(charge);
+                if cache.can_fit_with_fixed(needed)?
+                    && let Some(bystander) = cache.evict_oldest_except(&key)?
+                {
+                    self.mark_dirty(bystander);
+                    part = cache.reserve(charge)?;
+                }
+            }
+            let Some(part) = part else {
                 if keys.len() > 1 {
-                    aside.push(*held.key());
+                    aside.push(key);
                 } else {
+                    let _ = cache.evict(&key)?;
                     refused += 1;
+                    let needed = all.saturating_add(CONNECTION_FIXED).saturating_add(charge);
+                    if cache.can_fit_with_fixed(needed)? {
+                        self.mark_dirty(key);
+                    } else {
+                        self.dirty.remove(&key);
+                        self.refused_meta.insert(key, meta);
+                    }
                 }
                 continue;
             };
             match cache.install(PlanRef::new(held), part)? {
-                Ok(_) => installed += 1,
-                Err(Refused::Unchanged) => unchanged += 1,
-                Err(_) => refused += 1,
+                Ok(_) => {
+                    installed += 1;
+                    self.dirty.remove(&key);
+                    self.refused_meta.remove(&key);
+                }
+                Err(Refused::Unchanged) => {
+                    unchanged += 1;
+                    self.dirty.remove(&key);
+                    self.refused_meta.remove(&key);
+                }
+                Err(Refused::OverShare) => {
+                    let _ = cache.evict(&key)?;
+                    refused += 1;
+                    self.dirty.remove(&key);
+                    self.refused_meta.insert(key, meta);
+                }
+                Err(Refused::RetiredFull | Refused::ReservationShort) => {
+                    let _ = cache.evict(&key)?;
+                    refused += 1;
+                    self.mark_dirty(key);
+                }
+                Err(Refused::Older) => {
+                    refused += 1;
+                    self.dirty.remove(&key);
+                }
+                Err(_) => {
+                    let _ = cache.evict(&key)?;
+                    refused += 1;
+                    self.dirty.remove(&key);
+                }
             }
         }
         drop(rows);
@@ -571,6 +854,9 @@ impl Loader {
         let mut without = 0u64;
         for key in keys.iter().filter(|k| !found.contains(*k)) {
             without += 1;
+            self.dirty.remove(key);
+            self.refused_meta.remove(key);
+            let _ = cache.evict(key)?;
             let Some(chain) = self.chains.get(key) else {
                 continue;
             };
@@ -602,17 +888,62 @@ impl Loader {
         Ok(aside)
     }
 
+    fn mark_dirty(&mut self, key: WeightsKey) {
+        if !self.chains.contains_key(&key) {
+            return;
+        }
+        let failures = self
+            .dirty
+            .get(&key)
+            .map_or(1, |entry| entry.failures.saturating_add(1));
+        let shift = failures.saturating_sub(1).min(6);
+        let delay = WAIT_SLICE
+            .saturating_mul(1u32 << shift)
+            .min(MAX_DIRTY_BACKOFF);
+        self.dirty.insert(
+            key,
+            DirtyRetry {
+                failures,
+                next_at: Instant::now() + delay,
+            },
+        );
+    }
+
+    fn retry_dirty(&mut self, client: &mut Client) -> Result<(), Ended> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let _ = self.cache.reclaim()?;
+        let now = Instant::now();
+        let due: Vec<WeightsKey> = self
+            .dirty
+            .iter()
+            .filter(|(k, entry)| self.chains.contains_key(k) && now >= entry.next_at)
+            .map(|(k, _)| *k)
+            .take(MAX_DIRTY_RETRIES_PER_SLICE)
+            .collect();
+        for key in due {
+            self.read_bounded(client, &[key], "retry", true, None)?;
+        }
+        Ok(())
+    }
+
     fn log(&self, line: serde_json::Value) {
         (self.log)(&line.to_string());
     }
 
-    /// One row as a held plan, or `None` when anything in it is not what
-    /// was asked for: an unknown chain, a malformed column, an output over
-    /// the reader's limit, a digest that is not the output's, bytes the
-    /// reader refuses, or a plan of another rule than the chain's.
+    /// One row as a held plan, or `None` when anything in it is unusable: an
+    /// unknown chain, an inactive chain (`stopped` or `superseded`), a missing
+    /// numeric `facts.math_tick`, a malformed column, an output over the
+    /// reader's limit, a digest mismatch, corrupt plan bytes, or another rule.
     fn held(&self, row: &postgres::Row) -> Option<HeldPlan> {
         let key = row_key(row)?;
         let chain = self.chains.get(&key)?;
+        let chain_state = ChainState::parse(row.try_get::<_, &str>("chain_state").ok()?)?;
+        if chain_state != ChainState::Active {
+            return None;
+        }
+        let tick = math_tick(row)?;
         let output: &[u8] = row.try_get::<_, Option<&[u8]>>("output").ok()??;
         let digest: [u8; 32] = Sha256::digest(output).into();
         let stated = ChainKey::parse_hex(row.try_get::<_, &str>("output_sha256").ok()?)?;
@@ -631,12 +962,34 @@ impl Loader {
                 .try_into()
                 .ok()?,
             order_key: row.try_get("order_key").ok()?,
+            math_tick: Some(tick),
             output_sha256: digest,
             skipped_updates: skipped_updates(row),
-            chain_state: ChainState::parse(row.try_get::<_, &str>("chain_state").ok()?)?,
+            chain_state,
         };
         Some(HeldPlan::new(key, update, plan))
     }
+}
+
+/// Python's `math_tick` recorded in `facts.math_tick`, kept separate from
+/// the reset-safe `order_key`.
+fn math_tick(row: &postgres::Row) -> Option<i64> {
+    row.try_get::<_, Option<&str>>("math_tick")
+        .ok()??
+        .parse()
+        .ok()
+        .filter(|n| *n >= 0)
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// How many math updates the job skipped, as its stored facts state it;
