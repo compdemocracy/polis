@@ -2,11 +2,13 @@
 //! real Node `server`, real PostgreSQL 17, and a local DynamoDB topic responder
 //! at `TOPICAL_COMMENT_RATIO=1` (and `SHOULD_USE_TRANSLATION_API=false`):
 //!
+//! Run the fixture in `vote_beside_topics_e2e.md` from the repository root.
+//!
 //! 1. Listed member WITH saved `topic_agenda_selections` row + eligible topic
 //!    comment remaining -> Node alone writes (1 stored vote), Rust `served` stays
-//!    unchanged, reply carries Node's topical shape (`tid`/`txt`, no `count`/`agree_count`/`randomN`).
+//!    unchanged, reply carries Node's topical shape (`tid`/`txt`, no `remaining`/`total`/`randomN`).
 //! 2. Listed member WITHOUT row -> Rust alone writes (1 stored vote, `served` +1),
-//!    Node writes 0, reply carries Rust's priority shape (`count`/`agree_count` + `followOn`).
+//!    Node writes 0, reply carries Rust's priority shape (`remaining`/`total` + `followOn`).
 //! 3. Rust-only `topic_agenda_selections` read failure (revoking SELECT from Rust's
 //!    dedicated login after startup while Node keeps full rights) under concurrent
 //!    `POST /api/v3/votes`, `POST /api/v3/comments`, and `GET /api/v3/nextComment`
@@ -16,6 +18,12 @@
 //!    row, release lock -> Rust returns priority shape where Node on the same
 //!    post-insert state returns the topical shape.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../polis-contracts/src/votes.rs"]
+mod votes;
+use votes::{StorageConvention, VoteChoice};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use postgres::{Client, NoTls};
@@ -125,12 +133,17 @@ async fn rust_health(client: &reqwest::Client, rust_url: &str) -> Value {
         .unwrap()
 }
 
-async fn cast_vote(client: &reqwest::Client, base_url: &str, tok: &str, tid: i32) -> (u16, Value) {
-    // Choice is pass (0); the test verifies routing, shapes, and exact 1-row storage.
+async fn cast_vote(
+    client: &reqwest::Client,
+    base_url: &str,
+    tok: &str,
+    tid: i32,
+    choice: VoteChoice,
+) -> (u16, Value) {
     let body = json!({
         "conversation_id": "2topicdemo",
         "tid": tid,
-        "vote": 0,
+        "vote": choice.wire(),
         "agid": 1,
         "pid": "mypid",
     })
@@ -187,7 +200,13 @@ fn vote_writer_beside_topical_selection_end_to_end() {
     let served0 = h0["postVotes"]["served"].as_u64().unwrap();
 
     // 1. Listed member WITH saved topic_agenda_selections row -> Node alone writes & returns topical shape!
-    let (st_a, body_a) = rt.block_on(cast_vote(&http, &nginx_url, &tok_agenda, 0));
+    let (st_a, body_a) = rt.block_on(cast_vote(
+        &http,
+        &nginx_url,
+        &tok_agenda,
+        0,
+        VoteChoice::Pass,
+    ));
     assert_eq!(st_a, 200, "{body_a}");
     assert!(
         body_a.get("followOn").is_none(),
@@ -217,7 +236,13 @@ fn vote_writer_beside_topical_selection_end_to_end() {
     );
 
     // 2. Listed member WITHOUT topic_agenda_selections row -> Rust alone writes & returns priority counts!
-    let (st_p, body_p) = rt.block_on(cast_vote(&http, &nginx_url, &tok_plain, 0));
+    let (st_p, body_p) = rt.block_on(cast_vote(
+        &http,
+        &nginx_url,
+        &tok_plain,
+        0,
+        VoteChoice::Pass,
+    ));
     assert_eq!(st_p, 200, "{body_p}");
     assert!(
         body_p.get("followOn").is_some(),
@@ -238,14 +263,17 @@ fn vote_writer_beside_topical_selection_end_to_end() {
     );
 
     let mut admin = Client::connect(&db_url, NoTls).unwrap();
-    let count_0: i64 = admin
-        .query_one("SELECT count(*) FROM votes WHERE zid=1 AND tid=0", &[])
+    let voters: Vec<i32> = admin
+        .query(
+            "SELECT pid FROM votes WHERE zid=1 AND tid=0 ORDER BY pid",
+            &[],
+        )
         .unwrap()
-        .get(0);
-    assert_eq!(
-        count_0, 2,
-        "exactly 1 stored vote per distinct member on tid=0"
-    );
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(voters, [0, 1]);
+    assert_eq!(body_p["vote"]["replayed"], false);
 
     // 3. Rust-only agenda read failure under concurrent votes, comments, and GET /nextComment!
     admin
@@ -262,7 +290,7 @@ fn vote_writer_beside_topical_selection_end_to_end() {
             let url = nginx_url.clone();
             let tok = tok_plain.clone();
             tasks.push(tokio::spawn(async move {
-                let (st, body) = cast_vote(&http, &url, &tok, tid).await;
+                let (st, body) = cast_vote(&http, &url, &tok, tid, VoteChoice::Pass).await;
                 assert_eq!(st, 200, "vote fallback tid={tid}: {body}");
                 assert!(
                     body.get("followOn").is_none(),
@@ -284,7 +312,7 @@ fn vote_writer_beside_topical_selection_end_to_end() {
                         json!({
                             "conversation_id": "2topicdemo",
                             "txt": format!("Concurrent comment {idx}"),
-                            "vote": 0,
+                            "vote": VoteChoice::Pass.wire(),
                             "agid": 1,
                             "pid": "mypid",
                         })
@@ -360,9 +388,23 @@ fn vote_writer_beside_topical_selection_end_to_end() {
 
     // 4. First-insert race demonstration:
     // Seed pid_race's initial vote on tid=0 (via Rust, no agenda row yet).
-    let (st_r0, body_r0) = rt.block_on(cast_vote(&http, &nginx_url, &tok_race, 0));
+    let (st_r0, body_r0) =
+        rt.block_on(cast_vote(&http, &nginx_url, &tok_race, 0, VoteChoice::Pass));
     assert_eq!(st_r0, 200, "{body_r0}");
     assert!(body_r0.get("followOn").is_some(), "{body_r0}");
+
+    assert_eq!(body_r0["vote"]["replayed"], false);
+    let history = |db: &mut Client| {
+        db.query(
+            "SELECT vote::int4 FROM votes WHERE zid=1 AND pid=2 AND tid=0 ORDER BY created",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| StorageConvention::CURRENT.decode(row.get(0)).unwrap())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(history(&mut admin), [VoteChoice::Pass]);
 
     // Hold FOR UPDATE on pid_race's votes_latest_unique row for tid=0 so Rust passes
     // admission (sees no agenda row), dispatches to writer pool, and pauses on the lock.
@@ -381,7 +423,13 @@ fn vote_writer_beside_topical_selection_end_to_end() {
             .enable_all()
             .build()
             .unwrap();
-        rt2.block_on(cast_vote(&race_http, &race_nginx, &race_tok, 0))
+        rt2.block_on(cast_vote(
+            &race_http,
+            &race_nginx,
+            &race_tok,
+            0,
+            VoteChoice::Agree,
+        ))
     });
 
     // Wait until Rust's writer connection is actively waiting on the row lock.
@@ -423,8 +471,11 @@ fn vote_writer_beside_topical_selection_end_to_end() {
             && body_race["nextComment"].get("randomN").is_some(),
         "mid-vote first agenda insert exposes exact known parity limit (Rust returns priority counts): {body_race}"
     );
-    // Compare against Node directly on the same post-insert state (returns topical shape!):
-    let (st_node_cmp, body_node_cmp) = rt.block_on(cast_vote(&http, &node_url, &tok_race, 0));
+    assert_eq!(body_race["vote"]["replayed"], false);
+    assert_eq!(history(&mut admin), [VoteChoice::Pass, VoteChoice::Agree]);
+    // This separate comparison POST appends its own history row.
+    let (st_node_cmp, body_node_cmp) =
+        rt.block_on(cast_vote(&http, &node_url, &tok_race, 0, VoteChoice::Agree));
     assert_eq!(st_node_cmp, 200, "{body_node_cmp}");
     assert_eq!(body_node_cmp["nextComment"]["tid"], 2, "{body_node_cmp}");
     assert!(
@@ -433,14 +484,19 @@ fn vote_writer_beside_topical_selection_end_to_end() {
             && body_node_cmp["nextComment"].get("randomN").is_none(),
         "Node on same post-insert state returns topical shape: {body_node_cmp}"
     );
+    assert_eq!(
+        history(&mut admin),
+        [VoteChoice::Pass, VoteChoice::Agree, VoteChoice::Agree]
+    );
     // And pid_race's very next vote through nginx now hands back to Node (topical shape)!
-    let (st_after, body_after) = rt.block_on(cast_vote(&http, &nginx_url, &tok_race, 1));
+    let (st_after, body_after) =
+        rt.block_on(cast_vote(&http, &nginx_url, &tok_race, 1, VoteChoice::Pass));
     assert_eq!(st_after, 200, "{body_after}");
     assert!(body_after.get("followOn").is_none(), "{body_after}");
     assert_eq!(body_after["nextComment"]["tid"], 2, "{body_after}");
 
     println!(
-        "E2E_DECIDING_TEST_OK: agenda->Node(topical), plain->Rust(counts), rust-only-outage->12/12 fallback(1-row/req), first-insert-race->verified"
+        "E2E_DECIDING_TEST_OK: agenda->Node(topical), plain->Rust(counts), rust-only-outage->6 vote fallbacks, 2 comments, 4 reads, first-insert-race->verified"
     );
     stop_dynamo.store(true, Ordering::Relaxed);
     let _ = dynamo_handle.join();

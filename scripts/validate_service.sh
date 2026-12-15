@@ -115,10 +115,17 @@ if [ "$POST_VOTES_SELECTED" = 1 ]; then
     def ratio_check:
       if type != "string" or . == "" then null
       elif . == "0" then false
-      elif test("^(?:(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$") then
-        ((if startswith(".") then "0" + . else . end) | try tonumber catch null) as $n
-        | if $n != null and ($n | isnan | not) and ($n | isinfinite | not) and $n >= 0 and $n <= 1 then true else null end
-      else null end;
+      else
+        # Normalize a complete decimal for jq versions requiring JSON number syntax.
+        (capture("\\A[ \t-\r]*(?<sign>[+-]?)(?=[0-9]|\\.[0-9])0*(?<whole>[0-9]*)(?:\\.(?<part>[0-9]*))?(?<exp>[eE][+-]?[0-9]+)?[ \t-\r]*\\z") // null) as $m
+        | if $m == null then null else
+            (if $m.sign == "-" then "-" else "" end)
+            + (if $m.whole == "" then "0" else $m.whole end)
+            + "." + ($m.part // "") + "0" + ($m.exp // "")
+            | try (tonumber + 0) catch null
+          end
+        | if . != null and isfinite and . >= 0 and . <= 1 then true else null end
+      end;
     .services["polis-api-writers"].environment as $e
     | (.services.server?.environment? // null) as $srv
     | ($e.POLIS_API_POST_VOTES_CONVERSATIONS | codes) as $list
@@ -131,7 +138,7 @@ if [ "$POST_VOTES_SELECTED" = 1 ]; then
       elif $first == null or ($first and ($identity | not)) then "refused POLIS_API_POST_VOTES_FIRST_CONTACT"
       elif $wait == null then "refused POLIS_API_POST_VOTES_WAIT"
       elif $list == null then "refused POLIS_API_POST_VOTES_CONVERSATIONS"
-      elif $topics == null or ($srv != null and $srv.TOPICAL_COMMENT_RATIO != $e.TOPICAL_COMMENT_RATIO) then "refused TOPICAL_COMMENT_RATIO"
+      elif $topics == null or $srv.TOPICAL_COMMENT_RATIO != $e.TOPICAL_COMMENT_RATIO then "refused TOPICAL_COMMENT_RATIO"
       else {identityNoWrite: $identity, firstContact: $first, wait: $wait,
             handBackTopicSelections: $topics,
             conversations: (if $list == [] then {mode: "none", count: 0}
@@ -373,6 +380,8 @@ writers_ready() {
           const enabledSwitches = (h.routing?.enabledSwitches ?? ["!"]).filter(key => !optional(key));
           const writer = h.postVotes;
           const asked = selected.includes("postVotes") ? JSON.parse(process.argv[4]) : null;
+          if (asked && writer?.handBackTopicSelections !== asked.handBackTopicSelections)
+            console.error("polis-api-writers health mismatch for TOPICAL_COMMENT_RATIO");
           const writerAsAsked = w => w?.startupCheck === "passed" &&
             ["identityNoWrite", "firstContact", "wait"].every(key =>
               typeof asked[key] === "boolean" && w.switches?.[key] === asked[key]) &&

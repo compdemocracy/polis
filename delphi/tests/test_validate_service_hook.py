@@ -303,7 +303,7 @@ def _writer_settings(environment):
     source = VALIDATE_SERVICE_PATH.read_text()
     program = (_program(source, "VOTE_WRITER_CODES='")
                + _program(source, 'POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_CODES"' + "'"))
-    model = {"services": {"polis-api-writers": {"environment": environment}}}
+    model = json.loads(_model(environment))
     done = subprocess.run(["jq", "-r", program], input=json.dumps(model),
                           capture_output=True, text=True, check=True)
     out = done.stdout.strip()
@@ -368,7 +368,10 @@ def test_the_writer_and_first_contact_need_what_they_need(environment, name):
 
 
 def _model(environment):
-    return json.dumps({"services": {"polis-api-writers": {"environment": environment}}})
+    return json.dumps({"services": {
+        "polis-api-writers": {"environment": environment},
+        "server": {"environment": {"TOPICAL_COMMENT_RATIO": environment.get("TOPICAL_COMMENT_RATIO")}},
+    }})
 
 
 def _env(value):
@@ -695,34 +698,33 @@ def test_server_ready_fails_when_selected_writers_service_is_absent(tmp_path, ro
     assert 'ValidateService failed' in p.stderr
 
 
-@pytest.mark.parametrize("ratio,expect", [
-    ("0", False), ("0.0", True), ("0.36", True), (".5", True), ("1", True), ("1.0", True), ("1e-3", True),
-])
+@pytest.mark.parametrize("ratio,expect", json.loads(
+    (VALIDATE_SERVICE_PATH.parents[1] / "queue-rs/polis-api/tests/topical_ratios.json").read_text()
+))
 def test_topical_ratio_sets_expected_topic_handback_check(ratio, expect):
-    got = _writer_settings({"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": ratio})
-    assert got["handBackTopicSelections"] is expect
-
-
-@pytest.mark.parametrize("ratio", [
-    None, "", " 0", "0 ", "-0", "-0.1", "+0.5", "00", "1.5", "NaN", "inf", "Infinity", "1e309", "0.5x", "false",
-])
-def test_absent_or_malformed_topical_ratio_is_refused(ratio):
     env = {"POLIS_API_POST_VOTES": "1"}
     if ratio is not None:
         env["TOPICAL_COMMENT_RATIO"] = ratio
-    assert _writer_settings(env) == "refused TOPICAL_COMMENT_RATIO"
+    got = _writer_settings(env)
+    if expect is None:
+        assert got == "refused TOPICAL_COMMENT_RATIO"
+    else:
+        assert got["handBackTopicSelections"] is expect
 
 
-def test_topical_ratio_mismatch_between_server_and_writer_is_refused():
+@pytest.mark.parametrize("server", [None, {}, {"environment": {}},
+                                    {"environment": {"TOPICAL_COMMENT_RATIO": "0.36"}}])
+def test_topical_ratio_mismatch_between_server_and_writer_is_refused(server):
     source = VALIDATE_SERVICE_PATH.read_text()
     program = (_program(source, "VOTE_WRITER_CODES='")
                + _program(source, 'POST_VOTES_EXPECTED=$(compose --profile rust-api config --format json | jq -r "$VOTE_WRITER_CODES"' + "'"))
     model = {
         "services": {
-            "server": {"environment": {"TOPICAL_COMMENT_RATIO": "0.36"}},
             "polis-api-writers": {"environment": {"POLIS_API_POST_VOTES": "1", "TOPICAL_COMMENT_RATIO": "0"}},
         }
     }
+    if server is not None:
+        model["services"]["server"] = server
     done = subprocess.run(["jq", "-r", program], input=json.dumps(model),
                           capture_output=True, text=True, check=True)
     assert done.stdout.strip() == "refused TOPICAL_COMMENT_RATIO"

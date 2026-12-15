@@ -552,7 +552,7 @@ fn startup_conditions_and_roles() {
         "observe reads:true,readback:true"
     );
     assert_eq!(run("shadow", &shadow_env(writer_env("0"))), "off");
-    // Live and observe keep the same startup conditions.
+    // Only live accepts complete decimal spellings other than literal zero.
     for switch in ["1", "observe"] {
         let base = if switch == "1" {
             keyed(writer_env(switch))
@@ -570,18 +570,21 @@ fn startup_conditions_and_roles() {
                 Some("inf"),
             ]
         } else {
-            &[None, Some(""), Some("1"), Some("0.5")]
+            &[
+                None,
+                Some(""),
+                Some("1"),
+                Some("0.5"),
+                Some("0.0"),
+                Some(" 0"),
+            ]
         };
         for topical in refused_ratios {
             let result = run(
                 scenario,
                 &with(base.clone(), "TOPICAL_COMMENT_RATIO", *topical),
             );
-            assert!(
-                result.contains("TOPICAL_COMMENT_RATIO")
-                    || result.contains("ordinary next-statement selection"),
-                "{switch} {topical:?}: {result}"
-            );
+            assert!(result.contains("TOPICAL_COMMENT_RATIO"), "{switch}");
         }
         if switch == "1" {
             for topical in ["0", "0.33", "1"] {

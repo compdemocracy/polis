@@ -10,48 +10,19 @@ use polis_queue_adapter::jobs::transport::Connector;
 
 #[test]
 fn topical_ratio_parser_accepts_finite_unit_interval_and_refuses_absent_or_malformed() {
-    assert!(!topical_selection_handback(Some("0")).unwrap());
-    for positive in [
-        "0.0", "0.00", "0.33", "0.36", ".5", "1", "1.0", "1e-3", "5e-1",
-    ] {
-        assert!(
-            topical_selection_handback(Some(positive)).unwrap(),
-            "expected handback=true for {positive:?}"
-        );
-    }
-    for bad in [
-        None,
-        Some(""),
-        Some(" "),
-        Some(" 0"),
-        Some("0 "),
-        Some("-0"),
-        Some("-0.1"),
-        Some("+0.5"),
-        Some("00"),
-        Some("01"),
-        Some("1."),
-        Some("."),
-        Some("1.5"),
-        Some("2"),
-        Some("NaN"),
-        Some("nan"),
-        Some("inf"),
-        Some("Infinity"),
-        Some("-inf"),
-        Some("1e309"),
-        Some("0.5x"),
-        Some("true"),
-        Some("false"),
-        Some("1e"),
-        Some("1e+"),
-    ] {
-        let err = topical_selection_handback(bad)
-            .expect_err(&format!("must refuse {bad:?}"))
-            .to_string();
-        assert!(err.contains("TOPICAL_COMMENT_RATIO"), "{bad:?}: {err}");
-        if let Some(raw) = bad.filter(|v| v.len() >= 3) {
-            assert!(!err.contains(raw), "value leaked for {bad:?}: {err}");
+    let cases: Vec<(Option<String>, Option<bool>)> =
+        serde_json::from_str(include_str!("../tests/topical_ratios.json")).unwrap();
+    for (raw, expected) in cases {
+        match topical_selection_handback(raw.as_deref()) {
+            Ok(enabled) => assert_eq!(Some(enabled), expected),
+            Err(error) => {
+                assert_eq!(expected, None);
+                let message = error.to_string();
+                assert!(message.contains("TOPICAL_COMMENT_RATIO"));
+                if let Some(value) = raw.filter(|value| value.len() >= 3) {
+                    assert!(!message.contains(&value));
+                }
+            }
         }
     }
 }
@@ -62,8 +33,12 @@ fn live_startup_accepts_valid_ratios_and_still_requires_translation_off() {
     if let Ok(expect) = std::env::var(CHILD) {
         let result = Writer::from_env();
         match expect.as_str() {
-            "handback_off" => assert!(!result.unwrap().unwrap().hand_back_topic_selections),
-            "handback_on" => assert!(result.unwrap().unwrap().hand_back_topic_selections),
+            "handback_off" | "handback_on" => {
+                let writer = result.unwrap().unwrap();
+                assert_eq!(writer.hand_back_topic_selections, expect == "handback_on");
+                #[cfg(feature = "db-tests")]
+                database::check_configured_read_timeouts(&writer);
+            }
             "refuse_ratio" => {
                 let err = result.err().expect("must refuse ratio").to_string();
                 assert!(err.contains("TOPICAL_COMMENT_RATIO"), "{err}");
@@ -111,13 +86,20 @@ fn live_startup_accepts_valid_ratios_and_still_requires_translation_off() {
             .env("POLIS_API_PARTICIPANT_PUBLIC_KEY_FILE", &key)
             .env("POLIS_JWT_ISSUER", "fixture")
             .env("POLIS_JWT_AUDIENCE", "fixture");
+        #[cfg(feature = "db-tests")]
+        child
+            .env("POLIS_API_POST_VOTES_IDENTITY_NO_WRITE", "1")
+            .env(
+                "POLIS_API_POST_VOTES_DATABASE_URL",
+                std::env::var("POLIS_API_TEST_DATABASE_URL").unwrap(),
+            );
         if let Some(ratio) = ratio {
             child.env("TOPICAL_COMMENT_RATIO", ratio);
         }
         let output = child.output().unwrap();
         assert!(
             output.status.success(),
-            "ratio={ratio:?} translation={translation} expect={expect}\n{}\n{}",
+            "translation={translation} expect={expect}\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -142,16 +124,12 @@ fn write_check_plan_requires_topic_agenda_select_only_when_handback_enabled() {
             pool: db::Pool::writer(connector(), writer_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(), writer_limits())),
             verifier: participant::Verifier::new(&public, "fixture", "fixture").unwrap(),
-            reads: db::Pool::read_bounded_lock(connector(), read_limits(), ADMISSION_LOCK_TIMEOUT),
+            reads: db::Pool::new(connector(), read_limits()),
             admins: vec![],
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
             identity_no_write: true,
-            identity_reads: Some(db::Pool::read_bounded_lock(
-                connector(),
-                identity_read_limits(),
-                ADMISSION_LOCK_TIMEOUT,
-            )),
+            identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
             first_contact: None,
             wait: false,
             conversations: Conversations::parse(Some("2fixture")).unwrap(),
@@ -207,7 +185,7 @@ fn classify_stays_sql_free_and_keeps_same_digest_with_topic_handback_enabled() {
         pool: db::Pool::writer(connector(), writer_limits()),
         background: NotificationPool::new(db::Pool::writer(connector(), writer_limits())),
         verifier: keys.verifier("fixture", "fixture").unwrap(),
-        reads: db::Pool::read_bounded_lock(connector(), read_limits(), ADMISSION_LOCK_TIMEOUT),
+        reads: db::Pool::new(connector(), read_limits()),
         admins: vec![],
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
@@ -295,7 +273,11 @@ mod database {
         if let Some(xid) = xid {
             claims["xid"] = json!(xid);
             claims["sub"] = json!(format!("xid:{xid}"));
-            claims["anonymous_participant"] = json!(false);
+            claims
+                .as_object_mut()
+                .unwrap()
+                .remove("anonymous_participant");
+            claims["xid_participant"] = json!(true);
         }
         format!(
             "Bearer {}",
@@ -360,18 +342,13 @@ mod database {
             pool: db::Pool::writer(connector(), writer_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(), writer_limits())),
             verifier: participant::Verifier::new(public, "fixture", "fixture").unwrap(),
-            reads: db::Pool::read_bounded_lock(connector(), read_limits(), ADMISSION_LOCK_TIMEOUT),
+            reads: db::Pool::new(connector(), read_limits()),
             admins: vec![],
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
             identity_no_write,
-            identity_reads: identity_no_write.then(|| {
-                db::Pool::read_bounded_lock(
-                    connector(),
-                    identity_read_limits(),
-                    ADMISSION_LOCK_TIMEOUT,
-                )
-            }),
+            identity_reads: identity_no_write
+                .then(|| db::Pool::new(connector(), identity_read_limits())),
             first_contact: None,
             wait: false,
             conversations: Conversations::parse(Some("2fixture")).unwrap(),
@@ -423,6 +400,25 @@ mod database {
             .unwrap()
     }
 
+    // Called in the isolated startup process for both literal zero and enabled ratios.
+    pub(super) fn check_configured_read_timeouts(writer: &Writer) {
+        fn limits(c: &mut Client) -> Result<(String, String)> {
+            let row = c.query_one(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+                &[],
+            )?;
+            Ok((row.try_get(0)?, row.try_get(1)?))
+        }
+        let url = std::env::var("POLIS_API_POST_VOTES_DATABASE_URL").unwrap();
+        let (inherited, _) = limits(&mut Client::connect(&url, postgres::NoTls).unwrap()).unwrap();
+        let rt = runtime();
+        for pool in [&writer.reads, writer.identity_reads.as_ref().unwrap()] {
+            let (lock, statement) = rt.block_on(pool.with(limits)).unwrap();
+            assert_eq!(lock, inherited);
+            assert_eq!(statement, "100ms");
+        }
+    }
+
     #[test]
     fn startup_write_check_enforces_topic_agenda_select_on_both_pools_only_when_needed() {
         let db = seeded("topical_write_check_priv");
@@ -449,16 +445,12 @@ mod database {
             pool: db::Pool::writer(connector(), writer_limits()),
             background: NotificationPool::new(db::Pool::writer(connector(), writer_limits())),
             verifier: participant::Verifier::new(&public, "fixture", "fixture").unwrap(),
-            reads: db::Pool::read_bounded_lock(connector(), read_limits(), ADMISSION_LOCK_TIMEOUT),
+            reads: db::Pool::new(connector(), read_limits()),
             admins: vec![],
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
             identity_no_write: true,
-            identity_reads: Some(db::Pool::read_bounded_lock(
-                connector(),
-                identity_read_limits(),
-                ADMISSION_LOCK_TIMEOUT,
-            )),
+            identity_reads: Some(db::Pool::new(connector(), identity_read_limits())),
             first_contact: None,
             wait: false,
             conversations: Conversations::parse(Some("2fixture")).unwrap(),
@@ -532,8 +524,20 @@ mod database {
             let out = crate::dispatch(app_on.clone(), None, vote_req(&tok_pid1, 0, Some(0))).await;
             assert_eq!(out.status, 200);
             // 3. External-id member pid=2 WITH agenda row (identity_reads pool) -> 502 not-started!
-            let out = crate::dispatch(app_on.clone(), None, vote_req(&tok_xid2, 0, None)).await;
+            let pool = app_on
+                .post_votes
+                .as_ref()
+                .unwrap()
+                .identity_reads
+                .as_ref()
+                .unwrap();
+            let before = pool.evidence.snapshot()[0];
+            let out = crate::dispatch(app_on.clone(), None, vote_req(&tok_xid2, 0, Some(1))).await;
             assert_eq!(out.status, 502);
+            assert!(out.headers.iter().any(
+                |(k, v)| k.eq_ignore_ascii_case("x-polis-vote-dispatch") && v == "not-started"
+            ));
+            assert_eq!(pool.evidence.snapshot()[0], before + 1);
         });
         let stored: Vec<(i32, i32)> = db
             .connect()
@@ -546,6 +550,31 @@ mod database {
             stored,
             vec![(1, StorageConvention::CURRENT.encode(VoteChoice::Agree))]
         );
+
+        // Without the agenda the same token and misleading hint must store under pid 2.
+        let mut c = db.connect();
+        assert_eq!(
+            c.execute(
+                "DELETE FROM topic_agenda_selections WHERE zid=1 AND pid=2",
+                &[]
+            )
+            .unwrap(),
+            1
+        );
+        let out = rt.block_on(crate::dispatch(
+            app_on,
+            None,
+            vote_req(&tok_xid2, 0, Some(1)),
+        ));
+        assert_eq!(out.status, 200);
+        let choice: i32 = c
+            .query_one(
+                "SELECT vote::int4 FROM votes WHERE zid=1 AND pid=2 AND tid=0",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(choice, StorageConvention::CURRENT.encode(VoteChoice::Agree));
 
         // 4. Literal 0 (hand_back=false) skips topic_agenda_selections SQL completely:
         // even under an ACCESS EXCLUSIVE lock on topic_agenda_selections, pid=0 succeeds in Rust!
@@ -562,6 +591,53 @@ mod database {
     }
 
     #[test]
+    fn literal_zero_keeps_the_vote_and_next_comment_under_short_lock_contention() {
+        let db = seeded("topical_zero_locks");
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let key = EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
+        let token = mint_member(&key, 2, 1, "2fixture", None);
+        let app = build_app(&db, &rsa.public_key_to_pem().unwrap(), true, false, false);
+        let rt = runtime();
+        let mut locker = db.connect();
+        // Exercise admission and post-commit selection separately. Start counting
+        // only once the reader is queued, then release inside the statement cap.
+        for (tid, table) in [(0, "conversations"), (1, "comments")] {
+            locker
+                .batch_execute(&format!(
+                    "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+                ))
+                .unwrap();
+            let task = rt.spawn(crate::dispatch(
+                app.clone(),
+                None,
+                vote_req(&token, tid, None),
+            ));
+            let start = Instant::now();
+            while !locker.query_one(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE relation=$1::text::regclass
+                 AND mode='AccessShareLock' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                &[&table],
+            ).unwrap().get::<_, bool>(0) {
+                assert!(start.elapsed() < Duration::from_secs(2), "no reader waiting on {table}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            locker.batch_execute("ROLLBACK").unwrap();
+            let out = rt.block_on(task).unwrap();
+            assert_eq!(out.status, 200);
+            let crate::http::Body::Fixed(bytes) = out.body else {
+                panic!("expected a vote reply")
+            };
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["vote"]["replayed"], false);
+            assert_eq!(body["followOn"]["nextComment"], "complete");
+            assert_eq!(body["nextComment"]["remaining"], 2 - tid);
+            assert_eq!(body["nextComment"]["total"], 3);
+            assert!(body["nextComment"]["randomN"].is_number());
+        }
+    }
+
+    #[test]
     fn locked_topic_agenda_hands_back_promptly_under_concurrent_votes_comments_and_next_comment() {
         let db = seeded("topical_lock_contention");
         let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
@@ -570,7 +646,7 @@ mod database {
         let tok_pid1 = mint_member(&key, 2, 1, "2fixture", None);
         let app = build_app(&db, &public, false, true, true);
 
-        // Hold an ACCESS EXCLUSIVE lock on topic_agenda_selections so admission reads hit lock_timeout (25 ms).
+        // Hold an ACCESS EXCLUSIVE lock on topic_agenda_selections so admission reads reach the 100 ms statement timeout.
         let mut locker = db.connect();
         locker
             .batch_execute("BEGIN; LOCK TABLE topic_agenda_selections IN ACCESS EXCLUSIVE MODE;")

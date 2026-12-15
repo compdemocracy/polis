@@ -259,34 +259,8 @@ enum Switch {
     Observe,
 }
 
-fn is_unsigned_decimal(raw: &str) -> bool {
-    let (mantissa, exponent) = match raw.find(['e', 'E']) {
-        Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
-        None => (raw, None),
-    };
-    if let Some(exp) = exponent {
-        let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    if let Some(frac) = mantissa.strip_prefix('.') {
-        return !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit());
-    }
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (mantissa, None),
-    };
-    let valid_int = int_part == "0"
-        || (int_part.starts_with(|c: char| ('1'..='9').contains(&c))
-            && int_part.bytes().all(|b| b.is_ascii_digit()));
-    let valid_frac =
-        frac_part.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
-    valid_int && valid_frac
-}
-
 /// Whether live votes with a saved topic agenda must be handed back to Node.
-/// Accepts explicit finite ratios in `[0, 1]`; absent, empty, padded or
+/// Accepts explicit finite ratios in `[0, 1]`; absent, empty or
 /// malformed values refuse startup so a missing setting never disables the
 /// check. Only literal `"0"` skips the SQL check.
 pub(crate) fn topical_selection_handback(raw: Option<&str>) -> Result<bool> {
@@ -296,11 +270,11 @@ pub(crate) fn topical_selection_handback(raw: Option<&str>) -> Result<bool> {
     if raw == "0" {
         return Ok(false);
     }
-    let valid = is_unsigned_decimal(raw)
-        && raw
-            .parse::<f64>()
-            .ok()
-            .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+    // Unlike parseFloat, require the entire trimmed decimal to parse.
+    let valid = raw
+        .trim_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+        .parse::<f64>()
+        .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
     anyhow::ensure!(
         valid,
         "post votes requires TOPICAL_COMMENT_RATIO to be a finite number in [0, 1]"
@@ -590,7 +564,7 @@ pub(crate) fn configure_with(
                 diagnostics.input(
                     "TOPICAL_COMMENT_RATIO",
                     anyhow::anyhow!(
-                        "post votes requires explicit ordinary next-statement selection"
+                        "post votes observe requires literal zero for TOPICAL_COMMENT_RATIO"
                     )
                 )
             );
@@ -728,20 +702,18 @@ pub(crate) fn configure_with(
             },
         )),
         verifier,
-        reads: db::Pool::read_bounded_lock(
+        reads: db::Pool::new(
             diagnostics.connector(&dsn, "polis-api-vote-reads/1")?,
             admission_limits(read_limits()),
-            ADMISSION_LOCK_TIMEOUT,
         ),
         admins,
         priorities,
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write,
         identity_reads: if identity_no_write {
-            Some(db::Pool::read_bounded_lock(
+            Some(db::Pool::new(
                 diagnostics.connector(&dsn, "polis-api-vote-identity-reads/1")?,
                 admission_limits(identity_read_limits()),
-                ADMISSION_LOCK_TIMEOUT,
             ))
         } else {
             None
@@ -922,10 +894,6 @@ struct Admitted {
     priorities: Arc<writer_priorities::Cache>,
     follow_on: Arc<FollowOnLane>,
 }
-
-// Bound lock waits on the live admission read pools well below the 100 ms
-// statement cap so table locks fail fast before stalling the pool.
-pub(crate) const ADMISSION_LOCK_TIMEOUT: Duration = Duration::from_millis(25);
 
 fn read_limits() -> db::Limits {
     db::Limits {
@@ -1145,9 +1113,9 @@ fn admit(
     } else {
         let row = c.query_one(
             "select c.is_active, c.xid_required, c.use_xid_whitelist,
-             u.site_id is not null and u.site_id = owner_user.site_id
-             from conversations c left join users owner_user on owner_user.uid=c.owner
-             left join users u on u.uid=$2 where c.zid=$1",
+         u.site_id is not null and u.site_id = owner_user.site_id
+         from conversations c left join users owner_user on owner_user.uid=c.owner
+         left join users u on u.uid=$2 where c.zid=$1",
             &[&zid, &identity.uid().0],
         )?;
         (row, false)
