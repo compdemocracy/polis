@@ -100,6 +100,7 @@ fn app_built(
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
         identity_no_write,
+        hand_back_topic_selections: false,
         conversations: crate::post_votes::Conversations::of(&[
             "2plain",
             "2listed",

@@ -88,6 +88,10 @@ pub(crate) struct Writer {
     /// other vote it does not list is handed back before this writer verifies
     /// its token or membership or takes any connection (`prepare`).
     pub(crate) conversations: Conversations,
+    /// Effective topic-selection check: true for any valid `TOPICAL_COMMENT_RATIO`
+    /// other than literal `"0"`, so votes with a saved topic agenda row are handed
+    /// back to Node during admission. Literal `"0"` skips the SQL entirely.
+    pub(crate) hand_back_topic_selections: bool,
 }
 
 /// What a first contact writes with: a pool of its own on the primary, and the
@@ -190,6 +194,7 @@ impl Writer {
             first_contact: _,
             wait: _,
             conversations: _,
+            hand_back_topic_selections: _,
         } = self;
         let NotificationPool {
             pool: background_pool,
@@ -234,6 +239,7 @@ impl Writer {
             identity_reads: self.identity_reads.as_ref(),
             first_contact: self.first_contact.is_some(),
             conversations: Some(&self.conversations),
+            check_topic_selections: self.hand_back_topic_selections,
             deadline: if self.wait {
                 wait::ADMISSION
             } else {
@@ -251,6 +257,29 @@ enum Switch {
     Off,
     Live,
     Observe,
+}
+
+/// Whether live votes with a saved topic agenda must be handed back to Node.
+/// Accepts explicit finite ratios in `[0, 1]`; absent, empty or
+/// malformed values refuse startup so a missing setting never disables the
+/// check. Only literal `"0"` skips the SQL check.
+pub(crate) fn topical_selection_handback(raw: Option<&str>) -> Result<bool> {
+    let raw = raw.filter(|value| !value.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!("post votes requires explicit TOPICAL_COMMENT_RATIO in [0, 1]")
+    })?;
+    if raw == "0" {
+        return Ok(false);
+    }
+    // Unlike parseFloat, require the entire trimmed decimal to parse.
+    let valid = raw
+        .trim_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+        .parse::<f64>()
+        .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+    anyhow::ensure!(
+        valid,
+        "post votes requires TOPICAL_COMMENT_RATIO to be a finite number in [0, 1]"
+    );
+    Ok(true)
 }
 
 fn switch() -> Result<Switch> {
@@ -524,15 +553,29 @@ pub(crate) fn configure_with(
         ),
         _ => {}
     }
-    // Topical selection and translation providers cannot be part of this
-    // admitted slice. An absent setting does not imply ordinary selection.
-    anyhow::ensure!(
-        std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0"),
-        diagnostics.input(
-            "TOPICAL_COMMENT_RATIO",
-            anyhow::anyhow!("post votes requires explicit ordinary next-statement selection")
-        )
-    );
+    // Topical selection: observe keeps its literal-zero pin; live accepts any
+    // explicit finite ratio in [0, 1] and hands back votes with a saved agenda
+    // row unless the setting is literally "0". An absent setting never disables
+    // the check. Translation remains required explicitly off.
+    let hand_back_topic_selections = match switch {
+        Switch::Observe => {
+            anyhow::ensure!(
+                std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0"),
+                diagnostics.input(
+                    "TOPICAL_COMMENT_RATIO",
+                    anyhow::anyhow!(
+                        "post votes observe requires literal zero for TOPICAL_COMMENT_RATIO"
+                    )
+                )
+            );
+            false
+        }
+        Switch::Live => {
+            topical_selection_handback(std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref())
+                .map_err(|e| diagnostics.input("TOPICAL_COMMENT_RATIO", e))?
+        }
+        Switch::Off => unreachable!(),
+    };
     anyhow::ensure!(
         std::env::var("SHOULD_USE_TRANSLATION_API").ok().as_deref() == Some("false"),
         diagnostics.input(
@@ -678,6 +721,7 @@ pub(crate) fn configure_with(
         first_contact,
         wait: waiting,
         conversations,
+        hand_back_topic_selections,
     }))
 }
 
@@ -696,6 +740,9 @@ struct Admission<'a> {
     first_contact: bool,
     /// The live writer's conversation list; always None in observe mode.
     conversations: Option<&'a Conversations>,
+    /// Hand back votes whose resolved member has a topic agenda row; always
+    /// false when `TOPICAL_COMMENT_RATIO` is literal `"0"` or in observe mode.
+    check_topic_selections: bool,
     /// How long admission may take: `ADMISSION_DEADLINE`, or with the wait
     /// switch `wait::ADMISSION`.
     deadline: Duration,
@@ -974,6 +1021,7 @@ fn admit(
     caller: &Caller,
     identity_on: bool,
     first_contact: bool,
+    check_topic_selections: bool,
     admins: &[i32],
     env: &str,
     cache: Arc<writer_priorities::Cache>,
@@ -985,6 +1033,7 @@ fn admit(
         caller,
         identity_on,
         first_contact,
+        check_topic_selections,
         admins,
         env,
         cache,
@@ -1004,6 +1053,7 @@ fn admit_with_stored(
     caller: &Caller,
     identity_on: bool,
     first_contact: bool,
+    check_topic_selections: bool,
     admins: &[i32],
     env: &str,
     cache: Arc<writer_priorities::Cache>,
@@ -1082,13 +1132,29 @@ fn admit_with_stored(
     {
         return Ok(Err(turned));
     }
-    let row = c.query_one(
-        "select c.is_active, c.xid_required, c.use_xid_whitelist,
+    let resolved_pid =
+        i32::try_from(pid.0).map_err(|_| anyhow::anyhow!("participant id out of range"))?;
+    let (row, has_topic_selections) = if check_topic_selections {
+        let row = c.query_one(
+            "select c.is_active, c.xid_required, c.use_xid_whitelist,
+             u.site_id is not null and u.site_id = owner_user.site_id,
+             exists (select 1 from topic_agenda_selections where zid = c.zid and pid = $3)
+             from conversations c left join users owner_user on owner_user.uid=c.owner
+             left join users u on u.uid=$2 where c.zid=$1",
+            &[&zid, &identity.uid().0, &resolved_pid],
+        )?;
+        let has = row.try_get::<_, bool>(4)?;
+        (row, has)
+    } else {
+        let row = c.query_one(
+            "select c.is_active, c.xid_required, c.use_xid_whitelist,
          u.site_id is not null and u.site_id = owner_user.site_id
          from conversations c left join users owner_user on owner_user.uid=c.owner
          left join users u on u.uid=$2 where c.zid=$1",
-        &[&zid, &identity.uid().0],
-    )?;
+            &[&zid, &identity.uid().0],
+        )?;
+        (row, false)
+    };
     // The same three tests, in the same order, as one disjunction before.
     if identity.kind == participant::Kind::StandardUser
         && row.try_get::<_, Option<bool>>(3)?.unwrap_or(false)
@@ -1105,6 +1171,9 @@ fn admit_with_stored(
         if row.try_get::<_, Option<bool>>(2)?.unwrap_or(false) {
             return Ok(Err(Turned::Back("xid_allowlist")));
         }
+    }
+    if has_topic_selections {
+        return Ok(Err(Turned::Back("topic_agenda_selections")));
     }
     let stored_plan = stored_weights.and_then(|scores| scores.lookup_plan(zid).ok());
     let snapshot = if stored_plan.is_some() {
@@ -1951,6 +2020,7 @@ async fn prepare_read_only(
         let follow_on = writer.follow_on.clone();
         let identity_on = writer.identity;
         let first_contact_on = writer.first_contact;
+        let check_topic_selections = writer.check_topic_selections;
         let admins = writer.admins.to_vec();
         let admit_caller = caller.clone();
         let admit_stored = stored_weights.clone();
@@ -1962,6 +2032,7 @@ async fn prepare_read_only(
                     &admit_caller,
                     identity_on,
                     first_contact_on,
+                    check_topic_selections,
                     &admins,
                     &env,
                     cache,
@@ -4037,6 +4108,10 @@ pub(crate) fn health(app: &App) -> Js {
         switches.set("firstContact", Js::Bool(writer.first_contact.is_some()));
         switches.set("wait", Js::Bool(writer.wait));
         body.set("switches", Js::Obj(switches));
+        body.set(
+            "handBackTopicSelections",
+            Js::Bool(writer.hand_back_topic_selections),
+        );
         body.set("conversations", writer.conversations.health());
         body.set(
             "startupCheck",

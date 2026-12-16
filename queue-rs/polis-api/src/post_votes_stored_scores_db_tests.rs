@@ -607,6 +607,7 @@ fn serving_reader_isolation_and_degraded_fallback_across_all_three_endpoints() {
         first_contact: None,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        hand_back_topic_selections: false,
     });
     app.post_comments = Some(comments::writer_on(
         &db.config,
@@ -1044,6 +1045,7 @@ fn forced_hit_then_cold_refusal_after_commit_checks_ordinary_draw_and_vote_sign(
         first_contact: None,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
+        hand_back_topic_selections: false,
     });
     let app = Arc::new(app);
     let member = token(&keys, "2fixture");

@@ -325,6 +325,7 @@ class DeployHealthCheck(unittest.TestCase):
     # reads them from Compose and passes them, with postVotes selected, as the
     # health check's fourth argument; and what the live writer reports of them.
     ASKED = dict(identityNoWrite=False, firstContact=False, wait=False,
+                 handBackTopicSelections=False,
                  conversations=dict(mode='list', count=2))
 
     def writer_health(self, enabled, asked=None):
@@ -333,6 +334,7 @@ class DeployHealthCheck(unittest.TestCase):
             asked = asked or self.ASKED
             health.update(
                 switches={key: asked[key] for key in ('identityNoWrite', 'firstContact', 'wait')},
+                handBackTopicSelections=asked.get('handBackTopicSelections', False),
                 conversations=dict(asked['conversations']), startupCheck='passed',
                 handedBackUnlisted=0)
         return health
@@ -402,9 +404,10 @@ class DeployHealthCheck(unittest.TestCase):
         post = ['POLIS_API_POST_VOTES']
         lists = (dict(mode='none', count=0), dict(mode='list', count=1),
                  dict(mode='list', count=3))
-        for identity, first, wait in product((False, True), repeat=3):
+        for identity, first, wait, topics in product((False, True), repeat=4):
             for conversations in lists:
                 asked = dict(identityNoWrite=identity, firstContact=first, wait=wait,
+                             handBackTopicSelections=topics,
                              conversations=conversations)
                 with self.subTest(asked=asked):
                     self.check_vote_health('postVotes', post, True,
@@ -428,6 +431,9 @@ class DeployHealthCheck(unittest.TestCase):
             'check not run': lambda h: h.update(startupCheck='not run'),
             'check missing': lambda h: h.pop('startupCheck'),
             'check true': lambda h: h.update(startupCheck=True),
+            'topic handback differs': lambda h: h.update(handBackTopicSelections=True),
+            'topic handback missing': lambda h: h.pop('handBackTopicSelections'),
+            'topic handback as text': lambda h: h.update(handBackTopicSelections='false'),
         })
         for name, change in refused.items():
             writer = self.writer_health(True)
