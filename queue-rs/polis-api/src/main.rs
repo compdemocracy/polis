@@ -743,6 +743,23 @@ async fn dispatch_at_clock(
     // Construct the shared route future once. Repeating it in each match
     // arm consumes the stack in debug builds of nested requests.
     let request = match req.path() {
+        post_comments::classify::CHECK if app.post_comments.is_some() => {
+            let Some(reader) = post_comments::classify::Reader::new(&app) else {
+                return route::bad_gateway();
+            };
+            return reader.answer(req).await;
+        }
+        comments::PATH if req.method == "POST" && app.post_comments.is_some() => {
+            // A retained proxy sending an ordinary POST cannot bypass the list.
+            let Some(comment) = post_comments::classify::Reader::new(&app)
+                .and_then(|reader| reader.for_write(&req))
+            else {
+                let mut out = route::bad_gateway();
+                post_comments::mark_handback(&mut out);
+                return out;
+            };
+            comment
+        }
         post_votes::classify::CHECK if app.post_votes.is_some() => {
             let Some(reader) = post_votes::classify::Reader::new(&app) else {
                 return route::bad_gateway();
