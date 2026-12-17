@@ -20,12 +20,16 @@
 //!   would let a copy start a read and would miss that copy. The loader's own
 //!   login cannot make the read: it may select from the one view alone.
 
-use super::cache::RoutingWeightsCache;
-use super::draw::{HeldDraw, draw};
-use super::load::{Chain, Loader, LogSink, Settings, Stats, backoff, spawn, to_stderr};
+use super::cache::{PlanRef, RoutingWeightsCache};
+use super::draw::{HeldDraw, draw_held};
+use super::load::{
+    Chain, DEFAULT_MAX_STALE, DEFAULT_RECONCILE_INTERVAL, ENV_MAX_STALE_SECS, Loader, LogSink,
+    Settings, Stats, backoff, spawn, to_stderr,
+};
 use crate::db;
 use polis_queue_adapter::jobs::transport::Connector;
-use polis_routing_draw::chain::hex;
+use polis_routing_draw::cache::Lookup;
+use polis_routing_draw::chain::{ChainState, hex};
 use polis_routing_draw::{ParamSet, lookup, rule_text_digest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,17 +85,37 @@ impl StoredScores {
         hex(&self.rule_digest)
     }
 
-    /// One draw for conversation `zid`, or the name of why there was none.
-    /// Memory only (`super::draw`).
+    /// Shared active-only non-blocking lookup used by both live lookup and
+    /// shadow comparison: never waits, never reads Postgres, requires a
+    /// verified in-budget cache (`!is_stale()`) and `ChainState::Active`.
+    pub(crate) fn lookup_plan(&self, zid: i32) -> Result<PlanRef, &'static str> {
+        let started = self.started.get().ok_or("not_started")?;
+        if started.cache.is_stale() {
+            return Err("stale_refresh");
+        }
+        let chain = started.chains.get(&zid).ok_or("not_configured")?;
+        let plan = match started.cache.lookup(&chain.key()) {
+            Lookup::Hit(plan) => plan,
+            Lookup::Miss(reason) => return Err(reason.name()),
+        };
+        match plan.update().chain_state {
+            ChainState::Active => Ok(plan),
+            ChainState::Superseded => Err("chain_superseded"),
+            ChainState::Stopped => Err("chain_stopped"),
+        }
+    }
+
+    /// One draw for conversation `zid`, using the exact same active-only
+    /// decision as `lookup_plan`. Memory only (`super::draw`).
     pub(crate) fn draw(
         &self,
         zid: i32,
         candidates: &[i32],
         unit: f64,
     ) -> Result<HeldDraw, &'static str> {
+        let held = self.lookup_plan(zid)?;
         let started = self.started.get().ok_or("not_started")?;
-        let chain = started.chains.get(&zid).ok_or("not_configured")?;
-        draw(&started.cache, chain, candidates, unit).map_err(|miss| miss.name())
+        draw_held(&started.cache, &held, candidates, unit).map_err(|miss| miss.name())
     }
 
     /// Tells the loader to end, at the process's own stop.
@@ -121,6 +145,31 @@ impl StoredScores {
     }
 }
 
+/// Parses comma- or newline-separated conversation codes, deduplicated in order.
+pub(crate) fn parse_conversation_codes(raw: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for part in raw.split([',', '\n', '\r']) {
+        let code = part.trim();
+        if !code.is_empty() && !code.starts_with('#') && seen.insert(code.to_owned()) {
+            out.push(code.to_owned());
+        }
+    }
+    out
+}
+
+/// Normalized scope identity so endpoints with identical settings and
+/// conversation lists share one background loader and cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoaderScopeKey {
+    pub(crate) env: String,
+    pub(crate) math_env: String,
+    pub(crate) rule_digest: [u8; 32],
+    pub(crate) cache_bytes: u64,
+    pub(crate) max_stale: Duration,
+    pub(crate) codes: Vec<String>,
+}
+
 /// Everything the loader needs but the conversations' numbers.
 pub(crate) struct Start {
     scores: Arc<StoredScores>,
@@ -128,6 +177,8 @@ pub(crate) struct Start {
     env: String,
     math_env: String,
     cache_bytes: u64,
+    max_stale: Duration,
+    reconcile_interval: Duration,
     backoff: fn(u32) -> Duration,
     log: LogSink,
 }
@@ -141,6 +192,15 @@ impl Start {
         math_env: &str,
         log: LogSink,
     ) -> Option<Self> {
+        Self::from_settings_for_rule(get, ENV_COMPARE_RULE, math_env, log)
+    }
+
+    pub(crate) fn from_settings_for_rule(
+        get: impl Fn(&str) -> Option<String>,
+        rule_env: &str,
+        math_env: &str,
+        log: LogSink,
+    ) -> Option<Self> {
         // The word names a setting, never what it holds.
         let refused = |reason: &str| {
             not_started(&log, reason);
@@ -151,7 +211,7 @@ impl Start {
             Ok(None) => return None,
             Err(_) => return refused("cache_bytes"),
         };
-        let Some(rule) = rule_text(get(ENV_COMPARE_RULE).as_deref()) else {
+        let Some(rule) = rule_text(get(rule_env).as_deref()) else {
             return refused("compare_rule");
         };
         let Some(env) = get(ENV_QUEUE_ENV)
@@ -159,6 +219,23 @@ impl Start {
             .filter(|env| !env.is_empty())
         else {
             return refused("queue_env");
+        };
+        if let Some(math_queue_env) = get("POLIS_MATH_QUEUE_ENV")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            && env == math_queue_env
+        {
+            return refused("queue_env_collision");
+        }
+        let max_stale = match get(ENV_MAX_STALE_SECS)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            None => DEFAULT_MAX_STALE,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(secs) if (1..=3600).contains(&secs) => Duration::from_secs(secs),
+                _ => return refused("max_stale_secs"),
+            },
         };
         let Ok(connector) = settings.connector() else {
             return refused("database_connection");
@@ -172,9 +249,25 @@ impl Start {
             env,
             math_env: math_env.to_owned(),
             cache_bytes: settings.cache_bytes,
+            max_stale,
+            reconcile_interval: DEFAULT_RECONCILE_INTERVAL,
             backoff,
             log,
         })
+    }
+
+    pub(crate) fn scope_key(&self, codes: &[String]) -> LoaderScopeKey {
+        let mut sorted: Vec<String> = codes.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        LoaderScopeKey {
+            env: self.env.clone(),
+            math_env: self.math_env.clone(),
+            rule_digest: self.scores.rule_digest,
+            cache_bytes: self.cache_bytes,
+            max_stale: self.max_stale,
+            codes: sorted,
+        }
     }
 
     /// What the comparison is given; empty until the loader is started.
@@ -185,6 +278,12 @@ impl Start {
     #[cfg(all(test, feature = "db-tests"))]
     pub(crate) fn with_backoff(mut self, backoff: fn(u32) -> Duration) -> Self {
         self.backoff = backoff;
+        self
+    }
+
+    #[cfg(all(test, feature = "db-tests"))]
+    pub(crate) fn with_reconcile_interval(mut self, interval: Duration) -> Self {
+        self.reconcile_interval = interval;
         self
     }
 
@@ -249,6 +348,8 @@ impl Start {
             Arc::clone(&cache),
         )
         .with_backoff(self.backoff)
+        .with_max_stale(self.max_stale)
+        .with_reconcile_interval(self.reconcile_interval)
         .with_log(Arc::clone(&self.log));
         (self.log)(
             &serde_json::json!({

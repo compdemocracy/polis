@@ -17,6 +17,7 @@ inputs=(
   scripts/before_install.sh
   scripts/application_stop.sh
   scripts/validate_service.sh
+  queue-rs/polis-api/tests/topical_ratios.json
   scripts/topic-report-environment.py
   scripts/check-shadow-graph.py
   scripts/vote-writer-probe.py

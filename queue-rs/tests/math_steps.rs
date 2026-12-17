@@ -1224,7 +1224,7 @@ impl Step for LosesItsLease {
         let mut su = Client::connect(&self.su_url, NoTls).unwrap();
         su.execute(
             "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2",
-            &[&ENV, &job.job_id],
+            &[&ENV, &job.job_id()],
         )
         .unwrap();
         su.query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])

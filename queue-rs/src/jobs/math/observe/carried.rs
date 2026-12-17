@@ -181,10 +181,10 @@ impl Carried {
     /// and its own manifest (the bytes its run record names).
     pub fn at_root(ctx: &JobContext, facts: &Value) -> Result<Self, Incomplete> {
         let own = PastUpdate::of_facts(true, facts);
-        let root_tick = due::tick_of(&ctx.source_id).ok_or(Incomplete::Unreadable)?;
+        let root_tick = due::tick_of(ctx.source_id()).ok_or(Incomplete::Unreadable)?;
         let started = match own.reseed {
             None => false,
-            Some(_) => Manifest::parse(&ctx.manifest)
+            Some(_) => Manifest::parse(ctx.manifest())
                 .map_err(|_| Incomplete::Unreadable)?
                 .pca_start
                 .is_some_and(|start| start.math_tick < root_tick - 1),
@@ -244,7 +244,7 @@ pub fn build(
     previous: Option<&Value>,
     facts: &Value,
 ) -> (Carried, Option<Incomplete>) {
-    let own = PastUpdate::of_facts(ctx.job_id == ctx.root_job_id, facts);
+    let own = PastUpdate::of_facts(ctx.job_id() == ctx.root_job_id(), facts);
     let after = own.clone();
     catch_unwind(AssertUnwindSafe(|| built(ctx, previous, facts, own))).unwrap_or_else(|_| {
         let why = Incomplete::Unreadable;

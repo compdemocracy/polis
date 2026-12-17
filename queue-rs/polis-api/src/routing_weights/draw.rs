@@ -20,9 +20,12 @@
 //!   most the plan's own bound of them; a longer list is a miss before any
 //!   copy. The caller decides where it runs.
 
-use super::cache::RoutingWeightsCache;
+use super::cache::{PlanRef, RoutingWeightsCache};
+#[cfg(test)]
 use super::load::Chain;
-use polis_routing_draw::cache::{Lookup, MissReason, StatedUpdate};
+#[cfg(test)]
+use polis_routing_draw::cache::Lookup;
+use polis_routing_draw::cache::{MissReason, StatedUpdate};
 use polis_routing_draw::{Drawn, Fallback, PlanDraw};
 use std::sync::atomic::Ordering;
 
@@ -42,9 +45,8 @@ impl HeldDraw {
     pub(crate) fn drawn(&self) -> &Drawn {
         self.draw.drawn()
     }
-    /// The facts read with the plan: the math update its weights are for
-    /// (`order_key`, the math engine's tick), the updates skipped, and the
-    /// chain's state as of the read.
+    /// The facts read with the plan: its reset-safe `order_key`, Python's
+    /// `math_tick`, the updates skipped, and the chain's state as of the read.
     pub(crate) fn update(&self) -> &StatedUpdate {
         &self.update
     }
@@ -55,6 +57,7 @@ impl HeldDraw {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
     /// No plan to draw from: not configured, none held, or the lock busy.
+    #[cfg_attr(not(test), allow(dead_code))]
     Lookup(MissReason),
     /// The plan held refused these candidates or this unit.
     Refused(Fallback),
@@ -71,6 +74,7 @@ impl Miss {
 
 /// Draws one of `candidates` (the request's, in its query's order) with
 /// `unit` from the plan held for `chain`.
+#[cfg(test)]
 pub(crate) fn draw(
     cache: &RoutingWeightsCache,
     chain: &Chain,
@@ -81,6 +85,16 @@ pub(crate) fn draw(
         Lookup::Hit(held) => held,
         Lookup::Miss(reason) => return Err(Miss::Lookup(reason)),
     };
+    draw_held(cache, &held, candidates, unit)
+}
+
+/// Draws one of `candidates` with `unit` from an already-checked `PlanRef`.
+pub(crate) fn draw_held(
+    cache: &RoutingWeightsCache,
+    held: &PlanRef,
+    candidates: &[i32],
+    unit: f64,
+) -> Result<HeldDraw, Miss> {
     match held.plan().draw(candidates, unit) {
         Ok(draw) => Ok(HeldDraw {
             draw,

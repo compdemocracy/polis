@@ -530,10 +530,13 @@ pub(crate) enum Against {
 
 impl Against {
     fn of(today: Option<i64>, stored: &StatedUpdate) -> Self {
-        let Some(today) = today.filter(|_| stored.chain_state != ChainState::Superseded) else {
+        let Some(today) = today.filter(|_| stored.chain_state == ChainState::Active) else {
             return Against::Unknown;
         };
-        match today.saturating_sub(stored.order_key) {
+        let Some(stored_tick) = stored.math_tick else {
+            return Against::Unknown;
+        };
+        match today.saturating_sub(stored_tick) {
             0 => Against::Equal,
             1 => Against::Behind("1"),
             2..=9 => Against::Behind("2_9"),

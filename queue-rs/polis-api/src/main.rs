@@ -1038,6 +1038,27 @@ fn check_vote_writer_main(deadline: std::time::Instant) -> i32 {
     verdict.exit_code()
 }
 
+// Dedicated 1-connection pool used strictly for routing code -> zid lookup at
+// startup so stored-weights loaders never borrow `state.db` or request slots.
+fn isolated_routing_lookup_pool() -> Result<Arc<db::Pool>> {
+    let connector = match std::env::var("READ_ONLY_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(dsn) => config::connector_for_dsn(&dsn, "polis-api-routing-lookup/1")?,
+        None => config::db_connector()?,
+    };
+    Ok(db::Pool::new(
+        connector,
+        db::Limits {
+            size: 1,
+            acquire_timeout: std::time::Duration::from_secs(1),
+            statement_timeout: std::time::Duration::from_secs(5),
+            max_lifetime: std::time::Duration::from_secs(300),
+        },
+    ))
+}
+
 // Keep startup construction in one place so tests observe the same pools as main.
 async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     let (participant_keys, checked_writer) = match checked {
@@ -1053,6 +1074,11 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     let connector = config::db_connector()?;
     let pool = db::Pool::new(connector, cfg.pool.clone());
     let mut state = route::App::new(&cfg, pool);
+    let mut routing_lookup_pool: Option<Arc<db::Pool>> = None;
+    let mut shared_routing_loader: Option<(
+        routing_weights::start::LoaderScopeKey,
+        Arc<routing_weights::start::StoredScores>,
+    )> = None;
     state.participant_keys = participant_keys;
     for (i, switch) in ["POLIS_API_CONVERSATION_PAGE_READS"]
         .into_iter()
@@ -1084,6 +1110,39 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         )
         .await?
     };
+    if state.post_votes.is_some()
+        && std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS")
+            .ok()
+            .as_deref()
+            == Some("1")
+    {
+        let codes = std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS")
+            .ok()
+            .map(|raw| routing_weights::start::parse_conversation_codes(&raw))
+            .unwrap_or_default();
+        if !codes.is_empty()
+            && let Some(start) = routing_weights::start::Start::from_settings_for_rule(
+                |key| std::env::var(key).ok(),
+                "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE",
+                &state.math_env,
+                routing_weights::start::log(),
+            )
+        {
+            let scope = start.scope_key(&codes);
+            let scores = start.scores();
+            let lookup_pool = match routing_lookup_pool.as_ref() {
+                Some(p) => Arc::clone(p),
+                None => {
+                    let p = isolated_routing_lookup_pool()?;
+                    routing_lookup_pool = Some(Arc::clone(&p));
+                    p
+                }
+            };
+            tokio::spawn(start.run(lookup_pool, codes));
+            shared_routing_loader = Some((scope, Arc::clone(&scores)));
+            state.post_votes_stored_weights = Some(scores);
+        }
+    }
     // The comment handler: off unless its own switch is set. Observe is the
     // shadow role's, and is refused here.
     state.post_comments =
@@ -1144,6 +1203,41 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         // disables topical routing; the initial-statement branch bypasses it.
         state.next_comment_plain =
             std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0");
+        if std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            let codes = std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS")
+                .ok()
+                .map(|raw| routing_weights::start::parse_conversation_codes(&raw))
+                .unwrap_or_default();
+            if !codes.is_empty()
+                && let Some(start) = routing_weights::start::Start::from_settings_for_rule(
+                    |key| std::env::var(key).ok(),
+                    "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE",
+                    &state.math_env,
+                    routing_weights::start::log(),
+                )
+            {
+                let scope = start.scope_key(&codes);
+                let scores = match shared_routing_loader.as_ref() {
+                    Some((existing_scope, existing_scores)) if existing_scope == &scope => {
+                        Arc::clone(existing_scores)
+                    }
+                    _ => {
+                        let scores = start.scores();
+                        let lookup_pool = match routing_lookup_pool.take() {
+                            Some(p) => p,
+                            None => isolated_routing_lookup_pool()?,
+                        };
+                        tokio::spawn(start.run(lookup_pool, codes));
+                        scores
+                    }
+                };
+                state.next_comment_stored_weights = Some(scores);
+            }
+        }
     }
     state.topic_selection_writer = topic_selection_writes::Writer::from_env()?;
     if std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1") {

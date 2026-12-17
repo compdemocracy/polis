@@ -58,12 +58,26 @@ pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Load, String> {
     if get(ENV_SWITCH).as_deref() != Some("1") {
         return Ok(Load::Disabled);
     }
+    let explicit_env = get("QUEUE_ENV")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "polis_jobs config refused: QUEUE_ENV is required for routing".to_owned())?;
+    if let Some(math_env) = get("POLIS_MATH_QUEUE_ENV")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        && explicit_env == math_env
+    {
+        return Err(
+            "polis_jobs config refused: QUEUE_ENV must differ from POLIS_MATH_QUEUE_ENV".to_owned(),
+        );
+    }
     let worker = config::load(|name| match name {
         "POLIS_JOBS_ENABLED" | "POLIS_JOBS_MATH_WORKER" => Some("1".into()),
         "POLIS_JOBS_WORKER_CLASS" => Some(config::WorkerClass::MathCompute.name().into()),
         "POLIS_JOBS_MATH_KINDS" => Some(KIND.name().into()),
         "POLIS_JOBS_STAGES" | "POLIS_JOBS_INPUT_BUNDLE" => None,
         "POLIS_JOBS_MATH_KEEP_RESULTS" => Some("all".into()),
+        "QUEUE_ENV" => Some(explicit_env.clone()),
         _ => get(name),
     })
     .map_err(|e| e.to_string())?;
@@ -92,9 +106,9 @@ pub struct Notices {
 /// when no loader would read it (`Notice::payload`).
 pub fn payload(job: &JobContext) -> Option<String> {
     Notice {
-        env: job.env.clone(),
-        zid: job.zid,
-        chain_key: ChainKey::parse_hex(job.chain_key.as_str())?,
+        env: job.env().to_owned(),
+        zid: job.zid(),
+        chain_key: ChainKey::parse_hex(job.chain_key().as_str())?,
     }
     .payload()
 }
@@ -116,7 +130,7 @@ pub fn notify(counts: Arc<Notices>) -> AfterCommit {
             let n = more(&counts.unmade);
             line(&format!(
                 "error: job {} notice not made: no loader would read it ({n} since start)",
-                job.job_id
+                job.job_id()
             ));
             return;
         };
@@ -126,13 +140,13 @@ pub fn notify(counts: Arc<Notices>) -> AfterCommit {
         ) {
             Ok(_) => {
                 more(&counts.sent);
-                line(&format!("job {} notice sent", job.job_id));
+                line(&format!("job {} notice sent", job.job_id()));
             }
             Err(e) => {
                 let n = more(&counts.failed);
                 line(&format!(
                     "job {} notice not sent ({n} since start): {}",
-                    job.job_id,
+                    job.job_id(),
                     named(&e)
                 ));
             }
@@ -395,6 +409,7 @@ mod tests {
             ENV_CONVERSATIONS,
             ENV_RULES,
             ENV_MATH_ENV,
+            "QUEUE_ENV",
             "QUEUE_DATABASE_URL",
         ] {
             let mut m = env(&[(ENV_SWITCH, "1")]);
@@ -406,6 +421,22 @@ mod tests {
             );
             assert_eq!(run(|k| m.get(k).cloned()), math::EXIT_CONFIG);
         }
+        // Collision with POLIS_MATH_QUEUE_ENV is refused; any distinct valid name is accepted.
+        let same = env(&[
+            (ENV_SWITCH, "1"),
+            ("QUEUE_ENV", "math-1"),
+            ("POLIS_MATH_QUEUE_ENV", "math-1"),
+        ]);
+        assert!(load(|k| same.get(k).cloned()).is_err());
+        let distinct = env(&[
+            (ENV_SWITCH, "1"),
+            ("QUEUE_ENV", "scores-prod"),
+            ("POLIS_MATH_QUEUE_ENV", "math-1"),
+        ]);
+        assert!(matches!(
+            load(|k| distinct.get(k).cloned()),
+            Ok(Load::Ready(_, _))
+        ));
     }
 
     /// The boxes keep nothing: no file, no child process.

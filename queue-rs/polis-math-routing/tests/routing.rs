@@ -373,9 +373,9 @@ impl Step for Fixed {
             return Err(f.clone());
         }
         Ok(Output {
-            output: format!("weights for {}", job.source_id).into_bytes(),
-            input: Some(job.manifest.clone()),
-            facts: json!({"order_key": job.order_key}),
+            output: format!("weights for {}", job.source_id()).into_bytes(),
+            input: Some(job.manifest().to_vec()),
+            facts: json!({"order_key": job.order_key()}),
             code_digest: self.code.into(),
         })
     }
@@ -470,7 +470,7 @@ fn due_admits_when_math_tick_moved() {
     );
     assert_eq!(
         m["previous"],
-        json!({"job_id": first.job_id.to_string(), "output_sha256": out, "math_tick": 1})
+        json!({"job_id": first.job_id.to_string(), "output_sha256": out, "math_tick": 1, "order_key": 1})
     );
     assert_eq!(m["skipped_updates"], json!(0));
 }
@@ -739,14 +739,12 @@ fn a_cancelled_or_reaped_newest_job_ends_its_chain_in_the_due_query() {
 }
 
 #[test]
-fn a_new_code_identity_makes_every_chain_due_once_and_a_new_chain_admits_the_same_capture_once() {
+fn a_new_compatible_code_identity_leaves_a_quiet_conversation_alone() {
     let mut db = Db::new();
     let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
     db.tick(1, 5);
     let first = pass(&db, &s);
     assert_eq!(first.admitted().len(), 2);
-    // The jobs were run by an earlier build of the routing code: their
-    // results name its code identity.
     finish_all(
         &db,
         Fixed {
@@ -754,32 +752,24 @@ fn a_new_code_identity_makes_every_chain_due_once_and_a_new_chain_admits_the_sam
             code: OTHER_CODE,
         },
     );
-    // This build: every chain starts again, once, on the same update.
+    // Polling with a different compatible code digest on unchanged tick 5 creates zero churn.
     let r = pass(&db, &s);
-    assert_eq!(r.admitted().len(), 2, "{r:?}");
-    for a in r.admitted() {
-        assert!(
-            matches!(&r.acted.iter().find(|x| x.chain_key == a.chain_key).unwrap().ended,
-            Some(End::Supersede { reason, .. }) if reason.contains("code"))
-        );
+    assert!(r.acted.is_empty(), "{r:?}");
+    assert_eq!(db.jobs(), 2);
+    // On the next update (tick 6), this build continues the same active chains.
+    db.tick(1, 6);
+    let next = pass(&db, &s);
+    assert_eq!(next.admitted().len(), 2, "{next:?}");
+    for a in next.admitted() {
         let old = first
             .admitted()
             .into_iter()
             .find(|o| o.chain_key == a.chain_key)
-            .unwrap()
-            .clone();
-        // The same capture, admitted again in the new chain.
-        assert_eq!(
-            (a.source_id.clone(), a.previous_job_id),
-            (old.source_id.clone(), None)
-        );
-        assert_ne!(a.root_job_id, old.root_job_id);
-        assert_eq!(db.chain(old.root_job_id).state, ChainState::Superseded);
+            .unwrap();
+        assert_eq!(a.root_job_id, old.root_job_id);
+        assert_eq!(a.previous_job_id, Some(old.job_id));
     }
-    // Once: the new chains' jobs are in flight, then succeed under this
-    // build's code, the constant the due rule compares with.
-    assert!(pass(&db, &s).acted.is_empty());
-    finish_all(&db, ok_step());
+    assert_eq!(finish_all(&db, ok_step()), 2);
     assert!(pass(&db, &s).acted.is_empty());
 }
 

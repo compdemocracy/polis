@@ -120,6 +120,7 @@ fn holding(case: &StoredCase) -> (RoutingWeightsCache, Chain) {
             job_id: [1; 16],
             root_job_id: [2; 16],
             order_key: 7,
+            math_tick: Some(7),
             output_sha256: Sha256::digest(&case.stored).into(),
             skipped_updates: Some(3),
             chain_state: ChainState::Stopped,
@@ -128,6 +129,7 @@ fn holding(case: &StoredCase) -> (RoutingWeightsCache, Chain) {
     ));
     let reserved = cache.reserve(held.charge()).unwrap().unwrap();
     assert_eq!(cache.install(held, reserved).unwrap(), Ok(false));
+    cache.set_verified_deadline(Instant::now() + Duration::from_secs(60));
     (cache, chain)
 }
 
@@ -245,20 +247,27 @@ fn request_never_triggers_a_read() {
     }
 }
 
-/// No draw misses because time passed: the request's side has no clock.
+/// Verification expiry uses a monotonic deadline only (never wall clock),
+/// keeps serving within the verified window, and misses once the deadline passes.
 #[test]
-fn no_lookup_misses_for_elapsed_time() {
+fn verification_deadline_is_monotonic_never_wall_clock() {
     for (file, source) in [
         ("draw.rs", include_str!("draw.rs")),
         ("cache.rs", include_str!("cache.rs")),
     ] {
-        for name in ["Instant", "SystemTime", "Duration", "elapsed", "std::time"] {
-            assert!(!code(source).contains(name), "{file} names {name}");
-        }
+        assert!(
+            !code(source).contains("SystemTime"),
+            "{file} names SystemTime"
+        );
     }
+    assert!(!code(include_str!("draw.rs")).contains("Instant"));
     let (cache, chain) = holding(&named("stored-weights"));
     let first = draw(&cache, &chain, &[1, 2], 0.5);
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(20));
     assert!(first.is_ok());
     assert_eq!(draw(&cache, &chain, &[1, 2], 0.5), first);
+    cache.set_verified_deadline(Instant::now() + Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(cache.is_stale());
+    assert!(draw(&cache, &chain, &[1, 2], 0.5).is_err());
 }
