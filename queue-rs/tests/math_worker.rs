@@ -283,8 +283,8 @@ impl Step for TestStep {
         }
         Ok(Output {
             output: self.output.clone(),
-            input: Some(job.manifest.clone()),
-            facts: json!({"source_id": job.source_id, "order_key": job.order_key}),
+            input: Some(job.manifest().to_vec()),
+            facts: json!({"source_id": job.source_id(), "order_key": job.order_key()}),
             code_digest: CODE.into(),
         })
     }
@@ -711,7 +711,7 @@ fn a_fenced_attempt_writes_no_result() {
             let mut su = Client::connect(&su_url, NoTls).unwrap();
             su.execute(
                 "UPDATE polis_queue_jobs SET locked_until=clock_timestamp()-interval '1 second' WHERE env=$1 AND job_id=$2",
-                &[&ENV, &job.job_id],
+                &[&ENV, &job.job_id()],
             ).unwrap();
             let reaped: Value = su
                 .query_one("SELECT public.pq_reap('test',NULL,100,'math_compute')", &[])
@@ -1334,7 +1334,7 @@ fn a_refused_finish_ends_the_attempt_at_once() {
                 "INSERT INTO polis_queue_logs(env,attempt_id,seq,stream,line)
                  SELECT env,attempt_id,0,'manifest','{\"schema\":\"not a manifest\"}'
                  FROM polis_queue_jobs WHERE env=$1 AND job_id=$2",
-                &[&ENV, &job.job_id],
+                &[&ENV, &job.job_id()],
             )
             .unwrap();
         })),
@@ -1381,7 +1381,7 @@ fn a_step_past_its_maximum_ends_its_attempt_and_the_worker_moves_on() {
         fail: None,
         // The job admitted for source "hangs" never returns until released.
         during: Some(Box::new(move |job: &JobContext| {
-            if job.source_id == "hangs" {
+            if job.source_id() == "hangs" {
                 let t = Instant::now();
                 while !held.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(120) {
                     std::thread::sleep(Duration::from_millis(20));

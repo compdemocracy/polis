@@ -12,18 +12,18 @@ const ROOT: Uuid = Uuid::from_u128(0x10);
 const JOB: Uuid = Uuid::from_u128(0x20);
 
 fn ctx(job: Uuid, tick: i64, manifest: Vec<u8>) -> JobContext {
-    JobContext {
-        env: "test".into(),
-        job_id: job,
-        zid: 1,
-        kind: MathKind::Pca,
-        root_job_id: ROOT,
-        chain_key: ChainKey::of(b"key"),
-        source_id: format!("tick:{tick};capture:{}", "e".repeat(64)),
-        order_key: tick,
-        previous_job_id: (job != ROOT).then_some(JOB),
+    JobContext::for_unit_test(
+        "test".into(),
+        job,
+        1,
+        MathKind::Pca,
+        ROOT,
+        ChainKey::of(b"key"),
+        format!("tick:{tick};capture:{}", "e".repeat(64)),
+        tick,
+        (job != ROOT).then_some(JOB),
         manifest,
-    }
+    )
 }
 
 /// A chain's first job's manifest, seeded again with `class`, its PCA
@@ -85,8 +85,18 @@ fn a_chains_first_result_carries_its_own_facts_and_tick() {
         }
     );
     // A root whose source id has no tick is not whole, and still stored.
-    let mut odd = ctx(ROOT, 7, vec![]);
-    odd.source_id = "no tick".into();
+    let odd = JobContext::for_unit_test(
+        "test".into(),
+        ROOT,
+        1,
+        MathKind::Pca,
+        ROOT,
+        ChainKey::of(b"key"),
+        "no tick".into(),
+        7,
+        None,
+        vec![],
+    );
     assert_eq!(Carried::at_root(&odd, &facts), Err(Incomplete::Unreadable));
 }
 

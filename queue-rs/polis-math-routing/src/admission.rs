@@ -35,7 +35,7 @@ use polis_pca_kmeans::votes::StorageConvention;
 use polis_queue_adapter::jobs::math::admission::{Contention, LOCK_HELD_PREFIX};
 use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::{
-    self, Admit, AdmitRequest, ChainKey, ChainState, LockedAdmit, RefusedInput,
+    self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::{
@@ -65,6 +65,8 @@ pub struct Admitted {
     pub job_id: Uuid,
     pub root_job_id: Uuid,
     pub previous_job_id: Option<Uuid>,
+    /// Reset-safe cross-root result order allocated under the admission lock.
+    pub order_key: i64,
     pub math_tick: i64,
     pub source_id: String,
     pub capture_digest: String,
@@ -582,7 +584,9 @@ fn queue_dispositions(db: &mut Client, env: &str, jobs: &[Uuid]) -> Result<HashM
 }
 
 fn recoverable(code: &str) -> bool {
-    code == "lease_expired" || due::LOST_REASONS.contains(&code)
+    code == "lease_expired"
+        || due::LOST_REASONS.contains(&code)
+        || due::NON_TERMINAL_REASONS.contains(&code)
 }
 
 /// The queue may have been written by an older worker in a separate
@@ -657,15 +661,11 @@ fn checked_transaction<'a>(
         return Ok(Checked::LockHeld(contention.record_miss(due.view.zid)));
     }
     contention.record_grant(due.view.zid);
-    let key = due.view.chain_key.as_str();
-    tx.query_one(
-        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
-         'routing_weights', $1::text, $2::integer, $3::text)::text, 0))",
-        &[&settings.env, &due.view.zid, &key],
-    )?;
+    store::lock_routing_scope(&mut tx, &settings.env, due.view.zid, &due.view.chain_key)?;
     let mut expected = due.view.chain.clone();
     if let Some(chain) = &mut expected {
         if let Some(tail) = &chain.tail {
+            store::prune::lock_job(&mut tx, &settings.env, tail.job_id)?;
             store::lock_routing_job(&mut tx, &settings.env, tail.job_id)?;
         }
         // A failure, sweep or operator re-arm can change this row without
@@ -761,10 +761,12 @@ pub fn end_chain(db: &mut impl GenericClient, env: &str, end: &End) -> Result<bo
     Ok(n == 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn manifest(
     settings: &RoutingSettings,
     view: &ChainView,
     rule: &RuleConfig,
+    order_key: i64,
     previous: Value,
     capture: Value,
     refused: Value,
@@ -776,6 +778,7 @@ fn manifest(
         "zid": view.zid,
         "math_env": settings.math_env,
         "chain_key": view.chain_key.as_str(),
+        "order_key": order_key,
         "rule": {"text": rule.to_plain(), "sha256": rule_hex(rule)},
         "capture": capture,
         "refused": refused,
@@ -806,26 +809,9 @@ fn admit(
 ) -> Result<Outcome> {
     let view = &due.view;
     let tick = capture.math_tick();
-    let (previous, expected_previous, skipped) = match start {
-        Start::Root => (Value::Null, None, 0),
-        Start::After(p) => (
-            json!({"job_id": p.job_id.to_string(), "output_sha256": p.output_sha256,
-                   "math_tick": p.tick}),
-            Some(p.job_id),
-            (tick - p.tick - 1).max(0),
-        ),
-    };
+    // Precompute capture digest, source id, and independent JSON metadata
+    // before acquiring any transaction lock.
     let capture_digest = polis_queue_adapter::math::sha256_hex(stored);
-    let body = manifest(
-        settings,
-        view,
-        rule,
-        previous,
-        json!({"sha256": capture_digest, "schema": ROUTING_CAPTURE_SCHEMA, "math_tick": tick,
-               "t": capture.t()}),
-        Value::Null,
-        skipped,
-    );
     let again = match start {
         Start::Root => due::again(due, tick, settings.every_updates, CODE_DIGEST),
         Start::After(_) => None,
@@ -835,13 +821,73 @@ fn admit(
         "tick:{tick};capture:{capture_digest}{}",
         again.unwrap_or_default()
     );
-    let inputs: [&[u8]; 1] = [stored];
+    let capture_json = json!({
+        "sha256": capture_digest,
+        "schema": ROUTING_CAPTURE_SCHEMA,
+        "math_tick": tick,
+        "t": capture.t(),
+    });
+    let mut tx = match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
+        Checked::Ready(tx) => tx,
+        Checked::Moved => return Ok(moved()),
+        Checked::LockHeld(n) => {
+            return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
+        }
+    };
+    let (previous, expected_previous, skipped) = match start {
+        Start::Root => (Value::Null, None, 0),
+        Start::After(p) => {
+            if !store::is_sole_tail(&mut tx, &settings.env, p.root_job_id, p.job_id)? {
+                return Ok(moved());
+            }
+            let Some(expected_sha) = p.output_sha256.as_deref() else {
+                return Ok(Outcome::Skipped(
+                    "a result this admission is bound to is gone".into(),
+                ));
+            };
+            let Some(prev_row) = store::result_meta(&mut tx, &settings.env, p.job_id)? else {
+                return Ok(Outcome::Skipped(
+                    "a result this admission is bound to is gone".into(),
+                ));
+            };
+            if prev_row.root_job_id != p.root_job_id || prev_row.output_sha256 != expected_sha {
+                return Ok(Outcome::Skipped(
+                    "a result this admission is bound to is gone".into(),
+                ));
+            }
+            (
+                json!({
+                    "job_id": p.job_id.to_string(),
+                    "output_sha256": expected_sha,
+                    "math_tick": p.tick,
+                    "order_key": prev_row.order_key,
+                }),
+                Some(p.job_id),
+                (tick - p.tick - 1).max(0),
+            )
+        }
+    };
+    let last_order =
+        store::max_routing_order_key(&mut tx, &settings.env, view.zid, &view.chain_key)?;
+    let order_key = store::next_routing_order_key(tick, last_order)?;
+    store::put_input_with_digest(&mut tx, &settings.env, view.zid, &capture_digest, stored)?;
+    let body = manifest(
+        settings,
+        view,
+        rule,
+        order_key,
+        previous,
+        capture_json,
+        Value::Null,
+        skipped,
+    );
+    let inputs: [&[u8]; 0] = [];
     let req = AdmitRequest {
         zid: view.zid,
         kind: crate::KIND,
         chain_key: &view.chain_key,
         source_id: &source_id,
-        order_key: tick,
+        order_key,
         code_digest: CODE_DIGEST,
         priority: PRIORITY,
         max_attempts: MAX_ATTEMPTS,
@@ -850,53 +896,7 @@ fn admit(
         inputs: &inputs,
         refused: None,
     };
-    let admitted = match start {
-        Start::After(p) => {
-            let wait_ms = contention
-                .should_wait(view.zid)
-                .then_some(store::CONVERSATION_LOCK_WAIT_MS);
-            let started = Instant::now();
-            let bound: Vec<(Uuid, String)> = p
-                .output_sha256
-                .clone()
-                .map(|s| (p.job_id, s))
-                .into_iter()
-                .collect();
-            let res = store::admit_locked(db, &settings.env, &req, &bound, wait_ms)?;
-            if wait_ms.is_some() || matches!(res, LockedAdmit::LockHeld) {
-                *lock_wait = lock_wait.saturating_add(started.elapsed());
-            }
-            match res {
-                LockedAdmit::Admitted(a) => {
-                    contention.record_grant(view.zid);
-                    Some(a)
-                }
-                LockedAdmit::Stale(_) => {
-                    contention.record_grant(view.zid);
-                    None
-                }
-                LockedAdmit::BoundMissing => {
-                    contention.record_grant(view.zid);
-                    return Ok(Outcome::Skipped(
-                        "a result this admission is bound to is gone".into(),
-                    ));
-                }
-                LockedAdmit::LockHeld => {
-                    let n = contention.record_miss(view.zid);
-                    return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
-                }
-            }
-        }
-        Start::Root => {
-            match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
-                Checked::Ready(tx) => admit_root(tx, &settings.env, &req)?,
-                Checked::Moved => return Ok(moved()),
-                Checked::LockHeld(n) => {
-                    return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
-                }
-            }
-        }
-    };
+    let admitted = admit_root(tx, &settings.env, &req)?;
     Ok(match admitted {
         Some(a) => Outcome::Admitted(Admitted {
             zid: view.zid,
@@ -904,6 +904,7 @@ fn admit(
             job_id: a.job_id,
             root_job_id: a.root_job_id,
             previous_job_id: a.previous_job_id,
+            order_key,
             math_tick: tick,
             source_id,
             capture_digest,
@@ -994,6 +995,7 @@ fn refuse(
                 return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
             }
             contention.record_grant(view.zid);
+            store::lock_routing_scope(&mut tx, &settings.env, view.zid, &view.chain_key)?;
             let n = tx.execute(
                 "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
                  refused_reason = $5, updated_at = clock_timestamp() \
@@ -1070,6 +1072,7 @@ fn refuse(
                 settings,
                 view,
                 rule,
+                tick,
                 Value::Null,
                 Value::Null,
                 json!({"math_tick": tick, "source_id": source_id, "reason": reason}),

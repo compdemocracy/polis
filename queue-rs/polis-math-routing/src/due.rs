@@ -74,8 +74,8 @@ SELECT w.zid, w.chain_key, m.math_tick::int8 AS math_tick, m.modified::int8 AS m
              OR split_part(c.state_reason,' ',2) IS DISTINCT FROM t.job_id::text)) \
         IS TRUE AS missing_dead_tail, \
        t.job_id AS tail_job_id, t.source_id AS tail_source_id, q.state AS tail_state, \
-       tr.output_sha256 AS tail_output_sha256, tr.code_digest AS tail_code_digest, \
-       nr.code_digest AS newest_code_digest \
+       tr.order_key AS tail_order_key, tr.output_sha256 AS tail_output_sha256, \
+       tr.code_digest AS tail_code_digest, nr.code_digest AS newest_code_digest \
 FROM want w \
 LEFT JOIN public.math_main m ON m.zid = w.zid AND m.math_env = $4::text \
 LEFT JOIN LATERAL ( \
@@ -110,6 +110,12 @@ pub const LOST_REASONS: [&str; 5] = [
     "math_step_not_started",
 ];
 
+/// Queue termination codes recorded when a superseded or stale routing attempt
+/// is refused at finish: never a step failure of the input, so never a terminal
+/// stop holding the key across updates.
+pub const NON_TERMINAL_REASONS: [&str; 2] =
+    ["routing_chain_not_active", "routing_latest_not_advanced"];
+
 /// Before the builds that did a lost job again, in a source id.
 const AGAIN: &str = ";again:";
 /// How much of a build's code identity names it there.
@@ -139,6 +145,8 @@ pub struct Tail {
     pub source_id: String,
     /// The `math_tick` its source id names.
     pub tick: i64,
+    /// The stored result's reset-safe `order_key`, if succeeded.
+    pub order_key: Option<i64>,
     /// Its queue state; none when the queue no longer holds it.
     pub state: Option<String>,
     pub output_sha256: Option<String>,
@@ -161,9 +169,9 @@ pub struct ChainRead {
 
 impl ChainRead {
     fn has_terminal_failure(&self) -> bool {
-        self.last_failure_reason
-            .as_deref()
-            .is_some_and(|reason| !LOST_REASONS.contains(&reason))
+        self.last_failure_reason.as_deref().is_some_and(|reason| {
+            !LOST_REASONS.contains(&reason) && !NON_TERMINAL_REASONS.contains(&reason)
+        })
     }
 
     /// Whether the newest job died before it could answer its input.
@@ -245,6 +253,7 @@ pub struct Previous {
     pub root_job_id: Uuid,
     pub job_id: Uuid,
     pub tick: i64,
+    pub order_key: Option<i64>,
     pub output_sha256: Option<String>,
     /// The newest tick the chain refused, if newer than its newest job's.
     pub refused_order_key: Option<i64>,
@@ -331,6 +340,7 @@ pub(crate) fn read_chains(
                             job_id,
                             source_id: source,
                             tick,
+                            order_key: row.try_get("tail_order_key")?,
                             state: row.try_get("tail_state")?,
                             output_sha256: row.try_get("tail_output_sha256")?,
                             code_digest: row.try_get("tail_code_digest")?,
@@ -389,13 +399,9 @@ pub fn refusal_home(due: &Due, tick: i64, k: u32, code: &str) -> Option<(Uuid, C
         (Some(End::Supersede { .. }), _) | (None, ChainState::Active) => return None,
         (None, ended) => ended,
     };
+    let _ = code;
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key)?;
-    let same_code = chain
-        .newest_code_digest
-        .as_deref()
-        .is_none_or(|c| c == code);
-    (same_code && tick >= base.saturating_add(i64::from(k.max(1))))
-        .then_some((chain.root_job_id, state))
+    (tick >= base.saturating_add(i64::from(k.max(1)))).then_some((chain.root_job_id, state))
 }
 
 fn newest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
@@ -407,25 +413,22 @@ fn newest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 }
 
 /// After a chain ended (or with none), whether a new root is due: the tick
-/// moved at least k past the newest tick admitted or refused, or went below
-/// it, or the newest result names another code identity.
-fn restart(tick: i64, base: Option<i64>, k: i64, newest_code: Option<&str>, code: &str) -> bool {
-    let moved = match base {
+/// moved at least k past the newest tick admitted or refused, or went below it.
+/// Compatible builds share work without restarting a quiet conversation.
+fn restart(tick: i64, base: Option<i64>, k: i64) -> bool {
+    match base {
         None => true,
         Some(b) => tick < b || tick >= b.saturating_add(k),
-    };
-    moved || newest_code.is_some_and(|c| c != code)
+    }
 }
 
 /// What the source id of a due root ends with when it is due only because
-/// the chain's newest job was lost (or was a repeat of a lost one, refused by
-/// another build), at the captured `tick`; none when it is due by the update
-/// or by the chain's newest result.
+/// the chain's newest job was lost (or was a repeat of a lost one), at the
+/// captured `tick`; none when it is due by the update.
 pub fn again(due: &Due, tick: i64, k: u32, code: &str) -> Option<String> {
     let chain = due.view.chain.as_ref()?;
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
-    let newest_code = chain.newest_code_digest.as_deref();
-    if restart(tick, base, i64::from(k.max(1)), newest_code, code) {
+    if restart(tick, base, i64::from(k.max(1))) {
         return None;
     }
     chain.again(tick, code)
@@ -454,9 +457,7 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
         return Decision::NotDue(NotDue::Stopped);
     }
     let base = newest(chain.tail.as_ref().map(|t| t.tick), chain.refused_order_key);
-    let newest_code = chain.newest_code_digest.as_deref();
-    let new_root =
-        || restart(tick, base, k, newest_code, code) || chain.again(tick, code).is_some();
+    let new_root = || restart(tick, base, k) || chain.again(tick, code).is_some();
     if chain.state != ChainState::Active {
         return if new_root() {
             Decision::Act {
@@ -506,16 +507,6 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
             job_id: tail.job_id,
         });
     }
-    if tail.code_digest.as_deref().is_some_and(|c| c != code) {
-        return Decision::Act {
-            end: Some(End::Supersede {
-                root_job_id: root,
-                tail_job_id: tail.job_id,
-                reason: "code identity changed".into(),
-            }),
-            start: Some(Start::Root),
-        };
-    }
     if tick >= base.saturating_add(k) {
         return Decision::Act {
             end: None,
@@ -523,6 +514,7 @@ pub fn decide(view: &ChainView, k: u32, code: &str) -> Decision {
                 root_job_id: root,
                 job_id: tail.job_id,
                 tick: tail.tick,
+                order_key: tail.order_key,
                 output_sha256: tail.output_sha256.clone(),
                 refused_order_key: chain.refused_order_key,
             })),
@@ -563,6 +555,7 @@ mod tests {
                 job_id: Uuid::from_u128(2),
                 source_id: format!("tick:{tick};capture:ab"),
                 tick,
+                order_key: (s == "succeeded").then_some(tick),
                 state: Some(s.into()),
                 output_sha256: (s == "succeeded").then(|| "ab".repeat(32)),
                 code_digest: (s == "succeeded").then(|| CODE.to_owned()),
@@ -606,11 +599,13 @@ mod tests {
             refusal_home(&d, 7, 1, CODE),
             Some((root, ChainState::Stopped))
         );
-        // The tick went down, or the code identity changed: a stopped root.
+        // The tick went down: a stopped root. Compatible build on same tick is not due.
         let d = due_of(view(Some(2), stopped()), CODE);
         assert_eq!(refusal_home(&d, 2, 1, CODE), None);
-        let d = due_of(view(Some(6), stopped()), OTHER);
-        assert_eq!(refusal_home(&d, 6, 1, OTHER), None);
+        assert!(matches!(
+            decide(&view(Some(6), stopped()), 1, OTHER),
+            Decision::NotDue(_)
+        ));
         // No chain at all: a stopped root.
         let d = due_of(view(Some(1), None), CODE);
         assert_eq!(refusal_home(&d, 1, 1, CODE), None);
@@ -910,7 +905,7 @@ mod tests {
             matches!(ends(&d), Some(End::Supersede { reason, .. }) if reason.contains("went down"))
         );
         assert_eq!(starts(&d), Some(&Start::Root));
-        // A new code identity: superseded, a new root on the same tick.
+        // A compatible build with a different code digest leaves a quiet conversation alone.
         let d = decide(
             &view(
                 Some(5),
@@ -919,9 +914,8 @@ mod tests {
             1,
             OTHER,
         );
-        assert!(matches!(ends(&d), Some(End::Supersede { reason, .. }) if reason.contains("code")));
-        assert_eq!(starts(&d), Some(&Start::Root));
-        // An explicitly superseded chain: a new root at the next update, below its tick, or on a new code identity.
+        assert_eq!(d, Decision::NotDue(NotDue::Waiting { advanced: 0 }));
+        // An explicitly superseded chain: a new root at the next update or below its tick, never on code digest alone.
         let superseded = || Some(chain(ChainState::Superseded, Some((5, "dead")), None));
         assert!(matches!(
             decide(&view(Some(5), superseded()), 1, CODE),
@@ -935,10 +929,10 @@ mod tests {
             starts(&decide(&view(Some(1), superseded()), 1, CODE)),
             Some(&Start::Root)
         );
-        assert_eq!(
-            starts(&decide(&view(Some(5), superseded()), 1, OTHER)),
-            Some(&Start::Root)
-        );
+        assert!(matches!(
+            decide(&view(Some(5), superseded()), 1, OTHER),
+            Decision::NotDue(_)
+        ));
         // An ended chain whose refusal was its last word waits for the next update.
         let refused = Some(chain(ChainState::Stopped, Some((5, "cancelled")), Some(5)));
         assert!(matches!(

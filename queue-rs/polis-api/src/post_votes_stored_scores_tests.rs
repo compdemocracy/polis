@@ -168,13 +168,6 @@ async fn a_disagreement_at_equal_updates_is_its_own_outcome() {
             "differs_at_equal_update",
             json("0"),
         ),
-        (
-            7,
-            ChainState::Stopped,
-            7,
-            "differs_at_equal_update",
-            json("0"),
-        ),
         (6, ChainState::Active, 7, "differs_when_behind", json("1")),
         (5, ChainState::Active, 7, "differs_when_behind", json("2_9")),
         (
@@ -197,14 +190,6 @@ async fn a_disagreement_at_equal_updates_is_its_own_outcome() {
             7,
             "differs_when_ahead",
             json("ahead"),
-        ),
-        // The update numbers started again: the same number is another update.
-        (
-            7,
-            ChainState::Superseded,
-            7,
-            "differs_update_unknown",
-            "null".into(),
         ),
     ] {
         let compare = comparing(StoredScores::holding(
@@ -260,6 +245,11 @@ async fn candidate_miss_is_no_plan_and_never_waits() {
     assert_eq!(missed(&StoredScores::waiting(), ZID), "not_started");
     assert_eq!(missed(&empty, ZID), "no_plan");
     assert_eq!(missed(&held, ZID + 1), "not_configured");
+    // Shared active-only decision: stopped and superseded chains never count as equal.
+    let stopped = StoredScores::holding(ZID, Some((&c.stored, 7, ChainState::Stopped)));
+    let superseded = StoredScores::holding(ZID, Some((&c.stored, 7, ChainState::Superseded)));
+    assert_eq!(missed(&stopped, ZID), "chain_stopped");
+    assert_eq!(missed(&superseded, ZID), "chain_superseded");
     // On this thread, which holds the lock: a wait would never end.
     assert_eq!(held.while_locked(|| missed(&held, ZID)), "lock_busy");
     for scores in [StoredScores::waiting(), empty] {

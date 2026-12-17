@@ -56,6 +56,7 @@ fn plan(k: WeightsKey, order_key: i64) -> PlanRef {
             job_id: [1; 16],
             root_job_id: [1; 16],
             order_key,
+            math_tick: Some(order_key),
             output_sha256: [0; 32],
             skipped_updates: None,
             chain_state: ChainState::Active,
@@ -69,6 +70,9 @@ fn loaded(k: WeightsKey) -> RoutingWeightsCache {
     let p = plan(k, 3);
     let r = c.reserve(p.charge()).unwrap().unwrap();
     assert_eq!(c.install(p, r).unwrap(), Ok(false));
+    assert!(c.is_stale());
+    assert!(matches!(c.lookup(&k), Lookup::Miss(MissReason::NoPlan)));
+    c.set_verified_deadline(Instant::now() + Duration::from_secs(60));
     c
 }
 

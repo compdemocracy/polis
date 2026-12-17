@@ -242,6 +242,7 @@ fn every_identity_statement_prepares_and_every_read_is_index_bounded() {
                 uid,
                 active: true,
                 _priority_lease: None,
+                stored_plan: None,
                 priorities: Arc::default(),
                 follow_on: Arc::new(FollowOnLane::default()),
             };

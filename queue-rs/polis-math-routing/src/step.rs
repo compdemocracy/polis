@@ -62,6 +62,7 @@ pub struct PreviousRef {
     pub job_id: String,
     pub output_sha256: String,
     pub math_tick: i64,
+    pub order_key: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -82,6 +83,7 @@ struct Manifest {
     zid: i32,
     math_env: String,
     chain_key: String,
+    order_key: i64,
     rule: RuleRef,
     capture: ManifestCapture,
     /// Always null on a job that runs: a refused update's root never does.
@@ -163,30 +165,39 @@ fn permanent(code: &str) -> StepFailure {
 /// The step. Its limits are the ones admission decoded the capture under.
 pub struct RoutingStep {
     limits: SourceLimits,
+    code_digest: String,
 }
 
 impl RoutingStep {
     pub fn new(limits: SourceLimits) -> Self {
-        Self { limits }
+        Self::with_code_digest(limits, CODE_DIGEST.to_owned())
+    }
+
+    pub fn with_code_digest(limits: SourceLimits, code_digest: String) -> Self {
+        Self {
+            limits,
+            code_digest,
+        }
     }
 
     fn bind(&self, db: &mut Client, job: &JobContext) -> Result<Bound, StepFailure> {
-        let m: Manifest = serde_json::from_slice(&job.manifest)
+        let m: Manifest = serde_json::from_slice(job.manifest())
             .map_err(|_| permanent("routing_manifest_unreadable"))?;
         if m.schema != ADMISSION_SCHEMA
-            || m.kind != job.kind.name()
-            || job.kind != crate::KIND
-            || m.zid != job.zid
-            || m.chain_key != job.chain_key.as_str()
+            || m.kind != job.kind().name()
+            || job.kind() != crate::KIND
+            || m.zid != job.zid()
+            || m.chain_key != job.chain_key().as_str()
             || m.refused.is_some()
             || m.capture.schema != ROUTING_CAPTURE_SCHEMA
-            || m.capture.math_tick != job.order_key
-            || split_again(&job.source_id).map(|(update, _)| update)
+            || m.order_key != job.order_key()
+            || m.order_key < m.capture.math_tick
+            || split_again(job.source_id()).map(|(update, _)| update)
                 != Some(
                     format!("tick:{};capture:{}", m.capture.math_tick, m.capture.sha256).as_str(),
                 )
             || m.previous.as_ref().map(|p| p.job_id.clone())
-                != job.previous_job_id.map(|id| id.to_string())
+                != job.previous_job_id().map(|id| id.to_string())
         {
             return Err(permanent("routing_manifest_mismatch"));
         }
@@ -197,19 +208,22 @@ impl RoutingStep {
             .read_only(true)
             .start()
             .map_err(failed)?;
-        let capture = store::input(&mut tx, &job.env, job.zid, &m.capture.sha256)
+        let capture = store::input(&mut tx, job.env(), job.zid(), &m.capture.sha256)
             .map_err(|_| StepFailure::retry("routing_reads_failed"))?
             .ok_or_else(|| permanent("routing_capture_missing"))?;
         if let Some(p) = &m.previous {
             let id =
                 Uuid::parse_str(&p.job_id).map_err(|_| permanent("routing_manifest_unreadable"))?;
-            let row = store::result(&mut tx, &job.env, id)
+            let row = store::result(&mut tx, job.env(), id)
                 .map_err(|_| StepFailure::retry("routing_reads_failed"))?
                 .ok_or_else(|| permanent("routing_previous_missing"))?;
+            let prev_tick = row.facts.get("math_tick").and_then(Value::as_i64);
             if row.output_sha256 != p.output_sha256
                 || sha256_hex(&row.output) != p.output_sha256
-                || row.order_key != p.math_tick
-                || row.root_job_id != job.root_job_id
+                || row.order_key != p.order_key
+                || row.order_key >= job.order_key()
+                || prev_tick != Some(p.math_tick)
+                || row.root_job_id != job.root_job_id()
             {
                 return Err(permanent("routing_previous_mismatch"));
             }
@@ -225,7 +239,7 @@ impl RoutingStep {
     fn compute(&self, job: &JobContext, b: Bound) -> Result<Output, StepFailure> {
         let m = b.manifest;
         let (update, _) =
-            split_again(&job.source_id).ok_or_else(|| permanent("routing_manifest_mismatch"))?;
+            split_again(job.source_id()).ok_or_else(|| permanent("routing_manifest_mismatch"))?;
         let capture = RoutingCapture::from_stored(&b.capture)
             .map_err(|_| permanent("routing_capture_unreadable"))?;
         if sha256_hex(&b.capture) != m.capture.sha256
@@ -275,7 +289,7 @@ impl RoutingStep {
             zid: m.zid,
             math_env: m.math_env,
             chain_key: m.chain_key,
-            manifest_sha256: sha256_hex(&job.manifest),
+            manifest_sha256: sha256_hex(job.manifest()),
             capture: CaptureRef {
                 sha256: m.capture.sha256,
                 schema: m.capture.schema,
@@ -289,13 +303,13 @@ impl RoutingStep {
             skipped_updates: m.skipped_updates,
             every_updates: m.every_updates,
             storage_agree: m.storage_agree,
-            code_digest: CODE_DIGEST.into(),
+            code_digest: self.code_digest.clone(),
         };
         Ok(Output {
             output,
             input: Some(record.bytes()),
             facts,
-            code_digest: CODE_DIGEST.into(),
+            code_digest: self.code_digest.clone(),
         })
     }
 }

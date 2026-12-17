@@ -2,7 +2,7 @@
 //! waiting.
 //!
 //! - **A request takes nothing but a memory lookup.** `lookup` takes the
-//!   lock with `try_lock` only: a lock held by the loader is a miss
+//!   lock with `try_read` only: a lock held by the loader is a miss
 //!   (`LockBusy`), never a wait, and a poisoned lock is a miss
 //!   (`LockPoisoned`). It reads, sends nothing, starts no read and notes
 //!   nothing: no request moves anything forward here.
@@ -17,8 +17,18 @@ use polis_routing_draw::cache::{
     HeldPlan, Installed, Lookup, MissReason, PlanCache, PlanHandle, Refused, Reservation,
     WeightsKey,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::ops::DerefMut;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, TryLockError};
+use std::time::Instant;
+
+static VERIFY_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn verify_ns(at: Instant) -> u64 {
+    let origin = *VERIFY_EPOCH.get_or_init(Instant::now);
+    let ns = at.saturating_duration_since(origin).as_nanos();
+    u64::try_from(ns).unwrap_or(u64::MAX).max(1)
+}
 
 /// A held plan, shared with whatever request is drawing with it.
 #[derive(Clone, Debug)]
@@ -50,6 +60,10 @@ impl PlanHandle for PlanRef {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Poisoned;
 
+/// Identity metadata of a held plan for metadata-only reconciliation:
+/// `(job_id, output_sha256, chain_state)`.
+pub(crate) type HeldMeta = ([u8; 16], [u8; 32], polis_routing_draw::chain::ChainState);
+
 /// Counts of what lookups and draws found, for one line of evidence; never a decision.
 #[derive(Debug, Default)]
 pub(crate) struct LookupCounts {
@@ -62,10 +76,14 @@ pub(crate) struct LookupCounts {
     pub(crate) refused: AtomicU64,
 }
 
-/// The held plans.
+/// The held plans, plus a lock-free verification deadline driven solely by
+/// the background loader. Starts unavailable (`deadline_ns == 0`): nothing is
+/// exposed until one complete, in-budget pass records a live deadline.
 pub(crate) struct RoutingWeightsCache {
-    inner: Mutex<PlanCache<PlanRef>>,
+    inner: RwLock<PlanCache<PlanRef>>,
     counts: LookupCounts,
+    stale: AtomicBool,
+    deadline_ns: AtomicU64,
 }
 
 /// A reservation that goes back to the budget when dropped.
@@ -92,15 +110,68 @@ impl RoutingWeightsCache {
         chains: impl IntoIterator<Item = WeightsKey>,
     ) -> Option<Self> {
         Some(Self {
-            inner: Mutex::new(PlanCache::new(budget_bytes, chains)?),
+            inner: RwLock::new(PlanCache::new(budget_bytes, chains)?),
             counts: LookupCounts::default(),
+            stale: AtomicBool::new(false),
+            deadline_ns: AtomicU64::new(0),
         })
     }
 
-    /// The request path: a memory lookup with `try_lock` only. Never waits,
-    /// never reads, never sends anything.
+    /// Marks the cache stale so new lookups miss immediately.
+    pub(crate) fn set_stale(&self, stale: bool) {
+        self.stale.store(stale, Ordering::Relaxed);
+    }
+
+    /// Arms the verification deadline measured from the START of a complete,
+    /// in-budget read or reconciliation pass. If the deadline has already
+    /// elapsed (over-budget pass), keeps the cache unavailable.
+    pub(crate) fn set_verified_deadline(&self, deadline: Instant) {
+        let now = Instant::now();
+        if now >= deadline {
+            self.stale.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.deadline_ns
+            .store(verify_ns(deadline), Ordering::Relaxed);
+        self.stale.store(false, Ordering::Relaxed);
+    }
+
+    /// True before the first complete in-budget pass (`deadline_ns == 0`),
+    /// after explicit stale marking, or once the monotonic verification
+    /// deadline elapses (even while connected).
+    pub(crate) fn is_stale(&self) -> bool {
+        if self.stale.load(Ordering::Relaxed) {
+            return true;
+        }
+        let dl = self.deadline_ns.load(Ordering::Relaxed);
+        dl == 0 || verify_ns(Instant::now()) >= dl
+    }
+
+    /// The request path: a memory lookup with `try_read` only. Never waits,
+    /// never reads, never sends anything. While unverified or past the
+    /// verification deadline, every new lookup misses immediately (while any
+    /// request already holding a `PlanRef` may finish cleanly).
     pub(crate) fn lookup(&self, key: &WeightsKey) -> Lookup<PlanRef> {
-        let found = match self.inner.try_lock() {
+        if self.is_stale() {
+            let reason = match self.inner.try_read() {
+                Ok(cache) if cache.held_update(key).is_none() => match cache.lookup(key) {
+                    Lookup::Miss(MissReason::NotConfigured) => MissReason::NotConfigured,
+                    _ => MissReason::NoPlan,
+                },
+                Ok(_) => MissReason::NoPlan,
+                Err(TryLockError::WouldBlock) => MissReason::LockBusy,
+                Err(TryLockError::Poisoned(_)) => MissReason::LockPoisoned,
+            };
+            let counter = match reason {
+                MissReason::NotConfigured => &self.counts.not_configured,
+                MissReason::NoPlan => &self.counts.no_plan,
+                MissReason::LockBusy => &self.counts.lock_busy,
+                MissReason::LockPoisoned => &self.counts.lock_poisoned,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Miss(reason);
+        }
+        let found = match self.inner.try_read() {
             Ok(cache) => cache.lookup(key),
             Err(TryLockError::WouldBlock) => Lookup::Miss(MissReason::LockBusy),
             Err(TryLockError::Poisoned(_)) => Lookup::Miss(MissReason::LockPoisoned),
@@ -120,9 +191,11 @@ impl RoutingWeightsCache {
         &self.counts
     }
 
-    /// The loader's side: a blocking lock, on the loader's thread only.
-    pub(crate) fn locked(&self) -> Result<MutexGuard<'_, PlanCache<PlanRef>>, Poisoned> {
-        self.inner.lock().map_err(|_| Poisoned)
+    /// The loader's side: a blocking write lock, on the loader's thread only.
+    pub(crate) fn locked(
+        &self,
+    ) -> Result<impl DerefMut<Target = PlanCache<PlanRef>> + '_, Poisoned> {
+        self.inner.write().map_err(|_| Poisoned)
     }
 
     /// Reserves `n` bytes, reclaiming retired plans first if the budget is
@@ -199,5 +272,44 @@ impl RoutingWeightsCache {
             self.locked()?.credit(freed);
             n += 1;
         }
+    }
+
+    pub(crate) fn evict_oldest_except(
+        &self,
+        exclude: &WeightsKey,
+    ) -> Result<Option<WeightsKey>, Poisoned> {
+        let _ = self.reclaim()?;
+        let evicted = self.locked()?.evict_oldest_except(exclude);
+        if evicted.is_some() {
+            let _ = self.reclaim()?;
+        }
+        Ok(evicted)
+    }
+
+    pub(crate) fn can_fit_with_fixed(&self, bytes: u64) -> Result<bool, Poisoned> {
+        Ok(self.locked()?.can_fit_with_fixed(bytes))
+    }
+
+    pub(crate) fn held_meta(&self, key: &WeightsKey) -> Result<Option<HeldMeta>, Poisoned> {
+        let state = self.locked()?;
+        Ok(state
+            .held_update(key)
+            .map(|u| (u.job_id, u.output_sha256, u.chain_state)))
+    }
+
+    pub(crate) fn evict(&self, key: &WeightsKey) -> Result<bool, Poisoned> {
+        let evicted = self.locked()?.evict(key);
+        if evicted {
+            let _ = self.reclaim()?;
+        }
+        Ok(evicted)
+    }
+
+    pub(crate) fn evict_all(&self) -> Result<usize, Poisoned> {
+        let n = self.locked()?.evict_all();
+        if n > 0 {
+            let _ = self.reclaim()?;
+        }
+        Ok(n)
     }
 }

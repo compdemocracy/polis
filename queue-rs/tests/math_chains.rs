@@ -396,8 +396,8 @@ type Seen = Arc<Mutex<Vec<JobContext>>>;
 /// job continues from, by its id (the worker carries that result's history for
 /// the comparison on from what the step read, and reads nothing itself).
 fn bind_previous(db: &mut Client, job: &JobContext) -> Result<math::Read, StepFailure> {
-    if let Some(previous) = job.previous_job_id {
-        store::result(db, &job.env, previous)
+    if let Some(previous) = job.previous_job_id() {
+        store::result(db, job.env(), previous)
             .map_err(|_| StepFailure::retry("math_reads_failed"))?
             .ok_or_else(|| StepFailure::permanent("math_previous_missing"))?;
     }
@@ -431,9 +431,9 @@ impl Step for Fixed {
             return Err(f.clone());
         }
         Ok(Output {
-            output: format!("{} of job {}", job.kind.name(), job.job_id).into_bytes(),
+            output: format!("{} of job {}", job.kind().name(), job.job_id()).into_bytes(),
             input: None,
-            facts: json!({"order_key": job.order_key}),
+            facts: json!({"order_key": job.order_key()}),
             code_digest: CODE.into(),
         })
     }
@@ -518,10 +518,10 @@ fn a_job_admitted_for_tick_n_reads_tick_ns_capture_after_python_wrote_n_plus_1()
     let seen = finish(&db, &[]);
     assert_eq!(seen.len(), 1);
     let ctx = &seen[0];
-    assert_eq!((ctx.job_id, ctx.order_key), (a.job_id, 3));
-    assert_eq!(ctx.source_id, a.source_id);
+    assert_eq!((ctx.job_id(), ctx.order_key()), (a.job_id, 3));
+    assert_eq!(ctx.source_id(), a.source_id);
     // The run reads exactly what admission bound: tick 3's capture.
-    let m = Manifest::parse(&ctx.manifest).unwrap();
+    let m = Manifest::parse(ctx.manifest()).unwrap();
     assert_eq!(
         (m.capture.math_tick, m.capture.t, m.capture.sha256.as_str()),
         (3, 1003, a.capture_digest.as_str())
@@ -529,7 +529,7 @@ fn a_job_admitted_for_tick_n_reads_tick_ns_capture_after_python_wrote_n_plus_1()
     let stored = db.input(1, &m.capture.sha256);
     let capture = Capture::from_stored(&stored).unwrap();
     assert_eq!((capture.math_tick(), capture.t()), (3, 1003));
-    assert_eq!(capture.source_id(), ctx.source_id);
+    assert_eq!(capture.source_id(), ctx.source_id());
     assert_eq!(capture.field("pca").unwrap()["center"], json!([0.25, 3.0]));
     // A chain's first job starts from the seed of that same update.
     assert!(m.previous.is_none());
@@ -832,9 +832,9 @@ fn kmeans_is_due_only_after_the_pca_job_of_its_update_succeeded_and_is_bound_to_
     assert_eq!(m.previous.unwrap().output_sha256, db.output_sha(km1.job_id));
     // The job's order key is the update's tick, shared with its PCA job.
     let seen = finish(&db, &[]);
-    let ctx = seen.iter().find(|c| c.job_id == km2.job_id).unwrap();
+    let ctx = seen.iter().find(|c| c.job_id() == km2.job_id).unwrap();
     assert_eq!(
-        (ctx.order_key, ctx.source_id.as_str()),
+        (ctx.order_key(), ctx.source_id()),
         (2, pca2.source_id.as_str())
     );
     db.assert_no_orphan();
@@ -1830,7 +1830,7 @@ fn a_narrow_list_completes_while_forty_six_old_jobs_remain_parked() {
         seen.lock()
             .unwrap()
             .iter()
-            .all(|job| (1..=3).contains(&job.zid))
+            .all(|job| (1..=3).contains(&job.zid()))
     );
     assert_eq!(
         db.count("SELECT count(*) FROM polis_queue_jobs WHERE state='parked'"),
@@ -1931,7 +1931,7 @@ fn unlisted_queued_jobs_are_parked_without_computation_or_lost_attempts_then_res
     for _ in 0..3 {
         w.pass().unwrap();
     }
-    assert!(seen.lock().unwrap().iter().all(|c| c.zid == 1));
+    assert!(seen.lock().unwrap().iter().all(|c| c.zid() == 1));
     // Let the original jobs become eligible, then widen without advancing
     // either source update.
     for job in [listed.job_id, other.job_id] {
@@ -2350,9 +2350,9 @@ impl Step for SlowRead {
     }
     fn run(&self, job: &JobContext, _read: math::Read) -> Result<Output, StepFailure> {
         Ok(Output {
-            output: job.job_id.to_string().into_bytes(),
+            output: job.job_id().to_string().into_bytes(),
             input: None,
-            facts: json!({"order_key": job.order_key}),
+            facts: json!({"order_key": job.order_key()}),
             code_digest: CODE.into(),
         })
     }

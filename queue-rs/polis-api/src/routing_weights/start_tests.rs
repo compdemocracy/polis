@@ -76,6 +76,7 @@ impl StoredScores {
                 job_id: [1; 16],
                 root_job_id: [2; 16],
                 order_key,
+                math_tick: Some(order_key),
                 output_sha256: [0; 32],
                 skipped_updates: Some(0),
                 chain_state,
@@ -85,6 +86,7 @@ impl StoredScores {
             let room = cache.reserve(held.charge()).unwrap().unwrap();
             assert_eq!(cache.install(held, room).unwrap(), Ok(false));
         }
+        cache.set_verified_deadline(std::time::Instant::now() + Duration::from_secs(60));
         let started = Started {
             cache: Arc::new(cache),
             chains: BTreeMap::from([(zid, chain)]),
@@ -112,12 +114,27 @@ impl StoredScores {
 impl Start {
     /// A start over a test's own connection.
     pub(crate) fn over(connector: Connector, env: &str, math_env: &str, log: LogSink) -> Self {
+        Self::over_with_rule(connector, env, math_env, digest(), log)
+    }
+
+    pub(crate) fn over_with_rule(
+        connector: Connector,
+        env: &str,
+        math_env: &str,
+        rule_digest: [u8; 32],
+        log: LogSink,
+    ) -> Self {
         Self {
-            scores: StoredScores::waiting(),
+            scores: Arc::new(StoredScores {
+                rule_digest,
+                started: OnceLock::new(),
+            }),
             connector,
             env: env.into(),
             math_env: math_env.into(),
             cache_bytes: 64 * 1024 * 1024,
+            max_stale: super::DEFAULT_MAX_STALE,
+            reconcile_interval: super::DEFAULT_RECONCILE_INTERVAL,
             backoff,
             log,
         }

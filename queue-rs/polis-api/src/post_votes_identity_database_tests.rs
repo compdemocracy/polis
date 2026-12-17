@@ -177,6 +177,7 @@ fn stores(c: &mut Client, zid: i32, pid: i32, uid: i32, tid: i32, choice: VoteCh
         uid,
         active: true,
         _priority_lease: None,
+        stored_plan: None,
         priorities: Arc::default(),
         follow_on: Arc::new(FollowOnLane::default()),
     };
