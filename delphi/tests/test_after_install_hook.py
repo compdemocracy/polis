@@ -361,7 +361,8 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             math_worker_wrong=None, math_worker_start_failure=False, math_worker_state=None, math_worker_lines=None,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
             jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None,
-            routing_settings_elsewhere=None, previous_env=None, writer_env=None, main_writer_env=None, nginx_env=None, **kw):
+            routing_settings_elsewhere=None, previous_env=None, writer_env=None, main_writer_env=None, nginx_env=None,
+            shadow_env=None, previous_password=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
     env.update(fakes or {})
     # The composed model both writer plans read from: routes on nginx-proxy,
@@ -378,6 +379,10 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
         "polis-api": {"environment": main_env},
         "polis-api-writers": {"environment": writers_env},
         "nginx-proxy": {"environment": proxy_env}}})
+    if shadow_env is not None:
+        model = json.loads(env["FAKE_WRITER_MODEL"])
+        model["services"]["polis-api-shadow"] = {"environment": shadow_env}
+        env["FAKE_WRITER_MODEL"] = json.dumps(model)
     final = json.loads(env["FAKE_WRITER_MODEL"])
     if "FAKE_FINAL_SWITCH" in env:
         final["services"]["polis-api-writers"]["environment"]["POLIS_API_POST_VOTES"] = env["FAKE_FINAL_SWITCH"]
@@ -450,6 +455,11 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if previous is not None:
         (root / "opt/polis").mkdir()
         (root / "opt/polis/deployed-images.txt").write_text(previous)
+    if previous_password is not None:
+        settings = root / "opt/polis/service-settings"
+        settings.mkdir(parents=True, mode=0o700)
+        for old in ("routing-password", "routing-password.new"):
+            (settings / old).write_bytes(previous_password)
     if previous_env is not None:
         checkout = root / "opt/polis/polis"
         checkout.mkdir(parents=True, exist_ok=True)
@@ -3708,3 +3718,157 @@ def test_both_writers_on_share_one_writers_service_override_block(tmp_path):
     )
     assert WRITERS_UP in _compose(log)
     assert len(_check_calls(log)) == 1
+
+
+# Pin all files produced by the hook, including the ordinary report split,
+# so these tests work in release archives without a Git history.
+def _deployment_files(role, record, writer, workers):
+    shared = ("PUBLIC_SERVICE_URL=https://example.invalid\n" + record + "\n"
+              "\nDATABASE_URL=postgres://value:value@value:value/value?sslmode=require\n")
+    if role == "delphi":
+        shared += ("\nINSTANCE_SIZE=default\nDELPHI_MAX_WORKERS=2\nDELPHI_WORKER_MEMORY=1g\n"
+                   "DELPHI_CONTAINER_MEMORY=4g\nDELPHI_CONTAINER_CPUS=1\n"
+                   "\nMATH_POLLER_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567\n"
+                   "MATH_POLLER_INSTANCE_ID=i-0123456789abcdef0\n")
+    images = "services:\n"
+    for name in ROLE_IMAGES[role]:
+        images += f"  {name}:\n    image: {IMAGES[name]}\n"
+        if name == "nginx-proxy" and writer:
+            images += "    environment:\n"
+            for suffix in ("CONVERSATIONS", "IDENTITY_NO_WRITE", "FIRST_CONTACT", "WAIT"):
+                key = f"POLIS_API_POST_VOTES_{suffix}"
+                images += f"      - {key}=${{{key}:-}}\n"
+    if writer:
+        images += (f"  polis-api-writers:\n    image: {IMAGES['polis-api']}\n    environment:\n"
+                   "      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n"
+                   "      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=67108864\n")
+    if role == "server":
+        images += f"  polis-api-shadow:\n    image: {IMAGES['polis-api']}\n"
+    for service in workers:
+        images += f"  {service}:\n    image: {IMAGES['delphi']}\n"
+    return {"polis/.env": shared.encode(), "polis/docker-compose.images.yml": images.encode(),
+            "service-settings/polis-api.env": b"", "service-settings/delphi-derived-worker.env": b"",
+            "service-settings/worker-scope": b"0", "deployed-images.txt": _manifest().encode()}
+
+
+@pytest.mark.parametrize("case", [
+    "off", "shadow", "scores", "export", "repeated", "quoted", "missing", "different",
+    "votes", "both", "get-off", "withdrawn", "clear",
+])
+def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, monkeypatch, case):
+    import yaml
+    from dotenv import dotenv_values
+    from test_compose_math_env import _environment, _math_worker_wrong, _scores_worker_wrong
+
+    # Use the existing command fakes and simulate chown. Real jq reads
+    # the resolved model, prepares the override and extracts the password.
+    marker = "fixture-only-reader"
+    if case != "missing":
+        monkeypatch.setitem(FAKES, "aws", FAKES["aws"].replace(
+            '"dbname":"d"', f'"dbname":"d","routing_weights_password":"{marker}"'))
+    monkeypatch.setitem(FAKES, "chown", RECORD)
+    monkeypatch.setitem(FAKES, "docker-compose", FAKES["docker-compose"].replace(
+        '*" -f - "*) cat >/dev/null',
+        '*" -f - up -d scores-worker "*) cat > "$HOME/scores-start.yml";; '
+        '*" -f - up -d "*" polis-api-writers") cat > "$HOME/writer-start.json";; '
+        '*" -f - "*) cat >/dev/null'))
+    vote = "POLIS_API_POST_VOTES_STORED_WEIGHTS"
+    get = "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS"
+    url = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL"
+    queue = "POLIS_MATH_QUEUE_DATABASE_URL"
+    math = "postgres://math@db.invalid/test"
+    next_url = "POLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test"
+    rule = ('{"rule":"divisive-gic/1","params":{"h":8,"a":1.0,"p":0.25,"o":0.5,"w":1.0,"m":49.0,"d":20,'
+            '"alpha":0.5,"kappa":20.0,"e":1.0,"c":3.0,"b":0.15,"l":0.6,"s":1.0,"form":"rate",'
+            '"combine":"geomean","usual_rate":"current","k":10,"source_policy":"delphi-shadow",'
+            '"model":"ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384",'
+            '"early":"spread"},"terms":[]}')
+    scores = [SCORES_WORKER_ON, "POLIS_ROUTING_QUEUE_ENV=scores", "POLIS_JOBS_ROUTING_CONVERSATIONS=1",
+              f"POLIS_JOBS_ROUTING_RULES={rule}\tbase-counts:lag-0",
+              "POLIS_JOBS_ROUTING_SHADOW_ENV=shadow-test", "POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=4096"]
+    workers = []
+    routes = ""
+    lines = [next_url, f"{queue}={math}"]
+    shadow, writer, main = {}, {}, {}
+    if case in ("scores", "export", "repeated", "quoted"):
+        workers.append("math-worker")
+        lines.extend([MATH_WORKER_ON, "POLIS_JOBS_MATH_CONVERSATIONS=1", "MATH_ENV=python",
+                      "POLIS_JOBS_CA_FILE=/etc/polis/rds-ca.pem", "POLIS_JOBS_HOST_ALLOWLIST=db.invalid"])
+        if case == "scores":
+            workers.append("scores-worker")
+            lines.extend(scores)
+        else:
+            lines.append(f"{vote}_RULE={rule}")
+            lines[1] = {"export": f"export {queue}={math}", "quoted": f'{queue}="{math}"',
+                        "repeated": f"{queue}=postgres://old@db.invalid/test\n{queue}={math}"}[case]
+    elif case == "shadow":
+        routes = "votesShadow"
+        shadow[url] = _SCORES_LOGIN
+        lines.extend([*scores, f"{url}={shadow[url]}"])
+    elif case not in ("off", "clear"):
+        routes = "postVotes,nextComment" if case in ("both", "different", "get-off") else "postVotes"
+        shadow[url] = _SCORES_LOGIN if case == "withdrawn" else "postgres://reader@db.invalid/test"
+        writer = {vote: "1", vote + "_RULE": rule, vote + "_CONVERSATIONS": "2example00"}
+        if "nextComment" in routes:
+            writer.update({get: "1", get + "_RULE": rule.replace('"h":8', '"h":9') if case == "different" else rule,
+                           get + "_CONVERSATIONS": "2example00"})
+            main["POLIS_API_NEXT_COMMENT_READS"] = "0" if case == "get-off" else "1"
+        main.update(writer)
+        lines.extend(["POLIS_API_POST_VOTES=1", "POLIS_API_POST_VOTES_CONVERSATIONS=2example00",
+                      f"{url}={shadow[url]}", *(f"{k}={v}" for k, v in main.items())])
+    if routes:
+        lines.append(f"RUST_API_ROUTES={routes}")
+    role = "delphi" if workers else "server"
+    record = "\n".join(lines)
+    root = _box_dir(tmp_path).parent
+    settings = root / "service-settings"
+    proc, log = _deploy(tmp_path, role, env_extra=record, rust_api_routes=routes,
+                        writer_env=writer, main_writer_env=main, shadow_env=shadow, fakes=_writer_on(routes),
+                        previous_password=b"previous",
+                        previous_env=(f"{vote}_RULE={rule}\n" + "\n".join(scores)).encode() if case == "clear" else None)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert marker not in proc.stdout + proc.stderr + "\n".join(log)
+    assert _SCORES_LOGIN not in proc.stdout + proc.stderr + "\n".join(log)
+    expected = _deployment_files(role, record, bool(writer), workers)
+    if writer and case != "missing":
+        expected["service-settings/routing-password"] = (marker + "\n").encode()
+        assert settings.stat().st_mode & 0o777 == 0o700
+        assert (settings / "routing-password").stat().st_mode & 0o777 == 0o400
+        assert _calls(log, "chown") == [f"65534 {settings}/routing-password.new"]
+    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == expected
+    starts = [c[c.index("up -d "):] for c in _compose(log) if "up -d " in c]
+    assert starts == (UNCHANGED[role] + ([POLIS_API_UP] if routes else []) +
+                      ([WRITERS_UP] if writer else []) + ([SHADOW_UP] if case == "shadow" else []) +
+                      [f"up -d {name} --no-build --force-recreate" for name in workers])
+
+    shared = dotenv_values(root / "polis/.env", interpolate=False)
+    if workers:
+        assert _math_worker_wrong(shared) == ""
+        for name in workers:
+            assert _environment("docker-compose.yml", name, shared)["QUEUE_DATABASE_URL"] == math
+        if case == "scores":
+            assert _scores_worker_wrong(shared) == ""
+            assert yaml.safe_load((tmp_path / "scores-start.yml").read_text()) == {"services": {
+                "scores-worker": {"environment": [
+                    "POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}",
+                    "POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}"]}}}
+    if case == "shadow":
+        assert _environment("docker-compose.yml", "polis-api-shadow", shared)[url] == _SCORES_LOGIN
+        assert not (tmp_path / "api-start.json").exists()
+    if writer:
+        override = (tmp_path / "writer-start.json").read_bytes()
+        assert override == (tmp_path / "api-start.json").read_bytes() == (tmp_path / "api-check.json").read_bytes()
+        assert marker.encode() not in override and _SCORES_LOGIN.encode() not in override
+        supplied = json.loads(override)["services"]
+        mounted = set() if case in ("missing", "withdrawn") else {"polis-api-writers"}
+        if case == "both":
+            mounted.add("polis-api")
+        assert {name for name, s in supplied.items() if "volumes" in s} == mounted
+        for name, service in supplied.items():
+            env = service["environment"]
+            assert ("POLIS_API_ROUTING_READER_WITHDRAWN" in env) == (case == "withdrawn")
+            assert (url in env) == (name in mounted)
+            if name in mounted:
+                assert service["volumes"] == [f"{settings}/routing-password:/run/secrets/routing-weights:ro"]
+                assert env[url] == f"${{{url}:-}}"
+                assert env["POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE"] == "/run/secrets/routing-weights"

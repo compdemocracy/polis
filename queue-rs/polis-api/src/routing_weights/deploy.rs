@@ -169,7 +169,13 @@ fn check(get: &impl Fn(&str) -> Option<String>, verify: impl FnOnce() -> Check<(
         return Ok(false);
     }
     if get(load::ENV_PASSWORD_FILE).is_none_or(|v| v.is_empty()) {
-        return Err("routing_reader_password_missing");
+        return Err(
+            if get("POLIS_API_ROUTING_READER_WITHDRAWN").as_deref() == Some("1") {
+                "routing_reader_withdrawn"
+            } else {
+                "routing_reader_password_missing"
+            },
+        );
     }
     connections(get, writer)?;
     if get(load::ENV_CACHE_BYTES)
@@ -382,93 +388,86 @@ mod tests {
     }
 
     #[test]
-    fn deploy_splits_one_record_before_any_service_can_inherit_private_connections() {
+    fn the_shared_splitter_receives_the_entire_record() {
         use std::process::Command;
         let hook = include_str!("../../../../scripts/after_install.sh");
-        let split = hook
-            .split_once("PAIRED=0")
+        let feed = hook
+            .split_once("REPORT_SETTINGS=/opt/polis/service-settings\n")
             .unwrap()
             .1
             .split_once(" | sudo python3 scripts/topic-report-environment.py split")
             .unwrap()
             .0;
-        // End at the printf feeding the existing shared settings splitter.
-        let run = |record: &str| {
-            Command::new("bash")
-                .args(["-ec", &format!("set -o pipefail\nPAIRED=0{split}")])
-                .env("PRE_CONFIGURED_ENV", record.trim_end_matches('\n'))
-                .output()
-                .unwrap()
-        };
-        let ordinary = "MATH_ENV=test\n";
-        assert_eq!(run(ordinary).stdout, ordinary.as_bytes());
         let rule = DivisiveGicParams::default().to_plain();
-        let public = format!(
-            "{ordinary}{POST}_RULE={rule}\n{GET}_RULE={rule}\n{RULES}={rule}\tbase-counts:lag-0\n"
-        );
-        let private = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=postgres://reader@db.invalid/test\nPOLIS_MATH_QUEUE_DATABASE_URL=postgres://worker@db.invalid/test\nPOLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test";
-        let result = run(&format!("{public}{private}"));
-        assert!(result.status.success());
-        assert_eq!(result.stdout, public.as_bytes());
-        for wrong in [
-            format!("{private}\n{private}"),
-            format!("SERVER_ENV_FILE=other\n{private}"),
+        let paired =
+            format!("{POST}_RULE={rule}\n{GET}_RULE={rule}\n{RULES}={rule}\tbase-counts:lag-0\n");
+        let urls = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=postgres://reader@db.invalid/test\nPOLIS_MATH_QUEUE_DATABASE_URL=postgres://worker@db.invalid/test\nPOLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test";
+        for record in [
+            "MATH_ENV=test".to_owned(),
+            format!("{paired}{urls}"),
+            format!("{paired}{urls}\n{urls}"),
+            format!("{paired}SERVER_ENV_FILE=other\n{urls}"),
         ] {
-            let refused = run(&format!("{public}{wrong}"));
-            assert!(!refused.status.success());
-            assert!(refused.stdout.is_empty());
-            assert!(!String::from_utf8_lossy(&refused.stderr).contains("db.invalid"));
+            let output = Command::new("bash")
+                .args(["-ec", feed])
+                .env("PRE_CONFIGURED_ENV", &record)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, format!("{record}\n").as_bytes());
+            assert!(output.stderr.is_empty());
         }
-        assert_eq!(run(ordinary).stdout, ordinary.as_bytes());
     }
+
     #[test]
-    fn composed_reader_is_private_to_the_two_live_services() {
+    fn composed_reader_is_private_to_the_selected_live_services() {
         use serde_json::json;
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let hook = include_str!("../../../../scripts/after_install.sh");
-        let jq_filter = hook
-            .split_once("if ! printf '%s' \"$FINAL_WEB_MODEL\" | jq -e '\n")
-            .unwrap()
-            .1
-            .split_once("' >/dev/null 2>&1; then")
-            .unwrap()
-            .0;
-        let accepts = |model: &serde_json::Value| {
-            let mut jq = Command::new("jq")
-                .args(["-e", jq_filter])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            jq.stdin
-                .take()
+        let rule = DivisiveGicParams::default().to_plain();
+        let mut model = json!({"services":{
+            "polis-api-writers":{"environment":{format!("{POST}_RULE"):&rule,format!("{GET}_RULE"):&rule}},
+            "polis-api":{"environment":{format!("{GET}_RULE"):&rule, GET:"1", "POLIS_API_NEXT_COMMENT_READS":"1"}},
+            "polis-api-shadow":{"environment":{(load::ENV_DATABASE_URL):"postgres://reader@db.invalid/test"}}
+        }});
+        let selected = |model: &serde_json::Value, next: &str| {
+            let hook = include_str!("../../../../scripts/after_install.sh");
+            let reader = hook
+                .split_once("routing_reader() {")
                 .unwrap()
-                .write_all(model.to_string().as_bytes())
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            let output = std::process::Command::new("bash")
+                .args(["-c", reader])
+                .env("WEB_MODEL", model.to_string())
+                .env("NEXT_COMMENT_SELECTED", next)
+                .output()
                 .unwrap();
-            jq.wait().unwrap().success()
+            assert!(output.stderr.is_empty());
+            String::from_utf8(output.stdout).unwrap()
         };
-        let url = "postgres://reader@db.invalid/test";
-        let live = json!({"environment":{"POLIS_API_ROUTING_WEIGHTS_DATABASE_URL":url,"MATH_ENV":"test"},
-            "volumes":[{"target":"/run/secrets/routing-weights","read_only":true}]});
-        let model = json!({"services":{"polis-api":live,"polis-api-writers":live,"server":{},"polis-api-shadow":{}}});
-        assert!(accepts(&model));
-        for service in [
-            "server",
-            "polis-api-shadow",
-            "polis-api-shadow-reads",
-            "other",
+        assert_eq!(selected(&model, "1"), "both\n");
+        assert_eq!(selected(&model, "0"), "writer\n");
+        model["services"]["polis-api"]["environment"]["POLIS_API_NEXT_COMMENT_READS"] = "0".into();
+        assert_eq!(selected(&model, "1"), "writer\n");
+        for url in [
+            "postgres://reader:example@db.invalid/test",
+            "postgres://reader@db.invalid/test?password=example",
+            "postgres://reader@db.invalid/test?%70assword=example",
+            "",
         ] {
-            let mut wrong = model.clone();
-            wrong["services"][service] = json!({"environment":{"DATABASE_URL":url}});
-            assert!(!accepts(&wrong));
-            wrong["services"][service] = json!({"volumes":live["volumes"]});
-            assert!(!accepts(&wrong));
+            model["services"]["polis-api-shadow"]["environment"][load::ENV_DATABASE_URL] =
+                url.into();
+            assert_eq!(selected(&model, "1"), "withdrawn\n");
         }
-        for service in ["polis-api", "polis-api-writers"] {
-            let mut wrong = model.clone();
-            wrong["services"][service]["volumes"][0]["read_only"] = json!(false);
-            assert!(!accepts(&wrong));
+        for rule in [
+            "",
+            "divisive-gic/unknown",
+            r#"{"rule":"stored-weights/1","other":"divisive-gic/1"}"#,
+        ] {
+            model["services"]["polis-api-writers"]["environment"][format!("{POST}_RULE")] =
+                rule.into();
+            assert_eq!(selected(&model, "1"), "");
         }
     }
 }

@@ -3,19 +3,17 @@ set -euo pipefail
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd /opt/polis/polis
 role=$(cat /etc/app-info/service_type.txt)
-ROUTING_ENV=()
-if [[ "$role" = server || "$role" = delphi ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' .env 2>/dev/null; then
-  ROUTING_ENV=(--env-file .env --env-file /opt/polis/service-settings/routing.env)
-fi
-compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml ${ROUTING_ENV[@]+"${ROUTING_ENV[@]}"} "$@"; }
+compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "$@"; }
 # Report each live service once, independently of deployment readiness.
 routing_report() {
   local service=$1 answer
+  local -a args=(-e POLIS_API_ROLE=check-routing "$service" /usr/local/bin/polis-api --check-routing-settings)
   if [ "$service" = scores-worker ]; then
-    answer=$(compose exec -T "$service" polis-routing-jobs --check-routing-settings </dev/null 2>/dev/null) || answer=""
-  else
-    answer=$(compose exec -T -e POLIS_API_ROLE=check-routing "$service" /usr/local/bin/polis-api --check-routing-settings </dev/null 2>/dev/null) || answer=""
+    # Old binaries ignore the check argument. Never start a second worker.
+    args=(-e POLIS_JOBS_ROUTING_WORKER=0 "$service" polis-routing-jobs --check-routing-settings 1)
   fi
+  answer=$(timeout 10 sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml \
+    exec -T "${args[@]}" </dev/null 2>/dev/null) || answer=""
   if [[ "$answer" = "routing settings ok" || "$answer" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then
     echo "$service: $answer"
   else
@@ -23,6 +21,7 @@ routing_report() {
   fi
 }
 routing_validation() {
+  grep -Eq '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' .env 2>/dev/null || return 0
   if [ "$role" = delphi ]; then
     if grep -qx 'POLIS_JOBS_ROUTING_WORKER=1' .env && grep -Eq '^POLIS_JOBS_ROUTING_RULES=.*divisive-gic' .env; then
       routing_report scores-worker
@@ -30,9 +29,6 @@ routing_validation() {
   elif [ "$role" = server ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]' .env; then
     if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
     if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then routing_report polis-api; fi
-    if [ "$POST_VOTES_SELECTED" != 1 ] && [ "$NEXT_COMMENT_SELECTED" != 1 ]; then
-      echo "routing settings refused post_votes_route_required"
-    fi
   fi
 }
 # The Delphi box must run exactly the services that the deploy hook beside this
@@ -649,7 +645,7 @@ for attempt in $(seq 1 "$attempts"); do
   if ready; then
     successes=$((successes + 1))
     if [ "$successes" -ge 3 ]; then
-      if [ "${#ROUTING_ENV[@]}" -gt 0 ]; then routing_validation; fi
+      routing_validation || :
       derived_worker_report
       echo "ValidateService passed for $role"
       exit 0

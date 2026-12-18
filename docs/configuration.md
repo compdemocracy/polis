@@ -743,7 +743,7 @@ The label it follows is the one `math-python` writes (`MATH_PYTHON_ENV`, default
 
 **The queue worker boxes** (see Large Memory Class) start `polis-jobs` with the whole env document. That daemon reads none of the settings named for this worker, so they can be on together; only the math worker's two cannot (see "Not together with the queue worker boxes" above).
 
-**The deploy without a paired rule** is the math worker's. The hook reads the composed settings back before it starts the worker. It does not start it, names the settings that are wrong (never a value) and goes on with the deploy when the command or the switch is not this worker's; the conversation list is empty or is not numeric ids; a rule is missing or is not a JSON object that names its rule; the count of updates is not a whole number of at least 1; or the label, the queue env, the database URL, the transport, `DATABASE_URL` or a volume is what the math worker is refused for, except that the math worker may share the login and queue envs must be distinct. The names are the container's: `scores-worker.QUEUE_DATABASE_URL` is `POLIS_MATH_QUEUE_DATABASE_URL` in the env document, `scores-worker.QUEUE_ENV` is `POLIS_ROUTING_QUEUE_ENV`, and `scores-worker.POLIS_JOBS_ROUTING_MATH_ENV` is `MATH_PYTHON_ENV`. Ten seconds after the start the deploy log says whether the worker is up and logged in to its database, as for the math worker. Refusing one of the two leaves the other as it is, and neither ever fails a deploy; a value Compose cannot read does (see `POLIS_JOBS_ROUTING_RULES` above).
+**The deploy** follows the same steps as for the math worker. The hook reads the composed settings back before it starts the worker. It does not start it, names the settings that are wrong (never a value) and goes on with the deploy when the command or the switch is not this worker's; the conversation list is empty or is not numeric ids; a rule is missing or is not a JSON object that names its rule; the count of updates is not a whole number of at least 1; or the label, the queue env, the database URL, the transport, `DATABASE_URL` or a volume is what the math worker is refused for, except that the math worker may share the login and queue envs must be distinct. The names are the container's: `scores-worker.QUEUE_DATABASE_URL` is `POLIS_MATH_QUEUE_DATABASE_URL` in the env document, `scores-worker.QUEUE_ENV` is `POLIS_ROUTING_QUEUE_ENV`, and `scores-worker.POLIS_JOBS_ROUTING_MATH_ENV` is `MATH_PYTHON_ENV`. Ten seconds after the start the deploy log says whether the worker is up and logged in to its database, as for the math worker. Refusing one of the two leaves the other as it is, and neither ever fails a deploy; a value Compose cannot read does (see `POLIS_JOBS_ROUTING_RULES` above).
 
 **Compatible builds share one queue env.** Any compatible claimant of the routing queue environment may finish a job; the common finish transaction rechecks that the chain is still active and advances `public.math_routing_latest` only on strictly greater order. Stop the old scores worker before starting a build that writes a new format.
 
@@ -769,14 +769,20 @@ This example comes from the library. It illustrates the format and selects no de
 | `POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE` | empty | Use the same rule text for each enabled reply. |
 | `POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS` | empty | Use the same comma-separated codes in the same order, all within the current `POLIS_API_POST_VOTES_CONVERSATIONS`. Match them to the worker's numeric ids before deployment. |
 | `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` | empty | Passwordless primary URL for a dedicated member of `polis_routing_latest_reader`. The loader has its own connection in each web process. |
-| `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` | empty | The deploy supplies a read-only file to those two services from the separate reader password field `routing_weights_password` in the database secret. Keep the password out of the settings record. |
+| `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` | empty | The deploy mounts a read-only file on the vote writer and, for a matching live GET, on the read service. Keep `routing_weights_password` in the database secret, outside the settings record. |
 | `POLIS_API_ROUTING_WEIGHTS_ENV` | empty | The deploy sets this and the worker's `QUEUE_ENV` from `POLIS_ROUTING_QUEUE_ENV`. Keep it distinct from `POLIS_MATH_QUEUE_ENV`. |
 | `POLIS_API_ROUTING_PLAN_CACHE_BYTES` | empty | Set a positive byte limit for each live loader. The paired deploy requires an explicit limit. |
 | `POLIS_API_ROUTING_MAX_STALE_SECS` | empty, 60 seconds | Stop using the cache after this long without verification. Accepts 1 through 3600. |
 | `POLIS_JOBS_ROUTING_SHADOW_ENV` | empty | Authorize the worker to read vectors from this source for the listed conversations. Empty gives no source. |
 | `POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES` | unset, 4 MiB | Bound the worker's capture in bytes. Paired captures also have a fixed 4 MiB ceiling. |
 
-Use the scores worker settings above with `POLIS_JOBS_ROUTING_WORKER=1` and `POLIS_JOBS_ROUTING_EVERY_UPDATES=1`. Web `MATH_ENV` must match `MATH_PYTHON_ENV` (default `python`, passed to the worker as `POLIS_JOBS_ROUTING_MATH_ENV`). Write each of `POLIS_MATH_QUEUE_DATABASE_URL`, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` and `POLIS_API_NEXT_COMMENT_DATABASE_URL` as a single plain URL assignment when needed. When either fleet uses the paired rule, the hook removes these lines from the shared environment and rebuilds the private inputs for each fleet on every deploy.
+Use the scores worker settings above with `POLIS_JOBS_ROUTING_WORKER=1` and `POLIS_JOBS_ROUTING_EVERY_UPDATES=1`. Web `MATH_ENV` must match `MATH_PYTHON_ENV` (default `python`, passed to the worker as `POLIS_JOBS_ROUTING_MATH_ENV`).
+
+The three connection lines stay in the shared settings file. Both workers use `POLIS_MATH_QUEUE_DATABASE_URL`. The read service gets `POLIS_API_NEXT_COMMENT_DATABASE_URL` through its usual environment file.
+
+**Which login to use.** With the web readers off, including when only the scores worker is on, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` can name the vote shadow's comparison login, a member of `polis_routing_reader` with its password in the URL. Before enabling paired vote replies, replace that value with the passwordless primary URL for the dedicated `polis_routing_latest_reader` login. The shadow still receives the configured URL. It never gets the paired reader's password file.
+
+On each web deploy with the paired vote rule selected, the hook writes a fresh password file in a directory accessible only to root on the host. Only the API user can read the mounted file in the container. Clearing the rule or removing the password field removes the file on the next deploy.
 
 **The loader's login.** An administrator creates the login once and grants it membership only in the existing reader role. Substitute the login name, connection limit and password.
 
@@ -795,17 +801,19 @@ For paired draws on GET too, select `nextComment`, set `POLIS_API_NEXT_COMMENT_R
 | --- | --- | --- |
 | Neither fleet configured | Off | Both use the ordinary weighted draw. |
 | Scores only, including after clearing the web settings | Publishes scores | Both use the ordinary weighted draw. |
-| Web only | Off | Each enabled loader can use a matching publication that still exists. Without one the reply uses the ordinary weighted draw. |
+| Web only | Off | Each enabled loader can keep serving the last matching publication indefinitely while it can verify it. Without a verified publication, the reply uses the ordinary weighted draw. |
 | Matching settings, vote reply only | Publishes scores | The vote reply can use the pair. GET keeps its previous behavior. |
 | Matching settings, both replies enabled | Publishes scores | Both can use the pair once each loader has verified it. |
 | Worker and web rule text, math labels or list sizes differ | Follows its own settings | The web services use the ordinary weighted draw. |
 | Partial web settings, different reply rules or lists, or missing `routing_weights_password` | Follows its own settings | The affected services use the ordinary weighted draw. |
 
-A paired settings error leaves the deploy running. Each affected web service logs `routing_weights_not_started` once at startup. Look for the same reason in deploy validation and under `postVotesStoredWeights.reason` or `nextCommentStoredWeights.reason` in `/health`. The existing checks on routes, writer switches and separation of comparison credentials still apply.
+After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. The result never changes deployment success. A missing password field gives `routing_reader_password_missing`. If the field is present but the hook withholds the reader, for example because the URL includes a password, the reason is `routing_reader_withdrawn`.
+
+Each affected web service logs `routing_weights_not_started` once at startup. Look for the same reason in deploy validation and under `postVotesStoredWeights.reason` or `nextCommentStoredWeights.reason` in `/health`. The existing checks on routes, writer switches and separation of comparison credentials still apply.
 
 Until the loader verifies a matching pair, the reply uses the ordinary weighted draw. In each loader's health section, `paired` counts completed paired draws. `no_pair` includes conversations the worker does not list. The deploy can compare list sizes only, so check the mapping of codes to numeric ids separately. `different_rule_or_label_reads` counts reads that find another publication for the same conversation in the same queue when the requested one is absent. `diagnostic_failures` counts failed checks for those other publications.
 
-**Rollback.** Clear the web switches, lists and rule text, remove the private reader settings and restore the previous routes and connections in the settings record. At the next deploy the web services resume their previous behavior. The worker may keep publishing. Clear its settings too to stop it at the next deploy. Restore the previous record before deploying an older hook that cannot separate the private URLs.
+**Rollback.** Clear the web switches, lists, rule text and reader settings, restore the previous routes and connections, and deploy the web services. Clear the scores worker at the same time or later. Stopping the worker alone leaves the last publication available. `POLIS_API_ROUTING_MAX_STALE_SECS` limits time since verification and places no limit on publication age. Restore the previous settings record before deploying an older hook.
 
 ### Large Memory Class
 

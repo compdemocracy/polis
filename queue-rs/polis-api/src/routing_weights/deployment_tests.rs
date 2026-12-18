@@ -99,7 +99,7 @@ fn the_job_and_each_web_reply_can_be_staged_and_cleared_independently() {
         }
         let script = format!(
             r#"set -euo pipefail
-compose() {{
+timeout() {{
   case "$*" in
     *scores-worker*) echo "routing settings ok" ;;
     *polis-api-writers*) echo "$VOTE" ;;
@@ -197,70 +197,81 @@ routing_validation"#
         bad.insert(key, value);
         run(&bad, [false, false], Some(reason));
     }
+    let mut withdrawn = both.clone();
+    withdrawn.remove(load::ENV_PASSWORD_FILE);
+    withdrawn.insert("POLIS_API_ROUTING_READER_WITHDRAWN".into(), "1".into());
+    run(&withdrawn, [false, false], Some("routing_reader_withdrawn"));
     run(&job, [false, false], None);
     run(&Settings::new(), [false, false], None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn private_inputs_follow_each_fleet_and_password_cleanup_includes_the_off_path() {
+fn password_cleanup_includes_the_off_path_and_failed_writes() {
     use std::fs;
     let hook = include_str!("../../../../scripts/after_install.sh");
     let split = hook
-        .split_once("split_routing_connections() {")
+        .split_once("REPORT_SETTINGS=/opt/polis/service-settings\n")
         .unwrap()
         .1
-        .split_once("unset PRE_CONFIGURED_ENV")
+        .split_once("# --- Database Configuration")
         .unwrap()
         .0;
-    let wiring = hook
-        .split_once("WEB_PAIRED=0")
+    let password = hook
+        .split_once("routing_password() {")
         .unwrap()
         .1
-        .split_once("unset PRIVATE_CONNECTIONS")
+        .split_once("\n}")
         .unwrap()
         .0;
     let root = std::env::temp_dir().join(format!("routing-inputs-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let run = |role: &str, record: &str, expected: &str, private: &str| {
+    let run = |record: &str, selected: bool, secret: &str, fail: bool, expected: &str| {
         for file in ["routing-password", "routing-password.new"] {
-            fs::write(root.join(file), "").unwrap();
+            fs::write(root.join(file), "previous").unwrap();
         }
         let script = format!(
             r#"set -eo pipefail
 REPORT_SETTINGS=.
-SECRET_JSON='{{}}'
 sudo() {{
-  if [ "$1" = python3 ]; then cat > .env; else "$@"; fi
+  case "$1" in
+    python3) cat > .env ;;
+    chown) test "$FAIL" = false ;;
+    *) "$@" ;;
+  esac
 }}
-split_routing_connections() {{{split}
-WEB_PAIRED=0{wiring}
-echo "$WEB_PAIRED $SCORES_PAIRED $READER_MOUNT"
+{split}
+routing_password() {{{password}
+}}
+if [ -n "$READER" ]; then routing_password; fi
+printf '%s' "$READER"
 "#
         );
         let output = Command::new("bash")
             .args(["-c", &script])
             .current_dir(&root)
-            .env("SERVICE_FROM_FILE", role)
             .env("PRE_CONFIGURED_ENV", record)
+            .env("READER", if selected { "writer" } else { "" })
+            .env("SECRET_JSON", secret)
+            .env("FAIL", fail.to_string())
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
         assert!(!root.join("routing-password.new").exists());
-        assert!(!root.join("routing-password").exists());
-        assert!(
-            !fs::read_to_string(root.join(".env"))
-                .unwrap()
-                .contains("db.invalid")
+        assert_eq!(
+            fs::read(root.join(".env")).unwrap(),
+            format!("{record}\n").as_bytes()
         );
-        let connections = fs::read_to_string(root.join("routing.env")).unwrap_or_default();
-        assert_eq!(connections.trim(), private);
+        let path = root.join("routing-password");
+        if expected == "writer" {
+            assert_eq!(fs::read(&path).unwrap(), b"fixture-only\n");
+            fs::remove_file(path).unwrap();
+        } else {
+            assert!(!path.exists());
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     };
     let rule = DivisiveGicParams::default().to_plain();
     let scores = format!("{RULES}={rule}\tbase-counts:lag-0");
@@ -268,84 +279,73 @@ echo "$WEB_PAIRED $SCORES_PAIRED $READER_MOUNT"
     let job = "POLIS_MATH_QUEUE_DATABASE_URL=postgres://job@db.invalid/test";
     let next = "POLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test";
     let reader = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=postgres://reader@db.invalid/test";
-    for (rules, server, delphi) in [
-        (scores.clone(), "0 0 0", "0 1 0"),
-        (web.clone(), "1 0 0", "0 0 0"),
-        (format!("{scores}\n{web}"), "1 0 0", "0 1 0"),
-    ] {
+    let field = r#"{"routing_weights_password":"fixture-only"}"#;
+    for rules in [scores.clone(), web.clone(), format!("{scores}\n{web}")] {
         let record = format!("{rules}\n{job}\n{next}\n{reader}");
-        run("server", &record, server, next);
-        run("delphi", &record, delphi, job);
-        run("server", &format!("{record}\n{reader}"), server, next);
+        run(&record, false, field, false, "");
+        if rules.contains(POST) {
+            run(&record, true, field, false, "writer");
+            run(&record, true, field, true, "withdrawn");
+            run(&record, true, "{}", false, "missing");
+        }
+        run(&format!("{record}\n{reader}"), false, field, false, "");
     }
-    run("server", "MATH_ENV=test", "0 0 0", "");
+    run("MATH_ENV=test", false, field, false, "");
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn the_api_check_uses_a_role_that_cannot_serve_on_older_images() {
-    let hook = include_str!("../../../../scripts/after_install.sh");
-    let check = hook
-        .split_once("check_routing() {")
+    let check = include_str!("../../../../scripts/validate_service.sh")
+        .split_once("routing_report() {")
         .unwrap()
         .1
-        .split_once("if [ \"$SCORES_PAIRED\"")
+        .split_once("routing_validation()")
         .unwrap()
         .0;
     let script = format!(
-        r#"set -eo pipefail
-COMPOSE=(compose)
+        r#"set -euo pipefail
 timeout() {{
   case "$*" in
-    *"-e POLIS_API_ROLE=check-routing polis-api --check-routing-settings") echo "routing settings ok" ;;
-    *) return 1 ;;
+    *"exec -T -e POLIS_API_ROLE=check-routing polis-api /usr/local/bin/polis-api --check-routing-settings") echo "routing settings ok" ;;
+    *polis-api-writers*) echo "unexpected output"; return 1 ;;
+    *) echo "unexpected output" ;;
   esac
 }}
-check_routing() {{{check}
-check_routing polis-api"#
+routing_report() {{{check}
+routing_report polis-api
+routing_report polis-api-writers
+routing_report scores-worker"#
     );
-    assert!(
-        Command::new("bash")
-            .args(["-c", &script])
-            .status()
-            .unwrap()
-            .success()
-    );
+    let output = Command::new("bash").args(["-c", &script]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout,b"polis-api: routing settings ok\npolis-api-writers: routing settings refused check_unavailable\nscores-worker: routing settings refused check_unavailable\n");
 }
 
 #[test]
 fn an_unset_get_rule_and_an_empty_get_rule_both_allow_the_vote_reply() {
-    let filter = include_str!("../../../../scripts/after_install.sh")
-        .split_once("if ! printf '%s' \"$FINAL_WEB_MODEL\" | jq -e '\n")
+    let hook = include_str!("../../../../scripts/after_install.sh");
+    let reader = hook
+        .split_once("routing_reader() {")
         .unwrap()
         .1
-        .split_once("' >/dev/null 2>&1; then")
+        .split_once("\n}")
         .unwrap()
         .0;
-    let mut live = serde_json::json!({
-        "environment": {
-            "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL":"postgres://reader@db.invalid/test",
-            "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE":DivisiveGicParams::default().to_plain()
-        },
-        "volumes":[{"target":"/run/secrets/routing-weights","read_only":true}]
-    });
-    let read = live.clone();
+    let mut model = serde_json::json!({"services": {
+        "polis-api-writers":{"environment":{format!("{POST}_RULE"):DivisiveGicParams::default().to_plain()}},
+        "polis-api":{"environment":{"POLIS_API_NEXT_COMMENT_READS":"1"}},
+        "polis-api-shadow":{"environment":{(load::ENV_DATABASE_URL):"postgres://reader@db.invalid/test"}}
+    }});
     for key in ["RULE", "CONVERSATIONS"] {
-        live["environment"][format!("{GET}_{key}")] = "".into();
+        model["services"]["polis-api-writers"]["environment"][format!("{GET}_{key}")] = "".into();
     }
-    let model = serde_json::json!({"services":{"polis-api":read,"polis-api-writers":live}});
-    assert!(
-        Command::new("jq")
-            .args([
-                "-ne",
-                "--argjson",
-                "model",
-                &model.to_string(),
-                &format!("$model | ({filter})")
-            ])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let answer = Command::new("bash")
+        .args(["-ec", reader])
+        .env("NEXT_COMMENT_SELECTED", "1")
+        .env("WEB_MODEL", model.to_string())
+        .output()
+        .unwrap();
+    assert!(answer.status.success());
+    assert_eq!(answer.stdout, b"writer\n");
 }

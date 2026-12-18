@@ -62,50 +62,10 @@ echo "Retrieved pre-configured .env from SSM Parameter"
 # The fetched document is the record. Split it before the first Compose
 # render or migration so the shared env file never contains report credentials.
 REPORT_SETTINGS=/opt/polis/service-settings
-# Private inputs stay separate even with only one fleet configured.
-split_routing_connections() {
-  # This directory is private to root. Remove even an interrupted write.
-  sudo rm -f "$REPORT_SETTINGS/routing-password.new" || return 1
-  PAIRED=0
-  ROUTING_ENV=()
-  if printf '%s\n' "$PRE_CONFIGURED_ENV" | grep -E '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' >/dev/null; then
-    PAIRED=1
-    private_names='POLIS_API_ROUTING_WEIGHTS_DATABASE_URL|POLIS_API_NEXT_COMMENT_DATABASE_URL|POLIS_MATH_QUEUE_DATABASE_URL'
-    # Refuse alternate web files and nonstandard or duplicate private lines.
-    if ! printf '%s\n' "$PRE_CONFIGURED_ENV" | awk -v names="$private_names" '
-      /^#/ {next}
-      /SERVER_ENV_FILE/ && $0 != "SERVER_ENV_FILE=.env" && $0 != "SERVER_ENV_FILE=" {exit 1}
-      $0 ~ names {
-        if ($0 !~ ("^(" names ")=postgres(ql)?://[^[:space:]]+$")) exit 1
-        split($0, fields, "=")
-        if (++seen[fields[1]] > 1) exit 1
-      }'; then
-      return 2
-    fi
-    PRIVATE_CONNECTIONS=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -En "/^($private_names)=/p") || return 1
-    PRE_CONFIGURED_ENV=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -E "/^($private_names)=/d") || return 1
-  fi
-  printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS" || return 1
-}
-split_routing_connections || {
-  rc=$?
-  # Never pass malformed private lines to the shared file. Preserve the
-  # independent worker and GET connections when unambiguous.
-  if [ "$rc" != 2 ]; then exit "$rc"; fi
-  echo "routing settings refused invalid_private_connections" >&2
-  PRIVATE_CONNECTIONS=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | awk -v names="$private_names" '
-    $0 ~ ("^(" names ")=postgres(ql)?://[^[:space:]]+$") {
-      split($0, fields, "=")
-      if (fields[1] != "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL") {
-        count[fields[1]]++
-        value[fields[1]]=$0
-      }
-    }
-    END {for (name in value) if (count[name] == 1) print value[name]}')
-  printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -E "/($private_names)/d" |
-    sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
-}
+printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
 unset PRE_CONFIGURED_ENV
+# A previous container keeps its mounted inode. Never reuse it on a new deploy.
+sudo rm -f "$REPORT_SETTINGS/routing-password"{,.new}
 
 # --- Database Configuration and Environment Variables from Secrets Manager ---
 # Original logic and commands preserved
@@ -154,68 +114,6 @@ case "$SERVICE_FROM_FILE" in
   server|delphi|math|delphi-large|delphi-worker) ;;
   *) echo "Error: Unknown service type: [$SERVICE_FROM_FILE]"; exit 1 ;;
 esac
-
-# The two fleets opt in separately. Never reuse a previous password.
-WEB_PAIRED=0
-SCORES_PAIRED=0
-READER_MOUNT=0
-if [ "$PAIRED" = 1 ] && [[ "$SERVICE_FROM_FILE" = server || "$SERVICE_FROM_FILE" = delphi ]]; then
-  ROUTING_ENV=(--env-file .env --env-file "$REPORT_SETTINGS/routing.env")
-  if [ "$SERVICE_FROM_FILE" = server ]; then
-    private_pattern='^POLIS_API_NEXT_COMMENT_DATABASE_URL='
-    if grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]' .env; then
-      WEB_PAIRED=1
-      # Rename a fresh inode so the running service keeps its old mount.
-      trap 'sudo rm -f "$REPORT_SETTINGS/routing-password.new"' EXIT
-      if printf '%s' "$SECRET_JSON" | jq -er '.routing_weights_password | select(type=="string" and length>0)' |
-          sudo tee "$REPORT_SETTINGS/routing-password.new" >/dev/null &&
-          sudo chmod 0400 "$REPORT_SETTINGS/routing-password.new" &&
-          sudo chown 65534 "$REPORT_SETTINGS/routing-password.new" &&
-          sudo mv -f "$REPORT_SETTINGS/routing-password.new" "$REPORT_SETTINGS/routing-password"; then
-        READER_MOUNT=1
-        private_pattern='^POLIS_API_(ROUTING_WEIGHTS|NEXT_COMMENT)_DATABASE_URL='
-      else
-        sudo rm -f "$REPORT_SETTINGS/routing-password.new"
-      fi
-      trap - EXIT
-    fi
-  else
-    private_pattern='^POLIS_MATH_QUEUE_DATABASE_URL='
-    if grep -Eq '^POLIS_JOBS_ROUTING_RULES=.*divisive-gic' .env; then SCORES_PAIRED=1; fi
-  fi
-  printf '%s\n' "$PRIVATE_CONNECTIONS" | sed -En "/$private_pattern/p" |
-    sudo tee "$REPORT_SETTINGS/routing.env" >/dev/null
-  sudo chmod 0600 "$REPORT_SETTINGS/routing.env"
-else
-  sudo rm -f "$REPORT_SETTINGS/routing.env"
-fi
-if [ "$READER_MOUNT" = 0 ]; then
-  sudo rm -f "$REPORT_SETTINGS/routing-password"
-fi
-unset PRIVATE_CONNECTIONS
-
-# Check the final Compose model before the web services are replaced.
-routing_reader_is_private() {
-  if ! printf '%s' "$FINAL_WEB_MODEL" | jq -e '
-    .services as $s | $s["polis-api"].environment as $read |
-    ($read.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
-    ($url != "") and all($s | to_entries[];
-      .value.environment as $env |
-      [.value.volumes[]? | select(.target == "/run/secrets/routing-weights")] as $mount |
-      if .key == "polis-api" or .key == "polis-api-writers" then
-        ($mount | length) == 1 and $mount[0].read_only == true and
-        $env.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL == $url and
-        $env.MATH_ENV == $read.MATH_ENV and
-        all(["POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE","POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE",
-             "POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS","POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS"][];
-            ($env[.] // "") == ($read[.] // ""))
-      else
-        ($mount | length) == 0 and (($env // {}) | all(.[]; . != $url)) and
-        ($env.POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE // "") == ""
-      end)' >/dev/null 2>&1; then
-    return 1
-  fi
-}
 
 POLIS_API_IMAGE_AVAILABLE=1
 JWKS_SWITCHES_ON=""
@@ -332,6 +230,42 @@ comment_writer_refused() {
   return 0
 }
 
+# Compose has resolved quoting and repeated assignments. Only the vote rule
+# selects the reader. Never forward a password-bearing comparison URL.
+routing_reader() {
+  printf '%s' "$WEB_MODEL" | jq -er --arg next "$NEXT_COMMENT_SELECTED" '
+    .services as $s | $s["polis-api-writers"].environment as $w |
+    $s["polis-api"].environment as $r |
+    $w.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE as $rule |
+    select(($rule | fromjson? | .rule) == "divisive-gic/1") |
+    ($s["polis-api-shadow"].environment.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
+    # A login without a colon. Reject password options and encoded option names.
+    if ($url | test("\\Apostgres(ql)?://[^:/@?#[:space:]]+@[^@?#[:space:]]+([?][^#[:space:]]*)?\\z") and
+        (test("[?&](password=|[^=&]*%)"; "i") | not) | not)
+    then "withdrawn"
+    elif $next == "1" and $r.POLIS_API_NEXT_COMMENT_READS == "1" and
+         $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS == "1" and
+         $w.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule and
+         $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule
+    then "both" else "writer" end' 2>/dev/null
+}
+
+# Only root can traverse service-settings. Inside the container only the
+# API user (65534) can read the single file mounted from it.
+routing_password() {
+  local file="$REPORT_SETTINGS/routing-password"
+  trap 'sudo rm -f "$REPORT_SETTINGS/routing-password.new"' EXIT
+  if ! printf '%s' "$SECRET_JSON" | jq -er '.routing_weights_password | select(type=="string" and length>0)' |
+      sudo tee "$file.new" >/dev/null; then
+    if [ "${PIPESTATUS[2]}" = 0 ]; then READER=missing; else READER=withdrawn; fi
+  elif ! (sudo chmod 0400 "$file.new" && sudo chown 65534 "$file.new" && sudo mv -f "$file.new" "$file"); then
+    READER=withdrawn
+  fi
+  sudo rm -f "$file.new"
+  trap - EXIT
+}
+
+READER=""
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # Resolve the new revision's environment before pulling images. The previous
   # image override is not needed here. Never print config: it contains credentials.
@@ -416,6 +350,9 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   WRITERS_SELECTED=0
   if [ "$POST_VOTES_SELECTED" = 1 ] || [ "$POST_COMMENTS_SELECTED" = 1 ]; then
     WRITERS_SELECTED=1
+  fi
+  if [ "$POST_VOTES_SELECTED" = 1 ] && READER=$(routing_reader); then
+    routing_password
   fi
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
@@ -682,40 +619,9 @@ VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_UR
 # shellcheck disable=SC2016
 COMMENT_WRITER_ENVIRONMENT='      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n'
 
-# These lines are part of the same image override as the writer. The
-# password is a private read-only mount, never a Compose value.
-routing_environment() {
-  # Compare the job's public settings in both processes. Never its login.
-  cat <<'SETTINGS'
-      - POLIS_JOBS_ROUTING_WORKER=${POLIS_JOBS_ROUTING_WORKER:-}
-      - POLIS_JOBS_ROUTING_RULES=${POLIS_JOBS_ROUTING_RULES:-}
-      - POLIS_JOBS_ROUTING_CONVERSATIONS=${POLIS_JOBS_ROUTING_CONVERSATIONS:-}
-      - POLIS_JOBS_ROUTING_EVERY_UPDATES=${POLIS_JOBS_ROUTING_EVERY_UPDATES:-}
-      - POLIS_ROUTING_QUEUE_ENV=${POLIS_ROUTING_QUEUE_ENV:-}
-      - POLIS_MATH_QUEUE_ENV=${POLIS_MATH_QUEUE_ENV:-}
-      - MATH_PYTHON_ENV=${MATH_PYTHON_ENV:-}
-SETTINGS
-  if [ "$READER_MOUNT" = 1 ]; then
-    cat <<'SETTINGS'
-      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}
-      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=/run/secrets/routing-weights
-      - POLIS_API_ROUTING_WEIGHTS_ENV=${POLIS_ROUTING_QUEUE_ENV:-}
-      - POLIS_API_ROUTING_PLAN_CACHE_BYTES=${POLIS_API_ROUTING_PLAN_CACHE_BYTES:-}
-      - POLIS_API_ROUTING_MAX_STALE_SECS=${POLIS_API_ROUTING_MAX_STALE_SECS:-}
-SETTINGS
-  fi
-}
-routing_mount() {
-  printf '      - %s/routing-password:/run/secrets/routing-weights:ro\n' "$REPORT_SETTINGS"
-}
-
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
-write_images() {
-  if [ -z "$ROLE_IMAGES" ]; then
-    echo "services: {}" | sudo tee docker-compose.images.yml > /dev/null
-    return
-  fi
+if [ -n "$ROLE_IMAGES" ]; then
   {
     if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
       sudo python3 scripts/topic-report-environment.py worker-image "$REPORT_SETTINGS" "$(image_ref delphi)" || exit 1
@@ -731,16 +637,9 @@ write_images() {
           printf '      - POLIS_API_POST_VOTES_%s=${POLIS_API_POST_VOTES_%s:-}\n' "$setting" "$setting"
         done
       fi
-      if [ "$image" = polis-api ] && { [ -n "$JWKS_SWITCHES_ON" ] || [ "$PAIRED" = 1 ]; }; then
-        if [ -n "$JWKS_SWITCHES_ON" ] || [ "$READER_MOUNT" = 1 ]; then printf '    volumes:\n'; fi
-        if [ -n "$JWKS_SWITCHES_ON" ]; then printf '      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n'; fi
-        if [ "$READER_MOUNT" = 1 ]; then routing_mount; fi
-        printf '    environment:\n'
-        if [ -n "$JWKS_SWITCHES_ON" ]; then printf '      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'; fi
-        if [ "$PAIRED" = 1 ]; then
-          if [ "$WEB_PAIRED" = 1 ]; then routing_environment; fi
-          printf '      - POLIS_API_NEXT_COMMENT_DATABASE_URL=${POLIS_API_NEXT_COMMENT_DATABASE_URL:-}\n'
-        fi
+      # The signing keys written above, for the main polis-api alone.
+      if [ "$image" = polis-api ] && [ -n "$JWKS_SWITCHES_ON" ]; then
+        printf '    volumes:\n      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n    environment:\n      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'
       fi
     done
     # The unified writers' service runs the pulled polis-api image with primary
@@ -753,11 +652,6 @@ write_images() {
       fi
       if [ "${POST_COMMENTS_SWITCH:-}" = true ]; then
         printf '%b' "$COMMENT_WRITER_ENVIRONMENT"
-      fi
-      if [ "$WEB_PAIRED" = 1 ]; then routing_environment; fi
-      if [ "$READER_MOUNT" = 1 ]; then
-        printf '    volumes:\n'
-        routing_mount
       fi
     fi
     if [ "$DELPHI_SHADOW_SELECTED" = 1 ]; then
@@ -772,12 +666,6 @@ write_images() {
     fi
     if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
       printf '  scores-worker:\n    image: %s\n' "$(image_ref delphi)"
-      if [ "$SCORES_PAIRED" = 1 ]; then
-        printf '    environment:\n      - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}\n'
-        if grep -Eq '^POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=.+' .env; then
-          printf '      - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}\n'
-        fi
-      fi
     fi
     # The shadow service runs the polis-api image pulled above. Its comment
     # observer's switch is written here and nowhere else, from the route
@@ -785,12 +673,8 @@ write_images() {
     # nothing and docker-compose.yml's empty switch (off) stands.
     if [ "$SERVICE_FROM_FILE" == "server" ]; then
       printf '  polis-api-shadow:\n    image: %s\n' "$(image_ref polis-api)"
-      if [ "$COMMENTS_SHADOW_SELECTED" = 1 ] || [ "$PAIRED" = 1 ]; then
-        printf '    environment:\n'
-        if [ "$COMMENTS_SHADOW_SELECTED" = 1 ]; then printf '      - POLIS_API_POST_COMMENTS=observe\n'; fi
-        if [ "$PAIRED" = 1 ]; then
-          printf '      - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=\n      - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=\n'
-        fi
+      if [ "$COMMENTS_SHADOW_SELECTED" = 1 ]; then
+        printf '    environment:\n      - POLIS_API_POST_COMMENTS=observe\n'
       fi
       # The read shadow service, only when a read shadow is named: the
       # polis-api image, and observe on the switch of each lane whose
@@ -809,9 +693,10 @@ write_images() {
       fi
     fi
   } | sudo tee docker-compose.images.yml > /dev/null
-}
-write_images
-COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "${ROUTING_ENV[@]}")
+else
+  echo "services: {}" | sudo tee docker-compose.images.yml > /dev/null
+fi
+COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml)
 # The Delphi shadow's start: COMPOSE's files, and one more when the graph
 # executor is refused (below).
 DELPHI_SHADOW_COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml)
@@ -897,10 +782,11 @@ if [ "$SHADOW_SELECTED" = 1 ]; then
   fi
 fi
 
-# Only a selected live reply may also use the scores login. Comparison
-# settings stay on the vote shadow. Print names only.
+# In the base configuration only the vote shadow may get comparison or
+# scores settings. Add the selected live reader separately on stdin after
+# this check. Print names only, never the model or a value.
 if [ -n "${RUST_API_ROUTES_NAMED:-}" ]; then
-  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | select(startswith("POLIS_API_ROUTING_COMPARE_") or ((($name == "polis-api" or $name == "polis-api-writers") and $e.POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE == "/run/secrets/routing-weights" and any(($e.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE, $e.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE, $e.POLIS_JOBS_ROUTING_RULES); (. // "") | contains("divisive-gic"))) | not)) | $name + "." + .] | join(" ")')
+  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | $name + "." + .] | join(" ")')
   if [ -n "$ROUTING_SETTINGS_ELSEWHERE" ]; then
     echo "The routing comparison's composed settings are not polis-api-shadow's alone ($ROUTING_SETTINGS_ELSEWHERE); refusing service replacement" >&2
     exit 1
@@ -1047,7 +933,7 @@ fi
 # it is not started; the deploy goes on, as it does when its start fails. Never
 # print config.
 if [ "$MATH_WORKER_SELECTED" = 1 ]; then
-  MATH_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "${ROUTING_ENV[@]}" --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker config --format json | jq -r '.services as $s | ($s["math-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "math-worker" and .key != "scores-worker") | (.value.environment // {}) | f | select(blank | not)]; def named_env(f): [$s | to_entries[] | select(.key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "math-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-jobs"]), wrong("POLIS_JOBS_ENABLED"; $e.POLIS_JOBS_ENABLED == "1"), wrong("POLIS_JOBS_MATH_WORKER"; $e.POLIS_JOBS_MATH_WORKER == "1"), wrong("POLIS_JOBS_WORKER_CLASS"; $e.POLIS_JOBS_WORKER_CLASS == "math_compute"), wrong("POLIS_JOBS_MATH_KINDS"; $e.POLIS_JOBS_MATH_KINDS == "math_pca,math_kmeans,math_repness"), wrong("POLIS_JOBS_MATH_CONVERSATIONS"; ($e.POLIS_JOBS_MATH_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_MATH_ENV"; ($e.POLIS_JOBS_MATH_ENV | blank | not) and $e.POLIS_JOBS_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named_env(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+  MATH_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker config --format json | jq -r '.services as $s | ($s["math-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "math-worker" and .key != "scores-worker") | (.value.environment // {}) | f | select(blank | not)]; def named_env(f): [$s | to_entries[] | select(.key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "math-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-jobs"]), wrong("POLIS_JOBS_ENABLED"; $e.POLIS_JOBS_ENABLED == "1"), wrong("POLIS_JOBS_MATH_WORKER"; $e.POLIS_JOBS_MATH_WORKER == "1"), wrong("POLIS_JOBS_WORKER_CLASS"; $e.POLIS_JOBS_WORKER_CLASS == "math_compute"), wrong("POLIS_JOBS_MATH_KINDS"; $e.POLIS_JOBS_MATH_KINDS == "math_pca,math_kmeans,math_repness"), wrong("POLIS_JOBS_MATH_CONVERSATIONS"; ($e.POLIS_JOBS_MATH_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_MATH_ENV"; ($e.POLIS_JOBS_MATH_ENV | blank | not) and $e.POLIS_JOBS_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named_env(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
     || MATH_WORKER_WRONG="unreadable"
   if [ -n "$MATH_WORKER_WRONG" ]; then
     echo "The math worker's composed settings cannot work ($MATH_WORKER_WRONG); not starting it" >&2
@@ -1062,35 +948,12 @@ fi
 # explicit queue env distinct from math-worker and every other service.
 # A refusal of either leaves the other as it is.
 if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
-  SCORES_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "${ROUTING_ENV[@]}" --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker --profile scores-worker config --format json | jq -r '.services as $s | ($s["scores-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "scores-worker" and .key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def named_env(f): [$s | to_entries[] | select(.key != "scores-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "scores-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-routing-jobs"]), wrong("POLIS_JOBS_ROUTING_WORKER"; $e.POLIS_JOBS_ROUTING_WORKER == "1"), wrong("POLIS_JOBS_ROUTING_CONVERSATIONS"; ($e.POLIS_JOBS_ROUTING_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_ROUTING_RULES"; ($e.POLIS_JOBS_ROUTING_RULES // "") | split("\n") | map(select(blank | not) | split("\t")[0] | (try (fromjson | .rule) catch null) | type == "string") | length > 0 and all), wrong("POLIS_JOBS_ROUTING_EVERY_UPDATES"; $e.POLIS_JOBS_ROUTING_EVERY_UPDATES // "" | test("^[0-9]{1,9}$") and tonumber >= 1), wrong("POLIS_JOBS_ROUTING_MATH_ENV"; ($e.POLIS_JOBS_ROUTING_MATH_ENV | blank | not) and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named_env(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
+  SCORES_WORKER_WRONG=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile math-python --profile delphi-shadow --profile delphi-shadow-graph --profile delphi-derived-worker --profile math-worker --profile scores-worker config --format json | jq -r '.services as $s | ($s["scores-worker"] // {}) as $w | ($w.environment // {}) as $e | def blank: (. // "") | test("^[[:space:]]*$"); def login: (capture("^[[:space:]]*postgres(ql)?://(?<u>[^:@/?#]*)") | .u) // (capture("(^|[[:space:]])user=(?<u>[^[:space:]]+)") | .u) // .; def named(f): [$s | to_entries[] | select(.key != "scores-worker" and .key != "math-worker") | (.value.environment // {}) | f | select(blank | not)]; def named_env(f): [$s | to_entries[] | select(.key != "scores-worker") | (.value.environment // {}) | f | select(blank | not)]; def wrong($name; ok): if ok then empty else "scores-worker." + $name end; [wrong("command"; ($w.command // []) == ["polis-routing-jobs"]), wrong("POLIS_JOBS_ROUTING_WORKER"; $e.POLIS_JOBS_ROUTING_WORKER == "1"), wrong("POLIS_JOBS_ROUTING_CONVERSATIONS"; ($e.POLIS_JOBS_ROUTING_CONVERSATIONS // "") | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | length > 0 and length <= 1000 and all(.[]; test("^[0-9]{1,10}$") and (tonumber | . > 0 and . <= 2147483647)) and (map(tonumber) | unique | length) == length), wrong("POLIS_JOBS_ROUTING_RULES"; ($e.POLIS_JOBS_ROUTING_RULES // "") | split("\n") | map(select(blank | not) | split("\t")[0] | (try (fromjson | .rule) catch null) | type == "string") | length > 0 and all), wrong("POLIS_JOBS_ROUTING_EVERY_UPDATES"; $e.POLIS_JOBS_ROUTING_EVERY_UPDATES // "" | test("^[0-9]{1,9}$") and tonumber >= 1), wrong("POLIS_JOBS_ROUTING_MATH_ENV"; ($e.POLIS_JOBS_ROUTING_MATH_ENV | blank | not) and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["math-python"].environment.MATH_ENV and $e.POLIS_JOBS_ROUTING_MATH_ENV == $s["delphi"].environment.MATH_ENV), wrong("QUEUE_ENV"; ($e.QUEUE_ENV // "" | test("^[a-z0-9_-]{1,64}$") and (startswith("shadow-") | not)) and (named_env(.QUEUE_ENV, .POLIS_JOBS_ENV, .DELPHI_RESULT_ENV, .DELPHI_SHADOW_ENV, .DELPHI_SHADOW_GRAPH_ENV, .MATH_CAPACITY_QUEUE_ENV) | all(.[]; . != $e.QUEUE_ENV))), wrong("QUEUE_DATABASE_URL"; ($e.QUEUE_DATABASE_URL | blank | not) and (($e.QUEUE_DATABASE_URL | login) as $own | named(.DATABASE_URL, .QUEUE_DATABASE_URL, .MATH_CAPACITY_QUEUE_DSN) | all(.[]; login != $own))), wrong("POLIS_JOBS_TRANSPORT"; $e.POLIS_JOBS_TRANSPORT == "tls"), wrong("POLIS_JOBS_CA_FILE"; $e.POLIS_JOBS_CA_FILE | blank | not), wrong("POLIS_JOBS_HOST_ALLOWLIST"; ($e.POLIS_JOBS_HOST_ALLOWLIST // "" | gsub("[,[:space:]]"; "")) != ""), wrong("DATABASE_URL"; $e | has("DATABASE_URL") | not), wrong("volumes"; ($w.volumes // []) | length == 0)] | join(" ")') \
     || SCORES_WORKER_WRONG="unreadable"
   if [ -n "$SCORES_WORKER_WRONG" ]; then
     echo "The comment scores worker's composed settings cannot work ($SCORES_WORKER_WRONG); not starting it" >&2
     SCORES_WORKER_SELECTED=0
   fi
-fi
-
-# Check-only commands run on the pulled images without opening a database.
-# Require the exact reply too, so an older binary cannot pass by exiting 0.
-check_routing() {
-  local service=$1 verdict rc=0
-  # Older API binaries reject this role before binding or checking a writer.
-  local -a args=(-e POLIS_API_ROLE=check-routing "$service" --check-routing-settings)
-  if [ "$service" = scores-worker ]; then
-    # An older job binary ignores unknown arguments. Keep it disabled and
-    # pass the already checked selection to the check command only.
-    args=(-e POLIS_JOBS_ROUTING_WORKER=0 "$service" polis-routing-jobs --check-routing-settings "$SCORES_WORKER_SELECTED")
-  fi
-  verdict=$(timeout 30 "${COMPOSE[@]}" run --rm --no-deps -T "${args[@]}" </dev/null 2>/dev/null) || rc=$?
-  case "$verdict" in
-    "routing settings ok") if [ "$rc" = 0 ]; then return 0; fi ;;
-    "routing settings refused "*) if [[ "$verdict" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then echo "$service: $verdict" >&2; return 1; fi ;;
-  esac
-  echo "Paired routing settings check failed for $service" >&2
-  return 1
-}
-if [ "$SCORES_PAIRED" = 1 ] && [ "$SCORES_WORKER_SELECTED" = 1 ]; then
-  if ! check_routing scores-worker; then SCORES_WORKER_SELECTED=0; fi
 fi
 
 if [ -f "/etc/app-info/log_group_name.txt" ]; then
@@ -1143,7 +1006,6 @@ vote_writer_check() {
     return 1
   fi
   if [ -n "$REPORT_OVERRIDE" ]; then private_file=(-f -); fi
-  private_file+=("${ROUTING_ENV[@]}")
   # A lifecycle signal can target just the hook PID. Forward it while the
   # helper is running and wait for its bounded cleanup before returning.
   trap 'interrupted=1; if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || :; fi' HUP INT TERM
@@ -1191,7 +1053,37 @@ candidate_routes_match() {
       fi
     )
 }
+# Extend the private Compose input only after the comparison check. Keep
+# the writer's public job settings even when its reader cannot start.
+routing_override() {
+  printf '%s\n' "$REPORT_OVERRIDE" | jq -er -s --arg reader "$READER" --arg file "$REPORT_SETTINGS/routing-password" '
+    {environment: {
+      POLIS_JOBS_ROUTING_WORKER: "${POLIS_JOBS_ROUTING_WORKER:-}",
+      POLIS_JOBS_ROUTING_RULES: "${POLIS_JOBS_ROUTING_RULES:-}",
+      POLIS_JOBS_ROUTING_CONVERSATIONS: "${POLIS_JOBS_ROUTING_CONVERSATIONS:-}",
+      POLIS_JOBS_ROUTING_EVERY_UPDATES: "${POLIS_JOBS_ROUTING_EVERY_UPDATES:-}",
+      POLIS_ROUTING_QUEUE_ENV: "${POLIS_ROUTING_QUEUE_ENV:-}",
+      POLIS_MATH_QUEUE_ENV: "${POLIS_MATH_QUEUE_ENV:-}",
+      MATH_PYTHON_ENV: "${MATH_PYTHON_ENV:-}"
+    }} as $job |
+    (if $reader == "writer" or $reader == "both" then {
+      volumes: [($file + ":/run/secrets/routing-weights:ro")],
+      environment: {
+        POLIS_API_ROUTING_WEIGHTS_DATABASE_URL: "${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}",
+        POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE: "/run/secrets/routing-weights",
+        POLIS_API_ROUTING_WEIGHTS_ENV: "${POLIS_ROUTING_QUEUE_ENV:-}",
+        POLIS_API_ROUTING_PLAN_CACHE_BYTES: "${POLIS_API_ROUTING_PLAN_CACHE_BYTES:-}",
+        POLIS_API_ROUTING_MAX_STALE_SECS: "${POLIS_API_ROUTING_MAX_STALE_SECS:-}"
+      }}
+    elif $reader == "withdrawn" then {environment: {POLIS_API_ROUTING_READER_WITHDRAWN: "1"}}
+    else {} end) as $live |
+    (.[0] // {}) * {services: {"polis-api-writers": ($job * $live)}} *
+    (if $reader == "both" or $reader == "withdrawn" then {services: {"polis-api": $live}} else {} end)'
+}
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
+  if [ -n "$READER" ]; then
+    REPORT_OVERRIDE=$(routing_override)
+  fi
   FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)
   VOTE_WRITER_COMPOSED=$(printf '%s' "$FINAL_WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN" 2>/dev/null) || VOTE_WRITER_COMPOSED=unreadable
   if vote_writer_refused "$VOTE_WRITER_COMPOSED"; then
@@ -1213,19 +1105,6 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   if [ "$COMMENT_WRITER_COMPOSED" != "$COMMENT_WRITER_PLANNED" ]; then
     echo "The comment writer's composed settings are not the ones the env document gave; refusing service replacement" >&2
     exit 1
-  fi
-  if [ "$READER_MOUNT" = 1 ] && ! routing_reader_is_private; then
-    # Withdraw the private inputs before starting any service.
-    echo "routing settings refused web_settings_or_reader_isolation" >&2
-    READER_MOUNT=0
-    sudo sed -i '/^POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=/d' "$REPORT_SETTINGS/routing.env"
-    sudo rm -f "$REPORT_SETTINGS/routing-password"
-    write_images
-    FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)
-  fi
-  if [ "$WEB_PAIRED" = 1 ]; then
-    if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then check_routing polis-api || :; fi
-    if [ "$POST_VOTES_SELECTED" = 1 ]; then check_routing polis-api-writers || :; fi
   fi
   if [ "$VOTE_WRITER_COMPOSED" = on ]; then
     if ! vote_writer_check; then
@@ -1255,10 +1134,11 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       echo "No Rust route is selected; continuing the Node deployment" >&2
     fi
   fi
+  if [ -z "$READER" ]; then REPORT_OVERRIDE=""; fi
   # A live writer is selected (postVotes, postComments or both), so the unified
   # writers' service is required for this deploy. With both off, it stays absent.
   if [ "$WRITERS_SELECTED" = 1 ]; then
-    if ! "${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate polis-api-writers; then
+    if ! report_compose up -d --no-deps --no-build --force-recreate polis-api-writers; then
       echo "polis-api-writers start failed" >&2
       exit 1
     fi
@@ -1546,7 +1426,19 @@ fi
 start_jobs_worker() { # its name in the deploy log, its service, its switch
   local name=$1 service=$2 switch=$3 id state lines
   echo "$switch=1: starting the $name ($service)"
-  if "${COMPOSE[@]}" up -d "$service" --no-build --force-recreate; then
+  local REPORT_OVERRIDE=""
+  if [ "$service" = scores-worker ] && grep -Eq '^POLIS_JOBS_ROUTING_RULES=.*divisive-gic' .env; then
+    REPORT_OVERRIDE='services:
+  scores-worker:
+    environment:
+      - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}'
+    # The worker distinguishes an absent limit from an empty one.
+    if grep -Eq '^POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=.+' .env; then
+      REPORT_OVERRIDE+='
+      - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}'
+    fi
+  fi
+  if report_compose up -d "$service" --no-build --force-recreate; then
     sleep 10
     id=$("${COMPOSE[@]}" ps -a -q "$service") || id=""
     state=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${id:-$service}" 2>/dev/null) || state="its container cannot be read"
