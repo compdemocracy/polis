@@ -1825,6 +1825,57 @@ mod paired {
     }
 
     #[test]
+    fn undecodable_history_keeps_group_scores_across_updates() {
+        use polis_math_routing::step::RoutingStep;
+        use polis_routing_plan::CommentId;
+
+        // Corrupt vote fixture only. No vote convention can encode NULL.
+        fn corrupt_vote_fixture(db: &mut Db) {
+            assert_eq!(
+                db.su
+                    .execute(
+                        "INSERT INTO votes(zid,pid,tid,created) VALUES(1,81000003,1,100)",
+                        &[]
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+
+        let mut db = Db::new();
+        let params = DivisiveGicParams::default();
+        let settings = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        let data = grouped(&mut db);
+        corrupt_vote_fixture(&mut db);
+        for tick in [1, 2] {
+            db.math(1, LABEL, tick, tick, &data);
+            let report = run_pass(&db, &settings);
+            assert_eq!(report.availability.0.get("undecodable"), Some(&1));
+            let job = the_one_admitted(&report);
+            let frames = stored_frames(&mut db, &job, &params);
+            assert_eq!(frames.embedding, EmbeddingInput::Absent(Absence::NotNeeded));
+            frames
+                .with_inputs(None, |i| {
+                    assert_eq!(i.groups.summed(CommentId::new(0)), [2, 0, 0]);
+                    assert!(i.marks.is_empty() && i.pooled.is_none());
+                    assert!(i.components.is_some());
+                })
+                .unwrap();
+            assert_eq!(
+                db.worker(RoutingStep::configured(&settings))
+                    .pass()
+                    .unwrap(),
+                Pass::Ran {
+                    job_id: job.job_id,
+                    outcome: math::Outcome::Succeeded
+                }
+            );
+            let result = store::result(&mut db.su, ENV, job.job_id).unwrap().unwrap();
+            assert_eq!(result.facts["weights"], 3);
+        }
+    }
+
+    #[test]
     fn conflicting_choice_keeps_counts_and_a_lost_read_sheds_vectors() {
         let mut db = Db::new();
         let params = DivisiveGicParams::default();

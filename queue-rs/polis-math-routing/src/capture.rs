@@ -27,6 +27,10 @@
 //! The paired capture instead reads a single repeatable snapshot and reduces
 //! transient membership and vote history after release. Only aggregates,
 //! component rows and an optional set receipt enter its stored envelope.
+//! The component rows carry the in-conversation participant count, the sum
+//! of the base cluster sizes, which never exceeds the number of rows used
+//! to fit the map. The check for at least n + 1 participants can therefore
+//! omit extremity too often, but can never include it on too few rows.
 use anyhow::{Result, anyhow, ensure};
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::sha256_hex;
@@ -397,7 +401,6 @@ fn limits(settings: &ScoreSettings) -> marks::Limits {
         source: source_limits(settings.source_limits),
         history_rows: 10_000,
         history_bytes: 10_001 * 46,
-        aggregate_bytes: settings.max_capture_bytes.min(DEFAULT_MAX_CAPTURE_BYTES) as usize,
     }
 }
 
@@ -491,12 +494,35 @@ impl PairCapture {
     /// Fixed field order and sorted maps. Check the entire wire form,
     /// including the receipt and component rows, as it is written.
     pub(crate) fn bytes(&self, limit: usize) -> Result<Vec<u8>> {
-        let mut out = marks::Buffer {
-            bytes: Vec::new(),
-            limit,
-        };
-        serde_json::to_writer(&mut out, self).map_err(|_| anyhow!("paired_capture_limit"))?;
-        Ok(out.bytes)
+        marks::Buffer::encode(self, limit).map_err(|_| anyhow!("paired_capture_limit"))
+    }
+
+    /// At admission only, drop the nearby receipt first, then component
+    /// rows, then marks (or pooled history before groups form). Preserve
+    /// each absence reason and refuse only if the required envelope is
+    /// still too large. Stored captures always use the strict reader.
+    fn admit_bytes(mut self, limit: usize, counts: &mut AvailabilityCounts) -> Result<Vec<u8>> {
+        loop {
+            match self.bytes(limit) {
+                Ok(bytes) => {
+                    counts.record(&self);
+                    return Ok(bytes);
+                }
+                Err(_) if matches!(self.embedding, EmbeddingInput::Pinned(_)) => {
+                    self.embedding = EmbeddingInput::Absent(Absence::OverBudget);
+                }
+                Err(_) if matches!(self.components, Components::Available(_)) => {
+                    self.components = Components::Limited;
+                }
+                Err(_) if !self.aggregates.marks.is_empty() || self.aggregates.pooled.is_some() => {
+                    self.aggregates.history = marks::Availability::ByteLimit;
+                    self.aggregates.marks.clear();
+                    self.aggregates.pooled = None;
+                    self.aggregates.missing_flags = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -537,6 +563,8 @@ impl AvailabilityCounts {
                 Timeout => "timeout",
                 GroupMismatch => "group_mismatch",
                 ConflictingChoices => "conflicting_choices",
+                Undecodable => "undecodable",
+                ByteLimit => "history_byte_limit",
             },
             1,
         );
@@ -622,33 +650,31 @@ pub(crate) fn paired(
     let captured = pending
         .finish(params.d(), polis_routing_plan::dilution)
         .or_else(marks::counts_on_conflict)?;
-    let mut aggregates: marks::Aggregates = serde_json::from_slice(&captured.bytes)?;
+    let mut aggregates = captured.aggregates;
     let removed = crate::decode::filter_marks(&mut aggregates);
     counts.add("invalid_mark", removed);
-    let embedding =
-        if !captured.has_marks || aggregates.marks.is_empty() || aggregates.group_votes.len() < 2 {
-            EmbeddingInput::Absent(Absence::NotNeeded)
-        } else {
-            let visible = aggregates
-                .visible
-                .iter()
-                .copied()
-                .map(CommentId::new)
-                .collect::<Vec<_>>();
-            let request = embeddings::Request {
-                zid,
-                approved,
-                visible: &visible,
-                k: params.k(),
-                limits: EMBEDDING_LIMITS,
-            };
-            sample
-                .and_then(|s| request.admit(s).map_err(|_| Absence::InvalidReceipt))
-                .unwrap_or_else(EmbeddingInput::Absent)
+    let embedding = if aggregates.marks.is_empty() || aggregates.group_votes.len() < 2 {
+        EmbeddingInput::Absent(Absence::NotNeeded)
+    } else {
+        let visible = aggregates
+            .visible
+            .iter()
+            .copied()
+            .map(CommentId::new)
+            .collect::<Vec<_>>();
+        let request = embeddings::Request {
+            zid,
+            approved,
+            visible: &visible,
+            k: params.k(),
+            limits: EMBEDDING_LIMITS,
         };
-    ensure!(captured.history == aggregates.history, "routing_history");
+        sample
+            .and_then(|s| request.admit(s).map_err(|_| Absence::InvalidReceipt))
+            .unwrap_or_else(EmbeddingInput::Absent)
+    };
     let row = captured.row;
-    let mut capture = PairCapture {
+    let capture = PairCapture {
         schema: PAIR_SCHEMA.into(),
         zid: row.zid,
         math_env: row.math_env,
@@ -666,18 +692,10 @@ pub(crate) fn paired(
         components,
         embedding,
     };
-    let mut bytes = capture.bytes(limits.aggregate_bytes);
-    if bytes.is_err() && matches!(capture.embedding, EmbeddingInput::Pinned(_)) {
-        capture.embedding = EmbeddingInput::Absent(Absence::OverBudget);
-        bytes = capture.bytes(limits.aggregate_bytes);
-    }
-    if bytes.is_err() && matches!(capture.components, Components::Available(_)) {
-        capture.components = Components::Limited;
-        bytes = capture.bytes(limits.aggregate_bytes);
-    }
-    let bytes = bytes?;
-    counts.record(&capture);
-    Ok(bytes)
+    let limit = settings
+        .max_capture_bytes
+        .min(limits.source.max_bytes as i32);
+    capture.admit_bytes(limit as usize, counts)
 }
 
 #[cfg(test)]
@@ -927,6 +945,74 @@ mod pair_tests {
     }
 
     #[test]
+    fn components_count_every_base_member_including_those_without_a_group() -> Result<()> {
+        let mut c = example()?;
+        c.aggregates.base_clusters.id.push(12);
+        c.aggregates.base_clusters.members.push(vec![0, 0]);
+        pair_frames(
+            &c.bytes(4096)?,
+            &DivisiveGicParams::default(),
+            &SourceLimits::default(),
+        )?
+        .with_inputs(None, |i| {
+            assert_eq!(i.groups.total_members(), 3);
+            assert_eq!(i.components.map(|fit| fit.participants()), Some(5));
+        })
+    }
+
+    #[test]
+    fn byte_cap_sheds_nearby_then_components_then_marks_before_refusing() -> Result<()> {
+        let mut c = example()?;
+        c.embedding = serde_json::from_value(json!({"pinned":{
+            "env":"shadow-test", "scope":"shadow-graph:7",
+            "served":{
+                "schema":"delphi-embedding-set/1", "artifact_id":uuid::Uuid::from_u128(11).to_string(),
+                "generation":3, "batch_id":uuid::Uuid::from_u128(12).to_string(),
+                "zid":7, "model":embeddings::GRANITE, "dims":384, "seq_mark":19,
+                "row_count":2, "max_tid":19, "sha256":"a".repeat(64)
+            }
+        }}))?;
+        let full = c.bytes(4096)?;
+        let admit = |limit| {
+            let mut counts = AvailabilityCounts::default();
+            let bytes =
+                serde_json::from_slice::<PairCapture>(&full)?.admit_bytes(limit, &mut counts)?;
+            Ok::<_, anyhow::Error>((bytes, counts))
+        };
+        let params = DivisiveGicParams::default();
+        for stage in 0..=3 {
+            let expected = c.bytes(4096)?;
+            let (bytes, counts) = admit(expected.len())?;
+            assert_eq!(bytes, expected);
+            assert_eq!(counts.0.contains_key("embedding_over_budget"), stage > 0);
+            assert_eq!(counts.0.contains_key("components_limited"), stage >= 2);
+            assert_eq!(counts.0.contains_key("history_byte_limit"), stage == 3);
+            pair_frames(&bytes, &params, &SourceLimits::default())?.with_inputs(None, |i| {
+                assert_eq!(i.groups.summed(CommentId::new(7)), [1, 0, 0]);
+                assert_eq!(i.components.is_some(), stage < 2);
+                assert_eq!(i.marks.is_empty(), stage == 3);
+                assert!(polis_routing_plan::PairPlan::from_counts(&params, i).is_ok());
+            })?;
+            match stage {
+                0 => c.embedding = EmbeddingInput::Absent(Absence::OverBudget),
+                1 => c.components = Components::Limited,
+                2 => {
+                    c.aggregates.marks.clear();
+                    c.aggregates.history = marks::Availability::ByteLimit;
+                }
+                _ => {
+                    assert!(admit(expected.len() - 1).is_err());
+                    break;
+                }
+            }
+            assert_eq!(admit(expected.len() - 1)?.0, c.bytes(4096)?);
+        }
+        c.embedding = serde_json::from_slice::<PairCapture>(&full)?.embedding;
+        assert!(pair_frames(&c.bytes(4096)?, &params, &SourceLimits::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn pooled_before_groups_uses_the_same_source() -> Result<()> {
         let mut c = example()?;
         c.aggregates.group_votes.clear();
@@ -945,6 +1031,39 @@ mod pair_tests {
         frames.with_inputs(None, |i| {
             assert_eq!(i.groups.group_count(), 0);
             assert_eq!(i.pooled.map(|p| p.source()), Some(i.groups.source()));
+        })?;
+        // Even the aggregate fragment alone exceeds this cap. Only the
+        // full envelope decides when to drop pooled counts.
+        let mut counts = AvailabilityCounts::default();
+        c.aggregates.visible = (0..100).collect();
+        let pool = c
+            .aggregates
+            .pooled
+            .as_mut()
+            .ok_or_else(|| anyhow!("no pool"))?;
+        for tid in 0..100 {
+            pool.votes.insert(
+                tid,
+                marks::Counts {
+                    agreed: 1,
+                    disagreed: 0,
+                    seen: 1,
+                },
+            );
+        }
+        let cap = serde_json::to_vec(&c.aggregates)?.len() - 1;
+        let bytes = c.admit_bytes(cap, &mut counts)?;
+        assert!(bytes.len() <= cap);
+        assert_eq!(counts.0.get("components_limited"), Some(&1));
+        assert_eq!(counts.0.get("history_byte_limit"), Some(&1));
+        let params = DivisiveGicParams::default();
+        pair_frames(&bytes, &params, &SourceLimits::default())?.with_inputs(None, |i| {
+            assert!(i.pooled.is_none());
+            let plan = polis_routing_plan::PairPlan::from_counts(&params, i)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(plan.pair().scores().len(), 100);
+            let entry = plan.pair().scores()[0].1;
+            assert_eq!((entry.early(), entry.later()), (params.w(), params.w()));
         })
     }
 }

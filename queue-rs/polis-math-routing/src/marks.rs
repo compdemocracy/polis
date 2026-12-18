@@ -66,7 +66,6 @@ pub struct Limits {
     pub source: SourceLimits,
     pub history_rows: u32,
     pub history_bytes: usize,
-    pub aggregate_bytes: usize,
 }
 
 impl Limits {
@@ -86,6 +85,8 @@ pub enum Availability {
     Timeout,
     GroupMismatch,
     ConflictingChoices,
+    Undecodable,
+    ByteLimit,
 }
 
 // No Debug or Serialize on raw rows, raw membership, or their container.
@@ -395,16 +396,19 @@ struct Latest {
 }
 
 type Pair = (u32, u32);
+type LatestPairs = Vec<(Pair, Latest)>;
 
-fn latest(rows: Vec<Stored>, t: i64) -> Result<Vec<(Pair, Latest)>> {
+// One undecodable response invalidates the history, including any prefix
+// already folded. Keep identity errors separate from missing choices.
+fn latest(rows: Vec<Stored>, t: i64) -> Result<Option<LatestPairs>> {
     let mut by_pair: HashMap<Pair, Latest> = HashMap::new();
     for row in rows {
         if row.created > t {
             continue;
         }
-        let choice = StorageConvention::CURRENT
-            .decode(row.raw.map(i32::from))
-            .ok_or_else(|| anyhow!("undecodable response"))?;
+        let Some(choice) = StorageConvention::CURRENT.decode(row.raw.map(i32::from)) else {
+            return Ok(None);
+        };
         let key = (u32::try_from(row.pid)?, u32::try_from(row.tid)?);
         let candidate = Latest {
             created: row.created,
@@ -427,7 +431,7 @@ fn latest(rows: Vec<Stored>, t: i64) -> Result<Vec<(Pair, Latest)>> {
     }
     let mut pairs: Vec<_> = by_pair.into_iter().collect();
     pairs.sort_unstable_by_key(|(key, _)| *key);
-    Ok(pairs)
+    Ok(Some(pairs))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -470,7 +474,7 @@ fn consistent(groups: &BTreeMap<u32, Group>, mut observed: HashMap<Pair, Counts>
 }
 
 fn reduce(
-    pairs: Vec<(Pair, Latest)>,
+    pairs: LatestPairs,
     assignments: Assignments,
     groups: &BTreeMap<u32, Group>,
     visible: &[u32],
@@ -554,11 +558,21 @@ pub(crate) struct Aggregates {
     pub(crate) visible: Vec<u32>,
 }
 
-/// Serialize directly into a bounded buffer. The complete versioned envelope
-/// (including the rule digest and other inputs) has its own admission limit.
+/// Serialize directly into a bounded buffer.
 pub(crate) struct Buffer {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) limit: usize,
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Buffer {
+    pub(crate) fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
+        let mut out = Self {
+            bytes: Vec::new(),
+            limit,
+        };
+        serde_json::to_writer(&mut out, value)?;
+        Ok(out.bytes)
+    }
 }
 
 impl Write for Buffer {
@@ -577,9 +591,7 @@ impl Write for Buffer {
 
 pub struct Captured {
     pub row: RowIdentity,
-    pub bytes: Vec<u8>,
-    pub history: Availability,
-    pub has_marks: bool,
+    pub(crate) aggregates: Aggregates,
 }
 
 // A conflicting history is refused by the strict reducer. Admission can
@@ -616,7 +628,8 @@ impl Pending {
 
     /// After release, pass the validated rule's d and the equation library's
     /// dilution function. Nothing derived from a participant is used as a key
-    /// in the returned bytes or their source identity.
+    /// in the returned aggregates. Admission applies the byte cap to the
+    /// whole envelope so it can shed optional inputs in order.
     pub fn finish(
         self,
         votes_per_mark: u32,
@@ -643,25 +656,23 @@ impl Pending {
                     .row
                     .last_vote_timestamp
                     .ok_or_else(|| anyhow!("missing vote fence"))?;
-                reduce(
-                    latest(rows, t)?,
-                    assignments,
-                    &group_votes,
-                    &visible.tids,
-                    votes_per_mark,
-                    dilution,
-                )?
+                match latest(rows, t)? {
+                    Some(pairs) => reduce(
+                        pairs,
+                        assignments,
+                        &group_votes,
+                        &visible.tids,
+                        votes_per_mark,
+                        dilution,
+                    )?,
+                    None => Reduced::without_history(Availability::Undecodable),
+                }
             }
             Err(reason) => Reduced::without_history(reason),
         };
-        let has_marks = !reduced.marks.is_empty();
-        let mut buffer = Buffer {
-            bytes: Vec::new(),
-            limit: self.limits.aggregate_bytes,
-        };
-        serde_json::to_writer(
-            &mut buffer,
-            &Aggregates {
+        let captured = Captured {
+            row: self.row,
+            aggregates: Aggregates {
                 base_clusters,
                 group_clusters,
                 group_votes,
@@ -672,14 +683,8 @@ impl Pending {
                 pooled: reduced.pooled,
                 visible: visible.tids,
             },
-        )?;
-        let captured = Captured {
-            row: self.row,
-            bytes: buffer.bytes,
-            history: reduced.history,
-            has_marks,
         };
-        if captured.history == Availability::ConflictingChoices {
+        if captured.aggregates.history == Availability::ConflictingChoices {
             return Err(Conflict(captured).into());
         }
         Ok(captured)

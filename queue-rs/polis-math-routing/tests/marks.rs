@@ -56,13 +56,16 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, i64) {
 
 #[test]
 fn peak_bytes_for_history_membership_and_aggregate_output() -> anyhow::Result<()> {
-    let (result, peak) = measured(marks::tests::many_responses);
-    let capture = result?;
-    assert!(capture.has_marks);
-    assert!(peak > capture.bytes.len() as i64);
+    let (result, peak) = measured(|| {
+        let capture = marks::tests::many_responses()?;
+        assert!(!capture.aggregates.marks.is_empty());
+        capture.bytes()
+    });
+    let bytes = result?;
+    assert!(peak > bytes.len() as i64);
     eprintln!(
         "10000 responses, 1000 group members, 10 comments: peak {peak} bytes, aggregate {} bytes",
-        capture.bytes.len()
+        bytes.len()
     );
     Ok(())
 }

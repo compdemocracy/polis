@@ -91,7 +91,6 @@ fn limits(rows: u32) -> Limits {
         source: SourceLimits::default(),
         history_rows: rows,
         history_bytes: 1_000_000,
-        aggregate_bytes: 8192,
     }
 }
 
@@ -154,17 +153,18 @@ fn snapshot_includes_current_metadata_and_only_votes_through_t() -> Result<()> {
         assert_eq!((v, u, d), (1, 1, 4));
         0.25
     })?;
-    let value: Value = serde_json::from_slice(&captured.bytes)?;
+    let bytes = captured.bytes()?;
+    let value: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(value["visible"], json!([0, 1]));
     assert_eq!(value["metadata"], json!([1]));
     assert_eq!(value["marks"], json!([[7, 0, 0.25]]));
     assert_eq!(value["base-clusters"]["members"], json!([[0], [0]]));
-    assert!(!std::str::from_utf8(&captured.bytes)?.contains("911234"));
+    assert!(!std::str::from_utf8(&bytes)?.contains("911234"));
 
     let mut tx = snapshot(&mut reader)?;
     let after = read(&mut tx, limits(3))?;
     tx.commit()?;
-    let bytes = after.finish(4, |_, _, _| 0.25)?.bytes;
+    let bytes = after.finish(4, |_, _, _| 0.25)?.bytes()?;
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes)?["visible"],
         json!([1])
@@ -200,8 +200,8 @@ fn history_cutoff_leaves_the_session_and_the_counts_available() -> Result<()> {
     tx.query_one("SELECT math_tick FROM math_main", &[])?;
     tx.commit()?;
     let captured = p.finish(4, |_, _, _| panic!("no history"))?;
-    assert_eq!(captured.history, Availability::Timeout);
-    assert!(!captured.has_marks);
+    assert_eq!(captured.aggregates.history, Availability::Timeout);
+    assert!(captured.aggregates.marks.is_empty());
     Ok(())
 }
 
@@ -220,8 +220,8 @@ fn timeout_discards_history_and_preserves_the_read_only_snapshot() -> Result<()>
     tx.commit()?;
     lock.rollback()?;
     let captured = pending.finish(4, |_, _, _| panic!("no history"))?;
-    assert_eq!(captured.history, Availability::Timeout);
-    let value: Value = serde_json::from_slice(&captured.bytes)?;
+    assert_eq!(captured.aggregates.history, Availability::Timeout);
+    let value: Value = serde_json::from_slice(&captured.bytes()?)?;
     assert!(value["pooled"].is_null());
     assert_eq!(value["visible"], json!([0, 1]));
     Ok(())
@@ -258,21 +258,21 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
         &[&encoded(VoteChoice::Agree), &(n * 10)],
     )?;
     writer.batch_execute("ANALYZE votes; ANALYZE comments; ANALYZE math_main")?;
-    let (captured, peak) = measured(|| capture(&mut reader, limits(n as u32)));
-    let captured = captured?;
-    let value: Value = serde_json::from_slice(&captured.bytes)?;
+    let (bytes, peak) = measured(|| capture(&mut reader, limits(n as u32))?.bytes());
+    let bytes = bytes?;
+    let value: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(value["pooled"]["votes"]["0"], json!({"A":n,"D":0,"S":n}));
     eprintln!(
         "{n} history rows, peak {peak} bytes, aggregate {} bytes",
-        captured.bytes.len()
+        bytes.len()
     );
     let capped = capture(&mut reader, limits(n as u32 - 1))?;
-    assert_eq!(capped.history, Availability::Limited);
-    assert!(serde_json::from_slice::<Value>(&capped.bytes)?["pooled"].is_null());
+    assert_eq!(capped.aggregates.history, Availability::Limited);
+    assert!(serde_json::from_slice::<Value>(&capped.bytes()?)?["pooled"].is_null());
     let mut byte_cap = limits(n as u32);
     byte_cap.history_bytes = n as usize * 46;
     assert_eq!(
-        capture(&mut reader, byte_cap)?.history,
+        capture(&mut reader, byte_cap)?.aggregates.history,
         Availability::Limited
     );
 

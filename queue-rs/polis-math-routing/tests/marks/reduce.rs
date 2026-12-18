@@ -8,6 +8,14 @@ const C: i32 = 876543212;
 const OUTSIDE: i32 = 876543213;
 const T: i64 = 100;
 
+// Only standalone reducer tests serialize the fragment. Admission writes
+// the redacted aggregates directly into the bounded envelope.
+impl Captured {
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
+        Buffer::encode(&self.aggregates, 4096)
+    }
+}
+
 fn stored(pid: i32, tid: i32, created: i64, choice: VoteChoice, marked: bool) -> Stored {
     Stored {
         pid,
@@ -69,7 +77,6 @@ fn sample(projection: Value, history: History) -> Pending {
             source: SourceLimits::default(),
             history_rows: 20,
             history_bytes: 2000,
-            aggregate_bytes: 4096,
         },
     }
 }
@@ -90,8 +97,9 @@ fn unused(_: u32, _: u32, _: u32) -> f64 {
 #[test]
 fn latest_at_fence_prefers_true_and_redacts_every_member() -> Result<()> {
     let captured = sample(grouped(), Ok(responses())).finish(4, hand)?;
-    assert!(captured.has_marks);
-    let v: Value = serde_json::from_slice(&captured.bytes)?;
+    assert!(!captured.aggregates.marks.is_empty());
+    let bytes = captured.bytes()?;
+    let v: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(
         v,
         json!({
@@ -109,7 +117,7 @@ fn latest_at_fence_prefers_true_and_redacts_every_member() -> Result<()> {
         })
     );
     // The redacted keys still satisfy the existing plan membership check.
-    let p = Projection::parse(&captured.bytes, captured.row, &SourceLimits::default())
+    let p = Projection::parse(&bytes, captured.row, &SourceLimits::default())
         .map_err(|_| anyhow!("unreadable projection"))?;
     assert!(
         p.frames(FrameNeeds {
@@ -119,7 +127,7 @@ fn latest_at_fence_prefers_true_and_redacts_every_member() -> Result<()> {
         .is_ok()
     );
 
-    let text = std::str::from_utf8(&captured.bytes)?;
+    let text = std::str::from_utf8(&bytes)?;
     for pid in [A, B, C, OUTSIDE] {
         assert!(!text.contains(&pid.to_string()));
     }
@@ -131,10 +139,7 @@ fn latest_at_fence_prefers_true_and_redacts_every_member() -> Result<()> {
         r.pid += 100;
     }
     rows.reverse();
-    assert_eq!(
-        sample(renamed, Ok(rows)).finish(4, hand)?.bytes,
-        captured.bytes
-    );
+    assert_eq!(sample(renamed, Ok(rows)).finish(4, hand)?.bytes()?, bytes);
     Ok(())
 }
 
@@ -146,7 +151,7 @@ fn ungrouped_history_includes_everyone_and_passes_but_no_marks() -> Result<()> {
         json!({"group-votes":{}}),
     ] {
         let captured = sample(groups, Ok(responses())).finish(4, unused)?;
-        let value: Value = serde_json::from_slice(&captured.bytes)?;
+        let value: Value = serde_json::from_slice(&captured.bytes()?)?;
         assert_eq!(
             value["pooled"],
             json!({"participants":4,"votes":{
@@ -154,7 +159,7 @@ fn ungrouped_history_includes_everyone_and_passes_but_no_marks() -> Result<()> {
             }})
         );
         assert_eq!(value["marks"], json!([]));
-        assert!(!captured.has_marks);
+        assert!(captured.aggregates.marks.is_empty());
     }
     Ok(())
 }
@@ -164,9 +169,9 @@ fn a_single_group_uses_math_and_never_dilutes() -> Result<()> {
     let mut groups = grouped();
     groups["group-votes"] = json!({"5":groups["group-votes"]["5"]});
     let capture = sample(groups, Ok(responses())).finish(4, unused)?;
-    assert_eq!(capture.history, Availability::Complete);
-    assert!(!capture.has_marks);
-    assert!(serde_json::from_slice::<Value>(&capture.bytes)?["pooled"].is_null());
+    assert_eq!(capture.aggregates.history, Availability::Complete);
+    assert!(capture.aggregates.marks.is_empty());
+    assert!(serde_json::from_slice::<Value>(&capture.bytes()?)?["pooled"].is_null());
     Ok(())
 }
 
@@ -178,10 +183,10 @@ fn absent_flags_are_distinguishable_from_no_marks() -> Result<()> {
             r.marked = flag;
         }
         let captured = sample(grouped(), Ok(rows)).finish(4, unused)?;
-        let v: Value = serde_json::from_slice(&captured.bytes)?;
+        let v: Value = serde_json::from_slice(&captured.bytes()?)?;
         assert_eq!(v["missing-flags"], flag.is_none());
         assert_eq!(v["history"], "complete");
-        assert!(!captured.has_marks);
+        assert!(captured.aggregates.marks.is_empty());
     }
     Ok(())
 }
@@ -195,13 +200,13 @@ fn hidden_and_unassigned_marks_alone_cannot_trigger_a_vector_build() -> Result<(
         }
     }
     let captured = sample(grouped(), Ok(rows)).finish(4, |_, _, _| 0.75)?;
-    assert_eq!(captured.history, Availability::Complete);
-    assert!(!captured.has_marks);
+    assert_eq!(captured.aggregates.history, Availability::Complete);
+    assert!(captured.aggregates.marks.is_empty());
     Ok(())
 }
 
 #[test]
-fn conflicting_latest_choices_and_invalid_storage_refuse_the_capture() {
+fn conflicting_latest_choices_are_refused_by_the_strict_reducer() {
     for reverse in [false, true] {
         let mut rows = responses();
         rows.push(stored(A, 3, T, Pass, true));
@@ -214,9 +219,27 @@ fn conflicting_latest_choices_and_invalid_storage_refuse_the_capture() {
             Some("conflicting latest responses")
         );
     }
-    let mut rows = responses();
-    rows[0].raw = None;
-    assert!(sample(grouped(), Ok(rows)).finish(4, unused).is_err());
+}
+
+#[test]
+fn undecodable_vote_discards_the_entire_history_and_keeps_the_committed_counts() -> Result<()> {
+    for raw in [None, Some(i16::MIN), Some(i16::MAX)] {
+        for groups in [grouped(), json!({})] {
+            let mut rows = responses();
+            // Corrupt vote fixture: only values no storage convention can encode.
+            rows[0].raw = raw;
+            rows.reverse();
+            let capture = sample(groups.clone(), Ok(rows)).finish(4, unused)?;
+            assert_eq!(capture.aggregates.history, Availability::Undecodable);
+            let expected = sample(groups, Err(Availability::Undecodable)).finish(4, unused)?;
+            assert_eq!(capture.bytes()?, expected.bytes()?);
+            let v: Value = serde_json::from_slice(&capture.bytes()?)?;
+            assert_eq!(v["history"], "undecodable");
+            assert_eq!(v["marks"], json!([]));
+            assert!(v["pooled"].is_null());
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -252,15 +275,15 @@ fn disagreeing_totals_drop_all_marks_and_leave_math_unchanged() -> Result<()> {
         let mut groups = grouped();
         groups["group-votes"]["9"]["votes"][tid] = replacement.clone();
         let capture = sample(groups, Ok(responses())).finish(4, hand)?;
-        assert_eq!(capture.history, Availability::GroupMismatch);
-        assert!(!capture.has_marks);
-        let v: Value = serde_json::from_slice(&capture.bytes)?;
+        assert_eq!(capture.aggregates.history, Availability::GroupMismatch);
+        assert!(capture.aggregates.marks.is_empty());
+        let v: Value = serde_json::from_slice(&capture.bytes()?)?;
         assert_eq!(v["group-votes"]["9"]["votes"][tid], replacement);
     }
     let mut rows = responses();
     rows.push(stored(B, 6, T, Pass, false));
     let capture = sample(grouped(), Ok(rows)).finish(4, |_, _, _| 0.25)?;
-    assert_eq!(capture.history, Availability::GroupMismatch);
+    assert_eq!(capture.aggregates.history, Availability::GroupMismatch);
     Ok(())
 }
 
@@ -269,9 +292,9 @@ fn history_caps_and_timeouts_never_publish_partial_counts() -> Result<()> {
     for reason in [Availability::Limited, Availability::Timeout] {
         for groups in [grouped(), json!({})] {
             let capture = sample(groups, Err(reason)).finish(4, unused)?;
-            let v: Value = serde_json::from_slice(&capture.bytes)?;
-            assert_eq!(capture.history, reason);
-            assert!(!capture.has_marks);
+            let v: Value = serde_json::from_slice(&capture.bytes()?)?;
+            assert_eq!(capture.aggregates.history, reason);
+            assert!(capture.aggregates.marks.is_empty());
             assert!(v["pooled"].is_null());
             assert_eq!(v["visible"], json!([3, 4, 7]));
         }
@@ -294,13 +317,10 @@ fn membership_raw_bytes_and_serialized_bytes_have_separate_limits() -> Result<()
     let mut small = pending();
     small.limits.source.max_bytes = small.projection.len() as u64 - 1;
     assert!(small.finish(4, hand).is_err());
-    let len = pending().finish(4, hand)?.bytes.len();
-    let mut exact = pending();
-    exact.limits.aggregate_bytes = len;
-    assert_eq!(exact.finish(4, hand)?.bytes.len(), len);
-    let mut small = pending();
-    small.limits.aggregate_bytes = len - 1;
-    assert!(small.finish(4, hand).is_err());
+    let capture = pending().finish(4, hand)?;
+    let len = capture.bytes()?.len();
+    assert_eq!(Buffer::encode(&capture.aggregates, len)?.len(), len);
+    assert!(Buffer::encode(&capture.aggregates, len - 1).is_err());
     assert!(pending().finish(0, unused).is_err());
     assert!(pending().finish(4, |_, _, _| f64::NAN).is_err());
     Ok(())
@@ -331,7 +351,7 @@ pub(crate) fn many_responses() -> Result<Captured> {
 #[test]
 fn many_participants_contribute_one_sorted_total_per_group_and_comment() -> Result<()> {
     let capture = many_responses()?;
-    let v: Value = serde_json::from_slice(&capture.bytes)?;
+    let v: Value = serde_json::from_slice(&capture.bytes()?)?;
     assert_eq!(
         v["marks"],
         json!([
@@ -361,14 +381,14 @@ fn a_mark_counts_on_the_first_capture_with_a_group() -> Result<()> {
         rows
     };
     let before = sample(groups.clone(), Ok(rows())).finish(4, unused)?;
-    assert!(!before.has_marks);
+    assert!(before.aggregates.marks.is_empty());
     groups["base-clusters"]["members"][1] = json!([B, OUTSIDE]);
     groups["group-votes"]["9"]["n-members"] = json!(3);
     groups["group-votes"]["9"]["votes"]["3"] = json!({"A":2,"D":1,"S":3});
     let after = sample(groups, Ok(rows())).finish(4, hand)?;
-    assert!(after.has_marks);
+    assert!(!after.aggregates.marks.is_empty());
     assert_eq!(
-        serde_json::from_slice::<Value>(&after.bytes)?["marks"],
+        serde_json::from_slice::<Value>(&after.bytes()?)?["marks"],
         json!([[9, 3, 0.25]])
     );
     Ok(())

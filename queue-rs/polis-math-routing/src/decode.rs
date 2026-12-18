@@ -247,8 +247,12 @@ pub fn pair_frames(
     }
     drop(p);
     filter_marks(&mut a);
+    // When marks went last, preserve the earlier reason for the absent
+    // receipt. A pin without usable marks is still invalid.
     ensure!(
         !a.marks.is_empty()
+            || (a.history == marks::Availability::ByteLimit
+                && matches!(c.embedding, embeddings::EmbeddingInput::Absent(_)))
             || matches!(
                 c.embedding,
                 embeddings::EmbeddingInput::Absent(embeddings::Absence::NotNeeded)
