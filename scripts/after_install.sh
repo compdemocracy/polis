@@ -59,13 +59,18 @@ fi
 
 echo "Retrieved pre-configured .env from SSM Parameter"
 
+SERVICE_FROM_FILE=$(cat /etc/app-info/service_type.txt)
 # The fetched document is the record. Split it before the first Compose
 # render or migration so the shared env file never contains report credentials.
 REPORT_SETTINGS=/opt/polis/service-settings
 printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
 unset PRE_CONFIGURED_ENV
-# A previous container keeps its mounted inode. Never reuse it on a new deploy.
-sudo rm -f "$REPORT_SETTINGS/routing-password"{,.new}
+# Only web services can still have the previous password mounted. Keep
+# their source in place until an atomic replacement or a successful restart.
+sudo rm -rf -- "$REPORT_SETTINGS/routing-password.new" || :
+if [ "$SERVICE_FROM_FILE" != "server" ]; then
+  sudo rm -rf -- "$REPORT_SETTINGS/routing-password" || :
+fi
 
 # --- Database Configuration and Environment Variables from Secrets Manager ---
 # Original logic and commands preserved
@@ -107,7 +112,6 @@ echo "Appending DATABASE_URL to .env"
 printf "\nDATABASE_URL=%s\n" "$DATABASE_URL" | sudo tee -a .env > /dev/null
 
 # Original service detection
-SERVICE_FROM_FILE=$(cat /etc/app-info/service_type.txt)
 echo "DEBUG: Service type read from /etc/app-info/service_type.txt: [$SERVICE_FROM_FILE]"
 
 case "$SERVICE_FROM_FILE" in
@@ -254,14 +258,18 @@ routing_reader() {
 # API user (65534) can read the single file mounted from it.
 routing_password() {
   local file="$REPORT_SETTINGS/routing-password"
-  trap 'sudo rm -f "$REPORT_SETTINGS/routing-password.new"' EXIT
+  trap 'sudo rm -f "$REPORT_SETTINGS/routing-password.new" || :' EXIT
   if ! printf '%s' "$SECRET_JSON" | jq -er '.routing_weights_password | select(type=="string" and length>0)' |
       sudo tee "$file.new" >/dev/null; then
     if [ "${PIPESTATUS[2]}" = 0 ]; then READER=missing; else READER=withdrawn; fi
-  elif ! (sudo chmod 0400 "$file.new" && sudo chown 65534 "$file.new" && sudo mv -f "$file.new" "$file"); then
+  # A restart with a missing bind source may have left an empty directory.
+  # If it comes back during the rename, never mount it as a password file.
+  elif ! (sudo chmod 0400 "$file.new" && sudo chown 65534 "$file.new" &&
+          (sudo test ! -d "$file" || sudo rmdir "$file") &&
+          sudo mv -f "$file.new" "$file" && sudo test -f "$file"); then
     READER=withdrawn
   fi
-  sudo rm -f "$file.new"
+  sudo rm -f "$file.new" || :
   trap - EXIT
 }
 
@@ -351,7 +359,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   if [ "$POST_VOTES_SELECTED" = 1 ] || [ "$POST_COMMENTS_SELECTED" = 1 ]; then
     WRITERS_SELECTED=1
   fi
-  if [ "$POST_VOTES_SELECTED" = 1 ] && READER=$(routing_reader); then
+  if [ "$POST_VOTES_SELECTED" = 1 ] && READER=$(routing_reader) && [ "$READER" != withdrawn ]; then
     routing_password
   fi
   unset WEB_MODEL
@@ -1143,6 +1151,9 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       exit 1
     fi
   fi
+  if [ "$READER" != writer ] && [ "$READER" != both ]; then
+    sudo rm -rf -- "$REPORT_SETTINGS/routing-password" || :
+  fi
   # A shadow is selected (votesShadow, commentsShadow or both), so the shadow
   # service's start is a requirement of this deploy. It was removed with the
   # rust-api profile above; with neither selected, it stays removed.
@@ -1427,16 +1438,25 @@ start_jobs_worker() { # its name in the deploy log, its service, its switch
   local name=$1 service=$2 switch=$3 id state lines
   echo "$switch=1: starting the $name ($service)"
   local REPORT_OVERRIDE=""
-  if [ "$service" = scores-worker ] && grep -Eq '^POLIS_JOBS_ROUTING_RULES=.*divisive-gic' .env; then
-    REPORT_OVERRIDE='services:
+  if [ "$service" = scores-worker ]; then
+    # Ask Compose to resolve the rules and optional limit. Only the choice
+    # of settings comes back, never the model or its connection strings.
+    local choice shadow='services:
   scores-worker:
     environment:
       - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}'
-    # The worker distinguishes an absent limit from an empty one.
-    if grep -Eq '^POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=.+' .env; then
-      REPORT_OVERRIDE+='
+    local limit='
       - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}'
-    fi
+    choice=$(printf '%s\n' "$shadow$limit" |
+      timeout -k 5 10 "${COMPOSE[@]}" -f - --profile scores-worker config --format json 2>/dev/null |
+      jq -er '.services["scores-worker"].environment |
+        select((.POLIS_JOBS_ROUTING_RULES // "") | contains("divisive-gic")) |
+        if (.POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES // "") == "" then "default" else "limit" end' 2>/dev/null) || choice=""
+    # An empty limit would override the worker's default.
+    case "$choice" in
+      default) REPORT_OVERRIDE=$shadow ;;
+      limit) REPORT_OVERRIDE=$shadow$limit ;;
+    esac
   fi
   if report_compose up -d "$service" --no-build --force-recreate; then
     sleep 10

@@ -778,11 +778,11 @@ This example comes from the library. It illustrates the format and selects no de
 
 Use the scores worker settings above with `POLIS_JOBS_ROUTING_WORKER=1` and `POLIS_JOBS_ROUTING_EVERY_UPDATES=1`. Web `MATH_ENV` must match `MATH_PYTHON_ENV` (default `python`, passed to the worker as `POLIS_JOBS_ROUTING_MATH_ENV`).
 
-The three connection lines stay in the shared settings file. Both workers use `POLIS_MATH_QUEUE_DATABASE_URL`. The read service gets `POLIS_API_NEXT_COMMENT_DATABASE_URL` through its usual environment file.
+The three connection lines stay in the shared settings file. Both workers use `POLIS_MATH_QUEUE_DATABASE_URL`. The read service gets `POLIS_API_NEXT_COMMENT_DATABASE_URL` through its usual environment file. The third line, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`, depends on which readers are enabled.
 
 **Which login to use.** With the web readers off, including when only the scores worker is on, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` can name the vote shadow's comparison login, a member of `polis_routing_reader` with its password in the URL. Before enabling paired vote replies, replace that value with the passwordless primary URL for the dedicated `polis_routing_latest_reader` login. The shadow still receives the configured URL. It never gets the paired reader's password file.
 
-On each web deploy with the paired vote rule selected, the hook writes a fresh password file in a directory accessible only to root on the host. Only the API user can read the mounted file in the container. Clearing the rule or removing the password field removes the file on the next deploy.
+On each web deploy with the paired vote rule selected and a valid reader URL, the hook replaces the password file atomically in a directory accessible only to root on the host. Only the API user can read the mounted file in the container. If the rule is cleared, the password field is missing or the reader is withdrawn, the hook removes the old file after replacing the web services.
 
 **The loader's login.** An administrator creates the login once and grants it membership only in the existing reader role. Substitute the login name, connection limit and password.
 
@@ -807,7 +807,9 @@ For paired draws on GET too, select `nextComment`, set `POLIS_API_NEXT_COMMENT_R
 | Worker and web rule text, math labels or list sizes differ | Follows its own settings | The web services use the ordinary weighted draw. |
 | Partial web settings, different reply rules or lists, or missing `routing_weights_password` | Follows its own settings | The affected services use the ordinary weighted draw. |
 
-After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. The result never changes deployment success. A missing password field gives `routing_reader_password_missing`. If the field is present but the hook withholds the reader, for example because the URL includes a password, the reason is `routing_reader_withdrawn`.
+After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. An older image or a check that fails to answer within the time limit gives `<service>: routing settings refused check_unavailable`. With no paired rule configured, validation prints no routing line. The result never changes deployment success.
+
+A missing password field gives `routing_reader_password_missing`. If the hook withholds the reader, for example because the URL includes a password, it skips writing the password and reports `routing_reader_withdrawn`.
 
 Each affected web service logs `routing_weights_not_started` once at startup. Look for the same reason in deploy validation and under `postVotesStoredWeights.reason` or `nextCommentStoredWeights.reason` in `/health`. The existing checks on routes, writer switches and separation of comparison credentials still apply.
 

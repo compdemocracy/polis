@@ -75,12 +75,14 @@ FAKES = {
     "yum": RECORD,
     # The fetch of the signing keys waits between tries; the tests do not.
     "sleep": RECORD,
+    "timeout": '#!/bin/bash\n[ "$1 $2 $3" = "-k 5 10" ] || exit 2\nshift 3\nexec "$@"\n',
     "systemctl": RECORD,
     # `ps -a --services` names the services that still have a container in
     # this project (on the Delphi box, after `down`: the profile-gated ones).
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
     "docker-compose": RECORD
+                      + 'case "$*" in *" -f - --profile scores-worker config --format json") cat >/dev/null; printf "%s\\n" "$FAKE_SCORES_MODEL"; exit;; esac\n'
                       + 'case "$*" in *" -f - up -d --no-deps --no-build --force-recreate polis-api") cat > "$HOME/api-start.json";; *" -f - run --rm --no-deps -T --name "*" polis-api-writers --check-vote-writer") cat > "$HOME/api-check.json";; *" -f - "*) cat >/dev/null;; esac\n'
                       # The candidate image's vote writer check, a stand-in that
                       # follows its interface: one line, "vote writer check: ok"
@@ -362,7 +364,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
             jwks_switches_on=None, jwks_uri=None, jwks_body=None, jwks_fetch_failure=False, jwks_invalid=False,
             jwks_settings_wrong=None, jwks_stale=None, jwks_settings_missing=None, fakes=None,
             routing_settings_elsewhere=None, previous_env=None, writer_env=None, main_writer_env=None, nginx_env=None,
-            shadow_env=None, previous_password=None, **kw):
+            shadow_env=None, previous_password=None, hook_path=None, **kw):
     root, env = _box(tmp_path, service_type, **kw)
     env.update(fakes or {})
     # The composed model both writer plans read from: routes on nginx-proxy,
@@ -459,7 +461,10 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
         settings = root / "opt/polis/service-settings"
         settings.mkdir(parents=True, mode=0o700)
         for old in ("routing-password", "routing-password.new"):
-            (settings / old).write_bytes(previous_password)
+            if previous_password == "dir":
+                (settings / old).mkdir()
+            else:
+                (settings / old).write_bytes(previous_password)
     if previous_env is not None:
         checkout = root / "opt/polis/polis"
         checkout.mkdir(parents=True, exist_ok=True)
@@ -495,7 +500,7 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
     if (helper.parent / "vote-writer-probe.py").exists():
         rules.append(("scripts/vote-writer-probe.py", str(helper.parent / "vote-writer-probe.py"), 1))
     rules.append(("set -eo pipefail", 'set -eo pipefail\necho "$$" > "$HOME/hook.pid"', 1))
-    return _run(tmp_path, HOOK_PATH, rules, root, env)
+    return _run(tmp_path, hook_path or HOOK_PATH, rules, root, env)
 
 
 def _writer_on(routes):
@@ -3720,6 +3725,92 @@ def test_both_writers_on_share_one_writers_service_override_block(tmp_path):
     assert len(_check_calls(log)) == 1
 
 
+def _generated_files(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _service_starts(log):
+    return [c[c.index("up -d "):] for c in _compose(log) if "up -d " in c]
+
+
+def _scores_model(record):
+    from io import StringIO
+    from dotenv import dotenv_values
+    from test_compose_math_env import _environment
+
+    values = dotenv_values(stream=StringIO(record), interpolate=False)
+    env = _environment("docker-compose.yml", "scores-worker", values)
+    env["POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES"] = values.get("POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES", "")
+    return json.dumps({"services": {"scores-worker": {"environment": env}}})
+
+
+def test_failed_deploy_keeps_the_old_writers_password_mount(tmp_path):
+    proc, log = _deploy(tmp_path, "server", previous_password=b"previous",
+                        pull_failure_ref=IMAGES["migrate"])
+    assert proc.returncode != 0
+    assert "--profile rust-api down" not in _compose(log)
+    settings = _box_dir(tmp_path).parent / "service-settings"
+    assert (settings / "routing-password").read_bytes() == b"previous"
+    assert not (settings / "routing-password.new").exists()
+
+
+def test_password_cleanup_failure_does_not_fail_service_replacement(tmp_path, monkeypatch):
+    monkeypatch.setitem(FAKES, "sudo", '''#!/bin/bash
+if [[ "$1" == rm && "${!#}" == */routing-password* ]]; then
+  echo "cleanup ${!#}" >> "$FAKE_LOG"
+  exit 1
+fi
+exec "$@"
+''')
+    proc, log = _deploy(tmp_path, "server", previous_password=b"previous")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _service_starts(log) == UNCHANGED["server"]
+    password = _box_dir(tmp_path).parent / "service-settings/routing-password"
+    assert _calls(log, "cleanup") == [f"{password}.new", str(password)]
+    assert log.index(f"cleanup {password}") > log.index(f"docker-compose {COMPOSE_FILES}{UNCHANGED['server'][0]}")
+
+
+@pytest.mark.parametrize("case", [
+    "off", "shadow", "scores", "export", "spaces", "repeated", "quoted",
+])
+def test_deployment_files_and_service_starts_match_edge(tmp_path, case):
+    # Use the same bundle and command fakes for both hooks, even in archives.
+    edge = _find("delphi/tests/fixtures/after_install.768006e5a.sh.txt")
+    assert edge is not None
+    role = "server" if case in ("off", "shadow") else "delphi"
+    routes = "votesShadow" if case == "shadow" else ""
+    queue = "POLIS_MATH_QUEUE_DATABASE_URL"
+    url = "postgres://math@db.invalid/test"
+    rule = '{"rule":"divisive-gic/1"}'
+    lines = ["POLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test",
+             f"{queue}={url}"]
+    shadow = {}
+    if case in ("shadow", "scores"):
+        shadow["POLIS_API_ROUTING_WEIGHTS_DATABASE_URL"] = _SCORES_LOGIN
+        lines.extend([SCORES_WORKER_ON, f"POLIS_JOBS_ROUTING_RULES={rule}\tbase-counts:lag-0",
+                      f"POLIS_API_ROUTING_WEIGHTS_DATABASE_URL={_SCORES_LOGIN}",
+                      "RUST_API_ROUTES=votesShadow"])
+    elif case != "off":
+        lines[1] = {
+            "export": f"export {queue}={url}",
+            "spaces": f" {queue} = {url}",
+            "repeated": f"{queue}=postgres://old@db.invalid/test\n{queue}={url}",
+            "quoted": f'{queue}="{url}"',
+        }[case]
+        lines.extend([MATH_WORKER_ON, f"POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE={rule}"])
+
+    record = "\n".join(lines)
+    fakes = {"FAKE_SCORES_MODEL": _scores_model(record)} if case == "scores" else {}
+
+    def run(path, hook):
+        proc, log = _deploy(path, role, hook_path=hook, env_extra=record,
+                            rust_api_routes=routes, shadow_env=shadow, fakes=fakes)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return _generated_files(_box_dir(path).parent), _service_starts(log)
+
+    assert run(tmp_path / "current", HOOK_PATH) == run(tmp_path / "edge", edge)
+
+
 # Pin all files produced by the hook, including the ordinary report split,
 # so these tests work in release archives without a Git history.
 def _deployment_files(role, record, writer, workers):
@@ -3753,7 +3844,8 @@ def _deployment_files(role, record, writer, workers):
 
 @pytest.mark.parametrize("case", [
     "off", "shadow", "scores", "export", "repeated", "quoted", "missing", "different",
-    "votes", "both", "get-off", "withdrawn", "clear",
+    "votes", "both", "get-off", "withdrawn", "clear", "directory",
+    "scores-export", "scores-quoted", "scores-default", "scores-overridden",
 ])
 def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, monkeypatch, case):
     import yaml
@@ -3790,12 +3882,21 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
     routes = ""
     lines = [next_url, f"{queue}={math}"]
     shadow, writer, main = {}, {}, {}
-    if case in ("scores", "export", "repeated", "quoted"):
+    if case.startswith("scores") or case in ("export", "repeated", "quoted"):
         workers.append("math-worker")
         lines.extend([MATH_WORKER_ON, "POLIS_JOBS_MATH_CONVERSATIONS=1", "MATH_ENV=python",
                       "POLIS_JOBS_CA_FILE=/etc/polis/rds-ca.pem", "POLIS_JOBS_HOST_ALLOWLIST=db.invalid"])
-        if case == "scores":
+        if case.startswith("scores"):
             workers.append("scores-worker")
+            if case == "scores-export":
+                scores[3] = "export " + scores[3]
+                scores[-1] = "export " + scores[-1]
+            elif case == "scores-quoted":
+                scores[3] = f"POLIS_JOBS_ROUTING_RULES='{rule}\tbase-counts:lag-0'"
+            elif case == "scores-default":
+                scores.pop()
+            elif case == "scores-overridden":
+                scores.append('POLIS_JOBS_ROUTING_RULES={"rule":"uniform"}')
             lines.extend(scores)
         else:
             lines.append(f"{vote}_RULE={rule}")
@@ -3822,21 +3923,27 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
     record = "\n".join(lines)
     root = _box_dir(tmp_path).parent
     settings = root / "service-settings"
+    fakes = _writer_on(routes)
+    if "scores-worker" in workers:
+        fakes["FAKE_SCORES_MODEL"] = _scores_model(record)
     proc, log = _deploy(tmp_path, role, env_extra=record, rust_api_routes=routes,
-                        writer_env=writer, main_writer_env=main, shadow_env=shadow, fakes=_writer_on(routes),
-                        previous_password=b"previous",
+                        writer_env=writer, main_writer_env=main, shadow_env=shadow, fakes=fakes,
+                        previous_password="dir" if case == "directory" else b"previous",
                         previous_env=(f"{vote}_RULE={rule}\n" + "\n".join(scores)).encode() if case == "clear" else None)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert marker not in proc.stdout + proc.stderr + "\n".join(log)
     assert _SCORES_LOGIN not in proc.stdout + proc.stderr + "\n".join(log)
     expected = _deployment_files(role, record, bool(writer), workers)
-    if writer and case != "missing":
+    if case == "withdrawn":
+        assert not _calls(log, "chown")
+        assert not any("routing_weights_password" in call for call in _calls(log, "jq"))
+    if writer and case not in ("missing", "withdrawn"):
         expected["service-settings/routing-password"] = (marker + "\n").encode()
         assert settings.stat().st_mode & 0o777 == 0o700
         assert (settings / "routing-password").stat().st_mode & 0o777 == 0o400
         assert _calls(log, "chown") == [f"65534 {settings}/routing-password.new"]
-    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == expected
-    starts = [c[c.index("up -d "):] for c in _compose(log) if "up -d " in c]
+    assert _generated_files(root) == expected
+    starts = _service_starts(log)
     assert starts == (UNCHANGED[role] + ([POLIS_API_UP] if routes else []) +
                       ([WRITERS_UP] if writer else []) + ([SHADOW_UP] if case == "shadow" else []) +
                       [f"up -d {name} --no-build --force-recreate" for name in workers])
@@ -3846,12 +3953,16 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
         assert _math_worker_wrong(shared) == ""
         for name in workers:
             assert _environment("docker-compose.yml", name, shared)["QUEUE_DATABASE_URL"] == math
-        if case == "scores":
+        if "scores-worker" in workers:
             assert _scores_worker_wrong(shared) == ""
-            assert yaml.safe_load((tmp_path / "scores-start.yml").read_text()) == {"services": {
-                "scores-worker": {"environment": [
-                    "POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}",
-                    "POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}"]}}}
+            start = tmp_path / "scores-start.yml"
+            if case == "scores-overridden":
+                assert not start.exists()
+            else:
+                inputs = ["POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}"]
+                if case != "scores-default":
+                    inputs.append("POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}")
+                assert yaml.safe_load(start.read_text()) == {"services": {"scores-worker": {"environment": inputs}}}
     if case == "shadow":
         assert _environment("docker-compose.yml", "polis-api-shadow", shared)[url] == _SCORES_LOGIN
         assert not (tmp_path / "api-start.json").exists()

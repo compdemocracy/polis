@@ -36,6 +36,9 @@ def probe(tmp_path, role='server', state='running false none', http=0, missing=F
     script=tmp_path/'validate.sh';script.write_text(source)
     fakes={
         'sudo':'exec "$@"',
+        'timeout':'''[ "$1 $2 $3" = "-k 5 10" ] || exit 2
+shift 3
+exec "$@"''',
         'sleep':'echo "$*" >> "$CALLS.sleep"',
         'docker-compose':'''shift 4
 case "$*" in *"config --format json"*) [ "$CONFIG_STATUS" != 0 ] || printf '%s\\n' "$WRITER_MODEL"; exit "$CONFIG_STATUS";; esac
@@ -51,7 +54,10 @@ case "$1" in
      fi
      [ "$MISSING" = 1 ] || case " $ABSENT " in *" ${@: -1} "*) ;; *)
        case "${@: -1}" in delphi-derived-worker) echo "$DERIVED_IDS";; polis-api) echo rust;; polis-api-writers) echo writers;; polis-api-shadow) echo shadow;; polis-api-shadow-reads) echo reads;; *) echo owned;; esac ;; esac ;;
- exec) case "$*" in *polis-api:5100*) echo rust >> "$CALLS"; echo "$# ${@: -1}" >> "$CALLS.rust"; exit "$RUST_HTTP";;
+ exec) case "$*" in
+       "exec -T -e POLIS_JOBS_ROUTING_WORKER=0 scores-worker polis-routing-jobs --check-routing-settings 1")
+         echo scores-worker >> "$CALLS.check"; echo "routing settings ok";;
+       *polis-api:5100*) echo rust >> "$CALLS"; echo "$# ${@: -1}" >> "$CALLS.rust"; exit "$RUST_HTTP";;
        *polis-api-writers:5103*) echo writers >> "$CALLS"; echo "$# ${@: -1}" >> "$CALLS.writers"; exit "$WRITERS_HTTP";;
        *polis-api-shadow-reads:5102*) echo reads >> "$CALLS"; echo "${@: -3}" >> "$CALLS.reads"; exit "$READS_HTTP";;
        *polis-api-shadow:5101*) echo shadow >> "$CALLS"; echo "${!#}" >> "$CALLS.comments"; exit "$SHADOW_HTTP";;
@@ -62,6 +68,7 @@ case "$1" in
         # container's creation environment (RUNNING_ENV). With real_writer_jq,
         # so is the reading of the requested settings.
         'jq':'''if [ "$1" = -se ]; then PATH=/usr/bin:/bin exec jq "$@"; fi
+case "$*" in *POLIS_JOBS_ROUTING_RULES*) PATH=/usr/bin:/bin exec jq "$@";; esac
 if [ "$REAL_WRITER_JQ" = 1 ]; then case "$*" in *POLIS_API_POST_VOTES_CONVERSATIONS*) PATH=/usr/bin:/bin exec jq "$@";; esac; fi
 cat >/dev/null
 case "$*" in *x-derived-report-only*) echo "$REQUESTED_SCOPE";; *POLIS_API_START*) echo "$START";;
@@ -108,6 +115,36 @@ def test_the_delphi_box_requires_the_services_the_real_hook_names(tmp_path):
     p = probe(tmp_path, role='delphi')
     assert p.returncode == 0, p.stderr
     assert (tmp_path/'calls.ps').read_text().split() == ['delphi', 'math-python'] * 3 + ['delphi-derived-worker']
+
+
+@pytest.mark.parametrize("case", ["export", "quoted", "overridden", "unavailable"])
+def test_scores_check_uses_the_composed_rules(tmp_path, case):
+    from dotenv import dotenv_values
+
+    key = "POLIS_JOBS_ROUTING_RULES"
+    rule = '{"rule":"divisive-gic/1"}'
+    lines = {
+        "export": f"export {key}={rule}",
+        "quoted": f"{key}='{rule}'",
+        "overridden": f'{key}={rule}\n{key}={{"rule":"uniform"}}',
+        "unavailable": f"{key}={rule}",
+    }
+    record = tmp_path / ".env"
+    record.write_text(f"POLIS_JOBS_ROUTING_WORKER=1\n{lines[case]}\n")
+    env = dotenv_values(record, interpolate=False)
+    model = {"services": {"scores-worker": {"environment": env}}}
+    p = probe(tmp_path, role="delphi", writer_model=json.dumps(model),
+              config_status=int(case == "unavailable"))
+    assert p.returncode == 0, p.stderr
+    checks = tmp_path / "calls.check"
+    reports = [line for line in p.stdout.splitlines() if ": routing settings" in line]
+    if case in ("export", "quoted"):
+        assert checks.read_text().splitlines() == ["scores-worker"]
+        assert reports == ["scores-worker: routing settings ok"]
+    else:
+        assert not checks.exists()
+        assert reports == ([] if case == "overridden" else
+                           ["scores-worker: routing settings refused check_unavailable"])
 
 
 # The free-only Delphi shadow is optional work and never named in
