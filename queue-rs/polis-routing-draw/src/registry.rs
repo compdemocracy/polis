@@ -915,14 +915,14 @@ const DIVISIVE_GIC_PARAMS: &[ParamDoc] = &[
     ParamDoc {
         name: "n",
         default: "none",
-        allowed: "positive u32, extremity only",
+        allowed: "2, extremity only",
         meaning: "number of leading components",
         source: "fitted map",
     },
     ParamDoc {
         name: "r",
         default: "none",
-        allowed: "positive finite number, extremity only",
+        allowed: "[0.25, 4], extremity only",
         meaning: "scale multiplying the root mean square length",
         source: "platform setting",
     },

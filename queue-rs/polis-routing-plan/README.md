@@ -759,6 +759,8 @@ Tests: `tests/stored.rs` (`stored_plan_round_trips_bit_for_bit`, `read_plan_draw
 Use the registry to read the configured `divisive-gic/1` text and
 check its fixed policy, `base-counts:lag-0`. Pass the resulting
 `DivisiveGicParams` to both the builder and reader.
+For extremity the platform requires n = 2 and ¼ ≤ r ≤ 4, while replay
+accepts any positive component count and any finite r > 0.
 
 `PairPlan::from_counts(&params, &inputs)` calls `divisive_gic_1` and moves
 the ordered `(CommentId, TicketPair)` rows into the plan. The group frame

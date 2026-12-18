@@ -558,7 +558,7 @@ fn paired_inputs_and_ticket_counts_do_not_panic() {
                     marks: &[],
                     ..i
                 };
-                for (n, r) in [(0, x), (1, 1.0), (1, x), (u32::MAX, 1.0)] {
+                for (n, r) in [(0, x), (1, 1.0), (1, x), (2, 1.0), (2, x), (u32::MAX, 1.0)] {
                     let v = DivisiveGicSettings {
                         early: EarlyTerm::Extremity { n, r },
                         ..params.settings()

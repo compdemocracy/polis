@@ -174,6 +174,24 @@ fn grouped_counts_give_the_hand_calculated_chances_before_and_at_the_cutoff() {
 }
 
 #[test]
+fn paired_reader_refuses_replay_only_extremity_even_with_a_matching_digest() {
+    use polis_routing_draw::params::EarlyTerm;
+    let params = DivisiveGicParams::new(DivisiveGicSettings {
+        early: EarlyTerm::Extremity { n: 2, r: 1.0 },
+        ..configured().settings()
+    })
+    .unwrap();
+    let plain = params.to_plain();
+    let read = |text: &str| PairPlan::read(&bytes(text), &source(), &params);
+    assert_eq!(read(&plain).unwrap().to_stored(), bytes(&plain));
+    for (n, r) in [(1, 1.0), (3, 1.0), (4, 1.0), (2, 0.125), (2, 8.0)] {
+        let bad = plain.replace(r#""n":2,"r":1.0"#, &format!(r#""n":{n},"r":{r:?}"#));
+        assert!(DivisiveGicParams::from_plain(&bad).is_err());
+        assert_eq!(read(&bad), Err(StoredRefusal::InvalidRule));
+    }
+}
+
+#[test]
 fn paired_header_binds_the_early_form_component_count_and_scale() {
     use polis_routing_draw::params::EarlyTerm;
     use polis_routing_plan::{Counts, CurrentGroupFrame, DivisiveGicInputs, GroupId, MetaComments};

@@ -922,9 +922,32 @@ impl DivisiveGicSettings {
     }
 }
 
+/// The math job publishes two components today. Raising n requires changing that job first.
+const PLATFORM_EXTREMITY_COMPONENTS: u32 = 2;
+/// The smallest extremity scale in the replay sweep.
+const PLATFORM_EXTREMITY_R_MIN: f64 = 0.25;
+/// The largest extremity scale in the replay sweep.
+const PLATFORM_EXTREMITY_R_MAX: f64 = 4.0;
+
 impl DivisiveGicParams {
     pub fn new(v: DivisiveGicSettings) -> Result<Self, ParamError> {
         v.validate_replay()?;
+        if let EarlyTerm::Extremity { n, r } = v.early {
+            if n != PLATFORM_EXTREMITY_COMPONENTS {
+                return Err(ParamError {
+                    name: "n",
+                    value: n.to_string(),
+                    allowed: "2",
+                });
+            }
+            within(
+                "r",
+                r,
+                PLATFORM_EXTREMITY_R_MIN,
+                PLATFORM_EXTREMITY_R_MAX,
+                "[0.25, 4]",
+            )?;
+        }
         within("p", v.p, 0.0625, 0.5, "[0.0625, 0.5]")?;
         within("b", v.b, 0.075, 0.3, "[0.075, 0.3]")?;
         within("l", v.l, 0.3, 1.2, "[0.3, 1.2]")?;

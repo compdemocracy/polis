@@ -112,6 +112,8 @@ settings, including the pinned source and model. The rule fixes
 The final parameter is required. Write `"early":"spread"` or, for
 example, `"early":{"extremity":{"n":2,"r":1.0}}`. The form, component
 count and scale enter the rule digest. Component rows stay with the scorer.
+For extremity the platform requires n = 2 and ¼ ≤ r ≤ 4, while replay
+accepts any positive component count and any finite r > 0.
 
 `StoredPair::read(bytes, expected_source, params)` accepts
 `routing-plan-stored/2` only when the stored rule text matches

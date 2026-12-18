@@ -890,8 +890,9 @@ The registry requires the full canonical spelling from
 The ordinary early ceiling is max(w, o + 1) × (1 + s(b + l)).
 The required final parameter follows the model. The test point uses
 `"early":"spread"`. An example with two components is
-`"early":{"extremity":{"n":2,"r":1.0}}`. Both n and r
-are required for extremity. The scale r is independent of the usual
+`"early":{"extremity":{"n":2,"r":1.0}}`. For extremity the platform
+requires n = 2 and ¼ ≤ r ≤ 4, while replay accepts any positive component
+count and any finite r > 0. The scale r is independent of the usual
 importance rate. Neither n nor r has a default.
 Replay also allows p or d equal to one, Count, zero boosts, zero strength,
 self only (k = 0), and metadata below or at that ceiling.
@@ -919,8 +920,8 @@ self only (k = 0), and metadata below or at that ceiling.
 | `source_policy` | `delphi-shadow` | `delphi-shadow` | source of the closed embedding set | served Delphi embeddings |
 | `model` | Granite multilingual r2 | pinned revision at width 384 | model identity including revision and width | Delphi embedding model registry |
 | `early` | `spread` | `spread` or `extremity` | early term X | group shares or principal components |
-| `n` | none | positive u32, extremity only | number of leading components | fitted map |
-| `r` | none | positive finite number, extremity only | scale multiplying the root mean square length | platform setting |
+| `n` | none | 2, extremity only | number of leading components | fitted map |
+| `r` | none | [0.25, 4], extremity only | scale multiplying the root mean square length | platform setting |
 
 The defaults of `symmetric/1`, `gic-mean/1`, `gic-geomean/1` and
 `symmetric-gic/1` are listed in `tests/golden/defaults-manifest-3.json`, and

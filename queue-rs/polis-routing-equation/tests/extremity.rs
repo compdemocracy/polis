@@ -383,6 +383,40 @@ fn without_embeddings_only_the_own_mark_contributes_to_either_column() {
 }
 
 #[test]
+fn platform_extremity_bounds_leave_wider_settings_for_replay() {
+    let spread = DivisiveGicParams::default();
+    for (n, r, field) in [
+        (1, 1.0, "n"),
+        (3, 1.0, "n"),
+        (4, 1.0, "n"),
+        (2, 0.25_f64.next_down(), "r"),
+        (2, 4.0_f64.next_up(), "r"),
+    ] {
+        let settings = DivisiveGicSettings {
+            early: EarlyTerm::Extremity { n, r },
+            ..spread.settings()
+        };
+        settings.validate_replay().unwrap();
+        let error = DivisiveGicParams::new(settings).unwrap_err();
+        assert_eq!(error.name, field);
+        let plain = spread.to_plain().replace(
+            r#""spread""#,
+            &serde_json::to_string(&settings.early).unwrap(),
+        );
+        assert_eq!(ParamSet::from_plain(&plain), Err(Refusal::Param(error)));
+    }
+    for r in [0.25, 1.0, 4.0] {
+        let plain = spread.to_plain().replace(
+            r#""spread""#,
+            &format!(r#"{{"extremity":{{"n":2,"r":{r:?}}}}}"#),
+        );
+        let p = DivisiveGicParams::from_plain(&plain).unwrap();
+        assert_eq!(p.settings().early, EarlyTerm::Extremity { n: 2, r });
+        assert_eq!(p.to_plain(), plain);
+    }
+}
+
+#[test]
 fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
     let spread = DivisiveGicParams::default();
     let plain = spread.to_plain();
