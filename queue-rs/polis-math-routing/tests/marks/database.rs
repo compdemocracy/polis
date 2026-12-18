@@ -3,8 +3,9 @@ use crate::{
     marks::{self, Availability, Captured, Limits},
     measured, visible,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use polis_pca_kmeans::votes::{StorageConvention, VoteChoice};
+use polis_queue_adapter::math::votes::PAGE_ROWS;
 use polis_routing_plan::SourceLimits;
 use postgres::{Client, Config, IsolationLevel, NoTls, Transaction, config::Host, types::ToSql};
 use serde_json::{Value, json};
@@ -73,7 +74,7 @@ impl Database {
     }
 }
 
-fn snapshot(client: &mut Client) -> Result<Transaction<'_>> {
+fn worker_snapshot(client: &mut Client) -> Result<Transaction<'_>> {
     let mut tx = client
         .build_transaction()
         .read_only(true)
@@ -81,8 +82,14 @@ fn snapshot(client: &mut Client) -> Result<Transaction<'_>> {
         .start()?;
     tx.batch_execute(
         "SET LOCAL ROLE polis_math_worker; SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='1s';
-        SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL enable_seqscan=off",
+        SET LOCAL max_parallel_workers_per_gather=0",
     )?;
+    Ok(tx)
+}
+
+fn snapshot(client: &mut Client) -> Result<Transaction<'_>> {
+    let mut tx = worker_snapshot(client)?;
+    tx.batch_execute("SET LOCAL enable_seqscan=off")?;
     Ok(tx)
 }
 
@@ -230,9 +237,86 @@ fn timeout_discards_history_and_preserves_the_read_only_snapshot() -> Result<()>
 fn explain(tx: &mut Transaction<'_>, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result<Value> {
     let query =
         format!("EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY, TIMING OFF, FORMAT JSON) {sql}");
-    let plan: Value = tx.query_one(&query, args)?.try_get(0)?;
+    let mut plan: Value = tx.query_one(&query, args)?.try_get(0)?;
     eprintln!("{plan}");
-    Ok(plan)
+    Ok(plan[0]["Plan"].take())
+}
+
+// Actual Rows counts output, even when a scan discards most of the table.
+// Check the index condition and discarded rows as well as the result size.
+fn zid_scan<'a>(scan: &'a Value, table: &str, rows: i64) -> &'a Value {
+    assert_eq!(scan["Relation Name"], table, "{scan}");
+    assert_eq!(scan["Actual Loops"], 1, "{scan}");
+    assert_eq!(scan["Actual Rows"], rows, "{scan}");
+    assert!(scan["Filter"].is_null(), "{scan}");
+    let index = match scan["Node Type"].as_str() {
+        Some("Index Scan" | "Index Only Scan") => scan,
+        Some("Bitmap Heap Scan") => {
+            assert_eq!(scan["Rows Removed by Index Recheck"], 0, "{scan}");
+            let index = &scan["Plans"][0];
+            assert_eq!(index["Node Type"], "Bitmap Index Scan", "{scan}");
+            assert_eq!(index["Actual Loops"], 1, "{scan}");
+            assert_eq!(index["Actual Rows"], rows, "{scan}");
+            index
+        }
+        _ => panic!("expected an indexed read of {table}: {scan}"),
+    };
+    assert!(
+        index["Index Cond"]
+            .as_str()
+            .is_some_and(|c| c.contains("zid =")),
+        "{scan}"
+    );
+    index
+}
+
+fn check_plans(tx: &mut Transaction<'_>, n: i64) -> Result<()> {
+    explain(
+        tx,
+        marks::GROUPS_SQL,
+        &[&1_i32, &"example", &5_i64, &8192_i32],
+    )?;
+    let moderation = explain(tx, visible::MODERATION_SQL, &[&1_i32])?;
+    let index = zid_scan(&moderation, "conversations", 1);
+    assert_eq!(index["Index Name"], "conversations_zid_key");
+
+    let comments = explain(tx, visible::COMMENTS_SQL, &[&1_i32, &40001_i64])?;
+    assert_eq!(comments["Node Type"], "Limit");
+    let index = zid_scan(&comments["Plans"][0], "comments", 4);
+    assert!(
+        index["Index Name"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("comments_zid_"))
+    );
+
+    // At T the page boundary splits a timestamp tie. Beyond T the same
+    // limit must stop the scan at the overflow row, even with more to read.
+    for (t, rows) in [(100_i64, n), (101, n + 1)] {
+        let plan = explain(tx, marks::HISTORY_SQL, &[&1_i32, &t, &(n + 1)])?;
+        assert_eq!(plan["Node Type"], "Limit");
+        assert_eq!(plan["Actual Rows"], rows);
+        assert_eq!(plan["Temp Written Blocks"], 0);
+        assert!(!plan.to_string().contains("\"Node Type\":\"Sort\""));
+        let scan = &plan["Plans"][0];
+        // The limit must consume the ordered scan directly. A bitmap
+        // would have to collect the whole range before returning a row.
+        assert_eq!(scan["Index Name"], "votes_zid_created_idx", "{plan}");
+        zid_scan(scan, "votes", rows);
+        assert!(
+            scan["Index Cond"]
+                .as_str()
+                .is_some_and(|c| c.contains("created <=")),
+            "{plan}"
+        );
+        // Allow a heap visit per row and a page of slack for the B-tree.
+        // Count misses too so the bound is independent of cache warmth.
+        let blocks = scan["Shared Hit Blocks"].as_i64().context("missing hits")?
+            + scan["Shared Read Blocks"]
+                .as_i64()
+                .context("missing reads")?;
+        assert!(blocks <= n + i64::from(PAGE_ROWS), "{plan}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -240,16 +324,25 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
     let db = Database::new()?;
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;
-    let n = polis_queue_adapter::math::votes::PAGE_ROWS + 1;
+    let n = PAGE_ROWS + 1;
+    writer.batch_execute(
+        "INSERT INTO conversations(zid,owner) SELECT z,1000 FROM generate_series(3,1000) z;
+         INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick)
+         SELECT z,'example','{}',100,5 FROM generate_series(2,1000) z;
+         INSERT INTO participants(zid,uid) SELECT z,1000 FROM generate_series(2,1000) z;
+         INSERT INTO comments(zid,pid,uid,txt)
+         SELECT z,0,1000,'comment ' || t FROM generate_series(2,1000) z, generate_series(1,4) t;",
+    )?;
+    // Four larger conversations share every timestamp through the fence.
     writer.execute(
         "INSERT INTO votes(zid,pid,tid,vote,created)
-        SELECT 1,p,0,$1,100 FROM generate_series(1,$2::int) p",
+        SELECT 1,p,0,$1,1 + p % 100 FROM generate_series(1,$2::int) p",
         &[&encoded(VoteChoice::Agree), &n],
     )?;
     writer.execute(
         "INSERT INTO votes(zid,pid,tid,vote,created)
-        SELECT 2,p,0,$1,100 FROM generate_series(1,$2::int) p",
-        &[&encoded(VoteChoice::Disagree), &(n * 10)],
+        SELECT z,p,0,$1,1 + p % 100 FROM generate_series(1,$2::int) p, generate_series(2,5) z",
+        &[&encoded(VoteChoice::Disagree), &(n * 20)],
     )?;
     // Make the time fence selective even within the conversation.
     writer.execute(
@@ -257,7 +350,9 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
         SELECT 1,p,0,$1,101 FROM generate_series(1,$2::int) p",
         &[&encoded(VoteChoice::Agree), &(n * 10)],
     )?;
-    writer.batch_execute("ANALYZE votes; ANALYZE comments; ANALYZE math_main")?;
+    writer.batch_execute(
+        "ANALYZE votes; ANALYZE comments; ANALYZE conversations; ANALYZE math_main",
+    )?;
     let (bytes, peak) = measured(|| capture(&mut reader, limits(n as u32))?.bytes());
     let bytes = bytes?;
     let value: Value = serde_json::from_slice(&bytes)?;
@@ -276,38 +371,12 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
         Availability::Limited
     );
 
+    // Check both normal planning and the capture session's existing settings.
+    let mut tx = worker_snapshot(&mut reader)?;
+    check_plans(&mut tx, i64::from(n))?;
+    tx.commit()?;
     let mut tx = snapshot(&mut reader)?;
-    explain(
-        &mut tx,
-        marks::GROUPS_SQL,
-        &[&1_i32, &"example", &5_i64, &8192_i32],
-    )?;
-    explain(&mut tx, visible::MODERATION_SQL, &[&1_i32])?;
-    explain(&mut tx, visible::COMMENTS_SQL, &[&1_i32, &40001_i64])?;
-    let plan = explain(
-        &mut tx,
-        marks::HISTORY_SQL,
-        &[&1_i32, &100_i64, &(i64::from(n) + 1)],
-    )?;
-    fn indexed(node: &Value) -> bool {
-        let kind = node["Node Type"].as_str().unwrap_or_default();
-        if node["Relation Name"] == "votes" {
-            assert!(
-                matches!(kind, "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan"),
-                "{node}"
-            );
-        }
-        let mut found = matches!(kind, "Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
-            && node["Index Name"] == "votes_zid_created_idx";
-        for child in node["Plans"].as_array().into_iter().flatten() {
-            found |= indexed(child);
-        }
-        found
-    }
-    assert!(indexed(&plan[0]["Plan"]), "{plan}");
-    assert_eq!(plan[0]["Plan"]["Actual Rows"], n);
-    assert_eq!(plan[0]["Plan"]["Temp Written Blocks"], 0);
-    assert!(!plan.to_string().contains("\"Node Type\":\"Sort\""));
+    check_plans(&mut tx, i64::from(n))?;
     tx.commit()?;
     Ok(())
 }

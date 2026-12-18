@@ -53,10 +53,15 @@ CROSS JOIN LATERAL (
 ) p
 WHERE m.zid = $1 AND m.math_env = $2 AND bounded.doc IS NOT NULL LIMIT 1"#;
 
-/// The range is served by votes_zid_created_idx. No latest-per-pair sort
-/// before the limit. The extra row detects an incomplete history.
+/// A single-element equality keeps both ordering keys useful to PostgreSQL.
+/// With plain zid = $1 it can discard the constant sort key and walk the
+/// global created index, filtering other conversations before the limit.
+/// `votes_zid_created_idx` supplies both keys. Pages resume the same portal,
+/// so ties need no further SQL ordering. `latest` resolves them after release.
 pub const HISTORY_SQL: &str = "SELECT pid, tid, created, vote, high_priority
-    FROM public.votes WHERE zid = $1 AND created IS NOT NULL AND created <= $2
+    FROM public.votes
+    WHERE zid = ANY (ARRAY[$1::integer]) AND created IS NOT NULL AND created <= $2
+    ORDER BY zid, created
     LIMIT $3";
 
 /// Supplied by admission. The projection limit includes unredacted membership.
