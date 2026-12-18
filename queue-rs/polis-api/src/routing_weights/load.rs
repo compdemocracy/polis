@@ -1,12 +1,12 @@
-//! The loader: stored routing weights read through migration 000051's view
-//! (`math_routing_weights`) on the loader's own single connection, and held
+//! The loader: stored routing weights read through migration 000061's view
+//! (`math_routing_weights_latest`) on the loader's own single connection, and held
 //! in the cache.
 //!
 //! - **Its own thread and its own connection.** `spawn` runs the loader on
 //!   one OS thread of its own (never a tokio worker). It holds at most one
 //!   connection, opened from its own setting
 //!   (`POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`, a login granted only
-//!   `polis_routing_reader`; absent, the loader does not start), shared with
+//!   `polis_routing_latest_reader`; absent, the loader does not start), shared with
 //!   no pool a vote, a comment or a next-comment request uses.
 //! - **An event, or the start of a connection; nothing else.** On every
 //!   connect the loader first `LISTEN`s on the routing-weights channel, then
@@ -29,9 +29,9 @@
 //! - **Read, check, hold.** The statement returns, per chain, the newest
 //!   result among the chains of that key (the active chain's first, else the
 //!   newest stopped or superseded chain's), and its output only when it is
-//!   no longer than the reader accepts (`MAX_STORED_BYTES`). The output's
+//!   no longer than the configured reader accepts. The output's
 //!   SHA-256 is checked, the stored plan read with the draw crate's reader
-//!   (`StoredPlan::read`), and its rule checked against the chain's
+//!   (`StoredPlan::read` or `HeldPlan::read_pair`), and its rule checked against the chain's
 //!   configured rule; then it is held with its stated update and chain state.
 //! - **Its own login, and nothing wider.** The connection logs in with the
 //!   loader's own password file (`POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE`;
@@ -58,11 +58,17 @@
 //! projection, compute or build a plan, read a vote, keep a clock that
 //! decides freshness, or note anything for a request.
 
-use super::cache::{PlanRef, Poisoned, RoutingWeightsCache};
+use super::cache::{HeldMeta, PlanRef, Poisoned, RoutingWeightsCache};
+#[cfg(all(test, feature = "db-tests"))]
+#[path = "pair_load_tests.rs"]
+mod pair_load_tests;
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::{HeldPlan, Refused, StatedUpdate, WeightsKey, retry_delay_ns};
 use polis_routing_draw::chain::{ChainKey, ChainState, NOTIFY_CHANNEL, Notice, routing_chain_key};
-use polis_routing_draw::{MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, StoredPlan};
+use polis_routing_draw::{
+    DivisiveGicParams, MAX_PREFETCH_BYTES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, SourceId,
+    StoredPlan,
+};
 use postgres::Client;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,7 +157,9 @@ WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key))
 SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, r.order_key::int8 AS order_key, \
  r.output_sha256, r.chain_state, \
  CASE WHEN jsonb_typeof(r.facts->'math_tick') = 'number' \
- THEN left(r.facts->>'math_tick', 20) END AS math_tick \
+ THEN left(r.facts->>'math_tick', 20) END AS math_tick, \
+ CASE WHEN jsonb_typeof(r.facts->'plan_source') = 'string' \
+ THEN left(r.facts->>'plan_source', 65) END AS plan_source \
 FROM want w CROSS JOIN LATERAL ( \
  SELECT v.job_id, v.order_key, v.output_sha256, v.chain_state, v.facts \
  FROM public.math_routing_weights_latest v \
@@ -169,6 +177,8 @@ SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, uuid_send(r.root_job_i
  THEN left(r.facts->>'math_tick', 20) END AS math_tick, \
  CASE WHEN jsonb_typeof(r.facts->'skipped_updates') = 'number' \
  THEN left(r.facts->>'skipped_updates', 20) END AS skipped_updates, \
+ CASE WHEN jsonb_typeof(r.facts->'plan_source') = 'string' \
+ THEN left(r.facts->>'plan_source', 65) END AS plan_source, \
  octet_length(r.output)::int8 AS output_len, \
  CASE WHEN octet_length(r.output) <= $4::int4 THEN r.output END AS output \
 FROM want w CROSS JOIN LATERAL ( \
@@ -314,6 +324,7 @@ struct DirtyRetry {
 
 /// The loader.
 pub(crate) struct Loader {
+    pair: Option<DivisiveGicParams>,
     connector: Connector,
     env: String,
     chains: BTreeMap<WeightsKey, Chain>,
@@ -327,7 +338,7 @@ pub(crate) struct Loader {
     last_verified: Option<Instant>,
     log: LogSink,
     dirty: BTreeMap<WeightsKey, DirtyRetry>,
-    refused_meta: BTreeMap<WeightsKey, super::cache::HeldMeta>,
+    refused_meta: BTreeMap<WeightsKey, HeldMeta>,
 }
 
 /// The named backoff after a failed read, with this process's jitter.
@@ -346,6 +357,7 @@ impl Loader {
         cache: Arc<RoutingWeightsCache>,
     ) -> Self {
         Self {
+            pair: None,
             connector,
             env,
             chains: chains.into_iter().map(|c| (c.key(), c)).collect(),
@@ -361,6 +373,11 @@ impl Loader {
             dirty: BTreeMap::new(),
             refused_meta: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_pair(mut self, pair: Option<DivisiveGicParams>) -> Self {
+        self.pair = pair;
+        self
     }
 
     pub(crate) fn stats(&self) -> Arc<Stats> {
@@ -607,32 +624,12 @@ impl Loader {
             for row in &rows {
                 let Some(key) = row_key(row) else { continue };
                 seen.insert(key);
-                let Ok(job_bytes) = row.try_get::<_, Vec<u8>>("job_id") else {
+                let Some(meta) = self.metadata(row) else {
                     let _ = self.cache.evict(&key)?;
+                    self.refused_meta.remove(&key);
                     continue;
                 };
-                let Ok(job_id): Result<[u8; 16], _> = job_bytes.try_into() else {
-                    let _ = self.cache.evict(&key)?;
-                    continue;
-                };
-                let Ok(sha_str) = row.try_get::<_, String>("output_sha256") else {
-                    let _ = self.cache.evict(&key)?;
-                    continue;
-                };
-                let Some(output_sha) = decode_sha256_hex(&sha_str) else {
-                    let _ = self.cache.evict(&key)?;
-                    continue;
-                };
-                let Some(chain_state) = row
-                    .try_get::<_, &str>("chain_state")
-                    .ok()
-                    .and_then(ChainState::parse)
-                else {
-                    let _ = self.cache.evict(&key)?;
-                    continue;
-                };
-                let meta = (job_id, output_sha, chain_state);
-                if chain_state != ChainState::Active || math_tick(row).is_none() {
+                if meta.chain_state != ChainState::Active || math_tick(row).is_none() {
                     // Inactive or missing-tick record: withdraw immediately
                     // (including same-job active -> stopped/superseded changes).
                     let _ = self.cache.evict(&key)?;
@@ -705,7 +702,13 @@ impl Loader {
             return Ok(Vec::new());
         }
         self.check_pass_budget(pass_deadline)?;
-        let per_row = u64::try_from(MAX_STORED_BYTES)
+        // Keep the original reservation for loaders serving only /1.
+        let limit = if self.pair.is_some() {
+            MAX_PREFETCH_BYTES
+        } else {
+            MAX_STORED_BYTES
+        };
+        let per_row = u64::try_from(limit)
             .unwrap_or(u64::MAX)
             .saturating_add(ROW_OVERHEAD);
         let all = per_row
@@ -742,7 +745,7 @@ impl Loader {
         };
         let zids: Vec<i32> = keys.iter().map(|k| k.zid).collect();
         let chain_keys: Vec<String> = keys.iter().map(|k| k.chain_key.to_hex()).collect();
-        let max = i32::try_from(MAX_STORED_BYTES).unwrap_or(i32::MAX);
+        let max = i32::try_from(limit).unwrap_or(i32::MAX);
         let io_dl = match pass_deadline {
             Some(dl) => (Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT).min(dl),
             None => Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT,
@@ -766,16 +769,10 @@ impl Loader {
                     // corrupt plan bytes, or rule mismatch).
                     let _ = cache.evict(&key)?;
                     self.dirty.remove(&key);
-                    if let Ok(jb) = row.try_get::<_, Vec<u8>>("job_id")
-                        && let Ok(jid) = <[u8; 16]>::try_from(jb)
-                        && let Ok(sha_s) = row.try_get::<_, String>("output_sha256")
-                        && let Some(sha) = decode_sha256_hex(&sha_s)
-                        && let Some(cs) = row
-                            .try_get::<_, &str>("chain_state")
-                            .ok()
-                            .and_then(ChainState::parse)
-                    {
-                        self.refused_meta.insert(key, (jid, sha, cs));
+                    if let Some(meta) = self.metadata(row) {
+                        self.refused_meta.insert(key, meta);
+                    } else {
+                        self.refused_meta.remove(&key);
                     }
                 }
                 refused += 1;
@@ -783,11 +780,7 @@ impl Loader {
             };
             let key = *held.key();
             let charge = held.charge();
-            let meta = (
-                held.update().job_id,
-                held.update().output_sha256,
-                held.update().chain_state,
-            );
+            let meta = HeldMeta::of(&held);
             let mut part = cache.reserve(charge)?;
             if part.is_none() && keys.len() == 1 && allow_evict_on_pressure {
                 let needed = all.saturating_add(CONNECTION_FIXED).saturating_add(charge);
@@ -932,43 +925,78 @@ impl Loader {
         (self.log)(&line.to_string());
     }
 
-    /// One row as a held plan, or `None` when anything in it is unusable: an
-    /// unknown chain, an inactive chain (`stopped` or `superseded`), a missing
-    /// numeric `facts.math_tick`, a malformed column, an output over the
-    /// reader's limit, a digest mismatch, corrupt plan bytes, or another rule.
+    // The worker publishes the full capture SHA-256 separately in facts.
+    // Both queries take one extra character so an overlong value cannot pass
+    // as its own 64-character prefix.
+    fn metadata(&self, row: &postgres::Row) -> Option<HeldMeta> {
+        let digest = |field: &str| {
+            ChainKey::parse_hex(row.try_get::<_, &str>(field).ok()?).map(|key| *key.as_bytes())
+        };
+        Some(HeldMeta {
+            job_id: row.try_get::<_, &[u8]>("job_id").ok()?.try_into().ok()?,
+            output_sha256: digest("output_sha256")?,
+            chain_state: ChainState::parse(row.try_get("chain_state").ok()?)?,
+            source: if self.pair.is_some() {
+                Some(digest("plan_source")?)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Decode before reserving the plan's charge or locking for installation.
     fn held(&self, row: &postgres::Row) -> Option<HeldPlan> {
-        let key = row_key(row)?;
-        let chain = self.chains.get(&key)?;
-        let chain_state = ChainState::parse(row.try_get::<_, &str>("chain_state").ok()?)?;
-        if chain_state != ChainState::Active {
-            return None;
-        }
-        let tick = math_tick(row)?;
-        let output: &[u8] = row.try_get::<_, Option<&[u8]>>("output").ok()??;
-        let digest: [u8; 32] = Sha256::digest(output).into();
-        let stated = ChainKey::parse_hex(row.try_get::<_, &str>("output_sha256").ok()?)?;
-        if stated.as_bytes() != &digest {
-            return None;
-        }
-        let plan = StoredPlan::read(output).ok()?;
-        if plan.rule_digest() != &chain.rule_digest {
+        let chain = self.chains.get(&row_key(row)?)?;
+        let meta = self.metadata(row)?;
+        if meta.chain_state != ChainState::Active {
             return None;
         }
         let update = StatedUpdate {
-            job_id: row.try_get::<_, &[u8]>("job_id").ok()?.try_into().ok()?,
+            job_id: meta.job_id,
             root_job_id: row
                 .try_get::<_, &[u8]>("root_job_id")
                 .ok()?
                 .try_into()
                 .ok()?,
             order_key: row.try_get("order_key").ok()?,
-            math_tick: Some(tick),
-            output_sha256: digest,
+            math_tick: Some(math_tick(row)?),
+            output_sha256: meta.output_sha256,
             skipped_updates: skipped_updates(row),
-            chain_state,
+            chain_state: meta.chain_state,
         };
-        Some(HeldPlan::new(key, update, plan))
+        decode_plan(
+            chain,
+            update,
+            row.try_get("output").ok()?,
+            meta.source,
+            self.pair.as_ref(),
+        )
     }
+}
+
+pub(super) fn decode_plan(
+    chain: &Chain,
+    update: StatedUpdate,
+    output: &[u8],
+    source: Option<[u8; 32]>,
+    pair: Option<&DivisiveGicParams>,
+) -> Option<HeldPlan> {
+    if let Some(params) = pair {
+        let source = SourceId::new(polis_routing_draw::chain::hex(&source?)).ok()?;
+        return HeldPlan::read_pair(
+            chain.key(),
+            update,
+            &chain.math_env,
+            output,
+            &source,
+            params,
+        );
+    }
+    if Sha256::digest(output).as_slice() != update.output_sha256 {
+        return None;
+    }
+    let plan = StoredPlan::read(output).ok()?;
+    (plan.rule_digest() == &chain.rule_digest).then(|| HeldPlan::new(chain.key(), update, plan))
 }
 
 /// Python's `math_tick` recorded in `facts.math_tick`, kept separate from
@@ -979,17 +1007,6 @@ fn math_tick(row: &postgres::Row) -> Option<i64> {
         .parse()
         .ok()
         .filter(|n| *n >= 0)
-}
-
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 /// How many math updates the job skipped, as its stored facts state it;

@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use contract::{AcceptedVote, DurableSuccess, FollowOn, FollowOnState, NotificationState};
 use polis_auth::{PostgresLookup, Uid, Zid, admission as join, participant, xid_account};
 use polis_queue_adapter::jobs::transport::Connector;
+use polis_routing_draw::cache::CachedPlan;
 use postgres::Client;
 use std::{
     sync::{
@@ -1499,13 +1500,44 @@ fn next_selecting(
     if let Some(observed) = observed.as_deref() {
         tids.retain(|tid| *tid != observed.voted);
     }
-    let stored_draw = if observed.is_none() && !tids.is_empty() {
-        a.stored_plan
-            .as_ref()
-            .and_then(|held| held.plan().draw(&tids, unit).ok())
-            .map(|plan_draw| (plan_draw.drawn().index(), plan_draw.drawn().random_n()))
-    } else {
-        None
+    let live_counts = |c: &mut Client| {
+        c.query_one(
+            "with v as (select * from votes_latest_unique where zid=$1 and pid=$2),
+         c as (select * from get_visible_comments($1)),
+         remaining as (select count(*) as n from c left join v on c.tid=v.tid where v.vote is null),
+         total as (select count(*) as n from c)
+         select remaining.n,total.n from remaining,total",
+            &[&a.zid, &a.pid],
+        )
+    };
+    let decode =
+        |row: postgres::Row| -> Result<(i64, i64)> { Ok((row.try_get(0)?, row.try_get(1)?)) };
+    enum Counts {
+        Paired(Result<(i64, i64)>),
+        Deferred(postgres::Row),
+    }
+    // Only a paired live draw needs counts up front. The vote is already
+    // committed, so reuse this reading unchanged even if the draw refuses.
+    let mut paired_counts = None;
+    let stored_draw = match a.stored_plan.as_ref().map(|held| held.plan()) {
+        _ if observed.is_some() || tids.is_empty() => None,
+        Some(CachedPlan::Pair(plan)) => {
+            let counts = decode(live_counts(c)?);
+            let pick = crate::routing_weights::draw::paired_tid(
+                plan,
+                &tids,
+                unit,
+                counts.as_ref().ok().copied(),
+            );
+            paired_counts = Some(counts);
+            pick.ok().map(|tid| (tid, None))
+        }
+        // Retain the original vote reply's position and random number for /1.
+        Some(CachedPlan::Single(plan)) => plan
+            .draw(&tids, unit)
+            .ok()
+            .map(|draw| (tids[draw.drawn().index()], Some(draw.drawn().random_n()))),
+        None => None,
     };
     let use_stored_only =
         observed.is_none() && a.stored_plan.is_some() && (tids.is_empty() || stored_draw.is_some());
@@ -1516,23 +1548,17 @@ fn next_selecting(
         let tick = snapshot.tick();
         (tick, Some(snapshot.validate()?))
     };
-    let counts = match observed.as_deref() {
-        None => c.query_one(
-            "with v as (select * from votes_latest_unique where zid=$1 and pid=$2),
-         c as (select * from get_visible_comments($1)),
-         remaining as (select count(*) as n from c left join v on c.tid=v.tid where v.vote is null),
-         total as (select count(*) as n from c)
-         select remaining.n,total.n from remaining,total",
-            &[&a.zid, &a.pid],
-        )?,
-        Some(observed) => c.query_one(
+    let counts = match (paired_counts, observed.as_deref()) {
+        (Some(counts), _) => Counts::Paired(counts),
+        (None, None) => Counts::Deferred(live_counts(c)?),
+        (None, Some(observed)) => Counts::Deferred(c.query_one(
             "with v as (select * from votes_latest_unique where zid=$1 and pid=$2),
          c as (select * from get_visible_comments($1)),
          remaining as (select count(*) as n from c left join v on c.tid=v.tid where v.vote is null and c.tid <> $3),
          total as (select count(*) as n from c)
          select remaining.n,total.n from remaining,total",
             &[&a.zid, &a.pid, &observed.voted],
-        )?,
+        )?),
     };
     if let Some(observed) = observed.as_deref_mut() {
         observed.candidates.clone_from(&tids);
@@ -1546,27 +1572,33 @@ fn next_selecting(
     if tids.is_empty() {
         return Ok(None);
     }
-    let (index, random) = match stored_draw {
+    let (chosen_tid, random) = match stored_draw {
         Some(pair) => pair,
         None => weights
             .as_deref()
             .context("missing fallback priority weights")?
-            .select(&tids, unit)?,
+            .select(&tids, unit)
+            .map(|(index, random)| (tids[index], Some(random)))?,
     };
     let selected = c.query_one(
         "select * from comments where zid=$1 and tid=$2",
-        &[&a.zid, &tids[index]],
+        &[&a.zid, &chosen_tid],
     )?;
     let mut row = comments::project(&selected)?
         .as_obj()
         .cloned()
         .context("invalid statement")?;
-    row.set("randomN", Js::Num(random));
-    let (remaining, total) = (counts.try_get::<_, i64>(0)?, counts.try_get::<_, i64>(1)?);
+    if let Some(random) = random {
+        row.set("randomN", Js::Num(random));
+    }
+    let (remaining, total) = match counts {
+        Counts::Paired(counts) => counts?,
+        Counts::Deferred(row) => decode(row)?,
+    };
     row.set("remaining", Js::Num(remaining as f64));
     row.set("total", Js::Num(total as f64));
     if let Some(observed) = observed {
-        observed.next_tid = Some(tids[index]);
+        observed.next_tid = Some(chosen_tid);
         observed.remaining = Some(remaining);
         observed.total = Some(total);
     }
@@ -1577,7 +1609,7 @@ fn next_selecting(
         // Optional translation failure keeps the selected statement, as Node
         // does. This SELECT uses the existing reads client/statement deadline,
         // after commit, with no provider, transaction or explicit lock.
-        stored_translations(c, a.zid, tids[index]).unwrap_or_default()
+        stored_translations(c, a.zid, chosen_tid).unwrap_or_default()
     } else {
         vec![]
     };

@@ -125,6 +125,7 @@ impl Start {
         log: LogSink,
     ) -> Self {
         Self {
+            pair: None,
             scores: Arc::new(StoredScores {
                 rule_digest,
                 started: OnceLock::new(),
