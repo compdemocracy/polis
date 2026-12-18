@@ -2,9 +2,9 @@
 //! PostgreSQL 17 holding the repository's whole release chain, applied by the
 //! migration runner. The worker's login is one role granted both
 //! `polis_queue_executor` and `polis_math_worker`, as migration 000051's own
-//! test grants it; the read pool's sessions read as `polis_math_worker`. Jobs are
-//! finished (or failed) by the math worker mode itself with a stand-in step,
-//! as the run is not built here. Run with `--features jobs-integration` and
+//! test grants it. The read pool's sessions read as `polis_math_worker`.
+//! The math worker runs a stand-in for admission tests and the real step
+//! for pinned batches. Run with `--features jobs-integration` and
 //! `POLIS_JOBS_TEST_DATABASE_URL` (a superuser DSN on a loopback port).
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1900,6 +1900,221 @@ mod paired {
         frames
             .with_inputs(None, |i| assert_eq!(i.marks.len(), 1))
             .unwrap();
+    }
+
+    // Use the shared graph admission and a claimed embedding node. The test
+    // supplies the served pointer directly to isolate the pinned batch.
+    fn closed_batch(db: &mut Db, ids: Vec<i32>) {
+        use polis_math_routing::embeddings::GRANITE;
+        use polis_queue_adapter::{
+            job_graph_contract::{Capability, Image, Step},
+            jobs::admission::admit,
+            math::sha256_hex,
+            shadow::graph,
+        };
+        let env = "shadow-test";
+        let scope = graph::scope(1);
+        let data = json!({"texts":["one","two","three"]});
+        let hash: String = db.scalar("SELECT public.pd_graph_hash($1)", &[&data]);
+        let adapter_sha256 = "b".repeat(64);
+        let image = Image {
+            code: "a".repeat(40),
+            runtime: "test".into(),
+            implementations: vec![Capability {
+                step: Step::Embeddings,
+                model: GRANITE.into(),
+                adapter_sha256: adapter_sha256.clone(),
+            }],
+        };
+        let spec = json!({"schema":"polis-job-graph/1","nodes":[{
+            "key":"embed","stage":"graph_embed","class":"delphi","inputs":[],"max_attempts":1,
+            "declared":{"snapshot":{"data":data,"sha256":hash},"code":image.code,
+            "model":GRANITE,"runtime":image.runtime,"seed":0,
+            "config":{"adapter_sha256":adapter_sha256},"mode":"full",
+            "memory_bytes":1048576,"work_units":100}
+        }]});
+        admit(&mut db.su, env, 1, &scope, "test", spec, &image, None).unwrap();
+        let (owner, batch) = (Uuid::new_v4(), Uuid::new_v4());
+        let claim: Value = db.scalar(
+            "SELECT public.pd_graph_claim($1,1::smallint,$2,$3,900,'delphi','graph_embed')",
+            &[&env, &owner, &batch],
+        );
+        assert_eq!(claim["outcome"], "owned");
+        let job = Uuid::parse_str(claim["job_id"].as_str().unwrap()).unwrap();
+        let epoch: i64 = claim["lease_epoch"].as_str().unwrap().parse().unwrap();
+        let token: &[&(dyn postgres::types::ToSql + Sync)] = &[&env, &job, &owner, &batch, &epoch];
+        db.su
+            .query_one(
+                "SELECT public.pd_embedding_put($1,$2,$3,$4,$5,$6,$7::int[],
+            ARRAY[sha256('a'),sha256('b'),sha256('c')],array_fill(1::real,ARRAY[3,384]))",
+                &[&env, &job, &owner, &batch, &epoch, &GRANITE, &ids],
+            )
+            .unwrap();
+        db.su
+            .query_one(
+                "SELECT public.pd_embedding_close($1,$2,$3,$4,$5,$6)",
+                &[&env, &job, &owner, &batch, &epoch, &GRANITE],
+            )
+            .unwrap();
+        let results: Value = db.scalar("SELECT public.pd_result_seal($1,$2,$3,$4,$5)", token);
+        let payload = json!({"results":results}).to_string();
+        let line = json!({"schema":"polis-job-artifact-manifest/1","job_id":job.to_string(),
+            "run_id":claim["run_id"],"attempt_id":batch.to_string(),"stage":"graph_embed",
+            "input_sha256":claim["graph_input_sha"],"outcome":"succeeded",
+            "output":{"role":"result","schema":"graph_embed/1","payload":payload,
+                      "sha256":sha256_hex(payload.as_bytes())}})
+        .to_string();
+        db.su
+            .execute(
+                "INSERT INTO public.polis_queue_logs(env,attempt_id,seq,stream,line)
+            VALUES($1,$2,0,'manifest',$3)",
+                &[&env, &batch, &line],
+            )
+            .unwrap();
+        db.su
+            .query_one(
+                "SELECT public.pq_end_attempt($1,$2,$3,$4,$5,'confirm_exit',NULL,true)",
+                token,
+            )
+            .unwrap();
+        let done: Value = db.scalar(
+            "SELECT public.pd_graph_finalize($1,$2,$3,$4,$5,'test',$6)",
+            &[
+                &env,
+                &job,
+                &owner,
+                &batch,
+                &epoch,
+                &sha256_hex(line.as_bytes()),
+            ],
+        );
+        assert_eq!(done["outcome"], "succeeded");
+        assert_eq!(db.su.execute("INSERT INTO public.delphi_graph_served(env,zid,scope_key,generation,artifact_id)
+            SELECT env,1,$3,1,artifact_id FROM public.delphi_artifacts WHERE env=$1 AND job_id=$2",
+            &[&env,&job,&scope]).unwrap(),1);
+    }
+
+    #[test]
+    fn cold_batch_survives_a_pointer_change_and_partial_coverage_keeps_own_marks() {
+        use polis_math_routing::step::RoutingStep;
+        let params = DivisiveGicParams::new(polis_routing_draw::DivisiveGicSettings {
+            k: 1,
+            ..DivisiveGicParams::default().settings()
+        })
+        .unwrap();
+        let settings = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        for (ids, complete) in [(vec![0, 1, 2], true), (vec![0, 2, 3], false)] {
+            let mut db = Db::new();
+            let mut data = grouped(&mut db);
+            // An unmarked second vote lowers this group's usual rate. With
+            // all vectors tied the unseen comment's nearest is comment 0.
+            db.su
+                .execute(
+                    "INSERT INTO votes(zid,pid,tid,vote,created,high_priority)
+                VALUES (1,81000001,2,$1,101,false)",
+                    &[&(StorageConvention::CURRENT.encode(VoteChoice::Agree) as i16)],
+                )
+                .unwrap();
+            data["group-votes"]["7"]["votes"]["2"] = json!({"A":1,"D":0,"S":1});
+            closed_batch(&mut db, ids);
+            db.math(1, LABEL, 4, 30, &data);
+            let job = the_one_admitted(&run_pass(&db, &settings));
+            let frames = stored_frames(&mut db, &job, &params);
+            assert!(matches!(frames.embedding, EmbeddingInput::Pinned(_)));
+            db.su
+                .batch_execute("DELETE FROM public.delphi_graph_served")
+                .unwrap();
+            let step = RoutingStep::configured(&settings);
+            let mut w = db.worker(RoutingStep::configured(&settings));
+            let lease = w.claim().unwrap().unwrap();
+            let ctx = store::job_context(w.db().unwrap(), &lease)
+                .unwrap()
+                .unwrap();
+            let read = step.read(&mut db.login(), &ctx).unwrap();
+            let cold = step.run(&ctx, read).unwrap();
+            assert_eq!(w.run_claimed(&lease).unwrap(), math::Outcome::Succeeded);
+            let row = store::result(&mut db.su, ENV, job.job_id).unwrap().unwrap();
+            assert_eq!(row.output, cold.output);
+            let pair =
+                polis_routing_draw::StoredPair::read(&row.output, frames.groups.source(), &params)
+                    .unwrap();
+            let unseen = pair.scores()[1].1;
+            if complete {
+                assert!(unseen.early() > params.w() && unseen.later() > params.w());
+            } else {
+                assert_eq!((unseen.early(), unseen.later()), (params.w(), params.w()));
+                // P = 3/4, X = 0, own M = 2/20. No nearby term on self either.
+                let own = 0.375 * (1.0 + 0.15 * (1.0 - (-0.2_f64).exp())).sqrt();
+                assert!((pair.scores()[0].1.early() - own).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn pruned_batch_fails_the_job_then_the_next_admission_records_absence() {
+        use polis_math_routing::step::RoutingStep;
+        let mut db = Db::new();
+        let params = DivisiveGicParams::default();
+        let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        let data = grouped(&mut db);
+        db.math(1, LABEL, 1, 1, &data);
+        let first = the_one_admitted(&run_pass(&db, &s));
+        assert!(matches!(
+            db.worker(RoutingStep::configured(&s)).pass().unwrap(),
+            Pass::Ran {
+                outcome: math::Outcome::Succeeded,
+                ..
+            }
+        ));
+        closed_batch(&mut db, vec![0, 1, 2]);
+        db.math(1, LABEL, 2, 2, &data);
+        let lost = the_one_admitted(&run_pass(&db, &s));
+        assert!(matches!(
+            stored_frames(&mut db, &lost, &params).embedding,
+            EmbeddingInput::Pinned(_)
+        ));
+        db.su
+            .query_one(
+                "SELECT public.pd_embedding_prune('shadow-test','conversation',1)",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            db.worker(RoutingStep::configured(&s)).pass().unwrap(),
+            Pass::Ran {
+                job_id: lost.job_id,
+                outcome: math::Outcome::Failed {
+                    code: capture::EMBEDDING_FAILURE.into(),
+                    state: "dead".into()
+                }
+            }
+        );
+        assert!(
+            store::result(&mut db.su, ENV, lost.job_id)
+                .unwrap()
+                .is_none()
+        );
+        let latest = |db: &mut Db| {
+            db.scalar::<Uuid>(
+                "SELECT job_id FROM math_routing_latest WHERE env=$1",
+                &[&ENV],
+            )
+        };
+        assert_eq!(latest(&mut db), first.job_id);
+        let again = the_one_admitted(&run_pass(&db, &s));
+        assert!(again.after_a_lost_job);
+        assert!(matches!(
+            stored_frames(&mut db, &again, &params).embedding,
+            EmbeddingInput::Absent(Absence::PreviousFailure)
+        ));
+        assert!(matches!(
+            db.worker(RoutingStep::configured(&s)).pass().unwrap(),
+            Pass::Ran {
+                outcome: math::Outcome::Succeeded,
+                ..
+            }
+        ));
+        assert_eq!(latest(&mut db), again.job_id);
     }
 
     #[test]

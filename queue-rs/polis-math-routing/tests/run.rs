@@ -2776,3 +2776,490 @@ fn a_connection_lost_under_the_notice_changes_nothing() {
     assert_eq!(listener.newest().0, 2);
     assert_eq!(counts(&told), (1, 1, 0));
 }
+
+// The paired selector, including a cold web read with no notification.
+mod paired {
+    use super::*;
+    use polis_math_routing::settings::{self, ScoreSettings};
+    use polis_pca_kmeans::votes::{StorageConvention, VoteChoice};
+    use polis_routing_draw::{
+        Column, DivisiveGicParams, DivisiveGicSettings, MAX_PREFETCH_BYTES, SourceId,
+        cache::{CachedPlan, HeldPlan, StatedUpdate, WeightsKey},
+        params::EarlyTerm,
+    };
+
+    fn config(db: &Db, early: EarlyTerm) -> ScoreSettings {
+        let params = DivisiveGicParams::new(DivisiveGicSettings {
+            h: 1,
+            d: 10,
+            early,
+            ..DivisiveGicParams::default().settings()
+        })
+        .unwrap();
+        let rules = format!("{}\tbase-counts:lag-0", params.to_plain());
+        let env = db.environment(&[], &[(settings::ENV_RULES, &rules)]);
+        let Load::Ready(_, s) = program::load(|k| env.get(k).cloned()).unwrap() else {
+            panic!("disabled")
+        };
+        s
+    }
+
+    fn admit_pair(db: &Db, s: &ScoreSettings) -> admission::Admitted {
+        let url = url_for(&db.name, LOGIN);
+        let again = url.clone();
+        let mut pool = ReadPool::new(
+            move || Ok(Client::connect(&url, NoTls)?),
+            move || Ok(Client::connect(&again, NoTls)?),
+        );
+        let report = admission::score_pass(&mut db.login(), &mut pool, s).unwrap();
+        assert_eq!(report.admitted().len(), 1, "{report:?}");
+        report.admitted()[0].clone()
+    }
+
+    fn worker(db: &Db, s: &ScoreSettings) -> math::Worker {
+        db.worker_with(Box::new(RoutingStep::configured(s)))
+    }
+
+    // Two groups of two split on the first comment and agree on the second.
+    // The third is metadata. The fourth is hidden but part of the fit.
+    fn conversation(db: &mut Db) -> Value {
+        db.su
+            .batch_execute(
+                "INSERT INTO participants(zid,uid) SELECT 1,max(uid) FROM users;
+            INSERT INTO comments(zid,pid,uid,txt,mod,active,is_meta)
+            SELECT 1,0,(SELECT max(uid) FROM users),'fixture '||i,1,i<3,i=2
+            FROM generate_series(0,3) i ORDER BY i",
+            )
+            .unwrap();
+        let votes = StorageConvention::CURRENT;
+        let agree = votes.encode(VoteChoice::Agree) as i16;
+        let disagree = votes.encode(VoteChoice::Disagree) as i16;
+        db.su
+            .execute(
+                "INSERT INTO votes(zid,pid,tid,vote,created,high_priority)
+             VALUES(1,10,0,$1,100,true),(1,11,0,$1,100,false),
+                   (1,12,0,$2,100,false),(1,13,0,$2,100,false),
+                   (1,10,1,$1,101,false),(1,11,1,$1,101,false),
+                   (1,12,1,$1,101,false),(1,13,1,$1,101,false)",
+                &[&agree, &disagree],
+            )
+            .unwrap();
+        let unanimous = db
+            .su
+            .query("SELECT vote::int FROM votes WHERE zid=1 AND tid=1", &[])
+            .unwrap();
+        assert_eq!(unanimous.len(), 4);
+        assert!(
+            unanimous
+                .iter()
+                .all(|r| votes.decode(r.get(0)) == Some(VoteChoice::Agree))
+        );
+        json!({
+            "base-clusters":{"id":[3,4],"members":[[10,11],[12,13]]},
+            "group-clusters":[{"id":7,"members":[3]},{"id":8,"members":[4]}],
+            "group-votes":{
+                "7":{"n-members":2,"votes":{"0":{"A":2,"D":0,"S":2},"1":{"A":2,"D":0,"S":2}}},
+                "8":{"n-members":2,"votes":{"0":{"A":0,"D":2,"S":2},"1":{"A":2,"D":0,"S":2}}}
+            },
+            "tids":[3,0,1],"pca":{"comps":[[0.0,-0.5,1.0],[-1.0,0.0,0.0]]}
+        })
+    }
+
+    fn load_pair(db: &Db, params: &DivisiveGicParams) -> HeldPlan {
+        let mut reader = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+        reader
+            .batch_execute("SET ROLE polis_routing_latest_reader")
+            .unwrap();
+        let key = chain::routing_chain_key_of_rule_text(ZID, LABEL, &params.to_plain());
+        let row = reader
+            .query_one(
+                &loader_statement(),
+                &[
+                    &ENV,
+                    &vec![ZID],
+                    &vec![key.to_hex()],
+                    &(MAX_PREFETCH_BYTES as i32),
+                ],
+            )
+            .unwrap();
+        let digest = |field: &str| chain::ChainKey::parse_hex(row.get(field)).unwrap();
+        let key = WeightsKey {
+            zid: row.get("zid"),
+            chain_key: digest("chain_key"),
+        };
+        let uuid = |field: &str| row.get::<_, &[u8]>(field).try_into().unwrap();
+        let update = StatedUpdate {
+            job_id: uuid("job_id"),
+            root_job_id: uuid("root_job_id"),
+            order_key: row.get("order_key"),
+            math_tick: Some(row.get::<_, &str>("math_tick").parse().unwrap()),
+            skipped_updates: Some(row.get::<_, &str>("skipped_updates").parse().unwrap()),
+            output_sha256: *digest("output_sha256").as_bytes(),
+            chain_state: chain::ChainState::parse(row.get("chain_state")).unwrap(),
+        };
+        let source = SourceId::new(digest("plan_source").to_hex()).unwrap();
+        HeldPlan::read_pair(key, update, LABEL, row.get("output"), &source, params)
+            .expect("web load")
+    }
+
+    #[test]
+    fn published_source_is_the_full_capture_digest_in_facts_and_bytes() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        for tick in [3, 7] {
+            db.python(tick, &data);
+            let job = admit_pair(&db, &s);
+            assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
+            let row = db.result(job.job_id);
+            let digest = row.facts["plan_source"].as_str().unwrap();
+            assert_eq!(digest.len(), 64);
+            assert!(
+                digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            assert_eq!(digest, sha256_hex(&db.input(&job.capture_digest)));
+            assert_eq!(row.facts["math_tick"].as_i64(), Some(tick));
+            let record = db.record(job.job_id);
+            assert_eq!(record.plan_source, digest);
+            assert_eq!(record.capture.source_id, job.source_id);
+            let held = load_pair(&db, &s.pairs[0]);
+            assert_eq!(held.update().math_tick, Some(tick));
+            assert_eq!(held.update().skipped_updates, Some(job.skipped_updates));
+            assert_eq!(held.update().job_id, *job.job_id.as_bytes());
+            let CachedPlan::Pair(pair) = held.plan() else {
+                panic!("wrong format")
+            };
+            assert_eq!(pair.source().as_str(), digest);
+        }
+    }
+
+    #[test]
+    fn votes_and_a_mark_give_the_hand_counted_draws_under_both_early_terms() {
+        let mut db = Db::new();
+        let data = conversation(&mut db);
+        // P = 13/16 for both comments. One mark among two responses
+        // contributes 2/10 in one group. There is no embedding source.
+        let lift = (1.0 + 0.15 * (1.0 - (-0.4_f64).exp())).sqrt();
+        // In half units the fitted lengths are 2, 1, 2 in stored order.
+        let rms = 3.0_f64.sqrt();
+        for (early, x0, x1) in [
+            (EarlyTerm::Spread, 0.5, 0.0),
+            (
+                EarlyTerm::Extremity { n: 2, r: 1.0 },
+                1.0 / (1.0 + rms),
+                2.0 / (2.0 + rms),
+            ),
+        ] {
+            let s = config(&db, early);
+            db.python(4, &data);
+            let job = admit_pair(&db, &s);
+            // A later update, changed flags and lost live marks must not alter this job.
+            db.python(5, &json!({}));
+            db.su
+                .batch_execute(
+                    "UPDATE votes SET high_priority=false; UPDATE comments SET active=false",
+                )
+                .unwrap();
+            assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
+            let held = load_pair(&db, &s.pairs[0]);
+            assert_eq!(held.update().math_tick, Some(4));
+            let CachedPlan::Pair(pair) = held.plan() else {
+                panic!("wrong format")
+            };
+            assert_eq!(pair.scores().len(), 3);
+            let meta = pair.scores()[2].1;
+            assert_eq!((meta.early(), meta.later()), (49.0, 1.0));
+            // Smoothed side shares are 3/4 and 1/4, then 3/4 twice.
+            for (stage, column, a, b) in [
+                (0, Column::Early, (0.5 + x0) * lift, 0.5 + x1),
+                (1, Column::Later, (0.5 + 3.0_f64.sqrt() / 4.0) * lift, 1.25),
+            ] {
+                let first = a / (a + b);
+                for unit in [0.0, 0.5, 0.9] {
+                    let draw = pair.draw(&[0, 1], unit, Some(stage)).unwrap();
+                    let (tid, chance) = if unit < first {
+                        (0, first)
+                    } else {
+                        (1, 1.0 - first)
+                    };
+                    assert_eq!((draw.column(), draw.tid()), (column, tid));
+                    assert!((draw.probability() - chance).abs() < 1e-12);
+                    assert!((draw.pick().total() - 13.0 / 16.0 * (a + b)).abs() < 1e-12);
+                }
+            }
+            db.su
+                .batch_execute(
+                    "UPDATE votes SET high_priority=true WHERE pid=10 AND tid=0;
+                UPDATE comments SET active=true WHERE tid<3",
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn stored_weight_fixtures_keep_identical_bytes_with_paired_settings() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        for (n, (name, doc)) in documents().into_iter().enumerate() {
+            db.python(10 * (n as i64 + 1), &doc);
+            let job = admit_one(&db);
+            let ctx = db.context(job.job_id);
+            let old = RoutingStep::new(SourceLimits::default());
+            let expected = old
+                .run(&ctx, old.read(&mut db.login(), &ctx).unwrap())
+                .unwrap();
+            assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
+            let result = db.result(job.job_id);
+            assert_eq!(result.output, expected.output, "{name}");
+            assert_eq!(
+                result.input_digest,
+                expected.input.as_deref().map(sha256_hex)
+            );
+            assert_eq!(result.facts, expected.facts);
+            assert_eq!(
+                stored_scores(&read_plan(&result)),
+                priorities(&doc),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_notice_still_allows_a_cold_web_load() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        db.python(2, &data);
+        let job = admit_pair(&db, &s);
+        let (dsn, cut) = cut_once(&db, Cut::Notify);
+        let mut w = db.worker_of(
+            Box::new(RoutingStep::configured(&s)),
+            &[("QUEUE_DATABASE_URL", &dsn)],
+        );
+        let notices = Arc::new(Notices::default());
+        w.after_commit(program::notify(notices.clone()));
+        assert_eq!(run_queued(&mut w), [job.job_id]);
+        assert!(cut.load(Ordering::SeqCst));
+        assert_eq!(counts(&notices), (0, 1, 0));
+        drop(w);
+        let held = load_pair(&db, &s.pairs[0]);
+        assert_eq!(held.update().job_id, *job.job_id.as_bytes());
+    }
+
+    fn latest(db: &mut Db) -> Uuid {
+        db.scalar(
+            "SELECT job_id FROM math_routing_latest WHERE env=$1 AND zid=$2",
+            &[&ENV, &ZID],
+        )
+    }
+
+    #[test]
+    fn lease_lost_while_scoring_leaves_the_previous_pair_current() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        db.python(1, &data);
+        let first = admit_pair(&db, &s);
+        run_queued(&mut worker(&db, &s));
+        db.python(2, &data);
+        let second = admit_pair(&db, &s);
+        let admin = url_for(&db.name, "postgres");
+        let mut w = db.worker_with(Box::new(During {
+            inner: RoutingStep::configured(&s),
+            with: move |ctx: &JobContext| {
+                expire(&mut Client::connect(&admin, NoTls).unwrap(), ctx.job_id());
+                None
+            },
+        }));
+        assert_eq!(
+            w.pass().unwrap(),
+            Pass::Ran {
+                job_id: second.job_id,
+                outcome: Outcome::Fenced
+            }
+        );
+        assert_eq!(latest(&mut db), first.job_id);
+        assert!(
+            store::result(&mut db.su, ENV, second.job_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM polis_queue_logs WHERE stream='manifest'"),
+            1
+        );
+    }
+
+    #[test]
+    fn restart_after_admission_claim_read_scoring_and_commit_recovers_from_postgres() {
+        for stage in ["admission", "claim", "read", "score", "commit"] {
+            let mut db = Db::new();
+            let s = config(&db, EarlyTerm::Spread);
+            let data = conversation(&mut db);
+            db.python(2, &data);
+            let initial = admit_pair(&db, &s);
+            let mut job = initial.clone();
+            if stage != "admission" {
+                let mut w = worker(&db, &s);
+                let lease = w.claim().unwrap().unwrap();
+                assert_eq!(lease.job_id, initial.job_id);
+                if stage != "claim" {
+                    let ctx = store::job_context(w.db().unwrap(), &lease)
+                        .unwrap()
+                        .unwrap();
+                    let step = RoutingStep::configured(&s);
+                    let read = step.read(w.db().unwrap(), &ctx).unwrap();
+                    if stage != "read" {
+                        let out = step.run(&ctx, read).unwrap();
+                        if stage == "commit" {
+                            assert!(matches!(
+                                store::finish(w.db().unwrap(), &lease, &ctx, &out).unwrap(),
+                                store::Finish::Succeeded { .. }
+                            ));
+                        }
+                    }
+                }
+                drop(w);
+                if stage != "commit" {
+                    expire(&mut db.su, initial.job_id);
+                    assert_eq!(db.count("SELECT count(*) FROM math_routing_latest"), 0);
+                    assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+                    job = admit_pair(&db, &s);
+                    assert!(job.after_a_lost_job);
+                    assert_eq!(job.capture_digest, initial.capture_digest);
+                }
+            }
+            let mut fresh = worker(&db, &s);
+            if stage == "commit" {
+                assert!(run_queued(&mut fresh).is_empty());
+            } else {
+                assert_eq!(run_queued(&mut fresh), [job.job_id]);
+            }
+            drop(fresh);
+            // No after-commit hook ran. A cold loader needs only the pointer.
+            assert_eq!(
+                load_pair(&db, &s.pairs[0]).update().job_id,
+                *job.job_id.as_bytes()
+            );
+            assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 1);
+            let row = db.result(job.job_id);
+            db.su
+                .batch_execute("DELETE FROM math_main; UPDATE comments SET active=false")
+                .unwrap();
+            let ctx = db.context(job.job_id);
+            let step = RoutingStep::configured(&s);
+            let read = step.read(&mut db.login(), &ctx).unwrap();
+            let again = step.run(&ctx, read).unwrap();
+            assert_eq!(row.output, again.output, "{stage}");
+            assert_eq!(row.facts, again.facts);
+            assert_eq!(row.input_digest, again.input.as_deref().map(sha256_hex));
+        }
+    }
+
+    #[test]
+    fn competing_finishes_commit_one_result_and_one_pointer() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        db.python(4, &data);
+        let job = admit_pair(&db, &s);
+        let lease = worker(&db, &s).claim().unwrap().unwrap();
+        let ctx = db.context(job.job_id);
+        let step = RoutingStep::configured(&s);
+        let read = step.read(&mut db.login(), &ctx).unwrap();
+        let out = step.run(&ctx, read).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let finish = |mut client: Client| {
+            barrier.wait();
+            store::finish(&mut client, &lease, &ctx, &out).unwrap()
+        };
+        let (one, two) = (db.login(), db.login());
+        let results = std::thread::scope(|scope| {
+            let other = scope.spawn(|| finish(one));
+            [finish(two), other.join().unwrap()]
+        });
+        assert!(results.contains(&store::Finish::Succeeded {
+            output_sha256: sha256_hex(&out.output)
+        }));
+        assert!(results.contains(&store::Finish::Fenced));
+        assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 1);
+        assert_eq!(
+            db.count("SELECT count(*) FROM polis_queue_logs WHERE stream='manifest'"),
+            1
+        );
+        assert_eq!(latest(&mut db), job.job_id);
+    }
+
+    #[test]
+    fn newer_publication_rolls_back_the_entire_finish() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        db.python(1, &data);
+        let first = admit_pair(&db, &s);
+        run_queued(&mut worker(&db, &s));
+        db.python(2, &data);
+        let second = admit_pair(&db, &s);
+        let lease = worker(&db, &s).claim().unwrap().unwrap();
+        let ctx = db.context(second.job_id);
+        let step = RoutingStep::configured(&s);
+        let read = step.read(&mut db.login(), &ctx).unwrap();
+        let out = step.run(&ctx, read).unwrap();
+        // Inject a higher publication order after the previous result was
+        // verified. Keep the view joined to a complete, loadable result.
+        db.su
+            .batch_execute(
+                "BEGIN; UPDATE math_job_results SET order_key=9;
+            UPDATE math_routing_latest SET order_key=9; COMMIT",
+            )
+            .unwrap();
+        let before = db.count("SELECT count(*) FROM math_job_inputs");
+        assert_eq!(
+            store::finish(&mut db.login(), &lease, &ctx, &out).unwrap(),
+            store::Finish::Refused("routing_latest_not_advanced".into())
+        );
+        assert_eq!(db.count("SELECT count(*) FROM math_job_inputs"), before);
+        assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 1);
+        assert_eq!(
+            db.count("SELECT count(*) FROM polis_queue_logs WHERE stream='manifest'"),
+            1
+        );
+        let held = load_pair(&db, &s.pairs[0]);
+        assert_eq!(held.update().job_id, *first.job_id.as_bytes());
+        assert_eq!(held.update().order_key, 9);
+        assert_eq!(db.job_state(second.job_id), "running");
+    }
+
+    #[test]
+    fn pruned_capture_cannot_be_replaced_by_a_newer_math_update() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        db.python(1, &data);
+        let job = admit_pair(&db, &s);
+        assert_eq!(
+            db.su
+                .execute(
+                    "DELETE FROM math_job_inputs WHERE env=$1 AND zid=$2 AND digest=$3",
+                    &[&ENV, &ZID, &job.capture_digest]
+                )
+                .unwrap(),
+            1
+        );
+        db.python(3, &data);
+        assert_eq!(
+            worker(&db, &s).pass().unwrap(),
+            Pass::Ran {
+                job_id: job.job_id,
+                outcome: Outcome::Failed {
+                    code: "routing_capture_missing".into(),
+                    state: "dead".into()
+                }
+            }
+        );
+        assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+        assert_eq!(db.count("SELECT count(*) FROM math_routing_latest"), 0);
+    }
+}
