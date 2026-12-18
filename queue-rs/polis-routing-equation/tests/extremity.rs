@@ -18,7 +18,7 @@ fn source() -> SourceId {
 
 fn params(early: EarlyTerm) -> DivisiveGicParams {
     DivisiveGicParams::new(DivisiveGicSettings {
-        early: Some(early),
+        early,
         ..DivisiveGicParams::default().settings()
     })
     .unwrap()
@@ -374,14 +374,24 @@ fn without_embeddings_only_the_own_mark_contributes_to_either_column() {
         v.form = NearbyForm::Count;
         let count = replay_divisive_gic_1(&v, &marked).unwrap();
         assert_eq!(count, after);
+        let empty_input = DivisiveGicInputs {
+            neighbours: Some(&empty),
+            ..marked
+        };
+        assert_eq!(replay_divisive_gic_1(&v, &empty_input).unwrap(), after);
     }
 }
 
 #[test]
 fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
-    let legacy = DivisiveGicParams::default();
-    let original = legacy.to_plain();
-    assert_eq!(legacy.settings().early_term(), EarlyTerm::Spread);
+    let spread = DivisiveGicParams::default();
+    let plain = spread.to_plain();
+    assert_eq!(spread.settings().early, EarlyTerm::Spread);
+    let replace = |field: &str| plain.replace(r#","early":"spread""#, field);
+    assert_eq!(
+        ParamSet::from_plain(&replace("")),
+        Err(Refusal::Plain("missing field `early`".into()))
+    );
     for term in [
         EarlyTerm::Spread,
         EarlyTerm::Extremity { n: 2, r: 1.0 },
@@ -392,8 +402,7 @@ fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
     ] {
         let p = params(term);
         let plain = p.to_plain();
-        assert_ne!(plain, original);
-        assert_eq!(p.settings().early, Some(term));
+        assert_eq!(p.settings().early, term);
         assert_eq!(
             ParamSet::from_plain(&plain).unwrap(),
             ParamSet::DivisiveGic1(p)
@@ -403,16 +412,11 @@ fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
             plain
         );
     }
-    let suffix = r#","early":{"extremity":{"n":2,"r":1.0}}"#;
-    let insert = |field: &str| original.replace(r#"},"terms""#, &format!(r#"{field}}},"terms""#));
     assert_eq!(
         params(EarlyTerm::Extremity { n: 2, r: 1.0 }).to_plain(),
-        insert(suffix)
+        replace(r#","early":{"extremity":{"n":2,"r":1.0}}"#)
     );
-    assert_eq!(
-        params(EarlyTerm::Spread).to_plain(),
-        insert(r#","early":"spread""#)
-    );
+    assert_eq!(params(EarlyTerm::Spread).to_plain(), plain);
     for field in [
         r#","early":null"#,
         r#","early":"unknown""#,
@@ -426,7 +430,7 @@ fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
         r#","early":{"extremity":{"n":2,"r":1.0,"r":2.0}}"#,
         r#","early":{"extremity":{"n":2,"r":1.0,"extra":0}}"#,
     ] {
-        assert!(ParamSet::from_plain(&insert(field)).is_err(), "{field}");
+        assert!(ParamSet::from_plain(&replace(field)).is_err(), "{field}");
     }
     for (n, r) in [
         (0, 1.0),
@@ -435,8 +439,8 @@ fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
         (2, f64::NAN),
         (3, f64::INFINITY),
     ] {
-        let mut v = legacy.settings();
-        v.early = Some(EarlyTerm::Extremity { n, r });
+        let mut v = spread.settings();
+        v.early = EarlyTerm::Extremity { n, r };
         assert!(v.validate_replay().is_err());
         assert!(DivisiveGicParams::new(v).is_err());
     }

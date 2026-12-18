@@ -206,7 +206,7 @@ fn paired_header_binds_the_early_form_component_count_and_scale() {
     ]
     .map(|early| {
         DivisiveGicParams::new(DivisiveGicSettings {
-            early: Some(early),
+            early,
             ..configured().settings()
         })
         .unwrap()
@@ -402,6 +402,8 @@ fn a_bad_header_count_or_partial_pair_cannot_load() {
     b.push(0);
     assert_eq!(refused(&b), TrailingBytes);
     assert_eq!(refused(&bytes(&rule().replace("8,", "9,"))), InvalidRule);
+    let missing_early = rule().replace(r#","early":"spread""#, "");
+    assert_eq!(refused(&bytes(&missing_early)), InvalidRule);
     // Neither equivalent JSON nor a different legal rule with the same
     // cutoff and entry weight can stand in for the configured text.
     let equivalent = rule().replace("\"a\":1.0", "\"a\":1");

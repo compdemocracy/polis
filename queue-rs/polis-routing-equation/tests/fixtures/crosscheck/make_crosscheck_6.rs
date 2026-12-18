@@ -1,6 +1,7 @@
-//! Independent small vectors for divisive-gic/1 at its manifest settings.
+//! Independent small vectors for divisive-gic/1 at its spread test point.
 //! Run with rustc --edition 2024 make_crosscheck_6.rs and save stdout.
-//! Each row lists A, D, passes and diluted marks, then the two answers.
+//! Each row lists A, D, passes and diluted marks, then early and later
+//! tickets with the neighbour set and again without it.
 //! The last comment has no votes and is nearest to the first.
 type Cell = (u32, u32, u32, f64);
 
@@ -45,6 +46,7 @@ fn main() {
             let mut q = vec![];
             let (mut a, mut d, mut s, mut r) = (0.0, 0.0, 0.0, 0.0);
             let (mut yes, mut no, mut lift) = (1.0_f64, 1.0_f64, 1.0_f64);
+            let mut own_lift = 1.0_f64;
             let mut input = vec![];
             for (i, &cell) in row.iter().take(groups).enumerate() {
                 let (u, v, passes, m) = cell;
@@ -81,7 +83,9 @@ fn main() {
                 } else {
                     0.0
                 };
-                lift *= 1.0 + 0.15 * (1.0 - (-2.0 * m).exp()) + 0.6 * (1.0 - (-z.max(0.0)).exp());
+                let own = 1.0 + 0.15 * (1.0 - (-2.0 * m).exp());
+                own_lift *= own;
+                lift *= own + 0.6 * (1.0 - (-z.max(0.0)).exp());
             }
             let pass = 0.25 + 0.75 * r / g;
             let division = if q.len() >= 2 {
@@ -98,12 +102,16 @@ fn main() {
             } else {
                 yes.max(no).powf(1.0 / g)
             };
-            let tickets = |x| (if s > 0.0 { pass * (0.5 + x) } else { 1.0 }) * lift.powf(1.0 / g);
+            let tickets = |x, product: f64| {
+                (if s > 0.0 { pass * (0.5 + x) } else { 1.0 }) * product.powf(1.0 / g)
+            };
             println!(
-                "{comma}[{groups},{j},[{}],{},{}]",
+                "{comma}[{groups},{j},[{}],[{},{}],[{},{}]]",
                 input.join(","),
-                tickets(division),
-                tickets(agreement)
+                tickets(division, lift),
+                tickets(agreement, lift),
+                tickets(division, own_lift),
+                tickets(agreement, own_lift)
             );
             comma = ",";
         }

@@ -109,10 +109,9 @@ For `divisive-gic/1` the platform supplies the full canonical rule text.
 `ParamSet::from_plain` returns `ParamSet::DivisiveGic1` with validated
 settings, including the pinned source and model. The rule fixes
 `base-counts:lag-0`. The manifest supplies a test point only.
-The final parameter `early` selects `"spread"` or an object such as
-`{"extremity":{"n":2,"r":1.0}}`. Original texts without this field
-retain their spelling and select spread. The form, component count and
-scale enter the rule digest. Component rows stay with the scorer.
+The final parameter is required. Write `"early":"spread"` or, for
+example, `"early":{"extremity":{"n":2,"r":1.0}}`. The form, component
+count and scale enter the rule digest. Component rows stay with the scorer.
 
 `StoredPair::read(bytes, expected_source, params)` accepts
 `routing-plan-stored/2` only when the stored rule text matches

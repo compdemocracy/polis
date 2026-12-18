@@ -642,9 +642,8 @@ S on the same visible comments, or a fixed rate supplied for comparison.
 Eₙ and Sₙ sum M and S with weight 1 on the comment itself and the existing
 rank weights exp(−rank/10) in f32 on up to k neighbours. When a set is
 available, a missing individual vector leaves only the comment itself.
-With either explicit early form, an absent or empty set turns off t₂
-entirely and keeps t₁. Original texts without `early` retain the self-only
-calculation in that case.
+For both early forms, an absent or empty neighbour set turns off t₂
+even on a marked comment. Its own mark still contributes through t₁.
 
 For each group compute t₁ = 1 − exp(−M/α) and t₂ = 1 − exp(−max(0,z)).
 Rate uses z = (((Eₙ + κr)/(Sₙ + κ))/r − 1)/e. The Count comparison uses
@@ -889,9 +888,9 @@ The registry requires the full canonical spelling from
 `DivisiveGicParams::to_plain`. At this test point it includes `"a":1.0`,
 `"m":49.0` and the final `"terms":[]`. The rule fixes `base-counts:lag-0`.
 The ordinary early ceiling is max(w, o + 1) × (1 + s(b + l)).
-The original text without `early` still means spread. For new settings
-write `"early":"spread"` or, for example,
-`"early":{"extremity":{"n":2,"r":1.0}}` after the model. Both n and r
+The required final parameter follows the model. The test point uses
+`"early":"spread"`. An example with two components is
+`"early":{"extremity":{"n":2,"r":1.0}}`. Both n and r
 are required for extremity. The scale r is independent of the usual
 importance rate. Neither n nor r has a default.
 Replay also allows p or d equal to one, Count, zero boosts, zero strength,
@@ -919,7 +918,7 @@ self only (k = 0), and metadata below or at that ceiling.
 | `k` | 10 | 1, 3, 5 or 10 | maximum other comments per neighbourhood | rank kernel of `build_neighbours` |
 | `source_policy` | `delphi-shadow` | `delphi-shadow` | source of the closed embedding set | served Delphi embeddings |
 | `model` | Granite multilingual r2 | pinned revision at width 384 | model identity including revision and width | Delphi embedding model registry |
-| `early` | spread in original text | `spread` or `extremity` | early term X | group shares or principal components |
+| `early` | `spread` | `spread` or `extremity` | early term X | group shares or principal components |
 | `n` | none | positive u32, extremity only | number of leading components | fitted map |
 | `r` | none | positive finite number, extremity only | scale multiplying the root mean square length | platform setting |
 
@@ -1216,7 +1215,8 @@ receipt of the first golden file still reads back unchanged.
 `vectors-6.json` using direct products, powers and the population
 standard deviation of the smoothed shares. `tests/divisive_gic.rs`
 compares both ticket counts at relative tolerance 1e-12 across 15 rows
-with one, two and five groups. Reversing sides, renaming groups and
+with one, two and five groups, each with and without the neighbour set.
+Reversing sides, renaming groups and
 omitting zero cells preserve the results bit for bit. Three changes
 tested separately and reverted each fail the vector comparison and a
 focused test. They replace 4AD by 3AD, take the smaller geometric mean

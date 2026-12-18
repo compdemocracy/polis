@@ -560,7 +560,7 @@ fn paired_inputs_and_ticket_counts_do_not_panic() {
                 };
                 for (n, r) in [(0, x), (1, 1.0), (1, x), (u32::MAX, 1.0)] {
                     let v = DivisiveGicSettings {
-                        early: Some(EarlyTerm::Extremity { n, r }),
+                        early: EarlyTerm::Extremity { n, r },
                         ..params.settings()
                     };
                     let _ = replay_divisive_gic_1(&v, &with_map);

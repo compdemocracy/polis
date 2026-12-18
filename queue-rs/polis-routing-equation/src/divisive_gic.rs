@@ -125,7 +125,7 @@ fn score(
     let importance = Importance::new(v, inputs, rates)?;
     // Only spread uses the pooled split. Even an absent map supplies a
     // definite X (zero) for every comment under extremity.
-    let extremity = match v.early_term() {
+    let extremity = match v.early {
         EarlyTerm::Spread => None,
         EarlyTerm::Extremity { n, r } => Some(
             inputs
@@ -356,24 +356,17 @@ impl<'a> Importance<'a> {
             return 1.0;
         }
         let mut contributions = Vec::with_capacity(self.rates.len());
+        let neighbours = inputs.neighbours.filter(|lists| !lists.is_empty());
         for &(g, r) in self.rates.iter() {
             let mark = |j| self.marks.get(&(g, j)).copied().unwrap_or_default();
             let seen = |j| inputs.groups.cell(g, j).unwrap_or_default().seen() as f64;
             let own = mark(id);
             let t1 = one_minus_exp_neg(own / v.alpha);
-            // The original text (no early field) counted the comment
-            // itself even without a map of neighbours. Preserve that
-            // calculation only for the original settings.
-            let t2 = if v.early.is_some() && inputs.neighbours.is_none_or(NeighbourLists::is_empty)
-            {
-                0.0
-            } else {
+            let t2 = if let Some(lists) = neighbours {
                 let (mut near, mut observations) = (own, seen(id));
-                if let Some(lists) = inputs.neighbours {
-                    for (j, weight) in lists.row(id).take(usize::from(v.k)) {
-                        near += weight * mark(j);
-                        observations += weight * seen(j);
-                    }
+                for (j, weight) in lists.row(id).take(usize::from(v.k)) {
+                    near += weight * mark(j);
+                    observations += weight * seen(j);
                 }
                 nearby_effect(
                     v.form,
@@ -384,6 +377,8 @@ impl<'a> Importance<'a> {
                     v.e,
                     v.c,
                 )
+            } else {
+                0.0
             };
             contributions.push(v.b * t1 + v.l * t2);
         }

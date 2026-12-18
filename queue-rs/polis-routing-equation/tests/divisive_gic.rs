@@ -65,7 +65,7 @@ fn neighbours() -> NeighbourLists {
     .unwrap()
 }
 
-type Vector = (u32, u32, Vec<(u32, u32, u32, f64)>, f64, f64);
+type Vector = (u32, u32, Vec<(u32, u32, u32, f64)>, [f64; 2], [f64; 2]);
 
 #[test]
 fn independent_vectors_survive_sign_reversal_group_renaming_and_sparse_cells() {
@@ -74,7 +74,7 @@ fn independent_vectors_survive_sign_reversal_group_renaming_and_sparse_cells() {
     assert_eq!(vectors.len(), 15);
     let params = DivisiveGicParams::default();
     for n in [1, 2, 5] {
-        let mut reference = None;
+        let mut references = [None, None];
         for reverse in [false, true] {
             for rename in [false, true] {
                 let gid = |i| GroupId::new(if rename { 100 - 7 * i } else { i });
@@ -82,10 +82,10 @@ fn independent_vectors_survive_sign_reversal_group_renaming_and_sparse_cells() {
                 let mut marks = vec![];
                 let mut visible = vec![];
                 let mut expected = vec![];
-                for (_, j, cells, early, later) in vectors.iter().filter(|v| v.0 == n) {
+                for (_, j, cells, with, without) in vectors.iter().filter(|v| v.0 == n) {
                     let id = CommentId::new(*j);
                     visible.push(id);
-                    expected.push((*early, *later));
+                    expected.push([*with, *without]);
                     for (g, &(a, d, p, m)) in cells.iter().enumerate() {
                         let g = gid(g as u32);
                         if a + d + p > 0 || !rename {
@@ -104,23 +104,24 @@ fn independent_vectors_survive_sign_reversal_group_renaming_and_sparse_cells() {
                 let groups =
                     CurrentGroupFrame::new(source(), (0..n).map(|i| (gid(i), 100)), counts, None)
                         .unwrap();
-                let actual = divisive_gic_1(
-                    &params,
-                    &DivisiveGicInputs {
+                let metadata = MetaComments::none();
+                for (case, lists) in [Some(&neighbours()), None].into_iter().enumerate() {
+                    let input = DivisiveGicInputs {
                         visible: &visible,
                         marks: &marks,
-                        neighbours: Some(&neighbours()),
-                        ..inputs(&groups, &MetaComments::none())
-                    },
-                )
-                .unwrap();
-                assert_eq!(actual.len(), 5);
-                for ((id, pair), (early, later)) in actual.iter().zip(expected) {
-                    assert_eq!(*id, visible[id.get() as usize]);
-                    close(pair.early(), early);
-                    close(pair.later(), later);
+                        neighbours: lists,
+                        ..inputs(&groups, &metadata)
+                    };
+                    let actual = divisive_gic_1(&params, &input).unwrap();
+                    assert_eq!(actual.len(), 5);
+                    for ((id, pair), answers) in actual.iter().zip(&expected) {
+                        assert_eq!(*id, visible[id.get() as usize]);
+                        let [early, later] = answers[case];
+                        close(pair.early(), early);
+                        close(pair.later(), later);
+                    }
+                    assert_eq!(&actual, references[case].get_or_insert(actual.clone()));
                 }
-                assert_eq!(&actual, reference.get_or_insert(actual.clone()));
             }
         }
     }
@@ -302,9 +303,19 @@ fn replay_count_noisy_or_and_neutral_controls() {
     v.s = 2.0;
     let baseline = one(&[(1, 1, 0), (2, 0, 0)]);
     let actual = replay_divisive_gic_1(&v, &i).unwrap()[0].1;
-    let expected = 1.0 + 2.0 * (v.b * (1.0 - (-0.5_f64).exp()) + v.l * (1.0 - (-0.2_f64).exp()));
+    let expected = 1.0 + 2.0 * v.b * (1.0 - (-0.5_f64).exp());
     close(actual.early(), baseline.early() * expected);
     close(actual.later(), baseline.later() * expected);
+    // An unseen neighbour adds no observations, so z = (1 − 0.1 × 2)/4.
+    let with = DivisiveGicInputs {
+        visible: &[ID, CommentId::new(4)],
+        neighbours: Some(&neighbours()),
+        ..i
+    };
+    let pair = replay_divisive_gic_1(&v, &with).unwrap()[0].1;
+    let lift = expected + 2.0 * v.l * (1.0 - (-0.2_f64).exp());
+    close(pair.early(), baseline.early() * lift);
+    close(pair.later(), baseline.later() * lift);
     v.s = 0.0;
     assert_eq!(replay_divisive_gic_1(&v, &i).unwrap()[0].1, baseline);
     v.s = 2.0;
@@ -485,12 +496,16 @@ fn malformed_captures_are_refused_and_hidden_counts_do_not_set_the_usual_rate() 
         [
             (g, ID, Counts::new(1, 0, 0)),
             (GroupId::new(1), ID, Counts::new(0, 1, 0)),
-            (g, other, Counts::new(1000, 0, 0)),
+            (g, CommentId::new(5), Counts::new(1000, 0, 0)),
         ],
         None,
     )
     .unwrap();
+    // Keep the nearby term active so counting the hidden votes would lower
+    // the usual rate and lift the marked comment.
     let with_marks = DivisiveGicInputs {
+        visible: &[ID, other],
+        neighbours: Some(&neighbours()),
         marks: &[(g, ID, 1.0)],
         ..i
     };
@@ -531,8 +546,18 @@ fn nondefault_smoothing_offsets_and_rate_scales_apply_to_both_columns() {
     let pass = 0.125 + 0.875 * (3.5 / 5.0 + 1.5 / 2.0) / 2.0;
     let division = 3.5 / 4.0 - 0.5 / 2.0;
     let agreement = (3.5_f64 / 5.0 * 0.5 / 2.0).sqrt();
+    let own = 0.1 * (1.0 - (-2.0_f64).exp());
+    let lift = (1.0 + 1.5 * own).sqrt();
+    close(pair.early(), pass * (0.2 + division) * lift);
+    close(pair.later(), pass * (0.2 + agreement) * lift);
+    let with = DivisiveGicInputs {
+        visible: &[ID, CommentId::new(4)],
+        neighbours: Some(&neighbours()),
+        ..i
+    };
+    let pair = divisive_gic_1(&DivisiveGicParams::new(v).unwrap(), &with).unwrap()[0].1;
     let z = ((0.5_f64 + 5.0 * 0.05) / 9.0 / 0.05 - 1.0) / 2.0;
-    let lift = (1.0 + 1.5 * (0.1 * (1.0 - (-2.0_f64).exp()) + 0.9 * (1.0 - (-z).exp()))).sqrt();
+    let lift = (1.0 + 1.5 * (own + 0.9 * (1.0 - (-z).exp()))).sqrt();
     close(pair.early(), pass * (0.2 + division) * lift);
     close(pair.later(), pass * (0.2 + agreement) * lift);
 }

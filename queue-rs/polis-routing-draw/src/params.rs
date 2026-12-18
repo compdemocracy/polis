@@ -767,8 +767,7 @@ pub enum EarlyTerm {
     Extremity { n: u32, r: f64 },
 }
 
-/// Explicit inputs to the constructor. Only the original spelling of
-/// spread omits the early term from rule text.
+/// The canonical rule text requires every setting, including the early term.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DivisiveGicSettings {
@@ -792,8 +791,7 @@ pub struct DivisiveGicSettings {
     pub k: u16,
     pub source_policy: EmbeddingSource,
     pub model: EmbeddingModel,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub early: Option<EarlyTerm>,
+    pub early: EarlyTerm,
 }
 
 /// Validated settings. Keep the inline parameter set within its original
@@ -821,7 +819,7 @@ pub struct DivisiveGicParams {
     k: u8,
     source_policy: EmbeddingSource,
     model: EmbeddingModel,
-    early: Option<EarlyTerm>,
+    early: EarlyTerm,
 }
 
 impl Default for DivisiveGicParams {
@@ -847,20 +845,16 @@ impl Default for DivisiveGicParams {
             k: 10,
             source_policy: EmbeddingSource::DelphiShadow,
             model: EmbeddingModel::Granite,
-            early: None,
+            early: EarlyTerm::Spread,
         }
     }
 }
 
 impl DivisiveGicSettings {
-    pub fn early_term(&self) -> EarlyTerm {
-        self.early.unwrap_or(EarlyTerm::Spread)
-    }
-
     /// Includes the replay controls. Only `DivisiveGicParams::new` admits
     /// settings to the platform rule.
     pub fn validate_replay(&self) -> Result<(), ParamError> {
-        if let EarlyTerm::Extremity { n, r } = self.early_term() {
+        if let EarlyTerm::Extremity { n, r } = self.early {
             if n == 0 {
                 return Err(ParamError {
                     name: "n",

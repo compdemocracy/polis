@@ -907,7 +907,7 @@ const DIVISIVE_GIC_PARAMS: &[ParamDoc] = &[
     },
     ParamDoc {
         name: "early",
-        default: "spread in original text",
+        default: "`spread`",
         allowed: "`spread` or `extremity`",
         meaning: "early term X",
         source: "group shares or principal components",
