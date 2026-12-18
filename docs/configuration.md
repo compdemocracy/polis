@@ -755,7 +755,7 @@ The label it follows is the one `math-python` writes (`MATH_PYTHON_ENV`, default
 
 ### Paired comment scores
 
-The live vote reply and the next comment reply can draw from two columns of scores published together. Both are off by default. Use one settings record for the two web processes and the scores worker. Write the exact text returned by `DivisiveGicParams::to_plain()` in both web rule settings. In `POLIS_JOBS_ROUTING_RULES` follow that same text with a literal tab and `base-counts:lag-0`. Even a different spelling of a number can change the rule's identity.
+The live vote reply and the next comment reply can draw from two columns of scores published together. Both are off by default. Use one settings record for the two web processes and the scores worker. Use the exact text returned by `DivisiveGicParams::to_plain()` for each enabled reply. In `POLIS_JOBS_ROUTING_RULES` follow that same text with a literal tab and `base-counts:lag-0`. Even a different spelling of a number can change the rule's identity.
 
 This example comes from the library. It illustrates the format and selects no deployment values.
 
@@ -765,8 +765,8 @@ This example comes from the library. It illustrates the format and selects no de
 
 | Setting | Default | Use |
 | --- | --- | --- |
-| `POLIS_API_POST_VOTES_STORED_WEIGHTS`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS` | empty, off | Set both to `1` to enable the two existing readers. |
-| `POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE` | empty | Both web processes check both selections. Each loads scores for its own reply. |
+| `POLIS_API_POST_VOTES_STORED_WEIGHTS`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS` | empty, off | Set the vote switch to `1` for the writer's loader. Set the GET switch to `1` to enable its loader too. |
+| `POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE` | empty | Use the same rule text for each enabled reply. |
 | `POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS`, `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS` | empty | Use the same comma-separated codes in the same order, all within the current `POLIS_API_POST_VOTES_CONVERSATIONS`. Match them to the worker's numeric ids before deployment. |
 | `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` | empty | Passwordless primary URL for a dedicated member of `polis_routing_latest_reader`. The loader has its own connection in each web process. |
 | `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` | empty | The deploy supplies a read-only file to those two services from the separate reader password field `routing_weights_password` in the database secret. Keep the password out of the settings record. |
@@ -776,13 +776,36 @@ This example comes from the library. It illustrates the format and selects no de
 | `POLIS_JOBS_ROUTING_SHADOW_ENV` | empty | Authorize the worker to read vectors from this source for the listed conversations. Empty gives no source. |
 | `POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES` | unset, 4 MiB | Bound the worker's capture in bytes. Paired captures also have a fixed 4 MiB ceiling. |
 
-Use the worker settings above with `POLIS_JOBS_ROUTING_WORKER=1` and `POLIS_JOBS_ROUTING_EVERY_UPDATES=1`. Web `MATH_ENV` is required and must equal `MATH_PYTHON_ENV` (default `python`, passed as `POLIS_JOBS_ROUTING_MATH_ENV`). The private connection settings `POLIS_MATH_QUEUE_DATABASE_URL`, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` and `POLIS_API_NEXT_COMMENT_DATABASE_URL` take one plain URL assignment each. During paired deploys the hook removes these lines before creating the shared environment and rebuilds the private inputs for each role on every deploy.
+Use the scores worker settings above with `POLIS_JOBS_ROUTING_WORKER=1` and `POLIS_JOBS_ROUTING_EVERY_UPDATES=1`. Web `MATH_ENV` must match `MATH_PYTHON_ENV` (default `python`, passed to the worker as `POLIS_JOBS_ROUTING_MATH_ENV`). Write each of `POLIS_MATH_QUEUE_DATABASE_URL`, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` and `POLIS_API_NEXT_COMMENT_DATABASE_URL` as a single plain URL assignment when needed. When either fleet uses the paired rule, the hook removes these lines from the shared environment and rebuilds the private inputs for each fleet on every deploy.
 
-Keep the existing live vote writer (`POLIS_API_POST_VOTES=1`) and its scope. Both `postVotes` and `nextComment` must be live in `RUST_API_ROUTES`, with no conflicting shadows. Enable `POLIS_API_NEXT_COMMENT_READS=1` and provide its dedicated primary connection in `POLIS_API_NEXT_COMMENT_DATABASE_URL` (both empty by default). The writer uses `POLIS_API_POST_VOTES_DATABASE_URL` from `DATABASE_URL`. The isolated conversation lookup uses `READ_ONLY_DATABASE_URL` if present, otherwise the usual API connector. Participant checks, translation and topic selection still apply. A request handed back to Node never counts as a paired draw.
+**The loader's login.** An administrator creates the login once and grants it membership only in the existing reader role. Substitute the login name, connection limit and password.
 
-The deploy checks the composed selections before replacing services. A mismatch in the two web rules disables both paired loaders at startup. Until the matching scores are verified, eligible replies use the usual lottery. Check `postVotesStoredWeights` and `nextCommentStoredWeights` in API health for completed draws and fallbacks by reason. `different_rule_or_label_reads` counts loader observations of other publications when the requested one is missing.
+```sql
+CREATE ROLE <reader> LOGIN CONNECTION LIMIT <n> PASSWORD '<password>';
+GRANT polis_routing_latest_reader TO <reader>;
+```
 
-**Rollback.** Clear the paired rule, list and enable settings together for both replies and the scores worker, remove the paired connection and limit settings, and restore any previous route and reader settings in the same record. At the next start each process resumes its previous behavior with no database cleanup or manual change on a host.
+Allow one loader connection per live service per web box. With both services live, allow two per box and double that count during replacement, while PostgreSQL can still hold the previous connections. Set `POLIS_API_ROUTING_PLAN_CACHE_BYTES` to fit the vote writer's 256 MiB limit alongside its 64 MiB priorities cache and 1 MiB PCA cache. Leave room for requests, connections and the process itself.
+
+**Which replies use the scores.** Keep `postVotes` in `RUST_API_ROUTES`, `POLIS_API_POST_VOTES=1` and the current writer list. The writer uses `POLIS_API_POST_VOTES_DATABASE_URL` from `DATABASE_URL`. For paired draws on vote replies alone, leave the three `POLIS_API_NEXT_COMMENT_STORED_WEIGHTS` settings empty. Neither the `nextComment` route nor `POLIS_API_NEXT_COMMENT_READS` is required for a vote reply.
+
+For paired draws on GET too, select `nextComment`, set `POLIS_API_NEXT_COMMENT_READS=1` and supply its primary connection in `POLIS_API_NEXT_COMMENT_DATABASE_URL`. Set the GET switch, rule and list in the table to match the vote reply. Conversation lookup uses a separate pool with `READ_ONLY_DATABASE_URL` if present, otherwise the API connector. Participant checks, translation and topic choices still apply. A request handed back to Node never counts as a paired draw.
+
+| Settings at deploy | Scores worker | Eligible replies |
+| --- | --- | --- |
+| Neither fleet configured | Off | Both use the ordinary weighted draw. |
+| Scores only, including after clearing the web settings | Publishes scores | Both use the ordinary weighted draw. |
+| Web only | Off | Each enabled loader can use a matching publication that still exists. Without one the reply uses the ordinary weighted draw. |
+| Matching settings, vote reply only | Publishes scores | The vote reply can use the pair. GET keeps its previous behavior. |
+| Matching settings, both replies enabled | Publishes scores | Both can use the pair once each loader has verified it. |
+| Worker and web rule text, math labels or list sizes differ | Follows its own settings | The web services use the ordinary weighted draw. |
+| Partial web settings, different reply rules or lists, or missing `routing_weights_password` | Follows its own settings | The affected services use the ordinary weighted draw. |
+
+A paired settings error leaves the deploy running. Each affected web service logs `routing_weights_not_started` once at startup. Look for the same reason in deploy validation and under `postVotesStoredWeights.reason` or `nextCommentStoredWeights.reason` in `/health`. The existing checks on routes, writer switches and separation of comparison credentials still apply.
+
+Until the loader verifies a matching pair, the reply uses the ordinary weighted draw. In each loader's health section, `paired` counts completed paired draws. `no_pair` includes conversations the worker does not list. The deploy can compare list sizes only, so check the mapping of codes to numeric ids separately. `different_rule_or_label_reads` counts reads that find another publication for the same conversation in the same queue when the requested one is absent. `diagnostic_failures` counts failed checks for those other publications.
+
+**Rollback.** Clear the web switches, lists and rule text, remove the private reader settings and restore the previous routes and connections in the settings record. At the next deploy the web services resume their previous behavior. The worker may keep publishing. Clear its settings too to stop it at the next deploy. Restore the previous record before deploying an older hook that cannot separate the private URLs.
 
 ### Large Memory Class
 

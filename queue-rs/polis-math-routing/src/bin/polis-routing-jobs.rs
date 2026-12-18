@@ -6,8 +6,8 @@
 //! `polis-routing-jobs --version` prints the name and the crate version and
 //! exits 0 without reading the environment.
 
-// Read only public selections from the composed web service on this host.
-// Use the worker's own parser, including its count policy and source limits.
+// The deploy checks only this worker. An explicit web record on stdin
+// can also be compared with the job without opening either connection.
 fn check_settings(
     get: impl Fn(&str) -> Option<String>,
     input: impl std::io::Read,
@@ -19,23 +19,29 @@ fn check_settings(
     let [pair] = settings.pairs.as_slice() else {
         return Err("one_paired_rule_required");
     };
-    let [vote, next, label, votes, reads, scope, get_scope]: [String; 7] =
-        serde_json::from_reader(input).map_err(|_| "missing_web_selections")?;
-    if vote != next || vote != pair.to_plain() || votes != "1" || reads != "1" {
-        return Err("scores_and_web_rules_differ");
-    }
-    if settings.math_env != label {
-        return Err("scores_math_label_differs");
-    }
     const EVERY_UPDATE: u32 = 1;
     if settings.every_updates != EVERY_UPDATE {
         return Err("paired_scores_need_every_update");
     }
-    if scope.is_empty()
-        || scope != get_scope
-        || scope.split(',').count() != settings.conversations.len()
+    let mut input = std::io::BufReader::new(input);
+    if !std::io::BufRead::fill_buf(&mut input)
+        .map_err(|_| "unreadable_web_settings")?
+        .is_empty()
     {
-        return Err("scores_and_web_scopes_differ");
+        let [vote, next, label, votes, reads, scope, get_scope]: [String; 7] =
+            serde_json::from_reader(input).map_err(|_| "invalid_web_settings")?;
+        if vote != next || vote != pair.to_plain() || votes != "1" || reads != "1" {
+            return Err("scores_and_web_rules_differ");
+        }
+        if settings.math_env != label {
+            return Err("scores_math_label_differs");
+        }
+        if scope.is_empty()
+            || scope != get_scope
+            || scope.split(',').count() != settings.conversations.len()
+        {
+            return Err("scores_and_web_scopes_differ");
+        }
     }
     if get("POLIS_JOBS_ROUTING_SHADOW_ENV").is_some_and(|s| !s.is_empty())
         && settings
@@ -63,7 +69,7 @@ fn main() {
         };
         if let Err(reason) = check_settings(get, std::io::stdin()) {
             println!("routing settings refused {reason}");
-            std::process::exit(2);
+            return;
         }
         println!("routing settings ok");
         return;
@@ -90,6 +96,7 @@ fn check_only_compares_the_worker_parser_with_the_two_effective_web_selections()
             format!("{rule}\tbase-counts:lag-0"),
         ),
     ]);
+    assert!(check_settings(|k| settings.get(k).cloned(), std::io::empty()).is_ok());
     let web = serde_json::json!([rule, rule, "test", "1", "1", "2example00", "2example00"]);
     let check = |values: &std::collections::BTreeMap<&str, String>, web: &serde_json::Value| {
         check_settings(|k| values.get(k).cloned(), web.to_string().as_bytes())

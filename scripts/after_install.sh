@@ -62,30 +62,49 @@ echo "Retrieved pre-configured .env from SSM Parameter"
 # The fetched document is the record. Split it before the first Compose
 # render or migration so the shared env file never contains report credentials.
 REPORT_SETTINGS=/opt/polis/service-settings
-# The paired selection uses the same settings record on both fleets. Take
-# the private connection lines out before writing even the migration env.
-# Only the selected role gets them back, as Compose interpolation inputs.
-PAIRED=0
-ROUTING_ENV=()
-if printf '%s\n' "$PRE_CONFIGURED_ENV" | grep -E '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' >/dev/null; then
-  PAIRED=1
-  private_names='POLIS_API_ROUTING_WEIGHTS_DATABASE_URL|POLIS_API_NEXT_COMMENT_DATABASE_URL|POLIS_MATH_QUEUE_DATABASE_URL'
-  # Refuse alternate web files and nonstandard or duplicate private lines.
-  if ! printf '%s\n' "$PRE_CONFIGURED_ENV" | awk -v names="$private_names" '
-    /^#/ {next}
-    /SERVER_ENV_FILE/ && $0 != "SERVER_ENV_FILE=.env" && $0 != "SERVER_ENV_FILE=" {exit 1}
-    $0 ~ names {
-      if ($0 !~ ("^(" names ")=postgres(ql)?://[^[:space:]]+$")) exit 1
-      split($0, fields, "=")
-      if (++seen[fields[1]] > 1) exit 1
-    }'; then
-    echo "Paired routing needs the fetched web settings and single plain database URL assignments" >&2
-    exit 1
+# Private inputs stay separate even with only one fleet configured.
+split_routing_connections() {
+  # This directory is private to root. Remove even an interrupted write.
+  sudo rm -f "$REPORT_SETTINGS/routing-password.new" || return 1
+  PAIRED=0
+  ROUTING_ENV=()
+  if printf '%s\n' "$PRE_CONFIGURED_ENV" | grep -E '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' >/dev/null; then
+    PAIRED=1
+    private_names='POLIS_API_ROUTING_WEIGHTS_DATABASE_URL|POLIS_API_NEXT_COMMENT_DATABASE_URL|POLIS_MATH_QUEUE_DATABASE_URL'
+    # Refuse alternate web files and nonstandard or duplicate private lines.
+    if ! printf '%s\n' "$PRE_CONFIGURED_ENV" | awk -v names="$private_names" '
+      /^#/ {next}
+      /SERVER_ENV_FILE/ && $0 != "SERVER_ENV_FILE=.env" && $0 != "SERVER_ENV_FILE=" {exit 1}
+      $0 ~ names {
+        if ($0 !~ ("^(" names ")=postgres(ql)?://[^[:space:]]+$")) exit 1
+        split($0, fields, "=")
+        if (++seen[fields[1]] > 1) exit 1
+      }'; then
+      return 2
+    fi
+    PRIVATE_CONNECTIONS=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -En "/^($private_names)=/p") || return 1
+    PRE_CONFIGURED_ENV=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -E "/^($private_names)=/d") || return 1
   fi
-  PRIVATE_CONNECTIONS=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -En "/^($private_names)=/p")
-  PRE_CONFIGURED_ENV=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -E "/^($private_names)=/d")
-fi
-printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
+  printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS" || return 1
+}
+split_routing_connections || {
+  rc=$?
+  # Never pass malformed private lines to the shared file. Preserve the
+  # independent worker and GET connections when unambiguous.
+  if [ "$rc" != 2 ]; then exit "$rc"; fi
+  echo "routing settings refused invalid_private_connections" >&2
+  PRIVATE_CONNECTIONS=$(printf '%s\n' "$PRE_CONFIGURED_ENV" | awk -v names="$private_names" '
+    $0 ~ ("^(" names ")=postgres(ql)?://[^[:space:]]+$") {
+      split($0, fields, "=")
+      if (fields[1] != "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL") {
+        count[fields[1]]++
+        value[fields[1]]=$0
+      }
+    }
+    END {for (name in value) if (count[name] == 1) print value[name]}')
+  printf '%s\n' "$PRE_CONFIGURED_ENV" | sed -E "/($private_names)/d" |
+    sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
+}
 unset PRE_CONFIGURED_ENV
 
 # --- Database Configuration and Environment Variables from Secrets Manager ---
@@ -136,30 +155,67 @@ case "$SERVICE_FROM_FILE" in
   *) echo "Error: Unknown service type: [$SERVICE_FROM_FILE]"; exit 1 ;;
 esac
 
-# Recreate private inputs even on a replacement host. Rename a new inode
-# before mounting it so an earlier container keeps its own password.
+# The two fleets opt in separately. Never reuse a previous password.
+WEB_PAIRED=0
+SCORES_PAIRED=0
+READER_MOUNT=0
 if [ "$PAIRED" = 1 ] && [[ "$SERVICE_FROM_FILE" = server || "$SERVICE_FROM_FILE" = delphi ]]; then
   ROUTING_ENV=(--env-file .env --env-file "$REPORT_SETTINGS/routing.env")
   if [ "$SERVICE_FROM_FILE" = server ]; then
-    private_pattern='^POLIS_API_(ROUTING_WEIGHTS|NEXT_COMMENT)_DATABASE_URL='
-    if ! printf '%s' "$SECRET_JSON" | jq -er '.routing_weights_password | select(type=="string" and length>0)' |
-        sudo tee "$REPORT_SETTINGS/routing-password.new" >/dev/null; then
-      echo "Paired routing needs the dedicated reader password" >&2
-      exit 1
+    private_pattern='^POLIS_API_NEXT_COMMENT_DATABASE_URL='
+    if grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]' .env; then
+      WEB_PAIRED=1
+      # Rename a fresh inode so the running service keeps its old mount.
+      trap 'sudo rm -f "$REPORT_SETTINGS/routing-password.new"' EXIT
+      if printf '%s' "$SECRET_JSON" | jq -er '.routing_weights_password | select(type=="string" and length>0)' |
+          sudo tee "$REPORT_SETTINGS/routing-password.new" >/dev/null &&
+          sudo chmod 0400 "$REPORT_SETTINGS/routing-password.new" &&
+          sudo chown 65534 "$REPORT_SETTINGS/routing-password.new" &&
+          sudo mv -f "$REPORT_SETTINGS/routing-password.new" "$REPORT_SETTINGS/routing-password"; then
+        READER_MOUNT=1
+        private_pattern='^POLIS_API_(ROUTING_WEIGHTS|NEXT_COMMENT)_DATABASE_URL='
+      else
+        sudo rm -f "$REPORT_SETTINGS/routing-password.new"
+      fi
+      trap - EXIT
     fi
-    sudo chmod 0400 "$REPORT_SETTINGS/routing-password.new"
-    sudo chown 65534 "$REPORT_SETTINGS/routing-password.new"
-    sudo mv -f "$REPORT_SETTINGS/routing-password.new" "$REPORT_SETTINGS/routing-password"
   else
     private_pattern='^POLIS_MATH_QUEUE_DATABASE_URL='
+    if grep -Eq '^POLIS_JOBS_ROUTING_RULES=.*divisive-gic' .env; then SCORES_PAIRED=1; fi
   fi
   printf '%s\n' "$PRIVATE_CONNECTIONS" | sed -En "/$private_pattern/p" |
     sudo tee "$REPORT_SETTINGS/routing.env" >/dev/null
   sudo chmod 0600 "$REPORT_SETTINGS/routing.env"
-elif [ -f "$REPORT_SETTINGS/routing.env" ] || [ -f "$REPORT_SETTINGS/routing-password" ]; then
-  sudo rm -f "$REPORT_SETTINGS/routing.env" "$REPORT_SETTINGS/routing-password"
+else
+  sudo rm -f "$REPORT_SETTINGS/routing.env"
+fi
+if [ "$READER_MOUNT" = 0 ]; then
+  sudo rm -f "$REPORT_SETTINGS/routing-password"
 fi
 unset PRIVATE_CONNECTIONS
+
+# Check the final Compose model before the web services are replaced.
+routing_reader_is_private() {
+  if ! printf '%s' "$FINAL_WEB_MODEL" | jq -e '
+    .services as $s | $s["polis-api"].environment as $read |
+    ($read.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
+    ($url != "") and all($s | to_entries[];
+      .value.environment as $env |
+      [.value.volumes[]? | select(.target == "/run/secrets/routing-weights")] as $mount |
+      if .key == "polis-api" or .key == "polis-api-writers" then
+        ($mount | length) == 1 and $mount[0].read_only == true and
+        $env.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL == $url and
+        $env.MATH_ENV == $read.MATH_ENV and
+        all(["POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE","POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE",
+             "POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS","POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS"][];
+            ($env[.] // "") == ($read[.] // ""))
+      else
+        ($mount | length) == 0 and (($env // {}) | all(.[]; . != $url)) and
+        ($env.POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE // "") == ""
+      end)' >/dev/null 2>&1; then
+    return 1
+  fi
+}
 
 POLIS_API_IMAGE_AVAILABLE=1
 JWKS_SWITCHES_ON=""
@@ -314,10 +370,6 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       nextComment) NEXT_COMMENT_SELECTED=1 ;;
     esac
   done
-  if [ "$PAIRED" = 1 ] && { [ "$POST_VOTES_SELECTED" != 1 ] || [ "$NEXT_COMMENT_SELECTED" != 1 ]; }; then
-    echo "Paired routing requires both postVotes and nextComment in RUST_API_ROUTES" >&2
-    exit 1
-  fi
   if [ "$VOTES_SHADOW_SELECTED" = 1 ] && [ "$POST_VOTES_SELECTED" = 1 ]; then
     echo "votesShadow and postVotes cannot be selected together in RUST_API_ROUTES; refusing service replacement" >&2
     exit 1
@@ -633,13 +685,25 @@ COMMENT_WRITER_ENVIRONMENT='      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATAB
 # These lines are part of the same image override as the writer. The
 # password is a private read-only mount, never a Compose value.
 routing_environment() {
+  # Compare the job's public settings in both processes. Never its login.
   cat <<'SETTINGS'
+      - POLIS_JOBS_ROUTING_WORKER=${POLIS_JOBS_ROUTING_WORKER:-}
+      - POLIS_JOBS_ROUTING_RULES=${POLIS_JOBS_ROUTING_RULES:-}
+      - POLIS_JOBS_ROUTING_CONVERSATIONS=${POLIS_JOBS_ROUTING_CONVERSATIONS:-}
+      - POLIS_JOBS_ROUTING_EVERY_UPDATES=${POLIS_JOBS_ROUTING_EVERY_UPDATES:-}
+      - POLIS_ROUTING_QUEUE_ENV=${POLIS_ROUTING_QUEUE_ENV:-}
+      - POLIS_MATH_QUEUE_ENV=${POLIS_MATH_QUEUE_ENV:-}
+      - MATH_PYTHON_ENV=${MATH_PYTHON_ENV:-}
+SETTINGS
+  if [ "$READER_MOUNT" = 1 ]; then
+    cat <<'SETTINGS'
       - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}
       - POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE=/run/secrets/routing-weights
       - POLIS_API_ROUTING_WEIGHTS_ENV=${POLIS_ROUTING_QUEUE_ENV:-}
       - POLIS_API_ROUTING_PLAN_CACHE_BYTES=${POLIS_API_ROUTING_PLAN_CACHE_BYTES:-}
       - POLIS_API_ROUTING_MAX_STALE_SECS=${POLIS_API_ROUTING_MAX_STALE_SECS:-}
 SETTINGS
+  fi
 }
 routing_mount() {
   printf '      - %s/routing-password:/run/secrets/routing-weights:ro\n' "$REPORT_SETTINGS"
@@ -647,7 +711,11 @@ routing_mount() {
 
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
-if [ -n "$ROLE_IMAGES" ]; then
+write_images() {
+  if [ -z "$ROLE_IMAGES" ]; then
+    echo "services: {}" | sudo tee docker-compose.images.yml > /dev/null
+    return
+  fi
   {
     if [ "$DELPHI_DERIVED_WORKER_SELECTED" = 1 ]; then
       sudo python3 scripts/topic-report-environment.py worker-image "$REPORT_SETTINGS" "$(image_ref delphi)" || exit 1
@@ -664,13 +732,13 @@ if [ -n "$ROLE_IMAGES" ]; then
         done
       fi
       if [ "$image" = polis-api ] && { [ -n "$JWKS_SWITCHES_ON" ] || [ "$PAIRED" = 1 ]; }; then
-        printf '    volumes:\n'
+        if [ -n "$JWKS_SWITCHES_ON" ] || [ "$READER_MOUNT" = 1 ]; then printf '    volumes:\n'; fi
         if [ -n "$JWKS_SWITCHES_ON" ]; then printf '      - ./polis-api-read-jwks.json:/etc/polis/read-jwks.json:ro\n'; fi
-        if [ "$PAIRED" = 1 ]; then routing_mount; fi
+        if [ "$READER_MOUNT" = 1 ]; then routing_mount; fi
         printf '    environment:\n'
         if [ -n "$JWKS_SWITCHES_ON" ]; then printf '      - POLIS_API_READ_JWKS_FILE=/etc/polis/read-jwks.json\n'; fi
         if [ "$PAIRED" = 1 ]; then
-          routing_environment
+          if [ "$WEB_PAIRED" = 1 ]; then routing_environment; fi
           printf '      - POLIS_API_NEXT_COMMENT_DATABASE_URL=${POLIS_API_NEXT_COMMENT_DATABASE_URL:-}\n'
         fi
       fi
@@ -686,8 +754,8 @@ if [ -n "$ROLE_IMAGES" ]; then
       if [ "${POST_COMMENTS_SWITCH:-}" = true ]; then
         printf '%b' "$COMMENT_WRITER_ENVIRONMENT"
       fi
-      if [ "$PAIRED" = 1 ]; then
-        routing_environment
+      if [ "$WEB_PAIRED" = 1 ]; then routing_environment; fi
+      if [ "$READER_MOUNT" = 1 ]; then
         printf '    volumes:\n'
         routing_mount
       fi
@@ -704,7 +772,7 @@ if [ -n "$ROLE_IMAGES" ]; then
     fi
     if [ "$SCORES_WORKER_SELECTED" = 1 ]; then
       printf '  scores-worker:\n    image: %s\n' "$(image_ref delphi)"
-      if [ "$PAIRED" = 1 ]; then
+      if [ "$SCORES_PAIRED" = 1 ]; then
         printf '    environment:\n      - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}\n'
         if grep -Eq '^POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=.+' .env; then
           printf '      - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}\n'
@@ -741,9 +809,8 @@ if [ -n "$ROLE_IMAGES" ]; then
       fi
     fi
   } | sudo tee docker-compose.images.yml > /dev/null
-else
-  echo "services: {}" | sudo tee docker-compose.images.yml > /dev/null
-fi
+}
+write_images
 COMPOSE=(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "${ROUTING_ENV[@]}")
 # The Delphi shadow's start: COMPOSE's files, and one more when the graph
 # executor is refused (below).
@@ -833,7 +900,7 @@ fi
 # Only a selected live reply may also use the scores login. Comparison
 # settings stay on the vote shadow. Print names only.
 if [ -n "${RUST_API_ROUTES_NAMED:-}" ]; then
-  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | select((startswith("POLIS_API_ROUTING_COMPARE_") or (($name == "polis-api" or $name == "polis-api-writers") and $e.POLIS_API_POST_VOTES_STORED_WEIGHTS == "1" and $e.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS == "1" and $e.POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE == "/run/secrets/routing-weights") == false)) | $name + "." + .] | join(" ")')
+  ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | select(startswith("POLIS_API_ROUTING_COMPARE_") or ((($name == "polis-api" or $name == "polis-api-writers") and $e.POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE == "/run/secrets/routing-weights" and any(($e.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE, $e.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE, $e.POLIS_JOBS_ROUTING_RULES); (. // "") | contains("divisive-gic"))) | not)) | $name + "." + .] | join(" ")')
   if [ -n "$ROUTING_SETTINGS_ELSEWHERE" ]; then
     echo "The routing comparison's composed settings are not polis-api-shadow's alone ($ROUTING_SETTINGS_ELSEWHERE); refusing service replacement" >&2
     exit 1
@@ -1007,31 +1074,23 @@ fi
 # Require the exact reply too, so an older binary cannot pass by exiting 0.
 check_routing() {
   local service=$1 verdict rc=0
-  local -a args=("$service" --check-routing-settings)
+  # Older API binaries reject this role before binding or checking a writer.
+  local -a args=(-e POLIS_API_ROLE=check-routing "$service" --check-routing-settings)
   if [ "$service" = scores-worker ]; then
     # An older job binary ignores unknown arguments. Keep it disabled and
     # pass the already checked selection to the check command only.
     args=(-e POLIS_JOBS_ROUTING_WORKER=0 "$service" polis-routing-jobs --check-routing-settings "$SCORES_WORKER_SELECTED")
   fi
-  verdict=$(timeout 30 "${COMPOSE[@]}" run --rm --no-deps -T "${args[@]}" 2>/dev/null) || rc=$?
+  verdict=$(timeout 30 "${COMPOSE[@]}" run --rm --no-deps -T "${args[@]}" </dev/null 2>/dev/null) || rc=$?
   case "$verdict" in
     "routing settings ok") if [ "$rc" = 0 ]; then return 0; fi ;;
-    "routing settings refused "*) if [[ "$verdict" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then echo "$verdict" >&2; return 1; fi ;;
+    "routing settings refused "*) if [[ "$verdict" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then echo "$service: $verdict" >&2; return 1; fi ;;
   esac
   echo "Paired routing settings check failed for $service" >&2
   return 1
 }
-if [ "$PAIRED" = 1 ] && [ "$SERVICE_FROM_FILE" = delphi ]; then
-  if [ "$SCORES_WORKER_SELECTED" != 1 ]; then
-    echo "Paired routing requires a valid scores-worker" >&2
-    exit 1
-  fi
-  "${COMPOSE[@]}" --profile rust-api config --format json |
-    jq -ec '.services["polis-api"].environment | [.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE,
-      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE, .MATH_ENV, .POLIS_API_POST_VOTES_STORED_WEIGHTS,
-      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS, .POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS,
-      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS]' |
-    check_routing scores-worker
+if [ "$SCORES_PAIRED" = 1 ] && [ "$SCORES_WORKER_SELECTED" = 1 ]; then
+  if ! check_routing scores-worker; then SCORES_WORKER_SELECTED=0; fi
 fi
 
 if [ -f "/etc/app-info/log_group_name.txt" ]; then
@@ -1155,29 +1214,18 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     echo "The comment writer's composed settings are not the ones the env document gave; refusing service replacement" >&2
     exit 1
   fi
-  if [ "$PAIRED" = 1 ]; then
-    if ! printf '%s' "$FINAL_WEB_MODEL" | jq -e '
-      .services as $s | $s["polis-api"].environment as $read |
-      ($read.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
-      ($url != "") and all($s | to_entries[];
-        .value.environment as $env |
-        [.value.volumes[]? | select(.target == "/run/secrets/routing-weights")] as $mount |
-        if .key == "polis-api" or .key == "polis-api-writers" then
-          ($mount | length) == 1 and $mount[0].read_only == true and
-          $env.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL == $url and
-          $env.MATH_ENV == $read.MATH_ENV and
-          all(["POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE","POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE",
-               "POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS","POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS"][];
-              $env[.] == $read[.])
-        else
-          ($mount | length) == 0 and (($env // {}) | all(.[]; . != $url)) and
-          ($env.POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE // "") == ""
-        end)' >/dev/null 2>&1; then
-      echo "Paired routing needs matching web settings and a private reader on both live services only" >&2
-      exit 1
-    fi
-    check_routing polis-api
-    check_routing polis-api-writers
+  if [ "$READER_MOUNT" = 1 ] && ! routing_reader_is_private; then
+    # Withdraw the private inputs before starting any service.
+    echo "routing settings refused web_settings_or_reader_isolation" >&2
+    READER_MOUNT=0
+    sudo sed -i '/^POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=/d' "$REPORT_SETTINGS/routing.env"
+    sudo rm -f "$REPORT_SETTINGS/routing-password"
+    write_images
+    FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)
+  fi
+  if [ "$WEB_PAIRED" = 1 ]; then
+    if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then check_routing polis-api || :; fi
+    if [ "$POST_VOTES_SELECTED" = 1 ]; then check_routing polis-api-writers || :; fi
   fi
   if [ "$VOTE_WRITER_COMPOSED" = on ]; then
     if ! vote_writer_check; then

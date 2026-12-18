@@ -2954,7 +2954,7 @@ mod paired {
         );
     }
 
-    // Run separately on a host with both crates' offline test dependencies.
+    // Run separately in check-queue-rs after the other database tests.
     // The child reads our actual publication before Db drops the database.
     #[test]
     #[ignore = "cross-package test with the API test binary and a disposable Postgres"]
@@ -2969,7 +2969,6 @@ mod paired {
             .current_dir(repository().join("queue-rs"))
             .args([
                 "test",
-                "--offline",
                 "--locked",
                 "-j",
                 "4",

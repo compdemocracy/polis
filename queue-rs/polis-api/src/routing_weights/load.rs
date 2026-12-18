@@ -258,6 +258,7 @@ pub(crate) struct Stats {
     // writes it. A live reply reads it only after an unsuccessful lookup.
     pub(super) pair: OnceLock<BTreeMap<i32, AtomicU8>>,
     pub(crate) different_rule_or_label: AtomicU64,
+    pub(crate) diagnostic_failures: AtomicU64,
     pub(crate) connects: AtomicU64,
     pub(crate) failures: AtomicU64,
     pub(crate) listens: AtomicU64,
@@ -290,6 +291,11 @@ pub(crate) enum Stage {
 /// Called at each stage on the loader's thread; production passes none.
 pub(crate) trait Hooks: Send {
     fn at(&mut self, _stage: Stage, _backend: i32) {}
+    fn diagnostic_statement(&self) -> &'static str {
+        "SELECT w.zid, EXISTS (SELECT 1 FROM public.math_routing_weights_latest v
+             WHERE v.env=$1 AND v.zid=w.zid AND v.chain_key<>w.chain_key) AS other
+             FROM unnest($2::int4[], $3::text[]) AS w(zid,chain_key)"
+    }
 }
 
 pub(crate) struct NoHooks;
@@ -528,13 +534,14 @@ impl Loader {
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
         let pass_started = Instant::now();
         let pass_deadline = pass_started + self.max_stale;
-        if let Err(err) = self.read_bounded(client, &all, "connect", false, Some(pass_deadline)) {
-            if self.last_verified.is_none() {
-                self.cache.set_stale(true);
-                let _ = self.cache.evict_all();
-            }
-            return Err(err);
-        }
+        let absent = self
+            .read_bounded(client, &all, "connect", false, Some(pass_deadline))
+            .inspect_err(|_| {
+                if self.last_verified.is_none() {
+                    self.cache.set_stale(true);
+                    let _ = self.cache.evict_all();
+                }
+            })?;
         if Instant::now() >= pass_deadline {
             self.cache.set_stale(true);
             let _ = self.cache.evict_all()?;
@@ -543,6 +550,7 @@ impl Loader {
         self.last_verified = Some(pass_started);
         self.cache.set_verified_deadline(pass_deadline);
         *failures = 0;
+        self.diagnose_absent(client, &absent, pass_deadline);
         self.hooks.at(Stage::ReadAll, backend);
         let mut last_reconcile = Instant::now();
         loop {
@@ -627,30 +635,36 @@ impl Loader {
         }
     }
 
+    // Diagnostics run only after installing changes and renewing verification.
+    // Stop on the first error and leave the rest for the next full pass.
+    fn diagnose_absent(&self, client: &mut Client, absent: &[WeightsKey], deadline: Instant) {
+        for batch in absent.chunks(64) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if self.other_publications(client, batch, deadline).is_err() {
+                self.stats
+                    .diagnostic_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+
     // A distinct chain key for this conversation in the same queue means
     // another rule or math label. Ask only for existence, never its output.
-    fn diagnose_absent(
+    fn other_publications(
         &self,
         client: &mut Client,
-        keys: &[WeightsKey],
-        found: &BTreeSet<WeightsKey>,
-        deadline: Option<Instant>,
+        missing: &[WeightsKey],
+        deadline: Instant,
     ) -> Result<(), Ended> {
-        if self.pair.is_none() {
-            return Ok(());
-        }
-        let missing: Vec<_> = keys.iter().filter(|k| !found.contains(k)).collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
         let zids: Vec<_> = missing.iter().map(|k| k.zid).collect();
         let names: Vec<_> = missing.iter().map(|k| k.chain_key.to_hex()).collect();
         let until = Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT;
-        client.set_deadline(Some(deadline.unwrap_or(until).min(until)));
+        client.set_deadline(Some(deadline.min(until)));
         let rows = client.query(
-            "SELECT w.zid, EXISTS (SELECT 1 FROM public.math_routing_weights_latest v
-             WHERE v.env=$1 AND v.zid=w.zid AND v.chain_key<>w.chain_key) AS other
-             FROM unnest($2::int4[], $3::text[]) AS w(zid,chain_key)",
+            self.hooks.diagnostic_statement(),
             &[&self.env, &zids, &names],
         );
         client.set_deadline(None);
@@ -680,6 +694,7 @@ impl Loader {
         let pass_deadline = pass_started + self.max_stale;
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
         let mut changed = Vec::new();
+        let mut absent = Vec::new();
         for batch in all.chunks(64) {
             self.check_pass_budget(Some(pass_deadline))?;
             let zids: Vec<i32> = batch.iter().map(|k| k.zid).collect();
@@ -716,18 +731,28 @@ impl Loader {
             }
             for key in batch {
                 if !seen.contains(key) {
+                    if self.pair.is_some() {
+                        self.missing(key, super::replies::Draw::NoPair);
+                        absent.push(*key);
+                    }
                     self.refused_meta.remove(key);
                     let _ = self.cache.evict(key)?;
                 }
             }
-            self.diagnose_absent(client, batch, &seen, Some(pass_deadline))?;
         }
         if !changed.is_empty() {
-            self.read_bounded(client, &changed, "reconcile", false, Some(pass_deadline))?;
+            absent.extend(self.read_bounded(
+                client,
+                &changed,
+                "reconcile",
+                false,
+                Some(pass_deadline),
+            )?);
         }
         self.check_pass_budget(Some(pass_deadline))?;
         self.last_verified = Some(pass_started);
         self.cache.set_verified_deadline(pass_deadline);
+        self.diagnose_absent(client, &absent, pass_deadline);
         Ok(())
     }
 
@@ -741,13 +766,15 @@ impl Loader {
         trigger: &str,
         allow_evict_on_pressure: bool,
         pass_deadline: Option<Instant>,
-    ) -> Result<(), Ended> {
+    ) -> Result<Vec<WeightsKey>, Ended> {
+        let mut absent = Vec::new();
         let aside = self.read_once(
             client,
             keys,
             trigger,
             allow_evict_on_pressure,
             pass_deadline,
+            &mut absent,
         )?;
         for key in aside {
             self.check_pass_budget(pass_deadline)?;
@@ -757,9 +784,10 @@ impl Loader {
                 trigger,
                 allow_evict_on_pressure,
                 pass_deadline,
+                &mut absent,
             )?;
         }
-        Ok(())
+        Ok(absent)
     }
 
     fn read_once(
@@ -769,6 +797,7 @@ impl Loader {
         trigger: &str,
         allow_evict_on_pressure: bool,
         pass_deadline: Option<Instant>,
+        absent: &mut Vec<WeightsKey>,
     ) -> Result<Vec<WeightsKey>, Ended> {
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -927,6 +956,12 @@ impl Loader {
         let mut without = 0u64;
         for key in keys.iter().filter(|k| !found.contains(*k)) {
             without += 1;
+            if self.pair.is_some() {
+                self.missing(key, super::replies::Draw::NoPair);
+                if pass_deadline.is_some() {
+                    absent.push(*key);
+                }
+            }
             self.dirty.remove(key);
             self.refused_meta.remove(key);
             let _ = cache.evict(key)?;
@@ -943,7 +978,6 @@ impl Loader {
                 "chain_key": key.chain_key.to_hex(),
             }));
         }
-        self.diagnose_absent(client, keys, &found, pass_deadline)?;
         self.stats
             .without_weights
             .fetch_add(without, Ordering::Relaxed);

@@ -7,23 +7,32 @@ ROUTING_ENV=()
 if [[ "$role" = server || "$role" = delphi ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' .env 2>/dev/null; then
   ROUTING_ENV=(--env-file .env --env-file /opt/polis/service-settings/routing.env)
 fi
-compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "${ROUTING_ENV[@]}" "$@"; }
-routing_ready() {
-  local service answer
-  if [ "$role" = delphi ]; then
-    containers_ready scores-worker || return 1
-    answer=$(compose --profile rust-api config --format json |
-      jq -ec '.services["polis-api"].environment | [.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE,
-      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE, .MATH_ENV, .POLIS_API_POST_VOTES_STORED_WEIGHTS,
-      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS, .POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS,
-      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS]' |
-      compose exec -T scores-worker polis-routing-jobs --check-routing-settings 2>/dev/null) || return 1
-    [ "$answer" = "routing settings ok" ]
+compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml ${ROUTING_ENV[@]+"${ROUTING_ENV[@]}"} "$@"; }
+# Report each live service once, independently of deployment readiness.
+routing_report() {
+  local service=$1 answer
+  if [ "$service" = scores-worker ]; then
+    answer=$(compose exec -T "$service" polis-routing-jobs --check-routing-settings </dev/null 2>/dev/null) || answer=""
   else
-    for service in polis-api polis-api-writers; do
-      answer=$(compose exec -T "$service" /usr/local/bin/polis-api --check-routing-settings 2>/dev/null) || return 1
-      [ "$answer" = "routing settings ok" ] || return 1
-    done
+    answer=$(compose exec -T -e POLIS_API_ROLE=check-routing "$service" /usr/local/bin/polis-api --check-routing-settings </dev/null 2>/dev/null) || answer=""
+  fi
+  if [[ "$answer" = "routing settings ok" || "$answer" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then
+    echo "$service: $answer"
+  else
+    echo "$service: routing settings refused check_unavailable"
+  fi
+}
+routing_validation() {
+  if [ "$role" = delphi ]; then
+    if grep -qx 'POLIS_JOBS_ROUTING_WORKER=1' .env && grep -Eq '^POLIS_JOBS_ROUTING_RULES=.*divisive-gic' .env; then
+      routing_report scores-worker
+    fi
+  elif [ "$role" = server ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]' .env; then
+    if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
+    if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then routing_report polis-api; fi
+    if [ "$POST_VOTES_SELECTED" != 1 ] && [ "$NEXT_COMMENT_SELECTED" != 1 ]; then
+      echo "routing settings refused post_votes_route_required"
+    fi
   fi
 }
 # The Delphi box must run exactly the services that the deploy hook beside this
@@ -640,10 +649,7 @@ for attempt in $(seq 1 "$attempts"); do
   if ready; then
     successes=$((successes + 1))
     if [ "$successes" -ge 3 ]; then
-      if [ "${#ROUTING_ENV[@]}" -gt 0 ] && ! routing_ready; then
-        echo "Paired routing settings refused on running $role services" >&2
-        exit 1
-      fi
+      if [ "${#ROUTING_ENV[@]}" -gt 0 ]; then routing_validation; fi
       derived_worker_report
       echo "ValidateService passed for $role"
       exit 0

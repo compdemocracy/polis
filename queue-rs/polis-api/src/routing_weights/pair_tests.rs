@@ -310,3 +310,81 @@ pub(crate) fn mixed_build_miss(paired_reader: bool) -> Arc<StoredScores> {
         started: OnceLock::from(started),
     })
 }
+
+/// The sustained vote test uses a real reader and the release migrations
+/// on the same PostgreSQL server as its separate vote fixture.
+#[cfg(all(feature = "db-tests", not(debug_assertions)))]
+pub(crate) mod sustained {
+    use super::*;
+    use crate::routing_weights::load_database_tests::{At, Db, ENV, insert_output};
+    use polis_routing_draw::chain::{NOTIFY_CHANNEL, Notice};
+
+    pub(crate) struct Publication {
+        writer: postgres::Client,
+        output: Vec<u8>,
+    }
+
+    impl Publication {
+        pub(crate) fn start(size: u32) -> (Db, Self, Arc<StoredScores>) {
+            let db = Db::new();
+            let chain = chain();
+            db.chain_of(&chain, 1, "active");
+            let mut start = Start::over_with_rule(
+                db.connector(),
+                ENV,
+                &chain.math_env,
+                chain.rule_digest,
+                log(),
+            );
+            start.pair = Some(params());
+            let scores = start.scores();
+            let mut publication = Self {
+                writer: db.su(),
+                output: bytes(size),
+            };
+            publication.publish(1);
+            start.begin(BTreeSet::from([chain.zid]), 1);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while scores.lookup_plan(chain.zid).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "paired loader did not install its first plan"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (db, publication, scores)
+        }
+
+        fn publish(&mut self, job: u8) {
+            let chain = chain();
+            insert_output(
+                &mut self.writer,
+                At {
+                    chain: &chain,
+                    root: 1,
+                    job,
+                    order_key: job.into(),
+                },
+                &self.output,
+                &serde_json::json!({"math_tick":job,"plan_source":hex(&SOURCE)}),
+            );
+            let payload = Notice {
+                env: ENV.into(),
+                zid: chain.zid,
+                chain_key: chain.key().chain_key,
+            }
+            .payload()
+            .unwrap();
+            self.writer
+                .execute("SELECT pg_notify($1, $2)", &[&NOTIFY_CHANNEL, &payload])
+                .unwrap();
+        }
+
+        pub(crate) fn refresh(&mut self) {
+            for job in 2..=7 {
+                std::thread::sleep(Duration::from_secs(1));
+                self.publish(job);
+            }
+        }
+    }
+}

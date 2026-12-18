@@ -55,4 +55,6 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   # database: their tests are built and run only with this feature.
   cargo clippy --locked -p polis-math-routing --all-targets --features jobs-integration -- -D warnings
   cargo test --locked -p polis-math-routing --features jobs-integration -- --test-threads 4
+  # Keep the worker's database alive while the API test reads its publication.
+  cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --ignored --exact paired::published_pair_reaches_the_api_loader --nocapture
 )

@@ -140,3 +140,60 @@ fn read_the_scores_workers_publication() {
         }
     }
 }
+
+#[test]
+fn a_failed_diagnostic_never_prevents_refresh_or_renewal() {
+    struct BrokenDiagnostic;
+    impl Hooks for BrokenDiagnostic {
+        fn diagnostic_statement(&self) -> &'static str {
+            "SELECT 1/0 FROM unnest($2::int4[], $3::text[]) WHERE $1::text IS NOT NULL"
+        }
+    }
+    let db = Db::new();
+    let listed = chain();
+    let missing = Chain {
+        zid: 2,
+        ..listed.clone()
+    };
+    db.chain_of(&listed, 1, "active");
+    let mut reader = Client::connect(&db.reader_url(), postgres::NoTls).unwrap();
+    let cache = Arc::new(
+        RoutingWeightsCache::new(64 * 1024 * 1024, [listed.key(), missing.key()]).unwrap(),
+    );
+    let mut loader = Loader::new(
+        db.connector(),
+        ENV.into(),
+        [listed.clone(), missing],
+        cache.clone(),
+    )
+    .with_pair(Some(params()))
+    .with_hooks(Box::new(BrokenDiagnostic));
+    for pass in 1..=3u8 {
+        if pass != 2 {
+            insert_output(
+                &mut db.su(),
+                At {
+                    chain: &listed,
+                    root: 1,
+                    job: 10 + pass,
+                    order_key: pass.into(),
+                },
+                &bytes(4),
+                &json!({"math_tick":pass,"plan_source":hex(&SOURCE)}),
+            );
+        }
+        cache.set_stale(true);
+        let before = Instant::now();
+        loader.reconcile_metadata(&mut reader).unwrap();
+        assert!(loader.last_verified.unwrap() >= before);
+        assert!(!cache.is_stale());
+        let Lookup::Hit(plan) = cache.lookup(&listed.key()) else {
+            panic!("lost verified pair")
+        };
+        assert_eq!(plan.update().math_tick, Some(if pass == 3 { 3 } else { 1 }));
+        assert_eq!(
+            loader.stats.diagnostic_failures.load(Ordering::Relaxed),
+            u64::from(pass)
+        );
+    }
+}

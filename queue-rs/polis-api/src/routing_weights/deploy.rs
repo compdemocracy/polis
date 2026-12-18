@@ -1,6 +1,6 @@
-//! Both live services receive both rule selections. Each still starts only
+//! Both live services receive the web rules. Each still starts only
 //! the loader for its own live route. The vote shadow has its own parser.
-use super::{load, start};
+use super::{load, replies, start};
 use crate::post_votes::{CONVERSATIONS_SETTING, Conversations};
 use polis_routing_draw::DivisiveGicParams;
 
@@ -10,33 +10,37 @@ const RULES: &str = "POLIS_JOBS_ROUTING_RULES";
 type Check<T> = Result<T, &'static str>;
 
 fn web(get: &impl Fn(&str) -> Option<String>) -> Check<Option<String>> {
-    let rule = |name| get(&format!("{name}_RULE")).unwrap_or_default();
+    let rule = |name: &str| get(&format!("{name}_RULE")).unwrap_or_default();
     let (vote, next) = (rule(POST), rule(GET));
-    if ![&vote, &next]
-        .iter()
-        .any(|s| s.contains(DivisiveGicParams::NAME))
-    {
-        return Ok(None);
+    let requested = |key: &str| {
+        get(key).is_some_and(|s| !s.is_empty() && s != "0")
+            || !rule(key).is_empty()
+            || get(&format!("{key}_CONVERSATIONS")).is_some_and(|s| !s.is_empty())
+    };
+    if !vote.contains("divisive-gic") && !next.contains("divisive-gic") {
+        if !get(RULES).is_some_and(|s| s.contains("divisive-gic"))
+            || !(requested(POST) || requested(GET))
+        {
+            return Ok(None);
+        }
+        return Err("missing_paired_rule");
     }
-    if vote != next {
+    let with_get = requested(GET);
+    if (with_get && vote != next) || (next.is_empty() && get(POST).as_deref() != Some("1")) {
         return Err("paired_web_rules_differ");
     }
     let pair = DivisiveGicParams::from_plain(&vote).map_err(|_| "invalid_paired_rule")?;
-    if [POST, GET]
-        .iter()
-        .any(|key| get(key).as_deref() != Some("1"))
-    {
-        return Err("both_stored_weights_switches_required");
+    if get(POST).as_deref() != Some("1") || (with_get && get(GET).as_deref() != Some("1")) {
+        return Err("incomplete_stored_weights_switches");
     }
     let scope = |key| {
         Conversations::parse(get(&format!("{key}_CONVERSATIONS")).as_deref())
             .map_err(|_| "invalid_paired_conversations")
     };
     let Conversations::Listed(codes) = scope(POST)?;
-    let Conversations::Listed(next_codes) = scope(GET)?;
     if codes.is_empty()
-        || codes != next_codes
-        || get(&format!("{POST}_CONVERSATIONS")) != get(&format!("{GET}_CONVERSATIONS"))
+        || (with_get
+            && get(&format!("{POST}_CONVERSATIONS")) != get(&format!("{GET}_CONVERSATIONS")))
     {
         return Err("paired_conversations_empty_or_different");
     }
@@ -51,19 +55,13 @@ fn web(get: &impl Fn(&str) -> Option<String>) -> Check<Option<String>> {
     Ok(Some(pair.to_plain()))
 }
 
-pub(crate) fn allow_live(get: impl Fn(&str) -> Option<String>, log: load::LogSink) -> bool {
-    if let Err(reason) = web(&get) {
-        start::not_started(&log, reason);
-        return false;
-    }
-    true
-}
-
-// Check the composed worker selection on the read service, which receives
-// the shared settings. Its queue login never reaches either web process.
+// A reader may run independently. When the record names a scores job,
+// compare its public inputs without sending its login to the web.
 fn combined(get: &impl Fn(&str) -> Option<String>, rule: &str) -> Check<()> {
-    if get("POLIS_JOBS_ROUTING_WORKER").as_deref() != Some("1") {
-        return Err("scores_worker_required");
+    if get("POLIS_JOBS_ROUTING_WORKER").as_deref() != Some("1")
+        && !get(RULES).is_some_and(|s| !s.is_empty())
+    {
+        return Ok(());
     }
     let expected = format!("{rule}\tbase-counts:lag-0");
     let rules = get(RULES).unwrap_or_default();
@@ -97,7 +95,9 @@ fn combined(get: &impl Fn(&str) -> Option<String>, rule: &str) -> Check<()> {
     {
         return Err("scores_conversations_missing_or_different_count");
     }
-    if get("POLIS_ROUTING_QUEUE_ENV") != get(start::ENV_QUEUE_ENV) {
+    if get(start::ENV_QUEUE_ENV).is_some_and(|s| !s.is_empty())
+        && get("POLIS_ROUTING_QUEUE_ENV") != get(start::ENV_QUEUE_ENV)
+    {
         return Err("scores_queue_differs");
     }
     Ok(())
@@ -147,23 +147,42 @@ fn connections(get: &impl Fn(&str) -> Option<String>, writer: bool) -> Check<()>
     Ok(())
 }
 
-fn check() -> Check<()> {
-    let get = |key: &str| std::env::var(key).ok();
-    let rule = web(&get)?.ok_or("missing_paired_rule")?;
-    let writer = get("POLIS_API_POST_VOTES").as_deref() == Some("1");
-    if !writer {
-        combined(&get, &rule)?;
-        if get("POLIS_API_NEXT_COMMENT_READS").as_deref() != Some("1") {
-            return Err("next_comment_reads_required");
-        }
+fn check(get: &impl Fn(&str) -> Option<String>, verify: impl FnOnce() -> Check<()>) -> Check<bool> {
+    let Some(rule) = web(get)? else {
+        return Ok(true);
+    };
+    combined(get, &rule)?;
+    let routes = get("RUST_API_ROUTES").unwrap_or_default();
+    let live = |name: &str| {
+        routes
+            .split([',', ' ', '\t', '\r', '\n'])
+            .any(|r| r == name)
+    };
+    if !live("postVotes") {
+        return Err("post_votes_route_required");
     }
-    connections(&get, writer)?;
+    let writer = get("POLIS_API_POST_VOTES").as_deref() == Some("1");
+    let reading = live("nextComment")
+        && get("POLIS_API_NEXT_COMMENT_READS").as_deref() == Some("1")
+        && get(GET).as_deref() == Some("1");
+    if !writer && !reading {
+        return Ok(false);
+    }
+    if get(load::ENV_PASSWORD_FILE).is_none_or(|v| v.is_empty()) {
+        return Err("routing_reader_password_missing");
+    }
+    connections(get, writer)?;
     if get(load::ENV_CACHE_BYTES)
         .and_then(|s| s.parse::<u64>().ok())
         .is_none_or(|n| n == 0)
     {
         return Err("routing_cache_bytes_required");
     }
+    verify().map(|()| true)
+}
+
+fn verify_loader() -> Check<()> {
+    let get = |key: &str| std::env::var(key).ok();
     // Check mount access without consuming the reader password. Validate
     // the passwordless DSN and CA through the real loader, without login.
     let file = std::fs::File::open("/run/secrets/routing-weights")
@@ -190,17 +209,40 @@ fn check() -> Check<()> {
     Ok(())
 }
 
-pub(crate) fn check_main() -> i32 {
-    match check() {
-        Ok(()) => {
-            println!("routing settings ok");
-            0
+fn admit(result: Check<bool>, counts: Option<&replies::Counts>, log: load::LogSink) -> bool {
+    result.unwrap_or_else(|reason| {
+        if let Some(counts) = counts {
+            counts.refused(reason);
         }
-        Err(reason) => {
-            println!("routing settings refused {reason}");
-            2
-        }
+        start::not_started(&log, reason);
+        false
+    })
+}
+
+pub(crate) fn allow_live(get: impl Fn(&str) -> Option<String>, log: load::LogSink) -> bool {
+    let counts = if get("POLIS_API_POST_VOTES").as_deref() == Some("1") {
+        Some(&replies::POST)
+    } else if get("POLIS_API_NEXT_COMMENT_READS").as_deref() == Some("1") {
+        Some(&replies::GET)
+    } else {
+        None
+    };
+    admit(check(&get, verify_loader), counts, log)
+}
+
+fn verdict(result: Check<bool>) -> String {
+    match result {
+        Ok(_) => "routing settings ok".into(),
+        Err(reason) => format!("routing settings refused {reason}"),
     }
+}
+
+pub(crate) fn check_main() -> i32 {
+    println!(
+        "{}",
+        verdict(check(&|key| std::env::var(key).ok(), verify_loader))
+    );
+    0
 }
 
 #[cfg(test)]
@@ -208,6 +250,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::collections::BTreeMap;
+
     #[test]
     fn paired_settings_require_one_rule_and_matching_scopes_across_restarts() {
         let rule = DivisiveGicParams::default().to_plain();
@@ -429,3 +472,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "deployment_tests.rs"]
+mod deployment_tests;

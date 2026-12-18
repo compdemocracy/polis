@@ -728,6 +728,8 @@ fn health_response(
             && scores.pair_stats().is_some()
         {
             body.set(name, counts.health(scores));
+        } else if let Some(section) = counts.refusal() {
+            body.set(name, section);
         }
     }
     let bytes = js::stringify(&js::Js::Obj(body)).into_bytes();
