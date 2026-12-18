@@ -1,0 +1,271 @@
+//! Throwaway PostgreSQL 17 only. These tests use the release schema before
+//! the worker's column grants, so the reader here is the test administrator.
+use crate::{
+    marks::{self, Availability, Captured, Limits},
+    measured, visible,
+};
+use anyhow::{Result, ensure};
+use polis_pca_kmeans::votes::{StorageConvention, VoteChoice};
+use polis_routing_plan::SourceLimits;
+use postgres::{Client, Config, IsolationLevel, NoTls, Transaction, config::Host, types::ToSql};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+struct Database {
+    admin: Client,
+    name: String,
+    config: Config,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let _ = self
+            .admin
+            .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name));
+    }
+}
+
+impl Database {
+    fn new() -> Result<Self> {
+        // The release creates cluster-wide roles even for separate databases.
+        static MIGRATIONS: Mutex<()> = Mutex::new(());
+        let _guard = MIGRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut config: Config = std::env::var("POLIS_JOBS_TEST_DATABASE_URL")?.parse()?;
+        ensure!(
+            matches!(config.get_hosts(), [Host::Tcp(h)] if h == "localhost" ||
+            h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+                && config.get_hostaddrs().is_empty(),
+            "expected loopback test database"
+        );
+        let mut admin = config.connect(NoTls)?;
+        let name = format!("marks_{}", Uuid::new_v4().simple());
+        admin.batch_execute(&format!("CREATE DATABASE {name}"))?;
+        config.dbname(&name);
+        let db = Self {
+            admin,
+            name,
+            config,
+        };
+        let release = polis_migrate::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/postgres/migrations"),
+        )?;
+        let mut client = db.connect()?;
+        polis_migrate::apply(&mut client, &release)?;
+        client.batch_execute(
+            "INSERT INTO users(uid) VALUES (1000);
+             INSERT INTO conversations(zid,owner,strict_moderation) VALUES(1,1000,NULL),(2,1000,true);
+             INSERT INTO participants(zid,uid) VALUES(1,1000);
+             INSERT INTO comments(zid,pid,uid,txt,mod,velocity,active,is_meta) VALUES
+                 (1,0,1000,'ordinary',0,1,true,false),
+                 (1,0,1000,'metadata',1,1,true,true),
+                 (1,0,1000,'hidden',1,0,true,true),
+                 (1,0,1000,'inactive',1,1,false,true);
+             INSERT INTO math_main(zid,math_env,data,last_vote_timestamp,math_tick)
+                 VALUES(1,'example','{}',100,5);"
+        )?;
+        Ok(db)
+    }
+
+    fn connect(&self) -> Result<Client> {
+        Ok(self.config.connect(NoTls)?)
+    }
+}
+
+fn snapshot(client: &mut Client) -> Result<Transaction<'_>> {
+    let mut tx = client
+        .build_transaction()
+        .read_only(true)
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .start()?;
+    tx.batch_execute(
+        "SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='1s';
+        SET LOCAL max_parallel_workers_per_gather=0",
+    )?;
+    Ok(tx)
+}
+
+fn limits(rows: u32) -> Limits {
+    Limits {
+        source: SourceLimits::default(),
+        history_rows: rows,
+        history_bytes: 1_000_000,
+        aggregate_bytes: 8192,
+    }
+}
+
+fn read(tx: &mut Transaction<'_>, limits: Limits) -> Result<marks::Pending> {
+    marks::read(
+        tx,
+        1,
+        "example",
+        5,
+        limits,
+        Instant::now() + Duration::from_secs(10),
+    )
+}
+
+fn capture(client: &mut Client, limits: Limits) -> Result<Captured> {
+    let mut tx = snapshot(client)?;
+    let pending = read(&mut tx, limits)?;
+    tx.commit()?;
+    pending.finish(4, |_, _, _| panic!("no groups"))
+}
+
+fn encoded(choice: VoteChoice) -> i16 {
+    StorageConvention::CURRENT.encode(choice) as i16
+}
+
+#[test]
+fn snapshot_includes_current_metadata_and_only_votes_through_t() -> Result<()> {
+    let db = Database::new()?;
+    let mut writer = db.connect()?;
+    let mut reader = db.connect()?;
+    let groups = json!({
+        "base-clusters":{"id":[10,11],"members":[[9112345],[9112346]],"x":[0,0]},
+        "group-clusters":[{"id":7,"members":[10]},{"id":8,"members":[11]}],
+        "group-votes":{
+            "7":{"n-members":1,"votes":{"0":{"A":1,"D":0,"S":1}}},
+            "8":{"n-members":1,"votes":{"0":{"A":0,"D":0,"S":1}}}
+        },
+        "meta-tids":[2]
+    });
+    writer.execute("UPDATE math_main SET data=$1", &[&groups])?;
+    for (pid, t, choice, flag) in [
+        (9112345, Some(100_i64), VoteChoice::Agree, true),
+        (9112345, Some(100), VoteChoice::Agree, false),
+        (9112345, Some(101), VoteChoice::Disagree, false),
+        (9112346, Some(98), VoteChoice::Pass, false),
+        (9112346, None, VoteChoice::Agree, true),
+    ] {
+        writer.execute(
+            "INSERT INTO votes(zid,pid,tid,vote,created,high_priority)
+            VALUES(1,$1,0,$2,$3,$4)",
+            &[&pid, &encoded(choice), &t, &flag],
+        )?;
+    }
+    let mut tx = snapshot(&mut reader)?;
+    tx.query_one("SELECT math_tick FROM math_main", &[])?;
+    writer.batch_execute("UPDATE conversations SET strict_moderation=true WHERE zid=1")?;
+    let pending = read(&mut tx, limits(3))?;
+    tx.commit()?;
+    let captured = pending.finish(4, |v, u, d| {
+        assert_eq!((v, u, d), (1, 1, 4));
+        0.25
+    })?;
+    let value: Value = serde_json::from_slice(&captured.bytes)?;
+    assert_eq!(value["visible"], json!([0, 1]));
+    assert_eq!(value["metadata"], json!([1]));
+    assert_eq!(value["marks"], json!([[7, 0, 0.25]]));
+    assert_eq!(value["base-clusters"]["members"], json!([[0], [0]]));
+    assert!(!std::str::from_utf8(&captured.bytes)?.contains("911234"));
+
+    let mut tx = snapshot(&mut reader)?;
+    let after = read(&mut tx, limits(3))?;
+    tx.commit()?;
+    let bytes = after.finish(4, |_, _, _| 0.25)?.bytes;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?["visible"],
+        json!([1])
+    );
+    let mut tx = snapshot(&mut reader)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(marks::read(&mut tx, 1, "example", 5, limits(3), Instant::now()).is_err());
+    assert!(marks::read(&mut tx, 1, "example", 6, limits(3), deadline).is_err());
+    assert!(marks::read(&mut tx, 1, "absent", 5, limits(3), deadline).is_err());
+    let mut small = limits(3);
+    small.source.max_bytes = 10;
+    assert!(read(&mut tx, small).is_err());
+    small = limits(3);
+    small.source.max_comments = 3;
+    assert!(read(&mut tx, small).is_err());
+    tx.rollback()?;
+    Ok(())
+}
+
+#[test]
+fn timeout_discards_history_and_preserves_the_read_only_snapshot() -> Result<()> {
+    let db = Database::new()?;
+    let mut holder = db.connect()?;
+    let mut reader = db.connect()?;
+    let mut lock = holder.transaction()?;
+    lock.batch_execute("LOCK TABLE votes IN ACCESS EXCLUSIVE MODE")?;
+    let mut tx = snapshot(&mut reader)?;
+    tx.batch_execute("SET LOCAL lock_timeout='50ms'")?;
+    let pending = read(&mut tx, limits(10))?;
+    // A statement failed inside the savepoint. The outer snapshot still works.
+    tx.query_one("SELECT math_tick FROM math_main", &[])?;
+    tx.commit()?;
+    lock.rollback()?;
+    let captured = pending.finish(4, |_, _, _| panic!("no history"))?;
+    assert_eq!(captured.history, Availability::Timeout);
+    let value: Value = serde_json::from_slice(&captured.bytes)?;
+    assert!(value["pooled"].is_null());
+    assert_eq!(value["visible"], json!([0, 1]));
+    Ok(())
+}
+
+fn explain(tx: &mut Transaction<'_>, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result<Value> {
+    let query =
+        format!("EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY, TIMING OFF, FORMAT JSON) {sql}");
+    let plan: Value = tx.query_one(&query, args)?.try_get(0)?;
+    eprintln!("{plan}");
+    Ok(plan)
+}
+
+#[test]
+fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<()> {
+    let db = Database::new()?;
+    let mut writer = db.connect()?;
+    let mut reader = db.connect()?;
+    let n = polis_queue_adapter::math::votes::PAGE_ROWS + 1;
+    writer.execute(
+        "INSERT INTO votes(zid,pid,tid,vote,created)
+        SELECT 1,p,0,$1,100 FROM generate_series(1,$2::int) p",
+        &[&encoded(VoteChoice::Agree), &n],
+    )?;
+    writer.execute(
+        "INSERT INTO votes(zid,pid,tid,vote,created)
+        SELECT 2,p,0,$1,100 FROM generate_series(1,$2::int) p",
+        &[&encoded(VoteChoice::Disagree), &(n * 10)],
+    )?;
+    writer.batch_execute("ANALYZE votes; ANALYZE comments; ANALYZE math_main")?;
+    let (captured, peak) = measured(|| capture(&mut reader, limits(n as u32)));
+    let captured = captured?;
+    let value: Value = serde_json::from_slice(&captured.bytes)?;
+    assert_eq!(value["pooled"]["votes"]["0"], json!({"A":n,"D":0,"S":n}));
+    eprintln!(
+        "{n} history rows, peak {peak} bytes, aggregate {} bytes",
+        captured.bytes.len()
+    );
+    let capped = capture(&mut reader, limits(n as u32 - 1))?;
+    assert_eq!(capped.history, Availability::Limited);
+    assert!(serde_json::from_slice::<Value>(&capped.bytes)?["pooled"].is_null());
+    let mut byte_cap = limits(n as u32);
+    byte_cap.history_bytes = n as usize * 46;
+    assert_eq!(
+        capture(&mut reader, byte_cap)?.history,
+        Availability::Limited
+    );
+
+    let mut tx = snapshot(&mut reader)?;
+    explain(
+        &mut tx,
+        marks::GROUPS_SQL,
+        &[&1_i32, &"example", &5_i64, &8192_i32],
+    )?;
+    explain(&mut tx, visible::MODERATION_SQL, &[&1_i32])?;
+    explain(&mut tx, visible::COMMENTS_SQL, &[&1_i32, &40001_i64])?;
+    let plan = explain(
+        &mut tx,
+        marks::HISTORY_SQL,
+        &[&1_i32, &100_i64, &(i64::from(n) + 1)],
+    )?;
+    assert_eq!(plan[0]["Plan"]["Actual Rows"], n);
+    assert_eq!(plan[0]["Plan"]["Temp Written Blocks"], 0);
+    assert!(!plan.to_string().contains("\"Node Type\":\"Sort\""));
+    tx.commit()?;
+    Ok(())
+}
