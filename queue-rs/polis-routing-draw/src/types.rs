@@ -417,3 +417,26 @@ impl fmt::Display for DrawRefusal {
 }
 
 impl std::error::Error for DrawRefusal {}
+
+/// The two ticket counts for one comment, shared by every participant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TicketPair {
+    early: f64,
+    later: f64,
+}
+
+impl TicketPair {
+    pub fn new(early: f64, later: f64) -> Option<Self> {
+        [early, later]
+            .into_iter()
+            .all(|w| w > 0.0 && w <= WEIGHT_CEILING)
+            .then_some(Self { early, later })
+    }
+
+    pub fn early(self) -> f64 {
+        self.early
+    }
+    pub fn later(self) -> f64 {
+        self.later
+    }
+}

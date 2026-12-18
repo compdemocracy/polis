@@ -59,6 +59,12 @@ Rust test `tests/no_rule_evaluation_crate.rs`).
   `ParamSet`, `describe`, `lookup`), and the ids and refusals. A receipt
   names them; nothing here evaluates them.
 
+The paired candidate `divisive-gic/1` has two ticket counts per comment.
+Its typed settings include the visible vote cutoff `h`, the entry weight
+`w`, and the pinned source and model. The manifest values are a test
+point. The equation crate computes the tickets. Replay controls have a
+separate validation path and cannot enter the platform settings.
+
 ## 4. What it never holds
 
 No function that reads frames or counts or computes a weight. The name scan

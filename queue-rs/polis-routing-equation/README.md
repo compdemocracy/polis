@@ -130,7 +130,7 @@ rule runs (`src/frames.rs`):
   frame's counts summed over its groups, per comment, so the counts of the
   update being read rather than of the one before it. The two ways of reading
   base counts have names: `base-counts:lag-1` (the update before, today's
-  equation and every `/1` rule) and `base-counts:lag-0` (the update read). The
+  equation and the original corrected rules) and `base-counts:lag-0` (the update read). The
   frame is made only from a group frame and carries that frame's source; it
   cannot be built from a list of counts, read from JSON, or turned into the
   lagged frame or back. A comment is present when any group has a count for it,
@@ -138,8 +138,8 @@ rule runs (`src/frames.rs`):
   latest counts), and any comment whose summed agrees, disagrees or passes go
   above 4,294,967,295; the whole frame is checked, including comments a rule
   would leave out. Defined: groups whose members have voted on nothing give a
-  frame with no comments. The three `/2` rules (section 4) read it; nothing
-  else does.
+  frame with no comments. The three `/2` rules and `divisive-gic/1` with
+  groups (section 4) read it.
 - **Everyone's frame** (`EveryoneFrame`): every participant's latest votes per
   comment, grouped or not. When both frames are given (`CurrentFrames`), the
   groups' agrees, disagrees and passes for each comment, summed over groups,
@@ -414,7 +414,7 @@ must leave those votes out of `eligible`; the crate cannot tell.
 
 None of these rules is chosen. Nothing calls them. No rule here has been
 shown to be better for participants; they exist so that they can be compared
-honestly with today's equation. The weighted candidates keep today's
+honestly with today's equation. The candidates that read extremity keep today's
 unscored-to-1 fallback for comments present in at least one scoring frame;
 missing counts do not by themselves identify a new comment. A scored
 **meta** comment (one the moderator marks as being about the conversation
@@ -581,7 +581,56 @@ source.
 `/1` weights, which their floor draws, and weights with excluded comments,
 which a stored map cannot tell from absent ones.
 
+### `divisive-gic/1` gives each visible comment two ticket counts
+
+A newcomer uses the early column. From `h` votes on currently visible
+comments, including passes, the later column applies. Both columns are
+shared by everyone. The equation computes both on the first update and
+every update thereafter, using current counts (`base-counts:lag-0`).
+It treats agree and disagree alike and reads neither extremity nor age.
+
+For each group let A, D and S count agrees, disagrees and votes seen,
+including passes. Missing cells have zero counts. Write B = A + D.
+
+- A pass costs tickets. Average (B + a)/(S + 2a) across groups, using
+  1 for a group with no votes. Call the mean R and set P = p + (1 − p)R.
+- Early division X is twice the population standard deviation of
+  (A + a)/(B + 2a) across groups with B positive. With fewer than two
+  such groups use 4AD/B² on the grouped totals, zero if B is zero.
+  Before groups form, use pooled votes for both P and X.
+- Later group-informed consensus Y takes the larger of two geometric
+  means over **all** groups, one of (A + a)/(S + 2a) and one of
+  (D + a)/(S + 2a). An unseen group contributes one half to each.
+  With fewer than two groups Y is one half.
+
+At a = 1, two groups voting 9 to 1 and 1 to 9 give X = 2/3 and Y = √5/6.
+If both vote 9 to 1, X = 0 and Y = 5/6. With five groups each contributes
+one fifth of each log average, however large its membership.
+
+Early tickets are P(o + X)I and later tickets are P(o + Y)I, with I
+defined below. A comment with no votes starts at wI in each column.
+Metadata always gets m early tickets, even before the first vote, and
+ordinary later tickets. An id outside the capture starts at w in both
+columns. Only the draw knows which comments are still eligible.
+
 ## 5. The terms
+
+**Importance in `divisive-gic/1`.** For a group member with V distinct
+votes and U marked important, each mark contributes min(1, V/(dU)).
+Sum these by group and visible comment to get M. Participants without
+a group contribute nothing. Within each group, r is total M over total
+S on the same visible comments, or a fixed rate supplied for comparison.
+Eₙ and Sₙ sum M and S with weight 1 on the comment itself and the existing
+rank weights exp(−rank/10) in f32 on up to k neighbours. Missing vectors
+leave only the comment itself.
+
+For each group compute t₁ = 1 − exp(−M/α) and t₂ = 1 − exp(−max(0,z)).
+Rate uses z = (((Eₙ + κr)/(Sₙ + κ))/r − 1)/e. The Count comparison uses
+z = (Eₙ − rSₙ)/c. Zero or undefined r gives t₂ = 0. A mark can therefore
+help an unseen neighbour, but a rise in the group's usual rate can also
+reduce a neighbour's lift. With f = b t₁ + l t₂, I is the geometric mean
+of 1 + s f across groups. NoisyOr gives 1 + s(b + l)(1 − ∏(1 − f/(b + l))).
+With fewer than two groups, no marks, zero strength or b + l = 0, I = 1.
 
 **Group-informed consensus, G, in two forms.** For each opinion group, the
 group's share of agreement with the comment.
@@ -812,6 +861,34 @@ This rule has no parameters.
 tables of `symmetric/1`, `symmetric-gic/1` and `symmetric-gic-floor/1`, with the
 same defaults (listed in `tests/golden/defaults-manifest-5.json`). Only the
 counts the defaults apply to differ: `base-counts:lag-0`.
+
+**`divisive-gic/1`** uses the test point in `tests/golden/defaults-manifest-6.json`.
+The ordinary early ceiling is max(w, o + 1) × (1 + s(b + l)).
+Replay also allows p or d equal to one, Count, zero boosts, zero strength,
+self only (k = 0), and metadata below or at that ceiling.
+
+| Name | Default | Allowed | Meaning | Source |
+|---|---|---|---|---|
+| `h` | 8 | positive u32 | visible votes before the later column | doubling sweep and observed voting depth |
+| `a` | 1 | [0.25, 4] | prior per side, with 2a in each denominator | unit prior of `gic-geomean/1` |
+| `p` | 0.25 | [0.0625, 0.5] | minimum pass factor | geometric midpoint between 1/16 and 1 |
+| `o` | 0.5 | [0.1, 0.5] | common offset in both columns | group-informed consensus offset |
+| `w` | 1 | [0.25, 4] | entry weight before importance | absent weight of `stored-weights/1` |
+| `m` | 49 | [4, 49], above the ordinary early ceiling | fixed early metadata tickets | metadata weight of `historical/1` |
+| `d` | 20 | 5, 10, 20 or 40 | votes per undiluted mark | `importance-nearby/1` test settings |
+| `alpha` | 0.5 | [0.05, 4] | own mark scale | `importance-nearby/1` test settings |
+| `kappa` | 20 | [5, 80] | strength of the prior for the local rate | `importance-nearby/1` test settings |
+| `e` | 1 | [0.25, 4] | excess rate scale | `importance-nearby/1` test settings |
+| `c` | 3 | [0.75, 12] | excess count scale for replay | `importance-nearby/1` test settings |
+| `b` | 0.15 | [0.075, 0.3] | own mark boost | `importance-nearby/1` test settings |
+| `l` | 0.6 | [0.3, 1.2] | nearby boost | `importance-nearby/1` test settings |
+| `s` | 1 | [0.5, 2] | overall strength | `importance-nearby/1` test settings |
+| `form` | `rate` | `rate` | how to measure excess importance | `importance-nearby/1` test settings |
+| `combine` | `geomean` | `geomean` or `noisy-or` | how to combine group contributions | `importance-nearby/1` test settings |
+| `usual_rate` | `current` | `current` or `fixed` in (0, 1] | each group's current rate or a shared training rate | visible votes or earlier histories |
+| `k` | 10 | 1, 3, 5 or 10 | maximum other comments per neighbourhood | rank kernel of `build_neighbours` |
+| `source_policy` | `delphi-shadow` | `delphi-shadow` | source of the closed embedding set | served Delphi embeddings |
+| `model` | Granite multilingual r2 | pinned revision at width 384 | model identity including revision and width | Delphi embedding model registry |
 
 The defaults of `symmetric/1`, `gic-mean/1`, `gic-geomean/1` and
 `symmetric-gic/1` are listed in `tests/golden/defaults-manifest-3.json`, and
@@ -1099,6 +1176,18 @@ frame or in neither; receipts read back byte for byte, and altered ones are
 refused. `tests/golden/receipts-2.txt` records the first receipts of the new
 shapes (and of the earlier shape with no map and with the engine's map); every
 receipt of the first golden file still reads back unchanged.
+
+### Paired ticket counts
+
+`tests/fixtures/crosscheck/make_crosscheck_6.rs` independently generates
+`vectors-6.json` using direct products, powers and the population
+standard deviation of the smoothed shares. `tests/divisive_gic.rs`
+compares both ticket counts at relative tolerance 1e-12 across 15 rows
+with one, two and five groups. Reversing sides, renaming groups and
+omitting zero cells preserve the results bit for bit. Three changes
+tested separately and reverted each fail the vector comparison and a
+focused test. They replace 4AD by 3AD, take the smaller geometric mean
+and substitute the comment's own marks for the neighbour's marks.
 
 ### The latest-count rules
 

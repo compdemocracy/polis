@@ -305,7 +305,7 @@ impl NeighbourLists {
     }
     /// j's neighbours in rank order with their edge weights widened to f64
     /// (exact); empty for a comment with no list.
-    fn row(&self, j: CommentId) -> impl Iterator<Item = (CommentId, f64)> + '_ {
+    pub(crate) fn row(&self, j: CommentId) -> impl Iterator<Item = (CommentId, f64)> + '_ {
         let range = self
             .ids
             .binary_search(&j)
@@ -321,20 +321,7 @@ impl NeighbourLists {
     }
 }
 
-/// Tier 2's form: a rate above the group's usual (the recommended form) or
-/// a count of diluted marks above what the usual rate predicts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NearbyForm {
-    Rate,
-    Count,
-}
-/// How the groups' factors combine: their geometric mean (every group above
-/// several, several above one) or noisy-or (one group counts fully).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NearbyCombine {
-    Geomean,
-    NoisyOr,
-}
+pub use polis_routing_draw::params::{NearbyCombine, NearbyForm};
 /// Whether a moderated-out comment's marks (and votes) count in its
 /// neighbours' sums (`Spread`) or only in its own (`OwnOnly`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,7 +668,11 @@ pub enum NearbyRefusal {
 
 /// One marker's mark: 1 at `votes_per_mark` or more votes cast per mark
 /// used, else V / (D U), rounded once. Decided by integer comparison.
-fn dilution(votes_cast: u32, marks_used: u32, votes_per_mark: u32) -> f64 {
+/// No marks, impossible counts or a zero divisor contribute nothing.
+pub fn dilution(votes_cast: u32, marks_used: u32, votes_per_mark: u32) -> f64 {
+    if marks_used == 0 || marks_used > votes_cast || votes_per_mark == 0 {
+        return 0.0;
+    }
     let full = u64::from(votes_per_mark) * u64::from(marks_used);
     if u64::from(votes_cast) >= full {
         1.0
@@ -810,26 +801,15 @@ pub fn nearby_multipliers(
                 }
             }
             let t1 = basic_math::one_minus_exp_neg(own / params.own_scale);
-            let t2 = match (rate, params.form) {
-                (None, _) => 0.0,
-                (Some(r), NearbyForm::Rate) => {
-                    let x =
-                        ((near + params.prior_strength * r) / (seen + params.prior_strength)) / r;
-                    if x > 1.0 {
-                        basic_math::one_minus_exp_neg((x - 1.0) / params.excess_scale)
-                    } else {
-                        0.0
-                    }
-                }
-                (Some(r), NearbyForm::Count) => {
-                    let c = near - r * seen;
-                    if c > 0.0 {
-                        basic_math::one_minus_exp_neg(c / params.count_scale)
-                    } else {
-                        0.0
-                    }
-                }
-            };
+            let t2 = nearby_effect(
+                params.form,
+                near,
+                seen,
+                *rate,
+                params.prior_strength,
+                params.excess_scale,
+                params.count_scale,
+            );
             let f = params.bump * t1 + params.lift * t2;
             match params.combine {
                 NearbyCombine::Geomean => factors.push(1.0 + params.strength * f),
@@ -876,4 +856,38 @@ fn usual_rates_from_marks(
         .zip(&seen_sum)
         .map(|(a, s)| (*a > 0.0 && *s > 0).then(|| *a / *s as f64))
         .collect())
+}
+
+/// Above-usual marks in a neighbourhood, including the comment itself.
+pub(crate) fn nearby_effect(
+    form: NearbyForm,
+    near: f64,
+    seen: f64,
+    rate: Option<f64>,
+    prior_strength: f64,
+    excess_scale: f64,
+    count_scale: f64,
+) -> f64 {
+    let Some(r) = rate else { return 0.0 };
+    let excess = match form {
+        NearbyForm::Rate => {
+            let x = ((near + prior_strength * r) / (seen + prior_strength)) / r;
+            if x > 1.0 {
+                (x - 1.0) / excess_scale
+            } else {
+                0.0
+            }
+        }
+        NearbyForm::Count => {
+            let c = near - r * seen;
+            if c > 0.0 { c / count_scale } else { 0.0 }
+        }
+    };
+    basic_math::one_minus_exp_neg(excess)
+}
+
+impl NeighbourLists {
+    pub(crate) fn all_visible(&self, visible: &[CommentId]) -> bool {
+        self.ids.iter().all(|id| visible.binary_search(id).is_ok())
+    }
 }

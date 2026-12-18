@@ -515,3 +515,45 @@ fn no_corrected_rule_entry_point_panics() {
         });
     }
 }
+
+#[test]
+fn paired_inputs_and_ticket_counts_do_not_panic() {
+    use polis_routing_equation::*;
+    let mut rng = XorShift::new(0x0C01_1EC7);
+    let params = DivisiveGicParams::default();
+    let plain = params.to_plain();
+    let g = GroupId::new(u32::MAX);
+    let id = CommentId::new(u32::MAX);
+    let frame = CurrentGroupFrame::new(
+        SourceId::new("capture").unwrap(),
+        [(g, u32::MAX), (GroupId::new(0), u32::MAX)],
+        [(g, id, Counts::new(u32::MAX, 0, 0))],
+        None,
+    )
+    .unwrap();
+    for _ in 0..1000 {
+        never_panics("divisive-gic/1", || {
+            let x = rng.any_f64();
+            let _ = TicketPair::new(x, rng.any_f64());
+            let _ = dilution(rng.next() as u32, rng.next() as u32, rng.next() as u32);
+            let mut settings = params.settings();
+            settings.usual_rate = UsualRate::Fixed(x);
+            let _ = DivisiveGicParams::new(settings);
+            let i = DivisiveGicInputs {
+                groups: &frame,
+                visible: &[id],
+                metadata: &MetaComments::none(),
+                pooled: None,
+                marks: &[(g, id, x)],
+                neighbours: None,
+            };
+            let _ = divisive_gic_1(&params, &i);
+            let _ = replay_divisive_gic_1(&settings, &i);
+            let mut bytes = plain.as_bytes().to_vec();
+            let at = rng.below(bytes.len() as u64) as usize;
+            bytes[at] = rng.next() as u8;
+            let _ = DivisiveGicParams::from_plain(&plain[..at]);
+            let _ = DivisiveGicParams::from_plain(&String::from_utf8_lossy(&bytes));
+        });
+    }
+}

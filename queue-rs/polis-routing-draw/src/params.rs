@@ -720,3 +720,209 @@ impl FloorParams {
         self.floor_share
     }
 }
+
+/// The group comparison used by nearby importance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NearbyForm {
+    Rate,
+    Count,
+}
+
+/// How the groups' importance contributions combine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NearbyCombine {
+    Geomean,
+    NoisyOr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UsualRate {
+    Current,
+    Fixed(f64),
+}
+
+/// Both the source policy and the model revision are part of the rule digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EmbeddingSource {
+    #[serde(rename = "delphi-shadow")]
+    DelphiShadow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EmbeddingModel {
+    #[serde(
+        rename = "ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384"
+    )]
+    Granite,
+}
+
+/// Explicit inputs to the constructor. No field is optional in rule text.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivisiveGicSettings {
+    pub h: u32,
+    pub a: f64,
+    pub p: f64,
+    pub o: f64,
+    pub w: f64,
+    pub m: f64,
+    pub d: u32,
+    pub alpha: f64,
+    pub kappa: f64,
+    pub e: f64,
+    pub c: f64,
+    pub b: f64,
+    pub l: f64,
+    pub s: f64,
+    pub form: NearbyForm,
+    pub combine: NearbyCombine,
+    pub usual_rate: UsualRate,
+    pub k: u16,
+    pub source_policy: EmbeddingSource,
+    pub model: EmbeddingModel,
+}
+
+/// The published test point, independent of any activation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DivisiveGicParams(DivisiveGicSettings);
+
+impl Default for DivisiveGicParams {
+    fn default() -> Self {
+        Self(DivisiveGicSettings {
+            h: 8,
+            a: 1.0,
+            p: 0.25,
+            o: 0.5,
+            w: 1.0,
+            m: 49.0,
+            d: 20,
+            alpha: 0.5,
+            kappa: 20.0,
+            e: 1.0,
+            c: 3.0,
+            b: 0.15,
+            l: 0.6,
+            s: 1.0,
+            form: NearbyForm::Rate,
+            combine: NearbyCombine::Geomean,
+            usual_rate: UsualRate::Current,
+            k: 10,
+            source_policy: EmbeddingSource::DelphiShadow,
+            model: EmbeddingModel::Granite,
+        })
+    }
+}
+
+impl DivisiveGicSettings {
+    /// Includes the replay controls. Only `DivisiveGicParams::new` admits
+    /// settings to the platform rule.
+    pub fn validate_replay(&self) -> Result<(), ParamError> {
+        if self.h == 0 {
+            return Err(ParamError {
+                name: "h",
+                value: self.h.to_string(),
+                allowed: "positive u32",
+            });
+        }
+        within("a", self.a, 0.25, 4.0, "[0.25, 4]")?;
+        within("p", self.p, 0.0625, 1.0, "[0.0625, 1]")?;
+        within("o", self.o, 0.1, 0.5, "[0.1, 0.5]")?;
+        within("w", self.w, 0.25, 4.0, "[0.25, 4]")?;
+        within("m", self.m, 4.0, 49.0, "[4, 49]")?;
+        if !matches!(self.d, 1 | 5 | 10 | 20 | 40) {
+            return Err(ParamError {
+                name: "d",
+                value: self.d.to_string(),
+                allowed: "1, 5, 10, 20 or 40",
+            });
+        }
+        within("alpha", self.alpha, 0.05, 4.0, "[0.05, 4]")?;
+        within("kappa", self.kappa, 5.0, 80.0, "[5, 80]")?;
+        within("e", self.e, 0.25, 4.0, "[0.25, 4]")?;
+        within("c", self.c, 0.75, 12.0, "[0.75, 12]")?;
+        if self.b != 0.0 {
+            within("b", self.b, 0.075, 0.3, "[0.075, 0.3] or zero")?;
+        }
+        if self.l != 0.0 {
+            within("l", self.l, 0.3, 1.2, "[0.3, 1.2] or zero")?;
+        }
+        if self.s != 0.0 {
+            within("s", self.s, 0.5, 2.0, "[0.5, 2] or zero")?;
+        }
+        if let UsualRate::Fixed(r) = self.usual_rate
+            && !(r > 0.0 && r <= 1.0)
+        {
+            return Err(ParamError {
+                name: "usual_rate",
+                value: r.to_string(),
+                allowed: "current or fixed in (0, 1]",
+            });
+        }
+        if !matches!(self.k, 0 | 1 | 3 | 5 | 10) {
+            return Err(ParamError {
+                name: "k",
+                value: self.k.to_string(),
+                allowed: "0, 1, 3, 5 or 10",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl DivisiveGicParams {
+    pub fn new(v: DivisiveGicSettings) -> Result<Self, ParamError> {
+        v.validate_replay()?;
+        within("p", v.p, 0.0625, 0.5, "[0.0625, 0.5]")?;
+        within("b", v.b, 0.075, 0.3, "[0.075, 0.3]")?;
+        within("l", v.l, 0.3, 1.2, "[0.3, 1.2]")?;
+        within("s", v.s, 0.5, 2.0, "[0.5, 2]")?;
+        if v.d < 2 {
+            return Err(ParamError {
+                name: "d",
+                value: v.d.to_string(),
+                allowed: "5, 10, 20 or 40",
+            });
+        }
+        if v.k == 0 {
+            return Err(ParamError {
+                name: "k",
+                value: v.k.to_string(),
+                allowed: "1, 3, 5 or 10",
+            });
+        }
+        if v.form != NearbyForm::Rate {
+            return Err(ParamError {
+                name: "form",
+                value: "count".into(),
+                allowed: "rate",
+            });
+        }
+        if v.m <= v.w.max(v.o + 1.0) * (1.0 + v.s * (v.b + v.l)) {
+            return Err(ParamError {
+                name: "m",
+                value: v.m.to_string(),
+                allowed: "greater than max(w, o + 1) * (1 + s * (b + l))",
+            });
+        }
+        Ok(Self(v))
+    }
+
+    pub fn settings(&self) -> DivisiveGicSettings {
+        self.0
+    }
+    pub fn h(&self) -> u32 {
+        self.0.h
+    }
+    pub fn w(&self) -> f64 {
+        self.0.w
+    }
+    pub fn d(&self) -> u32 {
+        self.0.d
+    }
+    pub fn k(&self) -> u16 {
+        self.0.k
+    }
+}
