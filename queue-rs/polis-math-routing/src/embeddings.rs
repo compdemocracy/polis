@@ -56,6 +56,9 @@ pub enum Absence {
     NoSet,
     Incomplete,
     OverBudget,
+    Unavailable,
+    InvalidReceipt,
+    PreviousFailure,
 }
 
 /// Remaining worker budgets, including hidden rows in the transfer.
@@ -112,7 +115,9 @@ pub fn sample<'a>(
         Some((env, scope)) => executor(tx, deadline, |tx| {
             Ok(tx
                 .query_one(
-                    "SELECT public.pd_embedding_served($1,$2,$3,$4)",
+                    "SELECT CASE WHEN receipt IS NULL OR octet_length(receipt::text) <= 4096 THEN receipt
+                     ELSE '{}'::jsonb END FROM
+                     (SELECT public.pd_embedding_served($1,$2,$3,$4) AS receipt OFFSET 0) s",
                     &[&env, &zid, &scope, &GRANITE],
                 )?
                 .try_get(0)?)
@@ -803,8 +808,9 @@ mod database {
         assert_eq!(claim["outcome"], "owned");
         let job = Uuid::parse_str(claim["job_id"].as_str().ok_or_else(|| anyhow!("job"))?)?;
         let epoch = claim["lease_epoch"]
-            .as_i64()
-            .ok_or_else(|| anyhow!("lease"))?;
+            .as_str()
+            .ok_or_else(|| anyhow!("lease"))?
+            .parse::<i64>()?;
         let token: &[&(dyn postgres::types::ToSql + Sync)] = &[&env, &job, &owner, &batch, &epoch];
         db.query_one(
             "SELECT public.pd_embedding_put($1,$2,$3,$4,$5,$6,ARRAY[2,4,7],\

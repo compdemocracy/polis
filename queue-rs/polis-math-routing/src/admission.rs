@@ -24,11 +24,14 @@
 //!
 //! Every chain record change here is one guarded `UPDATE` that names the
 //! state the due query read, so a stale view changes nothing.
-use crate::capture::{CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture};
+use crate::capture::{
+    self, AvailabilityCounts, CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture,
+};
 use crate::decode;
 use crate::due::{self, ChainView, Decision, Due, End, Start};
 use crate::read_pool::{ReadPool, Session};
-use crate::settings::{RoutingSettings, rule_hex};
+use crate::settings::{RoutingSettings, ScoreSettings, rule_hex};
+use crate::step::RuleRef;
 use crate::{CODE_DIGEST, KIND};
 use anyhow::{Result, anyhow};
 use polis_pca_kmeans::votes::StorageConvention;
@@ -41,7 +44,6 @@ use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::{
     TIMED_OUT, described, of_the_database, of_the_document, sql_state,
 };
-use polis_routing_plan::RuleConfig;
 use postgres::{Client, GenericClient, IsolationLevel, Transaction};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -123,6 +125,7 @@ pub struct Acted {
 /// Everything one pass did, in the order it was done.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
+    pub availability: AvailabilityCounts,
     pub acted: Vec<Acted>,
     /// Selected roots whose dead job has no readable queue disposition.
     pub unavailable: Vec<(i32, ChainKey, Uuid)>,
@@ -191,7 +194,28 @@ pub fn pass_paced(
     settings: &RoutingSettings,
     pace: &mut Pace,
 ) -> Result<PassReport> {
-    pass_with_repairs(db, pool, settings, pace, &mut Repairs::default())
+    pass_with_repairs(
+        db,
+        pool,
+        &settings.clone().into(),
+        pace,
+        &mut Repairs::default(),
+    )
+}
+
+/// Run the same due query, scheduling and admission for both capture versions.
+pub fn score_pass(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &ScoreSettings,
+) -> Result<PassReport> {
+    pass_with_repairs(
+        db,
+        pool,
+        settings,
+        &mut Pace::none(),
+        &mut Repairs::default(),
+    )
 }
 
 #[derive(Default)]
@@ -208,7 +232,7 @@ pub(crate) struct Repairs {
 pub(crate) fn pass_with_repairs(
     db: &mut Client,
     pool: &mut ReadPool,
-    settings: &RoutingSettings,
+    settings: &ScoreSettings,
     pace: &mut Pace,
     repairs: &mut Repairs,
 ) -> Result<PassReport> {
@@ -232,7 +256,14 @@ pub(crate) fn pass_with_repairs(
             continue;
         }
         let started = Instant::now();
-        let acted = act_with_contention(db, pool, settings, &d, &mut repairs.contention);
+        let acted = act_score(
+            db,
+            pool,
+            settings,
+            &d,
+            &mut repairs.contention,
+            &mut report.availability,
+        );
         let lock_wait = acted.as_ref().map_or(Duration::ZERO, |(_, w)| *w);
         let go_on = pace.after(started.elapsed().saturating_sub(lock_wait));
         match acted {
@@ -271,7 +302,7 @@ pub(crate) fn pass_with_repairs(
 fn discover(
     db: &mut Client,
     pool: &mut ReadPool,
-    settings: &RoutingSettings,
+    settings: &ScoreSettings,
     pace: &mut Pace,
     repairs: &mut Repairs,
     report: &mut PassReport,
@@ -281,7 +312,7 @@ fn discover(
     // for again by the next pass, after the loop's longer wait.
     let views = pool
         .session(Session::Due)
-        .and_then(|read| due::read_views(read, settings));
+        .and_then(|read| due::read_chains(read, settings, &settings.chains()));
     let go_on = pace.after(started.elapsed());
     let views = views?;
     if !go_on {
@@ -358,6 +389,24 @@ pub fn act_with_contention(
     due: &Due,
     contention: &mut Contention,
 ) -> Result<(Acted, Duration)> {
+    act_score(
+        db,
+        pool,
+        &settings.clone().into(),
+        due,
+        contention,
+        &mut AvailabilityCounts::default(),
+    )
+}
+
+fn act_score(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &ScoreSettings,
+    due: &Due,
+    contention: &mut Contention,
+    counts: &mut AvailabilityCounts,
+) -> Result<(Acted, Duration)> {
     let view = &due.view;
     let acted = |ended: Option<End>, outcome| Acted {
         zid: view.zid,
@@ -392,9 +441,94 @@ pub fn act_with_contention(
     let Some(start) = &due.start else {
         return Ok((acted(ended, Outcome::Ended), lock_wait));
     };
+    if let Some(pair) = settings
+        .pairs
+        .iter()
+        .find(|p| settings.pair_key(view.zid, p) == view.chain_key)
+    {
+        let text = pair.to_plain();
+        let named = RuleRef {
+            sha256: polis_queue_adapter::math::sha256_hex(text.as_bytes()),
+            text,
+        };
+        let tick = view
+            .math_tick
+            .ok_or_else(|| anyhow!("routing_missing_tick"))?;
+        // Shed vectors on the first fresh admission after a lost read.
+        // All permanent stops and the existing due cadence still apply.
+        let failed = view
+            .chain
+            .as_ref()
+            .and_then(|c| c.last_failure_reason.as_deref())
+            == Some(capture::EMBEDDING_FAILURE);
+        let input = capture::paired(pool, settings, view.zid, tick, pair, failed, counts).and_then(
+            |bytes| {
+                let frames = decode::pair_frames(&bytes, pair, &settings.source_limits)?;
+                anyhow::ensure!(
+                    frames.zid == view.zid
+                        && frames.math_env == settings.math_env
+                        && frames.math_tick >= tick,
+                    "routing_pair_identity"
+                );
+                Ok((frames.math_tick, frames.t, bytes))
+            },
+        );
+        let outcome = match input {
+            Ok((actual, t, bytes)) if still_due(due, actual, settings) => admit(
+                db,
+                settings,
+                due,
+                start,
+                (actual, t, capture::PAIR_SCHEMA),
+                &bytes,
+                &named,
+                contention,
+                &mut lock_wait,
+            )?,
+            Ok((actual, _, _)) => Outcome::Skipped(no_newer(actual)),
+            Err(error) => {
+                counts.add("core_failure", 1);
+                // Never propagate raw input or server error details.
+                let (source, reason) = if let Some(e) = error
+                    .downcast_ref::<postgres::Error>()
+                    .filter(|e| of_the_document(e))
+                {
+                    let code = sql_state(e).unwrap_or("none");
+                    (
+                        format!("tick:{tick};unread:{code}"),
+                        format!("capture_unreadable: SQLSTATE {code}"),
+                    )
+                } else if of_the_database(&error).is_some() {
+                    return Err(error.context("routing_pair_database"));
+                } else {
+                    (
+                        format!("tick:{tick};paired-unavailable"),
+                        "capture_refused: paired_input".into(),
+                    )
+                };
+                refuse(
+                    db,
+                    settings,
+                    due,
+                    start,
+                    tick,
+                    &source,
+                    &reason,
+                    &named,
+                    contention,
+                    &mut lock_wait,
+                )?
+            }
+        };
+        return Ok((acted(ended, outcome), lock_wait));
+    }
     let rule = *settings
         .rule_of(view.zid, &view.chain_key)
         .ok_or_else(|| anyhow!("routing_chain_not_listed"))?;
+    let named = RuleRef {
+        text: rule.to_plain(),
+        sha256: rule_hex(&rule),
+    };
     let read = RoutingCapture::read(
         pool.session(Session::Capture)?,
         view.zid,
@@ -434,7 +568,7 @@ pub fn act_with_contention(
                 math_tick,
                 &format!("tick:{math_tick};too-large:{bytes}"),
                 &format!("capture_too_large: {bytes} bytes, limit {limit}"),
-                &rule,
+                &named,
                 contention,
                 &mut lock_wait,
             )?;
@@ -456,7 +590,7 @@ pub fn act_with_contention(
                 math_tick,
                 &format!("tick:{math_tick};shape:{field}"),
                 &format!("capture_shape: {field}"),
-                &rule,
+                &named,
                 contention,
                 &mut lock_wait,
             )?;
@@ -481,7 +615,7 @@ pub fn act_with_contention(
                 tick,
                 &format!("tick:{tick};unread:{code}"),
                 &format!("capture_unreadable: SQLSTATE {code}"),
-                &rule,
+                &named,
                 contention,
                 &mut lock_wait,
             )?;
@@ -508,7 +642,7 @@ pub fn act_with_contention(
             tick,
             &capture.source_id(),
             &format!("capture_refused: {}", decode::refusal_name(&refusal)),
-            &rule,
+            &named,
             contention,
             &mut lock_wait,
         )?;
@@ -519,9 +653,9 @@ pub fn act_with_contention(
         settings,
         due,
         start,
-        &capture,
+        (tick, capture.t(), ROUTING_CAPTURE_SCHEMA),
         &stored,
-        &rule,
+        &named,
         contention,
         &mut lock_wait,
     )?;
@@ -765,7 +899,7 @@ pub fn end_chain(db: &mut impl GenericClient, env: &str, end: &End) -> Result<bo
 fn manifest(
     settings: &RoutingSettings,
     view: &ChainView,
-    rule: &RuleConfig,
+    rule: &RuleRef,
     order_key: i64,
     previous: Value,
     capture: Value,
@@ -779,7 +913,7 @@ fn manifest(
         "math_env": settings.math_env,
         "chain_key": view.chain_key.as_str(),
         "order_key": order_key,
-        "rule": {"text": rule.to_plain(), "sha256": rule_hex(rule)},
+        "rule": rule,
         "capture": capture,
         "refused": refused,
         "previous": previous,
@@ -787,7 +921,7 @@ fn manifest(
         "every_updates": settings.every_updates,
         "code_digest": CODE_DIGEST,
         // The storage convention the capture's update was computed under,
-        // named through the convention module; no vote is read here.
+        // named through the convention module.
         "storage_agree": StorageConvention::CURRENT.agree,
     }))
 }
@@ -801,14 +935,14 @@ fn admit(
     settings: &RoutingSettings,
     due: &Due,
     start: &Start,
-    capture: &RoutingCapture,
+    capture: (i64, i64, &str),
     stored: &[u8],
-    rule: &RuleConfig,
+    rule: &RuleRef,
     contention: &mut Contention,
     lock_wait: &mut Duration,
 ) -> Result<Outcome> {
     let view = &due.view;
-    let tick = capture.math_tick();
+    let (tick, t, schema) = capture;
     // Precompute capture digest, source id, and independent JSON metadata
     // before acquiring any transaction lock.
     let capture_digest = polis_queue_adapter::math::sha256_hex(stored);
@@ -823,9 +957,9 @@ fn admit(
     );
     let capture_json = json!({
         "sha256": capture_digest,
-        "schema": ROUTING_CAPTURE_SCHEMA,
+        "schema": schema,
         "math_tick": tick,
-        "t": capture.t(),
+        "t": t,
     });
     let mut tx = match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
         Checked::Ready(tx) => tx,
@@ -953,7 +1087,7 @@ fn refuse(
     tick: i64,
     source_id: &str,
     reason: &str,
-    rule: &RuleConfig,
+    rule: &RuleRef,
     contention: &mut Contention,
     lock_wait: &mut Duration,
 ) -> Result<Outcome> {

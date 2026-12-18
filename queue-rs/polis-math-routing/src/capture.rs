@@ -1,4 +1,4 @@
-//! Routing's own capture: one read-only statement over one `math_main` row,
+//! The original capture uses one read-only statement over one `math_main` row,
 //! giving the update's tick, T (`last_vote_timestamp`), `modified`, and the
 //! seven keys of the Python engine's document that the routing plan reads
 //! (`polis-routing-plan`, `Projection::parse`), each taken by name from the
@@ -23,6 +23,10 @@
 //! A routing job's stored input is the capture's canonical byte form
 //! (`canonical_bytes`), named by its SHA-256; `from_stored` reads those bytes
 //! back, so the admission's decode and the run's decode read the same bytes.
+//!
+//! The paired capture instead reads a single repeatable snapshot and reduces
+//! transient membership and vote history after release. Only aggregates,
+//! component rows and an optional set receipt enter its stored envelope.
 use anyhow::{Result, anyhow, ensure};
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::sha256_hex;
@@ -351,6 +355,331 @@ fn is_routing_projection(p: &Map<String, Value>) -> bool {
             .is_some_and(|pca| pca.len() == 1 && pca.contains_key("comment-extremity"))
 }
 
+use crate::{
+    embeddings::{self, Absence, EmbeddingInput},
+    marks,
+    read_pool::ReadPool,
+    settings::ScoreSettings,
+};
+use polis_queue_adapter::shadow;
+use polis_routing_draw::{EmbeddingModel, EmbeddingSource};
+use polis_routing_plan::{CommentId, DivisiveGicParams, SourceLimits};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+pub const PAIR_SCHEMA: &str = "polis-math.routing-capture/2";
+// A permanent failure holds the chain across updates. Use the worker's
+// retryable read code for a lost pinned set, too.
+pub const EMBEDDING_FAILURE: &str = "routing_reads_failed";
+pub const EMBEDDING_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Shared by admission and the pinned step. Charge the complete binary
+/// stream, including hidden rows and every real[] element's length.
+pub const EMBEDDING_LIMITS: embeddings::Limits = embeddings::Limits {
+    rows: 128,
+    copy_bytes: 21 + 3142 * 128,
+    working_bytes: 2 * 1024 * 1024,
+    pair_coordinates: 384 * 128 * 128,
+};
+
+pub(crate) fn source_limits(source: SourceLimits) -> SourceLimits {
+    SourceLimits {
+        max_bytes: source.max_bytes.min(DEFAULT_MAX_CAPTURE_BYTES as u64),
+        max_comments: source.max_comments.min(40_000),
+        max_memberships: source.max_memberships.min(40_000),
+        max_cells: source.max_cells.min(40_000),
+        ..source
+    }
+}
+
+fn limits(settings: &ScoreSettings) -> marks::Limits {
+    marks::Limits {
+        source: source_limits(settings.source_limits),
+        history_rows: 10_000,
+        history_bytes: 10_001 * 46,
+        aggregate_bytes: settings.max_capture_bytes.min(DEFAULT_MAX_CAPTURE_BYTES) as usize,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Fit {
+    pub tids: Vec<CommentId>,
+    pub rows: Vec<Vec<f64>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Components {
+    Missing,
+    Empty,
+    Invalid,
+    Limited,
+    Available(Fit),
+}
+
+impl Components {
+    // The statement has already bounded both dimensions before transfer.
+    fn read(raw: Option<&str>) -> Self {
+        match raw {
+            None | Some("null") => Self::Missing,
+            Some("\"empty\"") => Self::Empty,
+            Some("\"limited\"") => Self::Limited,
+            Some(text) if text.len() > 2 * 1024 * 1024 + 64 => Self::Limited,
+            Some(text) => match serde_json::from_str::<Fit>(text) {
+                Ok(fit) if fit.tids.is_empty() || fit.rows.is_empty() => Self::Empty,
+                Ok(fit) if fit.valid() => Self::Available(fit),
+                _ => Self::Invalid,
+            },
+        }
+    }
+}
+
+impl Fit {
+    pub(crate) fn valid(&self) -> bool {
+        !self.tids.is_empty()
+            && self.tids.len() <= 40_000
+            && (1..=2).contains(&self.rows.len())
+            && self
+                .rows
+                .iter()
+                .all(|r| r.len() == self.tids.len() && r.iter().all(|v| v.is_finite()))
+            && self
+                .tids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.tids.len()
+    }
+}
+
+// Both reads are required. An empty successful read is distinct from a
+// core failure, which never produces a capture.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Coverage {
+    Empty,
+    Present,
+}
+
+impl Coverage {
+    pub(crate) fn of(len: usize) -> Self {
+        if len == 0 { Self::Empty } else { Self::Present }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PairCapture {
+    pub schema: String,
+    pub zid: i32,
+    pub math_env: String,
+    pub math_tick: i64,
+    pub last_vote_timestamp: i64,
+    pub modified: i64,
+    pub rule_sha256: String,
+    pub source_policy: EmbeddingSource,
+    pub model: EmbeddingModel,
+    pub visibility: Coverage,
+    pub groups: Coverage,
+    pub aggregates: marks::Aggregates,
+    pub components: Components,
+    pub embedding: EmbeddingInput,
+}
+
+impl PairCapture {
+    /// Fixed field order and sorted maps. Check the entire wire form,
+    /// including the receipt and component rows, as it is written.
+    pub(crate) fn bytes(&self, limit: usize) -> Result<Vec<u8>> {
+        let mut out = marks::Buffer {
+            bytes: Vec::new(),
+            limit,
+        };
+        serde_json::to_writer(&mut out, self).map_err(|_| anyhow!("paired_capture_limit"))?;
+        Ok(out.bytes)
+    }
+}
+
+/// Counts are per admission pass, never labelled by conversation or person.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct AvailabilityCounts(pub std::collections::BTreeMap<&'static str, usize>);
+
+impl AvailabilityCounts {
+    pub(crate) fn add(&mut self, reason: &'static str, count: usize) {
+        if count > 0 {
+            *self.0.entry(reason).or_default() += count;
+        }
+    }
+
+    fn record(&mut self, c: &PairCapture) {
+        use marks::Availability::*;
+        self.add(
+            if c.visibility == Coverage::Empty {
+                "visible_empty"
+            } else {
+                "visible_present"
+            },
+            1,
+        );
+        self.add(
+            if c.groups == Coverage::Empty {
+                "groups_empty"
+            } else {
+                "groups_present"
+            },
+            1,
+        );
+        self.add("missing_flags", usize::from(c.aggregates.missing_flags));
+        self.add(
+            match c.aggregates.history {
+                Complete => "complete",
+                Limited => "limited",
+                Timeout => "timeout",
+                GroupMismatch => "group_mismatch",
+                ConflictingChoices => "conflicting_choices",
+            },
+            1,
+        );
+        self.add(
+            match c.components {
+                Components::Available(_) => "components_available",
+                Components::Empty => "components_empty",
+                Components::Invalid => "components_invalid",
+                Components::Missing => "components_missing",
+                Components::Limited => "components_limited",
+            },
+            1,
+        );
+        self.add(
+            match c.embedding {
+                EmbeddingInput::Pinned(_) => "embedding_pinned",
+                EmbeddingInput::Absent(reason) => match reason {
+                    Absence::NotNeeded => "embedding_not_needed",
+                    Absence::NoScope => "embedding_no_scope",
+                    Absence::NoSet => "embedding_no_set",
+                    Absence::Incomplete => "embedding_incomplete",
+                    Absence::OverBudget => "embedding_over_budget",
+                    Absence::Unavailable => "embedding_unavailable",
+                    Absence::InvalidReceipt => "embedding_invalid",
+                    Absence::PreviousFailure => "embedding_previous_failure",
+                },
+            },
+            1,
+        );
+    }
+}
+
+/// One job at a time. The optional probe has a shorter deadline than the
+/// snapshot. Retry only if that probe cost us the session, once, without it.
+pub(crate) fn paired(
+    pool: &mut ReadPool,
+    settings: &ScoreSettings,
+    zid: i32,
+    due_tick: i64,
+    params: &DivisiveGicParams,
+    previous_failure: bool,
+    counts: &mut AvailabilityCounts,
+) -> Result<Vec<u8>> {
+    let limits = limits(settings);
+    let scope = shadow::graph::scope(zid);
+    let approved = settings
+        .approved_shadow(zid)
+        .map(|env| (env, scope.as_str()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut attempted = false;
+    let first = pool.snapshot(deadline, |tx| {
+        let pending = marks::read(tx, zid, &settings.math_env, due_tick, limits, deadline)?;
+        tx.set_deadline(Some(deadline));
+        if previous_failure {
+            return Ok((pending, Err(Absence::PreviousFailure)));
+        }
+        attempted = approved.is_some();
+        let cutoff =
+            (deadline - Duration::from_millis(250)).min(Instant::now() + EMBEDDING_DEADLINE);
+        let sample = embeddings::sample(tx, cutoff, zid, approved);
+        tx.set_deadline(Some(deadline));
+        if sample.is_err() {
+            // A failed savepoint rollback or a lost socket must not be
+            // mistaken for a successful read-only commit.
+            let restored: bool = tx
+                .query_one("SELECT current_user = 'polis_math_worker'", &[])?
+                .try_get(0)?;
+            ensure!(restored, "routing_role");
+        }
+        Ok((pending, sample.map_err(|_| Absence::Unavailable)))
+    });
+    let (pending, sample) = match first {
+        Err(_) if attempted => {
+            let retry = Instant::now() + Duration::from_secs(5);
+            let pending = pool.snapshot(retry, |tx| {
+                marks::read(tx, zid, &settings.math_env, due_tick, limits, retry)
+            })?;
+            (pending, Err(Absence::Unavailable))
+        }
+        result => result?,
+    };
+    let components = Components::read(pending.fit()?.map(|v| v.get()));
+    let captured = pending
+        .finish(params.d(), polis_routing_plan::dilution)
+        .or_else(marks::counts_on_conflict)?;
+    let mut aggregates: marks::Aggregates = serde_json::from_slice(&captured.bytes)?;
+    let removed = crate::decode::filter_marks(&mut aggregates);
+    counts.add("invalid_mark", removed);
+    let embedding =
+        if !captured.has_marks || aggregates.marks.is_empty() || aggregates.group_votes.len() < 2 {
+            EmbeddingInput::Absent(Absence::NotNeeded)
+        } else {
+            let visible = aggregates
+                .visible
+                .iter()
+                .copied()
+                .map(CommentId::new)
+                .collect::<Vec<_>>();
+            let request = embeddings::Request {
+                zid,
+                approved,
+                visible: &visible,
+                k: params.k(),
+                limits: EMBEDDING_LIMITS,
+            };
+            sample
+                .and_then(|s| request.admit(s).map_err(|_| Absence::InvalidReceipt))
+                .unwrap_or_else(EmbeddingInput::Absent)
+        };
+    ensure!(captured.history == aggregates.history, "routing_history");
+    let row = captured.row;
+    let mut capture = PairCapture {
+        schema: PAIR_SCHEMA.into(),
+        zid: row.zid,
+        math_env: row.math_env,
+        math_tick: row.math_tick,
+        last_vote_timestamp: row
+            .last_vote_timestamp
+            .ok_or_else(|| anyhow!("routing_cutoff"))?,
+        modified: row.db_now_ms,
+        rule_sha256: sha256_hex(params.to_plain().as_bytes()),
+        source_policy: params.settings().source_policy,
+        model: params.settings().model,
+        visibility: Coverage::of(aggregates.visible.len()),
+        groups: Coverage::of(aggregates.group_votes.len()),
+        aggregates,
+        components,
+        embedding,
+    };
+    let mut bytes = capture.bytes(limits.aggregate_bytes);
+    if bytes.is_err() && matches!(capture.embedding, EmbeddingInput::Pinned(_)) {
+        capture.embedding = EmbeddingInput::Absent(Absence::OverBudget);
+        bytes = capture.bytes(limits.aggregate_bytes);
+    }
+    if bytes.is_err() && matches!(capture.components, Components::Available(_)) {
+        capture.components = Components::Limited;
+        bytes = capture.bytes(limits.aggregate_bytes);
+    }
+    let bytes = bytes?;
+    counts.record(&capture);
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +772,179 @@ mod tests {
         ] {
             assert!(!ROUTING_CAPTURE_SQL.contains(absent), "{absent}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+    use crate::decode::{filter_marks, pair_frames};
+
+    fn example() -> Result<PairCapture> {
+        let params = DivisiveGicParams::default();
+        Ok(PairCapture {
+            schema: PAIR_SCHEMA.into(),
+            zid: 7,
+            math_tick: 42,
+            math_env: "example".into(),
+            last_vote_timestamp: 90,
+            modified: 100,
+            rule_sha256: sha256_hex(params.to_plain().as_bytes()),
+            source_policy: params.settings().source_policy,
+            model: params.settings().model,
+            visibility: Coverage::Present,
+            groups: Coverage::Present,
+            aggregates: serde_json::from_value(json!({
+                "base-clusters":{"id":[10,11],"members":[[0,0],[0]]},
+                "group-clusters":[{"id":3,"members":[10]},{"id":4,"members":[11]}],
+                "group-votes":{"3":{"n-members":2,"votes":{"7":{"A":1,"D":0,"S":1},"9":{"A":1,"D":0,"S":1}}},
+                               "4":{"n-members":1,"votes":{"19":{"A":1,"D":0,"S":1}}}},
+                "visible":[7,19],"metadata":[19],"history":"complete","missing-flags":false,
+                "marks":[[4,19,0.5]],"pooled":null
+            }))?,
+            components: Components::read(Some(
+                r#"{"tids":[19,7],"rows":[[0.5,-0.25],[0.0,0.75]]}"#,
+            )),
+            embedding: EmbeddingInput::Absent(Absence::NoSet),
+        })
+    }
+
+    #[test]
+    fn inconsistent_marks_are_omitted_independently() -> Result<()> {
+        for invalid in [
+            vec![(3, 7, 1.01)],
+            vec![(42, 7, 0.5)],
+            vec![(3, 7, 0.25), (3, 7, 0.25)],
+            vec![(3, 9, 0.5)],
+        ] {
+            let mut a = example()?.aggregates;
+            a.marks.extend_from_slice(&invalid);
+            assert_eq!(filter_marks(&mut a), invalid.len());
+            assert_eq!(a.marks, [(4, 19, 0.5)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maximum_fit_and_binary_transfer_are_bounded() -> Result<()> {
+        let ids = (0..40_000).map(CommentId::new).collect::<Vec<_>>();
+        let fit = Fit {
+            tids: ids.clone(),
+            rows: vec![vec![-0.1234567890123456; 40_000]; 2],
+        };
+        let text = serde_json::to_string(&fit)?;
+        assert!(matches!(
+            Components::read(Some(&text)),
+            Components::Available(_)
+        ));
+        let mut c = example()?;
+        c.components = Components::Available(fit);
+        let bytes = c.bytes(DEFAULT_MAX_CAPTURE_BYTES as usize)?;
+        let params = DivisiveGicParams::default();
+        pair_frames(&bytes, &params, &SourceLimits::default())?;
+        let request = embeddings::Request {
+            zid: 7,
+            approved: None,
+            visible: &ids[..128],
+            k: params.k(),
+            limits: EMBEDDING_LIMITS,
+        };
+        let cost = request
+            .cost(128)
+            .ok_or_else(|| anyhow!("128 vectors over budget"))?;
+        assert_eq!(cost.copy_bytes, 402_197);
+        assert!(request.cost(129).is_none());
+        eprintln!(
+            "fit bytes {} envelope bytes {} binary bytes {} charged working bytes {} coordinates {}",
+            text.len(),
+            bytes.len(),
+            cost.copy_bytes,
+            cost.working_bytes,
+            cost.pair_coordinates
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_fit_precedes_width_and_invalid_loadings_are_absent() {
+        assert!(matches!(Components::read(None), Components::Missing));
+        assert!(matches!(
+            Components::read(Some(r#"{"tids":[],"rows":[[0],[0]]}"#)),
+            Components::Empty
+        ));
+        for raw in [
+            r#"{"tids":[7,19],"rows":[[1]]}"#,
+            r#"{"tids":[7,7],"rows":[[1,2]]}"#,
+            r#"{"tids":[7],"rows":[[1e999]]}"#,
+            r#"{"tids":[7],"rows":[[null]]}"#,
+            r#"{"tids":[7],"rows":[[1],[2],[3]]}"#,
+        ] {
+            assert!(matches!(Components::read(Some(raw)), Components::Invalid));
+        }
+    }
+
+    #[test]
+    fn complete_envelope_is_bounded_and_binds_order_values_availability_and_rule() -> Result<()> {
+        let mut c = example()?;
+        let bytes = c.bytes(4096)?;
+        assert!(c.bytes(bytes.len() - 1).is_err());
+        assert!(c.bytes(bytes.len())? == bytes);
+        let digest = sha256_hex(&bytes);
+        let params = DivisiveGicParams::default();
+        let decode = |b: &[u8]| pair_frames(b, &params, &SourceLimits::default());
+        for _ in 0..2 {
+            decode(&bytes)?.with_inputs(None, |inputs| {
+                let fit = inputs.components.ok_or_else(|| anyhow!("missing fit"))?;
+                assert_eq!(fit.source(), inputs.groups.source());
+                assert_eq!(fit.source().as_str(), digest);
+                assert_eq!(fit.participants(), 3);
+                assert_eq!(fit.ids(), [CommentId::new(19), CommentId::new(7)]);
+                assert_eq!(fit.rows()[0], [0.5, -0.25]);
+                Ok::<_, anyhow::Error>(())
+            })??;
+        }
+        let mut other = serde_json::from_slice::<Value>(&bytes)?;
+        other["unknown"] = json!(true);
+        assert!(decode(&serde_json::to_vec(&other)?).is_err());
+        for raw in [
+            r#"{"tids":[7,19],"rows":[[0.5,-0.25],[0.0,0.75]]}"#,
+            r#"{"tids":[19,7],"rows":[[0.5,0.25],[0.0,0.75]]}"#,
+        ] {
+            c.components = Components::read(Some(raw));
+            assert_ne!(sha256_hex(&c.bytes(4096)?), digest);
+        }
+        c = example()?;
+        c.embedding = EmbeddingInput::Absent(Absence::Unavailable);
+        assert_ne!(sha256_hex(&c.bytes(4096)?), digest);
+        c = example()?;
+        c.components = Components::Missing;
+        let missing = sha256_hex(&c.bytes(4096)?);
+        c.components = Components::Invalid;
+        assert_ne!(sha256_hex(&c.bytes(4096)?), missing);
+        c.rule_sha256 = "a".repeat(64);
+        assert!(decode(&c.bytes(4096)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_before_groups_uses_the_same_source() -> Result<()> {
+        let mut c = example()?;
+        c.aggregates.group_votes.clear();
+        c.groups = Coverage::Empty;
+        c.aggregates.group_clusters.clear();
+        c.aggregates.marks.clear();
+        c.aggregates.pooled = Some(serde_json::from_value(
+            json!({"participants":3,"votes":{"7":{"A":1,"D":0,"S":1}}}),
+        )?);
+        c.embedding = EmbeddingInput::Absent(Absence::NotNeeded);
+        let frames = pair_frames(
+            &c.bytes(4096)?,
+            &DivisiveGicParams::default(),
+            &SourceLimits::default(),
+        )?;
+        frames.with_inputs(None, |i| {
+            assert_eq!(i.groups.group_count(), 0);
+            assert_eq!(i.pooled.map(|p| p.source()), Some(i.groups.source()));
+        })
     }
 }

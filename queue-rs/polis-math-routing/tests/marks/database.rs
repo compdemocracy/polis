@@ -1,5 +1,4 @@
-//! Throwaway PostgreSQL 17 only. These tests use the release schema before
-//! the worker's column grants, so the reader here is the test administrator.
+//! Throwaway PostgreSQL 17 only. Read the release schema as the worker.
 use crate::{
     marks::{self, Availability, Captured, Limits},
     measured, visible,
@@ -81,8 +80,8 @@ fn snapshot(client: &mut Client) -> Result<Transaction<'_>> {
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()?;
     tx.batch_execute(
-        "SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='1s';
-        SET LOCAL max_parallel_workers_per_gather=0",
+        "SET LOCAL ROLE polis_math_worker; SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='1s';
+        SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL enable_seqscan=off",
     )?;
     Ok(tx)
 }
@@ -186,6 +185,27 @@ fn snapshot_includes_current_metadata_and_only_votes_through_t() -> Result<()> {
 }
 
 #[test]
+fn history_cutoff_leaves_the_session_and_the_counts_available() -> Result<()> {
+    let db = Database::new()?;
+    let mut reader = db.connect()?;
+    let mut tx = snapshot(&mut reader)?;
+    let p = marks::read(
+        &mut tx,
+        1,
+        "example",
+        5,
+        limits(10),
+        Instant::now() + Duration::from_secs(2),
+    )?;
+    tx.query_one("SELECT math_tick FROM math_main", &[])?;
+    tx.commit()?;
+    let captured = p.finish(4, |_, _, _| panic!("no history"))?;
+    assert_eq!(captured.history, Availability::Timeout);
+    assert!(!captured.has_marks);
+    Ok(())
+}
+
+#[test]
 fn timeout_discards_history_and_preserves_the_read_only_snapshot() -> Result<()> {
     let db = Database::new()?;
     let mut holder = db.connect()?;
@@ -231,6 +251,12 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
         SELECT 2,p,0,$1,100 FROM generate_series(1,$2::int) p",
         &[&encoded(VoteChoice::Disagree), &(n * 10)],
     )?;
+    // Make the time fence selective even within the conversation.
+    writer.execute(
+        "INSERT INTO votes(zid,pid,tid,vote,created)
+        SELECT 1,p,0,$1,101 FROM generate_series(1,$2::int) p",
+        &[&encoded(VoteChoice::Agree), &(n * 10)],
+    )?;
     writer.batch_execute("ANALYZE votes; ANALYZE comments; ANALYZE math_main")?;
     let (captured, peak) = measured(|| capture(&mut reader, limits(n as u32)));
     let captured = captured?;
@@ -263,6 +289,22 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
         marks::HISTORY_SQL,
         &[&1_i32, &100_i64, &(i64::from(n) + 1)],
     )?;
+    fn indexed(node: &Value) -> bool {
+        let kind = node["Node Type"].as_str().unwrap_or_default();
+        if node["Relation Name"] == "votes" {
+            assert!(
+                matches!(kind, "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan"),
+                "{node}"
+            );
+        }
+        let mut found = matches!(kind, "Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
+            && node["Index Name"] == "votes_zid_created_idx";
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            found |= indexed(child);
+        }
+        found
+    }
+    assert!(indexed(&plan[0]["Plan"]), "{plan}");
     assert_eq!(plan[0]["Plan"]["Actual Rows"], n);
     assert_eq!(plan[0]["Plan"]["Temp Written Blocks"], 0);
     assert!(!plan.to_string().contains("\"Node Type\":\"Sort\""));

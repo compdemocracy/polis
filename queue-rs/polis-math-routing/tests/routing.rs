@@ -1645,3 +1645,287 @@ fn the_old_and_new_statement_give_the_same_capture() {
         }
     }
 }
+
+mod paired {
+    use super::*;
+    use polis_math_routing::{
+        capture, decode,
+        embeddings::{Absence, EmbeddingInput},
+        settings::{self, ScoreSettings},
+    };
+    use polis_pca_kmeans::votes::{StorageConvention, VoteChoice};
+    use polis_routing_plan::DivisiveGicParams;
+
+    #[test]
+    fn worker_reads_only_the_eight_columns_and_down_removes_them() {
+        let mut db = Db::new();
+        let mut pool = db.pool();
+        let worker = pool.session(Session::Capture).unwrap();
+        let allowed = [
+            "SELECT zid,tid,active,mod,velocity,is_meta FROM public.comments LIMIT 0",
+            "SELECT zid,strict_moderation FROM public.conversations LIMIT 0",
+        ];
+        for sql in allowed {
+            worker.query(sql, &[]).unwrap();
+        }
+        let role=worker.query_one("SELECT current_user::text, count(*) FROM pg_attribute
+            WHERE attrelid IN ('public.comments'::regclass,'public.conversations'::regclass)
+            AND attnum>0 AND NOT attisdropped AND has_column_privilege(current_user,attrelid,attnum,'SELECT')",&[]).unwrap();
+        assert_eq!(role.get::<_, String>(0), "polis_math_worker");
+        assert_eq!(role.get::<_, i64>(1), 8);
+        let denied = |worker: &mut Client, sql: &str| {
+            let e = worker.query(sql, &[]).unwrap_err();
+            assert_eq!(
+                e.code(),
+                Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+            );
+        };
+        denied(worker, "SELECT txt FROM public.comments LIMIT 0");
+        denied(worker, "SELECT topic FROM public.conversations LIMIT 0");
+        db.su.batch_execute(include_str!("../../../server/postgres/migrations/down/000062_remove_math_routing_read_grants.sql")).unwrap();
+        for sql in allowed {
+            denied(worker, sql);
+        }
+    }
+
+    fn settings_for(params: &DivisiveGicParams, limit: i32) -> ScoreSettings {
+        ScoreSettings::from_env(ENV, |key| match key {
+            settings::ENV_CONVERSATIONS => Some("1".into()),
+            settings::ENV_MATH_ENV => Some(LABEL.into()),
+            settings::ENV_RULES => Some(format!("{}\tbase-counts:lag-0", params.to_plain())),
+            settings::ENV_SHADOW => Some("shadow-test".into()),
+            settings::ENV_MAX_CAPTURE_BYTES => Some(limit.to_string()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    fn run_pass(db: &Db, s: &ScoreSettings) -> PassReport {
+        let report = admission::score_pass(&mut db.login(), &mut db.pool(), s).unwrap();
+        assert!(
+            report.failed.is_empty() && report.database.is_none(),
+            "{report:?}"
+        );
+        report
+    }
+
+    fn grouped(db: &mut Db) -> Value {
+        db.su.batch_execute("INSERT INTO participants(zid,uid) SELECT 1,max(uid) FROM users;
+            INSERT INTO comments(zid,pid,uid,txt,mod,velocity,active,is_meta)
+            SELECT 1,0,(SELECT max(uid) FROM users),'fixture '||i,1,1,true,i=2 FROM generate_series(0,2) i;").unwrap();
+        db.su
+            .execute(
+                "INSERT INTO votes(zid,pid,tid,vote,created,high_priority)
+            VALUES (1,81000001,0,$1,100,true),(1,81000002,0,$1,100,false)",
+                &[&(StorageConvention::CURRENT.encode(VoteChoice::Agree) as i16)],
+            )
+            .unwrap();
+        json!({
+            "base-clusters":{"id":[10,11],"members":[[81000001],[81000002]]},
+            "group-clusters":[{"id":7,"members":[10]},{"id":8,"members":[11]}],
+            "group-votes":{
+                "7":{"n-members":1,"votes":{"0":{"A":1,"D":0,"S":1}}},
+                "8":{"n-members":1,"votes":{"0":{"A":1,"D":0,"S":1}}}
+            },
+            "tids":[2,0],"pca":{"comps":[[0.25,-0.5],[0.5,0.75]]}
+        })
+    }
+
+    fn stored_frames(
+        db: &mut Db,
+        a: &admission::Admitted,
+        params: &DivisiveGicParams,
+    ) -> decode::PairFrames {
+        let bytes = store::input(&mut db.su, ENV, 1, &a.capture_digest)
+            .unwrap()
+            .unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("8100000"));
+        let frames = decode::pair_frames(&bytes, params, &SourceLimits::default()).unwrap();
+        assert_eq!(frames.groups.source().as_str(), a.capture_digest);
+        assert_eq!(
+            (frames.math_tick, frames.t),
+            (a.math_tick, 1000 + a.math_tick)
+        );
+        assert_eq!(
+            db.manifest(a.job_id)["capture"]["schema"],
+            capture::PAIR_SCHEMA
+        );
+        frames
+    }
+
+    #[test]
+    fn newest_update_reset_rule_change_and_restart_use_the_full_snapshot() {
+        let mut db = Db::new();
+        let params = DivisiveGicParams::default();
+        let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        assert!(run_pass(&db, &s).acted.is_empty());
+        let data = grouped(&mut db);
+        db.math(1, LABEL, 4, 30, &data);
+        db.math(1, "other", 50, 30, &json!({}));
+        let first = the_one_admitted(&run_pass(&db, &s));
+        assert_eq!(first.math_tick, 4);
+        assert_eq!(finish_all(&db, ok_step()), 1);
+        db.su.batch_execute("UPDATE votes SET high_priority=false; UPDATE comments SET active=false WHERE tid=2").unwrap();
+        assert!(run_pass(&db, &s).acted.is_empty());
+        for tick in 5..=9 {
+            db.math(1, LABEL, tick, 31, &data);
+        }
+        let next = the_one_admitted(&run_pass(&db, &s));
+        assert_eq!((next.math_tick, next.skipped_updates), (9, 4));
+        assert_eq!(finish_all(&db, ok_step()), 1);
+        for _ in 0..2 {
+            let frames = stored_frames(&mut db, &first, &params);
+            assert!(matches!(
+                frames.embedding,
+                EmbeddingInput::Absent(Absence::NoSet)
+            ));
+            frames
+                .with_inputs(None, |i| {
+                    assert_eq!(i.marks.len(), 1);
+                    assert_eq!(i.visible.len(), 3);
+                    let fit = i.components.unwrap();
+                    assert_eq!(fit.participants(), 2);
+                    assert_eq!(fit.ids()[0].get(), 2);
+                    assert_eq!(fit.rows()[0][0], 0.25);
+                })
+                .unwrap();
+        }
+        let frames = stored_frames(&mut db, &next, &params);
+        assert!(matches!(
+            frames.embedding,
+            EmbeddingInput::Absent(Absence::NotNeeded)
+        ));
+        assert_eq!(frames.visible.len(), 2);
+        db.math(
+            1,
+            LABEL,
+            1,
+            32,
+            &json!({"tids":[],"pca":{"comps":[[0],[0]]}}),
+        );
+        let reset = the_one_admitted(&run_pass(&db, &s));
+        assert_ne!(reset.root_job_id, first.root_job_id);
+        stored_frames(&mut db, &reset, &params)
+            .with_inputs(None, |i| {
+                assert!(i.components.is_none());
+                assert_eq!(i.pooled.unwrap().source(), i.groups.source());
+            })
+            .unwrap();
+        let other = DivisiveGicParams::new(polis_routing_draw::DivisiveGicSettings {
+            h: 9,
+            ..params.settings()
+        })
+        .unwrap();
+        let changed = the_one_admitted(&run_pass(
+            &db,
+            &settings_for(&other, capture::DEFAULT_MAX_CAPTURE_BYTES),
+        ));
+        assert_ne!(reset.capture_digest, changed.capture_digest);
+        assert_ne!(reset.chain_key, changed.chain_key);
+    }
+
+    #[test]
+    fn conflicting_choice_keeps_counts_and_a_lost_read_sheds_vectors() {
+        let mut db = Db::new();
+        let params = DivisiveGicParams::default();
+        let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        let data = grouped(&mut db);
+        db.math(1, LABEL, 1, 1, &data);
+        the_one_admitted(&run_pass(&db, &s));
+        finish_all(
+            &db,
+            Fixed {
+                fail: Some(StepFailure::retry(capture::EMBEDDING_FAILURE)),
+                code: CODE,
+            },
+        );
+        db.math(1, LABEL, 2, 2, &data);
+        let next = the_one_admitted(&run_pass(&db, &s));
+        assert!(matches!(
+            stored_frames(&mut db, &next, &params).embedding,
+            EmbeddingInput::Absent(Absence::PreviousFailure)
+        ));
+        finish_all(&db, ok_step());
+        db.su.execute("INSERT INTO votes(zid,pid,tid,vote,created,high_priority) VALUES (1,81000001,0,$1,100,true)",
+            &[&(StorageConvention::CURRENT.encode(VoteChoice::Disagree) as i16)]).unwrap();
+        db.math(1, LABEL, 3, 3, &data);
+        let pass = run_pass(&db, &s);
+        assert_eq!(pass.availability.0.get("conflicting_choices"), Some(&1));
+        let a = the_one_admitted(&pass);
+        stored_frames(&mut db, &a, &params)
+            .with_inputs(None, |i| {
+                assert_eq!(i.groups.group_count(), 2);
+                assert!(i.marks.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_embedding_probe_and_unknown_receipt_omit_only_vectors() {
+        let mut db = Db::new();
+        let params = DivisiveGicParams::default();
+        let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        let data = grouped(&mut db);
+        db.math(1, LABEL, 1, 1, &data);
+        let mut holder = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
+        let mut lock = holder.transaction().unwrap();
+        lock.batch_execute("LOCK TABLE public.delphi_graph_served IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let a = the_one_admitted(&run_pass(&db, &s));
+        lock.rollback().unwrap();
+        let frames = stored_frames(&mut db, &a, &params);
+        assert!(matches!(
+            frames.embedding,
+            EmbeddingInput::Absent(Absence::Unavailable)
+        ));
+        frames
+            .with_inputs(None, |i| assert_eq!(i.marks.len(), 1))
+            .unwrap();
+        finish_all(&db, ok_step());
+        // Simulate a newer receipt schema in this disposable database.
+        db.su
+            .batch_execute(
+                r#"CREATE OR REPLACE FUNCTION public.pd_embedding_served(
+            p_env text,p_zid integer,p_scope text,p_model text) RETURNS jsonb LANGUAGE sql STABLE
+            AS $$SELECT '{"unknown":true}'::jsonb$$"#,
+            )
+            .unwrap();
+        db.math(1, LABEL, 2, 2, &data);
+        let a = the_one_admitted(&run_pass(&db, &s));
+        let frames = stored_frames(&mut db, &a, &params);
+        assert!(matches!(
+            frames.embedding,
+            EmbeddingInput::Absent(Absence::InvalidReceipt)
+        ));
+        frames
+            .with_inputs(None, |i| assert_eq!(i.marks.len(), 1))
+            .unwrap();
+    }
+
+    #[test]
+    fn over_budget_update_is_refused_once_and_bad_components_are_optional() {
+        let mut db = Db::new();
+        let params = DivisiveGicParams::default();
+        let tiny = settings_for(&params, 1);
+        let mut data = grouped(&mut db);
+        db.math(1, LABEL, 1, 1, &data);
+        assert_eq!(run_pass(&db, &tiny).refused().len(), 1);
+        assert!(run_pass(&db, &tiny).acted.is_empty());
+        let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
+        for (tick, rows) in [
+            (2, json!([[1]])),
+            (3, json!([[1, 2], [0, null]])),
+            (4, json!([[1, 2]])),
+        ] {
+            data["pca"]["comps"] = rows;
+            if tick == 4 {
+                data["tids"] = json!([2, 2]);
+            }
+            db.math(1, LABEL, tick, tick, &data);
+            let report = run_pass(&db, &s);
+            assert_eq!(report.availability.0.get("components_invalid"), Some(&1));
+            the_one_admitted(&report);
+            finish_all(&db, ok_step());
+        }
+    }
+}

@@ -22,7 +22,7 @@
 use crate::admission::{self, Outcome, PassReport};
 use crate::due::End;
 use crate::read_pool::ReadPool;
-use crate::settings::{RoutingSettings, rule_hex};
+use crate::settings::{ScoreSettings, rule_hex};
 use crate::step::RoutingStep;
 use crate::{CODE_DIGEST, KIND};
 use anyhow::{Result, bail};
@@ -45,7 +45,7 @@ pub const ENV_SWITCH: &str = "POLIS_JOBS_ROUTING_WORKER";
 pub enum Load {
     /// The switch is off: nothing is read or opened.
     Disabled,
-    Ready(Box<Config>, RoutingSettings),
+    Ready(Box<Config>, ScoreSettings),
 }
 
 /// Reads the switch, then the worker's configuration and the routing
@@ -85,7 +85,7 @@ pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Load, String> {
         config::Load::Ready(cfg) => cfg,
         config::Load::Disabled => return Ok(Load::Disabled),
     };
-    let settings = RoutingSettings::from_env(&cfg.env, get)
+    let settings = ScoreSettings::from_env(&cfg.env, get)
         .map_err(|e| format!("polis_jobs config refused: {e:#}"))?;
     Ok(Load::Ready(cfg, settings))
 }
@@ -156,7 +156,7 @@ pub fn notify(counts: Arc<Notices>) -> AfterCommit {
 
 /// The routing program on the worker's loop.
 pub struct Routing {
-    settings: RoutingSettings,
+    settings: ScoreSettings,
     pool: ReadPool,
     notices: Arc<Notices>,
     said: Said,
@@ -166,9 +166,9 @@ pub struct Routing {
 }
 
 impl Routing {
-    pub fn new(settings: RoutingSettings, pool: ReadPool) -> Self {
+    pub fn new(settings: impl Into<ScoreSettings>, pool: ReadPool) -> Self {
         Self {
-            settings,
+            settings: settings.into(),
             pool,
             notices: Arc::default(),
             said: Said::default(),
@@ -185,7 +185,7 @@ impl Routing {
 
     /// The program as the process runs it: both read sessions on the worker's
     /// own database, with its transport.
-    pub fn connected(cfg: &Config, settings: RoutingSettings) -> Result<Self> {
+    pub fn connected(cfg: &Config, settings: impl Into<ScoreSettings>) -> Result<Self> {
         let due = Arc::new(Connector::new(cfg)?);
         let capture = due.clone();
         Ok(Self::new(
@@ -209,6 +209,9 @@ impl Program for Routing {
             self.settings.math_env,
             self.settings.every_updates,
         ));
+        if !self.settings.pairs.is_empty() {
+            line(&format!("{} paired rule(s)", self.settings.pairs.len()));
+        }
         for rule in &self.settings.rules {
             line(&format!("rule {} {:?}", rule_hex(rule), rule.to_plain()));
         }
@@ -275,6 +278,9 @@ impl Program for Routing {
 /// nothing. What failed is said by `Program::admit`.
 fn lines(report: &PassReport) -> Vec<String> {
     let mut out = Vec::new();
+    for (reason, n) in &report.availability.0 {
+        out.push(format!("capture availability {reason} {n}"));
+    }
     for acted in &report.acted {
         match &acted.ended {
             Some(End::Stop {

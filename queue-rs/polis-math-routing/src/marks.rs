@@ -10,27 +10,48 @@ use postgres::{Transaction, error::SqlState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// Only the group keys are needed from math. Read the document once, cap the
-/// projection before transfer, and keep the real members only until reduction.
+/// Extract groups and the optional two-row fit from the same document.
+/// Bound each array before transferring it, including malformed wide rows.
+/// The group decoder ignores the fit. Neither sees an unbounded document.
 pub const GROUPS_SQL: &str = r#"
 SELECT m.math_tick, m.last_vote_timestamp, m.modified,
        CASE WHEN m.math_tick >= $3 AND octet_length(p.doc) <= $4 THEN p.doc END
 FROM public.math_main m
 CROSS JOIN LATERAL (
+    SELECT CASE WHEN m.math_tick >= $3 AND octet_length(m.data::text) <= 16777216
+                THEN m.data::json END AS doc OFFSET 0
+) bounded
+CROSS JOIN LATERAL (
     SELECT json_build_object(
+        'fit', CASE
+          WHEN d.tids IS NULL OR fit.rows IS NULL THEN NULL
+          WHEN json_typeof(d.tids) <> 'array' OR json_typeof(fit.rows) <> 'array'
+            THEN '"invalid"'::json
+          WHEN json_array_length(d.tids) = 0 OR json_array_length(fit.rows) = 0
+            THEN '"empty"'::json
+          WHEN json_array_length(d.tids) > 40000 OR json_array_length(fit.rows) > 2
+            OR octet_length(d.tids::text)::bigint + octet_length(fit.rows::text) > 2097152
+            THEN '"limited"'::json
+          WHEN json_typeof(fit.rows->0) <> 'array' OR json_typeof(fit.rows->1) <> 'array'
+            THEN '"invalid"'::json
+          WHEN json_array_length(fit.rows->0) <> json_array_length(d.tids)
+            OR json_array_length(fit.rows->1) <> json_array_length(d.tids)
+            THEN '"invalid"'::json
+          ELSE json_build_object('tids',d.tids,'rows',fit.rows) END,
         'group-votes', d."group-votes",
         'group-clusters', d."group-clusters",
         'base-clusters', CASE WHEN json_typeof(d."base-clusters") = 'object'
             THEN json_build_object('id', d."base-clusters" -> 'id',
                                    'members', d."base-clusters" -> 'members')
             ELSE d."base-clusters" END)::text AS doc
-    FROM json_to_record(m.data::json) AS d(
-        "group-votes" json, "group-clusters" json, "base-clusters" json)
+    FROM json_to_record(bounded.doc) AS d(
+        "group-votes" json, "group-clusters" json, "base-clusters" json, tids json, pca json)
+    CROSS JOIN LATERAL (SELECT d.pca -> 'comps' AS rows OFFSET 0) fit
     OFFSET 0
 ) p
-WHERE m.zid = $1 AND m.math_env = $2"#;
+WHERE m.zid = $1 AND m.math_env = $2 AND bounded.doc IS NOT NULL LIMIT 1"#;
 
 /// The range is served by votes_zid_created_idx. No latest-per-pair sort
 /// before the limit. The extra row detects an incomplete history.
@@ -57,13 +78,14 @@ impl Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Availability {
     Complete,
     Limited,
     Timeout,
     GroupMismatch,
+    ConflictingChoices,
 }
 
 // No Debug or Serialize on raw rows, raw membership, or their container.
@@ -131,7 +153,12 @@ fn read_snapshot(
         u32::try_from(limits.source.max_comments)?,
         deadline,
     )?;
-    let history = read_history(tx, zid, t, limits.history_limit(), deadline)?;
+    // Leave one complete statement timeout and rollback margin for the
+    // last page. The driver's hard deadline would close the socket.
+    let cutoff = deadline
+        .checked_sub(Duration::from_millis(2250))
+        .unwrap_or_else(Instant::now);
+    let history = read_history(tx, zid, t, limits.history_limit(), cutoff)?;
     Ok(Pending {
         row: RowIdentity {
             zid,
@@ -189,6 +216,9 @@ fn pages(
     deadline: Instant,
 ) -> Result<History, postgres::Error> {
     let statement = tx.prepare(HISTORY_SQL)?;
+    if Instant::now() >= deadline {
+        return Ok(Err(Availability::Timeout));
+    }
     let portal = tx.bind(&statement, &[&zid, &t, &(cap as i64 + 1)])?;
     let mut rows = Vec::new();
     loop {
@@ -225,7 +255,7 @@ struct Bases {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Cluster {
+pub(crate) struct Cluster {
     id: u32,
     members: Vec<u32>, // base cluster ids
 }
@@ -239,20 +269,20 @@ struct Groups {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Group {
+pub(crate) struct Group {
     #[serde(rename = "n-members")]
-    members: u32,
-    votes: BTreeMap<u32, Counts>,
+    pub(crate) members: u32,
+    pub(crate) votes: BTreeMap<u32, Counts>,
 }
 
 #[derive(Deserialize, Serialize, Default, PartialEq, Eq)]
-struct Counts {
+pub(crate) struct Counts {
     #[serde(rename = "A")]
-    agreed: u32,
+    pub(crate) agreed: u32,
     #[serde(rename = "D")]
-    disagreed: u32,
+    pub(crate) disagreed: u32,
     #[serde(rename = "S")]
-    seen: u64,
+    pub(crate) seen: u64,
 }
 
 impl Counts {
@@ -267,10 +297,10 @@ impl Counts {
     }
 }
 
-#[derive(Serialize)]
-struct Redacted {
-    id: Vec<u32>,
-    members: Vec<Vec<u8>>,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Redacted {
+    pub(crate) id: Vec<u32>,
+    pub(crate) members: Vec<Vec<u8>>,
 }
 
 type Assignments = HashMap<u32, Option<u32>>;
@@ -396,18 +426,14 @@ fn latest(rows: Vec<Stored>, t: i64) -> Result<Vec<(Pair, Latest)>> {
             .or_insert(candidate);
     }
     let mut pairs: Vec<_> = by_pair.into_iter().collect();
-    ensure!(
-        !pairs.iter().any(|(_, r)| r.conflict),
-        "conflicting latest responses"
-    );
     pairs.sort_unstable_by_key(|(key, _)| *key);
     Ok(pairs)
 }
 
-#[derive(Serialize)]
-struct Pooled {
-    participants: u64,
-    votes: BTreeMap<u32, Counts>,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pooled {
+    pub(crate) participants: u64,
+    pub(crate) votes: BTreeMap<u32, Counts>,
 }
 
 type Marks = Vec<(u32, u32, f64)>;
@@ -451,6 +477,9 @@ fn reduce(
     votes_per_mark: u32,
     dilution: fn(u32, u32, u32) -> f64,
 ) -> Result<Reduced> {
+    if pairs.iter().any(|(_, r)| r.conflict) {
+        return Ok(Reduced::without_history(Availability::ConflictingChoices));
+    }
     let mut pooled = groups.is_empty().then(|| Pooled {
         participants: 0,
         votes: BTreeMap::new(),
@@ -511,25 +540,25 @@ fn reduce(
 
 /// Only declared fields survive, even when math supplied other member data.
 /// Member positions are zero placeholders as in the existing capture.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Aggregates {
-    base_clusters: Redacted,
-    group_clusters: Vec<Cluster>,
-    group_votes: BTreeMap<u32, Group>,
-    history: Availability,
-    marks: Marks,
-    metadata: Vec<u32>,
-    missing_flags: bool,
-    pooled: Option<Pooled>,
-    visible: Vec<u32>,
+pub(crate) struct Aggregates {
+    pub(crate) base_clusters: Redacted,
+    pub(crate) group_clusters: Vec<Cluster>,
+    pub(crate) group_votes: BTreeMap<u32, Group>,
+    pub(crate) history: Availability,
+    pub(crate) marks: Marks,
+    pub(crate) metadata: Vec<u32>,
+    pub(crate) missing_flags: bool,
+    pub(crate) pooled: Option<Pooled>,
+    pub(crate) visible: Vec<u32>,
 }
 
 /// Serialize directly into a bounded buffer. The complete versioned envelope
 /// (including the rule digest and other inputs) has its own admission limit.
-struct Buffer {
-    bytes: Vec<u8>,
-    limit: usize,
+pub(crate) struct Buffer {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) limit: usize,
 }
 
 impl Write for Buffer {
@@ -553,7 +582,38 @@ pub struct Captured {
     pub has_marks: bool,
 }
 
+// A conflicting history is refused by the strict reducer. Admission can
+// still use the redacted committed counts, with the omission recorded.
+struct Conflict(Captured);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("conflicting latest responses")
+    }
+}
+
+impl std::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+pub fn counts_on_conflict(error: anyhow::Error) -> Result<Captured> {
+    error.downcast::<Conflict>().map(|e| e.0)
+}
+
 impl Pending {
+    pub fn fit(&self) -> Result<Option<&serde_json::value::RawValue>> {
+        #[derive(Deserialize)]
+        struct ProjectionFit<'a> {
+            #[serde(borrow)]
+            fit: Option<&'a serde_json::value::RawValue>,
+        }
+        Ok(serde_json::from_str::<ProjectionFit>(&self.projection)?.fit)
+    }
+
     /// After release, pass the validated rule's d and the equation library's
     /// dilution function. Nothing derived from a participant is used as a key
     /// in the returned bytes or their source identity.
@@ -613,12 +673,16 @@ impl Pending {
                 visible: visible.tids,
             },
         )?;
-        Ok(Captured {
+        let captured = Captured {
             row: self.row,
             bytes: buffer.bytes,
             history: reduced.history,
             has_marks,
-        })
+        };
+        if captured.history == Availability::ConflictingChoices {
+            return Err(Conflict(captured).into());
+        }
+        Ok(captured)
     }
 }
 

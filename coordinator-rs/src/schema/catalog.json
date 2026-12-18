@@ -14104,6 +14104,10 @@
     {
       "path": "server/postgres/migrations/000061_add_math_routing_latest.sql",
       "sha256": "921f37ee6f8f0b0f5e6514b001eb1add3126d159109d359e4d5a9c8e7b6eaa51"
+    },
+    {
+      "path": "server/postgres/migrations/000062_add_math_routing_read_grants.sql",
+      "sha256": "261ca56d1c0853e24d42db0147df6eb631b084299adbec416e31cff17473b767"
     }
   ]
 }

@@ -11,10 +11,9 @@
 //!   `polis_math_worker` with a 2 s statement timeout and a 1 s lock timeout
 //!   (the due query's on the primary, the captures' on the replica when one
 //!   is configured).
-//! - `capture`: routing's own capture, one statement over one `math_main`
-//!   row reading only the seven keys the routing plan reads, each
-//!   `base-clusters` members list counted and never named: no participant id
-//!   leaves the database or is stored.
+//! - `capture`: the original seven keys or the paired rule's repeatable
+//!   snapshot of counts, current visibility, marks, components and an
+//!   optional embedding receipt. No participant id is stored.
 //! - `due`: the due query, one statement over stored rows (the Python
 //!   engine's `math_main` row under the served label, the chain records,
 //!   their admissions and results, five columns of the queue's jobs), and the
@@ -37,10 +36,10 @@
 //!
 //! The participation path stays clear: every read here is a plain `SELECT`
 //! on the worker's own read-only sessions (`ACCESS SHARE` only, on
-//! `math_main` and the math and queue tables), released before anything is
-//! decoded; every write is on the queue's tables (through the queue's own
+//! math, queue and participation tables), released before reduction or scoring.
+//! Every write is on the queue's tables (through the queue's own
 //! functions) and migration 000051's tables, which no vote, comment or
-//! next-comment request reads. No vote is read here.
+//! next-comment request reads.
 //!
 //! The boxes keep nothing: what is due, what was refused and which chain is
 //! active are rows in Postgres.
@@ -48,10 +47,13 @@ pub mod admission;
 pub mod capture;
 pub mod decode;
 pub mod due;
+pub mod embeddings;
+mod marks;
 pub mod program;
 pub mod read_pool;
 pub mod settings;
 pub mod step;
+mod visible;
 
 pub use polis_queue_adapter::jobs::math::MathKind;
 

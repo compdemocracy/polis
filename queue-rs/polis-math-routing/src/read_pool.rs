@@ -111,3 +111,44 @@ fn open(client: &mut Client) -> Result<()> {
     );
     Ok(())
 }
+
+impl ReadPool {
+    /// One primary snapshot. End it before handing the unprocessed input
+    /// back. Even a failed rollback cannot put a dirty session back in use.
+    pub(crate) fn snapshot<T>(
+        &mut self,
+        deadline: std::time::Instant,
+        read: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let client = self.session(Session::Capture)?;
+        client.set_deadline(Some(deadline));
+        let result = (|| {
+            let mut tx = client
+                .build_transaction()
+                .read_only(true)
+                .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                .start()?;
+            tx.batch_execute(
+                "SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='1s';
+                SET LOCAL max_parallel_workers_per_gather=0; SET LOCAL enable_seqscan=off",
+            )?;
+            let pending = read(&mut tx);
+            tx.set_deadline(Some(deadline));
+            match pending {
+                Ok(value) => {
+                    tx.commit()?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    tx.rollback()?;
+                    Err(error)
+                }
+            }
+        })();
+        client.set_deadline(None);
+        if result.is_err() {
+            self.sessions[1] = None;
+        }
+        result
+    }
+}
