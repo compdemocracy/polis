@@ -63,12 +63,15 @@ fn combined(get: &impl Fn(&str) -> Option<String>, rule: &str) -> Check<()> {
     {
         return Ok(());
     }
-    let expected = format!("{rule}\tbase-counts:lag-0");
     let rules = get(RULES).unwrap_or_default();
     let mut paired = rules
         .lines()
         .filter(|line| line.contains(DivisiveGicParams::NAME));
-    if paired.next() != Some(expected.as_str()) || paired.next().is_some() {
+    let matches = paired.next().is_some_and(|line| {
+        line == rule
+            || line.split_once('\t') == Some((rule, DivisiveGicParams::COUNT_POLICY.name()))
+    });
+    if !matches || paired.next().is_some() {
         return Err("scores_rule_or_policy_differs");
     }
     let label = get("MATH_PYTHON_ENV")
@@ -291,6 +294,8 @@ mod tests {
             settings.insert(key.into(), value.into());
         }
         settings.insert(RULES.into(), format!("{rule}\tbase-counts:lag-0"));
+        assert_eq!(check(&settings), Ok(true));
+        settings.insert(RULES.into(), rule.clone());
         let keys = [format!("{POST}_RULE"), format!("{GET}_RULE"), RULES.into()];
         for keep in &keys {
             let mut partial = settings.clone();
@@ -299,7 +304,12 @@ mod tests {
         }
         for (key, value) in [
             (keys[0].clone(), start::pair_tests::params().to_plain()),
-            (keys[2].clone(), rule.clone()),
+            (keys[2].clone(), format!("{rule}\tbase-counts:lag-1")),
+            (keys[2].clone(), format!("{rule}\t")),
+            (
+                keys[2].clone(),
+                format!("{rule}\n{rule}\tbase-counts:lag-0"),
+            ),
             ("POLIS_JOBS_ROUTING_CONVERSATIONS".into(), "1,2".into()),
             ("POLIS_JOBS_ROUTING_EVERY_UPDATES".into(), "2".into()),
             ("MATH_ENV".into(), "different".into()),
@@ -399,8 +409,7 @@ mod tests {
             .unwrap()
             .0;
         let rule = DivisiveGicParams::default().to_plain();
-        let paired =
-            format!("{POST}_RULE={rule}\n{GET}_RULE={rule}\n{RULES}={rule}\tbase-counts:lag-0\n");
+        let paired = format!("{POST}_RULE={rule}\n{GET}_RULE={rule}\n{RULES}={rule}\n");
         let urls = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=postgres://reader@db.invalid/test\nPOLIS_MATH_QUEUE_DATABASE_URL=postgres://worker@db.invalid/test\nPOLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test";
         for record in [
             "MATH_ENV=test".to_owned(),

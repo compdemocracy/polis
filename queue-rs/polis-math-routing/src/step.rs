@@ -664,12 +664,16 @@ mod tests {
         let params = DivisiveGicParams::default();
         let c = example(params);
         let bytes = c.bytes(4096)?;
-        let settings = ScoreSettings::from_env("test", |key| match key {
-            settings::ENV_RULES => Some(format!("{}\tbase-counts:lag-0", params.to_plain())),
-            settings::ENV_CONVERSATIONS => Some(c.zid.to_string()),
-            settings::ENV_MATH_ENV => Some(c.math_env.clone()),
-            _ => None,
-        })?;
+        let parse = |line: &str| {
+            ScoreSettings::from_env("test", |key| match key {
+                settings::ENV_RULES => Some(line.to_owned()),
+                settings::ENV_CONVERSATIONS => Some(c.zid.to_string()),
+                settings::ENV_MATH_ENV => Some(c.math_env.clone()),
+                _ => None,
+            })
+        };
+        let plain = params.to_plain();
+        let settings = parse(&plain)?;
         let mut m: Manifest = serde_json::from_value(json!({
             "schema":ADMISSION_SCHEMA,"kind":crate::KIND.name(),"zid":c.zid,
             "math_env":c.math_env,"chain_key":settings.pair_key(c.zid,&params).as_str(),
@@ -679,6 +683,16 @@ mod tests {
             "code_digest":CODE_DIGEST,"storage_agree":StorageConvention::CURRENT.agree
         }))?;
         assert_eq!(configured_pair(&settings, "test", &m), Ok(params));
+        // Both spellings must bind to the same manifest and publish identical bytes.
+        let output = |s: &ScoreSettings| -> anyhow::Result<_> {
+            let pair = configured_pair(s, "test", &m).unwrap_or_else(|e| panic!("{e:?}"));
+            let frames = decode::pair_frames(&bytes, &pair, &s.source_limits)?;
+            Ok(score_pair(frames, &pair, None)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .output)
+        };
+        let explicit = parse(&format!("{plain}\tbase-counts:lag-0"))?;
+        assert_eq!(output(&settings)?, output(&explicit)?);
         assert!(configured_pair(&settings, "other", &m).is_err());
         assert!(pinned_read(&bytes, &m).is_ok());
         assert!(pinned_read(&bytes[1..], &m).is_err());

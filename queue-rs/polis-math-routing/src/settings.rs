@@ -21,8 +21,8 @@ pub const MAX_CONVERSATIONS: usize = 1000;
 /// The conversations whose routing weights are kept: their internal ids,
 /// separated by commas. Required; never every conversation.
 pub const ENV_CONVERSATIONS: &str = "POLIS_JOBS_ROUTING_CONVERSATIONS";
-/// The rules, one per line, each the rule's canonical plain text, then a tab
-/// and its count policy when the rule reads base counts.
+/// One canonical rule per line. The paired rule has a fixed count policy
+/// and also accepts the older line with that policy after a tab.
 pub const ENV_RULES: &str = "POLIS_JOBS_ROUTING_RULES";
 /// How many math updates must pass before a chain is due again (k, at least
 /// 1; default 1, every update the worker can take). Counted in updates.
@@ -186,10 +186,14 @@ impl RoutingSettings {
             .lines()
             .filter(|l| !l.trim().is_empty())
         {
+            let (plain, policy) = match line.split_once('\t') {
+                Some((plain, policy)) => (plain, Some(policy)),
+                None => (line, None),
+            };
             if let Some(pairs) = pairs.as_deref_mut()
-                && let Some((plain, policy)) = line.split_once('\t')
                 && let Ok(pair) = DivisiveGicParams::from_plain(plain)
             {
+                let policy = policy.unwrap_or(DivisiveGicParams::COUNT_POLICY.name());
                 resolve(DivisiveGicParams::NAME, policy)
                     .map_err(|_| anyhow!("{ENV_RULES}: invalid paired count policy"))?;
                 ensure!(
@@ -203,11 +207,7 @@ impl RoutingSettings {
                 pairs.push(pair);
                 continue;
             }
-            let (plain, policy) = match line.split_once('\t') {
-                Some((plain, policy)) => (plain, Some(policy.trim())),
-                None => (line, None),
-            };
-            let rule = RuleConfig::parse(plain.trim(), policy)
+            let rule = RuleConfig::parse(plain.trim(), policy.map(str::trim))
                 .map_err(|e| anyhow!("{ENV_RULES}: a rule is refused: {e:?}"))?;
             rules.push(rule);
         }
@@ -372,28 +372,41 @@ mod paired_tests {
         let line = format!("{plain}\tbase-counts:lag-0");
         for bad in [
             "divisive-gic/1".into(),
-            plain.clone(),
-            format!(" {line}"),
+            format!("{plain}\t"),
+            format!("{line}\tbase-counts:lag-0"),
+            format!("{plain}\n{line}"),
             line.replace("lag-0", "lag-1"),
-            format!("{line}\n{line}"),
-            line.replace(
-                r#""early":"spread""#,
-                r#""early":{"extremity":{"n":3,"r":1.0}}"#,
-            ),
         ] {
             assert!(parse(&bad).is_err());
+        }
+        for text in [&plain, &line] {
+            assert!(parse(&format!(" {text}")).is_err());
+            assert!(parse(&format!("{text} ")).is_err());
+            assert!(parse(&format!("{text}\n{text}")).is_err());
+            let unsupported = text.replace(
+                r#""early":"spread""#,
+                r#""early":{"extremity":{"n":3,"r":1.0}}"#,
+            );
+            assert!(parse(&unsupported).is_err());
         }
         let extremity = DivisiveGicParams::new(DivisiveGicSettings {
             early: EarlyTerm::Extremity { n: 2, r: 1.0 },
             ..DivisiveGicParams::default().settings()
         })
         .map_err(|_| anyhow!("extremity settings"))?;
-        let both = parse(&format!(
-            "{line}\n{}\tbase-counts:lag-0",
-            extremity.to_plain()
-        ))?;
+        let both = parse(&format!("{plain}\n{}", extremity.to_plain()))?;
         assert_eq!(both.pairs, [DivisiveGicParams::default(), extremity]);
-        let settings = parse(&line)?;
+        assert_eq!(
+            both,
+            parse(&format!(
+                "{line}\n{}\tbase-counts:lag-0",
+                extremity.to_plain()
+            ))?
+        );
+        let settings = parse(&plain)?;
+        let explicit = parse(&line)?;
+        assert_eq!(settings, explicit);
+        assert_eq!(settings.chains(), explicit.chains());
         assert_eq!(
             settings.chains()[0].1.as_str(),
             routing_chain_key_of_rule_text(7, "example", &plain).to_hex()

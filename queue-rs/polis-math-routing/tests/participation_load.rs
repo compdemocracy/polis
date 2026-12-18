@@ -501,10 +501,7 @@ mod paired {
             settings::ENV_CONVERSATIONS => Some(ZID.to_string()),
             settings::ENV_MATH_ENV => Some(LABEL.into()),
             settings::ENV_SHADOW => Some(SHADOW.into()),
-            settings::ENV_RULES => Some(format!(
-                "{}\tbase-counts:lag-0",
-                DivisiveGicParams::default().to_plain()
-            )),
+            settings::ENV_RULES => Some(DivisiveGicParams::default().to_plain()),
             _ => None,
         })
         .unwrap() else {

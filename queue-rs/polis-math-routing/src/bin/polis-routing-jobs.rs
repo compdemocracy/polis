@@ -91,10 +91,7 @@ fn check_only_compares_the_worker_parser_with_the_two_effective_web_selections()
         ("POLIS_JOBS_TRANSPORT", "loopback".into()),
         ("POLIS_JOBS_ROUTING_CONVERSATIONS", "1".into()),
         ("POLIS_JOBS_ROUTING_MATH_ENV", "test".into()),
-        (
-            "POLIS_JOBS_ROUTING_RULES",
-            format!("{rule}\tbase-counts:lag-0"),
-        ),
+        ("POLIS_JOBS_ROUTING_RULES", rule.clone()),
     ]);
     assert!(check_settings(|k| settings.get(k).cloned(), std::io::empty()).is_ok());
     let web = serde_json::json!([rule, rule, "test", "1", "1", "2example00", "2example00"]);
@@ -102,6 +99,17 @@ fn check_only_compares_the_worker_parser_with_the_two_effective_web_selections()
         check_settings(|k| values.get(k).cloned(), web.to_string().as_bytes())
     };
     assert!(check(&settings, &web).is_ok());
+    let mut explicit = settings.clone();
+    explicit.insert(
+        "POLIS_JOBS_ROUTING_RULES",
+        format!("{rule}\tbase-counts:lag-0"),
+    );
+    assert!(check(&explicit, &web).is_ok());
+    explicit.insert(
+        "POLIS_JOBS_ROUTING_RULES",
+        format!("{rule}\tbase-counts:lag-1"),
+    );
+    assert_eq!(check(&explicit, &web), Err("scores_worker_configuration"));
     for field in 0..7 {
         let mut missing = web.clone();
         missing[field] = serde_json::json!("");

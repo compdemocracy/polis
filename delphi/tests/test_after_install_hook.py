@@ -3804,7 +3804,7 @@ def test_deployment_files_and_service_starts_match_edge(tmp_path, case):
     shadow = {}
     if case in ("shadow", "scores"):
         shadow["POLIS_API_ROUTING_WEIGHTS_DATABASE_URL"] = _SCORES_LOGIN
-        lines.extend([SCORES_WORKER_ON, f"POLIS_JOBS_ROUTING_RULES={rule}\tbase-counts:lag-0",
+        lines.extend([SCORES_WORKER_ON, f"POLIS_JOBS_ROUTING_RULES={rule}",
                       f"POLIS_API_ROUTING_WEIGHTS_DATABASE_URL={_SCORES_LOGIN}",
                       "RUST_API_ROUTES=votesShadow"])
     elif case == "scores-unpaired":
@@ -3887,7 +3887,7 @@ def _deployment_files(role, record, writer, workers):
 @pytest.mark.parametrize("case", [
     "off", "shadow", "scores", "export", "repeated", "quoted", "missing", "different",
     "votes", "both", "get-off", "withdrawn", "clear", "directory", "nonempty", "recreated",
-    "scores-export", "scores-quoted", "scores-default", "scores-overridden",
+    "scores-export", "scores-quoted", "scores-default", "scores-overridden", "scores-policy",
 ])
 def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, monkeypatch, case):
     import yaml
@@ -3926,7 +3926,7 @@ exec "$@"
             '"model":"ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384",'
             '"early":"spread"},"terms":[]}')
     scores = [SCORES_WORKER_ON, "POLIS_ROUTING_QUEUE_ENV=scores", "POLIS_JOBS_ROUTING_CONVERSATIONS=1",
-              f"POLIS_JOBS_ROUTING_RULES={rule}\tbase-counts:lag-0",
+              f"POLIS_JOBS_ROUTING_RULES={rule}",
               "POLIS_JOBS_ROUTING_SHADOW_ENV=shadow-test", "POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=4096"]
     workers = []
     routes = ""
@@ -3942,7 +3942,9 @@ exec "$@"
                 scores[3] = "export " + scores[3]
                 scores[-1] = "export " + scores[-1]
             elif case == "scores-quoted":
-                scores[3] = f"POLIS_JOBS_ROUTING_RULES='{rule}\tbase-counts:lag-0'"
+                scores[3] = f"POLIS_JOBS_ROUTING_RULES='{rule}'"
+            elif case == "scores-policy":
+                scores[3] += "\tbase-counts:lag-0"
             elif case == "scores-default":
                 scores.pop()
             elif case == "scores-overridden":

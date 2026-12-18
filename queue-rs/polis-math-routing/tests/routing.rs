@@ -1692,7 +1692,7 @@ mod paired {
         ScoreSettings::from_env(ENV, |key| match key {
             settings::ENV_CONVERSATIONS => Some("1".into()),
             settings::ENV_MATH_ENV => Some(LABEL.into()),
-            settings::ENV_RULES => Some(format!("{}\tbase-counts:lag-0", params.to_plain())),
+            settings::ENV_RULES => Some(params.to_plain()),
             settings::ENV_SHADOW => Some("shadow-test".into()),
             settings::ENV_MAX_CAPTURE_BYTES => Some(limit.to_string()),
             _ => None,

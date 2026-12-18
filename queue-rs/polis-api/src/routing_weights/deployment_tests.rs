@@ -37,7 +37,7 @@ fn the_job_and_each_web_reply_can_be_staged_and_cleared_independently() {
         both.insert(format!("{key}_CONVERSATIONS"), "2example00".into());
         both.insert(format!("{key}_RULE"), rule.clone());
     }
-    both.insert(RULES.into(), format!("{rule}\tbase-counts:lag-0"));
+    both.insert(RULES.into(), rule.clone());
 
     // Exercise the validation hook's real output and status. Only the
     // container boundary and the mount/CA check are replaced here.
@@ -133,6 +133,9 @@ routing_validation"#
     readers.retain(|k, _| !k.starts_with("POLIS_JOBS_ROUTING_"));
     run(&readers, [true, true], None);
     run(&both, [true, true], None);
+    let mut explicit = both.clone();
+    explicit.insert(RULES.into(), format!("{rule}\tbase-counts:lag-0"));
+    run(&explicit, [true, true], None);
     let mut votes = both.clone();
     votes.retain(|k, _| !k.starts_with(GET));
     run(&votes, [true, false], None);
@@ -155,9 +158,15 @@ routing_validation"#
 
     let other = start::pair_tests::params().to_plain();
     for (key, value, reason) in [
+        (RULES.into(), other.clone(), "scores_rule_or_policy_differs"),
         (
             RULES.into(),
             format!("{other}\tbase-counts:lag-0"),
+            "scores_rule_or_policy_differs",
+        ),
+        (
+            RULES.into(),
+            format!("{rule}\tbase-counts:lag-1"),
             "scores_rule_or_policy_differs",
         ),
         (
@@ -274,7 +283,7 @@ printf '%s' "$READER"
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     };
     let rule = DivisiveGicParams::default().to_plain();
-    let scores = format!("{RULES}={rule}\tbase-counts:lag-0");
+    let scores = format!("{RULES}={rule}");
     let web = format!("{POST}_RULE={rule}");
     let job = "POLIS_MATH_QUEUE_DATABASE_URL=postgres://job@db.invalid/test";
     let next = "POLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test";

@@ -2796,7 +2796,7 @@ mod paired {
             ..DivisiveGicParams::default().settings()
         })
         .unwrap();
-        let rules = format!("{}\tbase-counts:lag-0", params.to_plain());
+        let rules = params.to_plain();
         let env = db.environment(&[], &[(settings::ENV_RULES, &rules)]);
         let Load::Ready(_, s) = program::load(|k| env.get(k).cloned()).unwrap() else {
             panic!("disabled")
@@ -2940,7 +2940,7 @@ mod paired {
             ..DivisiveGicParams::default().settings()
         })
         .unwrap();
-        let job = publish(&db, &format!("{}\tbase-counts:lag-0", params.to_plain()));
+        let job = publish(&db, &params.to_plain());
         let held = load_pair(&db, &params);
         assert_eq!(held.update().job_id, *job.as_bytes());
         assert_eq!(held.update().math_tick, Some(4));
