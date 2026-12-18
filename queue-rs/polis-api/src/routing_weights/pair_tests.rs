@@ -196,3 +196,117 @@ fn first_request_busy_and_stale_lookups_miss_immediately() {
     stale(&scores);
     assert_eq!(scores.lookup_plan(1).err(), Some("stale_refresh"));
 }
+
+#[test]
+fn mixed_versions_cannot_install_the_other_format() {
+    let old = stored_weights_bytes("test", 3);
+    let pair = bytes(4);
+    let legacy = Chain {
+        rule_digest: tests::digest(),
+        ..chain()
+    };
+    assert!(decode_plan(&legacy, update(&pair), &pair, Some(SOURCE), None).is_none());
+    assert!(decode_plan(&chain(), update(&old), &old, Some(SOURCE), Some(&params())).is_none());
+    assert!(decode_plan(&chain(), update(&old), &old, None, Some(&params())).is_none());
+}
+
+#[test]
+fn a_listed_miss_keeps_its_reason_until_the_reply_is_counted() {
+    use crate::routing_weights::replies::Counts;
+    use std::sync::atomic::AtomicU8;
+    let scores = scores(true);
+    let state = scores.started.get().unwrap();
+    state
+        .stats
+        .pair
+        .set(BTreeMap::from([(1, AtomicU8::default())]))
+        .unwrap();
+    let replies = Counts::default();
+    assert!(scores.live_plan(2).is_none());
+    let reason = || scores.live_plan(1).unwrap().err().unwrap();
+    assert_eq!(reason(), Draw::NoPair);
+    replies.record(None);
+    let count = |key| {
+        replies
+            .health(&scores)
+            .as_obj()
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .to_js_string()
+    };
+    assert_eq!(count("no_pair"), "0");
+    replies.record(Some(reason()));
+    stale(&scores);
+    assert_eq!(reason(), Draw::Stale);
+    for draw in [
+        reason(),
+        Draw::Busy,
+        Draw::Invalid,
+        Draw::DifferentRuleOrLabel,
+        Draw::outcome(Ok(2), Some((1, 4))),
+        Draw::outcome(Err(Fallback::MissingStage), None),
+        Draw::outcome(Err(Fallback::MissingStage), Some((5, 4))),
+        Draw::outcome(Err(Fallback::MissingStage), Some((1, 4))),
+    ] {
+        replies.record(Some(draw));
+    }
+    for key in [
+        "paired",
+        "no_pair",
+        "stale_refresh",
+        "lock_busy",
+        "invalid_digest_or_source",
+        "different_rule_or_label",
+        "missing_counts",
+        "inconsistent_counts",
+        "missing_stage",
+    ] {
+        assert_eq!(count(key), "1", "{key}");
+    }
+}
+
+#[cfg(feature = "db-tests")]
+pub(crate) fn mixed_build_miss(paired_reader: bool) -> Arc<StoredScores> {
+    let (chain, output, source, pair) = if paired_reader {
+        (
+            chain(),
+            stored_weights_bytes("test", 3),
+            None,
+            Some(params()),
+        )
+    } else {
+        (
+            Chain {
+                rule_digest: tests::digest(),
+                ..chain()
+            },
+            bytes(4),
+            Some(SOURCE),
+            None,
+        )
+    };
+    let cache = RoutingWeightsCache::new(64 * 1024 * 1024, [chain.key()]).unwrap();
+    assert!(decode_plan(&chain, update(&output), &output, source, pair.as_ref()).is_none());
+    cache.set_verified_deadline(Instant::now() + Duration::from_secs(60));
+    let started = Started {
+        cache: Arc::new(cache),
+        chains: BTreeMap::from([(chain.zid, chain.clone())]),
+        stats: Arc::default(),
+        stop: Arc::default(),
+    };
+    if paired_reader {
+        started
+            .stats
+            .pair
+            .set(BTreeMap::from([(
+                chain.zid,
+                std::sync::atomic::AtomicU8::default(),
+            )]))
+            .unwrap();
+    }
+    Arc::new(StoredScores {
+        rule_digest: chain.rule_digest,
+        started: OnceLock::from(started),
+    })
+}

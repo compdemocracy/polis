@@ -84,3 +84,59 @@ fn latest_pair_requires_the_published_source_and_digest_on_refresh() {
     loader.reconcile_metadata(&mut reader).unwrap();
     assert!(matches!(cache.lookup(&chain.key()), Lookup::Miss(_)));
 }
+
+// Started by the scores integration test while its disposable database is
+// still alive. No scoring crate, replicated metadata parser or fixture rows.
+#[test]
+#[ignore = "run paired::published_pair_reaches_the_api_loader in the scores integration suite"]
+fn read_the_scores_workers_publication() {
+    use polis_queue_adapter::jobs::config::TransportKind;
+    use polis_routing_draw::rule_text_digest;
+    let url = std::env::var("PUBLISHED_PAIR_TEST_URL").unwrap();
+    let plain = std::env::var("PUBLISHED_PAIR_TEST_RULE").unwrap();
+    let params = DivisiveGicParams::from_plain(&plain).unwrap();
+    let mut reader = Client::connect(&url, postgres::NoTls).unwrap();
+    reader
+        .batch_execute("SET ROLE polis_routing_latest_reader")
+        .unwrap();
+    for label in ["wrong", "prod", "prod"] {
+        let chain = Chain {
+            zid: 1,
+            math_env: label.into(),
+            rule_digest: rule_text_digest(&plain),
+        };
+        let cache = Arc::new(RoutingWeightsCache::new(64 * 1024 * 1024, [chain.key()]).unwrap());
+        let connector =
+            Connector::from_parts(&url, &TransportKind::Loopback, None, APPLICATION_NAME).unwrap();
+        let mut loader = Loader::new(connector, "test".into(), [chain.clone()], cache.clone())
+            .with_pair(Some(params));
+        assert!(matches!(cache.lookup(&chain.key()), Lookup::Miss(_)));
+        loader.reconcile_metadata(&mut reader).unwrap();
+        if label == "wrong" {
+            assert!(matches!(cache.lookup(&chain.key()), Lookup::Miss(_)));
+            assert_eq!(
+                loader
+                    .stats()
+                    .different_rule_or_label
+                    .load(Ordering::Relaxed),
+                1
+            );
+        } else {
+            let Lookup::Hit(held) = cache.lookup(&chain.key()) else {
+                panic!("missing published pair")
+            };
+            assert_eq!(held.update().math_tick, Some(7));
+            assert!(matches!(
+                held.plan(),
+                polis_routing_draw::cache::CachedPlan::Pair(_)
+            ));
+            assert_eq!(
+                loader
+                    .stats()
+                    .different_rule_or_label
+                    .load(Ordering::Relaxed),
+                0
+            );
+        }
+    }
+}

@@ -2954,6 +2954,48 @@ mod paired {
         );
     }
 
+    // Run separately on a host with both crates' offline test dependencies.
+    // The child reads our actual publication before Db drops the database.
+    #[test]
+    #[ignore = "cross-package test with the API test binary and a disposable Postgres"]
+    fn published_pair_reaches_the_api_loader() {
+        let mut db = Db::new();
+        let s = config(&db, EarlyTerm::Spread);
+        let data = conversation(&mut db);
+        db.python(7, &data);
+        let job = admit_pair(&db, &s);
+        assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
+        let child = std::process::Command::new(env!("CARGO"))
+            .current_dir(repository().join("queue-rs"))
+            .args([
+                "test",
+                "--offline",
+                "--locked",
+                "-j",
+                "4",
+                "-p",
+                "polis-api",
+                "--bin",
+                "polis-api",
+                "--features",
+                "db-tests",
+                "--",
+                "--ignored",
+                "--exact",
+                "routing_weights::load::pair_load_tests::read_the_scores_workers_publication",
+            ])
+            .env("PUBLISHED_PAIR_TEST_URL", url_for(&db.name, "postgres"))
+            .env("PUBLISHED_PAIR_TEST_RULE", s.pairs[0].to_plain())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn published_source_is_the_full_capture_digest_in_facts_and_bytes() {
         let mut db = Db::new();

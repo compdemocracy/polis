@@ -73,8 +73,9 @@ use postgres::Client;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The loader's own database setting; absent or empty, it does not start.
@@ -253,6 +254,10 @@ impl Settings {
 /// What the loader did, counted; evidence only, never a decision.
 #[derive(Debug, Default)]
 pub(crate) struct Stats {
+    // The last reason an exact pair could not be installed. Only the loader
+    // writes it. A live reply reads it only after an unsuccessful lookup.
+    pub(super) pair: OnceLock<BTreeMap<i32, AtomicU8>>,
+    pub(crate) different_rule_or_label: AtomicU64,
     pub(crate) connects: AtomicU64,
     pub(crate) failures: AtomicU64,
     pub(crate) listens: AtomicU64,
@@ -376,6 +381,14 @@ impl Loader {
     }
 
     pub(crate) fn with_pair(mut self, pair: Option<DivisiveGicParams>) -> Self {
+        if pair.is_some() {
+            self.stats.pair.get_or_init(|| {
+                self.chains
+                    .keys()
+                    .map(|key| (key.zid, AtomicU8::default()))
+                    .collect()
+            });
+        }
         self.pair = pair;
         self
     }
@@ -603,6 +616,62 @@ impl Loader {
         Ok(())
     }
 
+    fn missing(&self, key: &WeightsKey, reason: super::replies::Draw) {
+        if let Some(value) = self
+            .stats
+            .pair
+            .get()
+            .and_then(|listed| listed.get(&key.zid))
+        {
+            value.store(reason as u8, Ordering::Relaxed);
+        }
+    }
+
+    // A distinct chain key for this conversation in the same queue means
+    // another rule or math label. Ask only for existence, never its output.
+    fn diagnose_absent(
+        &self,
+        client: &mut Client,
+        keys: &[WeightsKey],
+        found: &BTreeSet<WeightsKey>,
+        deadline: Option<Instant>,
+    ) -> Result<(), Ended> {
+        if self.pair.is_none() {
+            return Ok(());
+        }
+        let missing: Vec<_> = keys.iter().filter(|k| !found.contains(k)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let zids: Vec<_> = missing.iter().map(|k| k.zid).collect();
+        let names: Vec<_> = missing.iter().map(|k| k.chain_key.to_hex()).collect();
+        let until = Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT;
+        client.set_deadline(Some(deadline.unwrap_or(until).min(until)));
+        let rows = client.query(
+            "SELECT w.zid, EXISTS (SELECT 1 FROM public.math_routing_weights_latest v
+             WHERE v.env=$1 AND v.zid=w.zid AND v.chain_key<>w.chain_key) AS other
+             FROM unnest($2::int4[], $3::text[]) AS w(zid,chain_key)",
+            &[&self.env, &zids, &names],
+        );
+        client.set_deadline(None);
+        for row in rows? {
+            let zid: i32 = row.try_get("zid")?;
+            let other: bool = row.try_get("other")?;
+            if let Some(state) = self.stats.pair.get().and_then(|m| m.get(&zid)) {
+                let reason = if other {
+                    self.stats
+                        .different_rule_or_label
+                        .fetch_add(1, Ordering::Relaxed);
+                    super::replies::Draw::DifferentRuleOrLabel
+                } else {
+                    super::replies::Draw::NoPair
+                };
+                state.store(reason as u8, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     /// Periodic metadata-only reconciliation by primary key through
     /// `public.math_routing_weights_latest` without requiring notices.
     /// Bounds all batches and any fetched changes within `pass_started + max_stale`.
@@ -625,11 +694,13 @@ impl Loader {
                 let Some(key) = row_key(row) else { continue };
                 seen.insert(key);
                 let Some(meta) = self.metadata(row) else {
+                    self.missing(&key, super::replies::Draw::Invalid);
                     let _ = self.cache.evict(&key)?;
                     self.refused_meta.remove(&key);
                     continue;
                 };
                 if meta.chain_state != ChainState::Active || math_tick(row).is_none() {
+                    self.missing(&key, super::replies::Draw::Inactive);
                     // Inactive or missing-tick record: withdraw immediately
                     // (including same-job active -> stopped/superseded changes).
                     let _ = self.cache.evict(&key)?;
@@ -649,6 +720,7 @@ impl Loader {
                     let _ = self.cache.evict(key)?;
                 }
             }
+            self.diagnose_absent(client, batch, &seen, Some(pass_deadline))?;
         }
         if !changed.is_empty() {
             self.read_bounded(client, &changed, "reconcile", false, Some(pass_deadline))?;
@@ -764,6 +836,13 @@ impl Loader {
             }
             let Some(held) = self.held(row) else {
                 if let Some(key) = rk {
+                    let reason = match self.metadata(row) {
+                        Some(meta) if meta.chain_state != ChainState::Active => {
+                            super::replies::Draw::Inactive
+                        }
+                        _ => super::replies::Draw::Invalid,
+                    };
+                    self.missing(&key, reason);
                     // Withdraw active eligibility BEFORE memoizing refusal
                     // (inactive chain, missing math_tick, oversize, bad SHA,
                     // corrupt plan bytes, or rule mismatch).
@@ -779,6 +858,7 @@ impl Loader {
                 continue;
             };
             let key = *held.key();
+            self.missing(&key, super::replies::Draw::NoPair);
             let charge = held.charge();
             let meta = HeldMeta::of(&held);
             let mut part = cache.reserve(charge)?;
@@ -863,6 +943,7 @@ impl Loader {
                 "chain_key": key.chain_key.to_hex(),
             }));
         }
+        self.diagnose_absent(client, keys, &found, pass_deadline)?;
         self.stats
             .without_weights
             .fetch_add(without, Ordering::Relaxed);

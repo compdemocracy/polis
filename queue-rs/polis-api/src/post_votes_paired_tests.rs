@@ -372,3 +372,51 @@ fn live_pair_preserves_both_topic_handbacks_and_first_contact() {
         1
     );
 }
+
+#[test]
+fn mixed_builds_and_rollback_return_the_ordinary_lottery_in_both_replies() {
+    let (db, keys, token) = fixture("pair_rollback");
+    let identity = member(&keys, &token);
+    let mut c = db.connect();
+    let mut replies = |scores: Option<&StoredScores>, expected| {
+        let a = admitted(&mut c, &identity, scores);
+        let (vote, draw) = complete_reply(&mut c, &a, "test", UNIT, None).unwrap();
+        let next_comment::Read::Answer(read, facts) = next_comment::read_for_reply_test(
+            &mut c,
+            &get_request(""),
+            UNIT,
+            scores,
+            Some(identity.clone()),
+        )
+        .unwrap() else {
+            panic!("expected a next comment")
+        };
+        assert_eq!(draw, expected);
+        assert_eq!(facts.pair_draw, expected);
+        (
+            vote.next_comment.unwrap().0.get().to_owned(),
+            js::stringify(&read),
+        )
+    };
+    let off = replies(None, None);
+    assert_eq!(
+        replies(Some(&pair_tests::mixed_build_miss(false)), None),
+        off
+    );
+    let missing = pair_tests::mixed_build_miss(true);
+    assert_eq!(replies(Some(&missing), Some(Draw::NoPair)), off);
+    assert_eq!(
+        missing.while_locked(|| replies(Some(&missing), Some(Draw::Busy))),
+        off
+    );
+    pair_tests::stale(&missing);
+    assert_eq!(replies(Some(&missing), Some(Draw::Stale)), off);
+    let on = replies(Some(&pair_tests::scores(false)), Some(Draw::Paired));
+    assert_ne!(on, off);
+    assert_eq!(
+        replies(Some(&pair_tests::scores(false)), Some(Draw::Paired)),
+        on
+    );
+    assert_eq!(replies(None, None), off);
+    assert_eq!(replies(None, None), off);
+}

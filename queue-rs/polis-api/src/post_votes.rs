@@ -1,6 +1,7 @@
 //! Existing, conversation-scoped participant votes. Handoff is possible only
 //! before the append is dispatched. Every subsequent failure is terminal.
 use crate::post_votes_contract::{self as contract, ParsedFields};
+use crate::routing_weights::replies::{self, Draw, LivePlan};
 use crate::{
     comments, config, db,
     http::{Outgoing, Request},
@@ -892,7 +893,7 @@ struct Admitted {
     active: bool,
     // Retain the validated generation until the dispatched work completes.
     _priority_lease: Option<Arc<writer_priorities::Weights>>,
-    stored_plan: Option<crate::routing_weights::cache::PlanRef>,
+    stored_plan: Option<LivePlan>,
     priorities: Arc<writer_priorities::Cache>,
     follow_on: Arc<FollowOnLane>,
 }
@@ -1176,8 +1177,8 @@ fn admit_with_stored(
     if has_topic_selections {
         return Ok(Err(Turned::Back("topic_agenda_selections")));
     }
-    let stored_plan = stored_weights.and_then(|scores| scores.lookup_plan(zid).ok());
-    let snapshot = if stored_plan.is_some() {
+    let stored_plan = stored_weights.and_then(|scores| scores.live_plan(zid));
+    let snapshot = if matches!(stored_plan, Some(Ok(_))) {
         None
     } else {
         match cache.snapshot(c, zid, env) {
@@ -1419,6 +1420,7 @@ fn external_id_may_be_sent(c: &mut Client) -> bool {
     identity::read_rule(c) == Some(identity::XidLookup::Enabled)
 }
 
+#[cfg(all(test, feature = "db-tests"))]
 fn next(
     c: &mut Client,
     a: &Admitted,
@@ -1470,7 +1472,19 @@ fn next_selecting(
     env: &str,
     unit: f64,
     lang: Option<&str>,
+    observed: Option<&mut Selection>,
+) -> Result<Option<Js>> {
+    select_comment(c, a, env, unit, lang, observed, &mut None)
+}
+
+fn select_comment(
+    c: &mut Client,
+    a: &Admitted,
+    env: &str,
+    unit: f64,
+    lang: Option<&str>,
     mut observed: Option<&mut Selection>,
+    pair_draw: &mut Option<Draw>,
 ) -> Result<Option<Js>> {
     let strict = c
         .query_one(
@@ -1519,7 +1533,15 @@ fn next_selecting(
     // Only a paired live draw needs counts up front. The vote is already
     // committed, so reuse this reading unchanged even if the draw refuses.
     let mut paired_counts = None;
-    let stored_draw = match a.stored_plan.as_ref().map(|held| held.plan()) {
+    let stored_plan = match &a.stored_plan {
+        Some(Ok(held)) => Some(held.plan()),
+        Some(Err(reason)) => {
+            *pair_draw = Some(*reason);
+            None
+        }
+        None => None,
+    };
+    let stored_draw = match stored_plan {
         _ if observed.is_some() || tids.is_empty() => None,
         Some(CachedPlan::Pair(plan)) => {
             let counts = decode(live_counts(c)?);
@@ -1529,6 +1551,7 @@ fn next_selecting(
                 unit,
                 counts.as_ref().ok().copied(),
             );
+            *pair_draw = Some(Draw::outcome(pick, counts.as_ref().ok().copied()));
             paired_counts = Some(counts);
             pick.ok().map(|tid| (tid, None))
         }
@@ -1540,7 +1563,7 @@ fn next_selecting(
         None => None,
     };
     let use_stored_only =
-        observed.is_none() && a.stored_plan.is_some() && (tids.is_empty() || stored_draw.is_some());
+        observed.is_none() && stored_plan.is_some() && (tids.is_empty() || stored_draw.is_some());
     let (weights_tick, weights) = if use_stored_only {
         (None, None)
     } else {
@@ -1782,6 +1805,7 @@ fn star(c: &mut Client, a: &Admitted, fields: &ParsedFields, created: i64) -> Re
     Ok(())
 }
 
+#[cfg(all(test, feature = "db-tests"))]
 fn complete(
     c: &mut Client,
     a: &Admitted,
@@ -1789,17 +1813,31 @@ fn complete(
     unit: f64,
     lang: Option<&str>,
 ) -> Result<contract::Success> {
-    let next_comment = next(c, a, env, unit, lang)?
+    complete_reply(c, a, env, unit, lang).map(|(reply, _)| reply)
+}
+
+fn complete_reply(
+    c: &mut Client,
+    a: &Admitted,
+    env: &str,
+    unit: f64,
+    lang: Option<&str>,
+) -> Result<(contract::Success, Option<Draw>)> {
+    let mut draw = None;
+    let next_comment = select_comment(c, a, env, unit, lang, None, &mut draw)?
         .map(|next| {
             serde_json::value::RawValue::from_string(js::stringify(&next))
                 .map(contract::NextComment)
         })
         .transpose()?;
-    Ok(contract::Success {
-        next_comment,
-        current_pid: a.pid,
-        auth: None,
-    })
+    Ok((
+        contract::Success {
+            next_comment,
+            current_pid: a.pid,
+            auth: None,
+        },
+        draw,
+    ))
 }
 
 #[cfg(test)]
@@ -2133,7 +2171,7 @@ async fn prepare_read_only(
                 _priority_lease: None,
                 stored_plan: stored_weights
                     .as_deref()
-                    .and_then(|scores| scores.lookup_plan(zid).ok()),
+                    .and_then(|scores| scores.live_plan(zid)),
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }
@@ -2153,7 +2191,7 @@ async fn prepare_read_only(
                 _priority_lease: None,
                 stored_plan: stored_weights
                     .as_deref()
-                    .and_then(|scores| scores.lookup_plan(zid).ok()),
+                    .and_then(|scores| scores.live_plan(zid)),
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }
@@ -2305,14 +2343,14 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
         answer = tokio::time::timeout_at(end, task).await;
     }
     match answer {
-        Ok(Ok(Ok(Outcome::Success(body)))) => accepted(req, res, body),
-        Ok(Ok(Ok(Outcome::Failure(status, code)))) => {
+        Ok(Ok(Ok((Outcome::Success(body), draw)))) => accepted(req, res, body, draw),
+        Ok(Ok(Ok((Outcome::Failure(status, code), _)))) => {
             route::fail_json(req, res, status, Js::Str(code.into()))
         }
         _ => {
             let vote = receipt.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(vote) = vote {
-                accepted(req, res, degraded(fallback_pid, vote, fallback_star))
+                accepted(req, res, degraded(fallback_pid, vote, fallback_star), None)
             } else {
                 // A fixed body of two strings.
                 let body = serde_json::to_string(&contract::UnknownAcceptance::new())
@@ -2341,8 +2379,8 @@ impl Dispatch {
         fields: ParsedFields,
         reply_deadline: tokio::time::Instant,
         plan: VotePlan,
-    ) -> Result<Outcome> {
-        dispatch(
+    ) -> Result<(Outcome, Option<Draw>)> {
+        dispatch_reply(
             self.pool,
             self.reads,
             self.background,
@@ -2824,9 +2862,9 @@ async fn serve_first_contact(
         match outcome.peek() {
             None => tokio::select! {
                 served = &mut done_rx, if !task_ended => match served {
-                    Ok(body) => {
+                    Ok((body,draw)) => {
                         outcome.take();
-                        return accepted(req, res, body);
+                        return accepted(req, res, body,draw);
                     }
                     Err(_) => task_ended = true,
                 },
@@ -2838,9 +2876,9 @@ async fn serve_first_contact(
                 confirmed: None, ..
             }) if !task_ended => tokio::select! {
                 served = &mut done_rx => match served {
-                    Ok(body) => {
+                    Ok((body,draw)) => {
                         outcome.take();
-                        return accepted(req, res, body);
+                        return accepted(req, res, body,draw);
                     }
                     Err(_) => task_ended = true,
                 },
@@ -2898,7 +2936,7 @@ async fn answer_first_vote(
     };
     let mut body = degraded(person.pid.0 as i32, person.vote, star);
     body.auth = auth;
-    accepted(req, res, body)
+    accepted(req, res, body, None)
 }
 
 /// The answer to a first vote that was not stored, or whose COMMIT's outcome
@@ -2954,7 +2992,7 @@ async fn first_contact_vote(
     settler: Settler,
     outcome: Arc<FirstVoteOutcome>,
     wait_until: tokio::time::Instant,
-    done: tokio::sync::oneshot::Sender<DurableSuccess>,
+    done: tokio::sync::oneshot::Sender<(DurableSuccess, Option<Draw>)>,
 ) {
     #[cfg(all(test, feature = "db-tests"))]
     tests::inject(
@@ -3001,7 +3039,7 @@ async fn first_contact_vote(
     // The follow-on budget starts after the token, as a member's starts at
     // dispatch, and ends with the request's wait.
     let reply_deadline = (tokio::time::Instant::now() + DISPATCH_DEADLINE).min(wait_until);
-    let mut body = follow_on(
+    let (mut body, draw) = follow_on(
         lane.pool.clone(),
         None,
         dispatch.reads.clone(),
@@ -3021,7 +3059,7 @@ async fn first_contact_vote(
         &dispatch.active_dispatch.observation,
         tests::Fault::AfterFollowOn,
     );
-    let _ = done.send(body);
+    let _ = done.send((body, draw));
 }
 
 fn degraded(pid: i32, vote: AcceptedVote, star: bool) -> DurableSuccess {
@@ -3598,7 +3636,7 @@ pub(crate) async fn issue(
     }
 }
 
-fn accepted(req: &Request, res: Res, body: DurableSuccess) -> Outgoing {
+fn accepted(req: &Request, res: Res, body: DurableSuccess, draw: Option<Draw>) -> Outgoing {
     // A fixed receipt of integers/bool is always serializable. Even a future
     // optional-body codec error must retain this receipt with HTTP 200.
     let fallback = format!(
@@ -3627,9 +3665,15 @@ fn accepted(req: &Request, res: Res, body: DurableSuccess) -> Outgoing {
             );
         }
     }
-    route::json_text(req, res, 200, encoded.unwrap_or(fallback))
+    let delivered = encoded.is_ok() && body.next_comment.is_some();
+    let response = route::json_text(req, res, 200, encoded.unwrap_or(fallback));
+    if delivered {
+        replies::POST.record(draw);
+    }
+    response
 }
 
+#[cfg(all(test, feature = "db-tests"))]
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     pool: Arc<db::Pool>,
@@ -3644,6 +3688,37 @@ async fn dispatch(
     active_dispatch: ActiveDispatch,
     plan: VotePlan,
 ) -> Result<Outcome> {
+    dispatch_reply(
+        pool,
+        reads,
+        background,
+        admitted,
+        fields,
+        env,
+        unit,
+        receipt,
+        reply_deadline,
+        active_dispatch,
+        plan,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_reply(
+    pool: Arc<db::Pool>,
+    reads: Arc<db::Pool>,
+    background: Arc<NotificationPool>,
+    admitted: Admitted,
+    fields: ParsedFields,
+    env: String,
+    unit: f64,
+    receipt: Arc<Mutex<Option<AcceptedVote>>>,
+    reply_deadline: tokio::time::Instant,
+    active_dispatch: ActiveDispatch,
+    plan: VotePlan,
+) -> Result<(Outcome, Option<Draw>)> {
     let alarm_after = DISPATCH_ACQUIRE_ALARM;
     #[cfg(all(test, feature = "db-tests"))]
     let observation = active_dispatch.observation.clone();
@@ -3674,8 +3749,8 @@ async fn dispatch(
             }
         })? {
         Attempt::Stored(created) => created,
-        Attempt::Failed(outcome) => return Ok(outcome),
-        Attempt::Locked => return Ok(Outcome::Failure(500, FAILED_WRITE)),
+        Attempt::Failed(outcome) => return Ok((outcome,None)),
+        Attempt::Locked => return Ok((Outcome::Failure(500, FAILED_WRITE),None)),
     };
     *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(created.clone());
     let fallback = degraded(admitted.pid, created.clone(), fields.starred.is_some());
@@ -3697,11 +3772,10 @@ async fn dispatch(
         reply_deadline,
         &active_dispatch,
     );
-    Ok(Outcome::Success(
-        tokio::time::timeout_at(plan.ingress + wait::VOTE_REPLY, follow)
-            .await
-            .unwrap_or(fallback),
-    ))
+    let (body, draw) = tokio::time::timeout_at(plan.ingress + wait::VOTE_REPLY, follow)
+        .await
+        .unwrap_or((fallback, None));
+    Ok((Outcome::Success(body), draw))
 }
 
 /// What follows a durable vote, all best effort, each failure degrading only
@@ -3722,7 +3796,8 @@ async fn follow_on(
     unit: f64,
     reply_deadline: tokio::time::Instant,
     _active_dispatch: &ActiveDispatch,
-) -> DurableSuccess {
+) -> (DurableSuccess, Option<Draw>) {
+    let mut draw = None;
     let notified = schedule_notification(background.clone(), admitted.clone());
     #[cfg(all(test, feature = "db-tests"))]
     if let Some(observation) = &_active_dispatch.observation {
@@ -3741,7 +3816,7 @@ async fn follow_on(
         let permit = match slots {
             Some(slots) => match slots.fast.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
-                Err(_) => return body,
+                Err(_) => return (body, None),
             },
             None => None,
         };
@@ -3753,7 +3828,7 @@ async fn follow_on(
             .await
             .is_err()
         {
-            return body;
+            return (body, None);
         }
         body.follow_on.star = FollowOnState::Complete;
     }
@@ -3762,7 +3837,7 @@ async fn follow_on(
     // the unchanged HTTP deadline. At most one follow-on enters the reads
     // pool, leaving the other existing slot for admission.
     let Ok(permits) = admitted.follow_on.acquire_until(reply_deadline).await else {
-        return body;
+        return (body, None);
     };
     #[cfg(all(test, feature = "db-tests"))]
     let selection_observation = _active_dispatch.observation.clone();
@@ -3785,12 +3860,12 @@ async fn follow_on(
                     if let Some(observation) = selection_observation {
                         observation.lock().unwrap().selection_started = true;
                     }
-                    let completed = complete(c, &a, &env, unit, lang.as_deref());
+                    let completed = complete_reply(c, &a, &env, unit, lang.as_deref());
                     // Include acquiring the reads connection and blocking-task
                     // scheduling, not just SQL, in the next duration estimate.
                     a.follow_on.record_selection(selection_started.elapsed());
                     let completed = completed?;
-                    let exhausted = completed.next_comment.is_none();
+                    let exhausted = completed.0.next_comment.is_none();
                     Ok((Some(completed), exhausted))
                 }
             },
@@ -3798,7 +3873,8 @@ async fn follow_on(
         .await
     {
         let (completed, exhausted) = completed;
-        if let Some(completed) = completed {
+        if let Some((completed, outcome)) = completed {
+            draw = outcome;
             body.next_comment = completed.next_comment;
             body.follow_on.next_comment = if body.next_comment.is_some() {
                 FollowOnState::Complete
@@ -3819,7 +3895,7 @@ async fn follow_on(
             body.follow_on.notifications = NotificationState::Degraded;
         }
     }
-    body
+    (body, draw)
 }
 
 // Bound retained post-receipt work independently of vote admission. Overflow

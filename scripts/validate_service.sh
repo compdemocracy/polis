@@ -3,7 +3,29 @@ set -euo pipefail
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd /opt/polis/polis
 role=$(cat /etc/app-info/service_type.txt)
-compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "$@"; }
+ROUTING_ENV=()
+if [[ "$role" = server || "$role" = delphi ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' .env 2>/dev/null; then
+  ROUTING_ENV=(--env-file .env --env-file /opt/polis/service-settings/routing.env)
+fi
+compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "${ROUTING_ENV[@]}" "$@"; }
+routing_ready() {
+  local service answer
+  if [ "$role" = delphi ]; then
+    containers_ready scores-worker || return 1
+    answer=$(compose --profile rust-api config --format json |
+      jq -ec '.services["polis-api"].environment | [.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE,
+      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE, .MATH_ENV, .POLIS_API_POST_VOTES_STORED_WEIGHTS,
+      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS, .POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS,
+      .POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS]' |
+      compose exec -T scores-worker polis-routing-jobs --check-routing-settings 2>/dev/null) || return 1
+    [ "$answer" = "routing settings ok" ]
+  else
+    for service in polis-api polis-api-writers; do
+      answer=$(compose exec -T "$service" /usr/local/bin/polis-api --check-routing-settings 2>/dev/null) || return 1
+      [ "$answer" = "routing settings ok" ] || return 1
+    done
+  fi
+}
 # The Delphi box must run exactly the services that the deploy hook beside this
 # script names in its one DELPHI_SERVICES line, so a service taken off that
 # line (the math engine's durable stop) is not required here.
@@ -618,6 +640,10 @@ for attempt in $(seq 1 "$attempts"); do
   if ready; then
     successes=$((successes + 1))
     if [ "$successes" -ge 3 ]; then
+      if [ "${#ROUTING_ENV[@]}" -gt 0 ] && ! routing_ready; then
+        echo "Paired routing settings refused on running $role services" >&2
+        exit 1
+      fi
       derived_worker_report
       echo "ValidateService passed for $role"
       exit 0

@@ -1065,8 +1065,8 @@ services:
       - POLIS_API_POST_COMMENTS_MODERATION_EMAIL=
       # Only the selected report service's deployment override supplies its login.
       - POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL=
-      # The routing comparison, and the stored comment scores it draws from,
-      # run only in polis-api-shadow: empty here.
+      # Comparison stays on the vote shadow. Only the paired deployment
+      # override supplies the live services with a scores connection.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
       - POLIS_API_ROUTING_COMPARE_RULE=
       - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=
@@ -1187,6 +1187,14 @@ services:
       - POLIS_API_POST_VOTES_FIRST_CONTACT=${POLIS_API_POST_VOTES_FIRST_CONTACT:-}
       - POLIS_API_POST_VOTES_WAIT=${POLIS_API_POST_VOTES_WAIT:-}
       - POLIS_API_POST_VOTES_CONVERSATIONS=${POLIS_API_POST_VOTES_CONVERSATIONS:-}
+      # The writer checks both selections but never receives the live GET
+      # switch or its pool. Only a deployment override supplies the login.
+      - POLIS_API_POST_VOTES_STORED_WEIGHTS=${POLIS_API_POST_VOTES_STORED_WEIGHTS:-}
+      - POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE=${POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE:-}
+      - POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS=${POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS:-}
+      - POLIS_API_NEXT_COMMENT_STORED_WEIGHTS=${POLIS_API_NEXT_COMMENT_STORED_WEIGHTS:-}
+      - POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE=${POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE:-}
+      - POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS=${POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS:-}
       # Comment writer switches and optional moderation email sender (primary
       # URL comes only from the deploy override when on).
       - POLIS_API_POST_COMMENTS=${POLIS_API_POST_COMMENTS:-}

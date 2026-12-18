@@ -24,6 +24,7 @@ use super::load::{
     Chain, DEFAULT_MAX_STALE, DEFAULT_RECONCILE_INTERVAL, ENV_MAX_STALE_SECS, Loader, LogSink,
     Settings, Stats, backoff, spawn, to_stderr,
 };
+use super::replies::{Draw, LivePlan};
 use crate::db;
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::Lookup;
@@ -116,6 +117,31 @@ impl StoredScores {
             ChainState::Superseded => Err("chain_superseded"),
             ChainState::Stopped => Err("chain_stopped"),
         }
+    }
+
+    pub(crate) fn pair_stats(&self) -> Option<&Stats> {
+        let stats = self.started.get()?.stats.as_ref();
+        stats.pair.get()?;
+        Some(stats)
+    }
+
+    pub(crate) fn live_plan(&self, zid: i32) -> Option<LivePlan> {
+        let reason = match self.lookup_plan(zid) {
+            Ok(held) => return Some(Ok(held)),
+            Err(reason) => reason,
+        };
+        let state = self.pair_stats()?.pair.get()?.get(&zid)?;
+        Some(Err(match reason {
+            "stale_refresh" => Draw::Stale,
+            "lock_busy" => Draw::Busy,
+            "chain_stopped" | "chain_superseded" => Draw::Inactive,
+            _ => match state.load(Ordering::Relaxed) {
+                v if v == Draw::Invalid as u8 => Draw::Invalid,
+                v if v == Draw::DifferentRuleOrLabel as u8 => Draw::DifferentRuleOrLabel,
+                v if v == Draw::Inactive as u8 => Draw::Inactive,
+                _ => Draw::NoPair,
+            },
+        }))
     }
 
     /// One draw for conversation `zid`, using the exact same active-only
@@ -393,7 +419,7 @@ impl Start {
     }
 }
 
-fn not_started(log: &LogSink, reason: &str) {
+pub(super) fn not_started(log: &LogSink, reason: &str) {
     log(&serde_json::json!({"event": "routing_weights_not_started", "reason": reason}).to_string());
 }
 
