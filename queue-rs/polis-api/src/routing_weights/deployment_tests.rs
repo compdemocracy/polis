@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
@@ -215,9 +218,87 @@ routing_validation"#
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// The hook renames within one directory. Use a single rename even when
+// the host's mv lacks -T. A separate directory check would race the move.
+fn install_test_mv(dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mv = bin.join("mv");
+    fs::write(
+        &mv,
+        r#"#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$1" = -fT ]; then
+    exec python3 -I -c 'import os, sys; os.replace(*sys.argv[1:])' "$2" "$3"
+fi
+exec /bin/mv "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mv, fs::Permissions::from_mode(0o700)).unwrap();
+    mv
+}
+
+fn check_password_rename(dir: &Path, mv: &Path) {
+    let source = dir.join("password.new");
+    let target = dir.join("password");
+    let run = |flag| {
+        Command::new(mv)
+            .arg(flag)
+            .arg(&source)
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+
+    fs::write(&target, "previous").unwrap();
+    fs::write(&source, "replacement").unwrap();
+    let inode = fs::metadata(&source).unwrap().ino();
+    assert!(run("-fT").status.success());
+    assert!(!source.exists());
+    assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+    assert_eq!(fs::read(&target).unwrap(), b"replacement");
+
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(&source, "pending").unwrap();
+    assert!(!run("-fT").status.success());
+    assert_eq!(fs::read(&source).unwrap(), b"pending");
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+    // Other moves retain ordinary directory semantics.
+    assert!(run("-f").status.success());
+    assert_eq!(fs::read(target.join("password.new")).unwrap(), b"pending");
+}
+
+#[test]
+fn fake_mv_replaces_the_password_file_and_refuses_a_directory() {
+    let dir = std::env::temp_dir().join(format!("routing-rename-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    check_password_rename(&dir, &install_test_mv(&dir));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn real_mv_matches_the_password_rename_when_no_target_directory_is_supported() {
+    let dir = std::env::temp_dir().join(format!("routing-mv-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    // Probe -T with a fresh name, independently of the two cases under test.
+    fs::write(dir.join("probe"), "").unwrap();
+    if Command::new("mv")
+        .current_dir(&dir)
+        .args(["-T", "probe", "moved"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        check_password_rename(&dir, Path::new("mv"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn password_cleanup_includes_the_off_path_and_failed_writes() {
-    use std::fs;
     let hook = include_str!("../../../../scripts/after_install.sh");
     let split = hook
         .split_once("REPORT_SETTINGS=/opt/polis/service-settings\n")
@@ -233,7 +314,10 @@ fn password_cleanup_includes_the_off_path_and_failed_writes() {
         .split_once("\n}")
         .unwrap()
         .0;
-    let root = std::env::temp_dir().join(format!("routing-inputs-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("routing-inputs-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    install_test_mv(&dir);
+    let root = dir.join("settings");
     fs::create_dir(&root).unwrap();
     let run = |record: &str, selected: bool, secret: &str, fail: bool, expected: &str| {
         for file in ["routing-password", "routing-password.new"] {
@@ -241,6 +325,7 @@ fn password_cleanup_includes_the_off_path_and_failed_writes() {
         }
         let script = format!(
             r#"set -eo pipefail
+PATH="$PWD/../bin:$PATH"
 REPORT_SETTINGS=.
 sudo() {{
   case "$1" in
@@ -300,7 +385,7 @@ printf '%s' "$READER"
         run(&format!("{record}\n{reader}"), false, field, false, "");
     }
     run("MATH_ENV=test", false, field, false, "");
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
