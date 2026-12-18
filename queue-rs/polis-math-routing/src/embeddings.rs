@@ -743,6 +743,10 @@ mod tests {
 #[cfg(all(test, feature = "jobs-integration"))]
 mod database {
     use super::*;
+    use polis_queue_adapter::{
+        job_graph_contract::{Capability, Image, Step},
+        jobs::admission,
+    };
     use postgres::{Client, IsolationLevel, NoTls};
     use serde_json::{Value, json};
     use std::{path::Path, time::Duration};
@@ -770,16 +774,24 @@ mod database {
         let hash: String = db
             .query_one("SELECT public.pd_graph_hash($1)", &[&data])?
             .try_get(0)?;
+        let adapter_sha256 = "b".repeat(64);
+        let image = Image {
+            code: "a".repeat(40),
+            runtime: "test".into(),
+            implementations: vec![Capability {
+                step: Step::Embeddings,
+                model: GRANITE.into(),
+                adapter_sha256: adapter_sha256.clone(),
+            }],
+        };
         let spec = json!({"schema":"polis-job-graph/1", "nodes":[{
             "key":"embed", "stage":"graph_embed", "class":"delphi", "inputs":[], "max_attempts":1,
-            "declared":{"snapshot":{"data":data,"sha256":hash},"code":"a".repeat(40),
-                "model":GRANITE, "runtime":"test","seed":0,"config":{},"mode":"full",
+            "declared":{"snapshot":{"data":data,"sha256":hash},"code":image.code,
+                "model":GRANITE, "runtime":image.runtime,"seed":0,
+                "config":{"adapter_sha256":adapter_sha256},"mode":"full",
                 "memory_bytes":1048576,"work_units":100}
         }]});
-        db.query_one(
-            "SELECT public.pd_graph_admit($1,7,$2,'test',$3,NULL)",
-            &[&env, &scope, &spec],
-        )?;
+        admission::admit(db, env, 7, scope, "test", spec, &image, None)?;
         let owner = Uuid::new_v4();
         let batch = Uuid::new_v4();
         let claim: Value = db
