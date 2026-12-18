@@ -6,12 +6,12 @@
 //! is the rule plus its complete canonical parameter form.
 
 use crate::params::CountPolicy;
-use crate::params::DivisiveGicParams;
 use crate::params::FloorParams;
 use crate::params::HistoricalParams;
 use crate::params::{ConsensusForm, GicParams, MetaPolicy, SymmetricGicParams, SymmetricParams};
+use crate::params::{DivisiveGicParams, DivisiveGicSettings};
 use crate::types::Refusal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Every rule this crate holds. A closed set: a name not listed is refused,
@@ -29,10 +29,11 @@ pub enum RuleId {
     Symmetric2,
     SymmetricGic2,
     SymmetricGicFloor2,
+    DivisiveGic1,
 }
 
 impl RuleId {
-    pub const ALL: [RuleId; 11] = [
+    pub const ALL: [RuleId; 12] = [
         RuleId::Historical1,
         RuleId::StoredWeights1,
         RuleId::Symmetric1,
@@ -44,6 +45,7 @@ impl RuleId {
         RuleId::Symmetric2,
         RuleId::SymmetricGic2,
         RuleId::SymmetricGicFloor2,
+        RuleId::DivisiveGic1,
     ];
 
     /// The rule's `name/version`.
@@ -60,6 +62,7 @@ impl RuleId {
             Self::Symmetric2 => "symmetric/2",
             Self::SymmetricGic2 => "symmetric-gic/2",
             Self::SymmetricGicFloor2 => "symmetric-gic-floor/2",
+            Self::DivisiveGic1 => DivisiveGicParams::NAME,
         }
     }
 
@@ -76,6 +79,7 @@ impl RuleId {
                 Some(CountPolicy::Lag0)
             }
             Self::StoredWeights1 | Self::Uniform1 | Self::GicMean1 | Self::GicGeomean1 => None,
+            Self::DivisiveGic1 => Some(DivisiveGicParams::COUNT_POLICY),
         }
     }
 }
@@ -370,6 +374,12 @@ pub fn describe(rule: RuleId) -> RuleDoc {
             formula: "symmetric-gic-floor/1's formula, w the symmetric-gic/2 weights with unscored read as 1; drawn with stable-cdf/1",
             params: &FLOOR_PARAMS,
         },
+        RuleId::DivisiveGic1 => RuleDoc {
+            rule,
+            summary: "Early tickets reward division and later tickets reward group-informed consensus.",
+            formula: "Below h visible votes use P(o + X)I, then P(o + Y)I. P penalizes passes, X measures division, Y measures group-informed consensus and I rewards importance. With no votes use wI. Metadata always gets m early tickets. New ids get w.",
+            params: DIVISIVE_GIC_PARAMS,
+        },
     }
 }
 
@@ -407,6 +417,7 @@ pub enum ParamSet {
     Symmetric2(SymmetricParams),
     SymmetricGic2(SymmetricGicParams),
     SymmetricGicFloor2(FloorParams),
+    DivisiveGic1(DivisiveGicParams),
 }
 
 const SYMMETRIC_KEYS: [&str; 8] = [
@@ -562,6 +573,7 @@ impl ParamSet {
             RuleId::Symmetric2 => Self::Symmetric2(SymmetricParams::default()),
             RuleId::SymmetricGic2 => Self::SymmetricGic2(SymmetricGicParams::default()),
             RuleId::SymmetricGicFloor2 => Self::SymmetricGicFloor2(FloorParams::default()),
+            RuleId::DivisiveGic1 => Self::DivisiveGic1(DivisiveGicParams::default()),
         }
     }
 
@@ -578,6 +590,7 @@ impl ParamSet {
             Self::Symmetric2(_) => RuleId::Symmetric2,
             Self::SymmetricGic2(_) => RuleId::SymmetricGic2,
             Self::SymmetricGicFloor2(_) => RuleId::SymmetricGicFloor2,
+            Self::DivisiveGic1(_) => RuleId::DivisiveGic1,
         }
     }
 
@@ -630,6 +643,7 @@ impl ParamSet {
                 gic_plain(p.base().gic()),
                 number(p.floor_share())
             ),
+            Self::DivisiveGic1(p) => p.to_plain(),
         }
     }
 
@@ -657,11 +671,16 @@ impl ParamSet {
         if let Some(term) = terms.first() {
             return Err(Refusal::Plain(format!("unknown term {term}")));
         }
-        let params = top
+        let settings = top
             .get("params")
-            .and_then(Value::as_object)
+            .ok_or_else(|| Refusal::Plain("missing params".into()))?;
+        let params = settings
+            .as_object()
             .ok_or_else(|| Refusal::Plain("params is not an object".to_string()))?;
         match rule {
+            RuleId::DivisiveGic1 => {
+                DivisiveGicParams::from_settings_value(settings, plain).map(Self::DivisiveGic1)
+            }
             RuleId::StoredWeights1 => {
                 exact_keys(params, &[], "params")?;
                 Ok(Self::StoredWeights1)
@@ -899,23 +918,32 @@ impl DivisiveGicParams {
     /// Struct field order fixes the canonical order. Validation ensures
     /// every number is finite and every enum has a known spelling.
     pub fn to_plain(&self) -> String {
-        let params = serde_json::to_string(&self.settings()).unwrap_or_default();
-        format!(
-            r#"{{"rule":"{}","params":{params},"terms":[]}}"#,
-            Self::NAME
-        )
+        // Serialize into one buffer, including when checking a stored header.
+        #[derive(Serialize)]
+        struct Plain {
+            rule: &'static str,
+            params: DivisiveGicSettings,
+            terms: [(); 0],
+        }
+        serde_json::to_string(&Plain {
+            rule: Self::NAME,
+            params: self.settings(),
+            terms: [],
+        })
+        .unwrap_or_default()
     }
 
     /// Require the complete canonical rule text, including the source pin.
     pub fn from_plain(plain: &str) -> Result<Self, Refusal> {
-        crate::dupkeys::check(plain).map_err(Refusal::Plain)?;
-        let value: Value =
-            serde_json::from_str(plain).map_err(|e| Refusal::Plain(e.to_string()))?;
-        let settings = value
-            .get("params")
-            .ok_or_else(|| Refusal::Plain("missing params".into()))?;
-        let settings =
-            serde_json::from_value(settings.clone()).map_err(|e| Refusal::Plain(e.to_string()))?;
+        match ParamSet::from_plain(plain)? {
+            ParamSet::DivisiveGic1(p) => Ok(p),
+            _ => Err(Refusal::Plain("expected divisive-gic/1".into())),
+        }
+    }
+
+    fn from_settings_value(settings: &Value, plain: &str) -> Result<Self, Refusal> {
+        let settings = DivisiveGicSettings::deserialize(settings)
+            .map_err(|e| Refusal::Plain(e.to_string()))?;
         let params = Self::new(settings).map_err(Refusal::Param)?;
         if params.to_plain() != plain {
             return Err(Refusal::Plain(

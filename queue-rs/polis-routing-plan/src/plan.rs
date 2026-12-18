@@ -46,10 +46,8 @@ const RECEIPT_SOURCE_IDS: u64 = 6;
 /// small allocations of the library's receipt this crate cannot see).
 pub(crate) const DRAW_FIXED: u64 = 1024;
 
-/// The rule and policy pairs a plan can be built for. Closed: every other
-/// pair is `BuildRefusal::Unsupported`, including every `/1` computed rule,
-/// whose base counts need the previous update, which one stored math result
-/// does not hold.
+/// Configurations for the original stored format. Rules requiring previous
+/// counts or a paired capture cannot be built from this projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RuleConfig {
     /// `stored-weights/1`: today's draw over the stored map.
@@ -73,9 +71,15 @@ impl RuleConfig {
             ParamSet::StoredWeights1 => RuleConfig::StoredWeights1,
             ParamSet::Uniform1 => RuleConfig::Uniform1,
             ParamSet::SymmetricGicFloor2(p) => RuleConfig::SymmetricGicFloor2(p),
-            // The original format admits only these three, even as the
-            // registry gains rules that require a different stored form.
-            _ => return Err(BuildRefusal::Unsupported),
+            ParamSet::Historical1(_)
+            | ParamSet::Symmetric1(_)
+            | ParamSet::GicMean1(_)
+            | ParamSet::GicGeomean1(_)
+            | ParamSet::SymmetricGic1(_)
+            | ParamSet::SymmetricGicFloor1(_)
+            | ParamSet::Symmetric2(_)
+            | ParamSet::SymmetricGic2(_)
+            | ParamSet::DivisiveGic1(_) => return Err(BuildRefusal::Unsupported),
         };
         // One spelling per configuration, so its identity is its text.
         if set.to_plain() != plain {
@@ -201,21 +205,43 @@ pub struct Plan {
     variant: Variant,
 }
 
-/// A paired plan starts with the job's finished ticket counts. It cannot
-/// be built from a projection alone.
+/// A paired plan needs a full capture, beyond the original projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairPlan(pub(crate) crate::StoredPair);
 
 impl PairPlan {
-    /// Scores are (comment id, early, later) in ascending id order. The
-    /// resolver supplies (h, w) only for the configured canonical rule.
+    /// Score a capture and move both columns into the plan. The group frame
+    /// must name the full capture, even before any groups exist.
+    pub fn from_counts(
+        params: &crate::DivisiveGicParams,
+        inputs: &crate::DivisiveGicInputs<'_>,
+    ) -> Result<Self, BuildRefusal> {
+        if inputs.visible.len() > MAX_PLAN_CANDIDATES {
+            return Err(BuildRefusal::WeightsRefused);
+        }
+        let scores = polis_routing_equation::divisive_gic_1(params, inputs)
+            .map_err(|_| BuildRefusal::WeightsRefused)?;
+        crate::StoredPair::from_scores(params, inputs.groups.source(), scores)
+            .map(Self)
+            .map_err(|_| BuildRefusal::WeightsRefused)
+    }
+
+    /// Build from finished (comment id, early, later) rows in ascending id order.
     pub fn build(
-        plain: &str,
+        params: &crate::DivisiveGicParams,
         source: &SourceId,
         scores: &[(CommentId, f64, f64)],
-        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
     ) -> Result<Self, crate::StoredRefusal> {
-        crate::StoredPair::from_scores(plain, source, scores, resolve_rule).map(Self)
+        if scores.len() > MAX_PLAN_CANDIDATES {
+            return Err(crate::StoredRefusal::TooLarge);
+        }
+        let mut rows = Vec::with_capacity(scores.len());
+        for &(id, early, later) in scores {
+            let pair =
+                crate::TicketPair::new(early, later).ok_or(crate::StoredRefusal::InvalidWeight)?;
+            rows.push((id, pair));
+        }
+        crate::StoredPair::from_scores(params, source, rows).map(Self)
     }
 
     pub fn pair(&self) -> &crate::StoredPair {

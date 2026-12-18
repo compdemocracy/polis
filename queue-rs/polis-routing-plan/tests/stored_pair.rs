@@ -4,7 +4,10 @@
 
 mod support;
 
-use polis_routing_draw::{MAX_PREFETCH_BYTES, MAX_READ_PEAK_BYTES, WEIGHT_CEILING};
+use polis_routing_draw::{
+    DivisiveGicParams, DivisiveGicSettings, MAX_PREFETCH_BYTES, MAX_READ_PEAK_BYTES, ParamSet,
+    WEIGHT_CEILING,
+};
 use polis_routing_plan::{
     Column, CommentId, Fallback, MAX_PAIR_BYTES, MAX_PLAN_CANDIDATES, MAX_STORED_BYTES, PairDraw,
     PairPlan, SourceId, StoredPair, StoredPlan, StoredRefusal,
@@ -12,12 +15,17 @@ use polis_routing_plan::{
 use sha2::{Digest, Sha256};
 use support::{LARGEST_BELOW_ONE, XorShift};
 
-const RULE: &str = r#"{"rule":"divisive-gic/1","params":{"h":8,"a":1.0,"p":0.25,"o":0.5,"w":2.0,"m":49.0,"d":20,"alpha":0.5,"kappa":20.0,"e":1.0,"c":3.0,"b":0.15,"l":0.6,"s":1.0,"form":"rate","combine":"geomean","usual_rate":"current","k":10,"source_policy":"delphi-shadow","model":"ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384"},"terms":[]}"#;
+// Two entry tickets keep the hand-counted intervals exact.
+fn configured() -> DivisiveGicParams {
+    DivisiveGicParams::new(DivisiveGicSettings {
+        w: 2.0,
+        ..DivisiveGicParams::default().settings()
+    })
+    .unwrap()
+}
 
-// This fixture admits exactly one configuration, including the spelling of
-// every field. Both the writer and the reader must ask it for h and w.
-fn configured(plain: &str) -> Option<(u32, f64)> {
-    (plain == RULE).then_some((8, 2.0))
+fn rule() -> String {
+    ParamSet::DivisiveGic1(configured()).to_plain()
 }
 
 fn source() -> SourceId {
@@ -31,7 +39,7 @@ const ROWS: [(CommentId, f64, f64); 3] = [
 ];
 
 fn plan() -> PairPlan {
-    PairPlan::build(RULE, &source(), &ROWS, configured).unwrap()
+    PairPlan::build(&configured(), &source(), &ROWS).unwrap()
 }
 
 fn bytes(plain: &str) -> Vec<u8> {
@@ -52,18 +60,25 @@ fn bytes(plain: &str) -> Vec<u8> {
 #[test]
 fn paired_bytes_have_only_the_header_count_and_ordered_pairs() {
     let built = plan();
-    let expected = bytes(RULE);
+    let expected = bytes(&rule());
     assert_eq!(built.stored_len(), expected.len());
     assert_eq!(built.to_stored(), expected);
-    let read = PairPlan::read(&expected, &source(), configured).unwrap();
+    let read = PairPlan::read(&expected, &source(), &configured()).unwrap();
     assert_eq!(read, built);
     assert_eq!(read.to_stored(), expected);
-    assert_eq!(read.pair().scores(), ROWS);
+    assert_eq!(
+        read.pair()
+            .scores()
+            .iter()
+            .map(|&(id, pair)| (id, pair.early(), pair.later()))
+            .collect::<Vec<_>>(),
+        ROWS
+    );
     assert_eq!(read.pair().source(), &source());
-    assert_eq!(read.pair().plain(), RULE);
+    assert_eq!(read.pair().plain(), rule());
     assert_eq!(
         read.pair().rule_digest().as_slice(),
-        Sha256::digest(RULE).as_slice()
+        Sha256::digest(rule()).as_slice()
     );
     assert_eq!(
         StoredPlan::read(&expected).unwrap_err(),
@@ -79,9 +94,88 @@ fn same_draw(a: &PairDraw, b: &PairDraw) {
 }
 
 #[test]
+fn grouped_counts_give_the_hand_calculated_chances_before_and_at_the_cutoff() {
+    use polis_routing_plan::{
+        BuildRefusal, Counts, CurrentGroupFrame, DivisiveGicInputs, GroupId, MetaComments,
+        RuleConfig,
+    };
+
+    let plain = DivisiveGicParams::default().to_plain();
+    let ParamSet::DivisiveGic1(params) = ParamSet::from_plain(&plain).unwrap() else {
+        panic!("expected paired parameters");
+    };
+    assert_eq!(
+        RuleConfig::parse(&plain, Some("base-counts:lag-0")),
+        Err(BuildRefusal::Unsupported)
+    );
+    let [a, b] = [GroupId::new(2), GroupId::new(5)];
+    let [split, shared] = [CommentId::new(3), CommentId::new(9)];
+    let groups = CurrentGroupFrame::new(
+        source(),
+        [(a, 2), (b, 2)],
+        [
+            (a, split, Counts::new(2, 0, 0)),
+            (b, split, Counts::new(0, 2, 0)),
+            (a, shared, Counts::new(2, 0, 0)),
+            (b, shared, Counts::new(2, 0, 0)),
+        ],
+        Some(4),
+    )
+    .unwrap();
+    // The other eight visible comments have no group counts. Only the
+    // two supplied candidates take part in either draw.
+    let visible: Vec<_> = (1..=10).map(CommentId::new).collect();
+    let inputs = DivisiveGicInputs {
+        visible: &visible,
+        metadata: &MetaComments::none(),
+        groups: &groups,
+        pooled: None,
+        marks: &[],
+        neighbours: None,
+    };
+    let built = PairPlan::from_counts(&params, &inputs).unwrap();
+    let bytes = built.to_stored();
+    let read = PairPlan::read(&bytes, &source(), &params).unwrap();
+    assert_eq!(read, built);
+    assert_eq!(read.pair().plain(), plain);
+    assert_eq!(read.to_stored(), bytes);
+    assert_eq!(read.pair().scores().len(), visible.len());
+
+    // Each side share is 3/4, so P = 13/16. The two comments have
+    // X = 1/2 and 0, then Y = sqrt(3)/4 and 3/4. Neither has marks.
+    let early = [13.0 / 16.0, 13.0 / 32.0];
+    let later = [13.0 * (2.0 + 3.0_f64.sqrt()) / 64.0, 65.0 / 64.0];
+    for (i, id) in [split, shared].into_iter().enumerate() {
+        let tickets = read.pair().tickets(id).unwrap();
+        assert_eq!(tickets.early(), early[i]);
+        assert!((tickets.later() - later[i]).abs() < 1e-12);
+    }
+    for (stage, column, first) in [
+        (7, Column::Early, 2.0 / 3.0),
+        (
+            8,
+            Column::Later,
+            (2.0 + 3.0_f64.sqrt()) / (7.0 + 3.0_f64.sqrt()),
+        ),
+    ] {
+        for unit in [0.0, 0.5, 0.9] {
+            let draw = read.draw(&[3, 9], unit, Some(stage)).unwrap();
+            same_draw(&draw, &built.draw(&[3, 9], unit, Some(stage)).unwrap());
+            let (tid, chance) = if unit < first {
+                (3, first)
+            } else {
+                (9, 1.0 - first)
+            };
+            assert_eq!((draw.column(), draw.tid()), (column, tid));
+            assert!((draw.probability() - chance).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn stage_switches_once_and_only_candidates_get_intervals() {
     let built = plan();
-    let read = StoredPair::read(&built.to_stored(), &source(), configured).unwrap();
+    let read = StoredPair::read(&built.to_stored(), &source(), &configured()).unwrap();
     let mut rng = XorShift(53);
     // In this order the first two boundaries are 1/8 and 3/8 early,
     // 5/8 and 7/8 later. The unknown id receives two tickets either way.
@@ -118,8 +212,8 @@ fn stage_switches_once_and_only_candidates_get_intervals() {
             assert_eq!(a.rule_digest(), read.rule_digest());
         }
     }
-    let empty = PairPlan::build(RULE, &source(), &[], configured).unwrap();
-    let empty = StoredPair::read(&empty.to_stored(), &source(), configured).unwrap();
+    let empty = PairPlan::build(&configured(), &source(), &[]).unwrap();
+    let empty = StoredPair::read(&empty.to_stored(), &source(), &configured()).unwrap();
     let last = empty.draw(&[95], LARGEST_BELOW_ONE, Some(0)).unwrap();
     assert_eq!(
         (last.tid(), last.probability(), last.pick().total()),
@@ -129,22 +223,24 @@ fn stage_switches_once_and_only_candidates_get_intervals() {
 
 #[test]
 fn rule_sets_cutoff_and_entry_and_candidate_order_sets_sum_bits() {
-    let plain = RULE
-        .replace("\"h\":8", "\"h\":4")
-        .replace("\"w\":2.0", "\"w\":0.5");
-    let resolve = |text: &str| (text == plain).then_some((4, 0.5));
+    let params = DivisiveGicParams::new(DivisiveGicSettings {
+        h: 4,
+        w: 0.5,
+        ..configured().settings()
+    })
+    .unwrap();
     let scores = [
         (CommentId::new(3), 0.1, 1.0),
         (CommentId::new(7), 0.2, 2.0),
         (CommentId::new(9), 0.3, 3.0),
     ];
-    let built = PairPlan::build(&plain, &source(), &scores, resolve).unwrap();
+    let built = PairPlan::build(&params, &source(), &scores).unwrap();
     let output = built.to_stored();
     assert_eq!(
-        StoredPair::read(&output, &source(), configured),
+        StoredPair::read(&output, &source(), &configured()),
         Err(StoredRefusal::InvalidRule)
     );
-    let read = StoredPair::read(&output, &source(), resolve).unwrap();
+    let read = StoredPair::read(&output, &source(), &params).unwrap();
     let draw = |ids: &[i32], stage| {
         let a = built.draw(ids, 0.0, Some(stage)).unwrap();
         same_draw(&a, &read.draw(ids, 0.0, Some(stage)).unwrap());
@@ -171,7 +267,7 @@ fn rule_sets_cutoff_and_entry_and_candidate_order_sets_sum_bits() {
 #[test]
 fn paired_draw_refusals_match_after_read() {
     let built = plan();
-    let read = StoredPair::read(&built.to_stored(), &source(), configured).unwrap();
+    let read = StoredPair::read(&built.to_stored(), &source(), &configured()).unwrap();
     let refuse = |ids: &[i32], unit, stage, why| {
         assert_eq!(built.draw(ids, unit, stage), Err(why));
         assert_eq!(read.draw(ids, unit, stage), Err(why));
@@ -191,10 +287,9 @@ fn paired_draw_refusals_match_after_read() {
         refuse(&[9], unit, Some(8), Fallback::UnitOutOfRange);
     }
     let tiny = PairPlan::build(
-        RULE,
+        &configured(),
         &source(),
         &[(CommentId::new(3), 1e-20, f64::MIN_POSITIVE)],
-        configured,
     )
     .unwrap();
     assert_eq!(
@@ -210,15 +305,15 @@ fn paired_draw_refusals_match_after_read() {
 #[test]
 fn a_bad_header_count_or_partial_pair_cannot_load() {
     use StoredRefusal::*;
-    let original = bytes(RULE);
-    let refused = |b: &[u8]| StoredPair::read(b, &source(), configured).unwrap_err();
+    let original = bytes(&rule());
+    let refused = |b: &[u8]| StoredPair::read(b, &source(), &configured()).unwrap_err();
     for len in 0..original.len() {
         assert!(matches!(
             refused(&original[..len]),
             UnknownFormat | Truncated
         ));
     }
-    let digest = 26 + RULE.len();
+    let digest = 26 + rule().len();
     let count = original.len() - 64;
     for (pos, value, why) in [
         (21, b'1', UnknownFormat),
@@ -239,26 +334,43 @@ fn a_bad_header_count_or_partial_pair_cannot_load() {
     let mut b = original;
     b.push(0);
     assert_eq!(refused(&b), TrailingBytes);
-    assert_eq!(refused(&bytes(&RULE.replace("8,", "9,"))), InvalidRule);
-    assert_eq!(refused(&bytes(&format!("{RULE} "))), InvalidRule);
+    assert_eq!(refused(&bytes(&rule().replace("8,", "9,"))), InvalidRule);
+    // Neither equivalent JSON nor a different legal rule with the same
+    // cutoff and entry weight can stand in for the configured text.
+    let equivalent = rule().replace("\"a\":1.0", "\"a\":1");
+    assert!(ParamSet::from_plain(&equivalent).is_err());
+    assert_eq!(refused(&bytes(&equivalent)), InvalidRule);
+    let different = rule().replace("\"a\":1.0", "\"a\":2.0");
+    assert!(ParamSet::from_plain(&different).is_ok());
+    assert_eq!(refused(&bytes(&different)), InvalidRule);
+    assert_eq!(refused(&bytes(&format!("{} ", rule()))), InvalidRule);
     assert_eq!(refused(&bytes(&" ".repeat(4097))), TooLarge);
     assert_eq!(refused(&vec![0; MAX_PAIR_BYTES + 1]), TooLarge);
     let other = bytes(&polis_routing_draw::ParamSet::Uniform1.to_plain());
     assert_eq!(
-        StoredPair::read(&other, &source(), |_| Some((8, 2.0))).unwrap_err(),
+        StoredPair::read(&other, &source(), &configured()).unwrap_err(),
         InvalidRule
     );
-    for bad in [(0, 2.0), (8, 0.0), (8, f64::NAN), (8, f64::INFINITY)] {
-        assert_eq!(
-            StoredPair::read(&bytes(RULE), &source(), |_| Some(bad)).unwrap_err(),
-            InvalidRule
+    for (h, w) in [(0, 2.0), (8, 0.0), (8, f64::NAN), (8, f64::INFINITY)] {
+        assert!(
+            DivisiveGicParams::new(DivisiveGicSettings {
+                h,
+                w,
+                ..configured().settings()
+            })
+            .is_err()
         );
+        let bad = rule()
+            .replace("\"h\":8", &format!("\"h\":{h}"))
+            .replace("\"w\":2.0", &format!("\"w\":{w:?}"));
+        assert!(ParamSet::from_plain(&bad).is_err());
+        assert_eq!(refused(&bytes(&bad)), InvalidRule);
     }
 }
 
 #[test]
 fn both_columns_must_be_positive_finite_and_in_range() {
-    let mut b = bytes(RULE);
+    let mut b = bytes(&rule());
     let start = b.len() - 16;
     for bad in [
         -0.0_f64,
@@ -279,13 +391,13 @@ fn both_columns_must_be_positive_finite_and_in_range() {
                 start
             };
             assert_eq!(
-                PairPlan::build(RULE, &source(), &rows, configured).unwrap_err(),
+                PairPlan::build(&configured(), &source(), &rows).unwrap_err(),
                 StoredRefusal::InvalidWeight
             );
-            b.copy_from_slice(&bytes(RULE));
+            b.copy_from_slice(&bytes(&rule()));
             b[offset..offset + 8].copy_from_slice(&bad.to_be_bytes());
             assert_eq!(
-                StoredPair::read(&b, &source(), configured).unwrap_err(),
+                StoredPair::read(&b, &source(), &configured()).unwrap_err(),
                 StoredRefusal::InvalidWeight
             );
         }
@@ -297,7 +409,7 @@ fn both_columns_must_be_positive_finite_and_in_range() {
         let mut rows = ROWS;
         rows[1].0 = CommentId::new(tid);
         assert_eq!(
-            PairPlan::build(RULE, &source(), &rows, configured).unwrap_err(),
+            PairPlan::build(&configured(), &source(), &rows).unwrap_err(),
             reason
         );
     }
@@ -319,14 +431,21 @@ fn maximum_pair_round_trips_with_its_own_limit_and_charge() {
             )
         })
         .collect();
-    let built = PairPlan::build(RULE, &source, &rows, configured).unwrap();
+    let built = PairPlan::build(&configured(), &source, &rows).unwrap();
     let mut b = built.to_stored();
-    let header = 63 + RULE.len() + 128;
+    let header = 63 + rule().len() + 128;
     assert_eq!(b.len() - header, 800_004);
     assert_eq!(StoredPlan::read(&b).unwrap_err(), StoredRefusal::TooLarge);
-    let read = PairPlan::read(&b, &source, configured).unwrap();
+    let read = PairPlan::read(&b, &source, &configured()).unwrap();
     assert_eq!(read.to_stored(), b);
-    assert_eq!(read.pair().scores(), rows);
+    assert_eq!(
+        read.pair()
+            .scores()
+            .iter()
+            .map(|&(id, pair)| (id, pair.early(), pair.later()))
+            .collect::<Vec<_>>(),
+        rows
+    );
     assert_eq!(read.pair().charged_bytes(), built.pair().charged_bytes());
     assert!(read.pair().charged_bytes() <= MAX_READ_PEAK_BYTES);
     assert!(read.pair().charged_bytes() >= size_of_val(rows.as_slice()) as u64);
@@ -341,14 +460,14 @@ fn maximum_pair_round_trips_with_its_own_limit_and_charge() {
     }
     rows.push((CommentId::new(u32::MAX), 3.0, 4.0));
     assert_eq!(
-        PairPlan::build(RULE, &source, &rows, configured).unwrap_err(),
+        PairPlan::build(&configured(), &source, &rows).unwrap_err(),
         StoredRefusal::TooLarge
     );
     b[header..header + 4].copy_from_slice(&40_001u32.to_be_bytes());
     b.extend_from_slice(&[0; 20]);
     assert!(b.len() <= MAX_PAIR_BYTES);
     assert_eq!(
-        PairPlan::read(&b, &source, configured).unwrap_err(),
+        PairPlan::read(&b, &source, &configured()).unwrap_err(),
         StoredRefusal::TooLarge
     );
     assert_eq!(PairPlan::draw_reservation(n + 1), Some(0));
@@ -375,7 +494,7 @@ fn cache_requires_an_active_chain_a_full_reservation_and_a_stage() {
     }
 
     let output = plan().to_stored();
-    let pair = StoredPair::read(&output, &source(), configured).unwrap();
+    let pair = StoredPair::read(&output, &source(), &configured()).unwrap();
     let key = WeightsKey {
         zid: 7,
         chain_key: routing_chain_key(7, "example", pair.rule_digest()),
@@ -390,7 +509,7 @@ fn cache_requires_an_active_chain_a_full_reservation_and_a_stage() {
         chain_state,
     };
     let load = |key, update, bytes: &[u8]| {
-        HeldPlan::read_pair(key, update, "example", bytes, &source(), configured)
+        HeldPlan::read_pair(key, update, "example", bytes, &source(), &configured())
     };
     let active = update(ChainState::Active);
     for state in [ChainState::Stopped, ChainState::Superseded] {
@@ -406,7 +525,7 @@ fn cache_requires_an_active_chain_a_full_reservation_and_a_stage() {
     // the output no longer matches the publication.
     let mut changed = output.clone();
     *changed.last_mut().unwrap() ^= 1;
-    assert!(StoredPair::read(&changed, &source(), configured).is_ok());
+    assert!(StoredPair::read(&changed, &source(), &configured()).is_ok());
     assert!(load(key, active.clone(), &changed).is_none());
     let mut cache = PlanCache::new(1 << 20, [key]).unwrap();
     let fixed = cache.budget().used();
@@ -493,10 +612,10 @@ fn pair_allocations_fit_the_draw_and_read_reservations() {
             .iter()
             .map(|&i| (CommentId::new(i as u32), 2.0, 0.75))
             .collect::<Vec<_>>();
-        let built = PairPlan::build(RULE, &source, &rows, configured).unwrap();
+        let built = PairPlan::build(&configured(), &source, &rows).unwrap();
         let (output, write) = requested(|| built.to_stored());
         assert_eq!(write, built.stored_len() as u64);
-        let (plan, read) = requested(|| StoredPair::read(&output, &source, configured).unwrap());
+        let (plan, read) = requested(|| StoredPair::read(&output, &source, &configured()).unwrap());
         assert!(read <= MAX_READ_PEAK_BYTES);
         assert!(read <= plan.charged_bytes());
         let reservation = PairPlan::draw_reservation(ids.len()).unwrap();

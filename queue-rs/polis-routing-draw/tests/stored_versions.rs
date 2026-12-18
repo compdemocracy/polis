@@ -23,7 +23,11 @@ fn original_bytes_keep_their_charges_and_cached_receipt_bits() {
             .collect();
         let plan = StoredPlan::read(&bytes).unwrap();
         assert_eq!(
-            StoredPair::read(&bytes, plan.source(), |_| None),
+            StoredPair::read(
+                &bytes,
+                plan.source(),
+                &polis_routing_draw::DivisiveGicParams::default()
+            ),
             Err(StoredRefusal::UnknownFormat)
         );
         let key = WeightsKey {

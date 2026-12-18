@@ -20,18 +20,16 @@ It holds today's two rules and the candidates for the next equation:
   consensus factor in one of two forms, `gic-mean/1` or `gic-geomean/1`),
   `uniform/1` and `symmetric-gic-floor/1`, and the importance terms
   `importance-lift/1` and `importance-normalized-lift/1` (with the 2019 helper
-  `issue217-voter-weight/1`). Sections 4 and 5.
+  `issue217-voter-weight/1`). Section 4 also covers the three `/2` rules
+  and `divisive-gic/1`, which produces early and later tickets.
 
-**Nothing calls it.** It has no route, no database, no cache, no clock, no
-logging, no switch and no randomness of its own: it is a library of pure
-functions. No participant sees anything different because it exists.
+The plan crate calls these pure functions. The equation crate has no route,
+database, cache, clock, logging, switch or randomness of its own.
 
-**The draw itself lives in `polis-routing-draw`.** The draw over given
-weights (`stored-weights/1`, `uniform/1`, the floor's draw over stored parts),
-the receipt, and the parameter and provenance types are in
-`queue-rs/polis-routing-draw` (its README). This crate depends on it,
-re-exports those items under the same paths, and keeps every function that
-computes a weight.
+**The draw itself lives in `polis-routing-draw`.** That crate holds the
+draws over given weights, including paired tickets, along with the receipts
+and the parameter and provenance types. This crate re-exports the shared
+types and computes the weights.
 
 **No rule here has been shown to be better for participants, and none is
 chosen.** Which rule, and which parameters, Polis should use is a decision not
@@ -47,6 +45,7 @@ honestly with today's equation.
 | `symmetric-gic/1` | `symmetric/1` times 0.5 + G, group-informed consensus | agreement across opinion groups |
 | `uniform/1` | every candidate has the same chance | nothing; a baseline |
 | `symmetric-gic-floor/1` | a tenth of the chance spread evenly, the rest as `symmetric-gic/1` | as `symmetric-gic/1`, and every comment keeps a known share of the chance |
+| `divisive-gic/1` | visible vote count selects one of two columns | division and metadata early, group-informed consensus later |
 | with `importance-lift/1` or `importance-normalized-lift/1` | a scored comment's weight multiplied by a term from the importance marks | comments participants marked important (at most 3 times the weight under `importance-lift/1`) |
 
 ## 2. How Polis chooses the next comment
@@ -412,17 +411,16 @@ must leave those votes out of `eligible`; the crate cannot tell.
 
 ## 4. Each candidate rule, in plain words
 
-None of these rules is chosen. Nothing calls them. No rule here has been
-shown to be better for participants; they exist so that they can be compared
-honestly with today's equation. The candidates that read extremity keep today's
-unscored-to-1 fallback for comments present in at least one scoring frame;
-missing counts do not by themselves identify a new comment. A scored
+The candidates that read extremity keep today's unscored-to-1 fallback
+for comments present in at least one scoring frame. Missing counts do
+not by themselves identify a new comment. A scored
 **meta** comment (one the moderator marks as being about the conversation
 itself) weighs 49 under the default `meta_policy` (`fixed`). Exclusion takes
 precedence over missing inputs. `uniform/1` instead reads only the candidate
 list: it neither boosts nor identifies meta comments, so the caller must
-filter any excluded comments first. Below, "the first tick" means an empty
-previous-count frame and current extremities for the admitted comments.
+filter any excluded comments first. For the lag-1 rules, "the first tick"
+means an empty previous-count frame and current extremities for the
+admitted comments.
 Those comments are unscored and have equal draw weights; a floor plan refuses
 an id absent from both frames. An adapter that instead supplies explicit zero
 counts gets each weighted rule's no-votes weight (section 3 describes the
@@ -702,9 +700,9 @@ changed moves G either way; `tests/counterexamples.rs`);
 no panic over a deterministic corpus of awkward inputs. Not proven: that any
 rule is better for participants; that a caller will feed the right tick's
 counts in the right fields; anything about meta comments outside the
-constructed cases. Nothing here is chosen, and nothing calls the crate.
+constructed cases.
 
-**Nearby importance, `importance-nearby/1` (built; nothing calls it).**
+**Nearby importance, `importance-nearby/1`.**
 `src/importance_nearby.rs`. A participant's mark of "important" lifts the
 comment they marked and, more gently, the comments whose text is nearest to
 it, so that a mark counts before a comment has been seen many times. For
@@ -863,6 +861,9 @@ same defaults (listed in `tests/golden/defaults-manifest-5.json`). Only the
 counts the defaults apply to differ: `base-counts:lag-0`.
 
 **`divisive-gic/1`** uses the test point in `tests/golden/defaults-manifest-6.json`.
+The registry requires the full canonical spelling from
+`DivisiveGicParams::to_plain`. At this test point it includes `"a":1.0`,
+`"m":49.0` and the final `"terms":[]`. The rule fixes `base-counts:lag-0`.
 The ordinary early ceiling is max(w, o + 1) × (1 + s(b + l)).
 Replay also allows p or d equal to one, Count, zero boosts, zero strength,
 self only (k = 0), and metadata below or at that ceiling.
@@ -1214,10 +1215,8 @@ global state; no schedule, job, table or migration; no clock; no logging or
 printing; no feature, switch, environment variable or configuration file; no
 randomness of its own (the caller passes the unit); no network, model call or
 file reading at run time. It changes nothing in the Node server, the Rust
-selectors or the Python math engine. The corrected rules (agree and disagree
-weighed alike, group-informed consensus, a uniform floor, importance) are here
-only as named candidate rules; none is chosen for anything, and nothing calls
-them.
+selectors or the Python math engine. Registering a rule makes it available
+for comparison. It does not enable it.
 
 ## 11. The vote sign
 

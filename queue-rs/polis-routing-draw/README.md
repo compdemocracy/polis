@@ -19,11 +19,9 @@ this crate depends on no `polis-routing-*` crate.
 
 ## 2. Who calls it
 
-Called only by polis-api's vote shadow comparison (observe mode, shadow
-role); no live route draws with it. polis-api's
-`src/post_votes_compare.rs` draws with `stored_weights_1` over the weights
-`src/writer_priorities.rs` hands it (`StoredWeight`), to compare receipts.
-The live next-comment draw does not use it.
+The vote comparison in `polis-api` uses `stored_weights_1` to compare
+receipts. Its stored plan loader and draw also use this crate. Registering
+a rule here leaves the set of rules enabled by the caller unchanged.
 
 polis-api depends on this crate alone and never on the equation or plan
 crate, so the code that computes routing weights is not in the web program at
@@ -59,12 +57,6 @@ Rust test `tests/no_rule_evaluation_crate.rs`).
   `ParamSet`, `describe`, `lookup`), and the ids and refusals. A receipt
   names them; nothing here evaluates them.
 
-The paired candidate `divisive-gic/1` has two ticket counts per comment.
-Its typed settings include the visible vote cutoff `h`, the entry weight
-`w`, and the pinned source and model. The manifest values are a test
-point. The equation crate computes the tickets. Replay controls have a
-separate validation path and cannot enter the platform settings.
-
 ## 4. What it never holds
 
 No function that reads frames or counts or computes a weight. The name scan
@@ -77,7 +69,7 @@ in `ci/local/polis-routing-draw.sh` refuses any of these names in code under
 
 ## 5. The hidden items
 
-Rust has no friend crates, so nine items are `pub` but `#[doc(hidden)]`.
+The following helpers are `pub` but `#[doc(hidden)]` for use across crates.
 None computes a weight.
 
 - **For the equation crate only, because they make a map or a provenance that
@@ -92,6 +84,8 @@ None computes a weight.
 - **For the equation crate's in-module floor test:** `floor::resolve_ids`,
   `floor::Unresolved` and `FloorParts::draw_resolved`.
 - **For the plan crate's `Plan::draw`:** `plan_draw::draw_plan`.
+- **For the paired plan builder** use `StoredPair::from_scores` with the
+  ordered `TicketPair` values from the equation.
 - **Helpers for canonical text and validation:** `registry::number`,
   `registry::exact_keys`, `params::within` and `TermParams::from_value`.
 
@@ -106,17 +100,21 @@ the tests, and three rules a reviewer can hold the crate to (review aids, not
 a proof): a source scan (nothing under `src/` reaches files, the network, the
 clock, the environment, threads, processes, output or global state), the name
 scan of section 4, and a dependency rule read from `cargo metadata` (the
-crate depends on `serde` and `serde_json` only, from crates.io, and reaches
+crate depends on `serde`, `serde_json` and `sha2`, from crates.io, and reaches
 no `polis-routing-*` crate).
 
 ## 7. Drawing from two ticket counts
 
-For `divisive-gic/1`, `StoredPair::read` takes the `routing-plan-stored/2`
-bytes, the expected capture source and a resolver. The resolver accepts
-only the configured registry rule in its exact canonical spelling under
-`base-counts:lag-0` and returns its cutoff h and entry weight w. Neither
-value comes from a participant. The plan holds the validated tickets in
-ascending comment id order. It needs no index sized by the largest id.
+For `divisive-gic/1` the platform supplies the full canonical rule text.
+`ParamSet::from_plain` returns `ParamSet::DivisiveGic1` with validated
+settings, including the pinned source and model. The rule fixes
+`base-counts:lag-0`. The manifest supplies a test point only.
+
+`StoredPair::read(bytes, expected_source, params)` accepts
+`routing-plan-stored/2` only when the stored rule text matches
+`params.to_plain()` byte for byte. The same `DivisiveGicParams` supplies
+the cutoff h and entry weight w. The reader checks both columns with
+`TicketPair::new` and holds the pairs in ascending comment id order.
 
 `StoredPair::draw(ids, unit, stage)` takes the same ordered eligible ids
 and unit as the other draws. The caller supplies the checked difference

@@ -146,7 +146,7 @@ impl HeldPlan {
         math_env: &str,
         output: &[u8],
         source: &SourceId,
-        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
+        params: &crate::DivisiveGicParams,
     ) -> Option<Self> {
         if update.chain_state != ChainState::Active
             || update.math_tick.is_none_or(|tick| tick < 0)
@@ -155,7 +155,7 @@ impl HeldPlan {
         {
             return None;
         }
-        let plan = StoredPair::read(output, source, resolve_rule).ok()?;
+        let plan = StoredPair::read(output, source, params).ok()?;
         if key.chain_key != routing_chain_key(key.zid, math_env, plan.rule_digest()) {
             return None;
         }

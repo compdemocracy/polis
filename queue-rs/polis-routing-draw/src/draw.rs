@@ -29,11 +29,10 @@ impl crate::stored::StoredPair {
             .ids()
             .iter()
             .map(|&id| {
-                self.tickets(id)
-                    .map_or(self.entry(), |(early, later)| match column {
-                        Column::Early => early,
-                        Column::Later => later,
-                    })
+                self.tickets(id).map_or(self.entry(), |pair| match column {
+                    Column::Early => pair.early(),
+                    Column::Later => pair.later(),
+                })
             })
             .collect();
         crate::stable_cdf(&weights, unit)
@@ -137,7 +136,9 @@ pub struct CorrectedProvenance {
     pub(crate) base_counts: BaseCounts,
     pub(crate) current_extremity: SourceId,
     pub(crate) current_groups: Option<SourceId>,
-    pub(crate) terms: Vec<TermParams>,
+    // Terms never grow after construction. An exact slice keeps the original
+    // cached plan size even with the larger paired parameter set.
+    pub(crate) terms: Box<[TermParams]>,
     pub(crate) term_source: Option<SourceId>,
 }
 
@@ -158,7 +159,7 @@ impl CorrectedProvenance {
             base_counts,
             current_extremity,
             current_groups,
-            terms,
+            terms: terms.into_boxed_slice(),
             term_source,
         }
     }

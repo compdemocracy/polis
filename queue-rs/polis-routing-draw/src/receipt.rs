@@ -166,7 +166,7 @@ impl WeightProvenance {
                     exact_keys(top, &["kind", "rule", "inputs"], "produced_by")?;
                 }
                 let mut rule_value = field(top, "rule")?.clone();
-                let terms: Vec<crate::params::TermParams> = match rule_value.get("terms") {
+                let terms: Box<[crate::params::TermParams]> = match rule_value.get("terms") {
                     Some(Value::Array(ts)) => ts
                         .iter()
                         .map(crate::params::TermParams::from_value)
@@ -234,7 +234,7 @@ impl WeightProvenance {
                             base_counts: BaseCounts::Previous(source(inputs, "previous_counts")?),
                             current_extremity: source(inputs, "current_extremity")?,
                             current_groups: None,
-                            terms: vec![],
+                            terms: Box::default(),
                             term_source: None,
                         }))
                     }
@@ -249,7 +249,7 @@ impl WeightProvenance {
                             base_counts: BaseCounts::Previous(source(inputs, "previous_counts")?),
                             current_extremity: source(inputs, "current_extremity")?,
                             current_groups: Some(source(inputs, "current_groups")?),
-                            terms: vec![],
+                            terms: Box::default(),
                             term_source: None,
                         }))
                     }
@@ -273,7 +273,7 @@ fn latest_from(
     rule: ParamSet,
     policy: Option<&Value>,
     inputs: &Map<String, Value>,
-    terms: Vec<crate::params::TermParams>,
+    terms: Box<[crate::params::TermParams]>,
 ) -> Result<WeightProvenance, Refusal> {
     let Some(policy) = policy else {
         return Err(plain_refusal(format!(

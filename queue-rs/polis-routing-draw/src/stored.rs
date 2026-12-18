@@ -15,10 +15,10 @@
 
 use crate::draw::{CorrectedProvenance, StoredWeight, StoredWeights, stored_weights_1};
 use crate::floor::{draw_stored_floor, uniform_1};
-use crate::params::{BaseCounts, FloorParams, MetaPolicy};
+use crate::params::{BaseCounts, DivisiveGicParams, FloorParams, MetaPolicy};
 use crate::plan_draw::{Fallback, PlanDraw, draw_plan};
 use crate::registry::{ParamSet, resolve};
-use crate::types::{CommentId, SourceId, WEIGHT_CEILING};
+use crate::types::{CommentId, SourceId, TicketPair, WEIGHT_CEILING};
 use core::cmp::Ordering;
 use core::mem::size_of;
 use sha2::{Digest as _, Sha256};
@@ -245,9 +245,15 @@ impl StoredRule {
             ParamSet::StoredWeights1 => StoredRule::StoredWeights1,
             ParamSet::Uniform1 => StoredRule::Uniform1,
             ParamSet::SymmetricGicFloor2(p) => StoredRule::SymmetricGicFloor2(p),
-            // The original format admits only these three, even as the
-            // registry gains rules that require a different stored form.
-            _ => return Err(StoredRefusal::InvalidRule),
+            ParamSet::Historical1(_)
+            | ParamSet::Symmetric1(_)
+            | ParamSet::GicMean1(_)
+            | ParamSet::GicGeomean1(_)
+            | ParamSet::SymmetricGic1(_)
+            | ParamSet::SymmetricGicFloor1(_)
+            | ParamSet::Symmetric2(_)
+            | ParamSet::SymmetricGic2(_)
+            | ParamSet::DivisiveGic1(_) => return Err(StoredRefusal::InvalidRule),
         };
         // One spelling per configuration, so its identity is its text.
         if set.to_plain() != plain {
@@ -394,7 +400,7 @@ impl StoredFloor {
             base_counts: self.base_counts.clone(),
             current_extremity: self.current_extremity.clone(),
             current_groups: self.current_groups.clone(),
-            terms: Vec::new(),
+            terms: Box::default(),
             term_source: self.term_source.clone(),
         }
     }
@@ -564,80 +570,60 @@ pub struct StoredPair {
     source: SourceId,
     cutoff: i64,
     entry: f64,
-    scores: Box<[(CommentId, f64, f64)]>,
+    scores: Box<[(CommentId, TicketPair)]>,
 }
 
 const PAIR_BASE: u64 =
     2 * size_of::<usize>() as u64 + size_of::<StoredPair>() as u64 + SOURCE_ID_BYTES + CHARGE_FIXED;
-const PAIR_ROW: u64 = size_of::<(CommentId, f64, f64)>() as u64;
+const PAIR_ROW: u64 = size_of::<(CommentId, TicketPair)>() as u64;
 const PAIR_READ_PEAK: u64 = PAIR_BASE + MAX_STORED_RULE_TEXT as u64 + MAX_CANDIDATES * PAIR_ROW;
 
-fn check_tickets(early: f64, later: f64) -> Result<(), StoredRefusal> {
-    if [early, later]
-        .into_iter()
-        .all(|w| w > 0.0 && w <= WEIGHT_CEILING)
-    {
-        Ok(())
-    } else {
-        Err(StoredRefusal::InvalidWeight)
-    }
-}
-
 impl StoredPair {
-    // The registry supplies both values from the same validated rule.
-    // Never infer either one from scores or accept a different family.
-    fn empty(
-        plain: &str,
-        source: &SourceId,
-        digest: [u8; 32],
-        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
-    ) -> Result<Self, StoredRefusal> {
-        if !plain.starts_with(r#"{"rule":"divisive-gic/1","params":{"#) {
-            return Err(StoredRefusal::InvalidRule);
-        }
-        let (cutoff, entry) = resolve_rule(plain).ok_or(StoredRefusal::InvalidRule)?;
-        if cutoff == 0 || !(entry > 0.0 && entry <= WEIGHT_CEILING) {
-            return Err(StoredRefusal::InvalidRule);
-        }
-        Ok(Self {
-            plain: plain.into(),
-            digest,
-            source: source.clone(),
-            cutoff: i64::from(cutoff),
-            entry,
-            scores: Box::default(),
-        })
-    }
-
-    /// Accept the job's ordered scores. The resolver must return (h, w)
-    /// only for the configured rule's exact canonical text under lag 0.
+    /// Take the equation's ordered tickets and the parameters used to score them.
     #[doc(hidden)]
     pub fn from_scores(
-        plain: &str,
+        params: &DivisiveGicParams,
         source: &SourceId,
-        scores: &[(CommentId, f64, f64)],
-        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
+        scores: Vec<(CommentId, TicketPair)>,
     ) -> Result<Self, StoredRefusal> {
-        if scores.len() > MAX_PLAN_CANDIDATES || plain.len() > MAX_STORED_RULE_TEXT {
+        if scores.len() > MAX_PLAN_CANDIDATES {
             return Err(StoredRefusal::TooLarge);
         }
-        let mut plan = Self::empty(plain, source, rule_text_digest(plain), resolve_rule)?;
         let mut last = None;
-        for &(id, early, later) in scores {
+        for &(id, _) in &scores {
             check_order(id, &mut last)?;
-            check_tickets(early, later)?;
         }
-        plan.scores = scores.into();
-        Ok(plan)
+        let plain = params.to_plain();
+        if plain.len() > MAX_STORED_RULE_TEXT {
+            return Err(StoredRefusal::TooLarge);
+        }
+        let digest = rule_text_digest(&plain);
+        Ok(Self::new(params, source, plain, digest, scores))
     }
 
-    /// Read a paired result for the expected capture. The resolver must
-    /// return (h, w) only for the configured registry rule's exact canonical
-    /// text under lag 0. The caller verifies the whole output digest.
+    fn new(
+        params: &DivisiveGicParams,
+        source: &SourceId,
+        plain: String,
+        digest: [u8; 32],
+        scores: Vec<(CommentId, TicketPair)>,
+    ) -> Self {
+        Self {
+            plain: plain.into_boxed_str(),
+            digest,
+            source: source.clone(),
+            cutoff: i64::from(params.h()),
+            entry: params.w(),
+            scores: scores.into_boxed_slice(),
+        }
+    }
+
+    /// Require the expected capture and the exact text of the configured
+    /// lag-0 rule. The caller verifies the whole output digest.
     pub fn read(
         bytes: &[u8],
         expected_source: &SourceId,
-        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
+        params: &DivisiveGicParams,
     ) -> Result<Self, StoredRefusal> {
         if bytes.len() > MAX_PAIR_BYTES {
             return Err(StoredRefusal::TooLarge);
@@ -658,7 +644,10 @@ impl StoredPair {
         if r.rest.len() != n * PAIR_ENTRY_BYTES {
             return Err(StoredRefusal::TrailingBytes);
         }
-        let mut plan = Self::empty(plain, expected_source, digest, resolve_rule)?;
+        let canonical = params.to_plain();
+        if plain != canonical {
+            return Err(StoredRefusal::InvalidRule);
+        }
         let mut scores = Vec::new();
         scores
             .try_reserve_exact(n)
@@ -666,12 +655,16 @@ impl StoredPair {
         let mut last = None;
         for _ in 0..n {
             let id = r.next_id(&mut last)?;
-            let (early, later) = (r.f64()?, r.f64()?);
-            check_tickets(early, later)?;
-            scores.push((id, early, later));
+            let pair = TicketPair::new(r.f64()?, r.f64()?).ok_or(StoredRefusal::InvalidWeight)?;
+            scores.push((id, pair));
         }
-        plan.scores = scores.into_boxed_slice();
-        Ok(plan)
+        Ok(Self::new(
+            params,
+            expected_source,
+            canonical,
+            digest,
+            scores,
+        ))
     }
 
     pub fn plain(&self) -> &str {
@@ -689,12 +682,12 @@ impl StoredPair {
     pub fn entry(&self) -> f64 {
         self.entry
     }
-    pub fn scores(&self) -> &[(CommentId, f64, f64)] {
+    pub fn scores(&self) -> &[(CommentId, TicketPair)] {
         &self.scores
     }
-    pub fn tickets(&self, id: CommentId) -> Option<(f64, f64)> {
+    pub fn tickets(&self, id: CommentId) -> Option<TicketPair> {
         let i = self.scores.binary_search_by_key(&id, |row| row.0).ok()?;
-        self.scores.get(i).map(|&(_, early, later)| (early, later))
+        self.scores.get(i).map(|&(_, pair)| pair)
     }
     /// Retained charge for an exact slice, including its in-memory padding.
     pub fn charged_bytes(&self) -> u64 {

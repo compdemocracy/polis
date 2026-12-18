@@ -193,9 +193,9 @@ impl PairPlan {
     pub fn read(
         bytes: &[u8],
         source: &SourceId,
-        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
+        params: &crate::DivisiveGicParams,
     ) -> Result<Self, StoredRefusal> {
-        reader::StoredPair::read(bytes, source, resolve_rule).map(Self)
+        reader::StoredPair::read(bytes, source, params).map(Self)
     }
 
     /// The exact size to reserve for the output, including the header.
@@ -214,10 +214,10 @@ impl PairPlan {
             plan.source(),
         );
         w.len(plan.scores().len());
-        for &(id, early, later) in plan.scores() {
+        for &(id, tickets) in plan.scores() {
             w.id(id);
-            w.f64(early);
-            w.f64(later);
+            w.f64(tickets.early());
+            w.f64(tickets.later());
         }
         w.0
     }
