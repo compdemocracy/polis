@@ -263,10 +263,10 @@ routing_password() {
       sudo tee "$file.new" >/dev/null; then
     if [ "${PIPESTATUS[2]}" = 0 ]; then READER=missing; else READER=withdrawn; fi
   # A restart with a missing bind source may have left an empty directory.
-  # If it comes back during the rename, never mount it as a password file.
+  # If it comes back, -T makes the rename fail instead of moving the file inside.
   elif ! (sudo chmod 0400 "$file.new" && sudo chown 65534 "$file.new" &&
           (sudo test ! -d "$file" || sudo rmdir "$file") &&
-          sudo mv -f "$file.new" "$file" && sudo test -f "$file"); then
+          sudo mv -fT "$file.new" "$file" && sudo test -f "$file"); then
     READER=withdrawn
   fi
   sudo rm -f "$file.new" || :

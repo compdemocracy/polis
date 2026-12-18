@@ -319,6 +319,51 @@ fn check_plans(tx: &mut Transaction<'_>, n: i64) -> Result<()> {
     Ok(())
 }
 
+fn check_recent_history_plans(writer: &mut Client, reader: &mut Client) -> Result<()> {
+    // Keep the entire fixture within ANALYZE's default sample. Time follows
+    // insertion order, but all the votes for the busiest conversation are
+    // at the end. A scan by time must discard every older vote to reach it.
+    writer.batch_execute("TRUNCATE votes")?;
+    writer.execute(
+        "INSERT INTO votes(zid,pid,tid,vote,created)
+         SELECT 2 + p % 4,p,0,$1,p FROM generate_series(1,6000) p ORDER BY p",
+        &[&encoded(VoteChoice::Disagree)],
+    )?;
+    writer.execute(
+        "INSERT INTO votes(zid,pid,tid,vote,created)
+         SELECT 1,p,0,$1,p FROM generate_series(6001,30000) p ORDER BY p",
+        &[&encoded(VoteChoice::Agree)],
+    )?;
+    writer.batch_execute("ANALYZE votes")?;
+
+    let mut tx = worker_snapshot(reader)?;
+    let limit = i64::from(PAGE_ROWS) + 1;
+    let args: &[&(dyn ToSql + Sync)] = &[&1_i32, &30000_i64, &limit];
+    let plain = explain(
+        &mut tx,
+        "SELECT pid, tid, created, vote, high_priority FROM public.votes
+         WHERE zid = $1 AND created IS NOT NULL AND created <= $2
+         ORDER BY created LIMIT $3",
+        args,
+    )?;
+    let history = explain(&mut tx, marks::HISTORY_SQL, args)?;
+    tx.commit()?;
+
+    // The limit must sit directly over the ordered conversation scan.
+    assert_eq!(history["Node Type"], "Limit", "{history}");
+    let scan = &history["Plans"][0];
+    assert_eq!(scan["Index Name"], "votes_zid_created_idx", "{history}");
+    zid_scan(scan, "votes", limit);
+
+    assert_eq!(plain["Node Type"], "Limit", "{plain}");
+    let scan = &plain["Plans"][0];
+    assert_eq!(scan["Index Name"], "votes_created_idx", "{plain}");
+    assert_eq!(scan["Filter"], "(zid = 1)", "{plain}");
+    assert_eq!(scan["Rows Removed by Filter"], 6000, "{plain}");
+    assert_eq!(scan["Actual Rows"], limit, "{plain}");
+    Ok(())
+}
+
 #[test]
 fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<()> {
     let db = Database::new()?;
@@ -378,5 +423,5 @@ fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<
     let mut tx = snapshot(&mut reader)?;
     check_plans(&mut tx, i64::from(n))?;
     tx.commit()?;
-    Ok(())
+    check_recent_history_plans(&mut writer, &mut reader)
 }

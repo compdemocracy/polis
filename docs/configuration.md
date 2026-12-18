@@ -778,7 +778,7 @@ This example comes from the library. It illustrates the format and selects no de
 
 Use the scores worker settings above with `POLIS_JOBS_ROUTING_WORKER=1` and `POLIS_JOBS_ROUTING_EVERY_UPDATES=1`. Web `MATH_ENV` must match `MATH_PYTHON_ENV` (default `python`, passed to the worker as `POLIS_JOBS_ROUTING_MATH_ENV`).
 
-The three connection lines stay in the shared settings file. Both workers use `POLIS_MATH_QUEUE_DATABASE_URL`. The read service gets `POLIS_API_NEXT_COMMENT_DATABASE_URL` through its usual environment file. The third line, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`, depends on which readers are enabled.
+The three connection lines stay in the shared settings file. Both workers use `POLIS_MATH_QUEUE_DATABASE_URL`. The read service gets `POLIS_API_NEXT_COMMENT_DATABASE_URL` through its usual environment file. The third line, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`, names the routing reader's login.
 
 **Which login to use.** With the web readers off, including when only the scores worker is on, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` can name the vote shadow's comparison login, a member of `polis_routing_reader` with its password in the URL. Before enabling paired vote replies, replace that value with the passwordless primary URL for the dedicated `polis_routing_latest_reader` login. The shadow still receives the configured URL. It never gets the paired reader's password file.
 
@@ -807,7 +807,7 @@ For paired draws on GET too, select `nextComment`, set `POLIS_API_NEXT_COMMENT_R
 | Worker and web rule text, math labels or list sizes differ | Follows its own settings | The web services use the ordinary weighted draw. |
 | Partial web settings, different reply rules or lists, or missing `routing_weights_password` | Follows its own settings | The affected services use the ordinary weighted draw. |
 
-After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. An older image or a check that fails to answer within the time limit gives `<service>: routing settings refused check_unavailable`. With no paired rule configured, validation prints no routing line. The result never changes deployment success.
+After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. An older image, a check that cannot run or one that does not answer within the time limit gives `<service>: routing settings refused check_unavailable`. With no paired rule configured, validation prints no routing line. The result never changes deployment success.
 
 A missing password field gives `routing_reader_password_missing`. If the hook withholds the reader, for example because the URL includes a password, it skips writing the password and reports `routing_reader_withdrawn`.
 

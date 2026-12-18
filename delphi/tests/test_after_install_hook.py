@@ -82,8 +82,23 @@ FAKES = {
     # The fake exits with its last line's status (a failed Rust start), so
     # that line stays last.
     "docker-compose": RECORD
-                      + 'case "$*" in *" -f - --profile scores-worker config --format json") cat >/dev/null; printf "%s\\n" "$FAKE_SCORES_MODEL"; exit;; esac\n'
-                      + 'case "$*" in *" -f - up -d --no-deps --no-build --force-recreate polis-api") cat > "$HOME/api-start.json";; *" -f - run --rm --no-deps -T --name "*" polis-api-writers --check-vote-writer") cat > "$HOME/api-check.json";; *" -f - "*) cat >/dev/null;; esac\n'
+                      + r'''
+if [[ " $* " == *" -f - "* ]]; then
+  # Keep each call and its exact stdin together, including repeated calls.
+  shopt -s nullglob
+  inputs=("$HOME"/compose-*.stdin)
+  printf -v input '%s/compose-%04d.stdin' "$HOME" "${#inputs[@]}"
+  printf '%s\n' "$*" > "$input"
+  cat >> "$input"
+  case "$*" in
+    *" -f - --profile scores-worker config --format json") printf '%s\n' "$FAKE_SCORES_MODEL"; exit;;
+    *" -f - up -d --no-deps --no-build --force-recreate polis-api") tail -n +2 "$input" > "$HOME/api-start.json";;
+    *" -f - run --rm --no-deps -T --name "*" polis-api-writers --check-vote-writer") tail -n +2 "$input" > "$HOME/api-check.json";;
+    *" -f - up -d scores-worker "*) tail -n +2 "$input" > "$HOME/scores-start.yml";;
+    *" -f - up -d "*" polis-api-writers") tail -n +2 "$input" > "$HOME/writer-start.json";;
+  esac
+fi
+'''
                       # The candidate image's vote writer check, a stand-in that
                       # follows its interface: one line, "vote writer check: ok"
                       # unless a test says otherwise, with its exit status; or it
@@ -461,8 +476,10 @@ def _deploy(tmp_path, service_type, migration_failure="", revision=REVISION,
         settings = root / "opt/polis/service-settings"
         settings.mkdir(parents=True, mode=0o700)
         for old in ("routing-password", "routing-password.new"):
-            if previous_password == "dir":
+            if previous_password in ("dir", "nonempty"):
                 (settings / old).mkdir()
+                if previous_password == "nonempty" and old == "routing-password":
+                    (settings / old / "existing").touch()
             else:
                 (settings / old).write_bytes(previous_password)
     if previous_env is not None:
@@ -3730,7 +3747,7 @@ def _generated_files(root):
 
 
 def _service_starts(log):
-    return [c[c.index("up -d "):] for c in _compose(log) if "up -d " in c]
+    return [c for c in _calls(log, "docker-compose") if "up -d " in c]
 
 
 def _scores_model(record):
@@ -3764,14 +3781,14 @@ exec "$@"
 ''')
     proc, log = _deploy(tmp_path, "server", previous_password=b"previous")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _service_starts(log) == UNCHANGED["server"]
+    assert _service_starts(log) == [COMPOSE_FILES + c for c in UNCHANGED["server"]]
     password = _box_dir(tmp_path).parent / "service-settings/routing-password"
     assert _calls(log, "cleanup") == [f"{password}.new", str(password)]
     assert log.index(f"cleanup {password}") > log.index(f"docker-compose {COMPOSE_FILES}{UNCHANGED['server'][0]}")
 
 
 @pytest.mark.parametrize("case", [
-    "off", "shadow", "scores", "export", "spaces", "repeated", "quoted",
+    "off", "shadow", "scores", "scores-unpaired", "export", "spaces", "repeated", "quoted",
 ])
 def test_deployment_files_and_service_starts_match_edge(tmp_path, case):
     # Use the same bundle and command fakes for both hooks, even in archives.
@@ -3790,6 +3807,8 @@ def test_deployment_files_and_service_starts_match_edge(tmp_path, case):
         lines.extend([SCORES_WORKER_ON, f"POLIS_JOBS_ROUTING_RULES={rule}\tbase-counts:lag-0",
                       f"POLIS_API_ROUTING_WEIGHTS_DATABASE_URL={_SCORES_LOGIN}",
                       "RUST_API_ROUTES=votesShadow"])
+    elif case == "scores-unpaired":
+        lines.extend([SCORES_WORKER_ON, 'POLIS_JOBS_ROUTING_RULES={"rule":"stored-weights/1","params":{},"terms":[]}'])
     elif case != "off":
         lines[1] = {
             "export": f"export {queue}={url}",
@@ -3800,15 +3819,38 @@ def test_deployment_files_and_service_starts_match_edge(tmp_path, case):
         lines.extend([MATH_WORKER_ON, f"POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE={rule}"])
 
     record = "\n".join(lines)
-    fakes = {"FAKE_SCORES_MODEL": _scores_model(record)} if case == "scores" else {}
+    fakes = {"FAKE_SCORES_MODEL": _scores_model(record)} if case.startswith("scores") else {}
 
     def run(path, hook):
         proc, log = _deploy(path, role, hook_path=hook, env_extra=record,
                             rust_api_routes=routes, shadow_env=shadow, fakes=fakes)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        return _generated_files(_box_dir(path).parent), _service_starts(log)
+        inputs = [p.read_bytes() for p in sorted(path.glob("compose-*.stdin"))]
+        return _generated_files(path / "root"), _service_starts(log), inputs
 
-    assert run(tmp_path / "current", HOOK_PATH) == run(tmp_path / "edge", edge)
+    files, starts, inputs = run(tmp_path / "current", HOOK_PATH)
+    edge_files, expected_starts, edge_inputs = run(tmp_path / "edge", edge)
+    assert files == edge_files
+    assert edge_inputs == []
+    expected_inputs = []
+    if case.startswith("scores"):
+        # Compose resolves both candidates on a config read, even for an
+        # unpaired rule. That read supplies no settings to a running service.
+        config = COMPOSE_FILES + "-f - --profile scores-worker config --format json"
+        shadow_env = (b"services:\n  scores-worker:\n    environment:\n"
+                      b"      - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}\n")
+        limit = b"      - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}\n"
+        expected_inputs.append(config.encode() + b"\n" + shadow_env + limit)
+        plain = COMPOSE_FILES + SCORES_WORKER_UP
+        assert expected_starts.count(plain) == 1
+        if case == "scores":
+            # Only the paired worker gets the shadow environment. This
+            # record omits the byte limit, so keep the worker's default.
+            paired = COMPOSE_FILES + "-f - " + SCORES_WORKER_UP
+            expected_starts[expected_starts.index(plain)] = paired
+            expected_inputs.append(paired.encode() + b"\n" + shadow_env)
+    assert starts == expected_starts
+    assert inputs == expected_inputs
 
 
 # Pin all files produced by the hook, including the ordinary report split,
@@ -3844,7 +3886,7 @@ def _deployment_files(role, record, writer, workers):
 
 @pytest.mark.parametrize("case", [
     "off", "shadow", "scores", "export", "repeated", "quoted", "missing", "different",
-    "votes", "both", "get-off", "withdrawn", "clear", "directory",
+    "votes", "both", "get-off", "withdrawn", "clear", "directory", "nonempty", "recreated",
     "scores-export", "scores-quoted", "scores-default", "scores-overridden",
 ])
 def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, monkeypatch, case):
@@ -3859,11 +3901,19 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
         monkeypatch.setitem(FAKES, "aws", FAKES["aws"].replace(
             '"dbname":"d"', f'"dbname":"d","routing_weights_password":"{marker}"'))
     monkeypatch.setitem(FAKES, "chown", RECORD)
-    monkeypatch.setitem(FAKES, "docker-compose", FAKES["docker-compose"].replace(
-        '*" -f - "*) cat >/dev/null',
-        '*" -f - up -d scores-worker "*) cat > "$HOME/scores-start.yml";; '
-        '*" -f - up -d "*" polis-api-writers") cat > "$HOME/writer-start.json";; '
-        '*" -f - "*) cat >/dev/null'))
+    if case == "recreated":
+        # Recreate the bind source just before rename. Inspect it before
+        # post-start cleanup can hide a file moved into the directory.
+        monkeypatch.setitem(FAKES, "sudo", '''#!/bin/bash
+if [[ "$1" == mv && "${!#}" == */routing-password ]]; then
+  mkdir "${!#}" || exit 1
+  "$@"
+  status=$?
+  ls -A "${!#}" > "$HOME/directory-contents"
+  exit "$status"
+fi
+exec "$@"
+''')
     vote = "POLIS_API_POST_VOTES_STORED_WEIGHTS"
     get = "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS"
     url = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL"
@@ -3926,9 +3976,10 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
     fakes = _writer_on(routes)
     if "scores-worker" in workers:
         fakes["FAKE_SCORES_MODEL"] = _scores_model(record)
+    previous = {"directory": "dir", "nonempty": "nonempty", "recreated": "dir"}
     proc, log = _deploy(tmp_path, role, env_extra=record, rust_api_routes=routes,
                         writer_env=writer, main_writer_env=main, shadow_env=shadow, fakes=fakes,
-                        previous_password="dir" if case == "directory" else b"previous",
+                        previous_password=previous.get(case, b"previous"),
                         previous_env=(f"{vote}_RULE={rule}\n" + "\n".join(scores)).encode() if case == "clear" else None)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert marker not in proc.stdout + proc.stderr + "\n".join(log)
@@ -3937,16 +3988,30 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
     if case == "withdrawn":
         assert not _calls(log, "chown")
         assert not any("routing_weights_password" in call for call in _calls(log, "jq"))
-    if writer and case not in ("missing", "withdrawn"):
+    withdrawn = case in ("withdrawn", "nonempty", "recreated")
+    if case == "recreated":
+        assert (tmp_path / "directory-contents").read_bytes() == b""
+    if case in ("nonempty", "recreated"):
+        assert _calls(log, "chown") == [f"65534 {settings}/routing-password.new"]
+        assert settings.stat().st_mode & 0o777 == 0o700
+        assert not (settings / "routing-password").exists()
+        assert not (settings / "routing-password.new").exists()
+        assert all(marker.encode() not in data for data in _generated_files(tmp_path / "root").values())
+    if writer and case != "missing" and not withdrawn:
         expected["service-settings/routing-password"] = (marker + "\n").encode()
         assert settings.stat().st_mode & 0o777 == 0o700
         assert (settings / "routing-password").stat().st_mode & 0o777 == 0o400
         assert _calls(log, "chown") == [f"65534 {settings}/routing-password.new"]
     assert _generated_files(root) == expected
-    starts = _service_starts(log)
-    assert starts == (UNCHANGED[role] + ([POLIS_API_UP] if routes else []) +
-                      ([WRITERS_UP] if writer else []) + ([SHADOW_UP] if case == "shadow" else []) +
-                      [f"up -d {name} --no-build --force-recreate" for name in workers])
+    starts = list(UNCHANGED[role])
+    if writer:
+        starts.extend(["-f - " + POLIS_API_UP, "-f - " + WRITERS_UP])
+    elif case == "shadow":
+        starts.extend([POLIS_API_UP, SHADOW_UP])
+    for name in workers:
+        prefix = "-f - " if name == "scores-worker" and case != "scores-overridden" else ""
+        starts.append(f"{prefix}up -d {name} --no-build --force-recreate")
+    assert _service_starts(log) == [COMPOSE_FILES + c for c in starts]
 
     shared = dotenv_values(root / "polis/.env", interpolate=False)
     if workers:
@@ -3971,13 +4036,18 @@ def test_paired_routing_preserves_deployment_files_and_service_starts(tmp_path, 
         assert override == (tmp_path / "api-start.json").read_bytes() == (tmp_path / "api-check.json").read_bytes()
         assert marker.encode() not in override and _SCORES_LOGIN.encode() not in override
         supplied = json.loads(override)["services"]
-        mounted = set() if case in ("missing", "withdrawn") else {"polis-api-writers"}
+        if withdrawn:
+            assert set(supplied) == {"polis-api", "polis-api-writers"}
+        mounted = set() if case == "missing" or withdrawn else {"polis-api-writers"}
         if case == "both":
             mounted.add("polis-api")
         assert {name for name, s in supplied.items() if "volumes" in s} == mounted
         for name, service in supplied.items():
             env = service["environment"]
-            assert ("POLIS_API_ROUTING_READER_WITHDRAWN" in env) == (case == "withdrawn")
+            assert ("POLIS_API_ROUTING_READER_WITHDRAWN" in env) == withdrawn
+            if withdrawn:
+                assert env["POLIS_API_ROUTING_READER_WITHDRAWN"] == "1"
+                assert "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE" not in env
             assert (url in env) == (name in mounted)
             if name in mounted:
                 assert service["volumes"] == [f"{settings}/routing-password:/run/secrets/routing-weights:ro"]
