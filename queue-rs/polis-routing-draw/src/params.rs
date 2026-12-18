@@ -759,7 +759,16 @@ pub enum EmbeddingModel {
     Granite,
 }
 
-/// Explicit inputs to the constructor. No field is optional in rule text.
+/// The early ticket term, independent of the nearby importance form.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum EarlyTerm {
+    Spread,
+    Extremity { n: u32, r: f64 },
+}
+
+/// Explicit inputs to the constructor. Only the original spelling of
+/// spread omits the early term from rule text.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DivisiveGicSettings {
@@ -783,15 +792,41 @@ pub struct DivisiveGicSettings {
     pub k: u16,
     pub source_policy: EmbeddingSource,
     pub model: EmbeddingModel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub early: Option<EarlyTerm>,
 }
 
-/// The published test point, independent of any activation.
+/// Validated settings. Keep the inline parameter set within its original
+/// cache charge. Both discrete settings fit in a byte after validation,
+/// and zero is available to represent Current since fixed rates are positive.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DivisiveGicParams(DivisiveGicSettings);
+pub struct DivisiveGicParams {
+    h: u32,
+    a: f64,
+    p: f64,
+    o: f64,
+    w: f64,
+    m: f64,
+    d: u8,
+    alpha: f64,
+    kappa: f64,
+    e: f64,
+    c: f64,
+    b: f64,
+    l: f64,
+    s: f64,
+    form: NearbyForm,
+    combine: NearbyCombine,
+    fixed_rate: f64,
+    k: u8,
+    source_policy: EmbeddingSource,
+    model: EmbeddingModel,
+    early: Option<EarlyTerm>,
+}
 
 impl Default for DivisiveGicParams {
     fn default() -> Self {
-        Self(DivisiveGicSettings {
+        Self {
             h: 8,
             a: 1.0,
             p: 0.25,
@@ -808,18 +843,39 @@ impl Default for DivisiveGicParams {
             s: 1.0,
             form: NearbyForm::Rate,
             combine: NearbyCombine::Geomean,
-            usual_rate: UsualRate::Current,
+            fixed_rate: 0.0,
             k: 10,
             source_policy: EmbeddingSource::DelphiShadow,
             model: EmbeddingModel::Granite,
-        })
+            early: None,
+        }
     }
 }
 
 impl DivisiveGicSettings {
+    pub fn early_term(&self) -> EarlyTerm {
+        self.early.unwrap_or(EarlyTerm::Spread)
+    }
+
     /// Includes the replay controls. Only `DivisiveGicParams::new` admits
     /// settings to the platform rule.
     pub fn validate_replay(&self) -> Result<(), ParamError> {
+        if let EarlyTerm::Extremity { n, r } = self.early_term() {
+            if n == 0 {
+                return Err(ParamError {
+                    name: "n",
+                    value: n.to_string(),
+                    allowed: "positive u32",
+                });
+            }
+            if !r.is_finite() || r <= 0.0 {
+                return Err(ParamError {
+                    name: "r",
+                    value: r.to_string(),
+                    allowed: "positive finite number",
+                });
+            }
+        }
         if self.h == 0 {
             return Err(ParamError {
                 name: "h",
@@ -907,22 +963,73 @@ impl DivisiveGicParams {
                 allowed: "greater than max(w, o + 1) * (1 + s * (b + l))",
             });
         }
-        Ok(Self(v))
+        Ok(Self {
+            h: v.h,
+            a: v.a,
+            p: v.p,
+            o: v.o,
+            w: v.w,
+            m: v.m,
+            d: v.d as u8,
+            alpha: v.alpha,
+            kappa: v.kappa,
+            e: v.e,
+            c: v.c,
+            b: v.b,
+            l: v.l,
+            s: v.s,
+            form: v.form,
+            combine: v.combine,
+            fixed_rate: match v.usual_rate {
+                UsualRate::Current => 0.0,
+                UsualRate::Fixed(rate) => rate,
+            },
+            k: v.k as u8,
+            source_policy: v.source_policy,
+            model: v.model,
+            early: v.early,
+        })
     }
 
     pub fn settings(&self) -> DivisiveGicSettings {
-        self.0
+        DivisiveGicSettings {
+            h: self.h,
+            a: self.a,
+            p: self.p,
+            o: self.o,
+            w: self.w,
+            m: self.m,
+            d: self.d(),
+            alpha: self.alpha,
+            kappa: self.kappa,
+            e: self.e,
+            c: self.c,
+            b: self.b,
+            l: self.l,
+            s: self.s,
+            form: self.form,
+            combine: self.combine,
+            usual_rate: if self.fixed_rate == 0.0 {
+                UsualRate::Current
+            } else {
+                UsualRate::Fixed(self.fixed_rate)
+            },
+            k: self.k(),
+            source_policy: self.source_policy,
+            model: self.model,
+            early: self.early,
+        }
     }
     pub fn h(&self) -> u32 {
-        self.0.h
+        self.h
     }
     pub fn w(&self) -> f64 {
-        self.0.w
+        self.w
     }
     pub fn d(&self) -> u32 {
-        self.0.d
+        u32::from(self.d)
     }
     pub fn k(&self) -> u16 {
-        self.0.k
+        u16::from(self.k)
     }
 }

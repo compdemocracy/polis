@@ -59,12 +59,13 @@ pub use importance_nearby::{
     nearby_multipliers,
 };
 pub use latest::{CountPolicy, LatestCountFrame};
+pub use polis_routing_draw::params::EarlyTerm;
 pub use polis_routing_draw::{
     DivisiveGicParams, DivisiveGicSettings, EmbeddingModel, EmbeddingSource, TicketPair, UsualRate,
 };
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};
 pub use types::{
-    CommentId, Counts, DrawRefusal, Explanation, Extremity, ExtremityFrame, Factor, FactorName,
-    GroupId, HistoricalCountFrame, MAX_CANDIDATES, ParamError, Refusal, SourceId, WEIGHT_CEILING,
-    Weight,
+    CommentId, ComponentFrame, Counts, DrawRefusal, Explanation, Extremity, ExtremityFrame, Factor,
+    FactorName, GroupId, HistoricalCountFrame, MAX_CANDIDATES, ParamError, Refusal, SourceId,
+    WEIGHT_CEILING, Weight,
 };

@@ -34,6 +34,7 @@ fn inputs<'a>(groups: &'a CurrentGroupFrame, metadata: &'a MetaComments) -> Divi
         metadata,
         visible: &[ID],
         pooled: None,
+        components: None,
         marks: &[],
         neighbours: None,
     }

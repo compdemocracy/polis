@@ -762,7 +762,12 @@ check its fixed policy, `base-counts:lag-0`. Pass the resulting
 
 `PairPlan::from_counts(&params, &inputs)` calls `divisive_gic_1` and moves
 the ordered `(CommentId, TicketPair)` rows into the plan. The group frame
-must name the full capture. Before groups form, give the empty group
+must name the full capture. For extremity, build the optional map with
+`DivisiveGicInputs::component_frame(source, participants, ids, rows)`.
+Use the same source, the participant count in the fit and the original
+column order. Pass the result by reference in `components`. The header
+binds the early form and its settings. Only tickets enter the body.
+Before groups form, give the empty group
 frame and any pooled counts the same source id. For finished numeric rows,
 `PairPlan::build` takes the parameters, capture source and ordered triples
 of comment id, early tickets and later tickets. It validates each pair

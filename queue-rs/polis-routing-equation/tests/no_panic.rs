@@ -544,11 +544,32 @@ fn paired_inputs_and_ticket_counts_do_not_panic() {
                 visible: &[id],
                 metadata: &MetaComments::none(),
                 pooled: None,
+                components: None,
                 marks: &[(g, id, x)],
                 neighbours: None,
             };
             let _ = divisive_gic_1(&params, &i);
             let _ = replay_divisive_gic_1(&settings, &i);
+            let map =
+                ComponentFrame::new(frame.source().clone(), u64::MAX, vec![id], vec![vec![x]]);
+            if let Ok(Some(map)) = map {
+                let with_map = DivisiveGicInputs {
+                    components: Some(&map),
+                    marks: &[],
+                    ..i
+                };
+                for (n, r) in [(0, x), (1, 1.0), (1, x), (u32::MAX, 1.0)] {
+                    let v = DivisiveGicSettings {
+                        early: Some(EarlyTerm::Extremity { n, r }),
+                        ..params.settings()
+                    };
+                    let _ = replay_divisive_gic_1(&v, &with_map);
+                    if let Ok(p) = DivisiveGicParams::new(v) {
+                        let _ = divisive_gic_1(&p, &with_map);
+                        let _ = DivisiveGicParams::from_plain(&p.to_plain());
+                    }
+                }
+            }
             let mut bytes = plain.as_bytes().to_vec();
             let at = rng.below(bytes.len() as u64) as usize;
             bytes[at] = rng.next() as u8;

@@ -130,6 +130,7 @@ fn grouped_counts_give_the_hand_calculated_chances_before_and_at_the_cutoff() {
         metadata: &MetaComments::none(),
         groups: &groups,
         pooled: None,
+        components: None,
         marks: &[],
         neighbours: None,
     };
@@ -168,6 +169,72 @@ fn grouped_counts_give_the_hand_calculated_chances_before_and_at_the_cutoff() {
             };
             assert_eq!((draw.column(), draw.tid()), (column, tid));
             assert!((draw.probability() - chance).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn paired_header_binds_the_early_form_component_count_and_scale() {
+    use polis_routing_draw::params::EarlyTerm;
+    use polis_routing_plan::{Counts, CurrentGroupFrame, DivisiveGicInputs, GroupId, MetaComments};
+    let [a, b] = [CommentId::new(3), CommentId::new(9)];
+    let g = GroupId::new(4);
+    let groups =
+        CurrentGroupFrame::new(source(), [(g, 4)], [(g, a, Counts::new(1, 1, 0))], Some(4))
+            .unwrap();
+    let map = DivisiveGicInputs::component_frame(
+        source(),
+        4,
+        vec![b, a],
+        vec![vec![0.0, 1.0], vec![1.0, 0.0]],
+    )
+    .unwrap();
+    let inputs = DivisiveGicInputs {
+        visible: &[a, b],
+        metadata: &MetaComments::none(),
+        groups: &groups,
+        pooled: None,
+        marks: &[],
+        neighbours: None,
+        components: map.as_ref(),
+    };
+    let rules = [
+        EarlyTerm::Spread,
+        EarlyTerm::Extremity { n: 1, r: 1.0 },
+        EarlyTerm::Extremity { n: 2, r: 1.0 },
+        EarlyTerm::Extremity { n: 2, r: 2.0 },
+    ]
+    .map(|early| {
+        DivisiveGicParams::new(DivisiveGicSettings {
+            early: Some(early),
+            ..configured().settings()
+        })
+        .unwrap()
+    });
+    let mut later = None;
+    for (p, x) in rules.iter().zip([1.0, 0.5, 0.5, 1.0 / 3.0]) {
+        let validated = DivisiveGicParams::from_plain(&p.to_plain()).unwrap();
+        let built = PairPlan::from_counts(&validated, &inputs).unwrap();
+        let bytes = built.to_stored();
+        let read = PairPlan::read(&bytes, &source(), p).unwrap();
+        assert_eq!(read, built);
+        assert_eq!(read.to_stored(), bytes);
+        assert_eq!(read.pair().plain(), p.to_plain());
+        let scored = read.pair().tickets(a).unwrap();
+        assert_eq!(scored.early(), (13.0 / 16.0) * (0.5 + x));
+        assert_eq!(
+            scored.later().to_bits(),
+            *later.get_or_insert(scored.later().to_bits())
+        );
+        for other in rules.iter().filter(|other| *other != p) {
+            assert_eq!(
+                StoredPair::read(&bytes, &source(), other),
+                Err(StoredRefusal::InvalidRule)
+            );
+        }
+        for stage in [7, 8] {
+            let entry = read.draw(&[77], 0.0, Some(stage)).unwrap();
+            assert_eq!(entry.pick().total(), p.w());
         }
     }
 }

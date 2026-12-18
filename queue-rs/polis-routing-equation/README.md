@@ -45,7 +45,7 @@ honestly with today's equation.
 | `symmetric-gic/1` | `symmetric/1` times 0.5 + G, group-informed consensus | agreement across opinion groups |
 | `uniform/1` | every candidate has the same chance | nothing; a baseline |
 | `symmetric-gic-floor/1` | a tenth of the chance spread evenly, the rest as `symmetric-gic/1` | as `symmetric-gic/1`, and every comment keeps a known share of the chance |
-| `divisive-gic/1` | visible vote count selects one of two columns | division and metadata early, group-informed consensus later |
+| `divisive-gic/1` | visible vote count selects one of two columns | group spread or extremity and fixed metadata tickets early, group-informed consensus later |
 | with `importance-lift/1` or `importance-normalized-lift/1` | a scored comment's weight multiplied by a term from the importance marks | comments participants marked important (at most 3 times the weight under `importance-lift/1`) |
 
 ## 2. How Polis chooses the next comment
@@ -585,25 +585,46 @@ A newcomer uses the early column. From `h` votes on currently visible
 comments, including passes, the later column applies. Both columns are
 shared by everyone. The equation computes both on the first update and
 every update thereafter, using current counts (`base-counts:lag-0`).
-It treats agree and disagree alike and reads neither extremity nor age.
+It treats agree and disagree alike. The platform chooses the early term X.
 
 For each group let A, D and S count agrees, disagrees and votes seen,
 including passes. Missing cells have zero counts. Write B = A + D.
 
 - A pass costs tickets. Average (B + a)/(S + 2a) across groups, using
   1 for a group with no votes. Call the mean R and set P = p + (1 − p)R.
-- Early division X is twice the population standard deviation of
+- **Spread** uses twice the population standard deviation of
   (A + a)/(B + 2a) across groups with B positive. With fewer than two
   such groups use 4AD/B² on the grouped totals, zero if B is zero.
-  Before groups form, use pooled votes for both P and X.
+  Before groups form, use pooled votes for P and for this form of X.
+- **Extremity** measures how far apart agree and disagree put two people
+  voting on this comment alone. For each fitted comment take the length
+  d of its column in the first n principal component rows. The common
+  projection scale cancels and the comment mean drops out of the difference.
+  Reversing the sides or flipping an axis leaves d unchanged. In stored
+  column order, average the squared lengths of **positive-length** columns
+  before filtering for visibility. Call the square root R. Zero columns,
+  including those left by moderation, cannot lower R. Set X = d/(d + rR).
+  At r = 1 a length of R gives ½. Increasing r reduces the lift.
+  With no map, fewer than n + 1 participants in the fit, fewer than n
+  columns or component rows, a zero direction or R = 0, use X = 0.
+  A missing column also gets zero. Never substitute spread or a shorter fit.
 - Later group-informed consensus Y takes the larger of two geometric
   means over **all** groups, one of (A + a)/(S + 2a) and one of
   (D + a)/(S + 2a). An unseen group contributes one half to each.
   With fewer than two groups Y is one half.
 
-At a = 1, two groups voting 9 to 1 and 1 to 9 give X = 2/3 and Y = √5/6.
+With spread at a = 1, two groups voting 9 to 1 and 1 to 9 give X = 2/3 and Y = √5/6.
 If both vote 9 to 1, X = 0 and Y = 5/6. With five groups each contributes
 one fifth of each log average, however large its membership.
+With extremity, changing the groups leaves X alone for a fixed map.
+Group counts still inform passes, importance and later tickets.
+
+`ComponentFrame::new` takes the capture source, participant count in the
+fit, ordered comment ids and signed loading rows. Pair column j with the
+jth id. Empty ids mean absence even when the writer supplies one-wide
+placeholder rows. Duplicate ids, non-finite values, inconsistent widths
+and a source different from the counts are refused. The older rules
+continue to read the stored agree projection length through `ExtremityFrame`.
 
 Early tickets are P(o + X)I and later tickets are P(o + Y)I, with I
 defined below. A comment with no votes starts at wI in each column.
@@ -619,8 +640,11 @@ Sum these by group and visible comment to get M. Participants without
 a group contribute nothing. Within each group, r is total M over total
 S on the same visible comments, or a fixed rate supplied for comparison.
 Eₙ and Sₙ sum M and S with weight 1 on the comment itself and the existing
-rank weights exp(−rank/10) in f32 on up to k neighbours. Missing vectors
-leave only the comment itself.
+rank weights exp(−rank/10) in f32 on up to k neighbours. When a set is
+available, a missing individual vector leaves only the comment itself.
+With either explicit early form, an absent or empty set turns off t₂
+entirely and keeps t₁. Original texts without `early` retain the self-only
+calculation in that case.
 
 For each group compute t₁ = 1 − exp(−M/α) and t₂ = 1 − exp(−max(0,z)).
 Rate uses z = (((Eₙ + κr)/(Sₙ + κ))/r − 1)/e. The Count comparison uses
@@ -865,6 +889,11 @@ The registry requires the full canonical spelling from
 `DivisiveGicParams::to_plain`. At this test point it includes `"a":1.0`,
 `"m":49.0` and the final `"terms":[]`. The rule fixes `base-counts:lag-0`.
 The ordinary early ceiling is max(w, o + 1) × (1 + s(b + l)).
+The original text without `early` still means spread. For new settings
+write `"early":"spread"` or, for example,
+`"early":{"extremity":{"n":2,"r":1.0}}` after the model. Both n and r
+are required for extremity. The scale r is independent of the usual
+importance rate. Neither n nor r has a default.
 Replay also allows p or d equal to one, Count, zero boosts, zero strength,
 self only (k = 0), and metadata below or at that ceiling.
 
@@ -890,6 +919,9 @@ self only (k = 0), and metadata below or at that ceiling.
 | `k` | 10 | 1, 3, 5 or 10 | maximum other comments per neighbourhood | rank kernel of `build_neighbours` |
 | `source_policy` | `delphi-shadow` | `delphi-shadow` | source of the closed embedding set | served Delphi embeddings |
 | `model` | Granite multilingual r2 | pinned revision at width 384 | model identity including revision and width | Delphi embedding model registry |
+| `early` | spread in original text | `spread` or `extremity` | early term X | group shares or principal components |
+| `n` | none | positive u32, extremity only | number of leading components | fitted map |
+| `r` | none | positive finite number, extremity only | scale multiplying the root mean square length | platform setting |
 
 The defaults of `symmetric/1`, `gic-mean/1`, `gic-geomean/1` and
 `symmetric-gic/1` are listed in `tests/golden/defaults-manifest-3.json`, and
@@ -1189,6 +1221,14 @@ omitting zero cells preserve the results bit for bit. Three changes
 tested separately and reverted each fail the vector comparison and a
 focused test. They replace 4AD by 3AD, take the smaller geometric mean
 and substitute the comment's own marks for the neighbour's marks.
+
+`tests/fixtures/crosscheck/make_extremity.rs` independently measures
+the gap between agree and disagree projections with Euclidean distances.
+`tests/extremity.rs` checks `extremity.json` at relative tolerance 1e-12
+for five columns, three prefixes and five scales. It checks the later
+column against spread bit for bit. Three changes tested separately and
+reverted each fail a test. They omit the scale r, count zero columns in
+the mean square and admit a fit of only n participants.
 
 ### The latest-count rules
 

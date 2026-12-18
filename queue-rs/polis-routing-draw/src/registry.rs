@@ -376,8 +376,8 @@ pub fn describe(rule: RuleId) -> RuleDoc {
         },
         RuleId::DivisiveGic1 => RuleDoc {
             rule,
-            summary: "Early tickets reward division and later tickets reward group-informed consensus.",
-            formula: "Below h visible votes use P(o + X)I, then P(o + Y)I. P penalizes passes, X measures division, Y measures group-informed consensus and I rewards importance. With no votes use wI. Metadata always gets m early tickets. New ids get w.",
+            summary: "Early tickets reward group spread or extremity and later tickets reward group-informed consensus.",
+            formula: "Below h visible votes use P(o + X)I, then P(o + Y)I. P penalizes passes, X measures group spread or extremity d/(d + rR) on n components, Y measures group-informed consensus and I rewards importance. With no votes use wI. Metadata always gets m early tickets. New ids get w.",
             params: DIVISIVE_GIC_PARAMS,
         },
     }
@@ -904,6 +904,27 @@ const DIVISIVE_GIC_PARAMS: &[ParamDoc] = &[
         allowed: "pinned revision at width 384",
         meaning: "model identity including revision and width",
         source: "Delphi embedding model registry",
+    },
+    ParamDoc {
+        name: "early",
+        default: "spread in original text",
+        allowed: "`spread` or `extremity`",
+        meaning: "early term X",
+        source: "group shares or principal components",
+    },
+    ParamDoc {
+        name: "n",
+        default: "none",
+        allowed: "positive u32, extremity only",
+        meaning: "number of leading components",
+        source: "fitted map",
+    },
+    ParamDoc {
+        name: "r",
+        default: "none",
+        allowed: "positive finite number, extremity only",
+        meaning: "scale multiplying the root mean square length",
+        source: "platform setting",
     },
 ];
 
