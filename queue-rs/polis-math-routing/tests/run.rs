@@ -2903,6 +2903,58 @@ mod paired {
     }
 
     #[test]
+    fn the_program_publishes_stored_weights_or_a_pair_for_the_same_update() {
+        use polis_math_routing::{capture::RoutingCapture, decode};
+        use polis_routing_plan::Plan;
+
+        fn publish(db: &Db, rule: &str) -> Uuid {
+            let (mut program, mut worker) = db.program_with(&[], &[(settings::ENV_RULES, rule)]);
+            program.admit(&mut worker, &mut Pace::none()).unwrap();
+            let jobs = run_queued(&mut worker);
+            assert_eq!(jobs.len(), 1);
+            jobs[0]
+        }
+
+        let mut db = Db::new();
+        let mut data = conversation(&mut db);
+        data["comment-priorities"] = json!({"0": 1.5, "1": 2.0});
+        db.python(4, &data);
+
+        let rule = RuleConfig::StoredWeights1;
+        let job = publish(&db, &rule.to_plain());
+        assert_eq!(latest(&mut db), job);
+        let record = db.record(job);
+        assert_eq!(record.capture.math_tick, 4);
+        let capture = RoutingCapture::from_stored(&db.input(&record.capture.sha256)).unwrap();
+        let frames = decode::frames(&capture, &rule, &SourceLimits::default()).unwrap();
+        let result = db.result(job);
+        assert_eq!(
+            result.output,
+            Plan::build(&frames, &rule).unwrap().to_stored()
+        );
+        assert_eq!(stored_scores(&read_plan(&result)), priorities(&data));
+
+        // Restart with a different rule, leaving the math row untouched.
+        let params = DivisiveGicParams::new(DivisiveGicSettings {
+            h: 1,
+            ..DivisiveGicParams::default().settings()
+        })
+        .unwrap();
+        let job = publish(&db, &format!("{}\tbase-counts:lag-0", params.to_plain()));
+        let held = load_pair(&db, &params);
+        assert_eq!(held.update().job_id, *job.as_bytes());
+        assert_eq!(held.update().math_tick, Some(4));
+        let CachedPlan::Pair(pair) = held.plan() else {
+            panic!("expected a pair")
+        };
+        assert_eq!(pair.scores().len(), 3);
+        assert_eq!(
+            pair.draw(&[0, 1], 0.0, Some(1)).unwrap().column(),
+            Column::Later
+        );
+    }
+
+    #[test]
     fn published_source_is_the_full_capture_digest_in_facts_and_bytes() {
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);

@@ -197,7 +197,7 @@ impl Routing {
 
 impl Program for Routing {
     fn steps(&self) -> Steps {
-        Steps::routing(Box::new(RoutingStep::new(self.settings.source_limits)))
+        Steps::routing(Box::new(RoutingStep::configured(&self.settings)))
     }
 
     /// The settings were read before the worker started (`load`).
