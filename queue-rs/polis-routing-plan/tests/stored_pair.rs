@@ -194,6 +194,7 @@ fn paired_reader_refuses_replay_only_extremity_even_with_a_matching_digest() {
 #[test]
 fn paired_header_binds_the_early_form_component_count_and_scale() {
     use polis_routing_draw::params::EarlyTerm;
+    use polis_routing_equation::replay_divisive_gic_1;
     use polis_routing_plan::{Counts, CurrentGroupFrame, DivisiveGicInputs, GroupId, MetaComments};
     let [a, b] = [CommentId::new(3), CommentId::new(9)];
     let g = GroupId::new(4);
@@ -216,11 +217,22 @@ fn paired_header_binds_the_early_form_component_count_and_scale() {
         neighbours: None,
         components: map.as_ref(),
     };
+    let one = DivisiveGicSettings {
+        early: EarlyTerm::Extremity { n: 1, r: 1.0 },
+        ..configured().settings()
+    };
+    one.validate_replay().unwrap();
+    assert_eq!(DivisiveGicParams::new(one).unwrap_err().name, "n");
+    let replay = replay_divisive_gic_1(&one, &inputs).unwrap();
+    assert_eq!(replay[0].0, a);
+    assert_eq!(replay[0].1.early(), (13.0 / 16.0) * (0.5 + 0.5));
+    let invalid = bytes(&rule().replace(r#""spread""#, r#"{"extremity":{"n":1,"r":1.0}}"#));
+
     let rules = [
         EarlyTerm::Spread,
-        EarlyTerm::Extremity { n: 1, r: 1.0 },
         EarlyTerm::Extremity { n: 2, r: 1.0 },
         EarlyTerm::Extremity { n: 2, r: 2.0 },
+        EarlyTerm::Extremity { n: 2, r: 4.0 },
     ]
     .map(|early| {
         DivisiveGicParams::new(DivisiveGicSettings {
@@ -229,8 +241,11 @@ fn paired_header_binds_the_early_form_component_count_and_scale() {
         })
         .unwrap()
     });
-    let mut later = None;
-    for (p, x) in rules.iter().zip([1.0, 0.5, 0.5, 1.0 / 3.0]) {
+    for (p, x) in rules.iter().zip([1.0, 0.5, 1.0 / 3.0, 1.0 / 5.0]) {
+        assert_eq!(
+            StoredPair::read(&invalid, &source(), p),
+            Err(StoredRefusal::InvalidRule)
+        );
         let validated = DivisiveGicParams::from_plain(&p.to_plain()).unwrap();
         let built = PairPlan::from_counts(&validated, &inputs).unwrap();
         let bytes = built.to_stored();
@@ -238,12 +253,13 @@ fn paired_header_binds_the_early_form_component_count_and_scale() {
         assert_eq!(read, built);
         assert_eq!(read.to_stored(), bytes);
         assert_eq!(read.pair().plain(), p.to_plain());
+        assert_eq!(
+            read.pair().scores(),
+            replay_divisive_gic_1(&p.settings(), &inputs).unwrap()
+        );
         let scored = read.pair().tickets(a).unwrap();
         assert_eq!(scored.early(), (13.0 / 16.0) * (0.5 + x));
-        assert_eq!(
-            scored.later().to_bits(),
-            *later.get_or_insert(scored.later().to_bits())
-        );
+        assert_eq!(scored.later().to_bits(), replay[0].1.later().to_bits());
         for other in rules.iter().filter(|other| *other != p) {
             assert_eq!(
                 StoredPair::read(&bytes, &source(), other),

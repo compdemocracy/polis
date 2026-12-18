@@ -24,6 +24,26 @@ fn params(early: EarlyTerm) -> DivisiveGicParams {
     .unwrap()
 }
 
+fn extremity_settings(n: u32, r: f64) -> DivisiveGicSettings {
+    let settings = DivisiveGicSettings {
+        early: EarlyTerm::Extremity { n, r },
+        ..DivisiveGicParams::default().settings()
+    };
+    settings.validate_replay().unwrap();
+    if n != 2 {
+        assert_eq!(DivisiveGicParams::new(settings).unwrap_err().name, "n");
+    }
+    if !(0.25..=4.0).contains(&r) {
+        // Isolate the scale when the component count is also out of bounds.
+        let two = DivisiveGicSettings {
+            early: EarlyTerm::Extremity { n: 2, r },
+            ..settings
+        };
+        assert_eq!(DivisiveGicParams::new(two).unwrap_err().name, "r");
+    }
+    settings
+}
+
 fn groups(reverse: bool, rename: bool, split: bool) -> CurrentGroupFrame {
     let ids = if rename { [92, 11] } else { [0, 1] }.map(GroupId::new);
     let cells = IDS.into_iter().flat_map(|id| {
@@ -78,7 +98,8 @@ fn projected_gaps_match_for_every_prefix_scale_reversal_and_group_name() {
     let order = [2, 4, 0, 3, 1];
     let ids = order.map(|i| IDS[i]);
     for (n, r, early) in data.cases {
-        let p = params(EarlyTerm::Extremity { n, r });
+        let settings = extremity_settings(n, r);
+        let platform = (n == 2).then(|| DivisiveGicParams::new(settings).unwrap());
         let mut reference = None;
         for reverse in [false, true] {
             for rename in [false, true] {
@@ -93,8 +114,10 @@ fn projected_gaps_match_for_every_prefix_scale_reversal_and_group_name() {
                     }
                     let map = ComponentFrame::new(source(), 24, ids.to_vec(), rows).unwrap();
                     let i = inputs(&frame, &metadata, map.as_ref());
-                    let actual = divisive_gic_1(&p, &i).unwrap();
-                    assert_eq!(actual, replay_divisive_gic_1(&p.settings(), &i).unwrap());
+                    let actual = replay_divisive_gic_1(&settings, &i).unwrap();
+                    if let Some(p) = &platform {
+                        assert_eq!(actual, divisive_gic_1(p, &i).unwrap());
+                    }
                     assert_eq!(&actual, reference.get_or_insert(actual.clone()));
                     let spread = divisive_gic_1(&params(EarlyTerm::Spread), &i).unwrap();
                     assert_eq!(actual.len(), IDS.len());
@@ -244,23 +267,20 @@ fn invalid_rows_and_mixed_sources_are_refused() {
         vec![vec![0.3]],
     )
     .unwrap();
-    let p = params(EarlyTerm::Extremity { n: 1, r: 1.0 });
+    let frame = groups(false, false, true);
+    let metadata = MetaComments::none();
+    let i = inputs(&frame, &metadata, other.as_ref());
     assert_eq!(
-        divisive_gic_1(
-            &p,
-            &inputs(
-                &groups(false, false, true),
-                &MetaComments::none(),
-                other.as_ref()
-            )
-        ),
+        replay_divisive_gic_1(&extremity_settings(1, 1.0), &i),
         Err(ComponentSource)
     );
+    let p = params(EarlyTerm::Extremity { n: 2, r: 1.0 });
+    assert_eq!(divisive_gic_1(&p, &i), Err(ComponentSource));
 }
 
 #[test]
 fn positive_lengths_count_even_when_their_squares_underflow() {
-    let p = params(EarlyTerm::Extremity { n: 1, r: 1.0 });
+    let settings = extremity_settings(1, 1.0);
     let map = ComponentFrame::new(
         source(),
         24,
@@ -271,15 +291,15 @@ fn positive_lengths_count_even_when_their_squares_underflow() {
     let frame = groups(false, false, true);
     let metadata = MetaComments::none();
     let i = inputs(&frame, &metadata, map.as_ref());
-    let result = divisive_gic_1(&p, &i).unwrap();
+    let result = replay_divisive_gic_1(&settings, &i).unwrap();
     let pass = 0.25 + 0.75 * 11.0 / 14.0;
     close(
         result[0].1.early(),
         pass * (0.5 + 1.0 / (1.0 + 0.5_f64.sqrt())),
     );
-    let tiny = params(EarlyTerm::Extremity { n: 1, r: 1e-200 });
+    let tiny = extremity_settings(1, 1e-200);
     close(
-        divisive_gic_1(&tiny, &i).unwrap()[1].1.early(),
+        replay_divisive_gic_1(&tiny, &i).unwrap()[1].1.early(),
         result[0].1.early(),
     );
 }
@@ -301,9 +321,8 @@ fn finite_inputs_keep_the_bound_and_entry_and_metadata_rules() {
         };
         let spread = divisive_gic_1(&params(EarlyTerm::Spread), &i).unwrap();
         for r in [f64::from_bits(1), 0.25, 1.0, 4.0, f64::MAX] {
-            let p = params(EarlyTerm::Extremity { n: 1, r });
-            let v = p.settings();
-            let result = divisive_gic_1(&p, &i).unwrap();
+            let v = extremity_settings(1, r);
+            let result = replay_divisive_gic_1(&v, &i).unwrap();
             let bound = v.w.max(v.o + 1.0) * (1.0 + v.s * (v.b + v.l));
             assert!(result[0].1.early() <= bound && bound < v.m);
             assert_eq!(result[1].1.early(), v.m);
@@ -426,14 +445,21 @@ fn canonical_text_distinguishes_forms_and_requires_both_extremity_parameters() {
         ParamSet::from_plain(&replace("")),
         Err(Refusal::Plain("missing field `early`".into()))
     );
-    for term in [
-        EarlyTerm::Spread,
-        EarlyTerm::Extremity { n: 2, r: 1.0 },
-        EarlyTerm::Extremity {
-            n: u32::MAX,
-            r: f64::from_bits(1),
-        },
-    ] {
+    let wide = extremity_settings(u32::MAX, f64::from_bits(1));
+    let json = serde_json::to_string(&wide).unwrap();
+    let decoded: DivisiveGicSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, wide);
+    decoded.validate_replay().unwrap();
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+    let wide_plain = replace(&format!(
+        r#","early":{}"#,
+        serde_json::to_string(&decoded.early).unwrap()
+    ));
+    assert_eq!(
+        ParamSet::from_plain(&wide_plain),
+        Err(Refusal::Param(DivisiveGicParams::new(decoded).unwrap_err()))
+    );
+    for term in [EarlyTerm::Spread, EarlyTerm::Extremity { n: 2, r: 1.0 }] {
         let p = params(term);
         let plain = p.to_plain();
         assert_eq!(p.settings().early, term);
