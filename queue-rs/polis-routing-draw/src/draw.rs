@@ -16,6 +16,30 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 2^-1021: below this total the arithmetic can fail to choose anything.
 pub const MIN_TOTAL: f64 = 2.0 * f64::MIN_POSITIVE;
 
+impl crate::stored::StoredPair {
+    /// Resolve only the selected column, retaining the supplied order.
+    pub(crate) fn draw_column(
+        &self,
+        candidates: &Candidates,
+        unit: Unit,
+        column: crate::plan_draw::Column,
+    ) -> Result<Cdf, DrawRefusal> {
+        use crate::plan_draw::Column;
+        let weights: Vec<_> = candidates
+            .ids()
+            .iter()
+            .map(|&id| {
+                self.tickets(id)
+                    .map_or(self.entry(), |(early, later)| match column {
+                        Column::Early => early,
+                        Column::Later => later,
+                    })
+            })
+            .collect();
+        crate::stable_cdf(&weights, unit)
+    }
+}
+
 /// The caller's random number, finite and in [0, 1). The crate has no
 /// randomness of its own. A negative zero is read as zero.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize)]

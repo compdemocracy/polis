@@ -753,3 +753,36 @@ The count policy is not stored beside the rule: it is fixed by the rule's versio
 **Two read-only accessors** make the plan's contents writable from here: `StoredWeights::entries` (the map in ascending id; in the draw crate, `polis-routing-draw`, where `StoredWeights` lives) and `FloorPlan::meta_ids` (the meta set the plan was built with; in the equation crate). Both only read; no number, golden or fixture changes.
 
 Tests: `tests/stored.rs` (`stored_plan_round_trips_bit_for_bit`, `read_plan_draws_what_the_built_plan_draws` over 10,000 units each, the floor included, `floor_stored_form_round_trips_bit_for_bit`, `read_refuses_non_canonical_bytes`, `read_refuses_a_rule_digest_that_is_not_its_rule`, `read_plan_charged_bytes_equal_the_built_plans`, `stored_size_is_linear_in_comments`, `stored_form_holds_no_participant_id`, `stored_reader_names_no_evaluation_item`, `rule_digest_is_the_sha256_of_the_rule_text_alone`, `read_refuses_more_than_a_build_makes`, `read_refuses_the_remaining_reasons`); and `tests/stored_draws.rs`, which holds the committed stored plans and their draws (`polis-routing-draw/tests/fixtures/stored-draws-1.json`) to the plans built here, and writes the file again when asked: `cargo test --locked -p polis-routing-plan --test stored_draws -- --ignored write_stored_draws`; and `tests/stored_scores.rs`, the same for `stored-scores-1.json`: a conversation's `comment-priorities` as the math engine writes them, beside the bytes `stored-weights/1` stores for them, which the web side's identity check draws from (`-- --ignored write_stored_scores`).
+
+## 15. The stored pair
+
+`PairPlan::build` takes the job's finished scores in ascending comment id
+order, the source id of the full capture and the canonical rule text.
+The registry resolver used at build and read must accept only the exact
+configured `divisive-gic/1` text and return its h and w. Its fixed count
+policy is `base-counts:lag-0`. The build checks both ticket counts and
+copies the ordered rows. It reads no additional input.
+
+`PairPlan::to_stored` writes the header of section 14 with format name
+`routing-plan-stored/2` and kind 3. The body is one big-endian u32 count
+followed by that many rows. Each is a big-endian u32 comment id and two
+big-endian f64 bit patterns, early then later. The body takes 4 + 20C
+bytes, or 800,004 bytes at 40,000 comments. The maximum including both
+texts and all header fields is 804,291 bytes (`MAX_PAIR_BYTES`).
+`stored_len()` gives the exact output allocation.
+
+`PairPlan::read` wraps the draw crate's `StoredPair::read`. It checks
+the format, text and SHA-256, kind, expected source and exact length.
+The reader refuses duplicate or descending ids, ticket counts outside
+(0, 1e150], non-finite numbers, incomplete rows and trailing bytes.
+A loader that may fetch both versions uses the draw crate's
+`MAX_PREFETCH_BYTES` per row and `MAX_READ_PEAK_BYTES` for decoding.
+The original reader retains its own 644,846-byte limit. The retained
+charge includes the padded size of each row in memory.
+
+Both plans use the same draw and transient receipt. The caller supplies
+the participant's visible vote count. The draw selects the early column
+below h and the later column from h on, with w for an unknown id.
+`PairPlan::draw_reservation` covers the candidate ids, duplicate check,
+tickets, running sums and receipt. See `tests/stored_pair.rs` for
+boundary, round-trip, mutation and allocation tests.
