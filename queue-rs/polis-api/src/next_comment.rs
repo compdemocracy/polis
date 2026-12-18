@@ -26,6 +26,7 @@ use crate::{
     shadow::reads,
 };
 use anyhow::{Result, bail};
+use polis_routing_draw::cache::CachedPlan;
 use postgres::Client;
 use std::time::{Duration, Instant};
 
@@ -316,6 +317,27 @@ fn read(
         },
     )
 }
+/// Run the normal read with the same random unit as a vote reply.
+#[cfg(all(test, feature = "db-tests"))]
+pub(crate) fn read_for_reply_test(
+    c: &mut Client,
+    request: &Request,
+    unit: f64,
+    scores: Option<&crate::routing_weights::start::StoredScores>,
+    identity: Option<polis_auth::participant::Verified>,
+) -> Result<Read> {
+    read_until(
+        c,
+        Query::parse(request).ok_or_else(|| anyhow::anyhow!("invalid query"))?,
+        "test",
+        unit,
+        &Priorities::new(10),
+        scores,
+        identity,
+        Instant::now() + DEADLINE,
+    )
+}
+
 /// Node's `getCommentTranslations`: every stored translation of one comment,
 /// in the order the database returns them, each with its columns in their
 /// stored order. Integers stay numbers and BIGINT values become strings, as
@@ -503,8 +525,20 @@ fn read_until(
     let (chosen_tid, random) = if q.initial.is_some() {
         (tids[0], None)
     } else if let Some(plan_ref) = stored_plan.as_ref() {
-        match plan_ref.plan().draw(&tids, unit) {
-            Ok(plan_draw) => (plan_draw.tid(), Some(plan_draw.drawn().random_n())),
+        let pick = match plan_ref.plan() {
+            CachedPlan::Single(plan) => plan
+                .draw(&tids, unit)
+                .map(|draw| (draw.tid(), Some(draw.drawn().random_n()))),
+            CachedPlan::Pair(plan) => crate::routing_weights::draw::paired_tid(
+                plan,
+                &tids,
+                unit,
+                counts.map(|(remaining, total)| (i64::from(remaining), i64::from(total))),
+            )
+            .map(|tid| (tid, None)),
+        };
+        match pick {
+            Ok(pick) => pick,
             Err(_) => {
                 if let Some((fb_data, fb_tick)) = cache.fresh(zid, math_env)? {
                     data = Some(fb_data);

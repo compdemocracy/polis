@@ -828,6 +828,10 @@ mod translations;
 #[path = "post_votes_candidate_tests.rs"]
 mod candidates;
 
+#[cfg(feature = "db-tests")]
+#[path = "post_votes_paired_tests.rs"]
+mod paired;
+
 #[test]
 fn vote_language_startup_requires_provider_off() {
     const CHILD: &str = "POLIS_VOTE_LANGUAGE_STARTUP_TEST";

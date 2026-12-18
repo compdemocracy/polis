@@ -1,0 +1,86 @@
+#![allow(clippy::unwrap_used)]
+use super::*;
+use crate::routing_weights::{
+    load_database_tests::{At, Db, ENV, insert_output},
+    start::pair_tests::{SOURCE, bytes, chain, params},
+};
+use polis_routing_draw::{cache::Lookup, chain::hex};
+use serde_json::json;
+
+#[test]
+fn latest_pair_requires_the_published_source_and_digest_on_refresh() {
+    let db = Db::new();
+    let chain = chain();
+    db.chain_of(&chain, 1, "active");
+    let mut su = db.su();
+    let output = bytes(40_000);
+    assert!(output.len() > MAX_STORED_BYTES && output.len() <= MAX_PREFETCH_BYTES);
+    let source = hex(&SOURCE);
+    insert_output(
+        &mut su,
+        At {
+            chain: &chain,
+            root: 1,
+            job: 10,
+            order_key: 7,
+        },
+        &output,
+        &json!({"math_tick":7, "plan_source": source}),
+    );
+    let mut reader = Client::connect(&db.reader_url(), postgres::NoTls).unwrap();
+    let cache = Arc::new(RoutingWeightsCache::new(64 * 1024 * 1024, [chain.key()]).unwrap());
+    let mut loader = Loader::new(db.connector(), ENV.into(), [chain.clone()], cache.clone())
+        .with_pair(Some(params()));
+    let mut loaded = || {
+        loader.reconcile_metadata(&mut reader).unwrap();
+        matches!(cache.lookup(&chain.key()), Lookup::Hit(_))
+    };
+    assert!(loaded());
+    // Change just the independent source, leaving job, tick and bytes alone.
+    for bad in [
+        json!(hex(&[0; 32])),
+        json!(format!("{source}0")),
+        json!(null),
+    ] {
+        su.execute(
+            "UPDATE public.math_job_results SET facts=$1::text::jsonb",
+            &[&json!({"math_tick":7,"plan_source":bad}).to_string()],
+        )
+        .unwrap();
+        assert!(!loaded());
+        su.execute(
+            "UPDATE public.math_job_results SET facts=$1::text::jsonb",
+            &[&json!({"math_tick":7,"plan_source":source}).to_string()],
+        )
+        .unwrap();
+        assert!(loaded());
+    }
+    // The table checks its own digest. Substitute a false statement only
+    // in the projected row, then exercise the actual loader's row decoder.
+    let wrong = READ_STATEMENT.replacen("r.output_sha256,", "repeat('0',64) AS output_sha256,", 1);
+    let row = reader
+        .query_one(
+            &wrong,
+            &[
+                &ENV,
+                &vec![chain.zid],
+                &vec![chain.key().chain_key.to_hex()],
+                &(MAX_PREFETCH_BYTES as i32),
+            ],
+        )
+        .unwrap();
+    assert!(loader.held(&row).is_none());
+    insert_output(
+        &mut su,
+        At {
+            chain: &chain,
+            root: 1,
+            job: 11,
+            order_key: 8,
+        },
+        &output[1..],
+        &json!({"math_tick":8, "plan_source": source}),
+    );
+    loader.reconcile_metadata(&mut reader).unwrap();
+    assert!(matches!(cache.lookup(&chain.key()), Lookup::Miss(_)));
+}

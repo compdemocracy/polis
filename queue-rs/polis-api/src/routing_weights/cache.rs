@@ -14,9 +14,10 @@
 //!   reservation is taken before a read and released when dropped.
 
 use polis_routing_draw::cache::{
-    HeldPlan, Installed, Lookup, MissReason, PlanCache, PlanHandle, Refused, Reservation,
-    WeightsKey,
+    CachedPlan, HeldPlan, Installed, Lookup, MissReason, PlanCache, PlanHandle, Refused,
+    Reservation, WeightsKey,
 };
+use polis_routing_draw::chain::{ChainKey, ChainState};
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, TryLockError};
@@ -60,9 +61,32 @@ impl PlanHandle for PlanRef {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Poisoned;
 
-/// Identity metadata of a held plan for metadata-only reconciliation:
-/// `(job_id, output_sha256, chain_state)`.
-pub(crate) type HeldMeta = ([u8; 16], [u8; 32], polis_routing_draw::chain::ChainState);
+/// A changed capture must invalidate a pair even if the job and output
+/// digest stayed the same. Original plans have no separate capture field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldMeta {
+    pub(crate) job_id: [u8; 16],
+    pub(crate) output_sha256: [u8; 32],
+    pub(crate) chain_state: ChainState,
+    pub(crate) source: Option<[u8; 32]>,
+}
+
+impl HeldMeta {
+    pub(crate) fn of(held: &HeldPlan) -> Self {
+        let update = held.update();
+        Self {
+            job_id: update.job_id,
+            output_sha256: update.output_sha256,
+            chain_state: update.chain_state,
+            source: match held.plan() {
+                CachedPlan::Single(_) => None,
+                CachedPlan::Pair(plan) => {
+                    ChainKey::parse_hex(plan.source().as_str()).map(|key| *key.as_bytes())
+                }
+            },
+        }
+    }
+}
 
 /// Counts of what lookups and draws found, for one line of evidence; never a decision.
 #[derive(Debug, Default)]
@@ -291,10 +315,11 @@ impl RoutingWeightsCache {
     }
 
     pub(crate) fn held_meta(&self, key: &WeightsKey) -> Result<Option<HeldMeta>, Poisoned> {
-        let state = self.locked()?;
-        Ok(state
-            .held_update(key)
-            .map(|u| (u.job_id, u.output_sha256, u.chain_state)))
+        let found = self.locked()?.lookup(key);
+        Ok(match found {
+            Lookup::Hit(held) => Some(HeldMeta::of(&held)),
+            Lookup::Miss(_) => None,
+        })
     }
 
     pub(crate) fn evict(&self, key: &WeightsKey) -> Result<bool, Poisoned> {
