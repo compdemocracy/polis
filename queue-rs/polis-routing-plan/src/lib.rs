@@ -53,9 +53,10 @@ pub use neighbours::{
     Rebuilt, SetKey, build_neighbours, neighbour_build_bytes, pairing, update_neighbours,
 };
 pub use plan::{
-    BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, Plan,
-    PlanDraw, PlanKind, RuleConfig,
+    BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, PairPlan,
+    Plan, PlanDraw, PlanKind, RuleConfig,
 };
+pub use polis_routing_draw::{Column, MAX_PAIR_BYTES, PAIR_FORMAT, PairDraw, StoredPair};
 pub use projection::{FrameCounts, FrameNeeds, Frames, Projection};
 pub use refusal::{Key, SourceRefusal};
 pub use reserve::{REVIEWED_RUSTC, ordered_maps_charge, std_bounds_reviewed};

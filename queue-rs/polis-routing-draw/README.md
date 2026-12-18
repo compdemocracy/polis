@@ -102,3 +102,34 @@ clock, the environment, threads, processes, output or global state), the name
 scan of section 4, and a dependency rule read from `cargo metadata` (the
 crate depends on `serde` and `serde_json` only, from crates.io, and reaches
 no `polis-routing-*` crate).
+
+## 7. Drawing from two ticket counts
+
+For `divisive-gic/1`, `StoredPair::read` takes the `routing-plan-stored/2`
+bytes, the expected capture source and a resolver. The resolver accepts
+only the configured registry rule in its exact canonical spelling under
+`base-counts:lag-0` and returns its cutoff h and entry weight w. Neither
+value comes from a participant. The plan holds the validated tickets in
+ascending comment id order. It needs no index sized by the largest id.
+
+`StoredPair::draw(ids, unit, stage)` takes the same ordered eligible ids
+and unit as the other draws. The caller supplies the checked difference
+between the total visible and remaining counts, including passes among
+the votes. Missing or negative stage gives `missing_stage`. Below h the
+draw uses early tickets for every candidate. At h and above it uses later
+tickets. A candidate absent from the plan gets w in either column. A
+comment absent from the candidates has no interval.
+
+Before installation, `cache::HeldPlan::read_pair` checks for an active
+chain and a math tick, verifies the SHA-256 of the whole published output,
+reads the pair and checks the chain key for the conversation, math label
+and rule. Reserve `MAX_PREFETCH_BYTES` per row for mixed batches and
+`MAX_READ_PEAK_BYTES` for reading. Use the resulting handle's charge
+when installing it.
+
+The draw uses `stable_cdf` once. The result is a transient `PairDraw`
+with the chosen tid, column, probability, order and source. Fetch the
+comment by `tid()`. Keep the receipt out of replies and logs. Any refusal
+leaves the same candidates and unit available for the ordinary draw.
+`CachedPlan::draw` without a stage still draws the original three variants
+and refuses a pair.

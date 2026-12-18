@@ -44,12 +44,12 @@ pub use params::{
     HistoricalProvenance, LiftParams, MetaComments, MetaPolicy, NormalizedLiftParams,
     SymmetricGicParams, SymmetricParams, TermParams,
 };
-pub use plan_draw::{Fallback, PlanDraw};
+pub use plan_draw::{Column, Fallback, PairDraw, PlanDraw};
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};
 pub use stored::{
-    MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES,
-    MAX_STORED_RULE_TEXT, STORED_FORMAT, StoredBody, StoredFloor, StoredPlan, StoredRefusal,
-    StoredRule, rule_text_digest,
+    MAX_EXCLUDE_META_COMMENTS, MAX_PAIR_BYTES, MAX_PLAN_CANDIDATES, MAX_PREFETCH_BYTES,
+    MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, PAIR_FORMAT, STORED_FORMAT,
+    StoredBody, StoredFloor, StoredPair, StoredPlan, StoredRefusal, StoredRule, rule_text_digest,
 };
 pub use types::{
     CommentId, DrawRefusal, GroupId, MAX_CANDIDATES, ParamError, Refusal, SourceId, WEIGHT_CEILING,

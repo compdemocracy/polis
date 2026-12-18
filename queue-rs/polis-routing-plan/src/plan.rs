@@ -34,7 +34,7 @@ pub use polis_routing_draw::{Fallback, PlanDraw};
 
 /// The longest source id the library admits (`SourceId::new`), charged for
 /// every source id a plan or a receipt holds.
-const SOURCE_ID_BYTES: u64 = 128;
+pub(crate) const SOURCE_ID_BYTES: u64 = 128;
 
 /// A receipt clones at most this many source ids: the input source, the
 /// weights source, and the provenance's base counts, extremity, groups and
@@ -44,7 +44,7 @@ const RECEIPT_SOURCE_IDS: u64 = 6;
 /// A fixed allowance per draw for what the formula does not list by name
 /// (the allocator's rounding is not counted by the allocator; this covers
 /// small allocations of the library's receipt this crate cannot see).
-const DRAW_FIXED: u64 = 1024;
+pub(crate) const DRAW_FIXED: u64 = 1024;
 
 /// The rule and policy pairs a plan can be built for. Closed: every other
 /// pair is `BuildRefusal::Unsupported`, including every `/1` computed rule,
@@ -73,14 +73,9 @@ impl RuleConfig {
             ParamSet::StoredWeights1 => RuleConfig::StoredWeights1,
             ParamSet::Uniform1 => RuleConfig::Uniform1,
             ParamSet::SymmetricGicFloor2(p) => RuleConfig::SymmetricGicFloor2(p),
-            ParamSet::Historical1(_)
-            | ParamSet::Symmetric1(_)
-            | ParamSet::GicMean1(_)
-            | ParamSet::GicGeomean1(_)
-            | ParamSet::SymmetricGic1(_)
-            | ParamSet::SymmetricGicFloor1(_)
-            | ParamSet::Symmetric2(_)
-            | ParamSet::SymmetricGic2(_) => return Err(BuildRefusal::Unsupported),
+            // The original format admits only these three, even as the
+            // registry gains rules that require a different stored form.
+            _ => return Err(BuildRefusal::Unsupported),
         };
         // One spelling per configuration, so its identity is its text.
         if set.to_plain() != plain {
@@ -204,6 +199,44 @@ pub enum PlanKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     variant: Variant,
+}
+
+/// A paired plan starts with the job's finished ticket counts. It cannot
+/// be built from a projection alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairPlan(pub(crate) crate::StoredPair);
+
+impl PairPlan {
+    /// Scores are (comment id, early, later) in ascending id order. The
+    /// resolver supplies (h, w) only for the configured canonical rule.
+    pub fn build(
+        plain: &str,
+        source: &SourceId,
+        scores: &[(CommentId, f64, f64)],
+        resolve_rule: impl FnOnce(&str) -> Option<(u32, f64)>,
+    ) -> Result<Self, crate::StoredRefusal> {
+        crate::StoredPair::from_scores(plain, source, scores, resolve_rule).map(Self)
+    }
+
+    pub fn pair(&self) -> &crate::StoredPair {
+        &self.0
+    }
+
+    pub fn draw(
+        &self,
+        candidates: &[i32],
+        unit: f64,
+        stage: Option<i64>,
+    ) -> Result<crate::PairDraw, Fallback> {
+        self.0.draw(candidates, unit, stage)
+    }
+
+    /// Upper bound on a draw's allocations. The stable draw refuses
+    /// absorption, so only the ids, duplicate check, tickets, running
+    /// sums and receipt source need room.
+    pub fn draw_reservation(candidates: usize) -> Option<u64> {
+        crate::reserve::pair_draw_reservation(candidates)
+    }
 }
 
 fn excludes_meta(plan: &FloorPlan) -> bool {
