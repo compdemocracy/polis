@@ -836,3 +836,61 @@ fn map_previous(
     }
     Ok(Some(map))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_vectors_are_self_only_and_ties_use_comment_ids_at_the_cutoff()
+    -> Result<(), SourceRefusal> {
+        // A zero row between identical directions must occupy no rank.
+        let ids = [2, 7, 11, 30, 41].map(CommentId::new);
+        let mut vectors = Vec::new();
+        for x in [1.0, 0.0, 2.0, 3.0, 4.0] {
+            vectors.push(x);
+            vectors.extend([0.0; 383]);
+        }
+        let lists = build_neighbours(&ids, &vectors, 384, 2, 5)?;
+        assert_eq!(lists.ids, [2, 11, 30, 41].map(CommentId::new));
+        assert_eq!(lists.refused_zero_norm, 1);
+        assert_eq!(lists.offsets, [0, 2, 4, 6, 8]);
+        assert_eq!(lists.targets, [1, 2, 0, 2, 0, 1, 0, 1]);
+        let bits: Vec<_> = lists.weights.iter().map(|w| w.to_bits()).collect();
+        assert_eq!(bits, [0x3f67a36d, 0x3f519857].repeat(4));
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_hidden_nearest_comment_promotes_the_next_at_full_rank()
+    -> Result<(), SourceRefusal> {
+        let visible = [2, 13, 19].map(CommentId::new);
+        let vectors = [1.0, 0.0, 0.0, 1.0, -1.0, 0.0];
+        let wider = build_neighbours(
+            &[2, 4, 13, 19].map(CommentId::new),
+            &[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0],
+            2,
+            1,
+            4,
+        )?;
+        let set = SetKey {
+            env: "shadow-test".into(),
+            zid: 7,
+            model: 2,
+            seq_mark: 9,
+        };
+        let previous = PreviousGraph {
+            build: &wider,
+            set: &set,
+            k: 1,
+            set_still_exists: true,
+        };
+        let (updated, kind) = update_neighbours(Some(previous), &set, &visible, &vectors, 2, 1, 4)?;
+        assert_eq!(kind, BuildKind::Full(Rebuilt::NotAnAppend));
+        assert_eq!(updated, build_neighbours(&visible, &vectors, 2, 1, 4)?);
+        assert_eq!(updated.ids, visible);
+        assert_eq!(updated.targets, [1, 0, 1]);
+        assert!(updated.weights.iter().all(|w| w.to_bits() == 0x3f67a36d));
+        Ok(())
+    }
+}

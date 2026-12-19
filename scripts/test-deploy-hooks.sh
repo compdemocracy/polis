@@ -32,6 +32,7 @@ inputs=(
   delphi/Dockerfile
   delphi/.dockerignore
   delphi/embedding-model.lock.json
+  delphi/tests/fixtures/after_install.768006e5a.sh.txt
 )
 tests=(
   test_after_install_hook.py

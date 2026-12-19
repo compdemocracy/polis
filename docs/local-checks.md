@@ -113,6 +113,15 @@ the API job derives `GITHUB_SHA` from the full checked-out commit using Git
 when it is unset or empty; an explicitly supplied hosted SHA is preserved.
 Local runs therefore need a real Git checkout or an explicit `GITHUB_SHA`.
 
+`make check-queue-rs` runs the scores job and the API loader against the same
+publication. The job test keeps its disposable database alive until the API
+test finishes. To run just that check with `POLIS_JOBS_TEST_DATABASE_URL` set,
+run this command from `queue-rs/`.
+
+```sh
+cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --ignored --exact paired::published_pair_reaches_the_api_loader --nocapture
+```
+
 The API entry point pins `RUST_TEST_THREADS=2` for its full Rust test suite,
 overriding any inherited value for that step. Local and hosted runs both use
 `make check-polis-api`. Each database test can open several pools: on a 14-core
@@ -158,6 +167,21 @@ A test that needs a table in one particular column order, in both passes,
 creates it under another name and renames it; a test that loads a table by
 position declares fewer columns than the migrations' table or names the
 columns it inserts. The release-mode queue test runs in the first pass only.
+
+On a dedicated Linux timing host, run the additional vote writer test with
+`POLIS_API_TEST_DATABASE_URL` set to an isolated PostgreSQL 17 server. The
+command below requires cgroup v2 and a systemd user manager with CPU and
+memory control. Cargo builds outside the limits. The test checks the limits,
+runs the same votes twice and applies the release test's criteria to each
+run. The first run has no loader. In the second run the writer uses a paired
+loader that refreshes while votes arrive.
+
+```sh
+cd queue-rs
+cargo test --release --locked -j 4 -p polis-api --bin polis-api --features db-tests \
+  --config 'target."cfg(unix)".runner = ["systemd-run", "--user", "--scope", "-p", "CPUQuota=25%", "-p", "MemoryMax=256M"]' \
+  -- --ignored --exact post_votes::tests::safety::priority_capacity::sustained_votes_keep_delivering_with_a_refreshing_paired_loader --nocapture
+```
 
 A migration that adds a column to one of the thirteen tables also adds it to
 `older_database_shape.sql`, as the last row of that table and marked `later`

@@ -58,7 +58,8 @@ class ForwardProof(unittest.TestCase):
             '000058_store_blocs_inputs.sql',
             '000059_derived_queue_by_operation.sql',
             '000060_add_report_page_readers.sql',
-            '000061_add_math_routing_latest.sql'})
+            '000061_add_math_routing_latest.sql',
+            '000062_add_math_routing_read_grants.sql'})
 
     def test_02_deploy_records_declarations(self):
         db = self.new('records'); p.runner(db, 'deploy')

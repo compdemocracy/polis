@@ -33,6 +33,7 @@ fn the_bound_python_rule_exists_and_reproduces_its_grid() {
         // Exhaustive dispatch: every new rule requires an explicit parity
         // evaluator here. A registry entry alone does not prove agreement.
         let got = match rule {
+            RuleId::DivisiveGic1 => panic!("the Python grid has no paired tickets"),
             RuleId::Historical1 => support::weight_of(
                 &HistoricalParams::default(),
                 counts,

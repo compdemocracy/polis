@@ -59,11 +59,18 @@ fi
 
 echo "Retrieved pre-configured .env from SSM Parameter"
 
+SERVICE_FROM_FILE=$(cat /etc/app-info/service_type.txt)
 # The fetched document is the record. Split it before the first Compose
 # render or migration so the shared env file never contains report credentials.
 REPORT_SETTINGS=/opt/polis/service-settings
 printf '%s\n' "$PRE_CONFIGURED_ENV" | sudo python3 scripts/topic-report-environment.py split "$REPORT_SETTINGS"
 unset PRE_CONFIGURED_ENV
+# Only web services can still have the previous password mounted. Keep
+# their source in place until an atomic replacement or a successful restart.
+sudo rm -rf -- "$REPORT_SETTINGS/routing-password.new" || :
+if [ "$SERVICE_FROM_FILE" != "server" ]; then
+  sudo rm -rf -- "$REPORT_SETTINGS/routing-password" || :
+fi
 
 # --- Database Configuration and Environment Variables from Secrets Manager ---
 # Original logic and commands preserved
@@ -105,7 +112,6 @@ echo "Appending DATABASE_URL to .env"
 printf "\nDATABASE_URL=%s\n" "$DATABASE_URL" | sudo tee -a .env > /dev/null
 
 # Original service detection
-SERVICE_FROM_FILE=$(cat /etc/app-info/service_type.txt)
 echo "DEBUG: Service type read from /etc/app-info/service_type.txt: [$SERVICE_FROM_FILE]"
 
 case "$SERVICE_FROM_FILE" in
@@ -228,6 +234,46 @@ comment_writer_refused() {
   return 0
 }
 
+# Compose has resolved quoting and repeated assignments. Only the vote rule
+# selects the reader. Never forward a password-bearing comparison URL.
+routing_reader() {
+  printf '%s' "$WEB_MODEL" | jq -er --arg next "$NEXT_COMMENT_SELECTED" '
+    .services as $s | $s["polis-api-writers"].environment as $w |
+    $s["polis-api"].environment as $r |
+    $w.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE as $rule |
+    select(($rule | fromjson? | .rule) == "divisive-gic/1") |
+    ($s["polis-api-shadow"].environment.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
+    # A login without a colon. Reject password options and encoded option names.
+    if ($url | test("\\Apostgres(ql)?://[^:/@?#[:space:]]+@[^@?#[:space:]]+([?][^#[:space:]]*)?\\z") and
+        (test("[?&](password=|[^=&]*%)"; "i") | not) | not)
+    then "withdrawn"
+    elif $next == "1" and $r.POLIS_API_NEXT_COMMENT_READS == "1" and
+         $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS == "1" and
+         $w.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule and
+         $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule
+    then "both" else "writer" end' 2>/dev/null
+}
+
+# Only root can traverse service-settings. Inside the container only the
+# API user (65534) can read the single file mounted from it.
+routing_password() {
+  local file="$REPORT_SETTINGS/routing-password"
+  trap 'sudo rm -f "$REPORT_SETTINGS/routing-password.new" || :' EXIT
+  if ! printf '%s' "$SECRET_JSON" | jq -er '.routing_weights_password | select(type=="string" and length>0)' |
+      sudo tee "$file.new" >/dev/null; then
+    if [ "${PIPESTATUS[2]}" = 0 ]; then READER=missing; else READER=withdrawn; fi
+  # A restart with a missing bind source may have left an empty directory.
+  # If it comes back, -T makes the rename fail instead of moving the file inside.
+  elif ! (sudo chmod 0400 "$file.new" && sudo chown 65534 "$file.new" &&
+          (sudo test ! -d "$file" || sudo rmdir "$file") &&
+          sudo mv -fT "$file.new" "$file" && sudo test -f "$file"); then
+    READER=withdrawn
+  fi
+  sudo rm -f "$file.new" || :
+  trap - EXIT
+}
+
+READER=""
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   # Resolve the new revision's environment before pulling images. The previous
   # image override is not needed here. Never print config: it contains credentials.
@@ -312,6 +358,9 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   WRITERS_SELECTED=0
   if [ "$POST_VOTES_SELECTED" = 1 ] || [ "$POST_COMMENTS_SELECTED" = 1 ]; then
     WRITERS_SELECTED=1
+  fi
+  if [ "$POST_VOTES_SELECTED" = 1 ] && READER=$(routing_reader) && [ "$READER" != withdrawn ]; then
+    routing_password
   fi
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then
@@ -741,10 +790,9 @@ if [ "$SHADOW_SELECTED" = 1 ]; then
   fi
 fi
 
-# The routing comparison and its stored comment scores are the vote shadow's
-# alone: no other polis-api service may be given one of their settings, the
-# scores' database login among them. jq prints the names of the settings that
-# are somewhere else, never a value. Never print config.
+# In the base configuration only the vote shadow may get comparison or
+# scores settings. Add the selected live reader separately on stdin after
+# this check. Print names only, never the model or a value.
 if [ -n "${RUST_API_ROUTES_NAMED:-}" ]; then
   ROUTING_SETTINGS_ELSEWHERE=$(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml --profile rust-api config --format json | jq -r '[.services | to_entries[] | select((.key | startswith("polis-api")) and .key != "polis-api-shadow") | .key as $name | .value.environment as $e | ("POLIS_API_ROUTING_COMPARE_CONVERSATIONS", "POLIS_API_ROUTING_COMPARE_RULE", "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL", "POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE", "POLIS_API_ROUTING_WEIGHTS_ENV", "POLIS_API_ROUTING_PLAN_CACHE_BYTES") | select(($e[.] // "") != "") | $name + "." + .] | join(" ")')
   if [ -n "$ROUTING_SETTINGS_ELSEWHERE" ]; then
@@ -1013,7 +1061,37 @@ candidate_routes_match() {
       fi
     )
 }
+# Extend the private Compose input only after the comparison check. Keep
+# the writer's public job settings even when its reader cannot start.
+routing_override() {
+  printf '%s\n' "$REPORT_OVERRIDE" | jq -er -s --arg reader "$READER" --arg file "$REPORT_SETTINGS/routing-password" '
+    {environment: {
+      POLIS_JOBS_ROUTING_WORKER: "${POLIS_JOBS_ROUTING_WORKER:-}",
+      POLIS_JOBS_ROUTING_RULES: "${POLIS_JOBS_ROUTING_RULES:-}",
+      POLIS_JOBS_ROUTING_CONVERSATIONS: "${POLIS_JOBS_ROUTING_CONVERSATIONS:-}",
+      POLIS_JOBS_ROUTING_EVERY_UPDATES: "${POLIS_JOBS_ROUTING_EVERY_UPDATES:-}",
+      POLIS_ROUTING_QUEUE_ENV: "${POLIS_ROUTING_QUEUE_ENV:-}",
+      POLIS_MATH_QUEUE_ENV: "${POLIS_MATH_QUEUE_ENV:-}",
+      MATH_PYTHON_ENV: "${MATH_PYTHON_ENV:-}"
+    }} as $job |
+    (if $reader == "writer" or $reader == "both" then {
+      volumes: [($file + ":/run/secrets/routing-weights:ro")],
+      environment: {
+        POLIS_API_ROUTING_WEIGHTS_DATABASE_URL: "${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}",
+        POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE: "/run/secrets/routing-weights",
+        POLIS_API_ROUTING_WEIGHTS_ENV: "${POLIS_ROUTING_QUEUE_ENV:-}",
+        POLIS_API_ROUTING_PLAN_CACHE_BYTES: "${POLIS_API_ROUTING_PLAN_CACHE_BYTES:-}",
+        POLIS_API_ROUTING_MAX_STALE_SECS: "${POLIS_API_ROUTING_MAX_STALE_SECS:-}"
+      }}
+    elif $reader == "withdrawn" then {environment: {POLIS_API_ROUTING_READER_WITHDRAWN: "1"}}
+    else {} end) as $live |
+    (.[0] // {}) * {services: {"polis-api-writers": ($job * $live)}} *
+    (if $reader == "both" or $reader == "withdrawn" then {services: {"polis-api": $live}} else {} end)'
+}
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
+  if [ -n "$READER" ]; then
+    REPORT_OVERRIDE=$(routing_override)
+  fi
   FINAL_WEB_MODEL=$(report_compose --profile rust-api config --format json)
   VOTE_WRITER_COMPOSED=$(printf '%s' "$FINAL_WEB_MODEL" | jq -r "$VOTE_WRITER_PLAN" 2>/dev/null) || VOTE_WRITER_COMPOSED=unreadable
   if vote_writer_refused "$VOTE_WRITER_COMPOSED"; then
@@ -1064,13 +1142,17 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       echo "No Rust route is selected; continuing the Node deployment" >&2
     fi
   fi
+  if [ -z "$READER" ]; then REPORT_OVERRIDE=""; fi
   # A live writer is selected (postVotes, postComments or both), so the unified
   # writers' service is required for this deploy. With both off, it stays absent.
   if [ "$WRITERS_SELECTED" = 1 ]; then
-    if ! "${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate polis-api-writers; then
+    if ! report_compose up -d --no-deps --no-build --force-recreate polis-api-writers; then
       echo "polis-api-writers start failed" >&2
       exit 1
     fi
+  fi
+  if [ "$READER" != writer ] && [ "$READER" != both ]; then
+    sudo rm -rf -- "$REPORT_SETTINGS/routing-password" || :
   fi
   # A shadow is selected (votesShadow, commentsShadow or both), so the shadow
   # service's start is a requirement of this deploy. It was removed with the
@@ -1355,7 +1437,28 @@ fi
 start_jobs_worker() { # its name in the deploy log, its service, its switch
   local name=$1 service=$2 switch=$3 id state lines
   echo "$switch=1: starting the $name ($service)"
-  if "${COMPOSE[@]}" up -d "$service" --no-build --force-recreate; then
+  local REPORT_OVERRIDE=""
+  if [ "$service" = scores-worker ]; then
+    # Ask Compose to resolve the rules and optional limit. Only the choice
+    # of settings comes back, never the model or its connection strings.
+    local choice shadow='services:
+  scores-worker:
+    environment:
+      - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}'
+    local limit='
+      - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}'
+    choice=$(printf '%s\n' "$shadow$limit" |
+      timeout -k 5 10 "${COMPOSE[@]}" -f - --profile scores-worker config --format json 2>/dev/null |
+      jq -er '.services["scores-worker"].environment |
+        select((.POLIS_JOBS_ROUTING_RULES // "") | contains("divisive-gic")) |
+        if (.POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES // "") == "" then "default" else "limit" end' 2>/dev/null) || choice=""
+    # An empty limit would override the worker's default.
+    case "$choice" in
+      default) REPORT_OVERRIDE=$shadow ;;
+      limit) REPORT_OVERRIDE=$shadow$limit ;;
+    esac
+  fi
+  if report_compose up -d "$service" --no-build --force-recreate; then
     sleep 10
     id=$("${COMPOSE[@]}" ps -a -q "$service") || id=""
     state=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${id:-$service}" 2>/dev/null) || state="its container cannot be read"

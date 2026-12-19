@@ -1,8 +1,7 @@
 //! Stored routing weights, loaded and held in this process's memory only.
 //!
-//! Its one caller is the vote shadow's comparison (`post_votes_compare`),
-//! which serves no one; a process that serves participants never starts the
-//! loader and never draws here.
+//! The live replies and the vote shadow can each start a loader. Only live
+//! replies may use paired scores.
 //!
 //! The web side only loads weights a routing-weights job on the Delphi box
 //! stored, and draws; it never works a weight out, and it has no dependency
@@ -20,11 +19,13 @@
 //!   absent, it does not start), which `LISTEN`s for new results and reads
 //!   them through migration 000051's view.
 //! - `start`: the settings, the listed conversations' numbers, and the start
-//!   of the loader, for the vote shadow alone.
+//!   of the loader.
 
 pub(crate) mod cache;
+pub(crate) mod deploy;
 pub(crate) mod draw;
 pub(crate) mod load;
+pub(crate) mod replies;
 pub(crate) mod start;
 
 #[cfg(test)]

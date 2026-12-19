@@ -26,6 +26,7 @@ use crate::{
     shadow::reads,
 };
 use anyhow::{Result, bail};
+use polis_routing_draw::cache::CachedPlan;
 use postgres::Client;
 use std::time::{Duration, Instant};
 
@@ -316,6 +317,27 @@ fn read(
         },
     )
 }
+/// Run the normal read with the same random unit as a vote reply.
+#[cfg(all(test, feature = "db-tests"))]
+pub(crate) fn read_for_reply_test(
+    c: &mut Client,
+    request: &Request,
+    unit: f64,
+    scores: Option<&crate::routing_weights::start::StoredScores>,
+    identity: Option<polis_auth::participant::Verified>,
+) -> Result<Read> {
+    read_until(
+        c,
+        Query::parse(request).ok_or_else(|| anyhow::anyhow!("invalid query"))?,
+        "test",
+        unit,
+        &Priorities::new(10),
+        scores,
+        identity,
+        Instant::now() + DEADLINE,
+    )
+}
+
 /// Node's `getCommentTranslations`: every stored translation of one comment,
 /// in the order the database returns them, each with its columns in their
 /// stored order. Integers stay numbers and BIGINT values become strings, as
@@ -358,6 +380,7 @@ pub(crate) enum Read {
 /// What a copy's observation records of an answer. Never the comment.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Facts {
+    pub(crate) pair_draw: Option<crate::routing_weights::replies::Draw>,
     pub(crate) zid: i32,
     pub(crate) selected: bool,
     pub(crate) remaining: Option<i32>,
@@ -379,10 +402,13 @@ fn read_until(
     let Some(zid) = db::zid_for_conversation_id(c, &q.cid)? else {
         return Ok(Read::Handback("unknown_conversation", None));
     };
-    let stored_plan = if q.initial.is_none() {
-        stored_weights.and_then(|scores| scores.lookup_plan(zid).ok())
-    } else {
-        None
+    let (stored_plan, mut pair_draw) = match stored_weights
+        .filter(|_| q.initial.is_none())
+        .and_then(|scores| scores.live_plan(zid))
+    {
+        Some(Ok(held)) => (Some(held), None),
+        Some(Err(miss)) => (None, Some(miss)),
+        None => (None, None),
     };
     let fresh = if q.initial.is_none() && stored_plan.is_none() {
         cache.fresh(zid, math_env)?
@@ -488,6 +514,7 @@ fn read_until(
         let facts = Facts {
             zid,
             selected: false,
+            pair_draw: None,
             remaining: counts.map(|(remaining, _)| remaining),
             total: counts.map(|(_, total)| total),
             weights_tick,
@@ -503,8 +530,20 @@ fn read_until(
     let (chosen_tid, random) = if q.initial.is_some() {
         (tids[0], None)
     } else if let Some(plan_ref) = stored_plan.as_ref() {
-        match plan_ref.plan().draw(&tids, unit) {
-            Ok(plan_draw) => (plan_draw.tid(), Some(plan_draw.drawn().random_n())),
+        let pick = match plan_ref.plan() {
+            CachedPlan::Single(plan) => plan
+                .draw(&tids, unit)
+                .map(|draw| (draw.tid(), Some(draw.drawn().random_n()))),
+            CachedPlan::Pair(plan) => {
+                let counts =
+                    counts.map(|(remaining, total)| (i64::from(remaining), i64::from(total)));
+                let pick = crate::routing_weights::draw::paired_tid(plan, &tids, unit, counts);
+                pair_draw = Some(crate::routing_weights::replies::Draw::outcome(pick, counts));
+                pick.map(|tid| (tid, None))
+            }
+        };
+        match pick {
+            Ok(pick) => pick,
             Err(_) => {
                 if let Some((fb_data, fb_tick)) = cache.fresh(zid, math_env)? {
                     data = Some(fb_data);
@@ -578,6 +617,7 @@ fn read_until(
     let facts = Facts {
         zid,
         selected: true,
+        pair_draw,
         remaining: counts.map(|(remaining, _)| remaining),
         total: counts.map(|(_, total)| total),
         weights_tick,
@@ -685,7 +725,9 @@ pub(crate) async fn handle(app: &App, req: &Request, res: Res) -> Outgoing {
                 record.total = facts.total.map(i64::from);
                 record.weights_tick = facts.weights_tick;
             });
-            route::json(req, res, &payload)
+            let response = route::json(req, res, &payload);
+            crate::routing_weights::replies::GET.record(facts.pair_draw);
+            response
         }
         Ok(Ok(Read::Handback(reason, zid))) => {
             reads::record(|record| record.zid = zid);

@@ -712,6 +712,26 @@ fn health_response(
         "nextCommentFallback",
         js::Js::Num(app.next_comment_fallback.load(Ordering::Relaxed) as f64),
     );
+    for (name, scores, counts) in [
+        (
+            "postVotesStoredWeights",
+            &app.post_votes_stored_weights,
+            &routing_weights::replies::POST,
+        ),
+        (
+            "nextCommentStoredWeights",
+            &app.next_comment_stored_weights,
+            &routing_weights::replies::GET,
+        ),
+    ] {
+        if let Some(scores) = scores
+            && scores.pair_stats().is_some()
+        {
+            body.set(name, counts.health(scores));
+        } else if let Some(section) = counts.refusal() {
+            body.set(name, section);
+        }
+    }
     let bytes = js::stringify(&js::Js::Obj(body)).into_bytes();
     Outgoing {
         status: if reachable { 200 } else { 503 },
@@ -1093,7 +1113,12 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         )
         .await?
     };
-    if state.post_votes.is_some()
+    let live_scores = routing_weights::deploy::allow_live(
+        |key| std::env::var(key).ok(),
+        routing_weights::start::log(),
+    );
+    if live_scores
+        && state.post_votes.is_some()
         && std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS")
             .ok()
             .as_deref()
@@ -1186,10 +1211,11 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         // disables topical routing; the initial-statement branch bypasses it.
         state.next_comment_plain =
             std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0");
-        if std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS")
-            .ok()
-            .as_deref()
-            == Some("1")
+        if live_scores
+            && std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS")
+                .ok()
+                .as_deref()
+                == Some("1")
         {
             let codes = std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS")
                 .ok()
@@ -2403,6 +2429,9 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("check-topic-report-reader") => return topic_report_reader().map(|_| ()),
         Some("check-blocs-reader") => return blocs_reader().map(|_| ()),
+        Some("--check-routing-settings") => {
+            std::process::exit(routing_weights::deploy::check_main())
+        }
         Some("--check-vote-writer") => std::process::exit(check_vote_writer_main(deadline)),
         _ => {}
     }
