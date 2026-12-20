@@ -2885,6 +2885,75 @@ fn a_connection_lost_under_the_notice_changes_nothing() {
     assert_eq!(counts(&told), (1, 1, 0));
 }
 
+// Keep this database alive through the API's cold load, vote and reply.
+#[test]
+#[ignore = "cross-package test with the API test binary and a disposable Postgres"]
+fn published_stored_weights_reach_the_vote_reply() {
+    let mut db = Db::new();
+    db.su
+        .batch_execute(
+            "UPDATE conversations SET is_active=true WHERE zid=1;
+             INSERT INTO zinvites(zid,zinvite) VALUES (1,'2example00');
+             INSERT INTO participants(zid,uid) SELECT zid,owner FROM conversations WHERE zid=1;
+             INSERT INTO comments(zid,pid,uid,txt,lang,created)
+             SELECT zid,pid,uid,'Comment '||t,'en',10+t
+             FROM participants CROSS JOIN generate_series(0,2) t WHERE zid=1 ORDER BY t",
+        )
+        .unwrap();
+    db.python(7, &json!({"comment-priorities":{"1":2.0,"2":1.5}}));
+    let (mut program, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    program.admit(&mut worker, &mut Pace::none()).unwrap();
+    let ran = run_queued(&mut worker);
+    assert_eq!(ran.len(), 1);
+    let latest: Uuid = db.scalar(
+        "SELECT job_id FROM math_routing_weights_latest WHERE env=$1 AND zid=$2 AND chain_key=$3",
+        &[&ENV, &ZID, &stored_key().to_hex()],
+    );
+    assert_eq!(latest, ran[0]);
+
+    let reader = format!("{}_reader", db.name);
+    db.su
+        .batch_execute(&format!(
+            "CREATE ROLE {reader} LOGIN IN ROLE polis_routing_latest_reader"
+        ))
+        .unwrap();
+    let child = Command::new(env!("CARGO"))
+        .current_dir(repository().join("queue-rs"))
+        .args([
+            "test",
+            "--locked",
+            "-j",
+            "4",
+            "-p",
+            "polis-api",
+            "--bin",
+            "polis-api",
+            "--features",
+            "db-tests",
+            "--",
+            "--ignored",
+            "--exact",
+            "post_votes::tests::stored_reply::vote_with_the_scores_workers_stored_weights",
+        ])
+        .env(
+            "PUBLISHED_STORED_WEIGHTS_TEST_URL",
+            url_for(&db.name, "postgres"),
+        )
+        .env(
+            "PUBLISHED_STORED_WEIGHTS_READER_URL",
+            url_for(&db.name, &reader),
+        )
+        .output();
+    db.su.batch_execute(&format!("DROP ROLE {reader}")).unwrap();
+    let child = child.unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
 // The paired selector, including a cold web read with no notification.
 mod paired {
     use super::*;

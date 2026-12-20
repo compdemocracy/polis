@@ -316,18 +316,48 @@ pub(crate) fn mixed_build_miss(paired_reader: bool) -> Arc<StoredScores> {
 #[cfg(all(feature = "db-tests", not(debug_assertions)))]
 pub(crate) mod sustained {
     use super::*;
+    use crate::routing_weights::cache_tests::stored_weights_for;
     use crate::routing_weights::load_database_tests::{At, Db, ENV, insert_output};
     use polis_routing_draw::chain::{NOTIFY_CHANNEL, Notice};
 
     pub(crate) struct Publication {
         writer: postgres::Client,
         output: Vec<u8>,
+        chain: Chain,
     }
 
     impl Publication {
         pub(crate) fn start(size: u32) -> (Db, Self, Arc<StoredScores>) {
+            Self::load(chain(), bytes(size), Some(params()))
+        }
+
+        pub(crate) fn start_stored(c: &mut postgres::Client) -> (Db, Self, Arc<StoredScores>) {
+            // Copy the vote fixture's priorities before the timed run. Each
+            // publication names that same update, even as the job id changes.
+            let rows = c
+                .query(
+                    "SELECT key::integer, value::double precision
+                     FROM math_main, jsonb_each_text(data::jsonb->'comment-priorities')
+                     WHERE zid=1 AND math_env='test' ORDER BY key::integer",
+                    &[],
+                )
+                .unwrap();
+            let priorities = rows
+                .iter()
+                .map(|row| (u32::try_from(row.get::<_, i32>(0)).unwrap(), row.get(1)));
+            let chain = Chain {
+                rule_digest: tests::digest(),
+                ..chain()
+            };
+            Self::load(chain, stored_weights_for("test", priorities), None)
+        }
+
+        fn load(
+            chain: Chain,
+            output: Vec<u8>,
+            pair: Option<DivisiveGicParams>,
+        ) -> (Db, Self, Arc<StoredScores>) {
             let db = Db::new();
-            let chain = chain();
             db.chain_of(&chain, 1, "active");
             let mut start = Start::over_with_rule(
                 db.connector(),
@@ -336,19 +366,21 @@ pub(crate) mod sustained {
                 chain.rule_digest,
                 log(),
             );
-            start.pair = Some(params());
+            start.pair = pair;
             let scores = start.scores();
+            let zid = chain.zid;
             let mut publication = Self {
                 writer: db.su(),
-                output: bytes(size),
+                output,
+                chain,
             };
             publication.publish(1);
-            start.begin(BTreeSet::from([chain.zid]), 1);
+            start.begin(BTreeSet::from([zid]), 1);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while scores.lookup_plan(chain.zid).is_err() {
+            while scores.lookup_plan(zid).is_err() {
                 assert!(
                     Instant::now() < deadline,
-                    "paired loader did not install its first plan"
+                    "loader did not install its first plan"
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -356,17 +388,22 @@ pub(crate) mod sustained {
         }
 
         fn publish(&mut self, job: u8) {
-            let chain = chain();
+            let chain = &self.chain;
+            let facts = if chain.rule_digest == tests::digest() {
+                serde_json::json!({"math_tick":0,"last_vote_timestamp":0})
+            } else {
+                serde_json::json!({"math_tick":job,"plan_source":hex(&SOURCE)})
+            };
             insert_output(
                 &mut self.writer,
                 At {
-                    chain: &chain,
+                    chain,
                     root: 1,
                     job,
                     order_key: job.into(),
                 },
                 &self.output,
-                &serde_json::json!({"math_tick":job,"plan_source":hex(&SOURCE)}),
+                &facts,
             );
             let payload = Notice {
                 env: ENV.into(),

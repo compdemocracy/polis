@@ -1,7 +1,7 @@
 //! Existing, conversation-scoped participant votes. Handoff is possible only
 //! before the append is dispatched. Every subsequent failure is terminal.
 use crate::post_votes_contract::{self as contract, ParsedFields};
-use crate::routing_weights::replies::{self, Draw, LivePlan};
+use crate::routing_weights::replies::{self, Draw, PostPlan};
 use crate::{
     comments, config, db,
     http::{Outgoing, Request},
@@ -893,7 +893,7 @@ struct Admitted {
     active: bool,
     // Retain the validated generation until the dispatched work completes.
     _priority_lease: Option<Arc<writer_priorities::Weights>>,
-    stored_plan: Option<LivePlan>,
+    stored_plan: Option<Result<PostPlan, Draw>>,
     priorities: Arc<writer_priorities::Cache>,
     follow_on: Arc<FollowOnLane>,
 }
@@ -1177,7 +1177,7 @@ fn admit_with_stored(
     if has_topic_selections {
         return Ok(Err(Turned::Back("topic_agenda_selections")));
     }
-    let stored_plan = stored_weights.and_then(|scores| scores.live_plan(zid));
+    let stored_plan = stored_weights.and_then(|scores| scores.post_plan(zid, env));
     let snapshot = if matches!(stored_plan, Some(Ok(_))) {
         None
     } else {
@@ -1484,7 +1484,7 @@ fn select_comment(
     unit: f64,
     lang: Option<&str>,
     mut observed: Option<&mut Selection>,
-    pair_draw: &mut Option<Draw>,
+    outcome: &mut Option<Draw>,
 ) -> Result<Option<Js>> {
     let strict = c
         .query_one(
@@ -1498,19 +1498,41 @@ fn select_comment(
     } else {
         format!("mod != {REJECTED_COMMENT_MOD}")
     };
-    let rows = c.query(
-        &format!(
-            "select tid from comments where zid=$1
+    let eligible = format!(
+        "select tid from comments where zid=$1
          and tid not in (select tid from votes_latest_unique where zid=$1 and pid=$2)
          and active=true and {moderation} and velocity>0
          order by created"
-        ),
-        &[&a.zid, &a.pid],
-    )?;
-    let mut tids = rows
-        .iter()
-        .map(|row| row.try_get::<_, i32>("tid"))
-        .collect::<Result<Vec<_>, _>>()?;
+    );
+    let check_update =
+        observed.is_none() && matches!(a.stored_plan, Some(Ok(PostPlan::Stored { .. })));
+    let (mut tids, update) = if check_update {
+        // Read both facts once with the eligible ids, after commit. ARRAY
+        // preserves the query's order without repeating the facts per id.
+        let row = c.query_one(
+            &format!(
+                "select array({eligible}),
+                    (select array[math_tick,last_vote_timestamp] from math_main
+                     where zid=$1 and math_env=$3 and math_tick>=0)"
+            ),
+            &[&a.zid, &a.pid, &env],
+        )?;
+        let update =
+            row.try_get::<_, Vec<i64>>(1)
+                .ok()
+                .and_then(|values| match values.as_slice() {
+                    &[tick, time] => Some((tick, time)),
+                    _ => None,
+                });
+        (row.try_get::<_, Vec<i32>>(0)?, update)
+    } else {
+        let tids = c
+            .query(&eligible, &[&a.zid, &a.pid])?
+            .iter()
+            .map(|row| row.try_get::<_, i32>("tid"))
+            .collect::<Result<Vec<_>, _>>()?;
+        (tids, None)
+    };
     if let Some(observed) = observed.as_deref() {
         tids.retain(|tid| *tid != observed.voted);
     }
@@ -1534,16 +1556,17 @@ fn select_comment(
     // committed, so reuse this reading unchanged even if the draw refuses.
     let mut paired_counts = None;
     let stored_plan = match &a.stored_plan {
-        Some(Ok(held)) => Some(held.plan()),
-        Some(Err(reason)) => {
-            *pair_draw = Some(*reason);
-            None
-        }
+        _ if observed.is_some() || tids.is_empty() => None,
+        Some(Ok(plan)) => Some(plan.for_draw(update)),
+        Some(Err(reason)) => Some(Err(*reason)),
         None => None,
     };
     let stored_draw = match stored_plan {
-        _ if observed.is_some() || tids.is_empty() => None,
-        Some(CachedPlan::Pair(plan)) => {
+        Some(Err(reason)) => {
+            *outcome = Some(reason);
+            None
+        }
+        Some(Ok(CachedPlan::Pair(plan))) => {
             let counts = decode(live_counts(c)?);
             let pick = crate::routing_weights::draw::paired_tid(
                 plan,
@@ -1551,19 +1574,27 @@ fn select_comment(
                 unit,
                 counts.as_ref().ok().copied(),
             );
-            *pair_draw = Some(Draw::outcome(pick, counts.as_ref().ok().copied()));
+            *outcome = Some(Draw::outcome(pick, counts.as_ref().ok().copied()));
             paired_counts = Some(counts);
             pick.ok().map(|tid| (tid, None))
         }
         // Retain the original vote reply's position and random number for /1.
-        Some(CachedPlan::Single(plan)) => plan
-            .draw(&tids, unit)
-            .ok()
-            .map(|draw| (tids[draw.drawn().index()], Some(draw.drawn().random_n()))),
+        Some(Ok(CachedPlan::Single(plan))) => {
+            let pick = plan.draw(&tids, unit);
+            if check_update {
+                *outcome = Some(if pick.is_ok() {
+                    Draw::Stored
+                } else {
+                    Draw::Refused
+                });
+            }
+            pick.ok()
+                .map(|draw| (tids[draw.drawn().index()], Some(draw.drawn().random_n())))
+        }
         None => None,
     };
-    let use_stored_only =
-        observed.is_none() && stored_plan.is_some() && (tids.is_empty() || stored_draw.is_some());
+    let use_stored_only = stored_draw.is_some()
+        || (observed.is_none() && tids.is_empty() && matches!(a.stored_plan, Some(Ok(_))));
     let (weights_tick, weights) = if use_stored_only {
         (None, None)
     } else {
@@ -2171,7 +2202,7 @@ async fn prepare_read_only(
                 _priority_lease: None,
                 stored_plan: stored_weights
                     .as_deref()
-                    .and_then(|scores| scores.live_plan(zid)),
+                    .and_then(|scores| scores.post_plan(zid, math_env)),
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }
@@ -2191,7 +2222,7 @@ async fn prepare_read_only(
                 _priority_lease: None,
                 stored_plan: stored_weights
                     .as_deref()
-                    .and_then(|scores| scores.live_plan(zid)),
+                    .and_then(|scores| scores.post_plan(zid, math_env)),
                 priorities: writer.priorities.clone(),
                 follow_on: writer.follow_on.clone(),
             }
@@ -4221,6 +4252,11 @@ pub(crate) fn health(app: &App) -> Js {
             Js::Bool(writer.hand_back_topic_selections),
         );
         body.set("conversations", writer.conversations.health());
+        if let Some(scores) = &app.post_votes_stored_weights
+            && scores.is_stored_weights()
+        {
+            body.set("storedWeights", replies::POST.health(scores));
+        }
         body.set(
             "startupCheck",
             Js::Str(

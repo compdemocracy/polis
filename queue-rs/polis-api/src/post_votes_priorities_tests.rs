@@ -245,6 +245,7 @@ fn sustained_votes_keep_delivering_with_a_refreshing_paired_loader() {
     assert_eq!(memory.trim().parse::<u64>().unwrap(), 256 * 1024 * 1024);
     sustained_votes(Series::Baseline);
     sustained_votes(Series::Paired);
+    sustained_votes(Series::Stored);
 }
 
 #[cfg(not(debug_assertions))]
@@ -252,6 +253,7 @@ enum Series {
     Ordinary,
     Baseline,
     Paired,
+    Stored,
 }
 
 #[cfg(not(debug_assertions))]
@@ -289,13 +291,19 @@ fn sustained_votes(series: Series) {
             Arc::new(writer_priorities::Cache::with_max_bytes(64 * 1024 * 1024));
     }
     let paired = matches!(series, Series::Paired);
-    let publication = paired.then(|| {
-        let (database, publication, scores) = Publication::start(size as u32);
+    let publication = match series {
+        Series::Paired => Some(Publication::start(size as u32)),
+        Series::Stored => Some(Publication::start_stored(&mut db.connect())),
+        _ => None,
+    };
+    let publication = publication.map(|(database, publication, scores)| {
         Arc::get_mut(&mut app).unwrap().post_votes_stored_weights = Some(scores);
         (database, publication)
     });
     let (_database, publisher) = publication.unzip();
-    if !matches!(series, Series::Ordinary) {
+    if matches!(series, Series::Stored) {
+        println!("SUSTAINED_STORED_LOADER true");
+    } else if !matches!(series, Series::Ordinary) {
         println!("SUSTAINED_PAIRED_LOADER {paired}");
     }
     let now = (crate::clock::now_ms() / 1000.0) as u64;
@@ -387,13 +395,25 @@ fn sustained_votes(series: Series) {
             .collect();
         let sum = |i: usize| rows.values().map(|r| r[i]).sum::<usize>();
         if let Some(scores) = &app.post_votes_stored_weights {
-            let stats = scores.pair_stats().unwrap();
+            let stats = if paired {
+                scores.pair_stats().unwrap()
+            } else {
+                scores.stored_stats().unwrap()
+            };
             assert!(stats.installs.load(Ordering::Relaxed) > 1, "no refresh during votes");
             assert_eq!(stats.failures.load(Ordering::Relaxed), 0);
             let health = crate::routing_weights::replies::POST.health(scores);
             let counts: serde_json::Value = serde_json::from_str(&js::stringify(&health)).unwrap();
             println!("SUSTAINED_LOADER {counts}");
-            assert!(counts["paired"].as_u64().unwrap() > 0, "no completed paired reply");
+            if paired {
+                assert!(counts["paired"].as_u64().unwrap() > 0, "no completed paired reply");
+            } else {
+                let returned = counts["stored"].as_u64().unwrap();
+                assert!(returned > 0, "no completed stored reply");
+                assert!(returned <= sum(0) as u64, "counted an unfinished stored reply");
+                assert!(returned * 5 >= sum(0) as u64 * 4,
+                    "only {returned} of {} completed replies used stored weights", sum(0));
+            }
             scores.stop();
             updates.unwrap().join().unwrap();
         }

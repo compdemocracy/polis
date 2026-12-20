@@ -8,14 +8,14 @@
 //!   (`POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`, a login granted only
 //!   `polis_routing_latest_reader`; absent, the loader does not start), shared with
 //!   no pool a vote, a comment or a next-comment request uses.
-//! - **An event, or the start of a connection; nothing else.** On every
+//! - **Connect, notices and reconciliation.** On every
 //!   connect the loader first `LISTEN`s on the routing-weights channel, then
 //!   reads every configured chain once, in one statement; so a result that
 //!   lands between the two is either read or notified. Afterwards a
 //!   notification for a configured chain is a hint to read that chain once,
 //!   with the same statement; at most one read per chain is pending at a
-//!   time, so a flood costs one read per chain. No request triggers a read,
-//!   and no timer decides which weights serve.
+//!   time, so a flood costs one read per chain. Periodic metadata checks
+//!   recover missed notices. No request triggers a read.
 //! - **Autocommit, bounded, no retry loop.** The connection never opens a
 //!   transaction (a listener inside one would keep the notification queue
 //!   from being cleaned up), sets TCP keepalives (so a connection that died
@@ -24,15 +24,15 @@
 //!   (`STATEMENT_TIMEOUT`, and a deadline above it). A failed statement or a
 //!   lost connection drops the connection; the next connect waits the named
 //!   backoff after a failed read (`retry_delay_ns`, 30 s doubling to 30
-//!   minutes). While it is down, the plans already held keep serving with
-//!   the update they state; where none is held, a request draws today's way.
+//!   minutes). A missed verification deadline makes lookups miss.
 //! - **Read, check, hold.** The statement returns, per chain, the newest
 //!   result among the chains of that key (the active chain's first, else the
 //!   newest stopped or superseded chain's), and its output only when it is
 //!   no longer than the configured reader accepts. The output's
 //!   SHA-256 is checked, the stored plan read with the draw crate's reader
 //!   (`StoredPlan::read` or `HeldPlan::read_pair`), and its rule checked against the chain's
-//!   configured rule; then it is held with its stated update and chain state.
+//!   configured rule. A stored-weights/1 vote reply also needs the result's
+//!   math tick and last vote timestamp to match the post-commit read.
 //! - **Its own login, and nothing wider.** The connection logs in with the
 //!   loader's own password file (`POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE`;
 //!   absent, the DSN's own password), never the API's. On every connect,
@@ -55,8 +55,8 @@
 //!   internal ids and counts, never a participant, a comment or a weight.
 //!
 //! What it never does: read `math_main` or any math result, parse a
-//! projection, compute or build a plan, read a vote, keep a clock that
-//! decides freshness, or note anything for a request.
+//! projection, compute or build a plan, read a vote or note anything for a
+//! request.
 
 use super::cache::{HeldMeta, PlanRef, Poisoned, RoutingWeightsCache};
 #[cfg(all(test, feature = "db-tests"))]
@@ -66,8 +66,8 @@ use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::{HeldPlan, Refused, StatedUpdate, WeightsKey, retry_delay_ns};
 use polis_routing_draw::chain::{ChainKey, ChainState, NOTIFY_CHANNEL, Notice, routing_chain_key};
 use polis_routing_draw::{
-    DivisiveGicParams, MAX_PREFETCH_BYTES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, SourceId,
-    StoredPlan,
+    DivisiveGicParams, MAX_PREFETCH_BYTES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, ParamSet,
+    SourceId, StoredPlan, rule_text_digest,
 };
 use postgres::Client;
 use sha2::{Digest as _, Sha256};
@@ -169,13 +169,16 @@ FROM want w CROSS JOIN LATERAL ( \
 
 /// Direct primary-key read through `public.math_routing_weights_latest`
 /// (migration 000061), enforcing exact alignment across all key columns so any
-/// mismatch returns a clean miss.
+/// mismatch returns a clean miss. The vote time gets one character beyond
+/// the longest signed i64 so truncation cannot turn overflow into a match.
 pub(crate) const READ_STATEMENT: &str = "\
 WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key)) \
 SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, uuid_send(r.root_job_id) AS root_job_id, \
  r.order_key::int8 AS order_key, r.output_sha256, r.chain_state, \
  CASE WHEN jsonb_typeof(r.facts->'math_tick') = 'number' \
  THEN left(r.facts->>'math_tick', 20) END AS math_tick, \
+ CASE WHEN jsonb_typeof(r.facts->'last_vote_timestamp') = 'number' \
+ THEN left(r.facts->>'last_vote_timestamp', 21) END AS last_vote_timestamp, \
  CASE WHEN jsonb_typeof(r.facts->'skipped_updates') = 'number' \
  THEN left(r.facts->>'skipped_updates', 20) END AS skipped_updates, \
  CASE WHEN jsonb_typeof(r.facts->'plan_source') = 'string' \
@@ -187,6 +190,11 @@ FROM want w CROSS JOIN LATERAL ( \
  FROM public.math_routing_weights_latest v \
  WHERE v.env = $1::text AND v.zid = w.zid AND v.chain_key = w.chain_key \
  LIMIT 1) r";
+
+pub(super) fn stored_weights_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| rule_text_digest(&ParamSet::StoredWeights1.to_plain()))
+}
 
 /// One configured chain: a conversation, the served math label and the
 /// rule's digest (the SHA-256 of its canonical text).
@@ -254,9 +262,10 @@ impl Settings {
 /// What the loader did, counted; evidence only, never a decision.
 #[derive(Debug, Default)]
 pub(crate) struct Stats {
-    // The last reason an exact pair could not be installed. Only the loader
+    // The last reason a plan could not be installed. Only the loader
     // writes it. A live reply reads it only after an unsuccessful lookup.
     pub(super) pair: OnceLock<BTreeMap<i32, AtomicU8>>,
+    pub(super) stored: OnceLock<BTreeMap<i32, AtomicU8>>,
     pub(crate) different_rule_or_label: AtomicU64,
     pub(crate) diagnostic_failures: AtomicU64,
     pub(crate) connects: AtomicU64,
@@ -367,13 +376,23 @@ impl Loader {
         chains: impl IntoIterator<Item = Chain>,
         cache: Arc<RoutingWeightsCache>,
     ) -> Self {
+        let chains: BTreeMap<_, _> = chains.into_iter().map(|c| (c.key(), c)).collect();
+        let stats = Arc::new(Stats::default());
+        let stored: BTreeMap<_, _> = chains
+            .values()
+            .filter(|c| c.rule_digest == stored_weights_digest())
+            .map(|c| (c.zid, AtomicU8::default()))
+            .collect();
+        if !stored.is_empty() {
+            let _ = stats.stored.set(stored);
+        }
         Self {
             pair: None,
             connector,
             env,
-            chains: chains.into_iter().map(|c| (c.key(), c)).collect(),
+            chains,
             cache,
-            stats: Arc::new(Stats::default()),
+            stats,
             stop: Arc::new(AtomicBool::new(false)),
             hooks: Box::new(NoHooks),
             backoff,
@@ -629,6 +648,7 @@ impl Loader {
             .stats
             .pair
             .get()
+            .or_else(|| self.stats.stored.get())
             .and_then(|listed| listed.get(&key.zid))
         {
             value.store(reason as u8, Ordering::Relaxed);
@@ -731,8 +751,8 @@ impl Loader {
             }
             for key in batch {
                 if !seen.contains(key) {
+                    self.missing(key, super::replies::Draw::NoPair);
                     if self.pair.is_some() {
-                        self.missing(key, super::replies::Draw::NoPair);
                         absent.push(*key);
                     }
                     self.refused_meta.remove(key);
@@ -916,7 +936,7 @@ impl Loader {
                 }
                 continue;
             };
-            match cache.install(PlanRef::new(held), part)? {
+            match cache.install(held, part)? {
                 Ok(_) => {
                     installed += 1;
                     self.dirty.remove(&key);
@@ -956,11 +976,9 @@ impl Loader {
         let mut without = 0u64;
         for key in keys.iter().filter(|k| !found.contains(*k)) {
             without += 1;
-            if self.pair.is_some() {
-                self.missing(key, super::replies::Draw::NoPair);
-                if pass_deadline.is_some() {
-                    absent.push(*key);
-                }
+            self.missing(key, super::replies::Draw::NoPair);
+            if self.pair.is_some() && pass_deadline.is_some() {
+                absent.push(*key);
             }
             self.dirty.remove(key);
             self.refused_meta.remove(key);
@@ -1060,7 +1078,7 @@ impl Loader {
     }
 
     /// Decode before reserving the plan's charge or locking for installation.
-    fn held(&self, row: &postgres::Row) -> Option<HeldPlan> {
+    fn held(&self, row: &postgres::Row) -> Option<PlanRef> {
         let chain = self.chains.get(&row_key(row)?)?;
         let meta = self.metadata(row)?;
         if meta.chain_state != ChainState::Active {
@@ -1079,13 +1097,24 @@ impl Loader {
             skipped_updates: skipped_updates(row),
             chain_state: meta.chain_state,
         };
-        decode_plan(
+        let held = decode_plan(
             chain,
             update,
             row.try_get("output").ok()?,
             meta.source,
             self.pair.as_ref(),
-        )
+        )?;
+        // Older results can still be observed. Without a valid vote
+        // time they cannot supply a stored-weights/1 vote reply.
+        let plan = PlanRef::new(held);
+        if chain.rule_digest != stored_weights_digest() {
+            return Some(plan);
+        }
+        let time = row
+            .try_get::<_, &str>("last_vote_timestamp")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        Some(plan.with_last_vote_timestamp(time))
     }
 }
 

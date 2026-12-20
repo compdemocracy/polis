@@ -1,11 +1,13 @@
 //! Keep a draw's outcome beside the response until it is built. In particular,
 //! never count a cache hit, a handback or work that outlived a reply deadline.
-use super::cache::PlanRef;
+use super::cache::{PlanRef, RoutingWeightsCache};
 use super::start::StoredScores;
 use crate::js::{Js, Obj};
 use polis_routing_draw::Fallback;
-use std::sync::OnceLock;
+use polis_routing_draw::cache::{CachedPlan, Lookup, MissReason};
+use polis_routing_draw::chain::ChainState;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Draw {
@@ -20,21 +22,27 @@ pub(crate) enum Draw {
     InconsistentCounts,
     MissingStage,
     Refused,
+    Stored,
+    NoPlan,
+    MathUpdateMoved,
 }
 
 impl Draw {
-    const NAMES: [&'static str; 11] = [
-        "paired",
-        "no_pair",
-        "stale_refresh",
-        "invalid_digest_or_source",
-        "lock_busy",
-        "different_rule_or_label",
-        "inactive_chain",
-        "missing_counts",
-        "inconsistent_counts",
-        "missing_stage",
-        "draw_refused",
+    const NAMES: [(Self, &'static str); 14] = [
+        (Self::Paired, "paired"),
+        (Self::NoPair, "no_pair"),
+        (Self::Stale, "stale_refresh"),
+        (Self::Invalid, "invalid_digest_or_source"),
+        (Self::Busy, "lock_busy"),
+        (Self::DifferentRuleOrLabel, "different_rule_or_label"),
+        (Self::Inactive, "inactive_chain"),
+        (Self::MissingCounts, "missing_counts"),
+        (Self::InconsistentCounts, "inconsistent_counts"),
+        (Self::MissingStage, "missing_stage"),
+        (Self::Refused, "draw_refused"),
+        (Self::Stored, "stored"),
+        (Self::NoPlan, "no_plan"),
+        (Self::MathUpdateMoved, "math_update_moved"),
     ];
 
     pub(crate) fn outcome(pick: Result<i32, Fallback>, counts: Option<(i64, i64)>) -> Self {
@@ -98,8 +106,21 @@ impl Counts {
         for (name, value) in scores.counts() {
             body.set(name, Js::Num(value as f64));
         }
-        for (name, count) in Draw::NAMES.into_iter().zip(&self.draws) {
-            body.set(name, Js::Num(count.load(Ordering::Relaxed) as f64));
+        let stored = scores.is_stored_weights();
+        for (draw, name) in Draw::NAMES {
+            let include = match draw {
+                Draw::Paired
+                | Draw::NoPair
+                | Draw::MissingCounts
+                | Draw::InconsistentCounts
+                | Draw::MissingStage => !stored,
+                Draw::Stored | Draw::NoPlan | Draw::MathUpdateMoved => stored,
+                _ => true,
+            };
+            if include {
+                let count = self.draws[draw as usize].load(Ordering::Relaxed);
+                body.set(name, Js::Num(count as f64));
+            }
         }
         Js::Obj(body)
     }
@@ -111,3 +132,44 @@ pub(crate) static GET: Counts = Counts::new();
 /// None for off, unlisted and legacy misses. Keep the reason for a listed
 /// miss through admission without allocating or asking the cache twice.
 pub(crate) type LivePlan = Result<PlanRef, Draw>;
+
+/// The vote may commit after the loader has stopped serving the plan
+/// admission saw. Only stored-weights/1 checks again at the draw.
+#[derive(Clone)]
+pub(crate) enum PostPlan {
+    Stored {
+        held: PlanRef,
+        cache: Arc<RoutingWeightsCache>,
+    },
+    Other(PlanRef),
+}
+
+impl PostPlan {
+    pub(crate) fn for_draw(&self, update: Option<(i64, i64)>) -> Result<&CachedPlan, Draw> {
+        let (held, cache) = match self {
+            Self::Other(held) => return Ok(held.plan()),
+            Self::Stored { held, cache } => (held, cache),
+        };
+        let expected = held.math_update().ok_or(Draw::Invalid)?;
+        if update != Some(expected) {
+            return Err(Draw::MathUpdateMoved);
+        }
+        if cache.is_stale() {
+            return Err(Draw::Stale);
+        }
+        match cache.lookup(held.key()) {
+            // A new job may have published identical bytes for this update.
+            Lookup::Hit(now) if now.update().chain_state != ChainState::Active => {
+                Err(Draw::Inactive)
+            }
+            Lookup::Hit(now) if now.math_update() != update => Err(Draw::MathUpdateMoved),
+            Lookup::Hit(now) if now.update().output_sha256 != held.update().output_sha256 => {
+                Err(Draw::Stale)
+            }
+            Lookup::Hit(_) => Ok(held.plan()),
+            Lookup::Miss(MissReason::LockBusy) => Err(Draw::Busy),
+            Lookup::Miss(MissReason::LockPoisoned) => Err(Draw::Invalid),
+            Lookup::Miss(_) => Err(Draw::NoPlan),
+        }
+    }
+}

@@ -64,6 +64,14 @@ impl StoredScores {
     /// Scores started for conversation `zid`, holding `stored` when given:
     /// the plan's bytes, its math update and its chain's state.
     pub(crate) fn holding(zid: i32, stored: Option<(&[u8], i64, ChainState)>) -> Arc<Self> {
+        Self::holding_at(zid, stored, Some(0))
+    }
+
+    pub(crate) fn holding_at(
+        zid: i32,
+        stored: Option<(&[u8], i64, ChainState)>,
+        last_vote_timestamp: Option<i64>,
+    ) -> Arc<Self> {
         let scores = Self::waiting();
         let chain = Chain {
             zid,
@@ -82,7 +90,8 @@ impl StoredScores {
                 chain_state,
             };
             let plan = StoredPlan::read(bytes).unwrap();
-            let held = PlanRef::new(HeldPlan::new(chain.key(), update, plan));
+            let held = PlanRef::new(HeldPlan::new(chain.key(), update, plan))
+                .with_last_vote_timestamp(last_vote_timestamp);
             let room = cache.reserve(held.charge()).unwrap().unwrap();
             assert_eq!(cache.install(held, room).unwrap(), Ok(false));
         }
@@ -93,6 +102,11 @@ impl StoredScores {
             stats: Arc::default(),
             stop: Arc::default(),
         };
+        started
+            .stats
+            .stored
+            .set(BTreeMap::from([(zid, Default::default())]))
+            .unwrap();
         assert!(scores.started.set(started).is_ok());
         scores
     }
