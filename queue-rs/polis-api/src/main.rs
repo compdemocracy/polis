@@ -1123,6 +1123,13 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         .await?
     };
     state.post_votes = writer;
+    // Health keeps the first refusal. Check GET before the shared settings,
+    // which may include a different rule inherited from the writer.
+    let next_comment_scores = routing_weights::deploy::allow_next_comment_reply(
+        |key| std::env::var(key).ok(),
+        &routing_weights::replies::GET,
+        routing_weights::start::log(),
+    );
     let live_scores = routing_weights::deploy::allow_live(
         |key| std::env::var(key).ok(),
         routing_weights::start::log(),
@@ -1227,12 +1234,7 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         // disables topical routing; the initial-statement branch bypasses it.
         state.next_comment_plain =
             std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0");
-        if live_scores
-            && std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS")
-                .ok()
-                .as_deref()
-                == Some("1")
-        {
+        if live_scores && next_comment_scores {
             let codes = std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS")
                 .ok()
                 .map(|raw| routing_weights::start::parse_conversation_codes(&raw))
@@ -2570,6 +2572,66 @@ mod health_tests {
             panic!("health must be fixed JSON")
         };
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn next_comment_startup_keeps_ordinary_reads_and_reports_the_refusal() {
+        // Isolate the environment and the process-wide startup reason.
+        const CHILD: &str = "POLIS_NEXT_COMMENT_STARTUP_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let app = startup(None).await.unwrap().app;
+            assert!(app.next_comment_db.is_some());
+            assert!(app.next_comment_plain);
+            assert!(app.next_comment_stored_weights.is_none());
+            let health = json_body(
+                health_response(
+                    &app,
+                    &polis_auth::observability::PROCESS,
+                    true,
+                    "nextComment".into(),
+                    std::iter::empty(),
+                ),
+                200,
+            );
+            assert_eq!(
+                health["nextCommentStoredWeights"],
+                json!({"reason": "missing_next_comment_math_update_check"})
+            );
+            assert!(health.get("postVotesStoredWeights").is_none());
+            return;
+        }
+        let dsn = "postgres://reader@127.0.0.1:9/test";
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "health_tests::next_comment_startup_keeps_ordinary_reads_and_reports_the_refusal",
+                "--nocapture",
+            ])
+            .env_clear()
+            .envs([
+                (CHILD, "1"),
+                ("MATH_ENV", "test"),
+                ("TOPICAL_COMMENT_RATIO", "0"),
+                ("POLIS_API_DB_TRANSPORT", "loopback"),
+                ("POLIS_API_DATABASE_URL", dsn),
+                ("POLIS_API_NEXT_COMMENT_READS", "1"),
+                ("POLIS_API_NEXT_COMMENT_DATABASE_URL", dsn),
+                ("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS", "1"),
+                (
+                    "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS",
+                    "2example00",
+                ),
+                (routing_weights::load::ENV_DATABASE_URL, dsn),
+                (routing_weights::start::ENV_QUEUE_ENV, "scores"),
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("missing_next_comment_math_update_check"),
+            "{stderr}"
+        );
     }
 
     #[test]

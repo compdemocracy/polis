@@ -324,6 +324,27 @@ pub(crate) fn allow_vote_reply(
     admit(result, Some(counts), log)
 }
 
+/// GET cannot check a stored-weights/1 plan against the current math update.
+/// Refuse it before starting a loader or sharing the vote writer's loader.
+pub(crate) fn allow_next_comment_reply(
+    get: impl Fn(&str) -> Option<String>,
+    counts: &replies::Counts,
+    log: load::LogSink,
+) -> bool {
+    if get("POLIS_API_NEXT_COMMENT_READS").as_deref() != Some("1")
+        || get(GET).as_deref() != Some("1")
+    {
+        return false;
+    }
+    let rule = start::rule_text(get("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE").as_deref());
+    let result = if rule == Some(ParamSet::StoredWeights1.to_plain()) {
+        Err("missing_next_comment_math_update_check")
+    } else {
+        Ok(true)
+    };
+    admit(result, Some(counts), log)
+}
+
 pub(crate) fn allow_live(get: impl Fn(&str) -> Option<String>, log: load::LogSink) -> bool {
     let counts = if get("POLIS_API_POST_VOTES").as_deref() == Some("1") {
         Some(&replies::POST)
@@ -355,6 +376,72 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::collections::BTreeMap;
+
+    fn check_next_comment_loader(switch: Option<&str>, rule: Option<&str>, expected: Check<bool>) {
+        let get = |key: &str| match key {
+            "POLIS_API_NEXT_COMMENT_READS" => Some("1".into()),
+            GET => switch.map(str::to_owned),
+            "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE" => rule.map(str::to_owned),
+            _ => panic!("unexpected setting"),
+        };
+        let counts = replies::Counts::default();
+        let (log, lines) = start::tests::lines();
+        assert_eq!(
+            allow_next_comment_reply(get, &counts, log),
+            expected == Ok(true)
+        );
+        let lines = lines.lock().unwrap();
+        if let Err(reason) = expected {
+            assert_eq!(
+                *lines,
+                [serde_json::json!({"event": "routing_weights_not_started", "reason": reason})]
+            );
+            assert_eq!(
+                crate::js::stringify(&counts.refusal().unwrap()),
+                serde_json::json!({"reason": reason}).to_string()
+            );
+        } else {
+            assert!(lines.is_empty());
+            assert!(counts.refusal().is_none());
+        }
+    }
+
+    #[test]
+    fn next_comment_refuses_stored_weights_by_name_or_canonical_text() {
+        for rule in ["stored-weights/1", &ParamSet::StoredWeights1.to_plain()] {
+            check_next_comment_loader(
+                Some("1"),
+                Some(rule),
+                Err("missing_next_comment_math_update_check"),
+            );
+        }
+    }
+
+    #[test]
+    fn next_comment_refuses_the_default_stored_weights_rule() {
+        for rule in [None, Some(""), Some("  ")] {
+            check_next_comment_loader(
+                Some("1"),
+                rule,
+                Err("missing_next_comment_math_update_check"),
+            );
+        }
+    }
+
+    #[test]
+    fn next_comment_allows_the_paired_loader() {
+        let rule = DivisiveGicParams::default().to_plain();
+        check_next_comment_loader(Some("1"), Some(&rule), Ok(true));
+    }
+
+    #[test]
+    fn next_comment_selection_off_leaves_the_loader_off_without_a_refusal() {
+        for switch in [None, Some("0")] {
+            for rule in [None, Some("stored-weights/1")] {
+                check_next_comment_loader(switch, rule, Ok(false));
+            }
+        }
+    }
 
     fn stored_settings() -> BTreeMap<String, String> {
         let rule = ParamSet::StoredWeights1.to_plain();
