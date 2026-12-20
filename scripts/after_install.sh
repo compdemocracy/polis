@@ -234,11 +234,12 @@ comment_writer_refused() {
   return 0
 }
 
-# Compose has resolved quoting and repeated assignments. Only the vote rule
-# selects the reader. Never forward a password-bearing comparison URL.
+# Compose has resolved quoting and repeated assignments. The stored rule
+# also needs a matching job below. Never forward a password-bearing URL.
+STORED_WEIGHTS_RULE='{"rule":"stored-weights/1","params":{},"terms":[]}'
 routing_reader() {
   printf '%s' "$WEB_MODEL" | jq -er --arg next "$NEXT_COMMENT_SELECTED" \
-    --arg stored '{"rule":"stored-weights/1","params":{},"terms":[]}' '
+    --arg stored "$STORED_WEIGHTS_RULE" '
     .services as $s | $s["polis-api-writers"].environment as $w |
     $s["polis-api"].environment as $r |
     $w.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE as $rule |
@@ -249,7 +250,7 @@ routing_reader() {
     if ($url | test("\\Apostgres(ql)?://[^:/@?#[:space:]]+@[^@?#[:space:]]+([?][^#[:space:]]*)?\\z") and
         (test("[?&](password=|[^=&]*%)"; "i") | not) | not)
     then "withdrawn"
-    elif $single then "writer"
+    elif $single then "stored"
     elif $next == "1" and $r.POLIS_API_NEXT_COMMENT_READS == "1" and
          $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS == "1" and
          $w.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule and
@@ -364,6 +365,14 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   fi
   if [ "$POST_VOTES_SELECTED" = 1 ]; then
     READER=$(routing_reader) || READER=""
+    if [ "$READER" = stored ]; then
+      # Compare the whole resolved value in jq so even a final newline
+      # survives the comparison. On a mismatch send only public job inputs.
+      READER=$("${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |
+        jq -er --arg stored "$STORED_WEIGHTS_RULE" '.services["scores-worker"].environment |
+          if .POLIS_JOBS_ROUTING_WORKER == "1" and .POLIS_JOBS_ROUTING_RULES == $stored
+          then "writer" else "job" end' 2>/dev/null) || READER=job
+    fi
     if [ "$READER" = writer ] || [ "$READER" = both ]; then
       routing_password
     elif [ -z "$READER" ] &&

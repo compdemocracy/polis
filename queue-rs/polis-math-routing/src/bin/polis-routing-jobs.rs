@@ -34,7 +34,11 @@ fn check_settings(
         }
     };
     let rule = match (settings.rules.as_slice(), settings.pairs.as_slice()) {
-        ([RuleConfig::StoredWeights1], []) if get(ENV_RULES).as_deref() == Some(&single) => single,
+        ([RuleConfig::StoredWeights1], [])
+            if get(ENV_RULES).is_some_and(|rules| rules.trim() == single) =>
+        {
+            single
+        }
         ([], [pair]) => pair.to_plain(),
         _ => return Err("one_routing_rule_required"),
     };

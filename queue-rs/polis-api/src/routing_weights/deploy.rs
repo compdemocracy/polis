@@ -29,7 +29,7 @@ fn web(get: &impl Fn(&str) -> Option<String>) -> Check<Option<WebRule>> {
         if requested(POST)
             && (vote.contains("stored-weights")
                 || job.contains("stored-weights")
-                || (vote.is_empty() && job.is_empty()))
+                || (vote.is_empty() && !job.contains("divisive-gic")))
         {
             return Ok(Some(WebRule::StoredWeights(vote)));
         }
@@ -401,6 +401,15 @@ mod tests {
             check(&|k| read.get(k).cloned(), || unreachable!()),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn stored_vote_with_an_empty_rule_is_refused_even_with_a_uniform_job() {
+        let mut settings = stored_settings();
+        settings.insert(format!("{POST}_RULE"), String::new());
+        settings.insert(RULES.into(), ParamSet::Uniform1.to_plain());
+        let result = check(&|k| settings.get(k).cloned(), || unreachable!());
+        assert_eq!(result, Err("missing_stored_weights_rule"));
     }
 
     #[test]

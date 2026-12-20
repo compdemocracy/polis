@@ -83,6 +83,10 @@ FAKES = {
     # that line stays last.
     "docker-compose": RECORD
                       + r'''
+if [ "$*" = "-f docker-compose.yml --profile scores-worker config --format json" ]; then
+  printf '%s\n' "$FAKE_SCORES_MODEL"
+  exit
+fi
 if [[ " $* " == *" -f - "* ]]; then
   # Keep each call and its exact stdin together, including repeated calls.
   shopt -s nullglob
@@ -3884,6 +3888,15 @@ def _deployment_files(role, record, writer, workers):
             "service-settings/worker-scope": b"0", "deployed-images.txt": _manifest().encode()}
 
 
+_PAIRED_RULE = (
+    '{"rule":"divisive-gic/1","params":{"h":8,"a":1.0,"p":0.25,"o":0.5,"w":1.0,"m":49.0,"d":20,'
+    '"alpha":0.5,"kappa":20.0,"e":1.0,"c":3.0,"b":0.15,"l":0.6,"s":1.0,"form":"rate",'
+    '"combine":"geomean","usual_rate":"current","k":10,"source_policy":"delphi-shadow",'
+    '"model":"ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384",'
+    '"early":"spread"},"terms":[]}'
+)
+
+
 @pytest.mark.parametrize("case", [
     "off", "shadow", "scores", "export", "repeated", "quoted", "missing", "different",
     "votes", "both", "get-off", "withdrawn", "clear", "directory", "nonempty", "recreated",
@@ -3920,11 +3933,7 @@ exec "$@"
     queue = "POLIS_MATH_QUEUE_DATABASE_URL"
     math = "postgres://math@db.invalid/test"
     next_url = "POLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test"
-    rule = ('{"rule":"divisive-gic/1","params":{"h":8,"a":1.0,"p":0.25,"o":0.5,"w":1.0,"m":49.0,"d":20,'
-            '"alpha":0.5,"kappa":20.0,"e":1.0,"c":3.0,"b":0.15,"l":0.6,"s":1.0,"form":"rate",'
-            '"combine":"geomean","usual_rate":"current","k":10,"source_policy":"delphi-shadow",'
-            '"model":"ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384",'
-            '"early":"spread"},"terms":[]}')
+    rule = _PAIRED_RULE
     scores = [SCORES_WORKER_ON, "POLIS_ROUTING_QUEUE_ENV=scores", "POLIS_JOBS_ROUTING_CONVERSATIONS=1",
               f"POLIS_JOBS_ROUTING_RULES={rule}",
               "POLIS_JOBS_ROUTING_SHADOW_ENV=shadow-test", "POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=4096"]
@@ -4175,6 +4184,7 @@ def test_stored_reader_follows_the_vote_selector_only(tmp_path, monkeypatch, sto
     assert not main[url] and not main["POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE"]
     assert url not in writer
     proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, env_extra=record,
+                        fakes={"FAKE_SCORES_MODEL": _scores_model(record)},
                         writer_env=writer, main_writer_env=main, shadow_env=env("polis-api-shadow"),
                         previous_password=b"previous", previous_env=f"{vote}=1\n{vote}_RULE={_STORED_RULE}\n".encode())
     assert proc.returncode == 0, proc.stderr
@@ -4210,3 +4220,65 @@ def test_stored_reader_follows_the_vote_selector_only(tmp_path, monkeypatch, sto
     assert settings["POLIS_API_ROUTING_WEIGHTS_ENV"] == values["POLIS_ROUTING_QUEUE_ENV"]
     for key in ("POLIS_API_ROUTING_PLAN_CACHE_BYTES", "POLIS_API_ROUTING_MAX_STALE_SECS"):
         assert settings[key] == values[key]
+
+
+@pytest.mark.parametrize("enabled,job", [
+    pytest.param("1", _PAIRED_RULE, id="paired"),
+    pytest.param("1", _STORED_RULE + "\n" + _PAIRED_RULE, id="mixed"),
+    pytest.param("1", _STORED_RULE.replace("stored-weights", "uniform"), id="uniform"),
+    pytest.param(None, None, id="absent"),
+    pytest.param("0", _STORED_RULE, id="disabled"),
+    pytest.param("1", _STORED_RULE + "\n", id="trailing-newline"),
+])
+def test_stored_writer_requires_one_matching_scores_job(tmp_path, monkeypatch, stored_writer_commands, enabled, job):
+    from test_compose_math_env import _environment, _interpolate
+
+    vote = "POLIS_API_POST_VOTES_STORED_WEIGHTS"
+    rules = "POLIS_JOBS_ROUTING_RULES"
+    worker = "POLIS_JOBS_ROUTING_WORKER"
+    values = {
+        "RUST_API_ROUTES": "postVotes",
+        "POLIS_API_POST_VOTES": "1",
+        "POLIS_API_POST_VOTES_CONVERSATIONS": "2example00",
+        vote: "1", vote + "_RULE": _STORED_RULE, vote + "_CONVERSATIONS": "2example00",
+        "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL": "postgres://reader@db.invalid/test",
+    }
+    if enabled is not None:
+        values.update(_STORED_JOB)
+        values[worker] = enabled
+    record = "\n".join(f"{k}={v}" for k, v in values.items())
+    if job is not None:
+        # The earlier canonical assignment must not win over the resolved job.
+        record += f"\n{rules}={json.dumps(job)}"
+        values[rules] = job
+    marker = "fixture-only-reader"
+    monkeypatch.setitem(FAKES, "aws", FAKES["aws"].replace(
+        '"dbname":"d"', f'"dbname":"d","routing_weights_password":"{marker}"'))
+
+    def env(service):
+        return _environment("docker-compose.yml", service, values)
+
+    model = _scores_model(record)
+    assert json.loads(model)["services"]["scores-worker"]["environment"][rules] == (job or "")
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="postVotes", env_extra=record,
+                        fakes={"FAKE_SCORES_MODEL": model},
+                        writer_env=env("polis-api-writers"), main_writer_env={**values, **env("polis-api")},
+                        shadow_env=env("polis-api-shadow"), previous_password=b"previous")
+    assert proc.returncode == 0, proc.stderr
+    assert "-f docker-compose.yml --profile scores-worker config --format json" in _calls(log, "docker-compose")
+    assert marker not in proc.stdout + proc.stderr + "\n".join(log)
+    assert not _calls(log, "chown")
+    assert not any("routing_weights_password" in call for call in _calls(log, "jq"))
+    assert _generated_files(_box_dir(tmp_path).parent) == _deployment_files("server", record, True, [])
+    starts = [*UNCHANGED["server"], "-f - " + POLIS_API_UP, "-f - " + WRITERS_UP]
+    assert _service_starts(log) == [COMPOSE_FILES + start for start in starts]
+    override = (tmp_path / "writer-start.json").read_bytes()
+    assert override == (tmp_path / "api-check.json").read_bytes()
+    services = json.loads(override)["services"]
+    assert set(services) == {"polis-api-writers"}
+    writer = services["polis-api-writers"]
+    assert "volumes" not in writer
+    settings = {k: _interpolate(v, values) for k, v in writer["environment"].items()}
+    assert not any(k.startswith("POLIS_API_ROUTING_") for k in settings)
+    assert settings[worker] == (enabled or "")
+    assert settings[rules] == (job or "")

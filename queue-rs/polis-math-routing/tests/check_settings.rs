@@ -42,13 +42,13 @@ fn the_job_alone_requires_one_exact_rule_and_every_update() -> std::io::Result<(
     let pair = DivisiveGicParams::default().to_plain();
     let other = RuleConfig::Uniform1.to_plain();
     check(&single, "1", "", None)?;
+    check(&format!(" {single}"), "1", "", None)?;
+    check(&format!("{single}\n"), "1", "", None)?;
     check(&pair, "1", "", None)?;
     for rules in [
         format!("{single}\n{pair}"),
         format!("{pair}\n{single}"),
         format!("{single}\n{other}"),
-        format!(" {single}"),
-        format!("{single}\n"),
         other,
     ] {
         check(&rules, "1", "", Some("one_routing_rule_required"))?;
