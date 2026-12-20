@@ -545,11 +545,119 @@ fn routing_weights_output_names_every_input_and_the_skipped_count() {
     assert_eq!(record.manifest_sha256, second.manifest_digest);
     assert_eq!(
         row.facts,
-        json!({"math_tick": 5, "skipped_updates": 3, "weights": 3, "stored_map": true})
+        json!({
+            "math_tick": 5, "skipped_updates": 3, "weights": 3, "stored_map": true,
+            "last_vote_timestamp": 1005
+        })
     );
     // No participant of the document (11, 12, 15) is in what was stored.
     let text = String::from_utf8(record.bytes()).unwrap();
     assert!(!text.contains("in-conv") && !text.contains("members"));
+}
+
+#[test]
+fn tick_zero_without_priorities_publishes_an_absent_map() {
+    let mut db = Db::new();
+    let mut data = document(0);
+    data.as_object_mut().unwrap().remove("comment-priorities");
+    db.python(0, &data);
+    db.su
+        .batch_execute("UPDATE math_main SET modified=NULL")
+        .unwrap();
+    let job = admit_one(&db);
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(run_queued(&mut worker), [job.job_id]);
+    let result = db.result(job.job_id);
+    let plan = read_plan(&result);
+    assert!(matches!(
+        plan.body(),
+        StoredBody::StoredWeights {
+            map: None,
+            entries: 0
+        }
+    ));
+    assert_eq!(result.facts["math_tick"], 0);
+    assert_eq!(result.facts["stored_map"], false);
+    assert_eq!(result.facts["weights"], 0);
+    assert_eq!(plan.source().as_str(), db.record(job.job_id).plan_source);
+}
+
+#[test]
+fn restart_after_skipped_updates_keeps_the_capture_despite_same_tick_replacement() {
+    use polis_math_routing::{capture::RoutingCapture, decode};
+
+    let mut db = Db::new();
+    let rule = RuleConfig::StoredWeights1;
+    let (_, mut worker) = db.program(&[rule]);
+    db.python(2, &document(2));
+    let first = admit_one(&db);
+    assert_eq!(run_queued(&mut worker), [first.job_id]);
+
+    let mut data = document(6);
+    data["tids"] = json!([3, 7, 1, 12]);
+    data["pca"]["comment-extremity"] = json!([0.5, 0.0, 1.25, 0.0]);
+    data["group-votes"]["0"]["votes"]["12"] = json!({"A": 0, "D": 0, "S": 0});
+    data["comment-priorities"]["12"] = json!(0.125);
+    data["comment-priorities"]["1"] = json!(2.75); // metadata
+    db.python(6, &data);
+    let second = admit_one(&db);
+    drop(worker);
+
+    // Even the row times match. Only the captured projection distinguishes them.
+    let mut replaced = data.clone();
+    replaced["comment-priorities"]["12"] = json!(0.5);
+    db.python(6, &replaced);
+    let current =
+        RoutingCapture::read(&mut db.su, ZID, LABEL, settings(&[rule]).max_capture_bytes).unwrap();
+    let frames = decode::frames(&current, &rule, &SourceLimits::default()).unwrap();
+    let (_, mut restarted) = db.program(&[rule]);
+    assert_eq!(run_queued(&mut restarted), [second.job_id]);
+    let row = db.result(second.job_id);
+    let plan = read_plan(&row);
+    assert_eq!(stored_scores(&plan), priorities(&data));
+    assert_ne!(plan.source(), frames.source());
+    assert_eq!(row.facts["skipped_updates"], 3);
+    assert_eq!(row.facts["math_tick"], 6);
+    assert_eq!(db.record(second.job_id).plan_source, plan.source().as_str());
+    nothing_due(&db);
+}
+
+#[test]
+fn a_changed_priority_stops_the_job_without_publishing_or_notifying() {
+    let mut db = Db::new();
+    let mut listener = Listener::new(&db);
+    db.python(2, &document(2));
+    let job = admit_one(&db);
+    let mut step = RoutingStep::new(SourceLimits::default());
+    step.change_stored_weights = Some(|bytes| {
+        // Change the low bit of the last number, leaving both source ids intact.
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(StoredPlan::read(bytes).is_ok());
+    });
+    let mut worker = db.worker_with(Box::new(step));
+    let notices = Arc::new(Notices::default());
+    worker.after_commit(program::notify(notices.clone()));
+    let reason = "routing_stored_weights_mismatch";
+    assert_eq!(
+        worker.pass().unwrap(),
+        Pass::Ran {
+            job_id: job.job_id,
+            outcome: Outcome::Failed {
+                code: reason.into(),
+                state: "dead".into()
+            },
+        }
+    );
+    let chain = db.chain(job.root_job_id);
+    assert_eq!(chain.state, ChainState::Stopped);
+    assert_eq!(chain.last_failure_reason.as_deref(), Some(reason));
+    assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_routing_weights_latest"),
+        0
+    );
+    assert_eq!(counts(&notices), (0, 0, 0));
+    listener.nothing_more(&mut db);
 }
 
 /// Routing's step, with something done to the job while it computes.
@@ -2775,6 +2883,75 @@ fn a_connection_lost_under_the_notice_changes_nothing() {
     listener.next();
     assert_eq!(listener.newest().0, 2);
     assert_eq!(counts(&told), (1, 1, 0));
+}
+
+// Keep this database alive through the API's cold load, vote and reply.
+#[test]
+#[ignore = "cross-package test with the API test binary and a disposable Postgres"]
+fn published_stored_weights_reach_the_vote_reply() {
+    let mut db = Db::new();
+    db.su
+        .batch_execute(
+            "UPDATE conversations SET is_active=true WHERE zid=1;
+             INSERT INTO zinvites(zid,zinvite) VALUES (1,'2example00');
+             INSERT INTO participants(zid,uid) SELECT zid,owner FROM conversations WHERE zid=1;
+             INSERT INTO comments(zid,pid,uid,txt,lang,created)
+             SELECT zid,pid,uid,'Comment '||t,'en',10+t
+             FROM participants CROSS JOIN generate_series(0,2) t WHERE zid=1 ORDER BY t",
+        )
+        .unwrap();
+    db.python(7, &json!({"comment-priorities":{"1":2.0,"2":1.5}}));
+    let (mut program, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    program.admit(&mut worker, &mut Pace::none()).unwrap();
+    let ran = run_queued(&mut worker);
+    assert_eq!(ran.len(), 1);
+    let latest: Uuid = db.scalar(
+        "SELECT job_id FROM math_routing_weights_latest WHERE env=$1 AND zid=$2 AND chain_key=$3",
+        &[&ENV, &ZID, &stored_key().to_hex()],
+    );
+    assert_eq!(latest, ran[0]);
+
+    let reader = format!("{}_reader", db.name);
+    db.su
+        .batch_execute(&format!(
+            "CREATE ROLE {reader} LOGIN IN ROLE polis_routing_latest_reader"
+        ))
+        .unwrap();
+    let child = Command::new(env!("CARGO"))
+        .current_dir(repository().join("queue-rs"))
+        .args([
+            "test",
+            "--locked",
+            "-j",
+            "4",
+            "-p",
+            "polis-api",
+            "--bin",
+            "polis-api",
+            "--features",
+            "db-tests",
+            "--",
+            "--ignored",
+            "--exact",
+            "post_votes::tests::stored_reply::vote_with_the_scores_workers_stored_weights",
+        ])
+        .env(
+            "PUBLISHED_STORED_WEIGHTS_TEST_URL",
+            url_for(&db.name, "postgres"),
+        )
+        .env(
+            "PUBLISHED_STORED_WEIGHTS_READER_URL",
+            url_for(&db.name, &reader),
+        )
+        .output();
+    db.su.batch_execute(&format!("DROP ROLE {reader}")).unwrap();
+    let child = child.unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
 }
 
 // The paired selector, including a cold web read with no notification.

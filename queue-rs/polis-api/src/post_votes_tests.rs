@@ -832,6 +832,9 @@ mod candidates;
 #[path = "post_votes_paired_tests.rs"]
 mod paired;
 
+#[path = "post_votes_stored_reply_tests.rs"]
+mod stored_reply;
+
 #[test]
 fn vote_language_startup_requires_provider_off() {
     const CHILD: &str = "POLIS_VOTE_LANGUAGE_STARTUP_TEST";

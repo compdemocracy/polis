@@ -441,6 +441,58 @@ fn loader_reads_the_newest_result_among_the_keys_chains_in_one_statement() {
     let _ = key();
 }
 
+#[test]
+fn stored_weights_hold_only_integer_vote_times_with_their_tick() {
+    use serde_json::json;
+    let db = Db::new();
+    let cases = [
+        (json!({"last_vote_timestamp": 0}), Some(0)),
+        (json!({"last_vote_timestamp": i64::MIN}), Some(i64::MIN)),
+        (json!({"last_vote_timestamp": i64::MAX}), Some(i64::MAX)),
+        (json!({}), None),
+        (json!({"last_vote_timestamp": null}), None),
+        (json!({"last_vote_timestamp": "7"}), None),
+        (json!({"last_vote_timestamp": 7.5}), None),
+        (json!({"last_vote_timestamp": u64::MAX}), None),
+    ];
+    let mut chains = Vec::new();
+    let mut su = db.su();
+    let output = stored_weights_bytes("plan-source/1:time", 2);
+    for (n, (mut facts, _)) in (1u8..).zip(cases.iter().cloned()) {
+        let chain = Chain {
+            zid: ZID + i32::from(n),
+            ..chain()
+        };
+        db.chain_of(&chain, n, "active");
+        facts["math_tick"] = json!(0);
+        insert_output(
+            &mut su,
+            At {
+                chain: &chain,
+                root: n,
+                job: 100 + n,
+                order_key: i64::from(n),
+            },
+            &output,
+            &facts,
+        );
+        chains.push(chain);
+    }
+    let run = Running::start_chains(db.connector(), chains.clone(), 64 * 1024 * 1024, None, None);
+    run.wait("all results", |r| !r.cache.is_stale());
+    for (chain, (facts, expected)) in chains.iter().zip(cases) {
+        let Lookup::Hit(plan) = run.cache.locked().unwrap().lookup(&chain.key()) else {
+            panic!("missing result for {facts}");
+        };
+        assert_eq!(plan.update().math_tick, Some(0));
+        assert_eq!(
+            plan.math_update(),
+            expected.map(|time| (0, time)),
+            "{facts}"
+        );
+    }
+}
+
 /// After a tick reset the active chain is served, even with a smaller
 /// order key than the superseded chain's.
 #[test]

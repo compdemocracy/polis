@@ -31,13 +31,23 @@ fn verify_ns(at: Instant) -> u64 {
     u64::try_from(ns).unwrap_or(u64::MAX).max(1)
 }
 
-/// A held plan, shared with whatever request is drawing with it.
+/// A held plan and its update, shared with whoever is drawing with it.
+/// Keep the vote time with the same handle as the tick, including when
+/// another result replaces this one during a request.
 #[derive(Clone, Debug)]
-pub(crate) struct PlanRef(Arc<HeldPlan>);
+pub(crate) struct PlanRef(Arc<HeldPlan>, Option<i64>);
 
 impl PlanRef {
     pub(crate) fn new(held: HeldPlan) -> Self {
-        Self(Arc::new(held))
+        Self(Arc::new(held), None)
+    }
+
+    pub(crate) fn with_last_vote_timestamp(self, time: Option<i64>) -> Self {
+        Self(self.0, time)
+    }
+
+    pub(crate) fn math_update(&self) -> Option<(i64, i64)> {
+        self.update().math_tick.zip(self.1)
     }
 }
 

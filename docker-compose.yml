@@ -908,8 +908,8 @@ services:
   # `routing_weights`. For each conversation in POLIS_JOBS_ROUTING_CONVERSATIONS,
   # and no other, an update math-python writes is followed by one job that
   # stores every comment's score under each rule in POLIS_JOBS_ROUTING_RULES, and
-  # each stored result by one NOTIFY. Nothing serves those scores: the next
-  # comment is chosen as before. It is a process of its own, so a score never
+  # each stored result by one NOTIFY. Starting this job alone leaves the
+  # next comment unchanged. It is a process of its own, so a score never
   # waits behind a PCA job and a hung math step cannot stop it. OFF:
   # profile-gated; the deploy hook starts it on the Delphi box only on the exact
   # line POLIS_JOBS_ROUTING_WORKER=1, and the process exits 0 at once unless that
@@ -1066,7 +1066,7 @@ services:
       # Only the selected report service's deployment override supplies its login.
       - POLIS_API_DELPHI_TOPIC_REPORT_DATABASE_URL=
       # Comparison stays on the vote shadow. Only the paired deployment
-      # override supplies the live services with a scores connection.
+      # override can supply this read service with a scores connection.
       - POLIS_API_ROUTING_COMPARE_CONVERSATIONS=
       - POLIS_API_ROUTING_COMPARE_RULE=
       - POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=
@@ -1188,7 +1188,8 @@ services:
       - POLIS_API_POST_VOTES_WAIT=${POLIS_API_POST_VOTES_WAIT:-}
       - POLIS_API_POST_VOTES_CONVERSATIONS=${POLIS_API_POST_VOTES_CONVERSATIONS:-}
       # The writer checks both selections but never receives the live GET
-      # switch or its pool. Only a deployment override supplies the login.
+      # switch or its pool. For stored-weights/1 the deploy hook adds the
+      # reader connection and read-only mount to this service alone.
       - POLIS_API_POST_VOTES_STORED_WEIGHTS=${POLIS_API_POST_VOTES_STORED_WEIGHTS:-}
       - POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE=${POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE:-}
       - POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS=${POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS:-}

@@ -14,6 +14,15 @@ use std::time::{Duration, Instant};
 
 /// A stored-weights plan's bytes in the stored layout: `n` comments.
 pub(super) fn stored_weights_bytes(source: &str, n: u32) -> Vec<u8> {
+    let priorities = (0..n).map(|i| (i + 1, f64::from(i + 1) * 0.5));
+    stored_weights_for(source, priorities)
+}
+
+pub(super) fn stored_weights_for(
+    source: &str,
+    priorities: impl ExactSizeIterator<Item = (u32, f64)>,
+) -> Vec<u8> {
+    let n = u32::try_from(priorities.len()).unwrap();
     let plain = ParamSet::StoredWeights1.to_plain();
     let mut b = vec![u8::try_from(STORED_FORMAT.len()).unwrap()];
     b.extend_from_slice(STORED_FORMAT.as_bytes());
@@ -29,10 +38,10 @@ pub(super) fn stored_weights_bytes(source: &str, n: u32) -> Vec<u8> {
     b.extend_from_slice(map_source.as_bytes());
     b.push(0);
     b.extend_from_slice(&n.to_be_bytes());
-    for id in 1..=n {
+    for (id, weight) in priorities {
         b.extend_from_slice(&id.to_be_bytes());
         b.push(0);
-        b.extend_from_slice(&(f64::from(id) * 0.5).to_bits().to_be_bytes());
+        b.extend_from_slice(&weight.to_bits().to_be_bytes());
     }
     b
 }

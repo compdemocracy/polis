@@ -6,24 +6,28 @@ role=$(cat /etc/app-info/service_type.txt)
 compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "$@"; }
 # Report each live service once, independently of deployment readiness.
 routing_report() {
-  local service=$1 answer
+  local service=$1 answer status=0
   local -a command=(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml)
   if [ "$service" = scores-worker ]; then
     # Bound config and exec together. Old binaries ignore the check
     # argument, so keep the worker disabled in the check process.
     command=(bash -eo pipefail -c '
-      paired=$("$@" --profile scores-worker config --format json |
-        jq -r ".services[\"scores-worker\"].environment.POLIS_JOBS_ROUTING_RULES // \"\" | contains(\"divisive-gic\")")
-      if [ "$paired" = false ]; then echo unpaired; exit 0; fi
-      [ "$paired" = true ] || exit 1
+      selected=$("$@" --profile scores-worker config --format json |
+        jq -r ".services[\"scores-worker\"].environment.POLIS_JOBS_ROUTING_RULES // \"\" | contains(\"divisive-gic\") or contains(\"stored-weights\")")
+      if [ "$selected" = false ]; then echo off; exit 0; fi
+      [ "$selected" = true ] || exit 1
       exec "$@" exec -T -e POLIS_JOBS_ROUTING_WORKER=0 scores-worker polis-routing-jobs --check-routing-settings 1
     ' bash "${command[@]}")
   else
     command+=(exec -T -e POLIS_API_ROLE=check-routing "$service" /usr/local/bin/polis-api --check-routing-settings)
   fi
-  answer=$(timeout -k 5 10 "${command[@]}" </dev/null 2>/dev/null) || answer=""
-  if [ "$service" = scores-worker ] && [ "$answer" = unpaired ]; then return 0; fi
-  if [[ "$answer" = "routing settings ok" || "$answer" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then
+  answer=$(timeout -k 5 10 "${command[@]}" </dev/null 2>/dev/null) || status=$?
+  if [ "$status" = 0 ] && [ "$service" = scores-worker ] && [ "$answer" = off ]; then return 0; fi
+  # A worker can exit nonzero with a named refusal. Never accept a partial
+  # answer from a timeout, or an ok line from a failed command.
+  if [[ "$status" = 0 && "$answer" = "routing settings ok" ]] ||
+     [[ ( "$status" = 0 || ( "$service" = scores-worker && "$status" = 2 ) ) &&
+        "$answer" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then
     echo "$service: $answer"
   else
     echo "$service: routing settings refused check_unavailable"
@@ -34,10 +38,20 @@ routing_validation() {
     if grep -qx 'POLIS_JOBS_ROUTING_WORKER=1' .env 2>/dev/null; then
       routing_report scores-worker
     fi
-  elif [ "$role" = server ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]' .env; then
-    grep -Eq '^[[:space:]]*(export[[:space:]]+)?(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)[[:space:]]*=.*divisive-gic' .env 2>/dev/null || return 0
-    if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
-    if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then routing_report polis-api; fi
+  elif [ "$role" = server ]; then
+    local setting='^[[:space:]]*(export[[:space:]]+)?'
+    local requested='(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]'
+    local rule='[[:space:]]*=.*'
+    # A stored vote rule never selects a GET check, even if the job differs.
+    if grep -Eq "${setting}POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE${rule}stored-weights" .env 2>/dev/null ||
+       { grep -Eq "${setting}POLIS_JOBS_ROUTING_RULES${rule}stored-weights" .env 2>/dev/null &&
+         grep -Eq "${setting}POLIS_API_POST_VOTES_STORED_WEIGHTS${requested}" .env; }; then
+      if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
+    elif grep -Eq "${setting}POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS${requested}" .env 2>/dev/null &&
+         grep -Eq "${setting}(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)${rule}divisive-gic" .env; then
+      if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
+      if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then routing_report polis-api; fi
+    fi
   fi
 }
 # The Delphi box must run exactly the services that the deploy hook beside this

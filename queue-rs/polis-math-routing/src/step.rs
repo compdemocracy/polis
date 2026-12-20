@@ -38,7 +38,7 @@ use polis_queue_adapter::jobs::math::{MathKind, Read, Step, StepFailure};
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::sha256_hex;
 use polis_queue_adapter::shadow;
-use polis_routing_draw::{StoredBody, StoredPlan};
+use polis_routing_draw::{StoredBody, StoredPlan, StoredWeight, StoredWeights};
 use polis_routing_plan::{
     BuildRefusal, CommentId, DivisiveGicParams, NearbyLimits, NeededFrame, NeighbourLists,
     PairPlan, ParamSet, Plan, RuleConfig, SourceLimits,
@@ -203,6 +203,9 @@ pub struct RoutingStep {
     limits: SourceLimits,
     code_digest: String,
     settings: Option<ScoreSettings>,
+    /// Tests can change a valid output before the worker reads it back.
+    #[cfg(any(test, feature = "jobs-integration"))]
+    pub change_stored_weights: Option<fn(&mut [u8])>,
 }
 
 impl RoutingStep {
@@ -224,6 +227,8 @@ impl RoutingStep {
             limits,
             code_digest,
             settings: None,
+            #[cfg(any(test, feature = "jobs-integration"))]
+            change_stored_weights: None,
         }
     }
 
@@ -347,15 +352,33 @@ impl RoutingStep {
             return Err(permanent("routing_capture_mismatch"));
         }
         let rule = rule_of(&m.rule).ok_or_else(|| permanent("routing_rule_unreadable"))?;
-        let frames = decode::frames(&capture, &rule, &self.limits).map_err(|refusal| {
+        self.score_single(&capture, &rule)
+    }
+
+    fn score_single(
+        &self,
+        capture: &RoutingCapture,
+        rule: &RuleConfig,
+    ) -> Result<Scored, StepFailure> {
+        let frames = decode::frames(capture, rule, &self.limits).map_err(|refusal| {
             permanent(&format!(
                 "routing_frames_{}",
                 code_name(&decode::refusal_name(&refusal))
             ))
         })?;
-        let plan = Plan::build(&frames, &rule)
+        let plan = Plan::build(&frames, rule)
             .map_err(|refusal| permanent(&format!("routing_plan_{}", build_refusal(refusal))))?;
         let output = plan.to_stored();
+        #[cfg(any(test, feature = "jobs-integration"))]
+        let output = {
+            let mut bytes = output;
+            if *rule == RuleConfig::StoredWeights1
+                && let Some(change) = self.change_stored_weights
+            {
+                change(&mut bytes);
+            }
+            bytes
+        };
         // What a program that only draws will read, read here as it will: a
         // result it would refuse is never stored.
         let back = StoredPlan::read(&output)
@@ -366,8 +389,15 @@ impl RoutingStep {
         let mut facts = json!({});
         match back.body() {
             StoredBody::StoredWeights { map, entries } => {
+                if back.source() != frames.source()
+                    || map.as_ref().is_some_and(|m| m.source() != back.source())
+                    || !matches_priorities(capture, map.as_ref(), *entries)
+                {
+                    return Err(permanent("routing_stored_weights_mismatch"));
+                }
                 facts["weights"] = json!(entries);
                 facts["stored_map"] = json!(map.is_some());
+                facts["last_vote_timestamp"] = json!(capture.t());
             }
             StoredBody::Uniform => {}
             StoredBody::Floor(f) => {
@@ -381,6 +411,33 @@ impl RoutingStep {
             source: plan.source().as_str().to_owned(),
             facts,
         })
+    }
+}
+
+// Compare with the capture itself, independently of the plan builder. The
+// stored reader has checked that ids are unique and counted every entry.
+// A missing math key becomes JSON null in the capture, distinct from {}.
+fn matches_priorities(
+    capture: &RoutingCapture,
+    map: Option<&StoredWeights>,
+    entries: usize,
+) -> bool {
+    match (capture.field("comment-priorities"), map) {
+        (Some(Value::Null), None) => entries == 0,
+        (Some(Value::Object(values)), Some(map)) => {
+            values.len() == entries
+                && map.entries().all(|(id, weight)| {
+                    match (values.get(&id.get().to_string()), weight) {
+                        (Some(Value::Null), StoredWeight::Null)
+                        | (Some(Value::Bool(false)), StoredWeight::False) => true,
+                        (Some(Value::Number(n)), StoredWeight::Number(x)) => {
+                            n.as_f64().map(f64::to_bits) == Some(x.to_bits())
+                        }
+                        _ => false,
+                    }
+                })
+        }
+        _ => false,
     }
 }
 
@@ -633,6 +690,129 @@ mod tests {
         settings,
     };
     use polis_routing_draw::{Column, DivisiveGicSettings, params::EarlyTerm};
+
+    fn captured(priorities: Value, modified: Option<i64>) -> RoutingCapture {
+        captured_at(0, 90, priorities, modified)
+    }
+
+    fn captured_at(tick: i64, t: i64, priorities: Value, modified: Option<i64>) -> RoutingCapture {
+        let projection = json!({
+            "tids": [3, 7, 12], "meta-tids": [7],
+            "pca": {"comment-extremity": null},
+            "base-clusters": null, "group-clusters": null,
+            "group-votes": {"0": {"n-members": 3, "votes": {
+                "3": {"A": 2, "D": 0, "S": 2},
+                "7": {"A": 0, "D": 1, "S": 2},
+                "12": {"A": 0, "D": 0, "S": 0}
+            }}},
+            "comment-priorities": priorities
+        });
+        RoutingCapture::from_row(5, "example", tick, t, modified, &projection.to_string())
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn copy(capture: &RoutingCapture) -> Scored {
+        RoutingStep::new(SourceLimits::default())
+            .score_single(capture, &RuleConfig::StoredWeights1)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    #[test]
+    fn stored_weights_publish_the_captured_last_vote_timestamp() {
+        for capture in [
+            captured_at(0, 90, Value::Null, None),
+            captured_at(5, 1_700_000_000_123, json!({"3": 1.5}), Some(105)),
+        ] {
+            let facts = copy(&capture).facts;
+            assert_eq!(facts["last_vote_timestamp"].as_i64(), Some(capture.t()));
+        }
+    }
+
+    #[test]
+    fn tick_zero_keeps_a_missing_map_distinct_from_an_empty_map() {
+        let absent = captured(Value::Null, None);
+        let empty = captured(json!({}), Some(0));
+        for (capture, other, present) in [(&absent, &empty, false), (&empty, &absent, true)] {
+            let scored = copy(capture);
+            let plan = StoredPlan::read(&scored.output).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(plan.stored_weights().is_some(), present);
+            assert_eq!(scored.facts["stored_map"], present);
+            assert_eq!(scored.facts["weights"], 0);
+            assert!(!matches_priorities(other, plan.stored_weights(), 0));
+        }
+    }
+
+    #[test]
+    fn metadata_and_a_new_comment_with_zero_counts_keep_their_captured_priorities() {
+        let priorities = json!({"3": 0.1, "7": 2.25, "12": -0.0, "15": false, "20": null});
+        let capture = captured(priorities.clone(), Some(100));
+        let scored = copy(&capture);
+        let plan = StoredPlan::read(&scored.output).unwrap_or_else(|e| panic!("{e:?}"));
+        let Some(map) = plan.stored_weights() else {
+            panic!("missing map")
+        };
+        assert_eq!(map.entries().count(), 5);
+        assert_eq!(map.get(CommentId::new(7)), Some(StoredWeight::Number(2.25)));
+        let Some(StoredWeight::Number(new)) = map.get(CommentId::new(12)) else {
+            panic!("missing new comment")
+        };
+        assert_eq!(new.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(map.get(CommentId::new(15)), Some(StoredWeight::False));
+        assert_eq!(map.get(CommentId::new(20)), Some(StoredWeight::Null));
+        let matches = |p| matches_priorities(&captured(p, Some(100)), Some(map), 5);
+        for (id, value) in [
+            ("12", json!(0.0)),
+            ("15", Value::Null),
+            ("20", json!(false)),
+        ] {
+            let mut changed = priorities.clone();
+            changed[id] = value;
+            assert!(!matches(changed));
+        }
+        let Value::Object(mut changed) = priorities else {
+            panic!("expected an object")
+        };
+        changed.remove("20");
+        assert!(!matches(Value::Object(changed.clone())));
+        changed.insert("21".into(), Value::Null);
+        assert!(!matches(Value::Object(changed.clone())));
+        changed.insert("20".into(), Value::Null);
+        assert!(!matches(Value::Object(changed)));
+    }
+
+    #[test]
+    fn a_same_tick_replacement_can_add_a_priority_for_a_new_comment() {
+        let original = captured(json!({"3": 1.5, "7": 0.25}), Some(100));
+        let replacement = captured(json!({"3": 1.5, "7": 0.25, "12": 2.0}), Some(100));
+        let first = copy(&original);
+        let second = copy(&replacement);
+        assert_ne!(first.source, second.source);
+        let before = StoredPlan::read(&first.output).unwrap_or_else(|e| panic!("{e:?}"));
+        let after = StoredPlan::read(&second.output).unwrap_or_else(|e| panic!("{e:?}"));
+        let new_comment = |plan: &StoredPlan| {
+            plan.stored_weights()
+                .and_then(|m| m.get(CommentId::new(12)))
+        };
+        assert_eq!(new_comment(&before), None);
+        assert_eq!(new_comment(&after), Some(StoredWeight::Number(2.0)));
+    }
+
+    #[test]
+    fn a_readable_output_one_bit_away_refuses_the_step() {
+        let mut step = RoutingStep::new(SourceLimits::default());
+        step.change_stored_weights = Some(|bytes| {
+            // The only entry ends in a big-endian double.
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+            assert!(StoredPlan::read(bytes).is_ok());
+        });
+        let capture = captured(json!({"3": 1.5}), Some(100));
+        assert_eq!(
+            step.score_single(&capture, &RuleConfig::StoredWeights1)
+                .err(),
+            Some(StepFailure::permanent("routing_stored_weights_mismatch"))
+        );
+    }
 
     fn example(params: DivisiveGicParams) -> PairCapture {
         PairCapture {

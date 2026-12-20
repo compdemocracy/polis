@@ -234,19 +234,23 @@ comment_writer_refused() {
   return 0
 }
 
-# Compose has resolved quoting and repeated assignments. Only the vote rule
-# selects the reader. Never forward a password-bearing comparison URL.
+# Compose has resolved quoting and repeated assignments. The stored rule
+# also needs a matching job below. Never forward a password-bearing URL.
+STORED_WEIGHTS_RULE='{"rule":"stored-weights/1","params":{},"terms":[]}'
 routing_reader() {
-  printf '%s' "$WEB_MODEL" | jq -er --arg next "$NEXT_COMMENT_SELECTED" '
+  printf '%s' "$WEB_MODEL" | jq -er --arg next "$NEXT_COMMENT_SELECTED" \
+    --arg stored "$STORED_WEIGHTS_RULE" '
     .services as $s | $s["polis-api-writers"].environment as $w |
     $s["polis-api"].environment as $r |
     $w.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE as $rule |
-    select(($rule | fromjson? | .rule) == "divisive-gic/1") |
+    ($rule == $stored and $w.POLIS_API_POST_VOTES_STORED_WEIGHTS == "1") as $single |
+    select($single or ($rule | fromjson? | .rule) == "divisive-gic/1") |
     ($s["polis-api-shadow"].environment.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
     # A login without a colon. Reject password options and encoded option names.
     if ($url | test("\\Apostgres(ql)?://[^:/@?#[:space:]]+@[^@?#[:space:]]+([?][^#[:space:]]*)?\\z") and
         (test("[?&](password=|[^=&]*%)"; "i") | not) | not)
     then "withdrawn"
+    elif $single then "stored"
     elif $next == "1" and $r.POLIS_API_NEXT_COMMENT_READS == "1" and
          $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS == "1" and
          $w.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule and
@@ -359,8 +363,25 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
   if [ "$POST_VOTES_SELECTED" = 1 ] || [ "$POST_COMMENTS_SELECTED" = 1 ]; then
     WRITERS_SELECTED=1
   fi
-  if [ "$POST_VOTES_SELECTED" = 1 ] && READER=$(routing_reader) && [ "$READER" != withdrawn ]; then
-    routing_password
+  if [ "$POST_VOTES_SELECTED" = 1 ]; then
+    READER=$(routing_reader) || READER=""
+    if [ "$READER" = stored ]; then
+      # Compare the whole resolved value in jq so even a final newline
+      # survives the comparison. On a mismatch send only public job inputs.
+      READER=$(timeout -k 5 10 "${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |
+        jq -er --arg stored "$STORED_WEIGHTS_RULE" '.services["scores-worker"].environment |
+          if .POLIS_JOBS_ROUTING_WORKER == "1" and .POLIS_JOBS_ROUTING_RULES == $stored
+          then "writer" else "job" end' 2>/dev/null) || READER=job
+    fi
+    if [ "$READER" = writer ] || [ "$READER" = both ]; then
+      routing_password
+    elif [ -z "$READER" ] &&
+         grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_JOBS_ROUTING_RULES[[:space:]]*=.*stored-weights' .env &&
+         printf '%s' "$WEB_MODEL" | jq -er '.services["polis-api-writers"].environment.POLIS_API_POST_VOTES_STORED_WEIGHTS == "1"' >/dev/null; then
+      # Even a missing or different vote rule needs the public job inputs
+      # for a named refusal. Never give that selector a connection.
+      READER=job
+    fi
   fi
   unset WEB_MODEL
   if [ "$TOPIC_REPORT_SELECTED" = 1 ]; then

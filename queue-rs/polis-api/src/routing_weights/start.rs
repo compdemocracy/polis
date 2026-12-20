@@ -24,7 +24,7 @@ use super::load::{
     Chain, DEFAULT_MAX_STALE, DEFAULT_RECONCILE_INTERVAL, ENV_MAX_STALE_SECS, Loader, LogSink,
     Settings, Stats, backoff, spawn, to_stderr,
 };
-use super::replies::{Draw, LivePlan};
+use super::replies::{Draw, LivePlan, PostPlan};
 use crate::db;
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::Lookup;
@@ -92,6 +92,23 @@ struct Started {
     stop: Arc<AtomicBool>,
 }
 
+/// Keep the loader's diagnosis for an absent record. A lookup failure
+/// takes precedence over that last observation.
+fn miss(reason: &str, state: u8, absent: Draw) -> Draw {
+    match reason {
+        "stale_refresh" => Draw::Stale,
+        "lock_busy" => Draw::Busy,
+        "lock_poisoned" if absent == Draw::NoPlan => Draw::Invalid,
+        "chain_stopped" | "chain_superseded" => Draw::Inactive,
+        _ => match state {
+            v if v == Draw::Invalid as u8 => Draw::Invalid,
+            v if v == Draw::DifferentRuleOrLabel as u8 => Draw::DifferentRuleOrLabel,
+            v if v == Draw::Inactive as u8 => Draw::Inactive,
+            _ => absent,
+        },
+    }
+}
+
 impl StoredScores {
     /// The rule, as the stored results and the loader's lines name it: the
     /// SHA-256 of its canonical text, 64 hex.
@@ -125,23 +142,50 @@ impl StoredScores {
         Some(stats)
     }
 
+    pub(crate) fn is_stored_weights(&self) -> bool {
+        self.rule_digest == super::load::stored_weights_digest()
+    }
+
+    pub(crate) fn stored_stats(&self) -> Option<&Stats> {
+        let stats = self.started.get()?.stats.as_ref();
+        stats.stored.get()?;
+        Some(stats)
+    }
+
+    /// Preserve a listed miss for this vote. The post-commit read checks
+    /// the math update only if admission could use the stored record.
+    pub(crate) fn post_plan(&self, zid: i32, env: &str) -> Option<Result<PostPlan, Draw>> {
+        let started = self.started.get()?;
+        if !self.is_stored_weights() {
+            return self.live_plan(zid).map(|plan| plan.map(PostPlan::Other));
+        }
+        if started.chains.get(&zid)?.math_env != env {
+            return Some(Err(Draw::DifferentRuleOrLabel));
+        }
+        Some(match self.lookup_plan(zid) {
+            Ok(held) if held.math_update().is_none() => Err(Draw::Invalid),
+            Ok(held) => Ok(PostPlan::Stored {
+                held,
+                cache: started.cache.clone(),
+            }),
+            Err(reason) => {
+                let state = self.stored_stats()?.stored.get()?.get(&zid)?;
+                Err(miss(reason, state.load(Ordering::Relaxed), Draw::NoPlan))
+            }
+        })
+    }
+
     pub(crate) fn live_plan(&self, zid: i32) -> Option<LivePlan> {
         let reason = match self.lookup_plan(zid) {
             Ok(held) => return Some(Ok(held)),
             Err(reason) => reason,
         };
         let state = self.pair_stats()?.pair.get()?.get(&zid)?;
-        Some(Err(match reason {
-            "stale_refresh" => Draw::Stale,
-            "lock_busy" => Draw::Busy,
-            "chain_stopped" | "chain_superseded" => Draw::Inactive,
-            _ => match state.load(Ordering::Relaxed) {
-                v if v == Draw::Invalid as u8 => Draw::Invalid,
-                v if v == Draw::DifferentRuleOrLabel as u8 => Draw::DifferentRuleOrLabel,
-                v if v == Draw::Inactive as u8 => Draw::Inactive,
-                _ => Draw::NoPair,
-            },
-        }))
+        Some(Err(miss(
+            reason,
+            state.load(Ordering::Relaxed),
+            Draw::NoPair,
+        )))
     }
 
     /// One draw for conversation `zid`, using the exact same active-only

@@ -7,10 +7,10 @@ use crate::routing_weights::start::{StoredScores, pair_tests};
 use polis_auth::keys::Keys;
 use serde_json::{Value, json};
 
-const CODE: &str = "2example00";
-const UNIT: f64 = 0.5;
+pub(super) const CODE: &str = "2example00";
+pub(super) const UNIT: f64 = 0.5;
 
-fn fixture(label: &str) -> (Database, Keys, String) {
+pub(super) fn fixture(label: &str) -> (Database, Keys, String) {
     let db = Database::new(label);
     db.connect().batch_execute(
         r#"CREATE TABLE IF NOT EXISTS oidc_user_mappings(uid integer);
@@ -27,6 +27,11 @@ fn fixture(label: &str) -> (Database, Keys, String) {
         INSERT INTO math_main(zid,math_env,math_tick,last_vote_timestamp,data)
           VALUES(1,'test',7,0,'{"comment-priorities":{"0":5}}');"#
     ).unwrap();
+    let (keys, token) = credentials(Uid(1));
+    (db, keys, token)
+}
+
+pub(super) fn credentials(uid: Uid) -> (Keys, String) {
     let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
     let keys = Keys::from_environment(|name| match name {
         "JWT_PRIVATE_KEY" => Some(
@@ -44,7 +49,7 @@ fn fixture(label: &str) -> (Database, Keys, String) {
     .unwrap();
     let token = polis_auth::participant_mint::mint(
         &keys,
-        polis_auth::participant_mint::Identity::anonymous(Uid(1)),
+        polis_auth::participant_mint::Identity::anonymous(uid),
         CODE,
         polis_auth::Pid(0),
         "fixture",
@@ -52,14 +57,14 @@ fn fixture(label: &str) -> (Database, Keys, String) {
         now,
     )
     .unwrap();
-    (db, keys, token)
+    (keys, token)
 }
 
 fn now() -> u64 {
     (crate::clock::now_ms() / 1000.0) as u64
 }
 
-fn member(keys: &Keys, token: &str) -> participant::Verified {
+pub(super) fn member(keys: &Keys, token: &str) -> participant::Verified {
     keys.verifier("fixture", "fixture")
         .unwrap()
         .verify(&format!("Bearer {token}"), CODE, now())
@@ -89,7 +94,7 @@ fn get(
     }
 }
 
-fn admitted(
+pub(super) fn admitted(
     c: &mut Client,
     identity: &participant::Verified,
     scores: Option<&StoredScores>,

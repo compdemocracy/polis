@@ -13,15 +13,42 @@ fn check_settings(
     input: impl std::io::Read,
 ) -> Result<(), &'static str> {
     use polis_math_routing::program::{self, Load};
-    let Ok(Load::Ready(_, settings)) = program::load(&get) else {
-        return Err("scores_worker_configuration");
+    use polis_math_routing::settings::ENV_RULES;
+    use polis_routing_plan::RuleConfig;
+
+    let single = RuleConfig::StoredWeights1.to_plain();
+    let settings = match program::load(&get) {
+        Ok(Load::Ready(_, settings)) => settings,
+        Ok(Load::Disabled) => return Err("scores_worker_configuration"),
+        Err(_) => {
+            // Give a policy on the stored rule its own verdict without
+            // printing the parser error or any part of the settings.
+            if get(ENV_RULES).is_some_and(|rules| {
+                rules
+                    .split_once('\t')
+                    .is_some_and(|(rule, _)| rule.trim() == single)
+            }) {
+                return Err("stored_weights_count_policy");
+            }
+            return Err("scores_worker_configuration");
+        }
     };
-    let [pair] = settings.pairs.as_slice() else {
-        return Err("one_paired_rule_required");
+    let rule = match (settings.rules.as_slice(), settings.pairs.as_slice()) {
+        ([RuleConfig::StoredWeights1], [])
+            if get(ENV_RULES).is_some_and(|rules| rules.trim() == single) =>
+        {
+            single
+        }
+        ([], [pair]) => pair.to_plain(),
+        _ => return Err("one_routing_rule_required"),
     };
     const EVERY_UPDATE: u32 = 1;
     if settings.every_updates != EVERY_UPDATE {
-        return Err("paired_scores_need_every_update");
+        return Err(if settings.pairs.is_empty() {
+            "stored_weights_need_every_update"
+        } else {
+            "paired_scores_need_every_update"
+        });
     }
     let mut input = std::io::BufReader::new(input);
     if !std::io::BufRead::fill_buf(&mut input)
@@ -30,7 +57,7 @@ fn check_settings(
     {
         let [vote, next, label, votes, reads, scope, get_scope]: [String; 7] =
             serde_json::from_reader(input).map_err(|_| "invalid_web_settings")?;
-        if vote != next || vote != pair.to_plain() || votes != "1" || reads != "1" {
+        if vote != next || vote != rule || votes != "1" || reads != "1" {
             return Err("scores_and_web_rules_differ");
         }
         if settings.math_env != label {
@@ -41,6 +68,18 @@ fn check_settings(
             || scope.split(',').count() != settings.conversations.len()
         {
             return Err("scores_and_web_scopes_differ");
+        }
+        // For stored weights a caller supplying a comparison must resolve
+        // both scopes to internal ids first. A matching count is insufficient.
+        if settings.pairs.is_empty() {
+            let ids = scope
+                .split(',')
+                .map(|id| id.trim().parse::<i32>())
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()
+                .map_err(|_| "scores_and_web_scopes_differ")?;
+            if ids != settings.conversations {
+                return Err("scores_and_web_scopes_differ");
+            }
         }
     }
     if get("POLIS_JOBS_ROUTING_SHADOW_ENV").is_some_and(|s| !s.is_empty())
@@ -69,7 +108,7 @@ fn main() {
         };
         if let Err(reason) = check_settings(get, std::io::stdin()) {
             println!("routing settings refused {reason}");
-            return;
+            std::process::exit(polis_queue_adapter::jobs::math::EXIT_CONFIG);
         }
         println!("routing settings ok");
         return;

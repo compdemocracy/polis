@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
+fn the_hook_uses_the_library_text_for_stored_weights() {
+    let hook = include_str!("../../../../scripts/after_install.sh");
+    assert!(hook.contains(&ParamSet::StoredWeights1.to_plain()));
+}
+
+#[test]
 fn the_job_and_each_web_reply_can_be_staged_and_cleared_independently() {
     type Settings = BTreeMap<String, String>;
     let rule = DivisiveGicParams::default().to_plain();
