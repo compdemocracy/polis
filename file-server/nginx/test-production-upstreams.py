@@ -120,13 +120,14 @@ printf 'location /example { proxy_pass http://%s; }' "$RUST_API_UPSTREAM" > "$1/
         self.assertEqual(web_services(changed, COMPOSE), {'server', 'nginx-proxy', 'polis-api'})
 
     def test_scores_worker_config_starts_no_web_service(self):
-        command = '''READER=$("${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |
+        command = '''READER=$(timeout -k 5 10 "${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |
   jq -er '.services["scores-worker"] |
     if . then .environment else empty end')
 '''
         self.assertEqual(web_services(command + HOOK, COMPOSE), {'server', 'nginx-proxy', 'polis-api'})
         for changed in (self.replace_once(command, ' config ', ' up '),
-                        self.replace_once(command, '--profile scores-worker', '--profile rust-api')):
+                        self.replace_once(command, '--profile scores-worker', '--profile rust-api'),
+                        self.replace_once(command, 'timeout -k 5 10 ', '')):
             with self.subTest(command=changed), self.assertRaisesRegex(ValueError, 'unrecognized web Compose command'):
                 web_services(changed + HOOK, COMPOSE)
 

@@ -368,7 +368,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
     if [ "$READER" = stored ]; then
       # Compare the whole resolved value in jq so even a final newline
       # survives the comparison. On a mismatch send only public job inputs.
-      READER=$("${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |
+      READER=$(timeout -k 5 10 "${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |
         jq -er --arg stored "$STORED_WEIGHTS_RULE" '.services["scores-worker"].environment |
           if .POLIS_JOBS_ROUTING_WORKER == "1" and .POLIS_JOBS_ROUTING_RULES == $stored
           then "writer" else "job" end' 2>/dev/null) || READER=job

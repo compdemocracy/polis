@@ -296,7 +296,7 @@ def web_services(script, compose):
                 and command == ['--profile', 'rust-api', 'config', '--format', 'json', ')']):
             continue
         # The writer reads the scores job's rule without starting the worker.
-        if line.strip() == 'READER=$("${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |':
+        if line.strip() == 'READER=$(timeout -k 5 10 "${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |':
             continue
         # A disposable connector preflight starts no serving process. Only the
         # two known commands, including the hook's quiet conditional, qualify.

@@ -4282,3 +4282,52 @@ def test_stored_writer_requires_one_matching_scores_job(tmp_path, monkeypatch, s
     assert not any(k.startswith("POLIS_API_ROUTING_") for k in settings)
     assert settings[worker] == (enabled or "")
     assert settings[rules] == (job or "")
+
+
+@pytest.mark.parametrize("status", [0, 1, 124], ids=["empty", "failed", "timeout"])
+def test_stored_writer_without_a_scores_render(tmp_path, monkeypatch, stored_writer_commands, status):
+    from test_compose_math_env import _environment, _interpolate
+
+    vote = "POLIS_API_POST_VOTES_STORED_WEIGHTS"
+    values = {
+        **_STORED_JOB,
+        "RUST_API_ROUTES": "postVotes",
+        "POLIS_API_POST_VOTES": "1",
+        "POLIS_API_POST_VOTES_CONVERSATIONS": "2example00",
+        vote: "1", vote + "_RULE": _STORED_RULE, vote + "_CONVERSATIONS": "2example00",
+        "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL": "postgres://reader@db.invalid/test",
+    }
+    record = "\n".join(f"{k}={v}" for k, v in values.items())
+    # Even a matching model printed before failure or timeout must not grant access.
+    model = _scores_model(record) if status else ""
+    monkeypatch.setitem(FAKES, "timeout", RECORD + 'printf %s "$FAKE_SCORES_MODEL"\n' + f"exit {status}\n")
+    marker = "fixture-only-reader"
+    monkeypatch.setitem(FAKES, "aws", FAKES["aws"].replace(
+        '"dbname":"d"', f'"dbname":"d","routing_weights_password":"{marker}"'))
+
+    def env(service):
+        return _environment("docker-compose.yml", service, values)
+
+    proc, log = _deploy(tmp_path, "server", rust_api_routes="postVotes", env_extra=record,
+                        fakes={"FAKE_SCORES_MODEL": model},
+                        writer_env=env("polis-api-writers"), main_writer_env={**values, **env("polis-api")},
+                        shadow_env=env("polis-api-shadow"), previous_password=b"previous")
+    assert proc.returncode == 0, proc.stderr
+    command = "-k 5 10 sudo docker-compose -f docker-compose.yml --profile scores-worker config --format json"
+    assert command in _calls(log, "timeout")
+    assert marker not in proc.stdout + proc.stderr + "\n".join(log)
+    assert not _calls(log, "chown")
+    assert not any("routing_weights_password" in call for call in _calls(log, "jq"))
+    assert _generated_files(_box_dir(tmp_path).parent) == _deployment_files("server", record, True, [])
+    starts = [*UNCHANGED["server"], "-f - " + POLIS_API_UP, "-f - " + WRITERS_UP]
+    assert _service_starts(log) == [COMPOSE_FILES + start for start in starts]
+    override = (tmp_path / "writer-start.json").read_bytes()
+    assert override == (tmp_path / "api-check.json").read_bytes()
+    services = json.loads(override)["services"]
+    assert set(services) == {"polis-api-writers"}
+    writer = services["polis-api-writers"]
+    assert "volumes" not in writer
+    settings = {k: _interpolate(v, values) for k, v in writer["environment"].items()}
+    assert not any(k.startswith("POLIS_API_ROUTING_") for k in settings)
+    assert settings["POLIS_JOBS_ROUTING_WORKER"] == "1"
+    assert settings["POLIS_JOBS_ROUTING_RULES"] == _STORED_RULE
