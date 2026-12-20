@@ -753,6 +753,25 @@ The label it follows is the one `math-python` writes (`MATH_PYTHON_ENV`, default
 
 **The first deployment of a release that carries this service must have it off; let that deployment succeed before turning it on,** for the math worker's reason: a release whose hook cannot remove a container it does not know fails when it is deployed with this one running. A release that carries the math worker's service removes it by its labels. Turning it off takes a deploy and deletes nothing.
 
+### Stored comment weights
+
+The scores worker can publish the weights from `math-python` under `stored-weights/1`. Start the worker alone with the settings above. Enable the vote reply separately. Both are off by default. This deployment leaves the next comment GET unchanged.
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| `POLIS_JOBS_ROUTING_WORKER`, `POLIS_JOBS_ROUTING_RULES` | off, empty | Enable the worker with the single canonical rule shown above, without a count policy. |
+| `POLIS_JOBS_ROUTING_CONVERSATIONS`, `POLIS_JOBS_ROUTING_EVERY_UPDATES` | empty, every update | List the numeric conversation IDs and follow every update. |
+| `MATH_ENV`, `MATH_PYTHON_ENV` | See worker settings above | Use the same math label on the web services and the worker. |
+| `POLIS_API_POST_VOTES_STORED_WEIGHTS`, `POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE` | off, empty | Keep `postVotes` in `RUST_API_ROUTES` and `POLIS_API_POST_VOTES` enabled. Enable the stored draw with exactly the worker's rule text. |
+| `POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS` | empty | List the corresponding public codes within `POLIS_API_POST_VOTES_CONVERSATIONS`. The check compares list sizes. Verify the mapping separately. |
+| `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` | empty | Use a passwordless primary URL for a dedicated member of `polis_routing_latest_reader`, with the usual API transport settings. |
+| `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` | empty | The hook mounts the file read-only on the selected vote writer. Keep `routing_weights_password` in the database secret. |
+| `POLIS_API_ROUTING_WEIGHTS_ENV` | empty | The deploy takes this and the worker's `QUEUE_ENV` from `POLIS_ROUTING_QUEUE_ENV`. Keep it distinct from `POLIS_MATH_QUEUE_ENV`. |
+| `POLIS_API_ROUTING_PLAN_CACHE_BYTES` | empty | Supply a positive byte limit for the vote writer's loader. |
+| `POLIS_API_ROUTING_MAX_STALE_SECS` | 60 seconds | Bound the time since the loader last verified the scores. |
+
+If the settings are refused, the ordinary vote reply continues. To withdraw the reader, clear the vote reply's stored switch, rule, list and reader settings and redeploy. The hook removes the password file after replacing the web services. The worker can continue alone.
+
 ### Paired comment scores
 
 The live vote reply and the next comment reply can draw from two columns of scores published together. Both are off by default. Use one settings record for the two web processes and the scores worker. Use the same exact text from `DivisiveGicParams::to_plain()` in `POLIS_JOBS_ROUTING_RULES` and each enabled reply’s `_RULE` setting. The worker and web services also read the older job line with a tab and `base-counts:lag-0` after the rule. Even a different spelling of a number can change the rule's identity.
@@ -807,7 +826,7 @@ For paired draws on GET too, select `nextComment`, set `POLIS_API_NEXT_COMMENT_R
 | Worker and web rule text, math labels or list sizes differ | Follows its own settings | The web services use the ordinary weighted draw. |
 | Partial web settings, different reply rules or lists, or missing `routing_weights_password` | Follows its own settings | The affected services use the ordinary weighted draw. |
 
-After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. An older image, a check that cannot run or one that does not answer within the time limit gives `<service>: routing settings refused check_unavailable`. With no paired rule configured, validation prints no routing line. The result never changes deployment success.
+After the services start, deploy validation prints `<service>: routing settings ok` or `<service>: routing settings refused <reason>`. An older image, a check that cannot run or one that does not answer within the time limit gives `<service>: routing settings refused check_unavailable`. With neither stored weights nor paired scores configured, validation prints no routing line. The result never changes deployment success.
 
 A missing password field gives `routing_reader_password_missing`. If the hook withholds the reader, for example because the URL includes a password, it skips writing the password and reports `routing_reader_withdrawn`.
 

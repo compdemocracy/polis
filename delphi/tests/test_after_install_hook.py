@@ -4055,3 +4055,158 @@ exec "$@"
                 assert service["volumes"] == [f"{settings}/routing-password:/run/secrets/routing-weights:ro"]
                 assert env[url] == f"${{{url}:-}}"
                 assert env["POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE"] == "/run/secrets/routing-weights"
+
+
+_STORED_RULE = '{"rule":"stored-weights/1","params":{},"terms":[]}'
+_STORED_JOB = {
+    "POLIS_JOBS_ROUTING_WORKER": "1",
+    "POLIS_JOBS_ROUTING_CONVERSATIONS": "1",
+    "POLIS_JOBS_ROUTING_RULES": _STORED_RULE,
+    "POLIS_ROUTING_QUEUE_ENV": "scores",
+    "POLIS_MATH_QUEUE_ENV": "math",
+    "MATH_ENV": "python",
+    "POLIS_JOBS_CA_FILE": "/etc/polis/rds-ca.pem",
+    "POLIS_JOBS_HOST_ALLOWLIST": "db.invalid",
+    "POLIS_MATH_QUEUE_DATABASE_URL": "postgres://math@db.invalid/test",
+}
+
+
+def test_stored_job_alone_checks_the_composed_scope_and_labels(tmp_path):
+    from test_compose_math_env import _scores_worker_wrong
+
+    record = "\n".join(f"{k}={v}" for k, v in _STORED_JOB.items())
+    model = _scores_model(record)
+    assert _scores_worker_wrong(_STORED_JOB) == ""
+    for key, value, name in [
+        ("POLIS_ROUTING_QUEUE_ENV", "math", "QUEUE_ENV"),
+        ("MATH_ENV", "other", "POLIS_JOBS_ROUTING_MATH_ENV"),
+        ("POLIS_JOBS_ROUTING_CONVERSATIONS", "", "POLIS_JOBS_ROUTING_CONVERSATIONS"),
+    ]:
+        assert _scores_worker_wrong({**_STORED_JOB, key: value}) == f"scores-worker.{name}"
+    proc, log = _deploy(tmp_path, "delphi", env_extra=record, fakes={"FAKE_SCORES_MODEL": model})
+    assert proc.returncode == 0, proc.stderr
+    assert SCORES_WORKER_CONFIG in _calls(log, "docker-compose")
+    assert _service_starts(log) == [COMPOSE_FILES + s for s in [*UNCHANGED["delphi"], SCORES_WORKER_UP]]
+    assert _generated_files(_box_dir(tmp_path).parent) == _deployment_files("delphi", record, False, ["scores-worker"])
+    assert not (tmp_path / "scores-start.yml").exists()
+
+
+@pytest.fixture
+def stored_writer_commands(monkeypatch):
+    monkeypatch.setitem(FAKES, "chown", RECORD)
+    if sys.platform == "darwin":
+        # The command fakes run on a restricted PATH. Use the same atomic
+        # replacement as the Rust test of the password mount.
+        monkeypatch.setitem(FAKES, "sha256sum", '#!/bin/sh\nexec shasum -a 256\n')
+        monkeypatch.setitem(FAKES, "mv", '''#!/bin/sh
+if [ "$1" = -fT ]; then
+  exec python3 -I -c 'import os, sys; os.replace(*sys.argv[1:])' "$2" "$3"
+fi
+exec /bin/mv "$@"
+''')
+        # The renderer reopens /dev/stdout, unavailable in a restricted
+        # macOS process. Supply the vote locations from the same bundle.
+        monkeypatch.setitem(FAKES, "bash", '''#!/bin/bash
+case "$*" in
+  *"render-rust-api.sh --locations") exec cat "$HOME/file-server/nginx/rust-api/postVotes.location.conf.template" ;;
+  *) exec /bin/bash "$@" ;;
+esac
+''')
+
+
+@pytest.mark.parametrize("role", ["server", "delphi"])
+def test_stored_weights_off_preserves_every_default_file(tmp_path, role, stored_writer_commands):
+    edge = _find("delphi/tests/fixtures/after_install.768006e5a.sh.txt")
+    assert edge is not None
+
+    def run(path, hook):
+        proc, log = _deploy(path, role, hook_path=hook)
+        assert proc.returncode == 0, proc.stderr
+        assert not list(path.glob("compose-*.stdin"))
+        return _generated_files(path / "root"), _service_starts(log)
+
+    assert run(tmp_path / "current", HOOK_PATH) == run(tmp_path / "edge", edge)
+
+
+@pytest.mark.parametrize("case", [
+    "job", "writer", "both", "missing", "withdrawn", "different", "other", "disabled", "clear",
+])
+def test_stored_reader_follows_the_vote_selector_only(tmp_path, monkeypatch, stored_writer_commands, case):
+    from test_compose_math_env import _environment, _interpolate
+
+    vote = "POLIS_API_POST_VOTES_STORED_WEIGHTS"
+    url = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL"
+    routes = "postVotes,nextComment" if case == "both" else "postVotes"
+    values = {
+        **_STORED_JOB,
+        "RUST_API_ROUTES": routes,
+        "POLIS_API_POST_VOTES": "1",
+        "POLIS_API_POST_VOTES_CONVERSATIONS": "2example00",
+        url: _SCORES_LOGIN if case == "withdrawn" else "postgres://reader@db.invalid/test",
+        "POLIS_API_ROUTING_PLAN_CACHE_BYTES": "67108864",
+        "POLIS_API_ROUTING_MAX_STALE_SECS": "30",
+    }
+    if case not in ("job", "clear"):
+        values.update({vote: "1", vote + "_RULE": _STORED_RULE, vote + "_CONVERSATIONS": "2example00"})
+    if case == "both":
+        key = "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS"
+        values.update({"POLIS_API_NEXT_COMMENT_READS": "1", key: "1",
+                       key + "_RULE": _STORED_RULE, key + "_CONVERSATIONS": "2example00"})
+    if case == "different":
+        values[vote + "_RULE"] = _STORED_RULE.replace("{}", "{ }")
+    if case == "other":
+        values[vote + "_RULE"] = _STORED_RULE.replace("stored-weights", "uniform")
+    if case == "disabled":
+        values[vote] = "0"
+    if case == "clear":
+        values = {key: values[key] for key in ("RUST_API_ROUTES", "POLIS_API_POST_VOTES",
+                                                "POLIS_API_POST_VOTES_CONVERSATIONS")}
+    marker = "fixture-only-reader"
+    if case != "missing":
+        monkeypatch.setitem(FAKES, "aws", FAKES["aws"].replace(
+            '"dbname":"d"', f'"dbname":"d","routing_weights_password":"{marker}"'))
+    record = "\n".join(f"{k}={v}" for k, v in values.items())
+
+    def env(service):
+        return _environment("docker-compose.yml", service, values)
+
+    writer = env("polis-api-writers")
+    main = {**values, **env("polis-api")}
+    assert not main[url] and not main["POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE"]
+    assert url not in writer
+    proc, log = _deploy(tmp_path, "server", rust_api_routes=routes, env_extra=record,
+                        writer_env=writer, main_writer_env=main, shadow_env=env("polis-api-shadow"),
+                        previous_password=b"previous", previous_env=f"{vote}=1\n{vote}_RULE={_STORED_RULE}\n".encode())
+    assert proc.returncode == 0, proc.stderr
+    assert marker not in proc.stdout + proc.stderr + "\n".join(log)
+    root = _box_dir(tmp_path).parent
+    expected = _deployment_files("server", record, True, [])
+    override = tmp_path / "writer-start.json"
+    if case in ("writer", "both"):
+        expected["service-settings/routing-password"] = (marker + "\n").encode()
+    assert _generated_files(root) == expected
+    if case in ("job", "disabled", "clear"):
+        assert not override.exists() and not _calls(log, "chown")
+        assert WRITERS_UP in _compose(log)
+        return
+    assert override.read_bytes() == (tmp_path / "api-check.json").read_bytes()
+    services = json.loads(override.read_bytes())["services"]
+    service = services["polis-api-writers"]
+    settings = {k: _interpolate(v, values) for k, v in service["environment"].items()}
+    assert settings["POLIS_JOBS_ROUTING_RULES"] == _STORED_RULE
+    assert (settings["POLIS_JOBS_ROUTING_RULES"] == writer[vote + "_RULE"]) == (case not in ("different", "other"))
+    assert "POLIS_MATH_QUEUE_DATABASE_URL" not in settings
+    if case not in ("writer", "both"):
+        assert all("volumes" not in s and url not in s["environment"] for s in services.values())
+        assert not _calls(log, "chown")
+        assert ("POLIS_API_ROUTING_READER_WITHDRAWN" in settings) == (case == "withdrawn")
+        return
+    assert set(services) == {"polis-api-writers"}
+    password = root / "service-settings/routing-password"
+    assert password.stat().st_mode & 0o777 == 0o400
+    assert service["volumes"] == [f"{password}:/run/secrets/routing-weights:ro"]
+    assert settings[url] == values[url]
+    assert settings["POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE"] == "/run/secrets/routing-weights"
+    assert settings["POLIS_API_ROUTING_WEIGHTS_ENV"] == values["POLIS_ROUTING_QUEUE_ENV"]
+    for key in ("POLIS_API_ROUTING_PLAN_CACHE_BYTES", "POLIS_API_ROUTING_MAX_STALE_SECS"):
+        assert settings[key] == values[key]
