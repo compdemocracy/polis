@@ -79,9 +79,9 @@ def logical_lines(script):
                 and not line.lstrip().startswith('#')):
             pending += line[:-1]
             continue
-        # Keep a single-quoted assignment together. Lines of an embedded
-        # program can start with words such as "else" that belong to its data.
-        if quote == "'" and re.match(r"^\s*[a-zA-Z_][a-zA-Z_0-9]*='", pending or line):
+        # Keep single-quoted assignments and jq filters together. Their
+        # "if" and "else" lines belong to the embedded program.
+        if quote == "'" and re.match(r"^\s*(?:[a-zA-Z_][a-zA-Z_0-9]*='|jq\s)", pending or line):
             pending += line + '\n'
             continue
         yield start, pending + line
@@ -294,6 +294,9 @@ def web_services(script, compose):
         if (compose_at == 2 and re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*=\$', words[0])
                 and words[1:3] == ['(', 'report_compose']
                 and command == ['--profile', 'rust-api', 'config', '--format', 'json', ')']):
+            continue
+        # The writer reads the scores job's rule without starting the worker.
+        if line.strip() == 'READER=$("${COMPOSE[@]}" --profile scores-worker config --format json 2>/dev/null |':
             continue
         # A disposable connector preflight starts no serving process. Only the
         # two known commands, including the hook's quiet conditional, qualify.
