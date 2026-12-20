@@ -9,7 +9,7 @@ A query over stored rows, never a timer. For each listed conversation and rule, 
 - a row with `math_tick` below 0, or no row: not due;
 - an active chain whose newest job has not finished: not due (one job in flight per chain);
 - an active chain: due once the stored `math_tick` has moved at least k updates past the newest tick the chain admitted or refused (k is a setting, counted in updates, 1 by default); in a surge the newest tick is taken, and the job records how many updates it skipped;
-- an active chain whose newest job is dead or cancelled: stopped with that reason; a new chain starts at the next update;
+- a dead or cancelled job stops its active chain. The recorded reason determines whether a new chain can start (below).
 - a chain whose newest job was lost, its first job included: a new chain starts at once for the same update, once for each build (below);
 - a tick lower than the chain's: the chain is superseded and a new one starts from that update;
 - a new code identity: the chain is superseded and a new one starts, once. The code identity is built in, not a setting: a digest of the sources of this crate, `polis-routing-plan` and `polis-routing-equation`, taken by `build.rs` (`CODE_DIGEST`). The admission records it, the due rule compares with it, and the run reports it, so a chain this build completed is never due again on the same update;
@@ -22,11 +22,11 @@ Any worker, after any restart, gets the same answer from the same rows.
 A job has one attempt. When it ends without a result, two stored facts say which of the two it was: the queue's state of the job, `dead`, and the chain's `last_failure_reason`.
 
 - **Lost**: no reason was recorded (the process died and the reaper ended the job when its lease ran out), or the reason is one the worker records when the database did not answer or the step was never started (`math_context_unreadable`, `math_reads_failed`, `routing_reads_failed`, `math_finish_failed`, `math_step_not_started`). The input was never refused, so the same update is admitted again, as a new chain's first job.
-- **Refused**: any other recorded reason: the step refused its input, panicked, or ran past its maximum. The same input would end the same way in the same build, so the chain waits for the next update, or for a new build when the chain has a result or the job was itself a repeat of a lost one (below).
+- **Refused** jobs with a terminal step failure, including a mismatch in the stored weights, stop the chain across updates and restarts. An operator must supersede the stopped root before another job can run for that key.
 
 When the reason is absent because the write that records it was itself lost, the job counts as lost, and a refused input is run once more for nothing. When the queue no longer holds the job, its state cannot be read and the chain waits for the next update.
 
-It happens once for each build, and the bound is stored: the new job's source id names the same update and then the builds that did it again (`tick:<n>;capture:<sha256>;again:<12 characters of the code identity>`, more than one separated by commas, at most eight). A build named there does not do it again. So a job that is lost every time stops after one repeat, and after one for each when two builds run side by side; the next update starts afresh. A repeat that is refused is kept to the same list: the build that was refused does not ask again, and a build not named there does it once more, so a release that mends the refusal does not wait for a vote. Nothing is counted in a process and no clock decides.
+The bound on retries of lost jobs is stored. The new job's source id names the same update and then the builds that did it again (`tick:<n>;capture:<sha256>;again:<12 characters of the code identity>`, more than one separated by commas, at most eight). A build named there does not do it again. A job that is lost every time stops after one repeat per build. The next update starts afresh. Nothing is counted in a process and no clock decides.
 
 ## Admission
 
@@ -44,7 +44,9 @@ A capture the plan crate refuses, one over the size limit, or one the database c
 
 The stored form names the rule, its digest and the source id its draws name. The run record, the result's stored input (`polis-math.routing-run/1`, canonical JSON), names the rest: the capture's digest, source id, `math_tick` and T, the previous job and its output digest, the updates skipped, k, the storage convention and the code identity. Nothing stored names the time, the machine or the job itself, so the same inputs give the same bytes.
 
-A job has one attempt. Any failure ends it and stops its chain with the reason, and the next update starts a new chain (the same update, once, when the job was lost); the queue's backoff never repeats it. For `stored-weights/1` the stored scores are Python's own `comment-priorities` of the same update, equal bit for bit (a test holds that on the Python writer's own row and on the two public conversations).
+For `stored-weights/1` the step compares the reread plan with the admitted capture's `comment-priorities` before returning a result. A missing map differs from an empty object. The source, entry count, comment ids, `null` and `false` tags and every bit of each number must agree. This includes metadata and new comments with no votes. A mismatch records `routing_stored_weights_mismatch` and stops the chain without publishing a result or sending a notice. The check runs after the worker releases its read connection.
+
+A restart reads the same capture even if the math row has since been replaced at the same tick. A replacement alone does not make a completed job due again. For `stored-weights/1`, the result's facts include the admitted capture's `math_tick` and `last_vote_timestamp` as JSON integers, along with `skipped_updates`, `weights` and `stored_map`.
 
 ## The program
 
@@ -55,6 +57,12 @@ Compose runs it from the Delphi image as the profile-gated `scores-worker` servi
 - `QUEUE_DATABASE_URL`, `QUEUE_ENV`, `POLIS_JOBS_TRANSPORT` with its CA file and host allowlist, `POLIS_JOBS_PASSWORD_FILE`, the lease, heartbeat, reap and poll intervals, `POLIS_JOBS_MATH_STEP_MAX_SECONDS` and `POLIS_JOBS_DATABASE_PACE` (the wait after each piece of database work), as for `polis-jobs`. The login is the math worker's: one role granted both `polis_queue_executor` and `polis_math_worker`, any other refused. The class, kinds and stages are not settings here.
 - `POLIS_JOBS_ROUTING_CONVERSATIONS`, the internal ids listed (required; never every conversation), `POLIS_JOBS_ROUTING_MATH_ENV`, the served math label, and `POLIS_JOBS_ROUTING_RULES`, one rule per line in its canonical text. For paired scores use the same rule text as the web services. Other rules that read base counts require an explicit count policy. Today's scores are `{"rule":"stored-weights/1","params":{},"terms":[]}`.
 - `POLIS_JOBS_ROUTING_EVERY_UPDATES` and `POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES`, both optional.
+
+### Checking deployment settings
+
+`polis-routing-jobs --check-routing-settings` checks the worker alone with empty standard input. It accepts exactly one canonical `stored-weights/1` rule without a count policy or one supported `divisive-gic/1` rule. Both require every update. The command prints `routing settings ok` on success. A refusal prints `routing settings refused` followed by a fixed reason and exits with status 2.
+
+An optional JSON array of seven strings compares the two reply settings with the worker. In order these are the vote rule, next-comment rule, math label, vote switch, next-comment switch, vote scope and next-comment scope. Both switches must be `1`, both rule texts must match the worker's canonical text, and the math label and scopes must agree. For `stored-weights/1` supply both scopes as the same comma-separated list of resolved numeric conversation ids. The check compares the full set with the worker's list. It opens no connection to resolve public codes. The paired check retains its public-code scopes.
 
 ### The notice
 

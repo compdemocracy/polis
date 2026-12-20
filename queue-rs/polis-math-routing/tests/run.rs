@@ -545,11 +545,119 @@ fn routing_weights_output_names_every_input_and_the_skipped_count() {
     assert_eq!(record.manifest_sha256, second.manifest_digest);
     assert_eq!(
         row.facts,
-        json!({"math_tick": 5, "skipped_updates": 3, "weights": 3, "stored_map": true})
+        json!({
+            "math_tick": 5, "skipped_updates": 3, "weights": 3, "stored_map": true,
+            "last_vote_timestamp": 1005
+        })
     );
     // No participant of the document (11, 12, 15) is in what was stored.
     let text = String::from_utf8(record.bytes()).unwrap();
     assert!(!text.contains("in-conv") && !text.contains("members"));
+}
+
+#[test]
+fn tick_zero_without_priorities_publishes_an_absent_map() {
+    let mut db = Db::new();
+    let mut data = document(0);
+    data.as_object_mut().unwrap().remove("comment-priorities");
+    db.python(0, &data);
+    db.su
+        .batch_execute("UPDATE math_main SET modified=NULL")
+        .unwrap();
+    let job = admit_one(&db);
+    let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
+    assert_eq!(run_queued(&mut worker), [job.job_id]);
+    let result = db.result(job.job_id);
+    let plan = read_plan(&result);
+    assert!(matches!(
+        plan.body(),
+        StoredBody::StoredWeights {
+            map: None,
+            entries: 0
+        }
+    ));
+    assert_eq!(result.facts["math_tick"], 0);
+    assert_eq!(result.facts["stored_map"], false);
+    assert_eq!(result.facts["weights"], 0);
+    assert_eq!(plan.source().as_str(), db.record(job.job_id).plan_source);
+}
+
+#[test]
+fn restart_after_skipped_updates_keeps_the_capture_despite_same_tick_replacement() {
+    use polis_math_routing::{capture::RoutingCapture, decode};
+
+    let mut db = Db::new();
+    let rule = RuleConfig::StoredWeights1;
+    let (_, mut worker) = db.program(&[rule]);
+    db.python(2, &document(2));
+    let first = admit_one(&db);
+    assert_eq!(run_queued(&mut worker), [first.job_id]);
+
+    let mut data = document(6);
+    data["tids"] = json!([3, 7, 1, 12]);
+    data["pca"]["comment-extremity"] = json!([0.5, 0.0, 1.25, 0.0]);
+    data["group-votes"]["0"]["votes"]["12"] = json!({"A": 0, "D": 0, "S": 0});
+    data["comment-priorities"]["12"] = json!(0.125);
+    data["comment-priorities"]["1"] = json!(2.75); // metadata
+    db.python(6, &data);
+    let second = admit_one(&db);
+    drop(worker);
+
+    // Even the row times match. Only the captured projection distinguishes them.
+    let mut replaced = data.clone();
+    replaced["comment-priorities"]["12"] = json!(0.5);
+    db.python(6, &replaced);
+    let current =
+        RoutingCapture::read(&mut db.su, ZID, LABEL, settings(&[rule]).max_capture_bytes).unwrap();
+    let frames = decode::frames(&current, &rule, &SourceLimits::default()).unwrap();
+    let (_, mut restarted) = db.program(&[rule]);
+    assert_eq!(run_queued(&mut restarted), [second.job_id]);
+    let row = db.result(second.job_id);
+    let plan = read_plan(&row);
+    assert_eq!(stored_scores(&plan), priorities(&data));
+    assert_ne!(plan.source(), frames.source());
+    assert_eq!(row.facts["skipped_updates"], 3);
+    assert_eq!(row.facts["math_tick"], 6);
+    assert_eq!(db.record(second.job_id).plan_source, plan.source().as_str());
+    nothing_due(&db);
+}
+
+#[test]
+fn a_changed_priority_stops_the_job_without_publishing_or_notifying() {
+    let mut db = Db::new();
+    let mut listener = Listener::new(&db);
+    db.python(2, &document(2));
+    let job = admit_one(&db);
+    let mut step = RoutingStep::new(SourceLimits::default());
+    step.change_stored_weights = Some(|bytes| {
+        // Change the low bit of the last number, leaving both source ids intact.
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(StoredPlan::read(bytes).is_ok());
+    });
+    let mut worker = db.worker_with(Box::new(step));
+    let notices = Arc::new(Notices::default());
+    worker.after_commit(program::notify(notices.clone()));
+    let reason = "routing_stored_weights_mismatch";
+    assert_eq!(
+        worker.pass().unwrap(),
+        Pass::Ran {
+            job_id: job.job_id,
+            outcome: Outcome::Failed {
+                code: reason.into(),
+                state: "dead".into()
+            },
+        }
+    );
+    let chain = db.chain(job.root_job_id);
+    assert_eq!(chain.state, ChainState::Stopped);
+    assert_eq!(chain.last_failure_reason.as_deref(), Some(reason));
+    assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
+    assert_eq!(
+        db.count("SELECT count(*) FROM math_routing_weights_latest"),
+        0
+    );
+    assert_eq!(counts(&notices), (0, 0, 0));
+    listener.nothing_more(&mut db);
 }
 
 /// Routing's step, with something done to the job while it computes.
