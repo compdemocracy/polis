@@ -912,12 +912,12 @@ async fn vote_writer(
     keys: Option<&polis_auth::keys::Keys>,
     deadline: tokio::time::Instant,
     diagnostics: config::Diagnostics,
-) -> Result<Option<post_votes::Writer>> {
+) -> Result<(Option<post_votes::Writer>, bool)> {
     let Some(writer) = configured_vote_writer(keys, diagnostics)? else {
-        return Ok(None);
+        return Ok((None, false));
     };
-    writer.check_can_write_until(deadline).await?;
-    Ok(Some(writer))
+    let can_read_vote_time = writer.check_can_write_until(deadline).await?;
+    Ok((Some(writer), can_read_vote_time))
 }
 
 /// What `polis-api --check-vote-writer` found: its one line and exit status.
@@ -952,6 +952,7 @@ impl VoteWriterCheck {
 struct CheckedWriter {
     keys: Option<polis_auth::keys::Keys>,
     writer: Option<post_votes::Writer>,
+    can_read_vote_time: bool,
 }
 
 fn live_writer_selected() -> bool {
@@ -966,8 +967,13 @@ async fn check_writer(deadline: std::time::Instant) -> Result<CheckedWriter> {
     } else {
         None
     };
-    let writer = vote_writer(keys.as_ref(), deadline.into(), config::Diagnostics::Writer).await?;
-    Ok(CheckedWriter { keys, writer })
+    let (writer, can_read_vote_time) =
+        vote_writer(keys.as_ref(), deadline.into(), config::Diagnostics::Writer).await?;
+    Ok(CheckedWriter {
+        keys,
+        writer,
+        can_read_vote_time,
+    })
 }
 
 fn writer_config_error(error: anyhow::Error) -> anyhow::Error {
@@ -1065,7 +1071,10 @@ fn isolated_routing_lookup_pool() -> Result<Arc<db::Pool>> {
 // Keep startup construction in one place so tests observe the same pools as main.
 async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     let (participant_keys, checked_writer) = match checked {
-        Some(checked) => (checked.keys, Some(checked.writer)),
+        Some(checked) => (
+            checked.keys,
+            Some((checked.writer, checked.can_read_vote_time)),
+        ),
         None => (participant_keys()?, None),
     };
     if participant_keys.is_none() {
@@ -1103,7 +1112,7 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     }
     // The live vote writer, checked before anything is served (`vote_writer`);
     // its participant key falls back to the keys loaded above.
-    state.post_votes = if let Some(writer) = checked_writer {
+    let (writer, can_read_vote_time) = if let Some(writer) = checked_writer {
         writer
     } else {
         vote_writer(
@@ -1113,6 +1122,7 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         )
         .await?
     };
+    state.post_votes = writer;
     let live_scores = routing_weights::deploy::allow_live(
         |key| std::env::var(key).ok(),
         routing_weights::start::log(),
@@ -1133,6 +1143,12 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
                 |key| std::env::var(key).ok(),
                 "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE",
                 &state.math_env,
+                routing_weights::start::log(),
+            )
+            && routing_weights::deploy::allow_vote_reply(
+                &start.scores(),
+                can_read_vote_time,
+                &routing_weights::replies::POST,
                 routing_weights::start::log(),
             )
         {

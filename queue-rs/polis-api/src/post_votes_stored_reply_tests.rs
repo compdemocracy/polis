@@ -310,6 +310,93 @@ fn a_refusal_at_40001_keeps_the_last_candidate_in_the_ordinary_draw() {
 
 #[cfg(feature = "db-tests")]
 #[test]
+fn denied_vote_time_read_after_commit_keeps_one_vote_and_degrades_without_a_draw() {
+    let login;
+    let (db, keys, token) = fixture("stored_read_denied");
+    let config;
+    (login, config) = super::write_check::ordinary_math_login(&db, "stored_read_denied");
+    let mut c = config.connect(postgres::NoTls).unwrap();
+    let scores = pair_tests::single();
+    let a = admitted(&mut c, &member(&keys, &token), Some(&scores));
+    assert!(matches!(a.stored_plan, Some(Ok(PostPlan::Stored { .. }))));
+    let fields = ParsedFields {
+        tid: 1.,
+        ..fields(VoteChoice::Pass)
+    };
+    let vote = append(&mut c, &a, &fields).unwrap();
+    assert!(!vote.replayed);
+    let receipt = serde_json::to_value(&vote).unwrap();
+
+    // The same eligible ids and ordinary priorities are readable. Only
+    // adding the held plan's update to the query fails on this login.
+    let mut off = a.clone();
+    off.stored_plan = None;
+    assert!(
+        complete(&mut c, &off, "test", UNIT, None)
+            .unwrap()
+            .next_comment
+            .is_some()
+    );
+    let denied = complete_reply(&mut c, &a, "test", UNIT, None)
+        .err()
+        .unwrap();
+    assert_eq!(
+        denied.downcast_ref::<postgres::Error>().unwrap().code(),
+        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let connector = || Connector::Plain(Box::new(config.clone()));
+    let reads = db::Pool::new(connector(), read_limits());
+    let observation = DispatchObservation::default();
+    let active = observing_dispatch(&observation, ActiveDispatch::new);
+    let (body, draw) = rt.block_on(follow_on(
+        db::Pool::writer(connector(), writer_limits()),
+        None,
+        reads.clone(),
+        NotificationPool::new(db::Pool::writer(connector(), writer_limits())),
+        a,
+        fields,
+        vote,
+        "test".into(),
+        UNIT,
+        tokio::time::Instant::now() + DISPATCH_DEADLINE,
+        &active,
+    ));
+    assert!(observation.lock().unwrap().selection_started);
+    assert_eq!(reads.evidence.errors.load(Ordering::Relaxed), 1);
+    assert_eq!(draw, None);
+    let response = accepted(&req("{}"), route::default_head(false), body, draw);
+    assert_eq!(response.status, 200);
+    let crate::http::Body::Fixed(bytes) = response.body else {
+        panic!("expected a vote receipt")
+    };
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply["currentPid"], 0);
+    assert_eq!(reply["vote"], receipt);
+    assert_eq!(reply["followOn"]["nextComment"], "degraded");
+    assert!(reply.get("nextComment").is_none());
+    let rows = c
+        .query("SELECT tid, vote FROM votes WHERE zid=1 AND pid=0", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
+    assert_eq!(
+        i32::from(rows[0].get::<_, i16>(1)),
+        contract::stored_vote(VoteChoice::Pass)
+    );
+    drop(c);
+    drop(rt);
+    drop(reads);
+    drop(db);
+    drop(login);
+}
+
+#[cfg(feature = "db-tests")]
+#[test]
 fn a_move_after_admission_keeps_the_vote_even_if_the_ordinary_read_fails() {
     let (db, keys, token) = fixture("stored_commit");
     let mut c = db.connect();

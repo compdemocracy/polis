@@ -308,6 +308,22 @@ fn admit(result: Check<bool>, counts: Option<&replies::Counts>, log: load::LogSi
     })
 }
 
+/// The vote writer can always use its ordinary draw. Only this rule needs
+/// the reads login to check the stored vote time after commit.
+pub(crate) fn allow_vote_reply(
+    scores: &start::StoredScores,
+    can_read_vote_time: bool,
+    counts: &replies::Counts,
+    log: load::LogSink,
+) -> bool {
+    let result = if scores.is_stored_weights() && !can_read_vote_time {
+        Err("missing_last_vote_timestamp_select")
+    } else {
+        Ok(true)
+    };
+    admit(result, Some(counts), log)
+}
+
 pub(crate) fn allow_live(get: impl Fn(&str) -> Option<String>, log: load::LogSink) -> bool {
     let counts = if get("POLIS_API_POST_VOTES").as_deref() == Some("1") {
         Some(&replies::POST)
