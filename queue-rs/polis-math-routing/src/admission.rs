@@ -24,24 +24,26 @@
 //!
 //! Every chain record change here is one guarded `UPDATE` that names the
 //! state the due query read, so a stale view changes nothing.
-use crate::capture::{CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture};
+use crate::capture::{
+    self, AvailabilityCounts, CaptureError, ROUTING_CAPTURE_SCHEMA, RoutingCapture,
+};
 use crate::decode;
 use crate::due::{self, ChainView, Decision, Due, End, Start};
 use crate::read_pool::{ReadPool, Session};
-use crate::settings::{RoutingSettings, rule_hex};
+use crate::settings::{RoutingSettings, ScoreSettings, rule_hex};
+use crate::step::RuleRef;
 use crate::{CODE_DIGEST, KIND};
 use anyhow::{Result, anyhow};
 use polis_pca_kmeans::votes::StorageConvention;
 use polis_queue_adapter::jobs::math::admission::{Contention, LOCK_HELD_PREFIX};
 use polis_queue_adapter::jobs::math::pace::Pace;
 use polis_queue_adapter::jobs::math::store::{
-    self, Admit, AdmitRequest, ChainKey, ChainState, LockedAdmit, RefusedInput,
+    self, Admit, AdmitRequest, ChainKey, ChainState, RefusedInput,
 };
 use polis_queue_adapter::math::canonical::canonical_json;
 use polis_queue_adapter::math::{
     TIMED_OUT, described, of_the_database, of_the_document, sql_state,
 };
-use polis_routing_plan::RuleConfig;
 use postgres::{Client, GenericClient, IsolationLevel, Transaction};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -65,6 +67,8 @@ pub struct Admitted {
     pub job_id: Uuid,
     pub root_job_id: Uuid,
     pub previous_job_id: Option<Uuid>,
+    /// Reset-safe cross-root result order allocated under the admission lock.
+    pub order_key: i64,
     pub math_tick: i64,
     pub source_id: String,
     pub capture_digest: String,
@@ -121,6 +125,7 @@ pub struct Acted {
 /// Everything one pass did, in the order it was done.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
+    pub availability: AvailabilityCounts,
     pub acted: Vec<Acted>,
     /// Selected roots whose dead job has no readable queue disposition.
     pub unavailable: Vec<(i32, ChainKey, Uuid)>,
@@ -189,7 +194,28 @@ pub fn pass_paced(
     settings: &RoutingSettings,
     pace: &mut Pace,
 ) -> Result<PassReport> {
-    pass_with_repairs(db, pool, settings, pace, &mut Repairs::default())
+    pass_with_repairs(
+        db,
+        pool,
+        &settings.clone().into(),
+        pace,
+        &mut Repairs::default(),
+    )
+}
+
+/// Run the same due query, scheduling and admission for both capture versions.
+pub fn score_pass(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &ScoreSettings,
+) -> Result<PassReport> {
+    pass_with_repairs(
+        db,
+        pool,
+        settings,
+        &mut Pace::none(),
+        &mut Repairs::default(),
+    )
 }
 
 #[derive(Default)]
@@ -206,7 +232,7 @@ pub(crate) struct Repairs {
 pub(crate) fn pass_with_repairs(
     db: &mut Client,
     pool: &mut ReadPool,
-    settings: &RoutingSettings,
+    settings: &ScoreSettings,
     pace: &mut Pace,
     repairs: &mut Repairs,
 ) -> Result<PassReport> {
@@ -230,7 +256,14 @@ pub(crate) fn pass_with_repairs(
             continue;
         }
         let started = Instant::now();
-        let acted = act_with_contention(db, pool, settings, &d, &mut repairs.contention);
+        let acted = act_score(
+            db,
+            pool,
+            settings,
+            &d,
+            &mut repairs.contention,
+            &mut report.availability,
+        );
         let lock_wait = acted.as_ref().map_or(Duration::ZERO, |(_, w)| *w);
         let go_on = pace.after(started.elapsed().saturating_sub(lock_wait));
         match acted {
@@ -269,7 +302,7 @@ pub(crate) fn pass_with_repairs(
 fn discover(
     db: &mut Client,
     pool: &mut ReadPool,
-    settings: &RoutingSettings,
+    settings: &ScoreSettings,
     pace: &mut Pace,
     repairs: &mut Repairs,
     report: &mut PassReport,
@@ -279,7 +312,7 @@ fn discover(
     // for again by the next pass, after the loop's longer wait.
     let views = pool
         .session(Session::Due)
-        .and_then(|read| due::read_views(read, settings));
+        .and_then(|read| due::read_chains(read, settings, &settings.chains()));
     let go_on = pace.after(started.elapsed());
     let views = views?;
     if !go_on {
@@ -356,6 +389,24 @@ pub fn act_with_contention(
     due: &Due,
     contention: &mut Contention,
 ) -> Result<(Acted, Duration)> {
+    act_score(
+        db,
+        pool,
+        &settings.clone().into(),
+        due,
+        contention,
+        &mut AvailabilityCounts::default(),
+    )
+}
+
+fn act_score(
+    db: &mut Client,
+    pool: &mut ReadPool,
+    settings: &ScoreSettings,
+    due: &Due,
+    contention: &mut Contention,
+    counts: &mut AvailabilityCounts,
+) -> Result<(Acted, Duration)> {
     let view = &due.view;
     let acted = |ended: Option<End>, outcome| Acted {
         zid: view.zid,
@@ -390,9 +441,94 @@ pub fn act_with_contention(
     let Some(start) = &due.start else {
         return Ok((acted(ended, Outcome::Ended), lock_wait));
     };
+    if let Some(pair) = settings
+        .pairs
+        .iter()
+        .find(|p| settings.pair_key(view.zid, p) == view.chain_key)
+    {
+        let text = pair.to_plain();
+        let named = RuleRef {
+            sha256: polis_queue_adapter::math::sha256_hex(text.as_bytes()),
+            text,
+        };
+        let tick = view
+            .math_tick
+            .ok_or_else(|| anyhow!("routing_missing_tick"))?;
+        // Shed vectors on the first fresh admission after a lost read.
+        // All permanent stops and the existing due cadence still apply.
+        let failed = view
+            .chain
+            .as_ref()
+            .and_then(|c| c.last_failure_reason.as_deref())
+            == Some(capture::EMBEDDING_FAILURE);
+        let input = capture::paired(pool, settings, view.zid, tick, pair, failed, counts).and_then(
+            |bytes| {
+                let frames = decode::pair_frames(&bytes, pair, &settings.source_limits)?;
+                anyhow::ensure!(
+                    frames.zid == view.zid
+                        && frames.math_env == settings.math_env
+                        && frames.math_tick >= tick,
+                    "routing_pair_identity"
+                );
+                Ok((frames.math_tick, frames.t, bytes))
+            },
+        );
+        let outcome = match input {
+            Ok((actual, t, bytes)) if still_due(due, actual, settings) => admit(
+                db,
+                settings,
+                due,
+                start,
+                (actual, t, capture::PAIR_SCHEMA),
+                &bytes,
+                &named,
+                contention,
+                &mut lock_wait,
+            )?,
+            Ok((actual, _, _)) => Outcome::Skipped(no_newer(actual)),
+            Err(error) => {
+                counts.add("core_failure", 1);
+                // Never propagate raw input or server error details.
+                let (source, reason) = if let Some(e) = error
+                    .downcast_ref::<postgres::Error>()
+                    .filter(|e| of_the_document(e))
+                {
+                    let code = sql_state(e).unwrap_or("none");
+                    (
+                        format!("tick:{tick};unread:{code}"),
+                        format!("capture_unreadable: SQLSTATE {code}"),
+                    )
+                } else if of_the_database(&error).is_some() {
+                    return Err(error.context("routing_pair_database"));
+                } else {
+                    (
+                        format!("tick:{tick};paired-unavailable"),
+                        "capture_refused: paired_input".into(),
+                    )
+                };
+                refuse(
+                    db,
+                    settings,
+                    due,
+                    start,
+                    tick,
+                    &source,
+                    &reason,
+                    &named,
+                    contention,
+                    &mut lock_wait,
+                )?
+            }
+        };
+        return Ok((acted(ended, outcome), lock_wait));
+    }
     let rule = *settings
         .rule_of(view.zid, &view.chain_key)
         .ok_or_else(|| anyhow!("routing_chain_not_listed"))?;
+    let named = RuleRef {
+        text: rule.to_plain(),
+        sha256: rule_hex(&rule),
+    };
     let read = RoutingCapture::read(
         pool.session(Session::Capture)?,
         view.zid,
@@ -432,7 +568,7 @@ pub fn act_with_contention(
                 math_tick,
                 &format!("tick:{math_tick};too-large:{bytes}"),
                 &format!("capture_too_large: {bytes} bytes, limit {limit}"),
-                &rule,
+                &named,
                 contention,
                 &mut lock_wait,
             )?;
@@ -454,7 +590,7 @@ pub fn act_with_contention(
                 math_tick,
                 &format!("tick:{math_tick};shape:{field}"),
                 &format!("capture_shape: {field}"),
-                &rule,
+                &named,
                 contention,
                 &mut lock_wait,
             )?;
@@ -479,7 +615,7 @@ pub fn act_with_contention(
                 tick,
                 &format!("tick:{tick};unread:{code}"),
                 &format!("capture_unreadable: SQLSTATE {code}"),
-                &rule,
+                &named,
                 contention,
                 &mut lock_wait,
             )?;
@@ -506,7 +642,7 @@ pub fn act_with_contention(
             tick,
             &capture.source_id(),
             &format!("capture_refused: {}", decode::refusal_name(&refusal)),
-            &rule,
+            &named,
             contention,
             &mut lock_wait,
         )?;
@@ -517,9 +653,9 @@ pub fn act_with_contention(
         settings,
         due,
         start,
-        &capture,
+        (tick, capture.t(), ROUTING_CAPTURE_SCHEMA),
         &stored,
-        &rule,
+        &named,
         contention,
         &mut lock_wait,
     )?;
@@ -582,7 +718,9 @@ fn queue_dispositions(db: &mut Client, env: &str, jobs: &[Uuid]) -> Result<HashM
 }
 
 fn recoverable(code: &str) -> bool {
-    code == "lease_expired" || due::LOST_REASONS.contains(&code)
+    code == "lease_expired"
+        || due::LOST_REASONS.contains(&code)
+        || due::NON_TERMINAL_REASONS.contains(&code)
 }
 
 /// The queue may have been written by an older worker in a separate
@@ -657,15 +795,11 @@ fn checked_transaction<'a>(
         return Ok(Checked::LockHeld(contention.record_miss(due.view.zid)));
     }
     contention.record_grant(due.view.zid);
-    let key = due.view.chain_key.as_str();
-    tx.query_one(
-        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
-         'routing_weights', $1::text, $2::integer, $3::text)::text, 0))",
-        &[&settings.env, &due.view.zid, &key],
-    )?;
+    store::lock_routing_scope(&mut tx, &settings.env, due.view.zid, &due.view.chain_key)?;
     let mut expected = due.view.chain.clone();
     if let Some(chain) = &mut expected {
         if let Some(tail) = &chain.tail {
+            store::prune::lock_job(&mut tx, &settings.env, tail.job_id)?;
             store::lock_routing_job(&mut tx, &settings.env, tail.job_id)?;
         }
         // A failure, sweep or operator re-arm can change this row without
@@ -761,10 +895,12 @@ pub fn end_chain(db: &mut impl GenericClient, env: &str, end: &End) -> Result<bo
     Ok(n == 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn manifest(
     settings: &RoutingSettings,
     view: &ChainView,
-    rule: &RuleConfig,
+    rule: &RuleRef,
+    order_key: i64,
     previous: Value,
     capture: Value,
     refused: Value,
@@ -776,7 +912,8 @@ fn manifest(
         "zid": view.zid,
         "math_env": settings.math_env,
         "chain_key": view.chain_key.as_str(),
-        "rule": {"text": rule.to_plain(), "sha256": rule_hex(rule)},
+        "order_key": order_key,
+        "rule": rule,
         "capture": capture,
         "refused": refused,
         "previous": previous,
@@ -784,7 +921,7 @@ fn manifest(
         "every_updates": settings.every_updates,
         "code_digest": CODE_DIGEST,
         // The storage convention the capture's update was computed under,
-        // named through the convention module; no vote is read here.
+        // named through the convention module.
         "storage_agree": StorageConvention::CURRENT.agree,
     }))
 }
@@ -798,34 +935,17 @@ fn admit(
     settings: &RoutingSettings,
     due: &Due,
     start: &Start,
-    capture: &RoutingCapture,
+    capture: (i64, i64, &str),
     stored: &[u8],
-    rule: &RuleConfig,
+    rule: &RuleRef,
     contention: &mut Contention,
     lock_wait: &mut Duration,
 ) -> Result<Outcome> {
     let view = &due.view;
-    let tick = capture.math_tick();
-    let (previous, expected_previous, skipped) = match start {
-        Start::Root => (Value::Null, None, 0),
-        Start::After(p) => (
-            json!({"job_id": p.job_id.to_string(), "output_sha256": p.output_sha256,
-                   "math_tick": p.tick}),
-            Some(p.job_id),
-            (tick - p.tick - 1).max(0),
-        ),
-    };
+    let (tick, t, schema) = capture;
+    // Precompute capture digest, source id, and independent JSON metadata
+    // before acquiring any transaction lock.
     let capture_digest = polis_queue_adapter::math::sha256_hex(stored);
-    let body = manifest(
-        settings,
-        view,
-        rule,
-        previous,
-        json!({"sha256": capture_digest, "schema": ROUTING_CAPTURE_SCHEMA, "math_tick": tick,
-               "t": capture.t()}),
-        Value::Null,
-        skipped,
-    );
     let again = match start {
         Start::Root => due::again(due, tick, settings.every_updates, CODE_DIGEST),
         Start::After(_) => None,
@@ -835,13 +955,73 @@ fn admit(
         "tick:{tick};capture:{capture_digest}{}",
         again.unwrap_or_default()
     );
-    let inputs: [&[u8]; 1] = [stored];
+    let capture_json = json!({
+        "sha256": capture_digest,
+        "schema": schema,
+        "math_tick": tick,
+        "t": t,
+    });
+    let mut tx = match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
+        Checked::Ready(tx) => tx,
+        Checked::Moved => return Ok(moved()),
+        Checked::LockHeld(n) => {
+            return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
+        }
+    };
+    let (previous, expected_previous, skipped) = match start {
+        Start::Root => (Value::Null, None, 0),
+        Start::After(p) => {
+            if !store::is_sole_tail(&mut tx, &settings.env, p.root_job_id, p.job_id)? {
+                return Ok(moved());
+            }
+            let Some(expected_sha) = p.output_sha256.as_deref() else {
+                return Ok(Outcome::Skipped(
+                    "a result this admission is bound to is gone".into(),
+                ));
+            };
+            let Some(prev_row) = store::result_meta(&mut tx, &settings.env, p.job_id)? else {
+                return Ok(Outcome::Skipped(
+                    "a result this admission is bound to is gone".into(),
+                ));
+            };
+            if prev_row.root_job_id != p.root_job_id || prev_row.output_sha256 != expected_sha {
+                return Ok(Outcome::Skipped(
+                    "a result this admission is bound to is gone".into(),
+                ));
+            }
+            (
+                json!({
+                    "job_id": p.job_id.to_string(),
+                    "output_sha256": expected_sha,
+                    "math_tick": p.tick,
+                    "order_key": prev_row.order_key,
+                }),
+                Some(p.job_id),
+                (tick - p.tick - 1).max(0),
+            )
+        }
+    };
+    let last_order =
+        store::max_routing_order_key(&mut tx, &settings.env, view.zid, &view.chain_key)?;
+    let order_key = store::next_routing_order_key(tick, last_order)?;
+    store::put_input_with_digest(&mut tx, &settings.env, view.zid, &capture_digest, stored)?;
+    let body = manifest(
+        settings,
+        view,
+        rule,
+        order_key,
+        previous,
+        capture_json,
+        Value::Null,
+        skipped,
+    );
+    let inputs: [&[u8]; 0] = [];
     let req = AdmitRequest {
         zid: view.zid,
         kind: crate::KIND,
         chain_key: &view.chain_key,
         source_id: &source_id,
-        order_key: tick,
+        order_key,
         code_digest: CODE_DIGEST,
         priority: PRIORITY,
         max_attempts: MAX_ATTEMPTS,
@@ -850,53 +1030,7 @@ fn admit(
         inputs: &inputs,
         refused: None,
     };
-    let admitted = match start {
-        Start::After(p) => {
-            let wait_ms = contention
-                .should_wait(view.zid)
-                .then_some(store::CONVERSATION_LOCK_WAIT_MS);
-            let started = Instant::now();
-            let bound: Vec<(Uuid, String)> = p
-                .output_sha256
-                .clone()
-                .map(|s| (p.job_id, s))
-                .into_iter()
-                .collect();
-            let res = store::admit_locked(db, &settings.env, &req, &bound, wait_ms)?;
-            if wait_ms.is_some() || matches!(res, LockedAdmit::LockHeld) {
-                *lock_wait = lock_wait.saturating_add(started.elapsed());
-            }
-            match res {
-                LockedAdmit::Admitted(a) => {
-                    contention.record_grant(view.zid);
-                    Some(a)
-                }
-                LockedAdmit::Stale(_) => {
-                    contention.record_grant(view.zid);
-                    None
-                }
-                LockedAdmit::BoundMissing => {
-                    contention.record_grant(view.zid);
-                    return Ok(Outcome::Skipped(
-                        "a result this admission is bound to is gone".into(),
-                    ));
-                }
-                LockedAdmit::LockHeld => {
-                    let n = contention.record_miss(view.zid);
-                    return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
-                }
-            }
-        }
-        Start::Root => {
-            match checked_transaction(db, settings, due, Some(tick), contention, lock_wait)? {
-                Checked::Ready(tx) => admit_root(tx, &settings.env, &req)?,
-                Checked::Moved => return Ok(moved()),
-                Checked::LockHeld(n) => {
-                    return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
-                }
-            }
-        }
-    };
+    let admitted = admit_root(tx, &settings.env, &req)?;
     Ok(match admitted {
         Some(a) => Outcome::Admitted(Admitted {
             zid: view.zid,
@@ -904,6 +1038,7 @@ fn admit(
             job_id: a.job_id,
             root_job_id: a.root_job_id,
             previous_job_id: a.previous_job_id,
+            order_key,
             math_tick: tick,
             source_id,
             capture_digest,
@@ -952,7 +1087,7 @@ fn refuse(
     tick: i64,
     source_id: &str,
     reason: &str,
-    rule: &RuleConfig,
+    rule: &RuleRef,
     contention: &mut Contention,
     lock_wait: &mut Duration,
 ) -> Result<Outcome> {
@@ -994,6 +1129,7 @@ fn refuse(
                 return Ok(Outcome::Skipped(format!("{LOCK_HELD_PREFIX} (skip {n})")));
             }
             contention.record_grant(view.zid);
+            store::lock_routing_scope(&mut tx, &settings.env, view.zid, &view.chain_key)?;
             let n = tx.execute(
                 "UPDATE public.math_job_chains SET refused_order_key = $3, refused_source_id = $4, \
                  refused_reason = $5, updated_at = clock_timestamp() \
@@ -1070,6 +1206,7 @@ fn refuse(
                 settings,
                 view,
                 rule,
+                tick,
                 Value::Null,
                 Value::Null,
                 json!({"math_tick": tick, "source_id": source_id, "reason": reason}),

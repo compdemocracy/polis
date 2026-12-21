@@ -366,16 +366,16 @@ impl MathStep {
     /// transaction; then the votes up to T in the reader's own snapshot.
     fn bind(&self, db: &mut Client, job: &JobContext) -> Result<Bound, StepFailure> {
         let m =
-            Manifest::parse(&job.manifest).map_err(|_| permanent("math_manifest_unreadable"))?;
-        if m.kind != job.kind.name()
-            || job.kind != self.kind
-            || m.zid != job.zid
-            || m.chain_key != job.chain_key.as_str()
-            || m.capture.math_tick != job.order_key
+            Manifest::parse(job.manifest()).map_err(|_| permanent("math_manifest_unreadable"))?;
+        if m.kind != job.kind().name()
+            || job.kind() != self.kind
+            || m.zid != job.zid()
+            || m.chain_key != job.chain_key().as_str()
+            || m.capture.math_tick != job.order_key()
         {
             return Err(permanent("math_manifest_mismatch"));
         }
-        let (env, zid) = (job.env.as_str(), job.zid);
+        let (env, zid) = (job.env(), job.zid());
         let reads = |e: postgres::Error| {
             let _ = e;
             StepFailure::retry("math_reads_failed")
@@ -517,7 +517,7 @@ impl MathStep {
             return Err(permanent("math_votes_identity_differs"));
         }
         Ok(Bound {
-            manifest_sha256: sha256_hex(&job.manifest),
+            manifest_sha256: sha256_hex(job.manifest()),
             skipped_updates: m.skipped_updates,
             moderated_out: capture.moderated_out().clone(),
             python_in_conv: capture.in_conv_order().to_vec(),
@@ -679,7 +679,9 @@ impl MathStep {
                 facts["consensus_disagree"] = json!(r.consensus.disagree.len());
                 write_repness(&r).map_err(stored)?
             }
-            MathKind::RoutingWeights => return Err(permanent("math_kind_without_step")),
+            MathKind::RoutingWeights | MathKind::VoteFactors => {
+                return Err(permanent("math_kind_without_step"));
+            }
         };
         Ok(Output {
             output,

@@ -1299,7 +1299,7 @@ fn read_protection(
         let Some(next) = (match c.kind {
             MathKind::Pca => Some(MathKind::Kmeans),
             MathKind::Kmeans => Some(MathKind::Repness),
-            MathKind::Repness | MathKind::RoutingWeights => None,
+            MathKind::Repness | MathKind::RoutingWeights | MathKind::VoteFactors => None,
         }) else {
             continue;
         };

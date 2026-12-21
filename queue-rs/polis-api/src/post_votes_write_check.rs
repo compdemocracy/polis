@@ -10,7 +10,8 @@
 //! that cannot connect, is on a database it cannot write, or whose login lacks
 //! one of them, stops the process with a message that names the pool and the
 //! missing right, never a value of a setting. The whole check has one
-//! deadline (`DEADLINE`).
+//! deadline (`DEADLINE`). A missing vote time right disables only the stored
+//! draw that needs it. Ordinary selection uses the same rights as before.
 //!
 //! It asks the database's privilege functions (`has_table_privilege` and its
 //! siblings) and two settings, then calls the timestamp helper in a read-only transaction. It
@@ -195,6 +196,16 @@ pub(crate) const PRIORITIES: &[Right] = &[
     Right::ConditionalFunction("pg_catalog.jsonb_object_field(jsonb,text)", "jsonb"),
 ];
 
+// Only the post-commit read with a held stored-weights/1 plan uses this column.
+const VOTE_TIME: Right = Right::Column("math_main", "last_vote_timestamp", "SELECT");
+
+pub(crate) fn needs_vote_time(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("POLIS_API_POST_VOTES_STORED_WEIGHTS").as_deref() == Some("1")
+        && crate::routing_weights::start::rule_text(
+            get("POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE").as_deref(),
+        ) == Some(polis_routing_draw::ParamSet::StoredWeights1.to_plain())
+}
+
 /// Checked on both admission pools only when `TOPICAL_COMMENT_RATIO` can be
 /// positive (`hand_back_topic_selections`).
 pub(crate) const TOPIC_AGENDA_SELECTIONS: Right =
@@ -373,10 +384,15 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl Writer {
+    #[cfg(test)]
+    pub(crate) fn write_check_plan(&self) -> Vec<Step<'_>> {
+        self.write_check_plan_for(false)
+    }
+
     /// Every pool this writer was built with, in the order they are checked,
     /// and the rights each one's statements need. A pool a switch did not
     /// build is not in it.
-    pub(crate) fn write_check_plan(&self) -> Vec<Step<'_>> {
+    pub(crate) fn write_check_plan_for(&self, vote_time: bool) -> Vec<Step<'_>> {
         let first_contact = self.first_contact.as_ref();
         let mut notifications = NOTIFICATIONS.to_vec();
         if first_contact.is_some() {
@@ -400,6 +416,9 @@ impl Writer {
                 connections: &self.reads,
                 rights: {
                     let mut rights = [READS, PRIORITIES].concat();
+                    if vote_time {
+                        rights.push(VOTE_TIME);
+                    }
                     if self.hand_back_topic_selections {
                         rights.push(TOPIC_AGENDA_SELECTIONS);
                     }
@@ -444,15 +463,31 @@ impl Writer {
     pub(crate) async fn check_can_write(&self) -> Result<()> {
         self.check_can_write_until(tokio::time::Instant::now() + DEADLINE)
             .await
+            .map(|_| ())
     }
 
     /// `check_can_write` with the deadline given: every pool is checked, and
     /// every failure named, before it answers, unless the deadline passes
     /// first. The error is a `Refused`.
-    pub(crate) async fn check_can_write_until(&self, deadline: tokio::time::Instant) -> Result<()> {
+    pub(crate) async fn check_can_write_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool> {
+        self.check_rights_until(deadline, needs_vote_time(|key| std::env::var(key).ok()))
+            .await
+    }
+
+    /// Return true only when the optional column was checked and granted.
+    /// All other missing rights still refuse the writer, even on the same pool.
+    pub(crate) async fn check_rights_until(
+        &self,
+        deadline: tokio::time::Instant,
+        vote_time: bool,
+    ) -> Result<bool> {
+        let mut can_read_vote_time = vote_time;
         let checked = tokio::time::timeout_at(deadline, async {
             let mut failures = Vec::new();
-            for step in self.write_check_plan() {
+            for step in self.write_check_plan_for(vote_time) {
                 match lacking(
                     step.connections,
                     &step.rights,
@@ -463,7 +498,17 @@ impl Writer {
                 {
                     Ok(Found::Holds) => {}
                     Ok(Found::NotWritable) => failures.push(Refusal::NotWritable(step.pool)),
-                    Ok(Found::Lacks(missing)) => failures.push(Refusal::Lacks(step.pool, missing)),
+                    Ok(Found::Lacks(mut missing)) => {
+                        if let Some(index) =
+                            missing.iter().position(|(right, _)| *right == VOTE_TIME)
+                        {
+                            missing.remove(index);
+                            can_read_vote_time = false;
+                        }
+                        if !missing.is_empty() {
+                            failures.push(Refusal::Lacks(step.pool, missing));
+                        }
+                    }
                     Err(_) => failures.push(Refusal::Unreachable(step.pool)),
                 }
             }
@@ -475,7 +520,7 @@ impl Writer {
             return Err(Refused(failures).into());
         }
         PASSED.store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
+        Ok(can_read_vote_time)
     }
 }
 

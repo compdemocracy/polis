@@ -51,8 +51,18 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
     --test math_observation --test math_participation_load -- --test-threads 4
   cargo test --locked --features jobs-integration --test math_finish_prune_deadlock -- --test-threads=1
   cargo test --locked --features jobs-integration --test math_retention_runtime -- --test-threads=2
+  # Vote factors share the queue test cluster. Run the worker and marks
+  # tests serially because the migrations create cluster-wide roles.
+  cargo fmt -p polis-vote-factors --check
+  cargo clippy --locked -p polis-vote-factors --all-targets -- -D warnings
+  cargo clippy --locked -p polis-vote-factors --all-targets --features jobs-integration -- -D warnings
+  cargo test --locked -p polis-vote-factors
+  cargo test --locked -p polis-vote-factors --features jobs-integration --test worker --test marks -- --test-threads=1
   # The comment scores' due query and admission (their own crate), on the same
   # database: their tests are built and run only with this feature.
   cargo clippy --locked -p polis-math-routing --all-targets --features jobs-integration -- -D warnings
   cargo test --locked -p polis-math-routing --features jobs-integration -- --test-threads 4
+  # Keep the worker's database alive while the API test reads its publication.
+  cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --ignored --exact paired::published_pair_reaches_the_api_loader --nocapture
+  cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --ignored --exact published_stored_weights_reach_the_vote_reply --nocapture
 )

@@ -6,7 +6,9 @@
 //! and `StoredPlan::draw` (a plan read back from its stored form) both call
 //! `draw_plan` with their own variant's draw, so the two are one code path.
 
-use crate::draw::{Candidates, Drawn, Unit};
+use crate::draw::{Candidates, Cdf, Drawn, Unit};
+use crate::stored::StoredPair;
+use crate::types::SourceId;
 use crate::types::{CommentId, DrawRefusal};
 
 /// A draw the plan made: the comment to fetch, as the database's id, and
@@ -40,6 +42,8 @@ impl PlanDraw {
 /// into, never treated as ordinary input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
+    /// A paired draw needs a nonnegative count of visible votes.
+    MissingStage,
     /// More candidates than the plan's bound, or than the library's.
     TooManyCandidates,
     /// A candidate id that is negative.
@@ -69,6 +73,7 @@ impl Fallback {
     /// The reason as it is recorded.
     pub fn name(self) -> &'static str {
         match self {
+            Fallback::MissingStage => "missing_stage",
             Fallback::TooManyCandidates => "too_many_candidates",
             Fallback::InvalidCandidateId => "invalid_candidate_id",
             Fallback::AllExcluded => "all_excluded",
@@ -140,6 +145,22 @@ pub fn draw_plan(
     excludes: impl Fn(CommentId) -> bool,
     draw: impl FnOnce(&Candidates, Unit) -> Result<Drawn, DrawRefusal>,
 ) -> Result<PlanDraw, Fallback> {
+    let (candidates, unit) = plan_inputs(sql_candidates, unit, bound, excludes)?;
+    let drawn = draw(&candidates, unit).map_err(Fallback::from_refusal)?;
+    let tid = receipt_tid(drawn.comment())?;
+    Ok(PlanDraw { tid, drawn })
+}
+
+fn receipt_tid(comment: CommentId) -> Result<i32, Fallback> {
+    i32::try_from(comment.get()).map_err(|_| Fallback::ReceiptIdOutOfRange)
+}
+
+fn plan_inputs(
+    sql_candidates: &[i32],
+    unit: f64,
+    bound: usize,
+    excludes: impl Fn(CommentId) -> bool,
+) -> Result<(Candidates, Unit), Fallback> {
     if sql_candidates.len() > bound {
         return Err(Fallback::TooManyCandidates);
     }
@@ -156,7 +177,87 @@ pub fn draw_plan(
     }
     let candidates = Candidates::new(ids).map_err(Fallback::from_refusal)?;
     let unit = Unit::new(unit).map_err(Fallback::from_refusal)?;
-    let drawn = draw(&candidates, unit).map_err(Fallback::from_refusal)?;
-    let tid = i32::try_from(drawn.comment().get()).map_err(|_| Fallback::ReceiptIdOutOfRange)?;
-    Ok(PlanDraw { tid, drawn })
+    Ok((candidates, unit))
+}
+
+/// The one column used throughout a paired draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Early,
+    Later,
+}
+
+/// A transient receipt. Only `tid()` is needed to fetch the comment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairDraw {
+    tid: i32,
+    column: Column,
+    pick: Cdf,
+    candidate_count: usize,
+    candidate_order_digest: u64,
+    rule_digest: [u8; 32],
+    source: SourceId,
+}
+
+impl PairDraw {
+    pub fn tid(&self) -> i32 {
+        self.tid
+    }
+    pub fn column(&self) -> Column {
+        self.column
+    }
+    pub fn probability(&self) -> f64 {
+        self.pick.probability()
+    }
+    pub fn pick(&self) -> &Cdf {
+        &self.pick
+    }
+    pub fn candidate_count(&self) -> usize {
+        self.candidate_count
+    }
+    pub fn candidate_order_digest(&self) -> u64 {
+        self.candidate_order_digest
+    }
+    pub fn rule_digest(&self) -> &[u8; 32] {
+        &self.rule_digest
+    }
+    pub fn source(&self) -> &SourceId {
+        &self.source
+    }
+}
+
+impl StoredPair {
+    /// Draw once in candidate order. Stage is total visible minus remaining,
+    /// checked by the caller. A missing or inconsistent count refuses the draw.
+    pub fn draw(
+        &self,
+        sql_candidates: &[i32],
+        unit: f64,
+        stage: Option<i64>,
+    ) -> Result<PairDraw, Fallback> {
+        let n = stage.filter(|&n| n >= 0).ok_or(Fallback::MissingStage)?;
+        let (candidates, unit) =
+            plan_inputs(sql_candidates, unit, crate::MAX_PLAN_CANDIDATES, |_| false)?;
+        let column = if n < self.cutoff() {
+            Column::Early
+        } else {
+            Column::Later
+        };
+        let pick = self
+            .draw_column(&candidates, unit, column)
+            .map_err(Fallback::from_refusal)?;
+        let comment = candidates
+            .ids()
+            .get(pick.index())
+            .ok_or(Fallback::NoInterval)?;
+        Ok(PairDraw {
+            tid: receipt_tid(*comment)?,
+            column,
+            pick,
+            candidate_count: candidates.len(),
+            candidate_order_digest: candidates.order_digest(),
+            rule_digest: *self.rule_digest(),
+            source: self.source().clone(),
+        })
+    }
 }

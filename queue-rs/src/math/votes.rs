@@ -99,6 +99,8 @@ pub enum VotesError {
         null: u64,
         invalid: u64,
     },
+    /// The number of source rows exceeded the caller's limit.
+    TooManyRows,
     /// The whole read took longer than its deadline.
     Deadline {
         rows: u64,
@@ -115,6 +117,7 @@ impl fmt::Display for VotesError {
                     "math_votes_undecodable: {null} null, {invalid} out of range"
                 )
             }
+            Self::TooManyRows => write!(f, "math_votes_limit"),
             Self::Deadline { rows } => write!(f, "math_votes_deadline: after {rows} rows"),
             Self::Database(e) => write!(f, "math_votes_database: {e}"),
         }
@@ -255,6 +258,18 @@ pub fn read_votes_up_to(
     t: i64,
     limits: &ReadLimits,
 ) -> Result<VotesRead, VotesError> {
+    read_votes_bounded(client, zid, t, limits, usize::MAX)
+}
+
+/// The same decode and identity, with a hard limit before accumulating a page.
+/// A refused read never supplies a truncated matrix.
+pub fn read_votes_bounded(
+    client: &mut Client,
+    zid: i32,
+    t: i64,
+    limits: &ReadLimits,
+    max: usize,
+) -> Result<VotesRead, VotesError> {
     let started = Instant::now();
     let mut tx = super::read_only(
         client,
@@ -267,6 +282,9 @@ pub fn read_votes_up_to(
     loop {
         let page = tx.query_portal(&portal, PAGE_ROWS)?;
         let n = page.len();
+        if n > max.saturating_sub(reader.rows as usize) {
+            return Err(VotesError::TooManyRows);
+        }
         for row in page {
             reader.push(Stored {
                 zid: row.try_get(0)?,

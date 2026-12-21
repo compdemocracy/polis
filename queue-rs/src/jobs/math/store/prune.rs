@@ -119,11 +119,9 @@ pub(crate) fn deadlock_backoff(attempt: usize) {
     std::thread::sleep(Duration::from_millis(base_ms + jitter_ms));
 }
 
-/// Non-locking identity and lease check matching `pq_owns` (migration 000019),
-/// run via `pq_job_status` before any conflicting write in `store::finish`.
-///
-/// Returns `false` when the job was already deleted, is no longer `running`,
-/// belongs to another owner/attempt/epoch, or has an expired lease.
+/// Check live ownership and bind the lease to the run and both input digests
+/// before `store::finish` writes anything. The config digest selects the frame
+/// that supplies the admitted order.
 pub fn lease_currently_owned(c: &mut impl GenericClient, lease: &Lease) -> Result<bool> {
     let owner = lease.owner_id.to_string();
     let attempt = lease.attempt_id.to_string();
@@ -135,6 +133,9 @@ pub fn lease_currently_owned(c: &mut impl GenericClient, lease: &Lease) -> Resul
                AND (s->>'owner_id') = $3::text \
                AND (s->>'attempt_id') = $4::text \
                AND (s->>'lease_epoch') = $5::text \
+               AND (s->>'run_id')::uuid = $6 \
+               AND (s->'input'->>'config_sha256') = $7::text \
+               AND (s->'input'->>'sha256') = $8::text \
                AND (s->>'locked_until')::timestamptz > clock_timestamp(), \
                false\
              ) FROM public.pq_job_status($1::text, $2::uuid) s",
@@ -144,6 +145,9 @@ pub fn lease_currently_owned(c: &mut impl GenericClient, lease: &Lease) -> Resul
                 &owner,
                 &attempt,
                 &lease.lease_epoch,
+                &lease.run_id,
+                &lease.config_sha256,
+                &lease.input_sha256,
             ],
         )?
         .try_get(0)?;

@@ -712,6 +712,26 @@ fn health_response(
         "nextCommentFallback",
         js::Js::Num(app.next_comment_fallback.load(Ordering::Relaxed) as f64),
     );
+    for (name, scores, counts) in [
+        (
+            "postVotesStoredWeights",
+            &app.post_votes_stored_weights,
+            &routing_weights::replies::POST,
+        ),
+        (
+            "nextCommentStoredWeights",
+            &app.next_comment_stored_weights,
+            &routing_weights::replies::GET,
+        ),
+    ] {
+        if let Some(scores) = scores
+            && scores.pair_stats().is_some()
+        {
+            body.set(name, counts.health(scores));
+        } else if let Some(section) = counts.refusal() {
+            body.set(name, section);
+        }
+    }
     let bytes = js::stringify(&js::Js::Obj(body)).into_bytes();
     Outgoing {
         status: if reachable { 200 } else { 503 },
@@ -892,12 +912,12 @@ async fn vote_writer(
     keys: Option<&polis_auth::keys::Keys>,
     deadline: tokio::time::Instant,
     diagnostics: config::Diagnostics,
-) -> Result<Option<post_votes::Writer>> {
+) -> Result<(Option<post_votes::Writer>, bool)> {
     let Some(writer) = configured_vote_writer(keys, diagnostics)? else {
-        return Ok(None);
+        return Ok((None, false));
     };
-    writer.check_can_write_until(deadline).await?;
-    Ok(Some(writer))
+    let can_read_vote_time = writer.check_can_write_until(deadline).await?;
+    Ok((Some(writer), can_read_vote_time))
 }
 
 /// What `polis-api --check-vote-writer` found: its one line and exit status.
@@ -932,6 +952,7 @@ impl VoteWriterCheck {
 struct CheckedWriter {
     keys: Option<polis_auth::keys::Keys>,
     writer: Option<post_votes::Writer>,
+    can_read_vote_time: bool,
 }
 
 fn live_writer_selected() -> bool {
@@ -946,8 +967,13 @@ async fn check_writer(deadline: std::time::Instant) -> Result<CheckedWriter> {
     } else {
         None
     };
-    let writer = vote_writer(keys.as_ref(), deadline.into(), config::Diagnostics::Writer).await?;
-    Ok(CheckedWriter { keys, writer })
+    let (writer, can_read_vote_time) =
+        vote_writer(keys.as_ref(), deadline.into(), config::Diagnostics::Writer).await?;
+    Ok(CheckedWriter {
+        keys,
+        writer,
+        can_read_vote_time,
+    })
 }
 
 fn writer_config_error(error: anyhow::Error) -> anyhow::Error {
@@ -1021,10 +1047,34 @@ fn check_vote_writer_main(deadline: std::time::Instant) -> i32 {
     verdict.exit_code()
 }
 
+// Dedicated 1-connection pool used strictly for routing code -> zid lookup at
+// startup so stored-weights loaders never borrow `state.db` or request slots.
+fn isolated_routing_lookup_pool() -> Result<Arc<db::Pool>> {
+    let connector = match std::env::var("READ_ONLY_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(dsn) => config::connector_for_dsn(&dsn, "polis-api-routing-lookup/1")?,
+        None => config::db_connector()?,
+    };
+    Ok(db::Pool::new(
+        connector,
+        db::Limits {
+            size: 1,
+            acquire_timeout: std::time::Duration::from_secs(1),
+            statement_timeout: std::time::Duration::from_secs(5),
+            max_lifetime: std::time::Duration::from_secs(300),
+        },
+    ))
+}
+
 // Keep startup construction in one place so tests observe the same pools as main.
 async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     let (participant_keys, checked_writer) = match checked {
-        Some(checked) => (checked.keys, Some(checked.writer)),
+        Some(checked) => (
+            checked.keys,
+            Some((checked.writer, checked.can_read_vote_time)),
+        ),
         None => (participant_keys()?, None),
     };
     if participant_keys.is_none() {
@@ -1036,6 +1086,11 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     let connector = config::db_connector()?;
     let pool = db::Pool::new(connector, cfg.pool.clone());
     let mut state = route::App::new(&cfg, pool);
+    let mut routing_lookup_pool: Option<Arc<db::Pool>> = None;
+    let mut shared_routing_loader: Option<(
+        routing_weights::start::LoaderScopeKey,
+        Arc<routing_weights::start::StoredScores>,
+    )> = None;
     state.participant_keys = participant_keys;
     for (i, switch) in ["POLIS_API_CONVERSATION_PAGE_READS"]
         .into_iter()
@@ -1057,7 +1112,7 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
     }
     // The live vote writer, checked before anything is served (`vote_writer`);
     // its participant key falls back to the keys loaded above.
-    state.post_votes = if let Some(writer) = checked_writer {
+    let (writer, can_read_vote_time) = if let Some(writer) = checked_writer {
         writer
     } else {
         vote_writer(
@@ -1067,6 +1122,58 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         )
         .await?
     };
+    state.post_votes = writer;
+    // Health keeps the first refusal. Check GET before the shared settings,
+    // which may include a different rule inherited from the writer.
+    let next_comment_scores = routing_weights::deploy::allow_next_comment_reply(
+        |key| std::env::var(key).ok(),
+        &routing_weights::replies::GET,
+        routing_weights::start::log(),
+    );
+    let live_scores = routing_weights::deploy::allow_live(
+        |key| std::env::var(key).ok(),
+        routing_weights::start::log(),
+    );
+    if live_scores
+        && state.post_votes.is_some()
+        && std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS")
+            .ok()
+            .as_deref()
+            == Some("1")
+    {
+        let codes = std::env::var("POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS")
+            .ok()
+            .map(|raw| routing_weights::start::parse_conversation_codes(&raw))
+            .unwrap_or_default();
+        if !codes.is_empty()
+            && let Some(start) = routing_weights::start::Start::from_settings_for_rule(
+                |key| std::env::var(key).ok(),
+                "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE",
+                &state.math_env,
+                routing_weights::start::log(),
+            )
+            && routing_weights::deploy::allow_vote_reply(
+                &start.scores(),
+                can_read_vote_time,
+                &routing_weights::replies::POST,
+                routing_weights::start::log(),
+            )
+        {
+            let scope = start.scope_key(&codes);
+            let scores = start.scores();
+            let lookup_pool = match routing_lookup_pool.as_ref() {
+                Some(p) => Arc::clone(p),
+                None => {
+                    let p = isolated_routing_lookup_pool()?;
+                    routing_lookup_pool = Some(Arc::clone(&p));
+                    p
+                }
+            };
+            tokio::spawn(start.run(lookup_pool, codes));
+            shared_routing_loader = Some((scope, Arc::clone(&scores)));
+            state.post_votes_stored_weights = Some(scores);
+        }
+    }
     // The comment handler: off unless its own switch is set. Observe is the
     // shadow role's, and is refused here.
     state.post_comments =
@@ -1127,6 +1234,37 @@ async fn startup(checked: Option<CheckedWriter>) -> Result<Startup> {
         // disables topical routing; the initial-statement branch bypasses it.
         state.next_comment_plain =
             std::env::var("TOPICAL_COMMENT_RATIO").ok().as_deref() == Some("0");
+        if live_scores && next_comment_scores {
+            let codes = std::env::var("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS")
+                .ok()
+                .map(|raw| routing_weights::start::parse_conversation_codes(&raw))
+                .unwrap_or_default();
+            if !codes.is_empty()
+                && let Some(start) = routing_weights::start::Start::from_settings_for_rule(
+                    |key| std::env::var(key).ok(),
+                    "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE",
+                    &state.math_env,
+                    routing_weights::start::log(),
+                )
+            {
+                let scope = start.scope_key(&codes);
+                let scores = match shared_routing_loader.as_ref() {
+                    Some((existing_scope, existing_scores)) if existing_scope == &scope => {
+                        Arc::clone(existing_scores)
+                    }
+                    _ => {
+                        let scores = start.scores();
+                        let lookup_pool = match routing_lookup_pool.take() {
+                            Some(p) => p,
+                            None => isolated_routing_lookup_pool()?,
+                        };
+                        tokio::spawn(start.run(lookup_pool, codes));
+                        scores
+                    }
+                };
+                state.next_comment_stored_weights = Some(scores);
+            }
+        }
     }
     state.topic_selection_writer = topic_selection_writes::Writer::from_env()?;
     if std::env::var("POLIS_API_PARTICIPANT_READS").ok().as_deref() == Some("1") {
@@ -2309,6 +2447,9 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("check-topic-report-reader") => return topic_report_reader().map(|_| ()),
         Some("check-blocs-reader") => return blocs_reader().map(|_| ()),
+        Some("--check-routing-settings") => {
+            std::process::exit(routing_weights::deploy::check_main())
+        }
         Some("--check-vote-writer") => std::process::exit(check_vote_writer_main(deadline)),
         _ => {}
     }
@@ -2431,6 +2572,66 @@ mod health_tests {
             panic!("health must be fixed JSON")
         };
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn next_comment_startup_keeps_ordinary_reads_and_reports_the_refusal() {
+        // Isolate the environment and the process-wide startup reason.
+        const CHILD: &str = "POLIS_NEXT_COMMENT_STARTUP_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let app = startup(None).await.unwrap().app;
+            assert!(app.next_comment_db.is_some());
+            assert!(app.next_comment_plain);
+            assert!(app.next_comment_stored_weights.is_none());
+            let health = json_body(
+                health_response(
+                    &app,
+                    &polis_auth::observability::PROCESS,
+                    true,
+                    "nextComment".into(),
+                    std::iter::empty(),
+                ),
+                200,
+            );
+            assert_eq!(
+                health["nextCommentStoredWeights"],
+                json!({"reason": "missing_next_comment_math_update_check"})
+            );
+            assert!(health.get("postVotesStoredWeights").is_none());
+            return;
+        }
+        let dsn = "postgres://reader@127.0.0.1:9/test";
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "health_tests::next_comment_startup_keeps_ordinary_reads_and_reports_the_refusal",
+                "--nocapture",
+            ])
+            .env_clear()
+            .envs([
+                (CHILD, "1"),
+                ("MATH_ENV", "test"),
+                ("TOPICAL_COMMENT_RATIO", "0"),
+                ("POLIS_API_DB_TRANSPORT", "loopback"),
+                ("POLIS_API_DATABASE_URL", dsn),
+                ("POLIS_API_NEXT_COMMENT_READS", "1"),
+                ("POLIS_API_NEXT_COMMENT_DATABASE_URL", dsn),
+                ("POLIS_API_NEXT_COMMENT_STORED_WEIGHTS", "1"),
+                (
+                    "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_CONVERSATIONS",
+                    "2example00",
+                ),
+                (routing_weights::load::ENV_DATABASE_URL, dsn),
+                (routing_weights::start::ENV_QUEUE_ENV, "scores"),
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("missing_next_comment_math_update_check"),
+            "{stderr}"
+        );
     }
 
     #[test]

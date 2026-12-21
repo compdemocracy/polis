@@ -15,17 +15,19 @@
 
 use crate::draw::{CorrectedProvenance, StoredWeight, StoredWeights, stored_weights_1};
 use crate::floor::{draw_stored_floor, uniform_1};
-use crate::params::{BaseCounts, FloorParams, MetaPolicy};
+use crate::params::{BaseCounts, DivisiveGicParams, FloorParams, MetaPolicy};
 use crate::plan_draw::{Fallback, PlanDraw, draw_plan};
 use crate::registry::{ParamSet, resolve};
-use crate::types::{CommentId, SourceId, WEIGHT_CEILING};
+use crate::types::{CommentId, SourceId, TicketPair, WEIGHT_CEILING};
 use core::cmp::Ordering;
 use core::mem::size_of;
 use sha2::{Digest as _, Sha256};
 
-/// The format name every stored plan begins with. A later layout gets a new
-/// name; the reader refuses every name but this one.
+/// The original format name. Its reader refuses every other name.
 pub const STORED_FORMAT: &str = "routing-plan-stored/1";
+
+/// Paired tickets have a separate reader and byte limit.
+pub const PAIR_FORMAT: &str = "routing-plan-stored/2";
 
 /// The most candidates any plan draws over: the default comment limit of a
 /// projection. A longer list is today's draw, refused before any copy.
@@ -44,6 +46,8 @@ pub mod layout {
     pub const KIND_STORED_WEIGHTS: u8 = 0;
     pub const KIND_UNIFORM: u8 = 1;
     pub const KIND_FLOOR: u8 = 2;
+    pub const KIND_PAIR: u8 = 3;
+    pub const PAIR_ENTRY_BYTES: usize = super::ID_BYTES + 2 * 8;
 
     pub const ABSENT: u8 = 0;
     pub const PRESENT: u8 = 1;
@@ -89,6 +93,19 @@ const COUNT_BYTES: usize = 4;
 const HEADER_MAX: usize =
     1 + STORED_FORMAT.len() + TEXT_MIN + MAX_STORED_RULE_TEXT + 32 + 1 + SOURCE_FIELD_MAX;
 
+const PAIR_HEADER_MAX: usize =
+    1 + PAIR_FORMAT.len() + TEXT_MIN + MAX_STORED_RULE_TEXT + 32 + 1 + SOURCE_FIELD_MAX;
+/// Maximum length for a paired row, checked before parsing its header.
+pub const MAX_PAIR_BYTES: usize =
+    PAIR_HEADER_MAX + COUNT_BYTES + MAX_PLAN_CANDIDATES * PAIR_ENTRY_BYTES;
+
+/// Bytes to allow per row before fetching a batch that may contain either format.
+pub const MAX_PREFETCH_BYTES: usize = if MAX_PAIR_BYTES > MAX_STORED_BYTES {
+    MAX_PAIR_BYTES
+} else {
+    MAX_STORED_BYTES
+};
+
 /// Stored weights at their longest: a map of `MAX_PLAN_CANDIDATES` numbers.
 const STORED_WEIGHTS_BODY_MAX: usize =
     1 + SOURCE_FIELD_MAX + 1 + COUNT_BYTES + MAX_PLAN_CANDIDATES * (STORED_ENTRY_MIN + 8);
@@ -108,7 +125,7 @@ const FLOOR_BODY_MAX: usize = 8
     + COUNT_BYTES
     + MAX_PLAN_CANDIDATES * ID_BYTES;
 
-/// The largest stored form the reader accepts, in bytes: the longest header
+/// The largest original stored form, in bytes: the longest header
 /// and the longest body of any variant at the largest plan a build makes
 /// (`MAX_PLAN_CANDIDATES` comments). Longer bytes are refused as
 /// `TooLarge` before anything is read, so a loader can check a row's
@@ -130,7 +147,7 @@ pub fn rule_text_digest(plain: &str) -> [u8; 32] {
 /// id or any of the bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredRefusal {
-    /// The bytes do not begin with `STORED_FORMAT`.
+    /// The bytes do not begin with the expected format name.
     UnknownFormat,
     /// The bytes end before a field they declare.
     Truncated,
@@ -146,7 +163,7 @@ pub enum StoredRefusal {
     UnknownKind,
     /// The variant is not the one the rule draws with.
     KindNotRule,
-    /// A source id the library does not admit.
+    /// An invalid source id or a different capture than the one expected.
     InvalidSource,
     /// A presence, weight or count-policy byte this format does not name.
     UnknownTag,
@@ -156,8 +173,7 @@ pub enum StoredRefusal {
     OutOfOrder,
     /// A comment id given twice in one list.
     DuplicateId,
-    /// A weight that is not finite, or a floor weight outside the library's
-    /// range.
+    /// A non-finite weight or a floor or paired weight outside its range.
     InvalidWeight,
     /// The floor share stored is not the rule's, bit for bit.
     FloorShareMismatch,
@@ -168,8 +184,8 @@ pub enum StoredRefusal {
     /// A comment both scored and unscored, or scored or unscored and also
     /// excluded.
     OverlappingSets,
-    /// More than a build makes: bytes longer than `MAX_STORED_BYTES`, a rule
-    /// text longer than `MAX_STORED_RULE_TEXT`, a map of more than
+    /// More than a build makes: bytes beyond the version's bound, a rule
+    /// text longer than `MAX_STORED_RULE_TEXT`, a map or pair list of more than
     /// `MAX_PLAN_CANDIDATES` entries, a floor whose scored, unscored and
     /// excluded comments together number more than `MAX_PLAN_CANDIDATES`
     /// (`MAX_EXCLUDE_META_COMMENTS` under `meta_policy = exclude`), or more
@@ -236,7 +252,8 @@ impl StoredRule {
             | ParamSet::SymmetricGic1(_)
             | ParamSet::SymmetricGicFloor1(_)
             | ParamSet::Symmetric2(_)
-            | ParamSet::SymmetricGic2(_) => return Err(StoredRefusal::InvalidRule),
+            | ParamSet::SymmetricGic2(_)
+            | ParamSet::DivisiveGic1(_) => return Err(StoredRefusal::InvalidRule),
         };
         // One spelling per configuration, so its identity is its text.
         if set.to_plain() != plain {
@@ -383,7 +400,7 @@ impl StoredFloor {
             base_counts: self.base_counts.clone(),
             current_extremity: self.current_extremity.clone(),
             current_groups: self.current_groups.clone(),
-            terms: Vec::new(),
+            terms: Box::default(),
             term_source: self.term_source.clone(),
         }
     }
@@ -526,17 +543,159 @@ const FLOOR_READ_PEAK: u64 = PLAN_BASE_CHARGE
     + MAX_CANDIDATES * size_of::<(CommentId, f64)>() as u64
     + 3 * MAX_CANDIDATES * size_of::<CommentId>() as u64;
 
-/// An upper bound, in bytes, on the heap one `StoredPlan::read` takes at its
-/// peak, for any bytes it is given: the larger of the two variants with a
-/// body at its largest, what it holds and what it holds only while it reads,
+/// An upper bound, in bytes, on the heap a read of either format takes at
+/// its peak. Count the largest body and any temporary allocations,
 /// twice over for the allocator's rounding and the rule text's parse. A
 /// loader reserves it before it reads a row, so the plan being read is
 /// charged before it is held; a test measures the peak against it.
-pub const MAX_READ_PEAK_BYTES: u64 = 2 * if MAP_READ_PEAK > FLOOR_READ_PEAK {
-    MAP_READ_PEAK
-} else {
-    FLOOR_READ_PEAK
+pub const MAX_READ_PEAK_BYTES: u64 = 2 * {
+    let single = if MAP_READ_PEAK > FLOOR_READ_PEAK {
+        MAP_READ_PEAK
+    } else {
+        FLOOR_READ_PEAK
+    };
+    if PAIR_READ_PEAK > single {
+        PAIR_READ_PEAK
+    } else {
+        single
+    }
 };
+
+/// A pair as built or read back. The rule text comes from the registry.
+/// Scores stay in ascending id order, including when ids are sparse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredPair {
+    plain: Box<str>,
+    digest: [u8; 32],
+    source: SourceId,
+    cutoff: i64,
+    entry: f64,
+    scores: Box<[(CommentId, TicketPair)]>,
+}
+
+const PAIR_BASE: u64 =
+    2 * size_of::<usize>() as u64 + size_of::<StoredPair>() as u64 + SOURCE_ID_BYTES + CHARGE_FIXED;
+const PAIR_ROW: u64 = size_of::<(CommentId, TicketPair)>() as u64;
+const PAIR_READ_PEAK: u64 = PAIR_BASE + MAX_STORED_RULE_TEXT as u64 + MAX_CANDIDATES * PAIR_ROW;
+
+impl StoredPair {
+    /// Take the equation's ordered tickets and the parameters used to score them.
+    #[doc(hidden)]
+    pub fn from_scores(
+        params: &DivisiveGicParams,
+        source: &SourceId,
+        scores: Vec<(CommentId, TicketPair)>,
+    ) -> Result<Self, StoredRefusal> {
+        if scores.len() > MAX_PLAN_CANDIDATES {
+            return Err(StoredRefusal::TooLarge);
+        }
+        let mut last = None;
+        for &(id, _) in &scores {
+            check_order(id, &mut last)?;
+        }
+        let plain = params.to_plain();
+        if plain.len() > MAX_STORED_RULE_TEXT {
+            return Err(StoredRefusal::TooLarge);
+        }
+        let digest = rule_text_digest(&plain);
+        Ok(Self::new(params, source, plain, digest, scores))
+    }
+
+    fn new(
+        params: &DivisiveGicParams,
+        source: &SourceId,
+        plain: String,
+        digest: [u8; 32],
+        scores: Vec<(CommentId, TicketPair)>,
+    ) -> Self {
+        Self {
+            plain: plain.into_boxed_str(),
+            digest,
+            source: source.clone(),
+            cutoff: i64::from(params.h()),
+            entry: params.w(),
+            scores: scores.into_boxed_slice(),
+        }
+    }
+
+    /// Require the expected capture and the exact text of the configured
+    /// lag-0 rule. The caller verifies the whole output digest.
+    pub fn read(
+        bytes: &[u8],
+        expected_source: &SourceId,
+        params: &DivisiveGicParams,
+    ) -> Result<Self, StoredRefusal> {
+        if bytes.len() > MAX_PAIR_BYTES {
+            return Err(StoredRefusal::TooLarge);
+        }
+        let mut r = Reader { rest: bytes };
+        let (plain, digest) = r.header(PAIR_FORMAT)?;
+        match r.byte()? {
+            KIND_PAIR => {}
+            KIND_STORED_WEIGHTS | KIND_UNIFORM | KIND_FLOOR => {
+                return Err(StoredRefusal::KindNotRule);
+            }
+            _ => return Err(StoredRefusal::UnknownKind),
+        }
+        if r.text()? != expected_source.as_str() {
+            return Err(StoredRefusal::InvalidSource);
+        }
+        let n = r.bounded(PAIR_ENTRY_BYTES, MAX_PLAN_CANDIDATES)?;
+        if r.rest.len() != n * PAIR_ENTRY_BYTES {
+            return Err(StoredRefusal::TrailingBytes);
+        }
+        let canonical = params.to_plain();
+        if plain != canonical {
+            return Err(StoredRefusal::InvalidRule);
+        }
+        let mut scores = Vec::new();
+        scores
+            .try_reserve_exact(n)
+            .map_err(|_| StoredRefusal::TooLarge)?;
+        let mut last = None;
+        for _ in 0..n {
+            let id = r.next_id(&mut last)?;
+            let pair = TicketPair::new(r.f64()?, r.f64()?).ok_or(StoredRefusal::InvalidWeight)?;
+            scores.push((id, pair));
+        }
+        Ok(Self::new(
+            params,
+            expected_source,
+            canonical,
+            digest,
+            scores,
+        ))
+    }
+
+    pub fn plain(&self) -> &str {
+        &self.plain
+    }
+    pub fn rule_digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+    pub fn source(&self) -> &SourceId {
+        &self.source
+    }
+    pub fn cutoff(&self) -> i64 {
+        self.cutoff
+    }
+    pub fn entry(&self) -> f64 {
+        self.entry
+    }
+    pub fn scores(&self) -> &[(CommentId, TicketPair)] {
+        &self.scores
+    }
+    pub fn tickets(&self, id: CommentId) -> Option<TicketPair> {
+        let i = self.scores.binary_search_by_key(&id, |row| row.0).ok()?;
+        self.scores.get(i).map(|&(_, pair)| pair)
+    }
+    /// Retained charge for an exact slice, including its in-memory padding.
+    pub fn charged_bytes(&self) -> u64 {
+        PAIR_BASE
+            .saturating_add(self.plain.len() as u64)
+            .saturating_add((self.scores.len() as u64).saturating_mul(PAIR_ROW))
+    }
+}
 
 impl StoredPlan {
     /// Validates the bytes and holds the plan. Refused, never repaired:
@@ -552,21 +711,7 @@ impl StoredPlan {
             return Err(StoredRefusal::TooLarge);
         }
         let mut r = Reader { rest: bytes };
-        let name_len = usize::from(r.byte().map_err(|_| StoredRefusal::UnknownFormat)?);
-        let name = r.take(name_len).map_err(|_| StoredRefusal::UnknownFormat)?;
-        if name != STORED_FORMAT.as_bytes() {
-            return Err(StoredRefusal::UnknownFormat);
-        }
-        let plain = r.text()?;
-        if plain.len() > MAX_STORED_RULE_TEXT {
-            return Err(StoredRefusal::TooLarge);
-        }
-        let digest: [u8; 32] = r.array::<32>()?;
-        // The digest of the rule the text parses to: the text is its one
-        // spelling, so its digest is this text's.
-        if digest != rule_text_digest(plain) {
-            return Err(StoredRefusal::RuleDigestMismatch);
-        }
+        let (plain, digest) = r.header(STORED_FORMAT)?;
         let rule = StoredRule::from_stored_text(plain)?;
         let kind = r.byte()?;
         let expected = match rule {
@@ -772,6 +917,24 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn header(&mut self, format: &str) -> Result<(&'a str, [u8; 32]), StoredRefusal> {
+        let name_len = usize::from(self.byte().map_err(|_| StoredRefusal::UnknownFormat)?);
+        let name = self
+            .take(name_len)
+            .map_err(|_| StoredRefusal::UnknownFormat)?;
+        if name != format.as_bytes() {
+            return Err(StoredRefusal::UnknownFormat);
+        }
+        let plain = self.text()?;
+        if plain.len() > MAX_STORED_RULE_TEXT {
+            return Err(StoredRefusal::TooLarge);
+        }
+        let digest = self.array::<32>()?;
+        if digest != rule_text_digest(plain) {
+            return Err(StoredRefusal::RuleDigestMismatch);
+        }
+        Ok((plain, digest))
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], StoredRefusal> {
         let (head, rest) = self
             .rest
@@ -830,12 +993,7 @@ impl<'a> Reader<'a> {
     /// below it is out of order.
     fn next_id(&mut self, last: &mut Option<CommentId>) -> Result<CommentId, StoredRefusal> {
         let id = CommentId::new(self.u32()?);
-        match *last {
-            Some(prev) if prev == id => return Err(StoredRefusal::DuplicateId),
-            Some(prev) if prev > id => return Err(StoredRefusal::OutOfOrder),
-            _ => {}
-        }
-        *last = Some(id);
+        check_order(id, last)?;
         Ok(id)
     }
     fn ids(&mut self, max: usize) -> Result<Vec<CommentId>, StoredRefusal> {
@@ -847,4 +1005,14 @@ impl<'a> Reader<'a> {
         }
         Ok(ids)
     }
+}
+
+fn check_order(id: CommentId, last: &mut Option<CommentId>) -> Result<(), StoredRefusal> {
+    match *last {
+        Some(prev) if prev == id => return Err(StoredRefusal::DuplicateId),
+        Some(prev) if prev > id => return Err(StoredRefusal::OutOfOrder),
+        _ => {}
+    }
+    *last = Some(id);
+    Ok(())
 }

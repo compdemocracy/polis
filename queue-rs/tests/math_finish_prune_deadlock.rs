@@ -316,8 +316,8 @@ fn claim_one(db: &mut Client) -> (Lease, JobContext) {
 fn finish_ok(db: &mut Client, lease: &Lease, ctx: &JobContext, bytes: &[u8]) -> String {
     let out = Output {
         output: bytes.to_vec(),
-        input: Some(format!("run-record-{}", ctx.order_key).into_bytes()),
-        facts: json!({"tick": ctx.order_key}),
+        input: Some(format!("run-record-{}", ctx.order_key()).into_bytes()),
+        facts: json!({"tick": ctx.order_key()}),
         code_digest: CODE.into(),
     };
     match store::finish(db, lease, ctx, &out).unwrap() {
@@ -569,20 +569,20 @@ fn finish_vs_prune_worker_loop_end_to_end_fenced_without_spurious_failure() {
             let mut su = Client::connect(&url_for(&db_name, "postgres"), NoTls).unwrap();
             su.execute(
                 "UPDATE public.polis_queue_jobs SET attempt_count=max_attempts,                  locked_until=clock_timestamp()-interval '1 minute' WHERE env=$1 AND job_id=$2",
-                &[&ENV, &job.job_id],
+                &[&ENV, &job.job_id()],
             )
             .unwrap();
             let mut c = Client::connect(&url_for(&db_name, LOGIN), NoTls).unwrap();
             let reaped: Value = c
                 .query_one(
                     "SELECT public.pq_reap_one($1::text,$2::uuid)",
-                    &[&ENV, &job.job_id],
+                    &[&ENV, &job.job_id()],
                 )
                 .unwrap()
                 .get(0);
             assert_eq!(reaped["state"], "dead", "{reaped}");
             assert_eq!(
-                prune::delete_job(&mut c, ENV, job.job_id).unwrap(),
+                prune::delete_job(&mut c, ENV, job.job_id()).unwrap(),
                 DeleteOutcome::Deleted
             );
         })),
@@ -808,11 +808,11 @@ fn uncoordinated_finish_vs_prune_pruner_victim_rolls_back_replans_and_reclaims()
              VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,$10)",
             &[
                 &ENV,
-                &ctx2.job_id,
-                &ctx2.zid,
-                &ctx2.root_job_id,
-                &ctx2.chain_key.as_str(),
-                &ctx2.order_key,
+                &ctx2.job_id(),
+                &ctx2.zid(),
+                &ctx2.root_job_id(),
+                &ctx2.chain_key().as_str(),
+                &ctx2.order_key(),
                 &CODE,
                 &out_bytes,
                 &out_sha,
@@ -1559,11 +1559,11 @@ fn repeated_contention_multi_job_batch_splice_and_bounded_retry_limit() {
                  VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,$10)",
                 &[
                     &ENV,
-                    &c_bound.job_id,
-                    &c_bound.zid,
-                    &c_bound.root_job_id,
-                    &c_bound.chain_key.as_str(),
-                    &c_bound.order_key,
+                    &c_bound.job_id(),
+                    &c_bound.zid(),
+                    &c_bound.root_job_id(),
+                    &c_bound.chain_key().as_str(),
+                    &c_bound.order_key(),
                     &CODE,
                     &out_bytes,
                     &out_sha,

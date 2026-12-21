@@ -557,6 +557,215 @@ fn anonymous(uid: i32) -> polis_auth::participant_mint::Identity<'static> {
     polis_auth::participant_mint::Identity::anonymous(Uid(uid))
 }
 
+fn stored_vote_app(stage: &Stage, rt: &tokio::runtime::Runtime) -> Arc<App> {
+    stage
+        .db
+        .connect()
+        .batch_execute(
+            "UPDATE zinvites SET zinvite='2example00' WHERE zid=1;
+         INSERT INTO comments(zid,pid,uid,txt,created)
+           SELECT 1,1,5,'Comment '||t,10+t FROM generate_series(0,7) t ORDER BY t;
+         INSERT INTO math_main(zid,math_env,math_tick,last_vote_timestamp,data)
+           VALUES(1,'test',7,0,'{}')",
+        )
+        .unwrap();
+    app_listing(
+        stage,
+        rt,
+        true,
+        Duration::from_secs(300),
+        Conversations::of(&["2example00"]),
+    )
+}
+
+#[test]
+fn first_contact_and_rejoin_check_both_math_values_after_commit() {
+    use crate::routing_weights::start::{StoredScores, tests::conversations};
+    use polis_routing_draw::chain::ChainState;
+    let stage = stage_with_rows_gone("stored_contacts");
+    let rt = runtime();
+    let mut app = stored_vote_app(&stage, &rt);
+    let fixture = conversations()
+        .into_iter()
+        .find(|c| c.name == "no-map")
+        .unwrap();
+    Arc::get_mut(&mut app).unwrap().post_votes_stored_weights = Some(StoredScores::holding(
+        1,
+        Some((&fixture.stored, 7, ChainState::Active)),
+    ));
+    let mut c = stage.db.connect();
+    let reads = || {
+        app.post_votes
+            .as_ref()
+            .unwrap()
+            .priorities
+            .first_reads
+            .load(Ordering::Relaxed)
+    };
+    let count = |key: &str| {
+        let value: Value = serde_json::from_str(&js::stringify(&health(&app))).unwrap();
+        value["storedWeights"][key].as_u64().unwrap()
+    };
+    for (former, tick, time, expected_reads) in [
+        (None, 7i64, 0i64, 0),
+        (Some((3, 1)), 7, 0, 0),
+        (None, 8, 0, 1),
+        (Some((2, 0)), 7, 123, 2),
+    ] {
+        c.execute(
+            "UPDATE math_main SET math_tick=$1, last_vote_timestamp=$2",
+            &[&tick, &time],
+        )
+        .unwrap();
+        let token = former.map(|(uid, pid)| token_for(&stage, anonymous(uid), "2example00", pid));
+        let key = if expected_reads == 0 {
+            "stored"
+        } else {
+            "math_update_moved"
+        };
+        let before = count(key);
+        let (status, body) = vote(&rt, &app, ballot("2example00"), token.as_deref());
+        assert_eq!(status, 200);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert!(body["auth"]["token"].is_string());
+        assert_eq!(body["nextComment"]["remaining"], 7);
+        assert_ne!(body["nextComment"]["tid"], 7);
+        assert_eq!(reads(), expected_reads);
+        assert!(count(key) > before);
+    }
+}
+
+#[test]
+fn a_stalled_stored_loader_leaves_votes_and_comments_answering() {
+    use crate::post_comments::tests::database as comments;
+    use crate::routing_weights::{
+        load::Chain,
+        load_database_tests::{At, Db, ENV, insert_output},
+        start::{
+            Start, log,
+            tests::{conversations, digest},
+        },
+    };
+    use polis_routing_draw::chain::{NOTIFY_CHANNEL, Notice};
+
+    let stage = stage_with_rows_gone("stored_stall");
+    let rt = runtime();
+    let mut app = stored_vote_app(&stage, &rt);
+    let db = Db::new();
+    let chain = Chain {
+        zid: 1,
+        math_env: "test".into(),
+        rule_digest: digest(),
+    };
+    db.chain_of(&chain, 1, "active");
+    let fixture = conversations()
+        .into_iter()
+        .find(|c| c.name == "no-map")
+        .unwrap();
+    let mut su = db.su();
+    insert_output(
+        &mut su,
+        At {
+            chain: &chain,
+            root: 1,
+            job: 2,
+            order_key: 7,
+        },
+        &fixture.stored,
+        &json!({"math_tick":7,"last_vote_timestamp":0}),
+    );
+    let start = Start::over(db.connector(), ENV, "test", log());
+    let scores = start.scores();
+    let lookup = db::Pool::new(
+        Connector::Plain(Box::new(stage.db.config.clone())),
+        read_limits(),
+    );
+    rt.block_on(start.run(lookup, vec!["2example00".into()]));
+    assert!(eventually(|| scores.lookup_plan(1).is_ok()));
+    let state = Arc::get_mut(&mut app).unwrap();
+    state.post_votes_stored_weights = Some(scores.clone());
+    state.post_comments = Some(comments::writer_on(
+        &stage.db.config,
+        stage.public.as_bytes(),
+        vec![],
+        comments::patient_insert_limits(),
+    ));
+
+    let mut blocker = db.su();
+    let mut tx = blocker.transaction().unwrap();
+    tx.batch_execute("LOCK TABLE math_routing_latest IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let notice = Notice {
+        env: ENV.into(),
+        zid: 1,
+        chain_key: chain.key().chain_key,
+    };
+    su.execute(
+        "SELECT pg_notify($1,$2)",
+        &[&NOTIFY_CHANNEL, &notice.payload().unwrap()],
+    )
+    .unwrap();
+    let mut blocked = || {
+        su.query_one(
+            "SELECT EXISTS(SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database
+         WHERE datname=current_database()) AND relation='math_routing_latest'::regclass
+         AND NOT granted)",
+            &[],
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    };
+    assert!(eventually(&mut blocked));
+    let mut c = stage.db.connect();
+    c.batch_execute("UPDATE math_main SET math_tick=8").unwrap();
+    let bearer = format!(
+        "Bearer {}",
+        token_for(&stage, anonymous(5), "2example00", 1)
+    );
+    let request = |path: &str, body: Value| {
+        let mut r = req(&body.to_string());
+        r.target = path.into();
+        r.headers = Headers::from_raw([
+            ("host", "localhost"),
+            ("x-forwarded-proto", "https"),
+            ("content-type", "application/json"),
+            ("authorization", &bearer),
+        ]);
+        r
+    };
+    let vote = request(PATH, ballot("2example00"));
+    let comment = request(
+        crate::post_comments::PATH,
+        json!({"conversation_id":"2example00","txt":"Comment during refresh"}),
+    );
+    let began = std::time::Instant::now();
+    let (v, m) = rt.block_on(async {
+        tokio::join!(
+            route::handle(app.clone(), vote),
+            route::handle(app.clone(), comment)
+        )
+    });
+    assert!(began.elapsed() < Duration::from_millis(500));
+    assert!(blocked());
+    tx.rollback().unwrap();
+    scores.stop();
+    assert_eq!((v.status, m.status), (200, 200));
+    let Body::Fixed(bytes) = v.body else { panic!() };
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(reply["nextComment"]["tid"].is_number());
+    assert_ne!(reply["nextComment"]["tid"], 7);
+    assert_eq!(stored_votes(&stage, 1, 7), vec![agree()]);
+    assert_eq!(
+        c.query_one(
+            "SELECT count(*) FROM comments WHERE txt='Comment during refresh'",
+            &[]
+        )
+        .unwrap()
+        .get::<_, i64>(0),
+        1
+    );
+}
+
 /// The token in a reply whose last key is `auth`, with Node's bytes:
 /// `,"auth":{"token":"…","token_type":"Bearer","expires_in":31536000}}`.
 fn reply_token(body: &str) -> &str {

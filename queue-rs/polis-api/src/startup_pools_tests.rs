@@ -329,6 +329,8 @@ impl App {
                 next_comment_fallback,
                 next_comment_priorities,
                 next_comment_plain,
+                next_comment_stored_weights,
+                post_votes_stored_weights,
                 zids,
                 served,
                 failed,

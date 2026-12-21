@@ -110,7 +110,7 @@ impl Db {
         drop(runner);
         db.su()
             .batch_execute(&format!(
-                "CREATE ROLE {r} LOGIN; GRANT polis_routing_reader TO {r};",
+                "CREATE ROLE {r} LOGIN; GRANT polis_routing_latest_reader TO {r};",
                 r = db.reader
             ))
             .unwrap();
@@ -245,7 +245,12 @@ fn insert_result(su: &mut Client, root: u8, job: u8, order_key: i64) {
         job,
         order_key,
     };
-    insert_output(su, at, &output, &serde_json::json!({"skipped_updates": 2}));
+    insert_output(
+        su,
+        at,
+        &output,
+        &serde_json::json!({"math_tick": order_key, "skipped_updates": 2}),
+    );
 }
 
 /// Writes one result with this output and these facts.
@@ -273,6 +278,16 @@ pub(crate) fn insert_output(su: &mut Client, at: At<'_>, output: &[u8], facts: &
             &output,
             &facts,
         ],
+    )
+    .unwrap();
+    su.execute(
+        "INSERT INTO public.math_routing_latest(env,zid,chain_key,job_id,root_job_id,order_key) \
+         VALUES($1,$2,$3,$4::text::uuid,$5::text::uuid,$6) \
+         ON CONFLICT (env,zid,chain_key) DO UPDATE \
+           SET job_id=EXCLUDED.job_id, root_job_id=EXCLUDED.root_job_id, \
+               order_key=EXCLUDED.order_key, updated_at=clock_timestamp() \
+           WHERE public.math_routing_latest.order_key < EXCLUDED.order_key",
+        &[&ENV, &chain.zid, &key, &uuid(job), &uuid(root), &order_key],
     )
     .unwrap();
 }
@@ -415,15 +430,67 @@ fn loader_reads_the_newest_result_among_the_keys_chains_in_one_statement() {
     db.chain(1, "stopped");
     db.result(1, 10, 10);
     db.chain(2, "active");
-    db.result(2, 20, 3);
-    db.result(2, 21, 4);
+    db.result(2, 20, 11);
+    db.result(2, 21, 12);
     let run = Running::start(&db, None);
     run.wait("the first read", |r| r.n(|s| &s.reads) >= 1);
     run.wait("a plan", |r| r.held().is_some());
-    assert_eq!(run.held(), Some((4, job_bytes(21), ChainState::Active)));
+    assert_eq!(run.held(), Some((12, job_bytes(21), ChainState::Active)));
     assert_eq!(run.n(|s| &s.reads), 1);
     assert_eq!(run.n(|s| &s.refused), 0);
     let _ = key();
+}
+
+#[test]
+fn stored_weights_hold_only_integer_vote_times_with_their_tick() {
+    use serde_json::json;
+    let db = Db::new();
+    let cases = [
+        (json!({"last_vote_timestamp": 0}), Some(0)),
+        (json!({"last_vote_timestamp": i64::MIN}), Some(i64::MIN)),
+        (json!({"last_vote_timestamp": i64::MAX}), Some(i64::MAX)),
+        (json!({}), None),
+        (json!({"last_vote_timestamp": null}), None),
+        (json!({"last_vote_timestamp": "7"}), None),
+        (json!({"last_vote_timestamp": 7.5}), None),
+        (json!({"last_vote_timestamp": u64::MAX}), None),
+    ];
+    let mut chains = Vec::new();
+    let mut su = db.su();
+    let output = stored_weights_bytes("plan-source/1:time", 2);
+    for (n, (mut facts, _)) in (1u8..).zip(cases.iter().cloned()) {
+        let chain = Chain {
+            zid: ZID + i32::from(n),
+            ..chain()
+        };
+        db.chain_of(&chain, n, "active");
+        facts["math_tick"] = json!(0);
+        insert_output(
+            &mut su,
+            At {
+                chain: &chain,
+                root: n,
+                job: 100 + n,
+                order_key: i64::from(n),
+            },
+            &output,
+            &facts,
+        );
+        chains.push(chain);
+    }
+    let run = Running::start_chains(db.connector(), chains.clone(), 64 * 1024 * 1024, None, None);
+    run.wait("all results", |r| !r.cache.is_stale());
+    for (chain, (facts, expected)) in chains.iter().zip(cases) {
+        let Lookup::Hit(plan) = run.cache.locked().unwrap().lookup(&chain.key()) else {
+            panic!("missing result for {facts}");
+        };
+        assert_eq!(plan.update().math_tick, Some(0));
+        assert_eq!(
+            plan.math_update(),
+            expected.map(|time| (0, time)),
+            "{facts}"
+        );
+    }
 }
 
 /// After a tick reset the active chain is served, even with a smaller
@@ -437,24 +504,39 @@ fn after_a_tick_reset_the_active_chain_is_served() {
     run.wait("the first plan", |r| r.held().map(|h| h.0) == Some(50));
     db.set_state(1, "superseded");
     db.chain(2, "active");
-    db.result(2, 20, 2);
+    let reset_output = stored_weights_bytes("plan-source/1:reset-2", 25);
+    insert_output(
+        &mut db.su(),
+        At {
+            chain: &chain(),
+            root: 2,
+            job: 20,
+            order_key: 51,
+        },
+        &reset_output,
+        &serde_json::json!({"math_tick": 2, "skipped_updates": 0}),
+    );
     db.notify();
-    run.wait("the new chain's plan", |r| r.held().map(|h| h.0) == Some(2));
-    assert_eq!(run.held(), Some((2, job_bytes(20), ChainState::Active)));
-    assert_eq!(run.drew_from(), (2, Some(2), ChainState::Active));
+    run.wait("the new chain's plan", |r| {
+        r.held().map(|h| h.0) == Some(51)
+    });
+    assert_eq!(run.held(), Some((51, job_bytes(20), ChainState::Active)));
+    assert_eq!(run.drew_from(), (51, Some(0), ChainState::Active));
 }
 
-/// A stopped chain alone keeps serving its newest result, with its state.
+/// Inactive chains (cold stopped OR same-job active -> stopped transition) are
+/// withdrawn immediately so web boxes fall back to today's draw.
 #[test]
-fn stopped_chain_keeps_serving_its_newest_result() {
+fn stopped_chain_is_withdrawn() {
     let db = Db::new();
-    db.chain(1, "stopped");
+    db.chain(1, "active");
     db.result(1, 10, 7);
-    db.result(1, 11, 8);
     let run = Running::start(&db, None);
-    run.wait("a plan", |r| r.held().is_some());
-    assert_eq!(run.held(), Some((8, job_bytes(11), ChainState::Stopped)));
-    assert_eq!(run.drew_from(), (8, Some(2), ChainState::Stopped));
+    run.wait("active plan loaded", |r| r.held().map(|h| h.0) == Some(7));
+    // Same-job state change: active -> stopped must evict immediately.
+    db.set_state(1, "stopped");
+    db.notify();
+    run.wait("same-job stopped chain withdrawn", |r| r.held().is_none());
 }
 
 /// Each notified result is read once and held once; a second notice of the
@@ -637,8 +719,11 @@ fn the_reader_login_reads_only_the_view() {
     let db = Db::new();
     let mut c = db.config(&db.reader).connect(NoTls).unwrap();
     assert!(
-        c.query("SELECT count(*) FROM public.math_routing_weights", &[])
-            .is_ok()
+        c.query(
+            "SELECT count(*) FROM public.math_routing_weights_latest",
+            &[]
+        )
+        .is_ok()
     );
     for table in ["math_main", "votes", "comments", "math_job_results"] {
         assert!(
@@ -708,7 +793,7 @@ fn a_notice_flood_never_starves_the_reads() {
 fn a_wide_login_is_refused(db: &Db, grants: &str, relation: &str) {
     db.su()
         .batch_execute(&format!(
-            "CREATE ROLE {w} LOGIN; GRANT polis_routing_reader TO {w}; {}",
+            "CREATE ROLE {w} LOGIN; GRANT polis_routing_latest_reader TO {w}; {}",
             grants.replace("$login", &db.wide),
             w = db.wide
         ))
@@ -870,11 +955,11 @@ fn stored_plan_loaded_draws_as_built() {
         // Facts of another shape state no number of skipped updates, and the
         // plan is served all the same.
         let facts = match n {
-            1 => serde_json::json!({"skipped_updates": 4}),
-            2 => serde_json::json!({}),
-            3 => serde_json::json!({"skipped_updates": "4"}),
-            4 => serde_json::json!({"skipped_updates": -1}),
-            _ => serde_json::json!({"skipped_updates": 1.5}),
+            1 => serde_json::json!({"math_tick": n, "skipped_updates": 4}),
+            2 => serde_json::json!({"math_tick": n}),
+            3 => serde_json::json!({"math_tick": n, "skipped_updates": "4"}),
+            4 => serde_json::json!({"math_tick": n, "skipped_updates": -1}),
+            _ => serde_json::json!({"math_tick": n, "skipped_updates": 1.5}),
         };
         insert_output(&mut db.su(), at, &plan.stored, &facts);
     }
@@ -926,7 +1011,12 @@ fn a_plan_without_room_beside_the_others_rows_is_read_again_alone() {
             job: 10 + n,
             order_key: 1,
         };
-        insert_output(&mut db.su(), at, &output, &serde_json::json!({}));
+        insert_output(
+            &mut db.su(),
+            at,
+            &output,
+            &serde_json::json!({"math_tick": 1}),
+        );
     }
     let budget = standing(2) + read_reservation(2) + 2 * charge - 1;
     let run = Running::start_chains(db.connector(), chains, budget, None, None);
@@ -956,7 +1046,12 @@ fn a_plan_that_never_fits_is_not_read_for_ever() {
             job: 10 + n,
             order_key: 1,
         };
-        insert_output(&mut db.su(), at, &output, &serde_json::json!({}));
+        insert_output(
+            &mut db.su(),
+            at,
+            &output,
+            &serde_json::json!({"math_tick": 1}),
+        );
     }
     let lines = AtomicU64::new(0);
     let sink: LogSink = Arc::new(move |l: &str| {
@@ -1047,4 +1142,208 @@ fn the_loader_logs_its_listen_each_read_and_each_chain_without_weights() {
     assert_eq!(lines[3]["trigger"], "notice");
     assert_eq!(lines[3]["chains_with_weights"], 1);
     assert_eq!(lines[3]["installed"], 1);
+}
+
+/// Cache starts unavailable (`deadline_ns == 0`) until a complete pass finishes; pausing the
+/// first real read AFTER batch install (via the log callback, before the pass
+/// finishes) must expose NOTHING until the full pass completes within budget.
+#[test]
+fn first_pass_starts_unavailable_and_stalled_first_pass_exposes_nothing() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 5);
+    let c = chain();
+    let cache = Arc::new(RoutingWeightsCache::new(16 * 1024 * 1024, [c.key()]).unwrap());
+    assert!(cache.is_stale(), "fresh cache must start unavailable");
+    assert!(matches!(cache.lookup(&c.key()), Lookup::Miss(_)));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let sink: LogSink = Arc::new(move |line: &str| {
+        if line.contains("\"event\":\"routing_weights_load\"")
+            && line.contains("\"trigger\":\"connect\"")
+            && let Some(rx) = release_rx.lock().unwrap().take()
+        {
+            let _ = entered_tx.send(());
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let loader = Loader::new(db.connector(), ENV.into(), [c.clone()], Arc::clone(&cache))
+        .with_backoff(|_| Duration::from_millis(50))
+        .with_max_stale(Duration::from_secs(5))
+        .with_reconcile_interval(Duration::from_secs(10))
+        .with_log(sink);
+    let stop = loader.stop_flag();
+    let handle = spawn(loader).unwrap();
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("first pass reached load log callback after installing rows");
+    // Stalled before pass completion: MUST stay UNAVAILABLE!
+    assert!(
+        cache.is_stale(),
+        "stalled first pass must remain unavailable"
+    );
+    assert!(
+        matches!(cache.lookup(&c.key()), Lookup::Miss(_)),
+        "partial cold install must never be exposed before first pass finishes"
+    );
+    let _ = release_tx.send(());
+    let until = Instant::now() + Duration::from_secs(5);
+    while matches!(cache.lookup(&c.key()), Lookup::Miss(_)) {
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for completed first pass"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
+/// Failed first pass (revoked SELECT on the view) stays strictly UNAVAILABLE.
+#[test]
+fn failed_first_pass_stays_unavailable() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 5);
+    let broken_role = format!("routing_broken_{}", std::process::id());
+    db.su()
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {broken_role}; CREATE ROLE {broken_role} LOGIN;"
+        ))
+        .unwrap();
+    let c = chain();
+    let cache = Arc::new(RoutingWeightsCache::new(16 * 1024 * 1024, [c.key()]).unwrap());
+    let loader = Loader::new(
+        db.connector_as(&broken_role),
+        ENV.into(),
+        [c.clone()],
+        Arc::clone(&cache),
+    )
+    .with_backoff(|_| Duration::from_millis(50))
+    .with_max_stale(Duration::from_secs(5));
+    let stats = loader.stats();
+    let stop = loader.stop_flag();
+    let handle = spawn(loader).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while stats.failures.load(Ordering::Relaxed) < 1 {
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for first-pass failure"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cache.is_stale());
+    assert!(matches!(cache.lookup(&c.key()), Lookup::Miss(_)));
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let _ = db
+        .su()
+        .batch_execute(&format!("DROP ROLE IF EXISTS {broken_role}"));
+}
+
+/// Over-budget first pass (elapsed >= max_stale before completing) refuses to
+/// arm the deadline, evicts partially installed plans, and stays UNAVAILABLE.
+#[test]
+fn over_budget_first_pass_exposes_nothing() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 5);
+    let c = chain();
+    let cache = Arc::new(RoutingWeightsCache::new(16 * 1024 * 1024, [c.key()]).unwrap());
+    let delayed = Arc::new(AtomicBool::new(false));
+    let delayed_cb = Arc::clone(&delayed);
+    let sink: LogSink = Arc::new(move |line: &str| {
+        if line.contains("\"event\":\"routing_weights_load\"")
+            && line.contains("\"trigger\":\"connect\"")
+            && !delayed_cb.swap(true, Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+    });
+    let loader = Loader::new(db.connector(), ENV.into(), [c.clone()], Arc::clone(&cache))
+        .with_backoff(|_| Duration::from_secs(60))
+        .with_max_stale(Duration::from_millis(200))
+        .with_reconcile_interval(Duration::from_secs(10))
+        .with_log(sink);
+    let stats = loader.stats();
+    let stop = loader.stop_flag();
+    let handle = spawn(loader).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while stats.failures.load(Ordering::Relaxed) < 1 {
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for over-budget pass rejection"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cache.is_stale(),
+        "over-budget first pass must stay unavailable"
+    );
+    assert!(matches!(cache.lookup(&c.key()), Lookup::Miss(_)));
+    assert!(
+        cache.held_meta(&c.key()).unwrap().is_none(),
+        "partially installed rows from an over-budget first pass must be evicted"
+    );
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
+/// Monotonic verification deadline expires cached plans even while connected,
+/// lets any already-held `PlanRef` finish cleanly, and recovers on periodic
+/// reconciliation without requiring a notice.
+#[test]
+fn connected_monotonic_deadline_expires_warm_plan_and_reconcile_recovers() {
+    let db = Db::new();
+    db.chain(1, "active");
+    db.result(1, 10, 5);
+    let c = chain();
+    let cache = Arc::new(RoutingWeightsCache::new(16 * 1024 * 1024, [c.key()]).unwrap());
+    let loader = Loader::new(db.connector(), ENV.into(), [c.clone()], Arc::clone(&cache))
+        .with_backoff(|_| Duration::from_millis(50))
+        .with_max_stale(Duration::from_secs(1))
+        .with_reconcile_interval(Duration::from_secs(3));
+    let stats = loader.stats();
+    let stop = loader.stop_flag();
+    let handle = spawn(loader).unwrap();
+
+    let until = Instant::now() + Duration::from_secs(5);
+    let held_before = loop {
+        if let Lookup::Hit(p) = cache.lookup(&c.key()) {
+            break p;
+        }
+        assert!(Instant::now() < until, "timed out waiting for initial plan");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(held_before.update().order_key, 5);
+
+    // Silent update (no NOTIFY) while connected.
+    db.result(1, 11, 6);
+    std::thread::sleep(Duration::from_millis(1300));
+
+    // Past max_stale while connected: new lookup misses, held PlanRef still draws!
+    assert!(cache.is_stale());
+    assert!(matches!(cache.lookup(&c.key()), Lookup::Miss(_)));
+    assert!(held_before.plan().draw(&[1, 2, 3], 0.5).is_ok());
+    assert_eq!(stats.connects.load(Ordering::Relaxed), 1);
+
+    // Periodic reconciliation refreshes without any notice and restores tick 6.
+    let rec_until = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Lookup::Hit(p) = cache.lookup(&c.key())
+            && p.update().order_key == 6
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < rec_until,
+            "timed out waiting for reconcile recovery"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
 }

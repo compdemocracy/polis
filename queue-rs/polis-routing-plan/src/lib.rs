@@ -7,20 +7,17 @@
 //! meta comments and the stored weights. Every frame of one read carries the
 //! same source id, made from the row's identity and a SHA-256 of the bytes.
 //!
-//! It also builds one conversation's plan for a configured rule and draws
-//! the next comment from it in one call (`Plan`), with the caller's random
-//! unit.
+//! `Plan` builds the original stored format from these frames. `PairPlan`
+//! builds the second format from a capture with visibility and aggregate
+//! counts. Both delegate the draw to the draw crate.
 //!
-//! It also holds the byte-accounted cache of plans (`PlanCache`) as a pure
-//! state machine: the caller owns the lock around it, the shared handle
+//! The byte-accounted cache (`PlanCache`) is a pure state machine.
+//! The caller owns the lock around it, the shared handle
 //! each plan lives in, the clock (time arrives as an argument) and any
 //! randomness (jitter arrives as a number).
 //!
-//! It is a pure library: nothing in Polis calls it yet. It opens nothing,
-//! reads no clock, keeps nothing beyond the values a caller holds and logs
-//! nothing; it reads the bytes it is handed. Every size is checked before anything is expanded, and anything it
-//! cannot read exactly is refused, never repaired. The README says where each
-//! count comes from in the math result.
+//! The library reads only the bytes and values its caller supplies. It
+//! opens no connections and owns no clock, logging or persistent state.
 
 #![forbid(unsafe_code)]
 
@@ -53,8 +50,15 @@ pub use neighbours::{
     Rebuilt, SetKey, build_neighbours, neighbour_build_bytes, pairing, update_neighbours,
 };
 pub use plan::{
-    BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, Plan,
-    PlanDraw, PlanKind, RuleConfig,
+    BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, PairPlan,
+    Plan, PlanDraw, PlanKind, RuleConfig,
+};
+pub use polis_routing_draw::{
+    Column, DivisiveGicParams, MAX_PAIR_BYTES, PAIR_FORMAT, PairDraw, StoredPair, TicketPair,
+};
+pub use polis_routing_equation::{
+    Counts, CurrentGroupFrame, DivisiveGicInputs, EveryoneFrame, GroupId, MetaComments,
+    NearbyLimits, NeighbourLists, dilution,
 };
 pub use projection::{FrameCounts, FrameNeeds, Frames, Projection};
 pub use refusal::{Key, SourceRefusal};
@@ -63,9 +67,7 @@ pub use scan::Tally;
 pub use stored::{
     MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, STORED_FORMAT, StoredFloor, StoredPlan, StoredRefusal,
 };
-// What the vote shadow's routing comparison draws with: today's rule,
-// `stored-weights/1`, and its inputs. polis-api reaches the equation crate
-// only through this crate.
+// Shared types for callers that build plans from the equation's inputs.
 pub use polis_routing_equation::{
     Candidates, CommentId, DrawRefusal, Drawn, ParamSet, SourceId, StoredWeight, StoredWeights,
     Unit, stored_weights_1,

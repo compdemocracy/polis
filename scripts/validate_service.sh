@@ -4,6 +4,56 @@ HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd /opt/polis/polis
 role=$(cat /etc/app-info/service_type.txt)
 compose() { sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml "$@"; }
+# Report each live service once, independently of deployment readiness.
+routing_report() {
+  local service=$1 answer status=0
+  local -a command=(sudo /usr/local/bin/docker-compose -f docker-compose.yml -f docker-compose.images.yml)
+  if [ "$service" = scores-worker ]; then
+    # Bound config and exec together. Old binaries ignore the check
+    # argument, so keep the worker disabled in the check process.
+    command=(bash -eo pipefail -c '
+      selected=$("$@" --profile scores-worker config --format json |
+        jq -r ".services[\"scores-worker\"].environment.POLIS_JOBS_ROUTING_RULES // \"\" | contains(\"divisive-gic\") or contains(\"stored-weights\")")
+      if [ "$selected" = false ]; then echo off; exit 0; fi
+      [ "$selected" = true ] || exit 1
+      exec "$@" exec -T -e POLIS_JOBS_ROUTING_WORKER=0 scores-worker polis-routing-jobs --check-routing-settings 1
+    ' bash "${command[@]}")
+  else
+    command+=(exec -T -e POLIS_API_ROLE=check-routing "$service" /usr/local/bin/polis-api --check-routing-settings)
+  fi
+  answer=$(timeout -k 5 10 "${command[@]}" </dev/null 2>/dev/null) || status=$?
+  if [ "$status" = 0 ] && [ "$service" = scores-worker ] && [ "$answer" = off ]; then return 0; fi
+  # A worker can exit nonzero with a named refusal. Never accept a partial
+  # answer from a timeout, or an ok line from a failed command.
+  if [[ "$status" = 0 && "$answer" = "routing settings ok" ]] ||
+     [[ ( "$status" = 0 || ( "$service" = scores-worker && "$status" = 2 ) ) &&
+        "$answer" =~ ^routing\ settings\ refused\ [a-z_]+$ ]]; then
+    echo "$service: $answer"
+  else
+    echo "$service: routing settings refused check_unavailable"
+  fi
+}
+routing_validation() {
+  if [ "$role" = delphi ]; then
+    if grep -qx 'POLIS_JOBS_ROUTING_WORKER=1' .env 2>/dev/null; then
+      routing_report scores-worker
+    fi
+  elif [ "$role" = server ]; then
+    local setting='^[[:space:]]*(export[[:space:]]+)?'
+    local requested='(_RULE|_CONVERSATIONS)?[[:space:]]*=[[:space:]]*[^0[:space:]]'
+    local rule='[[:space:]]*=.*'
+    # A stored vote rule never selects a GET check, even if the job differs.
+    if grep -Eq "${setting}POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE${rule}stored-weights" .env 2>/dev/null ||
+       { grep -Eq "${setting}POLIS_JOBS_ROUTING_RULES${rule}stored-weights" .env 2>/dev/null &&
+         grep -Eq "${setting}POLIS_API_POST_VOTES_STORED_WEIGHTS${requested}" .env; }; then
+      if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
+    elif grep -Eq "${setting}POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS${requested}" .env 2>/dev/null &&
+         grep -Eq "${setting}(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)${rule}divisive-gic" .env; then
+      if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
+      if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then routing_report polis-api; fi
+    fi
+  fi
+}
 # The Delphi box must run exactly the services that the deploy hook beside this
 # script names in its one DELPHI_SERVICES line, so a service taken off that
 # line (the math engine's durable stop) is not required here.
@@ -618,6 +668,7 @@ for attempt in $(seq 1 "$attempts"); do
   if ready; then
     successes=$((successes + 1))
     if [ "$successes" -ge 3 ]; then
+      routing_validation || :
       derived_worker_report
       echo "ValidateService passed for $role"
       exit 0

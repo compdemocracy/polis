@@ -2689,18 +2689,35 @@ back because this route serves one moderation state per request. Omitted
 
 ## Comment routing plans
 
-The dormant plan cache and source loader that were under `src/routing_plan/`
-(and their two tests) left polis-api when the draw moved into its own crate,
-`polis-routing-draw`. Their replacement, `src/routing_weights/`, only loads
-and holds weights a routing-weights job stored, and draws from them; it
-computes nothing and reads no math result. Its one caller is the vote shadow's
-comparison ("Drawn again from stored scores", above), which serves no one; a
-process that serves participants never starts the loader.
+The scores job publishes weights. The loader in `src/routing_weights/` keeps
+them in memory for live replies and for the vote shadow's comparison. The
+API draws with `polis-routing-draw` and never computes the scores.
 
-- **Its own connection.** `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` (a login
-  granted only `polis_routing_reader`, which reads the view
-  `math_routing_weights` and nothing else); absent, the loader does not start,
-  and it never falls back to another database setting. Its password comes
+For a listed live vote using `stored-weights/1`, admission can hold a plan
+instead of loading ordinary priorities. After commit, the query for ordered,
+eligible comment ids also reads `math_tick` and `last_vote_timestamp` from
+`math_main` for that conversation and the served math label. The writer's
+reads login needs SELECT on both columns. This adds no round trip. The same
+check applies to a member, a first contact and a rejoin.
+
+Both integers must match the result's facts and the same active plan must
+still be available. A missing row, stale or busy cache, invalid record or
+refused draw uses the ordinary lottery on the full list and the same random
+unit. This includes lists longer than 40,000. If the ordinary read fails
+after commit, the vote receipt stands and the next comment is degraded.
+
+For this rule, `/health` reports loader and reply counts under
+`postVotes.storedWeights`. Only a reply that includes a choice counts.
+`stored` counts choices returned from the record. Ordinary choices count
+under `math_update_moved` when either fact differs or the math row is
+absent. Other reasons are `no_plan`, `lock_busy`, `stale_refresh`,
+`invalid_digest_or_source`, `inactive_chain`, `different_rule_or_label`
+and `draw_refused`.
+
+- **Its own connection.** `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL` selects
+  a login granted only `polis_routing_latest_reader`, which reads the view
+  `math_routing_weights_latest`. Without this setting the loader stays off.
+  It never falls back to another database setting. Its password comes
   from its own `POLIS_API_ROUTING_WEIGHTS_DB_PASSWORD_FILE` (absent: the
   DSN's own password), never from `POLIS_API_DB_PASSWORD_FILE`. On every
   connect, before it listens, it asks whether its session can select from any
@@ -2715,24 +2732,11 @@ process that serves participants never starts the loader.
   One OS thread, one connection, shared with no pool a vote, a comment or a
   next-comment request uses; autocommit, TCP keepalives, a 5 s statement
   timeout.
-- **An event or a connect, nothing else.** On each connect it `LISTEN`s on
-  `polis_routing_weights_v1`, then reads every configured chain once in one
-  statement; afterwards each notification for a configured chain reads that
-  chain once. Each wait for notifications is bounded by the clock (500 ms),
-  so a stream of notifications never holds back the pending reads or the
-  stop flag. No timer and no request triggers a read. After a failed read
-  the next connect waits the named backoff (30 s, doubling to 30 minutes);
-  meanwhile the plans held keep serving with the update they state.
-- **The request path gains a memory lookup and a draw only**
-  (`routing_weights::draw::draw`, over
-  `routing_weights::cache::RoutingWeightsCache::lookup`): given the
-  conversation, the rule, the request's candidates and its unit, the comment
-  the stored weights pick, with the math update they are for, the updates
-  skipped (when the stored facts state them) and the chain's state; or a named
-  miss. `try_lock`, so a held lock is a miss (`lock_busy`); no plan held
-  (`no_plan`) and a refusal of the stored plan (`needs_baseline`, for a floor
-  asked about a comment newer than it, and the others of `Fallback`) are
-  misses too, and every miss is today's draw. No miss is for time passed.
+- **Refresh.** On each connect the loader listens on
+  `polis_routing_weights_v1` and reads the configured chains. It checks
+  individual chains on notices and periodically checks metadata to catch
+  missed notices. The verification deadline limits how long a cached plan
+  can serve. A request never starts a refresh or waits for one.
 - **Budget.** `POLIS_API_ROUTING_PLAN_CACHE_BYTES` (default 256 MiB): every
   held and retired plan, every chain's slot and every read's reservation is
   charged; one chain may take at most a quarter. A read reserves its rows at
@@ -2755,7 +2759,7 @@ process that serves participants never starts the loader.
 
 Tests: `cargo test -p polis-api routing_weights` (no database), and with
 `--features db-tests` and `POLIS_API_TEST_DATABASE_URL` the loader against a
-database built by the release migrations, reading as a `polis_routing_reader`
+database built by the release migrations, reading as a `polis_routing_latest_reader`
 login. `stored_plan_loaded_draws_as_built` draws from committed stored plans
 (`polis-routing-draw/tests/fixtures/stored-draws-1.json`), which the rule side
 writes and checks. polis-api depends on the draw crate alone: `ci/local/polis-api.sh`

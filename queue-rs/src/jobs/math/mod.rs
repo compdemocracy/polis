@@ -85,10 +85,17 @@ pub enum MathKind {
     Kmeans,
     Repness,
     RoutingWeights,
+    VoteFactors,
 }
 
 impl MathKind {
-    pub const ALL: [MathKind; 4] = [Self::Pca, Self::Kmeans, Self::Repness, Self::RoutingWeights];
+    pub const ALL: [MathKind; 5] = [
+        Self::Pca,
+        Self::Kmeans,
+        Self::Repness,
+        Self::RoutingWeights,
+        Self::VoteFactors,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name() == name)
@@ -101,6 +108,7 @@ impl MathKind {
             Self::Kmeans => "math_kmeans",
             Self::Repness => "math_repness",
             Self::RoutingWeights => "routing_weights",
+            Self::VoteFactors => "vote_factors",
         }
     }
 
@@ -438,6 +446,11 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
 }
 
 impl Worker {
+    /// Use the same claim-time parking as the built-in program.
+    pub fn limit_claims(&mut self, listed: &BTreeSet<i32>) {
+        self.conversations = Some(listed.iter().copied().collect());
+    }
+
     pub fn owner(&self) -> Uuid {
         self.owner
     }
@@ -692,7 +705,7 @@ impl Worker {
                 return self.fail(lease, None, &StepFailure::retry("math_context_unreadable"));
             }
         };
-        if !self.kinds.contains(&ctx.kind) {
+        if !self.kinds.contains(&ctx.kind()) {
             return self.fail(
                 lease,
                 Some(&ctx),
@@ -709,11 +722,11 @@ impl Worker {
             self.cfg.lease_seconds,
             Duration::from_secs(u64::from(self.cfg.heartbeat_seconds)),
         );
-        let max = self.cfg.math_step_max(ctx.kind);
+        let max = self.cfg.math_step_max(ctx.kind());
         // The result this job continued from, as its step bound it: the
         // history the finish carries on for the comparison.
         let mut previous = None;
-        let ran = match self.steps.get(ctx.kind) {
+        let ran = match self.steps.get(ctx.kind()) {
             // Read what admission bound, release, then compute.
             Some(step) => match self.read_for(&step, &ctx) {
                 Ok((read, bound)) => {
@@ -739,7 +752,7 @@ impl Worker {
                 line(&format!(
                     "job {} step {} ran past its maximum of {}s; its attempt ends as failed",
                     lease.job_id,
-                    ctx.kind.name(),
+                    ctx.kind().name(),
                     max.as_secs()
                 ));
                 return self.fail(
@@ -785,11 +798,13 @@ impl Worker {
                             "job {} finish refused by the queue: {o}",
                             lease.job_id
                         ));
-                        return self.fail(
-                            lease,
-                            Some(&ctx),
-                            &StepFailure::permanent("math_finish_refused"),
-                        );
+                        let code = match o.as_str() {
+                            "routing_chain_not_active" | "routing_latest_not_advanced" => {
+                                o.as_str()
+                            }
+                            _ => "math_finish_refused",
+                        };
+                        return self.fail(lease, Some(&ctx), &StepFailure::permanent(code));
                     }
                     Err(e) => {
                         line(&format!(
@@ -822,26 +837,26 @@ impl Worker {
             line(&format!(
                 "job {} {} result stored with its history for the comparison incomplete: {}",
                 lease.job_id,
-                ctx.kind.name(),
+                ctx.kind().name(),
                 why.name()
             ));
         }
         if outcome == Outcome::Succeeded {
-            if due::KINDS.contains(&ctx.kind) {
+            if due::KINDS.contains(&ctx.kind()) {
                 line(&format!(
                     "completed {} job {} for conversation {} tick {}",
-                    ctx.kind.name(),
+                    ctx.kind().name(),
                     lease.job_id,
-                    ctx.zid,
-                    ctx.order_key
+                    ctx.zid(),
+                    ctx.order_key()
                 ));
             }
-            if ctx.kind == MathKind::Repness {
+            if ctx.kind() == MathKind::Repness {
                 self.observe(&ctx);
             }
             self.committed(&ctx);
-            if due::KINDS.contains(&ctx.kind) {
-                self.last_succeeded_math = Some(ctx.zid);
+            if due::KINDS.contains(&ctx.kind()) {
+                self.last_succeeded_math = Some(ctx.zid());
             }
         }
         Ok(outcome)
@@ -857,10 +872,10 @@ impl Worker {
         });
         match ran {
             Ok(true) => {}
-            Ok(false) => line(&format!("job {} after its commit: panicked", ctx.job_id)),
+            Ok(false) => line(&format!("job {} after its commit: panicked", ctx.job_id())),
             Err(e) => line(&format!(
                 "job {} after its commit: no connection: {}",
-                ctx.job_id,
+                ctx.job_id(),
                 described(&e)
             )),
         }
@@ -892,21 +907,21 @@ impl Worker {
         let db = self.db().map_err(|e| {
             line(&format!(
                 "job {} reads: no connection: {}",
-                ctx.job_id,
+                ctx.job_id(),
                 described(&e)
             ));
             StepFailure::retry("math_reads_failed")
         })?;
-        let wanted = ctx.previous_job_id.filter(|_| store::carries(ctx.kind));
+        let wanted = ctx.previous_job_id().filter(|_| store::carries(ctx.kind()));
         let (read, kept) = store::keeping_the_bound(wanted, || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
                 .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
         });
         let previous = kept
             .filter(|k| {
-                Some(k.job_id) == ctx.previous_job_id
-                    && k.root_job_id == ctx.root_job_id
-                    && k.order_key < ctx.order_key
+                Some(k.job_id) == ctx.previous_job_id()
+                    && k.root_job_id == ctx.root_job_id()
+                    && k.order_key < ctx.order_key()
             })
             .map(|k| k.facts);
         Ok((read?, previous))
@@ -1014,7 +1029,7 @@ impl Worker {
         if self.steps.routing_failures {
             return self.fail_routing(lease, ctx, failure);
         }
-        self.fail_in_chain(lease, ctx.map(|c| c.root_job_id), failure)
+        self.fail_in_chain(lease, ctx.map(|c| c.root_job_id()), failure)
     }
 
     /// `fail`, given the job's chain root (if known) rather than its context.
@@ -1150,7 +1165,7 @@ impl Worker {
             }
         }
         let key = match ctx {
-            Some(c) => Some((c.zid, c.chain_key.as_str().to_owned())),
+            Some(c) => Some((c.zid(), c.chain_key().as_str().to_owned())),
             None => self
                 .db()
                 .ok()
@@ -1204,7 +1219,7 @@ impl Worker {
         // before it revisits the job. A pruned job still gets a queue fence.
         let root = if store::lock_routing_job(&mut tx, &lease.env, lease.job_id)? {
             match ctx {
-                Some(ctx) => Some(ctx.root_job_id),
+                Some(ctx) => Some(ctx.root_job_id()),
                 None => store::admission(&mut tx, &lease.env, lease.job_id)?.map(|a| a.root_job_id),
             }
         } else {
@@ -1953,7 +1968,7 @@ mod tests {
         }
         assert_eq!(
             MathKind::names(),
-            "math_pca, math_kmeans, math_repness, routing_weights"
+            "math_pca, math_kmeans, math_repness, routing_weights, vote_factors"
         );
     }
 

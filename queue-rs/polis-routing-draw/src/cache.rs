@@ -8,10 +8,10 @@
 //! key (the math update the weights were computed from), the output's digest
 //! and the chain's state as of the read.
 //!
-//! Nothing here computes a weight, builds a plan or reads a math result; a
-//! plan enters only as a `StoredPlan` read from stored bytes. Nothing here
-//! keeps time: no plan is held back or dropped because time passed, and a
-//! lookup misses only when no plan is held for its chain.
+//! The loader supplies a decoded `StoredPlan` or the publication bytes
+//! and identity to validate a `StoredPair`. No score is computed here.
+//! Nothing here keeps time. A lookup misses only when no plan is held
+//! for its chain.
 //!
 //! This module is pure, like the rest of the crate. It has no lock, no thread
 //! and no clock: every method takes `&mut self` or `&self`. The caller owns
@@ -26,8 +26,10 @@
 //! charge, and only [`PlanCache::reclaim_one`], which the loader calls, hands
 //! one back for destruction, and only once the cache's reference is the last.
 
-use crate::chain::{ChainKey, ChainState};
-use crate::stored::StoredPlan;
+use crate::chain::{ChainKey, ChainState, routing_chain_key};
+use crate::stored::{MAX_PAIR_BYTES, StoredPair, StoredPlan};
+use crate::types::SourceId;
+use crate::{Fallback, PlanDraw};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -77,9 +79,11 @@ pub struct StatedUpdate {
     pub job_id: [u8; 16],
     /// The root job of its chain.
     pub root_job_id: [u8; 16],
-    /// The order key: the math update (Python's math tick) the weights were
-    /// computed from.
+    /// Cross-root reset-safe result order for this chain key.
     pub order_key: i64,
+    /// Python's `math_tick` the weights were computed from, kept separate from
+    /// `order_key` so a tick reset never rewinds cache ordering.
+    pub math_tick: Option<i64>,
     /// The SHA-256 of the stored output.
     pub output_sha256: [u8; 32],
     /// How many math updates the job skipped: those between the chain's
@@ -95,12 +99,71 @@ pub struct StatedUpdate {
 pub struct HeldPlan {
     key: WeightsKey,
     update: StatedUpdate,
-    plan: StoredPlan,
+    plan: CachedPlan,
+}
+
+/// The format stays explicit. A caller without a stage cannot draw a pair.
+// Keep the original plan inline with its existing allocation and charge.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, PartialEq)]
+pub enum CachedPlan {
+    Single(StoredPlan),
+    Pair(StoredPair),
+}
+
+impl CachedPlan {
+    pub fn draw(&self, candidates: &[i32], unit: f64) -> Result<PlanDraw, Fallback> {
+        match self {
+            Self::Single(plan) => plan.draw(candidates, unit),
+            Self::Pair(_) => Err(Fallback::MissingStage),
+        }
+    }
+
+    pub fn charged_bytes(&self) -> u64 {
+        match self {
+            Self::Single(plan) => plan.charged_bytes(),
+            // The cache holds the larger of the two variants inline.
+            Self::Pair(plan) => plan
+                .charged_bytes()
+                .saturating_add((size_of::<Self>() - size_of::<StoredPair>()) as u64),
+        }
+    }
 }
 
 impl HeldPlan {
     pub fn new(key: WeightsKey, update: StatedUpdate, plan: StoredPlan) -> Self {
-        Self { key, update, plan }
+        Self {
+            key,
+            update,
+            plan: CachedPlan::Single(plan),
+        }
+    }
+    /// Verify the entire output before accepting a pair into the cache.
+    /// The chain binds its rule to the conversation and served math label.
+    pub fn read_pair(
+        key: WeightsKey,
+        update: StatedUpdate,
+        math_env: &str,
+        output: &[u8],
+        source: &SourceId,
+        params: &crate::DivisiveGicParams,
+    ) -> Option<Self> {
+        if update.chain_state != ChainState::Active
+            || update.math_tick.is_none_or(|tick| tick < 0)
+            || output.len() > MAX_PAIR_BYTES
+            || Sha256::digest(output).as_slice() != update.output_sha256
+        {
+            return None;
+        }
+        let plan = StoredPair::read(output, source, params).ok()?;
+        if key.chain_key != routing_chain_key(key.zid, math_env, plan.rule_digest()) {
+            return None;
+        }
+        Some(Self {
+            key,
+            update,
+            plan: CachedPlan::Pair(plan),
+        })
     }
     pub fn key(&self) -> &WeightsKey {
         &self.key
@@ -108,7 +171,7 @@ impl HeldPlan {
     pub fn update(&self) -> &StatedUpdate {
         &self.update
     }
-    pub fn plan(&self) -> &StoredPlan {
+    pub fn plan(&self) -> &CachedPlan {
         &self.plan
     }
     /// What holding it costs: the plan's own charge and `ENTRY_OVERHEAD`.
@@ -210,8 +273,8 @@ pub enum Refused {
     /// The same result (the same job) is already held, with the same chain
     /// state.
     Unchanged,
-    /// A result of the same chain root with an order key at least as new is
-    /// held: an older update never replaces a newer one.
+    /// A result of this key (any root) with an order key at least as new is
+    /// held: an older or tied result never replaces a newer one.
     Older,
     /// The plan costs more than one chain's share of the budget.
     OverShare,
@@ -426,7 +489,7 @@ impl<H: PlanHandle> PlanCache<H> {
                     if old.chain_state == new.chain_state {
                         return refuse(handle, reservation, Refused::Unchanged);
                     }
-                } else if old.root_job_id == new.root_job_id && new.order_key <= old.order_key {
+                } else if new.order_key <= old.order_key {
                     return refuse(handle, reservation, Refused::Older);
                 }
                 true
@@ -487,6 +550,64 @@ impl<H: PlanHandle> PlanCache<H> {
             handle: r.handle,
             bytes: r.charge,
         })
+    }
+
+    /// Whether `bytes` fits inside the cache's total budget after subtracting
+    /// fixed overhead and configured chain slots.
+    pub fn can_fit_with_fixed(&self, bytes: u64) -> bool {
+        let slots = u64::try_from(self.configured.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SLOT_OVERHEAD);
+        let standing = CACHE_FIXED.saturating_add(slots);
+        bytes <= self.budget.limit.saturating_sub(standing)
+    }
+
+    /// Retires the oldest held plan whose key is not `exclude`, respecting
+    /// `RETIRED_ENTRIES`.
+    pub fn evict_oldest_except(&mut self, exclude: &WeightsKey) -> Option<WeightsKey> {
+        if self.retired.len() >= RETIRED_ENTRIES {
+            return None;
+        }
+        let key = self
+            .held
+            .iter()
+            .filter(|(k, _)| *k != exclude)
+            .min_by_key(|(_, s)| s.installed)
+            .map(|(k, _)| *k)?;
+        let old = self.held.remove(&key)?;
+        self.retired.push_back(Retired {
+            handle: old.handle,
+            charge: old.charge,
+        });
+        Some(key)
+    }
+
+    /// Withdraws `key` immediately from `held` into `retired` so invalid,
+    /// missing, over-budget, or inactive entries stop serving at once while
+    /// any live request handle finishes safely.
+    pub fn evict(&mut self, key: &WeightsKey) -> bool {
+        if let Some(old) = self.held.remove(key) {
+            self.retired.push_back(Retired {
+                handle: old.handle,
+                charge: old.charge,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evicts every held plan into `retired` (used when the verification
+    /// deadline elapses or an initial/reconcile pass fails over budget).
+    pub fn evict_all(&mut self) -> usize {
+        let keys: Vec<WeightsKey> = self.held.keys().copied().collect();
+        let mut n = 0;
+        for key in keys {
+            if self.evict(&key) {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Credits a destroyed plan's charge back to the budget.

@@ -14,12 +14,13 @@ reads, handed to it as bytes, and turns them into those frames. Every frame of
 one read carries the same source id, made from the row and a SHA-256 of the
 bytes. What it cannot read exactly, it refuses; it never repairs.
 
-It is a pure library, and nothing in Polis calls it yet. It opens no file,
-reaches no database or network, reads no clock and keeps nothing beyond the
-values its caller holds (the plan cache of section 12 is one such value, in
-memory only); it reads the bytes it is handed. It is the one crate the routing equation allows to
-depend on it, and assumptions about the shape of the stored math result live
-here, never in the equation crate.
+The paired plan in section 15 takes a full capture, including visible
+comment ids, group counts and any aggregate importance inputs.
+
+This pure library opens no files or connections and reads no clock.
+The caller owns the values it returns, including the in-memory cache in
+section 12. Only this crate depends directly on the equation crate.
+It handles the shape of the stored math result here.
 
 ## 2. What it reads
 
@@ -420,10 +421,9 @@ projections only.
 
 It reads no database and decides nothing about which comments may be shown
 (that is the live candidate query's); its draw only chooses among the ids it
-is handed. It keeps no cache, holds no budget, runs no thread and has no
-switch: those belong to the server. It makes no previous-count
-frame, no participant facts and no importance or topic frames. Nothing calls
-it.
+is handed. The caller owns the cache, budget and any threads.
+The projection constructs no previous-count frame, participant facts,
+importance totals or topic frames.
 
 ## 10. How to run the checks
 
@@ -435,7 +435,7 @@ runs `ci/local/polis-routing-plan.sh`: `cargo fmt --check`, clippy with
 warnings denied, the tests, a source scan of `src/` (the routing equation
 crate's list: no files, network, clock, environment, threads, processes,
 output, global state or `unsafe`), and the dependency rule (exactly
-`polis-routing-equation`, `serde`, `serde_json` and `sha2`); and the
+`polis-routing-draw`, `polis-routing-equation`, `serde`, `serde_json` and `sha2`); and the
 toolchain test once more with the build script told to name no release,
 where every bound resting on the standard library must refuse. `build.rs`
 reads the compiler's release at build time; it is outside the source scan,
@@ -443,7 +443,7 @@ and nothing under `src/` reads anything. Hosted CI runs
 the same command. `make check-polis-routing-equation` then sees this crate as
 the equation crate's one dependent, which its own rule allows.
 
-## 11. The plan and the one-call draw
+## 11. The original plan and the one-call draw
 
 `src/plan.rs`. A plan is one conversation's routing weights for one
 configured rule, built once from one read's frames; a draw chooses the next
@@ -455,10 +455,10 @@ equation crate's canonical plain form of a rule and its parameters, exactly as
 configuration has one text), and the count policy it names, checked with the
 equation crate's `resolve`. Three pairs are built: `stored-weights/1` and
 `uniform/1` (no policy), and `symmetric-gic-floor/2` over `symmetric-gic/2`
-weights with the floor's base parameters (`base-counts:lag-0`). Every other
-pair is `BuildRefusal::Unsupported`, every `/1` computed rule included: their
-base counts need the previous update, which one stored math result does not
-hold. `RuleConfig::needs()` names the frames to read, so a caller charges
+weights with the floor's base parameters (`base-counts:lag-0`). Other
+registered rules give `BuildRefusal::Unsupported` here. Some need the previous update.
+`divisive-gic/1` needs the paired capture in section 15.
+`RuleConfig::needs()` names the frames to read, so a caller charges
 `Projection::reservation` for exactly those.
 
 **The build.** `Plan::build(&frames, &config)` makes one of three variants,
@@ -724,7 +724,7 @@ abort). Its fixtures
 listed with their SHA-256 in `tests/fixtures/SHA256SUMS`, and a digest test
 pins a seeded build of 500 comments.
 
-## 14. The stored form (built; nothing calls it)
+## 14. The original stored form
 
 A built plan written as canonical bytes (`Plan::to_stored`), and the reader that validates those bytes and rebuilds the plan (`StoredPlan::read`), in `src/stored.rs`. It is the form a job stores one conversation's plan in, so that whatever loads it later only reads and draws, and never builds. One plan has exactly one stored form: the same plan always writes the same bytes, and a digest of the bytes names the plan.
 
@@ -753,3 +753,48 @@ The count policy is not stored beside the rule: it is fixed by the rule's versio
 **Two read-only accessors** make the plan's contents writable from here: `StoredWeights::entries` (the map in ascending id; in the draw crate, `polis-routing-draw`, where `StoredWeights` lives) and `FloorPlan::meta_ids` (the meta set the plan was built with; in the equation crate). Both only read; no number, golden or fixture changes.
 
 Tests: `tests/stored.rs` (`stored_plan_round_trips_bit_for_bit`, `read_plan_draws_what_the_built_plan_draws` over 10,000 units each, the floor included, `floor_stored_form_round_trips_bit_for_bit`, `read_refuses_non_canonical_bytes`, `read_refuses_a_rule_digest_that_is_not_its_rule`, `read_plan_charged_bytes_equal_the_built_plans`, `stored_size_is_linear_in_comments`, `stored_form_holds_no_participant_id`, `stored_reader_names_no_evaluation_item`, `rule_digest_is_the_sha256_of_the_rule_text_alone`, `read_refuses_more_than_a_build_makes`, `read_refuses_the_remaining_reasons`); and `tests/stored_draws.rs`, which holds the committed stored plans and their draws (`polis-routing-draw/tests/fixtures/stored-draws-1.json`) to the plans built here, and writes the file again when asked: `cargo test --locked -p polis-routing-plan --test stored_draws -- --ignored write_stored_draws`; and `tests/stored_scores.rs`, the same for `stored-scores-1.json`: a conversation's `comment-priorities` as the math engine writes them, beside the bytes `stored-weights/1` stores for them, which the web side's identity check draws from (`-- --ignored write_stored_scores`).
+
+## 15. The stored pair
+
+Use the registry to read the configured `divisive-gic/1` text and
+check its fixed policy, `base-counts:lag-0`. Pass the resulting
+`DivisiveGicParams` to both the builder and reader.
+For extremity the platform requires n = 2 and ¼ ≤ r ≤ 4, while replay
+accepts any positive component count and any finite r > 0.
+
+`PairPlan::from_counts(&params, &inputs)` calls `divisive_gic_1` and moves
+the ordered `(CommentId, TicketPair)` rows into the plan. The group frame
+must name the full capture. For extremity, build the optional map with
+`DivisiveGicInputs::component_frame(source, participants, ids, rows)`.
+Use the same source, the participant count in the fit and the original
+column order. Pass the result by reference in `components`. The header
+binds the early form and its settings. Only tickets enter the body.
+Before groups form, give the empty group
+frame and any pooled counts the same source id. For finished numeric rows,
+`PairPlan::build` takes the parameters, capture source and ordered triples
+of comment id, early tickets and later tickets. It validates each pair
+with `TicketPair::new`.
+
+`PairPlan::to_stored` writes the header of section 14 with format name
+`routing-plan-stored/2` and kind 3. The body is one big-endian u32 count
+followed by that many rows. Each is a big-endian u32 comment id and two
+big-endian f64 bit patterns, early then later. The body takes 4 + 20C
+bytes, or 800,004 bytes at 40,000 comments. The maximum including both
+texts and all header fields is 804,291 bytes (`MAX_PAIR_BYTES`).
+`stored_len()` gives the exact output allocation.
+
+`PairPlan::read` wraps the draw crate's `StoredPair::read`. It checks
+the format, text and SHA-256, kind, expected source and exact length.
+The reader refuses duplicate or descending ids, ticket counts outside
+(0, 1e150], non-finite numbers, incomplete rows and trailing bytes.
+A loader that may fetch both versions uses the draw crate's
+`MAX_PREFETCH_BYTES` per row and `MAX_READ_PEAK_BYTES` for decoding.
+The original reader retains its own 644,846-byte limit. The retained
+charge includes the padded size of each row in memory.
+
+The built and decoded pairs use the same draw and transient receipt.
+The caller supplies the participant's visible vote count. The draw selects the early column
+below h and the later column from h on, with w for an unknown id.
+`PairPlan::draw_reservation` covers the candidate ids, duplicate check,
+tickets, running sums and receipt. See `tests/stored_pair.rs` for
+boundary, round-trip, mutation and allocation tests.

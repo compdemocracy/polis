@@ -96,6 +96,81 @@ fn plan(writer: &Writer) -> Vec<(&'static str, Vec<Right>)> {
 }
 
 #[test]
+fn only_stored_weights_adds_the_vote_time_to_the_post_commit_reads() {
+    let (_listener, connector) = unreachable();
+    let live = writer(connector, true, true, listed(&["2example00"]));
+    let ordinary = plan(&live);
+    let right = Right::Column("math_main", "last_vote_timestamp", "SELECT");
+    assert!(ordinary.iter().all(|(_, rights)| !rights.contains(&right)));
+    assert!(ordinary[2].1.contains(&Right::Columns(
+        "math_main",
+        "SELECT",
+        "zid,math_env,math_tick,data",
+    )));
+    let stored = polis_routing_draw::ParamSet::StoredWeights1.to_plain();
+    let paired = polis_routing_draw::DivisiveGicParams::default().to_plain();
+    for (switch, rule, expected) in [
+        (None, None, false),
+        (Some("0"), Some(stored.as_str()), false),
+        (Some("1"), Some(paired.as_str()), false),
+        (Some("1"), Some("uniform/1"), false),
+        (Some("1"), None, true),
+        (Some("1"), Some("stored-weights/1"), true),
+        (Some("1"), Some(stored.as_str()), true),
+    ] {
+        let needed = write_check::needs_vote_time(|name| match name {
+            "POLIS_API_POST_VOTES_STORED_WEIGHTS" => switch.map(str::to_owned),
+            "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE" => rule.map(str::to_owned),
+            _ => panic!("unexpected setting"),
+        });
+        let mut wanted = ordinary.clone();
+        if expected {
+            wanted[2].1.push(right);
+        }
+        let actual: Vec<_> = live
+            .write_check_plan_for(needed)
+            .into_iter()
+            .map(|step| (step.pool, step.rights))
+            .collect();
+        assert_eq!(actual, wanted, "{switch:?} {rule:?}");
+    }
+}
+
+#[test]
+fn a_missing_vote_time_right_refuses_only_the_stored_vote_reply() {
+    use crate::routing_weights::{deploy, start};
+    for (scores, granted, allowed) in [
+        (start::pair_tests::single(), true, true),
+        (start::pair_tests::single(), false, false),
+        (start::pair_tests::scores(false), false, true),
+    ] {
+        let counts = replies::Counts::default();
+        let (log, lines) = start::tests::lines();
+        assert_eq!(
+            deploy::allow_vote_reply(&scores, granted, &counts, log),
+            allowed
+        );
+        let lines = lines.lock().unwrap();
+        if allowed {
+            assert!(lines.is_empty());
+            assert!(counts.refusal().is_none());
+        } else {
+            let reason = "missing_last_vote_timestamp_select";
+            assert_eq!(
+                *lines,
+                [serde_json::json!({
+                    "event": "routing_weights_not_started", "reason": reason
+                })]
+            );
+            assert_eq!(
+                js::stringify(&counts.refusal().unwrap()),
+                serde_json::json!({"reason": reason}).to_string()
+            );
+        }
+    }
+}
+
+#[test]
 fn the_check_asks_each_pool_for_what_its_statements_need() {
     let (_listener, connector) = unreachable();
     // The switches off: the three pools the writer always has.
@@ -692,6 +767,9 @@ fn an_unlisted_vote_is_counted_apart_as_well_as_handed_back() {
 }
 
 #[cfg(feature = "db-tests")]
+pub(super) use database::ordinary_math_login;
+
+#[cfg(feature = "db-tests")]
 mod database {
     use super::super::database::Database;
     use super::*;
@@ -820,6 +898,110 @@ mod database {
             // Its database, and the rights in it, are gone by now.
             let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.name));
         }
+    }
+
+    // Declare the returned login before the database so the database and
+    // its grants are gone when the login is dropped.
+    pub(in crate::post_votes::tests) fn ordinary_math_login(
+        db: &Database,
+        label: &str,
+    ) -> (impl Drop + use<>, postgres::Config) {
+        let login = Login::new(db, label);
+        db.connect()
+            .batch_execute(&format!(
+                "REVOKE SELECT ON math_main FROM {0};
+                 GRANT SELECT (zid,math_env,math_tick,data) ON math_main TO {0}",
+                login.name
+            ))
+            .unwrap();
+        let config = login.config(db);
+        (login, config)
+    }
+
+    #[test]
+    fn the_writer_serves_ordinary_choices_until_its_login_can_read_vote_time() {
+        use super::super::paired::{CODE, UNIT, admitted, fixture, member};
+        use crate::routing_weights::{deploy, start};
+
+        let login;
+        let (db, keys, token) = fixture("stored_right");
+        let config;
+        (login, config) = ordinary_math_login(&db, "stored_right");
+        let live = writer(
+            || Connector::Plain(Box::new(config.clone())),
+            false,
+            false,
+            listed(&[CODE]),
+        );
+        let rt = runtime();
+        let check = || {
+            rt.block_on(
+                live.check_rights_until(tokio::time::Instant::now() + write_check::DEADLINE, true),
+            )
+        };
+        let scores = start::pair_tests::single();
+        let allowed = || {
+            let counts = replies::Counts::default();
+            let (log, _) = start::tests::lines();
+            let on = deploy::allow_vote_reply(&scores, check().unwrap(), &counts, log);
+            (on.then_some(scores.as_ref()), counts.refusal())
+        };
+        let (selection, refusal) = allowed();
+        assert!(selection.is_none());
+        assert_eq!(
+            js::stringify(&refusal.unwrap()),
+            r#"{"reason":"missing_last_vote_timestamp_select"}"#
+        );
+        let mut c = config.connect(postgres::NoTls).unwrap();
+        let identity = member(&keys, &token);
+        let a = admitted(&mut c, &identity, selection);
+        assert!(a.stored_plan.is_none());
+        let vote = append(
+            &mut c,
+            &a,
+            &ParsedFields {
+                tid: 1.,
+                ..super::super::database::fields(VoteChoice::Pass)
+            },
+        )
+        .unwrap();
+        assert!(!vote.replayed);
+        let (reply, draw) = complete_reply(&mut c, &a, "test", UNIT, None).unwrap();
+        assert_eq!(draw, None);
+        assert!(reply.next_comment.is_some());
+        let off = admitted(&mut c, &identity, None);
+        let ordinary = complete(&mut c, &off, "test", UNIT, None).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&reply).unwrap(),
+            serde_json::to_vec(&ordinary).unwrap()
+        );
+
+        let name = config.get_user().unwrap();
+        db.connect()
+            .batch_execute(&format!(
+                "GRANT SELECT (last_vote_timestamp) ON math_main TO {name}"
+            ))
+            .unwrap();
+        let (selection, refusal) = allowed();
+        assert!(refusal.is_none());
+        let a = admitted(&mut c, &identity, selection);
+        let (_, draw) = complete_reply(&mut c, &a, "test", UNIT, None).unwrap();
+        assert_eq!(draw, Some(Draw::Stored));
+
+        // A missing ordinary right on that same pool must still stop startup.
+        db.connect()
+            .batch_execute(&format!(
+                "REVOKE SELECT (last_vote_timestamp, data) ON math_main FROM {name}"
+            ))
+            .unwrap();
+        assert_eq!(
+            write_check::refusal_name(&check().unwrap_err()),
+            "SELECT on math_main"
+        );
+        drop(c);
+        drop(live);
+        drop(db);
+        drop(login);
     }
 
     #[test]

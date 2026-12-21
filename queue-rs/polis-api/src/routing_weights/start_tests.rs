@@ -64,6 +64,14 @@ impl StoredScores {
     /// Scores started for conversation `zid`, holding `stored` when given:
     /// the plan's bytes, its math update and its chain's state.
     pub(crate) fn holding(zid: i32, stored: Option<(&[u8], i64, ChainState)>) -> Arc<Self> {
+        Self::holding_at(zid, stored, Some(0))
+    }
+
+    pub(crate) fn holding_at(
+        zid: i32,
+        stored: Option<(&[u8], i64, ChainState)>,
+        last_vote_timestamp: Option<i64>,
+    ) -> Arc<Self> {
         let scores = Self::waiting();
         let chain = Chain {
             zid,
@@ -76,21 +84,29 @@ impl StoredScores {
                 job_id: [1; 16],
                 root_job_id: [2; 16],
                 order_key,
+                math_tick: Some(order_key),
                 output_sha256: [0; 32],
                 skipped_updates: Some(0),
                 chain_state,
             };
             let plan = StoredPlan::read(bytes).unwrap();
-            let held = PlanRef::new(HeldPlan::new(chain.key(), update, plan));
+            let held = PlanRef::new(HeldPlan::new(chain.key(), update, plan))
+                .with_last_vote_timestamp(last_vote_timestamp);
             let room = cache.reserve(held.charge()).unwrap().unwrap();
             assert_eq!(cache.install(held, room).unwrap(), Ok(false));
         }
+        cache.set_verified_deadline(std::time::Instant::now() + Duration::from_secs(60));
         let started = Started {
             cache: Arc::new(cache),
             chains: BTreeMap::from([(zid, chain)]),
             stats: Arc::default(),
             stop: Arc::default(),
         };
+        started
+            .stats
+            .stored
+            .set(BTreeMap::from([(zid, Default::default())]))
+            .unwrap();
         assert!(scores.started.set(started).is_ok());
         scores
     }
@@ -112,12 +128,28 @@ impl StoredScores {
 impl Start {
     /// A start over a test's own connection.
     pub(crate) fn over(connector: Connector, env: &str, math_env: &str, log: LogSink) -> Self {
+        Self::over_with_rule(connector, env, math_env, digest(), log)
+    }
+
+    pub(crate) fn over_with_rule(
+        connector: Connector,
+        env: &str,
+        math_env: &str,
+        rule_digest: [u8; 32],
+        log: LogSink,
+    ) -> Self {
         Self {
-            scores: StoredScores::waiting(),
+            pair: None,
+            scores: Arc::new(StoredScores {
+                rule_digest,
+                started: OnceLock::new(),
+            }),
             connector,
             env: env.into(),
             math_env: math_env.into(),
             cache_bytes: 64 * 1024 * 1024,
+            max_stale: super::DEFAULT_MAX_STALE,
+            reconcile_interval: super::DEFAULT_RECONCILE_INTERVAL,
             backoff,
             log,
         }

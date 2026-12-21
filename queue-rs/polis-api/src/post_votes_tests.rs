@@ -292,6 +292,7 @@ pub(in crate::post_votes) mod database {
             uid: 1,
             active: true,
             _priority_lease: None,
+            stored_plan: None,
             priorities: Arc::default(),
             follow_on: Arc::new(FollowOnLane::default()),
         }
@@ -826,6 +827,13 @@ mod translations;
 #[cfg(feature = "db-tests")]
 #[path = "post_votes_candidate_tests.rs"]
 mod candidates;
+
+#[cfg(feature = "db-tests")]
+#[path = "post_votes_paired_tests.rs"]
+mod paired;
+
+#[path = "post_votes_stored_reply_tests.rs"]
+mod stored_reply;
 
 #[test]
 fn vote_language_startup_requires_provider_off() {

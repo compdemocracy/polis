@@ -50,7 +50,7 @@ impl Consensus {
 
 /// Sums in ascending `total_cmp` order, so the result does not depend on the
 /// order the values arrived in.
-fn sorted_sum(mut values: Vec<f64>) -> f64 {
+pub(crate) fn sorted_sum(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values.into_iter().fold(0.0, |s, v| s + v)
 }
@@ -93,7 +93,7 @@ pub fn consensus(
                 .cells_for(comment)
                 .map(|(_, cell)| {
                     let c = cell.unwrap_or_default();
-                    ((f64::from(c.agreed()) + 1.0) / (c.seen() as f64 + 2.0)).ln()
+                    group_share(c.agreed(), c.seen(), 1.0).ln()
                 })
                 .collect();
             let n = logs.len() as f64;
@@ -104,6 +104,11 @@ pub fn consensus(
         g: Some(g),
         factor: params.offset() + g,
     }
+}
+
+/// The smoothed share in one direction, including passes in the denominator.
+pub(crate) fn group_share(side: u32, seen: u64, prior: f64) -> f64 {
+    (f64::from(side) + prior) / (seen as f64 + 2.0 * prior)
 }
 
 /// What a corrected rule gives for a conversation: the exact parameter set,

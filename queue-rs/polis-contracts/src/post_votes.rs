@@ -153,7 +153,7 @@ impl Auth {
     }
 }
 /// Retain exact bytes/order of nextComment, whose translation rows and optional
-/// fields come from Node. Ordinary selection adds counts/randomN at
+/// fields come from Node. Ordinary selection adds counts and, unless drawn from a pair, randomN at
 /// server/src/nextComment.ts:100–110, :170; topical selection constructs only
 /// zid/tid/txt at :353–357. Both add translations at :420, :464–508 (300 ms timer at :501).
 #[derive(Debug, Deserialize, Serialize)]
@@ -171,10 +171,15 @@ pub struct OrdinaryNextComment {
     pub txt: String,
     pub remaining: u64,
     pub total: u64,
-    #[serde(rename = "randomN")]
-    pub random_n: JsNumber,
+    #[serde(rename = "randomN", default, deserialize_with = "present_number")]
+    pub random_n: Option<JsNumber>,
     pub translations: Vec<Value>,
 }
+// Only an omitted number is optional. A present null is still invalid.
+fn present_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<JsNumber>, D::Error> {
+    JsNumber::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TopicalNextComment {
@@ -601,6 +606,42 @@ mod tests {
             assert!(Response::decode(200, body.as_bytes()).is_err());
         }
     }
+    #[test]
+    fn paired_and_ordinary_replies_keep_their_exact_fields() {
+        for random in [
+            "",
+            r#","randomN":0.5"#,
+            r#","randomN":null"#,
+            r#","randomN":"0.5""#,
+        ] {
+            let comment = format!(
+                r#"{{"tid":7,"txt":"Example","remaining":3,"total":4{random},"translations":[]}}"#
+            );
+            let body = format!(r#"{{"nextComment":{comment},"currentPid":2}}"#);
+            let durable = format!(
+                r#"{{"nextComment":{comment},"currentPid":2,"vote":{{"tid":3,"vote":{WIRE_PASS},"created":12,"replayed":false}},"followOn":{{"star":"absent","nextComment":"complete","notifications":"best_effort"}}}}"#
+            );
+            let legacy = Response::decode(200, body.as_bytes());
+            let receipt = DurableSuccess::decode(durable.as_bytes());
+            if random.ends_with("null") || random.ends_with('"') {
+                assert!(legacy.is_err() && receipt.is_err());
+                continue;
+            }
+            assert_eq!(legacy.unwrap().bytes().unwrap(), body.as_bytes());
+            let receipt = receipt.unwrap();
+            assert_eq!(serde_json::to_string(&receipt).unwrap(), durable);
+            let NextCommentFields::Ordinary(fields) =
+                receipt.next_comment.unwrap().fields().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(
+                fields.random_n.map(JsNumber::get),
+                (!random.is_empty()).then_some(0.5)
+            );
+        }
+    }
+
     #[test]
     fn ordinary_translations_require_an_array_and_preserve_bytes() {
         for body in [
