@@ -846,9 +846,9 @@ mod tests {
         ] {
             assert!(math(Some(bad)).is_err(), "{bad:?}");
         }
-        let all = "math_pca,math_kmeans,math_repness,routing_weights";
+        let all = "math_pca,math_kmeans,math_repness,routing_weights,vote_factors";
         match math(Some(all)) {
-            Ok(Load::Ready(c)) => assert_eq!(c.math_kinds.len(), 4),
+            Ok(Load::Ready(c)) => assert_eq!(c.math_kinds.len(), 5),
             other => panic!("{other:?}"),
         }
         // Another class never takes a kind list.

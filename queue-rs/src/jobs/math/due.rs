@@ -90,7 +90,7 @@ pub fn upstream_of(kind: MathKind) -> Option<MathKind> {
     match kind {
         MathKind::Kmeans => Some(MathKind::Pca),
         MathKind::Repness => Some(MathKind::Kmeans),
-        MathKind::Pca | MathKind::RoutingWeights => None,
+        MathKind::Pca | MathKind::RoutingWeights | MathKind::VoteFactors => None,
     }
 }
 

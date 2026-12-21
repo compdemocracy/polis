@@ -85,10 +85,17 @@ pub enum MathKind {
     Kmeans,
     Repness,
     RoutingWeights,
+    VoteFactors,
 }
 
 impl MathKind {
-    pub const ALL: [MathKind; 4] = [Self::Pca, Self::Kmeans, Self::Repness, Self::RoutingWeights];
+    pub const ALL: [MathKind; 5] = [
+        Self::Pca,
+        Self::Kmeans,
+        Self::Repness,
+        Self::RoutingWeights,
+        Self::VoteFactors,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name() == name)
@@ -101,6 +108,7 @@ impl MathKind {
             Self::Kmeans => "math_kmeans",
             Self::Repness => "math_repness",
             Self::RoutingWeights => "routing_weights",
+            Self::VoteFactors => "vote_factors",
         }
     }
 
@@ -438,6 +446,11 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
 }
 
 impl Worker {
+    /// Use the same claim-time parking as the built-in program.
+    pub fn limit_claims(&mut self, listed: &BTreeSet<i32>) {
+        self.conversations = Some(listed.iter().copied().collect());
+    }
+
     pub fn owner(&self) -> Uuid {
         self.owner
     }
@@ -1955,7 +1968,7 @@ mod tests {
         }
         assert_eq!(
             MathKind::names(),
-            "math_pca, math_kmeans, math_repness, routing_weights"
+            "math_pca, math_kmeans, math_repness, routing_weights, vote_factors"
         );
     }
 
