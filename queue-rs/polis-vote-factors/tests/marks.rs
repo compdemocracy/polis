@@ -383,13 +383,29 @@ fn exercise(through_migration_61: bool) {
         assert!((plan.probabilities().iter().sum::<f64>() - 1.).abs() < 1e-12);
     }
 
-    // A change to a superseded flag leaves every count and vote unchanged
-    // but must still be distinguishable at the source.
+    // Start each read as a role that cannot read votes. The reader must
+    // assume the math role and give it back on both commit and rollback.
+    reader
+        .batch_execute("SET ROLE polis_queue_executor")
+        .unwrap();
+    let check_executor = |reader: &mut Client| {
+        let row = reader.query_one(
+            "SELECT current_user::text, has_table_privilege(current_user, 'public.votes', 'SELECT')",
+            &[],
+        ).unwrap();
+        assert_eq!(row.get::<_, String>(0), "polis_queue_executor");
+        assert!(!row.get::<_, bool>(1));
+    };
+    check_executor(&mut reader);
     let current = |reader: &mut Client| read(reader, &first, &job, &id, T + 1, Mode::Observed);
     let Readout::Observed(same) = current(&mut reader).unwrap() else {
         panic!()
     };
     assert_eq!(same, summary);
+    check_executor(&mut reader);
+
+    // A change to a superseded flag leaves every count and vote unchanged
+    // but must still be distinguishable at the source.
     db.execute(
         "UPDATE votes SET high_priority=false WHERE zid=$1 AND tid=10 AND pid=1 AND created=$2",
         &[&ZID, &(T - 3)],
@@ -422,6 +438,8 @@ fn exercise(through_migration_61: bool) {
     // factors are ready. It becomes the only admissible tail once committed.
     publish(&mut db, 2);
     assert!(current(&mut reader).is_err());
+    check_executor(&mut reader);
+    reader.batch_execute("RESET ROLE").unwrap();
     let second = drive(&mut worker, &mut reader, &s);
     assert!(current(&mut reader).is_err());
     let new_job = context(&mut db, &mut reader, second.job_id);

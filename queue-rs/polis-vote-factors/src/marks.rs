@@ -147,7 +147,8 @@ fn fetch(
         .read_only(true)
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()?;
-    tx.batch_execute("SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='200ms';
+    tx.batch_execute("SET LOCAL ROLE polis_math_worker;
+        SET LOCAL statement_timeout='2s'; SET LOCAL lock_timeout='200ms';
         SET LOCAL idle_in_transaction_session_timeout='2s'; SET LOCAL max_parallel_workers_per_gather=0")?;
     let env = job.env();
     let chain = store::active_chain(&mut tx, env, job.zid(), job.kind(), job.chain_key())?

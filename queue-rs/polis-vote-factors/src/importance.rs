@@ -357,6 +357,31 @@ mod tests {
     }
 
     #[test]
+    fn training_requires_twenty_of_each_outcome() -> Result<(), &'static str> {
+        let mut rows = panel();
+        for target in [Target::Offered, Target::RecordedFlag] {
+            // Keep the total fixed. Unavailable labels cannot fill either shortfall.
+            for marked in [19, 21, 20] {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.mark = match target {
+                        _ if i >= 40 => Mark::Unavailable,
+                        Target::RecordedFlag => Mark::ExportOnly(i < marked),
+                        Target::Offered if i < marked => Mark::Marked,
+                        Target::Offered => Mark::Unmarked,
+                    };
+                }
+                let result = train(&rows, target, 9);
+                if marked == 20 {
+                    assert_eq!(result?.overall, 21. / 60.);
+                } else {
+                    assert!(matches!(result, Err("insufficient importance outcomes")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_labels_cannot_be_interpreted_as_training_zeros() {
         let mut v = panel();
         for x in &mut v {
