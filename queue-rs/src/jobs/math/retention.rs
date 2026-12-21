@@ -642,7 +642,7 @@ impl Protection<'_> {
             let depth = match self.rows.chains[id].kind {
                 MathKind::Repness => 2,
                 MathKind::Kmeans => 1,
-                MathKind::Pca | MathKind::RoutingWeights => 0,
+                MathKind::Pca | MathKind::RoutingWeights | MathKind::VoteFactors => 0,
             };
             (Reverse(depth), *id)
         });

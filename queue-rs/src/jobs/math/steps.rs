@@ -679,7 +679,9 @@ impl MathStep {
                 facts["consensus_disagree"] = json!(r.consensus.disagree.len());
                 write_repness(&r).map_err(stored)?
             }
-            MathKind::RoutingWeights => return Err(permanent("math_kind_without_step")),
+            MathKind::RoutingWeights | MathKind::VoteFactors => {
+                return Err(permanent("math_kind_without_step"));
+            }
         };
         Ok(Output {
             output,

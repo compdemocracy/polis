@@ -19,13 +19,14 @@ check. No command reduces the test selection or changes an assertion.
 | Vote-sign lint | `make check-vote-sign-lint` | Python 3, Git index |
 | Two storage conventions | `make check-vote-conventions` | Node 22.23.4, Python 3.12, Docker |
 | Coordinator | `make check-coordinator` | Node 24.22.1, Python 3.12, pinned Rust, Docker, full Git history |
-| Queue | `make check-queue-rs` | pinned Rust, Python 3, PostgreSQL 17 |
+| Queue, comment scores and vote factors | `make check-queue-rs` | pinned Rust, Python 3, PostgreSQL 17 |
 | Authority | `bash scripts/test-polis-auth.sh` | pinned Rust, PostgreSQL 17 |
 | API | `make check-polis-api` | pinned Rust, Python 3, PostgreSQL 17, Docker |
 | Migration runner | `make check-polis-migrate` | Node 22.23.4, pinned Rust, Docker |
 | Topic map generator | `make check-polis-topic-map` | pinned Rust |
 | Topic namer | `make check-polis-topic-names` | pinned Rust |
 | Routing equation crate | `make check-polis-routing-equation` | pinned Rust, Python 3, the base branch fetched |
+| Learning draw crate | `make check-polis-learning-draw` | pinned Rust, Python 3 |
 | Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
 | CLI | `make check-polis-cli` | Python 3.12, pinned Rust |
@@ -113,7 +114,19 @@ the API job derives `GITHUB_SHA` from the full checked-out commit using Git
 when it is unset or empty; an explicitly supplied hosted SHA is preserved.
 Local runs therefore need a real Git checkout or an explicit `GITHUB_SHA`.
 
-`make check-queue-rs` runs the scores job and the API loader against the same
+`make check-polis-learning-draw` checks formatting, runs Clippy and the tests
+(including the allocation test), and verifies that the only direct dependency
+is the locked `sha2` package from crates.io.
+
+`make check-queue-rs` checks formatting for `polis-vote-factors`, runs Clippy
+with and without `jobs-integration`, and runs the unit tests. The worker and
+marks tests run serially on the queue's disposable PostgreSQL 17 cluster.
+Set `POLIS_JOBS_TEST_DATABASE_URL` to the test database on `127.0.0.1` with
+an explicit port and trust authentication for test logins. The tests create
+databases and roles. The two [release sizing tests](../queue-rs/polis-vote-factors/README.md#checks)
+are opt-in.
+
+`make check-queue-rs` also runs the scores job and the API loader against the same
 publication. The job test keeps its disposable database alive until the API
 test finishes. To run just that check with `POLIS_JOBS_TEST_DATABASE_URL` set,
 run this command from `queue-rs/`.

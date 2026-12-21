@@ -1519,6 +1519,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "polis-learning-draw"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "polis-math-routing"
 version = "0.1.0"
 dependencies = [
@@ -1634,6 +1641,22 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "polis-vote-factors"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "polis-learning-draw",
+ "polis-migrate",
+ "polis-pca-kmeans",
+ "polis-queue-adapter",
+ "postgres",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]

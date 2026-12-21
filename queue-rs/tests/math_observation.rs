@@ -1864,7 +1864,7 @@ fn a_finish_sends_no_statement_for_the_history_even_after_a_result_stored_before
                 MathKind::Pca => (79, 41),
                 MathKind::Kmeans => (85, 43),
                 MathKind::Repness => (107, 53),
-                MathKind::RoutingWeights => unreachable!(),
+                MathKind::RoutingWeights | MathKind::VoteFactors => unreachable!(),
             };
             assert_eq!(
                 (*trips, statements.len()),
