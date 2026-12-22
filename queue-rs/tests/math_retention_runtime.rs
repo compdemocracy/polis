@@ -18,6 +18,7 @@ use polis_queue_adapter::{
             pace::Pace,
             retention::{
                 Failure, NoPlan, Read as PlanRead,
+                Removal::{ResultOnly, WholeJob},
                 exec::{
                     PassOutcome, PassPolicy, PassStage, RETAIN_PASS_LIMIT, RetentionState,
                     SweepOutcome, run_pass_paced, run_pass_paced_with_hook,
@@ -2917,6 +2918,48 @@ fn seed_chain_with_ended_pca(
 }
 
 #[test]
+fn summary_lists_committed_job_ids_by_type_in_removal_order() {
+    let mut db = Db::fresh("removal_ids");
+    let (_, km, rep) = seed_chain_with_ended_pca(&mut db, 1, 5, 5);
+    let mut policy = PassPolicy::new(keep_n(1));
+    policy.pass_limit = Duration::from_secs(5);
+    let (report, _) = run_pass_paced(
+        &mut db.worker,
+        ENV,
+        LABEL,
+        1,
+        policy,
+        &mut RetentionState::default(),
+        &mut Pace::none(),
+    )
+    .unwrap();
+
+    // The first eight removals reach both active chains, leaving PCA for later.
+    assert_eq!(
+        report.committed_removals,
+        [
+            ResultOnly(rep[0]),
+            WholeJob(rep[1]),
+            WholeJob(rep[2]),
+            WholeJob(rep[3]),
+            ResultOnly(km[0]),
+            WholeJob(km[1]),
+            WholeJob(km[2]),
+            WholeJob(km[3]),
+        ]
+    );
+    let line = report.summary_line();
+    assert!(
+        line.ends_with(&format!(
+            " debt=true committed_whole_job_ids=[{},{},{},{},{},{}] \
+             committed_result_only_job_ids=[{},{}]",
+            rep[1], rep[2], rep[3], km[1], km[2], km[3], rep[0], km[0]
+        )),
+        "{line}"
+    );
+}
+
+#[test]
 fn ended_pca_still_protects_active_kmeans_repness_range_on_and_beyond_page_one() {
     // Case A (visible contradiction on page 1): ended PCA, active k-means 1..5,
     // active repness 1..2, keep = 1, no unfinished tail.
@@ -3454,9 +3497,8 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
     let updates = recorded_updates(KSWITCH);
     let settings = settings_for(&[1]);
 
-    // 1. Seed 2 updates on ended lineage + 1 replacement update on new lineage
-    //    so ended repness tail is removable AFTER an accepted prefix, and pin
-    //    the ended repness tail via polis_queue_heads.published_run_id.
+    // Pin the ended representativeness root so its tail goes first and the
+    // refusal stops the pass before it reaches the upstream chains.
     let mut worker = db.start_worker("all");
     let mut st = RetentionState::default();
     for u in &updates[..2] {
@@ -3464,17 +3506,18 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
         write_math_main(&mut db.admin, 1, u.tick, &u.document, ts);
         run_one_update(&mut worker, &settings, None, &mut st);
     }
-    let ended_rep_tail: Uuid = db
+    let ended = db
         .admin
         .query_one(
-            "SELECT r.job_id FROM public.math_job_results r \
+            "SELECT r.job_id, r.root_job_id FROM public.math_job_results r \
              JOIN public.math_job_chains c ON c.env=r.env AND c.root_job_id=r.root_job_id \
              WHERE r.env=$1 AND c.zid=1 AND c.kind='math_repness' \
              ORDER BY r.order_key DESC LIMIT 1",
             &[&ENV],
         )
-        .unwrap()
-        .get(0);
+        .unwrap();
+    let ended_rep_tail: Uuid = ended.get(0);
+    let ended_rep_root: Uuid = ended.get(1);
     db.admin
         .execute(
             "UPDATE public.math_job_chains SET state = 'superseded' WHERE env = $1 AND zid = 1",
@@ -3491,7 +3534,6 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
     );
     run_one_update(&mut worker, &settings, None, &mut st);
 
-    // Pin ended_rep_tail so math_job_delete refuses it with 'published'.
     db.admin
         .execute(
             "UPDATE public.polis_queue_heads h \
@@ -3500,7 +3542,7 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
              FROM public.polis_queue_jobs q \
              WHERE q.env = $1 AND q.job_id = $2 \
                AND h.env = q.env AND h.desired_run_id = q.run_id",
-            &[&ENV, &ended_rep_tail],
+            &[&ENV, &ended_rep_root],
         )
         .unwrap();
 
@@ -3522,9 +3564,16 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
     policy.pass_limit = Duration::from_secs(5);
     let (rep1, _) =
         run_pass_paced(&mut db.worker, ENV, LABEL, 1, policy, &mut state, &mut pace).unwrap();
+    assert_eq!(
+        rep1.stopped_on_refusal,
+        Some((ended_rep_root, "published".to_owned()))
+    );
+    assert_eq!(rep1.committed_removals, [WholeJob(ended_rep_tail)]);
     assert!(
-        rep1.stopped_on_refusal.is_some(),
-        "expected refusal on pinned ended_rep_tail: {rep1:?}"
+        rep1.summary_line().ends_with(&format!(
+            " debt=true committed_whole_job_ids=[{ended_rep_tail}] committed_result_only_job_ids=[]"
+        )),
+        "{rep1:?}"
     );
     assert_eq!(
         rep1.sweep,
@@ -3935,10 +3984,15 @@ fn sweep_rejects_arbitrary_json_manifest_and_summary_line_reports_cut_chains_and
         "incomplete step-admission/1 manifest must fail M4 validation: {rep2:?}"
     );
 
-    // Verify summary_line() carries cut_chains, deadlocks, and retries separately!
-    let line = rep.summary_line();
-    assert!(
-        line.contains("cut_chains=") && line.contains("deadlocks=0") && line.contains("retries=0"),
-        "summary_line missing cut_chains/deadlocks/retries: {line}"
+    // With no removals the summary stays byte-for-byte unchanged.
+    assert!(rep.committed_removals.is_empty());
+    assert_eq!(
+        rep.summary_line(),
+        format!(
+            "retention conv=1 outcome=completed planned=whole:0/result_only:0 \
+             committed=whole:0/result_only:0 cut_chains=0 deadlocks=0 retries=0 \
+             sweep=aborted(unknown_manifest_schema) hold_ms={:.1} longest_unit_ms=0.0 debt=false",
+            rep.hold.as_secs_f64() * 1000.0
+        )
     );
 }

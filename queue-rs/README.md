@@ -398,6 +398,10 @@ The math worker keeps every result by default. Leaving
 Set it to a number from 1 to 100 to keep that many recent results per
 listed conversation and math kind. With `1`, the last successful result
 stays until its replacement succeeds. See [Math Worker](../docs/configuration.md#math-worker).
+When a pass commits removals, its `retention conv=…` line ends with
+`committed_whole_job_ids=[…]` and `committed_result_only_job_ids=[…]`.
+Each list gives the job IDs in removal order, separated by commas, with
+`[]` for an empty list. A refusal leaves only the IDs removed before it.
 
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its

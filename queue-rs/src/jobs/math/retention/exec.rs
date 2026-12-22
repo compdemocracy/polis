@@ -357,6 +357,8 @@ pub struct PassReport {
     pub planned_result_only: usize,
     pub committed_whole_jobs: usize,
     pub committed_result_only: usize,
+    /// Job IDs and removal kinds in the order the pass applied them.
+    pub committed_removals: Vec<Removal>,
     pub stopped_on_refusal: Option<(Uuid, String)>,
     pub cut_candidate_chains: usize,
     pub sweep: SweepOutcome,
@@ -379,6 +381,7 @@ impl PassReport {
             planned_result_only: 0,
             committed_whole_jobs: 0,
             committed_result_only: 0,
+            committed_removals: Vec::new(),
             stopped_on_refusal: None,
             cut_candidate_chains: 0,
             sweep: SweepOutcome::NotRun,
@@ -397,7 +400,8 @@ impl PassReport {
     }
 
     /// Concise operator-facing log line covering skip reason, planned and
-    /// committed counts by type, hold, longest unit, and debt.
+    /// committed counts by type, hold, longest unit, and debt. Only passes
+    /// that committed removals append job IDs in removal order within each type.
     pub fn summary_line(&self) -> String {
         let outcome = match &self.outcome {
             PassOutcome::Disabled => "disabled".to_owned(),
@@ -428,7 +432,7 @@ impl PassReport {
                 &digest[..digest.len().min(12)]
             ),
         };
-        format!(
+        let summary = format!(
             "retention conv={} outcome={} planned=whole:{}/result_only:{} \
              committed=whole:{}/result_only:{} cut_chains={} deadlocks={} retries={} \
              sweep={} hold_ms={:.1} longest_unit_ms={:.1} debt={}",
@@ -445,6 +449,22 @@ impl PassReport {
             self.hold.as_secs_f64() * 1000.0,
             self.longest_unit.as_secs_f64() * 1000.0,
             self.remaining_debt,
+        );
+        if self.committed_removals.is_empty() {
+            return summary;
+        }
+        let mut whole = Vec::new();
+        let mut result_only = Vec::new();
+        for removal in &self.committed_removals {
+            match removal {
+                Removal::WholeJob(id) => whole.push(id.to_string()),
+                Removal::ResultOnly(id) => result_only.push(id.to_string()),
+            }
+        }
+        format!(
+            "{summary} committed_whole_job_ids=[{}] committed_result_only_job_ids=[{}]",
+            whole.join(","),
+            result_only.join(","),
         )
     }
 }
@@ -736,7 +756,8 @@ fn run_pass_once(
     hook(PassStage::AfterCandidates);
 
     let total_planned = all_removals.len();
-    let bounded_removals: Vec<Removal> = all_removals.into_iter().take(policy.max_jobs).collect();
+    let mut bounded_removals: Vec<Removal> =
+        all_removals.into_iter().take(policy.max_jobs).collect();
     let mut rep = PassReport::empty(zid, PassOutcome::Completed);
     rep.cut_candidate_chains = cut_chains;
     rep.planned_whole_jobs = bounded_removals
@@ -880,6 +901,9 @@ fn run_pass_once(
     tx.commit()?;
     rep.hold = pass_start.elapsed();
     let committed_jobs = rep.committed_whole_jobs + rep.committed_result_only;
+    // The loop stops at the first unaccepted unit, so the commit covers this exact prefix.
+    bounded_removals.truncate(committed_jobs);
+    rep.committed_removals = bounded_removals;
     let job_debt = total_planned > policy.max_jobs
         || !executed_all_bounded
         || cut_chains > 0
