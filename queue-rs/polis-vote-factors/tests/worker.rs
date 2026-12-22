@@ -4,6 +4,11 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../tests/support/teardown.rs"]
+mod teardown;
+#[path = "../../tests/support/timing.rs"]
+mod timing;
+
 use polis_learning_draw::{
     Active, Answer, Candidate, Expected, MAX_AGE_MS, Mode, Refusal, Response, Snapshot, Variant,
     pair::{Decision, challenge},
@@ -23,7 +28,13 @@ use polis_queue_adapter::jobs::{
 use polis_vote_factors::{admit, expected, steps};
 use postgres::{Client, NoTls};
 use serde_json::json;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 // The release creates cluster-wide roles on its first migration.
@@ -32,6 +43,22 @@ const ZID: i32 = 1;
 const ENV: &str = "factors_test";
 const LABEL: &str = "prod";
 const VW: &str = include_str!("../../polis-pca-kmeans/tests/fixtures/vw/votes.csv");
+const EXE: &str = env!("CARGO_BIN_EXE_polis-vote-factors");
+const SAMPLE: Vote = Vote {
+    pid: Pid(7),
+    tid: Tid(8),
+    choice: polis_pca_kmeans::VoteChoice::Agree,
+    created: 1_700_000_000_000,
+};
+
+fn settings() -> MathSettings {
+    MathSettings {
+        env: ENV.into(),
+        math_env: LABEL.into(),
+        conversations: [ZID].into_iter().collect(),
+        max_capture_bytes: 4 * 1024 * 1024,
+    }
+}
 
 struct Fixture {
     admin: Client,
@@ -42,13 +69,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = self.admin.batch_execute(&format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            self.database
-        ));
-        let _ = self
-            .admin
-            .batch_execute(&format!("DROP ROLE IF EXISTS {}", self.login));
+        teardown::database(Ok(&mut self.admin), &self.database, Some(&self.login));
     }
 }
 
@@ -94,6 +115,14 @@ impl Fixture {
         )
     }
 
+    fn seeded(&self) -> (Client, Client) {
+        let mut db = Client::connect(&self.url("postgres"), NoTls).unwrap();
+        let reader = Client::connect(&self.url(&self.login), NoTls).unwrap();
+        insert_votes(&mut db, &[SAMPLE]);
+        update(&mut db, 1, &[SAMPLE], &[], &[]);
+        (db, reader)
+    }
+
     fn worker(&self, settings: &MathSettings) -> math::Worker {
         let url = self.url(&self.login);
         let config = config::load(|key| {
@@ -103,7 +132,8 @@ impl Fixture {
                         "1"
                     }
                     "QUEUE_DATABASE_URL" => &url,
-                    "QUEUE_ENV" => &settings.env,
+                    // Keep claiming from this queue even when testing a misconfigured step.
+                    "QUEUE_ENV" => ENV,
                     "POLIS_JOBS_TRANSPORT" => "loopback",
                     "POLIS_JOBS_WORKER_CLASS" => "math_compute",
                     "POLIS_JOBS_MATH_KINDS" => "vote_factors",
@@ -146,18 +176,24 @@ fn insert_vw(db: &mut Client) -> Vec<Vote> {
         })
         .collect();
     votes.sort_by_key(|v| v.created);
+    for (i, v) in votes.iter_mut().enumerate() {
+        v.created = 1_700_000_000_000 + i as i64;
+    }
+    insert_votes(db, &votes);
+    votes
+}
+
+fn insert_votes(db: &mut Client, votes: &[Vote]) {
     let mut tx = db.transaction().unwrap();
     let insert = tx
         .prepare("INSERT INTO votes(zid,pid,tid,vote,created) VALUES($1,$2,$3,$4,$5)")
         .unwrap();
-    for (i, v) in votes.iter_mut().enumerate() {
-        v.created = 1_700_000_000_000 + i as i64;
+    for v in votes {
         let stored = StorageConvention::CURRENT.encode(v.choice) as i16;
         tx.execute(&insert, &[&ZID, &v.pid.0, &v.tid.0, &stored, &v.created])
             .unwrap();
     }
     tx.commit().unwrap();
-    votes
 }
 
 fn update(db: &mut Client, tick: i64, votes: &[Vote], held: &[i32], metadata: &[i32]) -> i64 {
@@ -220,12 +256,38 @@ fn drive(worker: &mut math::Worker, reader: &mut Client, s: &MathSettings) -> Re
     row
 }
 
+fn assert_failure(
+    worker: &mut math::Worker,
+    reader: &mut Client,
+    job_id: Uuid,
+    code: &str,
+    state: &str,
+) {
+    assert_eq!(
+        worker.pass().unwrap(),
+        Pass::Ran {
+            job_id,
+            outcome: Outcome::Failed {
+                code: code.into(),
+                state: state.into()
+            }
+        }
+    );
+    assert!(store::result(reader, ENV, job_id).unwrap().is_none());
+}
+
 /// Verify the first row of the v2 comment snapshot independently of the fitter.
 /// Tallies below are latest votes per pair after scope filtering, in the order
 /// agree, disagree, pass. A pass is observed for only one of the two fits.
 fn check_rates(body: &[u8], totals: [u32; 3], zero: [u32; 3]) {
     assert_eq!(&body[..8], b"PLSDRW02");
     let header = 8 + 4 + 4 + 8 + 8 + 96 + 4 + 80 + 32 * 4;
+    let comments = u32::from_be_bytes(body[128..132].try_into().unwrap()) as usize;
+    assert_eq!(body.len(), header + comments * 148);
+    assert_eq!(
+        header + polis_vote_factors::fit::MAX_ROWS * 148,
+        polis_learning_draw::MAX_BYTES
+    );
     let row = &body[header..];
     assert_eq!(i32::from_be_bytes(row[..4].try_into().unwrap()), 0);
     let pass = f64::from_be_bytes(row[4..12].try_into().unwrap());
@@ -271,16 +333,12 @@ fn compare(snapshot: &Snapshot, id: &Expected, now_ms: i64) -> Decision {
 
 #[test]
 fn two_committed_updates_are_distinct_bound_reusable_and_readable_by_the_shadow_draw() {
+    let _timer = timing::start();
     let _exclusive = CLUSTER.lock().unwrap();
     let f = Fixture::new();
     let mut db = Client::connect(&f.url("postgres"), NoTls).unwrap();
     let mut reader = Client::connect(&f.url(&f.login), NoTls).unwrap();
-    let mut s = MathSettings {
-        env: ENV.into(),
-        math_env: LABEL.into(),
-        conversations: [ZID].into_iter().collect(),
-        max_capture_bytes: 4 * 1024 * 1024,
-    };
+    let mut s = settings();
     let mut worker = f.worker(&s);
     assert_eq!(admit(&mut reader, &s, ZID).unwrap(), None);
 
@@ -291,6 +349,14 @@ fn two_committed_updates_are_distinct_bound_reusable_and_readable_by_the_shadow_
     assert_eq!(admit(&mut reader, &s, ZID).unwrap(), None);
     s.conversations.insert(ZID);
     let first = drive(&mut worker, &mut reader, &s);
+    // Only the moderation list changes. The tick and vote cutoff are unchanged.
+    update(&mut db, 1, &votes[..votes.len() / 2], &[26], &[]);
+    assert_eq!(
+        admit(&mut reader, &s, ZID).unwrap_err().to_string(),
+        "factor_ambiguous_capture"
+    );
+    update(&mut db, 1, &votes[..votes.len() / 2], &[], &[]);
+    assert_eq!(admit(&mut reader, &s, ZID).unwrap(), Some(first.job_id));
     let ctx1 = context(&mut db, &mut reader, first.job_id);
     assert_eq!(ctx1.kind(), MathKind::VoteFactors);
     let id1 = expected(&first, &ctx1).unwrap();
@@ -406,17 +472,13 @@ fn two_committed_updates_are_distinct_bound_reusable_and_readable_by_the_shadow_
         .unwrap(),
         1
     );
-    assert_eq!(
-        worker.pass().unwrap(),
-        Pass::Ran {
-            job_id: pending,
-            outcome: Outcome::Failed {
-                code: "factor_votes_changed".into(),
-                state: "dead".into()
-            }
-        }
+    assert_failure(
+        &mut worker,
+        &mut reader,
+        pending,
+        "factor_votes_changed",
+        "dead",
     );
-    assert!(store::result(&mut reader, ENV, pending).unwrap().is_none());
     assert_eq!(
         store::result(&mut reader, ENV, second.job_id).unwrap(),
         Some(second)
@@ -424,6 +486,46 @@ fn two_committed_updates_are_distinct_bound_reusable_and_readable_by_the_shadow_
     // No retries at this tick, even with another admission pass.
     assert_eq!(admit(&mut reader, &s, ZID).unwrap(), None);
     assert_eq!(admit(&mut reader, &s, ZID).unwrap(), None);
+    assert_eq!(
+        store::chain(&mut reader, ENV, first.root_job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        store::ChainState::Stopped
+    );
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM polis_queue_jobs WHERE env=$1",
+            &[&ENV]
+        )
+        .unwrap()
+        .get::<_, i64>(0),
+        3
+    );
+    // Explain the actual single-key lookup on a stopped chain. The planner
+    // can choose different access paths as the table grows.
+    db.batch_execute("ANALYZE public.math_job_chains").unwrap();
+    let plan = reader
+        .query(
+            &format!(
+                "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {}",
+                math::due::ended_sql()
+            ),
+            &[
+                &ENV,
+                &vec![ZID],
+                &vec![first.chain_key.as_str()],
+                &MathKind::VoteFactors.name(),
+            ],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("math_job_chains"));
+    assert!(!plan.contains("math_job_chains_one_active"));
+    println!("{plan}");
     update(&mut db, 4, &votes, &[26], &[57]);
     let recovered = drive(&mut worker, &mut reader, &s);
     assert_ne!(recovered.root_job_id, first.root_job_id);
@@ -434,27 +536,148 @@ fn two_committed_updates_are_distinct_bound_reusable_and_readable_by_the_shadow_
 }
 
 #[test]
-fn opt_in_process_runs_the_worker_loop_in_an_isolated_namespace() {
-    use std::{
-        process::{Child, Command, Stdio},
-        time::{Duration, Instant},
-    };
-    struct Stop(Child);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let exe = env!("CARGO_BIN_EXE_polis-vote-factors");
-    assert!(Command::new(exe).env_clear().status().unwrap().success());
+fn step_refuses_a_different_queue_label_or_conversation_list() {
+    let _timer = timing::start();
     let _exclusive = CLUSTER.lock().unwrap();
     let f = Fixture::new();
-    let mut db = Client::connect(&f.url("postgres"), NoTls).unwrap();
-    let votes = insert_vw(&mut db);
-    update(&mut db, 1, &votes, &[], &[]);
-    let mut child = Stop(
-        Command::new(exe)
+    let (mut db, mut reader) = f.seeded();
+    let mut queue = settings();
+    queue.env = "factors_other".into();
+    let mut label = settings();
+    label.math_env = "other".into();
+    let mut list = settings();
+    list.conversations.clear();
+    for (tick, scope) in [(1, queue), (2, label), (3, list)] {
+        update(&mut db, tick, &[SAMPLE], &[], &[]);
+        let job = admit(&mut reader, &settings(), ZID).unwrap().unwrap();
+        assert_failure(
+            &mut f.worker(&scope),
+            &mut reader,
+            job,
+            "factor_scope",
+            "dead",
+        );
+    }
+}
+
+fn check_vote_refusal(change: impl FnOnce(&mut Client)) {
+    let _exclusive = CLUSTER.lock().unwrap();
+    let f = Fixture::new();
+    let (mut db, mut reader) = f.seeded();
+    let job = admit(&mut reader, &settings(), ZID).unwrap().unwrap();
+    change(&mut db);
+    assert_failure(
+        &mut f.worker(&settings()),
+        &mut reader,
+        job,
+        "factor_vote_refusal",
+        "dead",
+    );
+}
+
+#[test]
+fn undecodable_vote_ends_the_job_on_its_first_attempt() {
+    let _timer = timing::start();
+    // Invalid fixture only. No storage convention can encode a missing choice.
+    fn corrupt_vote_fixture(db: &mut Client) {
+        assert!(StorageConvention::CURRENT.decode(None).is_none());
+        assert_eq!(
+            db.execute("UPDATE votes SET vote=NULL WHERE zid=$1", &[&ZID])
+                .unwrap(),
+            1
+        );
+    }
+    check_vote_refusal(corrupt_vote_fixture);
+}
+
+#[test]
+fn over_limit_read_ends_the_job_on_its_first_attempt() {
+    let _timer = timing::start();
+    // Repeat one valid row. Constant columns avoid storing and sorting a million copies.
+    check_vote_refusal(|db| {
+        db.batch_execute(&format!(
+            "ALTER TABLE public.votes RENAME TO one_vote;
+             CREATE VIEW public.votes AS
+             SELECT {ZID} AS zid, {} AS tid, {} AS pid, {}::bigint AS created,
+                    ({})::smallint AS vote FROM generate_series(1, {});
+             GRANT SELECT ON public.votes TO polis_math_worker",
+            SAMPLE.tid.0,
+            SAMPLE.pid.0,
+            SAMPLE.created,
+            StorageConvention::CURRENT.encode(SAMPLE.choice),
+            polis_vote_factors::fit::MAX_VOTES + 1
+        ))
+        .unwrap();
+    });
+}
+
+#[test]
+fn vote_read_timeout_retries_the_same_job_and_succeeds() {
+    let _timer = timing::start();
+    let _exclusive = CLUSTER.lock().unwrap();
+    let f = Fixture::new();
+    let (mut db, mut reader) = f.seeded();
+    let mut worker = f.worker(&settings());
+    let job = admit(&mut reader, &settings(), ZID).unwrap().unwrap();
+    // Trigger the reader's lock timeout only in this test's disposable database.
+    let mut tx = db.transaction().unwrap();
+    tx.batch_execute("LOCK TABLE public.votes IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    assert_failure(
+        &mut worker,
+        &mut reader,
+        job,
+        "factor_vote_read",
+        "retry_wait",
+    );
+    tx.rollback().unwrap();
+    // Advance only the retry clock. The original job has one attempt left.
+    assert_eq!(
+        db.execute(
+            "UPDATE polis_queue_jobs SET eligible_at=clock_timestamp()
+             WHERE env=$1 AND job_id=$2 AND state='retry_wait' AND attempt_count=1 AND max_attempts=2",
+            &[&ENV, &job],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(drive(&mut worker, &mut reader, &settings()).job_id, job);
+}
+
+fn admit_pca(reader: &mut Client, env: &str) -> Uuid {
+    let request = store::AdmitRequest {
+        zid: ZID,
+        kind: MathKind::Pca,
+        chain_key: &store::ChainKey::of(b"pca"),
+        source_id: "tick:1",
+        order_key: 1,
+        code_digest: &"a".repeat(64),
+        priority: 1,
+        max_attempts: 2,
+        manifest: b"{}",
+        expected_previous: None,
+        inputs: &[],
+        refused: None,
+    };
+    store::admit(reader, env, &request)
+        .unwrap()
+        .admitted()
+        .unwrap()
+        .job_id
+}
+
+struct Stop(Child);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill().and_then(|()| self.0.wait()) {
+            teardown::failed(&format!("stop test process: {error}"));
+        }
+    }
+}
+
+fn start_process(f: &Fixture) -> Stop {
+    Stop(
+        Command::new(EXE)
             .env_clear()
             .env("POLIS_JOBS_VOTE_FACTORS", "1")
             .env("POLIS_FACTORS_QUEUE_ENV", ENV)
@@ -463,17 +686,96 @@ fn opt_in_process_runs_the_worker_loop_in_an_isolated_namespace() {
             .env("POLIS_FACTORS_TEST_DATABASE_URL", f.url(&f.login))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
-    );
+    )
+}
+
+#[test]
+fn foreign_chain_refuses_startup_and_a_running_factor_worker_cannot_claim_its_job() {
+    let _timer = timing::start();
+    let _exclusive = CLUSTER.lock().unwrap();
+    let f = Fixture::new();
+    let (mut db, mut reader) = f.seeded();
+    let mut worker = f.worker(&settings());
+    worker.limit_claims(&settings().conversations);
+    let pca = admit_pca(&mut reader, ENV);
+    assert_eq!(worker.pass().unwrap(), Pass::Idle);
+
+    let mut child = start_process(&f);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "startup continued"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(2));
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("factor_queue_isolation"));
+    // The PCA job remains untouched and no factor job was admitted.
+    let row = db
+        .query_one(
+            "SELECT job_id, state, attempt_count FROM polis_queue_jobs WHERE env=$1",
+            &[&ENV],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, Uuid>(0), pca);
+    assert_eq!(row.get::<_, String>(1), "queued");
+    assert_eq!(row.get::<_, i32>(2), 0);
+}
+
+#[test]
+fn opt_in_process_runs_the_worker_loop_in_an_isolated_namespace() {
+    let _timer = timing::start();
+    assert!(Command::new(EXE).env_clear().status().unwrap().success());
+    let _exclusive = CLUSTER.lock().unwrap();
+    let f = Fixture::new();
+    let (mut db, mut reader) = f.seeded();
+    // Another kind in a different namespace and an existing factor chain
+    // in ours must both allow startup. The process must admit the next tick.
+    admit_pca(&mut reader, "other_test");
+    let first = drive(&mut f.worker(&settings()), &mut reader, &settings());
+    update(&mut db, 2, &[SAMPLE], &[], &[]);
+    let mut child = start_process(&f);
     let start = Instant::now();
     loop {
         assert!(child.0.try_wait().unwrap().is_none(), "worker exited");
-        let count:i64=db.query_one("SELECT count(*) FROM math_job_results r JOIN math_job_chains c USING(env,root_job_id) WHERE r.env=$1 AND c.kind='vote_factors' AND r.zid=$2",&[&ENV,&ZID]).unwrap().get(0);
-        if count == 1 {
+        if reader.query_opt(
+            "SELECT job_id FROM math_job_results WHERE env=$1 AND root_job_id=$2 AND order_key=2",
+            &[&ENV, &first.root_job_id],
+        ).unwrap().is_some() {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(40), "no result");
         std::thread::sleep(Duration::from_millis(80));
     }
+}
+
+#[test]
+fn failed_teardown_reports_both_drops() {
+    let _timer = timing::start();
+    let _exclusive = CLUSTER.lock().unwrap();
+    let mut f = Fixture::new();
+    // PostgreSQL refuses DROP DATABASE inside a transaction. The subsequent
+    // role drop must also be attempted. The real teardown runs after rollback.
+    f.admin.batch_execute("BEGIN").unwrap();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        teardown::database(Ok(&mut f.admin), &f.database, Some(&f.login));
+    }));
+    f.admin.batch_execute("ROLLBACK").unwrap();
+    let message = *failure.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("DROP DATABASE") && message.contains("DROP ROLE"));
 }

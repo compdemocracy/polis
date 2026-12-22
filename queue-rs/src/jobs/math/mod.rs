@@ -1468,6 +1468,11 @@ pub trait Program {
     /// Reads the settings of its admission, once, after the worker started;
     /// an error ends the process as a refused configuration.
     fn configure(&mut self, cfg: &Config) -> Result<()>;
+    /// Check any database restrictions on this program before the first
+    /// reaper pass, admission or claim. Uses the bounded startup connection.
+    fn check_namespace(&self, _db: &mut postgres::Client) -> Result<()> {
+        Ok(())
+    }
     /// One admission pass, run before every claim: so a chain whose job has
     /// just finished is looked at again before the loop sleeps. It waits
     /// after each piece of its database work through `pace`, those that failed
@@ -1842,7 +1847,10 @@ pub fn run_program(cfg: Config, program: &mut dyn Program) -> i32 {
         }
     };
     line(&format!("started owner={}", worker.owner()));
-    if let Err(e) = program.configure(&cfg) {
+    if let Err(e) = program
+        .configure(&cfg)
+        .and_then(|()| program.check_namespace(&mut worker.db))
+    {
         line(&format!("config refused: {e:#}"));
         return EXIT_CONFIG;
     }

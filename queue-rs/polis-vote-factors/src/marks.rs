@@ -4,12 +4,12 @@
 //! button was shown, and cannot establish who authored a comment.
 //!
 //! No request handler calls this code. Use a dedicated loopback session on a
-//! disposable database. No writes. Only the callback sees individual data,
-//! after the read-only transaction has ended.
+//! disposable database. No writes. Individual responses stay inside the
+//! reader and its training step, which runs after the transaction ends.
 
 use crate::{
     expected, fit,
-    importance::{Mark, Observation},
+    importance::{Mark, Model, Observation, Target, train},
     job::Manifest,
 };
 use anyhow::{Context, Result, ensure};
@@ -64,6 +64,12 @@ impl Observed {
     }
 }
 
+/// Return only counts and their source digest. Callers cannot supply a
+/// callback that copies out participant IDs or individual responses.
+///
+/// ```compile_fail,E0603
+/// use polis_vote_factors::marks::read_with;
+/// ```
 pub fn read(
     db: &mut Client,
     result: &ResultRow,
@@ -75,11 +81,24 @@ pub fn read(
     read_with(db, result, job, active, now_ms, mode, |_| Ok(())).map(|x| x.0)
 }
 
-/// Transient input for an isolated experiment. Return only derived results.
-/// There is no author field in the grant. A caller studying non-author marks
-/// must have an independent verified exclusion list. Never infer one from
-/// the first vote. The last included timestamp is active.last_vote_ms.
-pub fn read_with<T>(
+/// Train on recorded flags through `active.last_vote_ms`. Disabled and unknown
+/// sources return no model. Use only with inputs independently verified to
+/// exclude author votes. The read cannot identify authors from these grants.
+pub fn read_and_train(
+    db: &mut Client,
+    result: &ResultRow,
+    job: &JobContext,
+    active: &Expected,
+    now_ms: i64,
+    mode: Mode,
+) -> Result<(Readout, Option<Model>)> {
+    read_with(db, result, job, active, now_ms, mode, |rows| {
+        let cutoff = active.last_vote_ms.checked_add(1).context("marks_cutoff")?;
+        train(rows, Target::RecordedFlag, cutoff).map_err(anyhow::Error::msg)
+    })
+}
+
+fn read_with<T>(
     db: &mut Client,
     result: &ResultRow,
     job: &JobContext,
@@ -354,6 +373,40 @@ mod tests {
         assert!(latest[0].mark == Mark::ExportOnly(false));
         assert_eq!(latest[1].vote.choice, Pass);
         assert!(latest[1].mark == Mark::ExportOnly(true));
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_flags_never_establish_an_offered_control() -> Result<()> {
+        let mut rows = vec![
+            event(1, 0, 1, Agree, true),
+            event(1, 0, 2, Disagree, false),
+            event(2, 0, 1, Pass, false),
+            event(2, 0, 2, Agree, true),
+            event(3, 0, 2, Pass, true),
+            event(3, 0, 2, Pass, true),
+            event(4, 0, 2, Agree, false),
+            event(4, 0, 2, Disagree, false),
+        ];
+        // Provide enough outcomes to fit a model if the labels are admissible.
+        rows.extend((0..40).map(|pid| event(pid, 1, 2, Agree, pid % 2 == 0)));
+        let (_, ambiguous, latest) = summarize(&rows, &[])?;
+        assert_eq!(ambiguous, 1);
+        assert_eq!(latest.len(), 44);
+        assert!(
+            latest
+                .iter()
+                .all(|x| matches!(x.mark, Mark::Unavailable | Mark::ExportOnly(_)))
+        );
+        assert_eq!(latest[0].vote.choice, Disagree);
+        assert!(latest[0].mark == Mark::ExportOnly(false));
+        assert_eq!(latest[1].vote.choice, Agree);
+        assert!(latest[1].mark == Mark::ExportOnly(true));
+        assert_eq!(latest[2].vote.choice, Pass);
+        assert!(latest[2].mark == Mark::ExportOnly(true));
+        assert!(latest[3].mark == Mark::Unavailable);
+        assert!(train(&latest, Target::Offered, 3).is_err());
+        assert!(train(&latest, Target::RecordedFlag, 3).is_ok());
         Ok(())
     }
 

@@ -1,4 +1,9 @@
 //! Throwaway PostgreSQL 17 only. Read the release schema as the worker.
+#[path = "../../../tests/support/teardown.rs"]
+mod teardown;
+#[path = "../../../tests/support/timing.rs"]
+mod timing;
+
 use crate::{
     marks::{self, Availability, Captured, Limits},
     measured, visible,
@@ -22,9 +27,7 @@ struct Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        let _ = self
-            .admin
-            .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name));
+        teardown::database(Ok(&mut self.admin), &self.name, None);
     }
 }
 
@@ -125,6 +128,7 @@ fn encoded(choice: VoteChoice) -> i16 {
 
 #[test]
 fn snapshot_includes_current_metadata_and_only_votes_through_t() -> Result<()> {
+    let _timer = timing::start();
     let db = Database::new()?;
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;
@@ -193,6 +197,7 @@ fn snapshot_includes_current_metadata_and_only_votes_through_t() -> Result<()> {
 
 #[test]
 fn history_cutoff_leaves_the_session_and_the_counts_available() -> Result<()> {
+    let _timer = timing::start();
     let db = Database::new()?;
     let mut reader = db.connect()?;
     let mut tx = snapshot(&mut reader)?;
@@ -214,6 +219,7 @@ fn history_cutoff_leaves_the_session_and_the_counts_available() -> Result<()> {
 
 #[test]
 fn timeout_discards_history_and_preserves_the_read_only_snapshot() -> Result<()> {
+    let _timer = timing::start();
     let db = Database::new()?;
     let mut holder = db.connect()?;
     let mut reader = db.connect()?;
@@ -366,6 +372,7 @@ fn check_recent_history_plans(writer: &mut Client, reader: &mut Client) -> Resul
 
 #[test]
 fn paged_history_enforces_cap_and_reports_read_plans_and_peak_bytes() -> Result<()> {
+    let _timer = timing::start();
     let db = Database::new()?;
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;

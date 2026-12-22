@@ -57,7 +57,15 @@ python3 "$CHECK_ROOT/ci/host_ports.py" env POLIS_JOBS_TEST_DATABASE_URL
   cargo clippy --locked -p polis-vote-factors --all-targets -- -D warnings
   cargo clippy --locked -p polis-vote-factors --all-targets --features jobs-integration -- -D warnings
   cargo test --locked -p polis-vote-factors
-  cargo test --locked -p polis-vote-factors --features jobs-integration --test worker --test marks -- --test-threads=1
+  # Compile the inventory first so it can capture connections straight after
+  # fixture teardown. Run it even if a fixture failed and keep the first error.
+  cargo test --locked -p polis-vote-factors --features jobs-integration --test cluster --no-run
+  factors_status=0
+  cargo test --locked -p polis-vote-factors --features jobs-integration --test worker --test marks -- --test-threads=1 || factors_status=$?
+  cluster_status=0
+  cargo test --locked -p polis-vote-factors --features jobs-integration --test cluster -- --nocapture || cluster_status=$?
+  if (( factors_status )); then exit "$factors_status"; fi
+  if (( cluster_status )); then exit "$cluster_status"; fi
   # The comment scores' due query and admission (their own crate), on the same
   # database: their tests are built and run only with this feature.
   cargo clippy --locked -p polis-math-routing --all-targets --features jobs-integration -- -D warnings

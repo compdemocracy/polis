@@ -185,8 +185,10 @@ enum Due {
     Stop(Uuid),
 }
 
-// Resolve the tail using the graph's indexed lookup. A permanently refused
-// source must not consume a fresh attempt budget on every poll.
+// The active-only index cannot find a stopped chain. ended_sql can scan
+// every chain in the environment for one conversation, including on the
+// recheck under the admission lock. We need the newest ended chain too so
+// a permanent refusal does not get fresh attempts on every poll.
 fn due(
     client: &mut impl postgres::GenericClient,
     env: &str,
