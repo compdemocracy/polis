@@ -445,6 +445,56 @@ describe('Topic report page', () => {
     expectQuiet()
   })
 
+  it('keeps every unclustered comment through sorting, opening and resizing', () => {
+    withFixture('biodiversity.report')
+    cy.visit(`${PAGE}/unclustered`)
+    drawn()
+    cy.get('h1').should('contain.text', '29 of 154')
+    cy.get('[data-dot]').should('have.length', 29)
+    cy.get('[data-row]').should('have.length', 29)
+    cy.get('[data-comments="divided"]').click()
+    cy.get('[data-comments="divided"]').should('have.attr', 'aria-pressed', 'true')
+    cy.get('select').select('distinct-0')
+    cy.get('[data-row]').first().click()
+    cy.get('[data-row]').first().should('have.attr', 'aria-expanded', 'true')
+    cy.get('ol .ev .fan').should('have.length', 3)
+    cy.get('[data-dot][tabindex="0"]').focus()
+    cy.focused().trigger('keydown', { key: 'ArrowRight' })
+    cy.focused().trigger('keydown', { key: 'Enter' })
+    cy.get('ol .ev').should('not.exist')
+    cy.get('figure .ev').should('be.visible')
+    cy.viewport(390, 844)
+    // A desktop scrollbar can take part of the emulated phone's viewport.
+    // Check the chart was redrawn at its available width, including its coordinates.
+    cy.get('figure .swarm svg').should(([svg]) => {
+      const width = svg.parentElement.clientWidth
+      expect(width).to.be.greaterThan(0).and.lessThan(390)
+      expect(svg.clientWidth).to.equal(width)
+      expect(svg.viewBox.baseVal.width).to.equal(width)
+    })
+    cy.get('[data-dot][aria-expanded="true"]').should('have.length', 1)
+    cy.get('[data-comments="agreed"]').click()
+    cy.get('.ev').should('not.exist')
+    cy.get('[data-row]').should('have.length', 29)
+    cy.get('header a').should('have.attr', 'href', PAGE)
+    expectQuiet()
+  })
+
+  it('shows the importance count in violet and the denominator in ink', () => {
+    cy.viewport(375, 812)
+    cy.readFile(`${FIXTURES}/three-groups.report.json`).then((doc) => {
+      doc.topics = []
+      answerWith({ statusCode: 200, body: doc })
+    })
+    cy.visit(`${PAGE}/unclustered/`)
+    drawn()
+    cy.get('[data-row="0"] .im').should('have.text', '30 of 157').and('have.css', 'color', 'rgb(21, 24, 29)')
+    cy.get('[data-row="0"] .im b').should('have.text', '30').and('have.css', 'color', 'rgb(109, 40, 217)')
+    cy.get('[data-row="0"]').click()
+    cy.get('ol .ev .fan').should('have.length', 4)
+    expectQuiet()
+  })
+
   it('with the route switched off (Node answers 404), says quietly that there is no report yet', () => {
     cy.visit(PAGE)
     cy.contains('[role=status]', 'No topic report is stored for this conversation yet.', { timeout: 20000 })

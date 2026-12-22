@@ -25,6 +25,7 @@ export const TEXT = {
 
 /* /report_polis2_beta/<report id>                        everything
    /report_polis2_beta/<report id>/statement/<topic id>   one collective statement
+   /report_polis2_beta/<report id>/unclustered            comments outside every topic
    /report_polis2_beta/<report id>/how                    how this was generated
    /collective_statements_polis2_beta/<report id>         every collective statement */
 export function fromAddress(pathname) {
@@ -35,13 +36,14 @@ export function fromAddress(pathname) {
   const rest = (m[2] || "").replace(/\/+$/, "");
   const statement = /^statement\/([0-9]+_[0-9]+)$/.exec(rest);
   if (statement) return { reportId: m[1], view: "statement", topic: statement[1] };
+  if (rest === "unclustered") return { reportId: m[1], view: "unclustered", topic: null };
   if (rest === "how") return { reportId: m[1], view: "how", topic: null };
   return { reportId: m[1], view: "report", topic: null };
 }
 
 export function addresses(reportId) {
   const report = `/${PAGE}/${reportId}`;
-  return { report, how: `${report}/how`, statement: (topicId) => `${report}/statement/${topicId}`, statements: `/${STATEMENTS_PAGE}/${reportId}` };
+  return { report, unclustered: `${report}/unclustered`, how: `${report}/how`, statement: (topicId) => `${report}/statement/${topicId}`, statements: `/${STATEMENTS_PAGE}/${reportId}` };
 }
 
 export async function getJson(fetchFn, url) {

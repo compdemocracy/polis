@@ -8,13 +8,14 @@ rests on. Under it:
 - `/report_polis2_beta/<report id>/statement/<topic id>`: one collective
   statement, the comment behind each part, what had enough consensus and is not
   in it, and how it was generated. *Share* gives this address.
+- `/report_polis2_beta/<report id>/unclustered` shows every visible comment outside all topics, with votes and group comparisons.
 - `/report_polis2_beta/<report id>/how`: how the report was generated.
 - `/collective_statements_polis2_beta/<report id>`: every collective statement
   of the report as cards, with a link to the report. Its address is
   `STATEMENTS_PAGE` in `src/load.js`.
 
 It is one static page (`dist/static/topic-report/`), which nginx serves at all
-four. It has no library and loads nothing from another host. It reads one
+five. It has no library and loads nothing from another host. It reads one
 document, `polis-topic-report/1`, from `GET /api/v3/delphi/topicReport`; what is
 in it is in `queue-rs/polis-contracts/README.md`. While that route is off, or
 nothing is stored, the page says so in one line.
@@ -42,7 +43,7 @@ nothing is stored, the page says so in one line.
 | `src/load.js` | the addresses, the request, what each answer means |
 | `src/report.js` | the document as the page reads it, and where a comment stands in words |
 | `src/marks.js`, `src/charts.js` | the votes and the charts, as functions from counts to markup |
-| `src/parts.js`, `src/groups.js`, `src/overview.js`, `src/statement.js`, `src/statements.js`, `src/how.js` | the pages, as functions from a report to markup |
+| `src/parts.js`, `src/groups.js`, `src/overview.js`, `src/statement.js`, `src/statements.js`, `src/unclustered.js`, `src/how.js` | the pages, as functions from a report to markup |
 | `src/page.js` | the script: reads, draws, and answers what is chosen |
 
 ## Working on it
@@ -69,3 +70,18 @@ controls support keyboards; the layout stacks at phone widths.
 
 Tests use only the synthetic `test/blocs.fixture.json`. The browser spec is
 `e2e/cypress/e2e/self-contained/blocs-page.cy.js`.
+
+## Unclustered comments
+
+Take the comments in this report and remove the union of topic memberships
+across all levels. The denominator is the visible comment count. Apply the
+same comment orders as the topic lists, keeping the importance estimate
+calculated on the whole report.
+
+For a group, rank the stronger of agree and disagree by its smoothed share
+`(count + 1) / (votes + 2)`, including passes in votes. For distinctiveness,
+rank by the ratio of shares against all remaining groups pooled. Only rank a
+side whose raw and smoothed shares both lead. These comparisons require ten
+votes in the selected group and five on that side. Distinctiveness also
+requires ten votes in the other groups combined. Show the raw counts and keep
+all unranked comments at the end. These orders describe the votes recorded.
