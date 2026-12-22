@@ -210,6 +210,10 @@ vote_writer_refused() {
 }
 # shellcheck disable=SC2016
 COMMENT_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" elif . == "1" then "on" else "malformed" end;
+  def code: length >= 1 and length <= 100
+    and (explode | all(.[]; (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122)));
+  def codes: if . == null or . == "" then []
+    else split(",") as $c | if all($c[]; code) and ($c | unique | length) == ($c | length) then $c else null end end;
   (.services["polis-api-writers"].environment // {}) as $e
   | (.services["polis-api"].environment // {}) as $main
   | ([(.services["nginx-proxy"].environment.RUST_API_ROUTES // "") | splits("[,[:space:]]+") | select(. == "postComments")]
@@ -220,6 +224,8 @@ COMMENT_WRITER_PLAN='def switch: if . == null or . == "" or . == "0" then "off" 
     elif $writer == "malformed" then "refused POLIS_API_POST_COMMENTS"
     elif $writer == "off" and ($route | not) then "off"
     elif $writer == "on" and (($e.POLIS_API_ROLE // "") | . != "" and . != "main") then "refused POLIS_API_ROLE"
+    elif $writer == "on" and ($e.POLIS_API_POST_COMMENTS_CONVERSATIONS | codes) == null
+      then "refused POLIS_API_POST_COMMENTS_CONVERSATIONS"
     elif $route and $writer != "on" then "route without switch"
     elif $writer == "on" and ($route | not) then "switch without route"
     else $writer end'
@@ -646,7 +652,7 @@ fi
 # shellcheck disable=SC2016
 VOTE_WRITER_ENVIRONMENT='      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=67108864\n'
 # shellcheck disable=SC2016
-COMMENT_WRITER_ENVIRONMENT='      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n'
+COMMENT_WRITER_ENVIRONMENT='      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_POST_COMMENTS_CONVERSATIONS=${POLIS_API_POST_COMMENTS_CONVERSATIONS:-}\n'
 
 # Compose runs the pulled digests: this override sets each service's image, and
 # every `up` below passes --no-build, so nothing is built on this box.
@@ -659,11 +665,17 @@ if [ -n "$ROLE_IMAGES" ]; then
     fi
     for image in $ROLE_IMAGES; do
       printf '  %s:\n    image: %s\n' "$image" "$(image_ref "$image")"
-      # Only a live vote deployment needs matching settings on the proxy.
+      # Only live writers need matching settings on the proxy.
       if [ "$image" = nginx-proxy ] && [ "${POST_VOTES_SWITCH:-}" = true ]; then
         printf '    environment:\n'
         for setting in CONVERSATIONS IDENTITY_NO_WRITE FIRST_CONTACT WAIT; do
           printf '      - POLIS_API_POST_VOTES_%s=${POLIS_API_POST_VOTES_%s:-}\n' "$setting" "$setting"
+        done
+      fi
+      if [ "$image" = nginx-proxy ] && [ "${POST_COMMENTS_SWITCH:-}" = true ]; then
+        if [ "${POST_VOTES_SWITCH:-}" != true ]; then printf '    environment:\n'; fi
+        for setting in CONVERSATIONS IDENTITY_NO_WRITE FIRST_CONTACT WAIT SEEDS MODERATION_EMAIL; do
+          printf '      - POLIS_API_POST_COMMENTS_%s=${POLIS_API_POST_COMMENTS_%s:-}\n' "$setting" "$setting"
         done
       fi
       # The signing keys written above, for the main polis-api alone.
@@ -1059,10 +1071,12 @@ candidate_routes_match() {
   printf '%s' "$FINAL_WEB_MODEL" | jq -j '
     .services["nginx-proxy"].environment |
     [(.RUST_API_ROUTES // ""), (.RUST_API_UPSTREAM // ""), (.RUST_API_WRITERS_UPSTREAM // ""), (.RUST_API_RESOLVER // ""), (.API_SERVER_PORT // ""),
-     (.POLIS_API_POST_VOTES_CONVERSATIONS // ""), (.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE // ""), (.POLIS_API_POST_VOTES_FIRST_CONTACT // ""), (.POLIS_API_POST_VOTES_WAIT // "")][] |
+     (.POLIS_API_POST_VOTES_CONVERSATIONS // ""), (.POLIS_API_POST_VOTES_IDENTITY_NO_WRITE // ""), (.POLIS_API_POST_VOTES_FIRST_CONTACT // ""), (.POLIS_API_POST_VOTES_WAIT // ""),
+     (.POLIS_API_POST_COMMENTS_CONVERSATIONS // ""), (.POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE // ""), (.POLIS_API_POST_COMMENTS_FIRST_CONTACT // ""), (.POLIS_API_POST_COMMENTS_WAIT // ""), (.POLIS_API_POST_COMMENTS_SEEDS // ""), (.POLIS_API_POST_COMMENTS_MODERATION_EMAIL // "")][] |
     if index("\u0000") then error("invalid environment") else ., "\u0000" end' | (
       for var in RUST_API_ROUTES RUST_API_UPSTREAM RUST_API_WRITERS_UPSTREAM RUST_API_RESOLVER API_SERVER_PORT \
-        POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT POLIS_API_POST_VOTES_WAIT; do
+        POLIS_API_POST_VOTES_CONVERSATIONS POLIS_API_POST_VOTES_IDENTITY_NO_WRITE POLIS_API_POST_VOTES_FIRST_CONTACT POLIS_API_POST_VOTES_WAIT \
+        POLIS_API_POST_COMMENTS_CONVERSATIONS POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE POLIS_API_POST_COMMENTS_FIRST_CONTACT POLIS_API_POST_COMMENTS_WAIT POLIS_API_POST_COMMENTS_SEEDS POLIS_API_POST_COMMENTS_MODERATION_EMAIL; do
         IFS= read -r -d "" "$var" || exit 1
         export "$var"
       done
@@ -1076,10 +1090,17 @@ candidate_routes_match() {
             comment_ok = ((found_comment ? "on" : "off") == expected_comment)
             exit (!vote_ok || !comment_ok)
           }' || exit 1
-      if [ "$VOTE_WRITER_COMPOSED" = on ] && [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ]; then
+      for kind in vote comment; do
+        case "$kind" in
+          vote) [ "$VOTE_WRITER_COMPOSED" = on ] && [ -n "$POLIS_API_POST_VOTES_CONVERSATIONS" ] || continue ;;
+          comment) [ "$COMMENT_WRITER_COMPOSED" = on ] && [ -n "$POLIS_API_POST_COMMENTS_CONVERSATIONS" ] || continue ;;
+        esac
         bash -eo pipefail "$HOOK_DIR/../file-server/nginx/render-rust-api.sh" --upstreams |
-          grep -E 'default "[0-9a-f]{64}";' >/dev/null || exit 1
-      fi
+          awk -v key="\$polis_${kind}_config" '
+            $1 == "map" { wanted = ($3 == key) }
+            wanted && $1 == "default" && length($2) == 67 && $2 ~ /^"[0-9a-f]+";$/ { found=1 }
+            END { exit !found }' || exit 1
+      done
     )
 }
 # Extend the private Compose input only after the comparison check. Keep

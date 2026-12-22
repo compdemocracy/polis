@@ -801,7 +801,9 @@ pub(crate) mod database {
         insert_limits: db::Limits,
     ) -> Writer {
         let connector = || Connector::Plain(Box::new(config.clone()));
-        Writer {
+        let mut writer = Writer {
+            conversations: post_votes::Conversations::of(&[CID]),
+            config_digest: String::new(),
             wait: false,
             budget: insert_limits.statement_timeout,
             pool: db::Pool::writer(connector(), insert_limits),
@@ -814,7 +816,9 @@ pub(crate) mod database {
             identity: false,
             first_contact: None,
             reasons: Mutex::default(),
-        }
+        };
+        writer.refresh_config_digest();
+        writer
     }
 
     pub(crate) fn waiting_writer_on(config: &postgres::Config, public_pem: &[u8]) -> Writer {
@@ -3011,4 +3015,663 @@ fn health_reports_first_contact_counters_only_with_switch_on() {
     });
     app.post_comments = Some(writer);
     assert_eq!(has_keys(&app), [true; 4]);
+}
+
+fn comment_classify_envelope(
+    nonce: u128,
+    config: &str,
+    target: &str,
+    auth: Option<&str>,
+    body: &str,
+) -> Vec<u8> {
+    let mut head = format!(
+        "{nonce:032x}{config}POST {target} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\
+         X-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(auth) = auth {
+        head.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body.as_bytes());
+    bytes
+}
+
+fn comment_classify_call(bytes: Vec<u8>) -> Request {
+    let len = bytes.len().to_string();
+    Request {
+        method: "POST".into(),
+        target: classify::CHECK.into(),
+        headers: Headers::from_raw([("host", "localhost"), ("content-length", len.as_str())]),
+        body: bytes,
+    }
+}
+
+fn comment_write_envelope_call(bytes: Vec<u8>, writer_gen: Option<&str>) -> Request {
+    let len = bytes.len().to_string();
+    let mut hdrs = vec![
+        ("host", "localhost"),
+        ("content-length", len.as_str()),
+        ("content-type", classify::TYPE),
+    ];
+    if let Some(g) = writer_gen {
+        hdrs.push(("x-polis-comment-writer-gen", g));
+    }
+    Request {
+        method: "POST".into(),
+        target: PATH.into(),
+        headers: Headers::from_raw(hdrs),
+        body: bytes,
+    }
+}
+
+fn outgoing_fixed_bytes(out: &Outgoing) -> &[u8] {
+    match &out.body {
+        crate::http::Body::Fixed(bytes) => bytes.as_slice(),
+        crate::http::Body::Empty => &[],
+        _ => panic!("expected fixed body"),
+    }
+}
+
+fn header_value<'a>(out: &'a Outgoing, name: &str) -> Option<&'a str> {
+    out.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn has_comment_not_started(out: &Outgoing) -> bool {
+    header_value(out, "X-Polis-Comment-Dispatch") == Some("not-started")
+}
+
+fn expected_yes_digest(envelope: &[u8], generation: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new()
+        .chain_update(envelope)
+        .chain_update(generation.as_bytes())
+        .finalize();
+    format!("yes-v1 {hash:x}").into_bytes()
+}
+
+#[cfg(feature = "db-tests")]
+fn mint_comment_token(
+    signing: &jsonwebtoken::EncodingKey,
+    uid: i32,
+    pid: i32,
+    cid: &str,
+) -> String {
+    let claims = serde_json::json!({
+        "uid": uid,
+        "pid": pid,
+        "conversation_id": cid,
+        "sub": format!("anon:{uid}"),
+        "iss": "fixture",
+        "aud": "fixture",
+        "iat": 100,
+        "exp": 9_999_999_999u64,
+        "anonymous_participant": true,
+    });
+    format!(
+        "Bearer {}",
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+            &claims,
+            signing,
+        )
+        .unwrap()
+    )
+}
+
+#[cfg(feature = "db-tests")]
+fn expected_refuse_header(envelope: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("refuse-v1 {:x}", Sha256::digest(envelope))
+}
+
+#[test]
+fn post_comments_classify_contract_and_safety() {
+    use polis_queue_adapter::jobs::transport::Connector;
+    let make_keys = || {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let private = String::from_utf8(rsa.private_key_to_pem().unwrap()).unwrap();
+        let public = String::from_utf8(rsa.public_key_to_pem().unwrap()).unwrap();
+        let keys = polis_auth::keys::Keys::from_environment(|name| match name {
+            "JWT_PRIVATE_KEY" => Some(private.clone().into()),
+            "JWT_PUBLIC_KEY" => Some(public.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        let signing = jsonwebtoken::EncodingKey::from_rsa_pem(private.as_bytes()).unwrap();
+        (keys, signing)
+    };
+    let (keys, key) = make_keys();
+    let (other_keys, other_key) = make_keys();
+    let make_connector = || {
+        let mut pg = postgres::Config::new();
+        pg.host("127.0.0.1").port(1).user("postgres");
+        Connector::Plain(Box::new(pg))
+    };
+    let cfg = config::Config {
+        listen: String::new(),
+        math_env: "python".into(),
+        cache_size: 1,
+        pca_cache_size: 1,
+        pca_cache_bytes: crate::pca::DEFAULT_CACHE_BYTES,
+        dev_mode: false,
+        use_network_host: false,
+        production: true,
+        pool: db::Limits {
+            size: 8,
+            acquire_timeout: Duration::from_millis(50),
+            statement_timeout: Duration::from_millis(3000),
+            max_lifetime: Duration::from_millis(300000),
+        },
+    };
+
+    let mint_with = |signing: &jsonwebtoken::EncodingKey, uid: i32, pid: i32, cid: &str| {
+        let claims = serde_json::json!({
+            "uid": uid,
+            "pid": pid,
+            "conversation_id": cid,
+            "sub": format!("anon:{uid}"),
+            "iss": "fixture",
+            "aud": "fixture",
+            "iat": 100,
+            "exp": 9_999_999_999u64,
+            "anonymous_participant": true,
+        });
+        format!(
+            "Bearer {}",
+            jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+                &claims,
+                signing,
+            )
+            .unwrap()
+        )
+    };
+
+    let build_app = |writer: Option<Writer>| {
+        let mut app = App::new(&cfg, db::Pool::new(make_connector(), cfg.pool.clone()));
+        app.post_comments = writer;
+        Arc::new(app)
+    };
+    let build_writer = |verifier: participant::Verifier, admins: Vec<i32>, first_contact: bool| {
+        let mut w = Writer::new(|_| Ok(make_connector()), verifier, admins, false, false).unwrap();
+        w.conversations = post_votes::Conversations::parse(Some("2listed")).unwrap();
+        if first_contact {
+            w.identity = true;
+            w.first_contact = Some(FirstContact {
+                pool: db::Pool::writer(make_connector(), post_votes::first_contact_limits()),
+                looks: db::Pool::new(make_connector(), post_votes::commit_look_limits()),
+                keys: Arc::new(make_keys().0),
+                issuer: "fixture".into(),
+                audience: "fixture".into(),
+            });
+        }
+        w.refresh_config_digest();
+        w
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Writer off: classify and raw POST decline with 502.
+    let off_app = build_app(None);
+    let writer_a = build_writer(
+        keys.verifier("fixture", "fixture").unwrap(),
+        vec![99],
+        false,
+    );
+    let digest_a = writer_a.config_digest.clone();
+    let app_a = build_app(Some(writer_a));
+
+    let body = r#"{"conversation_id":"2listed","txt":"ordinary comment"}"#;
+    let tok = mint_with(&key, 2, 1, "2listed");
+    let listed_env = comment_classify_envelope(1, &digest_a, PATH, Some(&tok), body);
+
+    assert_eq!(
+        rt.block_on(crate::dispatch(
+            off_app.clone(),
+            None,
+            comment_classify_call(listed_env.clone())
+        ))
+        .status,
+        502
+    );
+    let make_raw_post = || Request {
+        method: "POST".into(),
+        target: PATH.into(),
+        headers: Headers::from_raw([
+            ("host", "localhost"),
+            ("content-type", "application/json"),
+            ("authorization", tok.as_str()),
+        ]),
+        body: body.as_bytes().to_vec(),
+    };
+    assert_eq!(
+        rt.block_on(crate::dispatch(off_app.clone(), None, make_raw_post()))
+            .status,
+        502
+    );
+
+    // 2. Listed member returns 200 yes-v1 bound to envelope + generation with unreachable DB.
+    let out = rt.block_on(crate::dispatch(
+        app_a.clone(),
+        None,
+        comment_classify_call(listed_env.clone()),
+    ));
+    assert_eq!(out.status, 200);
+    let gen_a = header_value(&out, classify::GENERATION)
+        .expect("classify yes must return generation")
+        .to_owned();
+    assert_eq!(gen_a.len(), 64);
+    assert!(gen_a.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        outgoing_fixed_bytes(&out),
+        expected_yes_digest(&listed_env, &gen_a).as_slice()
+    );
+
+    // 3. Tokenless comment declines with 204 when first-contact is off, succeeds when on.
+    let fc_off_env = comment_classify_envelope(2, &digest_a, PATH, None, body);
+    assert_eq!(
+        rt.block_on(crate::dispatch(
+            app_a.clone(),
+            None,
+            comment_classify_call(fc_off_env)
+        ))
+        .status,
+        204
+    );
+    let writer_fc = build_writer(keys.verifier("fixture", "fixture").unwrap(), vec![], true);
+    let digest_fc = writer_fc.config_digest.clone();
+    let app_fc = build_app(Some(writer_fc));
+    let fc_on_env = comment_classify_envelope(3, &digest_fc, PATH, None, body);
+    let out = rt.block_on(crate::dispatch(
+        app_fc,
+        None,
+        comment_classify_call(fc_on_env.clone()),
+    ));
+    assert_eq!(out.status, 200);
+    let gen_fc = header_value(&out, classify::GENERATION).unwrap().to_owned();
+    assert_eq!(
+        outgoing_fixed_bytes(&out),
+        expected_yes_digest(&fc_on_env, &gen_fc).as_slice()
+    );
+
+    // 4. Unlisted, admin, extra/xid field, malformed JSON, bad signature and malformed envelopes -> 204.
+    let mut skew_config = listed_env.clone();
+    skew_config[32..96].copy_from_slice(&[b'f'; 64]);
+    let unlisted_tok = mint_with(&key, 2, 1, "2other");
+    let admin_tok = mint_with(&key, 99, 0, "2listed");
+    let wrong_key_tok = mint_with(&other_key, 2, 1, "2listed");
+    let declines = vec![
+        skew_config.clone(),
+        comment_classify_envelope(
+            4,
+            &digest_a,
+            PATH,
+            Some(&unlisted_tok),
+            r#"{"conversation_id":"2other","txt":"unlisted"}"#,
+        ),
+        comment_classify_envelope(5, &digest_a, PATH, Some(&admin_tok), body),
+        comment_classify_envelope(
+            6,
+            &digest_a,
+            PATH,
+            Some(&tok),
+            r#"{"conversation_id":"2listed","txt":"xid","xid":"external"}"#,
+        ),
+        comment_classify_envelope(
+            7,
+            &digest_a,
+            PATH,
+            Some(&tok),
+            r#"{"conversation_id":"2listed","txt":"extra","unexpected":1}"#,
+        ),
+        comment_classify_envelope(8, &digest_a, PATH, Some(&tok), "{not json"),
+        comment_classify_envelope(9, &digest_a, PATH, Some(&wrong_key_tok), body),
+        comment_classify_envelope(10, &digest_a, "/api/v3/votes", Some(&tok), body),
+        body.as_bytes().to_vec(),
+        listed_env[..listed_env.len() - 1].to_vec(),
+    ];
+    for bad in declines {
+        let out = rt.block_on(crate::dispatch(
+            app_a.clone(),
+            None,
+            comment_classify_call(bad),
+        ));
+        assert_eq!(out.status, 204);
+    }
+
+    // 5. Write-side envelope checks: raw POST, missing gen, flipped nonce, changed same-length
+    //    body, config digest skew, wrong generation and disabled writer all return marked 502.
+    let mut flipped_nonce = listed_env.clone();
+    flipped_nonce[0] = if flipped_nonce[0] == b'0' { b'1' } else { b'0' };
+    let mut changed_body = listed_env.clone();
+    let last = changed_body.len() - 3;
+    changed_body[last] = if changed_body[last] == b't' {
+        b'x'
+    } else {
+        b't'
+    };
+    let wrong_gen = "a".repeat(64);
+    assert_ne!(wrong_gen, gen_a);
+
+    for req in [
+        make_raw_post(),
+        comment_write_envelope_call(listed_env.clone(), None),
+        comment_write_envelope_call(flipped_nonce, Some(&gen_a)),
+        comment_write_envelope_call(changed_body, Some(&gen_a)),
+        comment_write_envelope_call(skew_config, Some(&gen_a)),
+        comment_write_envelope_call(listed_env.clone(), Some(&wrong_gen)),
+    ] {
+        let out = rt.block_on(crate::dispatch(app_a.clone(), None, req));
+        assert_eq!(out.status, 502);
+        assert!(has_comment_not_started(&out));
+    }
+
+    let off = rt.block_on(crate::dispatch(
+        off_app,
+        None,
+        comment_write_envelope_call(listed_env.clone(), Some(&gen_a)),
+    ));
+    assert_eq!(off.status, 502);
+    assert!(has_comment_not_started(&off));
+
+    // 6. Key rotation: a second separately keyed writer declines tokens signed by writer A's key.
+    let writer_b = build_writer(
+        other_keys.verifier("fixture", "fixture").unwrap(),
+        vec![],
+        false,
+    );
+    let digest_b = writer_b.config_digest.clone();
+    let app_b = build_app(Some(writer_b));
+    let env_for_b = comment_classify_envelope(11, &digest_b, PATH, Some(&tok), body);
+    assert_eq!(
+        rt.block_on(crate::dispatch(
+            app_b.clone(),
+            None,
+            comment_classify_call(env_for_b)
+        ))
+        .status,
+        204
+    );
+    let tok_b = mint_with(&other_key, 2, 1, "2listed");
+    let valid_for_b = comment_classify_envelope(12, &digest_b, PATH, Some(&tok_b), body);
+    assert_eq!(
+        rt.block_on(crate::dispatch(
+            app_b,
+            None,
+            comment_classify_call(valid_for_b)
+        ))
+        .status,
+        200
+    );
+
+    // 7. All 64 classify permits held -> immediate 204 shed without touching DB, recovers on drop.
+    let slots = tokio::sync::Semaphore::new(64);
+    let held = slots.try_acquire_many(64).unwrap();
+    let classify = || {
+        rt.block_on(classify::Reader::new(&app_a).unwrap().answer_with_hook(
+            comment_classify_call(listed_env.clone()),
+            &slots,
+            || {},
+        ))
+    };
+    let shed_before = match health(&app_a) {
+        Js::Obj(ref o) => o.get("classifyShed").and_then(|v| match v {
+            Js::Num(n) => Some(*n as u64),
+            _ => None,
+        }),
+        _ => None,
+    }
+    .unwrap();
+    assert_eq!(classify().status, 204);
+    let shed_after = match health(&app_a) {
+        Js::Obj(ref o) => o.get("classifyShed").and_then(|v| match v {
+            Js::Num(n) => Some(*n as u64),
+            _ => None,
+        }),
+        _ => None,
+    }
+    .unwrap();
+    assert!(shed_after > shed_before);
+    drop(held);
+    assert_eq!(classify().status, 200);
+}
+
+#[cfg(feature = "db-tests")]
+#[test]
+fn post_comments_classify_withdrawal_snapshot_race_returns_401() {
+    let db = database::Database::new("comment_classify_withdrawal_race");
+    let mut client = db.connect();
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS treevite_login_codes(zid int, pid int, revoked boolean);
+             INSERT INTO treevite_login_codes(zid, pid, revoked) VALUES (1, 2, true);",
+        )
+        .unwrap();
+    let (mut writer, key) = database::writer(&db, vec![]);
+    let live_revocations =
+        polis_auth::revocation::Revocations::new(polis_auth::revocation::Snapshot::default());
+    writer.set_revocations(live_revocations.clone());
+    let digest = writer.config_digest.clone();
+    let fx = database::fixture_of(&db, writer, key);
+    let tok = mint_comment_token(&fx.key, 3, 2, CID);
+    let body = format!(r#"{{"conversation_id":"{CID}","txt":"withdrawn race comment"}}"#);
+    let extra =
+        format!(r#"{{"conversation_id":"{CID}","txt":"withdrawn race comment","unexpected":1}}"#);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Refresh after the empty snapshot check, before either shape can be declined.
+    let slots = tokio::sync::Semaphore::new(1);
+    for (idx, form) in [&body, &extra].into_iter().enumerate() {
+        live_revocations.replace(polis_auth::revocation::Snapshot::default());
+        let revoked = polis_auth::revocation::Snapshot::load(&mut client).unwrap();
+        assert!(!revoked.is_empty());
+        let env_bytes =
+            comment_classify_envelope(100 + idx as u128, &digest, PATH, Some(&tok), form);
+        let race_out = rt.block_on(classify::Reader::new(&fx.app).unwrap().answer_with_hook(
+            comment_classify_call(env_bytes.clone()),
+            &slots,
+            || live_revocations.replace(revoked),
+        ));
+        assert_eq!(race_out.status, 401, "form {idx}");
+        assert_eq!(
+            header_value(&race_out, classify::CLASSIFY_HEADER),
+            Some(expected_refuse_header(&env_bytes).as_str())
+        );
+        let race_json: serde_json::Value =
+            serde_json::from_slice(outgoing_fixed_bytes(&race_out)).unwrap();
+        assert_eq!(race_json["error"], "polis_err_treevite_session_revoked");
+        assert_eq!(race_json["status"], 401);
+    }
+
+    // Subsequent requests across all five shapes (listed, unlisted, query string,
+    // extra field, invalid JSON) must also return canonical digest-bound 401.
+    let shapes = [
+        (PATH, body.as_str()),
+        (PATH, r#"{"conversation_id":"2unlisted","txt":"unlisted"}"#),
+        ("/api/v3/comments?extra=1", body.as_str()),
+        (
+            PATH,
+            r#"{"conversation_id":"2demo","txt":"extra","unexpected":1}"#,
+        ),
+        (PATH, "{invalid json"),
+    ];
+    for (idx, (target, shape_body)) in shapes.iter().enumerate() {
+        let shape_env =
+            comment_classify_envelope(200 + idx as u128, &digest, target, Some(&tok), shape_body);
+        let out = rt.block_on(crate::dispatch(
+            fx.app.clone(),
+            None,
+            comment_classify_call(shape_env.clone()),
+        ));
+        assert_eq!(out.status, 401, "shape {idx} must refuse with 401");
+        assert_eq!(
+            header_value(&out, classify::CLASSIFY_HEADER),
+            Some(expected_refuse_header(&shape_env).as_str())
+        );
+    }
+
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM comments", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 2);
+}
+
+#[cfg(feature = "db-tests")]
+#[test]
+fn post_comments_classify_and_write_end_to_end() {
+    let db = database::Database::new("comment_classify_write_e2e");
+    let (mut writer, key) = database::writer(&db, vec![]);
+    let live_revocations =
+        polis_auth::revocation::Revocations::new(polis_auth::revocation::Snapshot::default());
+    writer.set_revocations(live_revocations.clone());
+    let digest = writer.config_digest.clone();
+    let fx = database::fixture_of(&db, writer, key);
+    let tok = mint_comment_token(&fx.key, 2, 1, CID);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Ordinary listed comment: classify 200 -> write 200, 1 row stored.
+    let body1 = format!(r#"{{"conversation_id":"{CID}","txt":"first classified comment"}}"#);
+    let env1 = comment_classify_envelope(301, &digest, PATH, Some(&tok), &body1);
+    let c1 = rt.block_on(crate::dispatch(
+        fx.app.clone(),
+        None,
+        comment_classify_call(env1.clone()),
+    ));
+    assert_eq!(c1.status, 200);
+    let gen1 = header_value(&c1, classify::GENERATION).unwrap().to_owned();
+    let w1 = rt.block_on(crate::dispatch(
+        fx.app.clone(),
+        None,
+        comment_write_envelope_call(env1, Some(&gen1)),
+    ));
+    assert_eq!(w1.status, 200);
+
+    // 2. Duplicate comment: classify 200 -> write 409, still 1 row.
+    let env_dup = comment_classify_envelope(302, &digest, PATH, Some(&tok), &body1);
+    let c_dup = rt.block_on(crate::dispatch(
+        fx.app.clone(),
+        None,
+        comment_classify_call(env_dup.clone()),
+    ));
+    assert_eq!(c_dup.status, 200);
+    let gen_dup = header_value(&c_dup, classify::GENERATION)
+        .unwrap()
+        .to_owned();
+    let w_dup = rt.block_on(crate::dispatch(
+        fx.app.clone(),
+        None,
+        comment_write_envelope_call(env_dup, Some(&gen_dup)),
+    ));
+    assert_eq!(w_dup.status, 409);
+
+    // 3. Two simultaneous identical comments -> one 200 and one 409, one new row.
+    let body2 = format!(r#"{{"conversation_id":"{CID}","txt":"concurrent identical comment"}}"#);
+    let env_a = comment_classify_envelope(303, &digest, PATH, Some(&tok), &body2);
+    let env_b = comment_classify_envelope(304, &digest, PATH, Some(&tok), &body2);
+    let gen_a = header_value(
+        &rt.block_on(crate::dispatch(
+            fx.app.clone(),
+            None,
+            comment_classify_call(env_a.clone()),
+        )),
+        classify::GENERATION,
+    )
+    .unwrap()
+    .to_owned();
+    let gen_b = header_value(
+        &rt.block_on(crate::dispatch(
+            fx.app.clone(),
+            None,
+            comment_classify_call(env_b.clone()),
+        )),
+        classify::GENERATION,
+    )
+    .unwrap()
+    .to_owned();
+    let (ra, rb) = rt.block_on(async {
+        tokio::join!(
+            crate::dispatch(
+                fx.app.clone(),
+                None,
+                comment_write_envelope_call(env_a, Some(&gen_a))
+            ),
+            crate::dispatch(
+                fx.app.clone(),
+                None,
+                comment_write_envelope_call(env_b, Some(&gen_b))
+            ),
+        )
+    });
+    let mut pair = [ra.status, rb.status];
+    pair.sort_unstable();
+    assert_eq!(pair, [200, 409]);
+
+    // 4. Unlisted conversation declines at classify (204) and never reaches DB.
+    let unlisted_tok = mint_comment_token(&fx.key, 2, 1, "2other");
+    let env_unlisted = comment_classify_envelope(
+        305,
+        &digest,
+        PATH,
+        Some(&unlisted_tok),
+        r#"{"conversation_id":"2other","txt":"unlisted"}"#,
+    );
+    assert_eq!(
+        rt.block_on(crate::dispatch(
+            fx.app.clone(),
+            None,
+            comment_classify_call(env_unlisted)
+        ))
+        .status,
+        204
+    );
+
+    // 5. Post-classify withdrawal before write: classify answers 200 yes-v1, then
+    //    withdrawal installs into snapshot before write arrives -> write returns 401, 0 new rows.
+    let body3 = format!(r#"{{"conversation_id":"{CID}","txt":"revoked after yes"}}"#);
+    let env3 = comment_classify_envelope(306, &digest, PATH, Some(&tok), &body3);
+    let c3 = rt.block_on(crate::dispatch(
+        fx.app.clone(),
+        None,
+        comment_classify_call(env3.clone()),
+    ));
+    assert_eq!(c3.status, 200);
+    let gen3 = header_value(&c3, classify::GENERATION).unwrap().to_owned();
+
+    let mut client = db.connect();
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS treevite_login_codes(zid int, pid int, revoked boolean);
+             INSERT INTO treevite_login_codes(zid, pid, revoked) VALUES (1, 1, true);",
+        )
+        .unwrap();
+    live_revocations.replace(polis_auth::revocation::Snapshot::load(&mut client).unwrap());
+
+    let w3 = rt.block_on(crate::dispatch(
+        fx.app.clone(),
+        None,
+        comment_write_envelope_call(env3, Some(&gen3)),
+    ));
+    assert_eq!(w3.status, 401);
+
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM comments", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 4);
 }

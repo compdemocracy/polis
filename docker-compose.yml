@@ -1058,6 +1058,9 @@ services:
       - POLIS_API_POST_VOTES_WAIT=
       - POLIS_API_POST_VOTES_CONVERSATIONS=
       - POLIS_API_POST_COMMENTS=
+      # Clear a configured list inherited from env_file. With no list this
+      # repeats the switch above so the rendered model gains no empty key.
+      - POLIS_API_POST_COMMENTS${POLIS_API_POST_COMMENTS_CONVERSATIONS:+_CONVERSATIONS}=
       - POLIS_API_POST_COMMENTS_SEEDS=
       - POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE=
       - POLIS_API_POST_COMMENTS_FIRST_CONTACT=
@@ -1199,6 +1202,9 @@ services:
       # Comment writer switches and optional moderation email sender (primary
       # URL comes only from the deploy override when on).
       - POLIS_API_POST_COMMENTS=${POLIS_API_POST_COMMENTS:-}
+      # Forward a supplied list, including malformed values for the deploy
+      # check. Otherwise repeat the switch unchanged for off-state parity.
+      - POLIS_API_POST_COMMENTS${POLIS_API_POST_COMMENTS_CONVERSATIONS:+_CONVERSATIONS}=${POLIS_API_POST_COMMENTS_CONVERSATIONS:-${POLIS_API_POST_COMMENTS:-}}
       - POLIS_API_POST_COMMENTS_SEEDS=${POLIS_API_POST_COMMENTS_SEEDS:-}
       - POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE=${POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE:-}
       - POLIS_API_POST_COMMENTS_FIRST_CONTACT=${POLIS_API_POST_COMMENTS_FIRST_CONTACT:-}

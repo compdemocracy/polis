@@ -592,7 +592,19 @@ elif [ -n "$rust_api_locations$rust_api_shadows$rust_api_read_shadows" ]; then
   # Where a comment write goes, used by the postComments location alone.
   case " $rust_api_locations " in
     *" postComments "*)
-      envsubst '${RUST_API_WRITERS_UPSTREAM}' \
+      COMMENT_CONFIG=
+      codes=${POLIS_API_POST_COMMENTS_CONVERSATIONS:-}
+      flags="${POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE:-0}:${POLIS_API_POST_COMMENTS_FIRST_CONTACT:-0}:${POLIS_API_POST_COMMENTS_WAIT:-0}:${POLIS_API_POST_COMMENTS_SEEDS:-0}:${POLIS_API_POST_COMMENTS_MODERATION_EMAIL:-0}"
+      case "$flags:$codes" in
+        *[!A-Za-z0-9,:]*|*:) ;;
+        [01]:[01]:[01]:[01]:[01]:*)
+          COMMENT_CONFIG=$({
+            printf '%s\n' "$flags" | tr ':' '\n'
+            printf '%s\n' "$codes" | tr ',' '\n' | LC_ALL=C sort
+          } | sha256sum | cut -d' ' -f1) ;;
+      esac
+      export COMMENT_CONFIG
+      envsubst '${COMMENT_CONFIG} ${RUST_API_WRITERS_UPSTREAM}' \
         <"${templates}postComments-target.conf.template" >>"$upstreams" ;;
   esac
   # A read route's own location, with its shadow's diversion first (a POST

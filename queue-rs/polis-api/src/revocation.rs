@@ -139,10 +139,7 @@ pub(crate) struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    pub(crate) fn for_vote_writer(
-        app: &'a App,
-        writer: &'a polis_auth::participant::Verifier,
-    ) -> Self {
+    pub(crate) fn for_writer(app: &'a App, writer: &'a polis_auth::participant::Verifier) -> Self {
         Self {
             verifiers: [app.participant_verifier.as_deref(), Some(writer)],
         }

@@ -65,16 +65,17 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(n) if n else b""
-        if self.path == "/_polis/v1/votes/classify":
+        if self.path in ("/_polis/v1/votes/classify", "/_polis/v1/comments/classify"):
             import hashlib
-            answer = b"yes-v1 " + hashlib.sha256(body).hexdigest().encode()
+            comment = "/comments/" in self.path
+            answer = b"yes-v1 " + hashlib.sha256(body + (b"0"*64 if comment else b"")).hexdigest().encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(answer)))
-            self.send_header("X-Polis-Vote-Writer-Gen", "0" * 64)
+            self.send_header("X-Polis-Comment-Writer-Gen" if comment else "X-Polis-Vote-Writer-Gen", "0" * 64)
             self.end_headers()
             self.wfile.write(answer)
             return
-        if self.path == "/api/v3/votes" and self.headers.get("Content-Type") == "application/vnd.polis.vote-envelope+http":
+        if self.headers.get("Content-Type") in ("application/vnd.polis.vote-envelope+http", "application/vnd.polis.comment-envelope+http"):
             body = body.split(b"\r\n\r\n", 1)[1]
         if b'"handback":true' in body:
             hdr = "X-Polis-Vote-Dispatch" if self.path == "/api/v3/votes" else "X-Polis-Comment-Dispatch"
@@ -146,6 +147,7 @@ def main():
             "image": nginx_image,
             "depends_on": ["server", "client-participation-alpha", "polis-api"],
             "environment": {
+                "POLIS_API_POST_COMMENTS_CONVERSATIONS": "2demo1,2demo2",
                 "POLIS_API_POST_VOTES_CONVERSATIONS": "2ready,2demo1,2demo2",
                 "RUST_API_ROUTES": "pca2,postVotes,postComments",
                 "API_SERVER_PORT": "5000",

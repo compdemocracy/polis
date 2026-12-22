@@ -63,14 +63,17 @@ class ComparatorTests(unittest.TestCase):
         self.assertTrue(has_rust_upstream(vote_hb))
         self.assertTrue(has_rust_upstream('GET /api/v3/math/pca2 127.0.0.1:5100 200'))
         self.assertFalse(has_rust_upstream('POST /api/v3/votes 127.0.0.1:5000 200'))
-    def test_direct_votes_require_node_alone_and_success(self):
-        contract = dict(expected_requests=2, minimum_rust_successes=0,
-                        expected_node_handoffs=0, expected_direct_node_200=2)
-        prefix = 'POST /api/v3/votes 127.0.0.1:'
-        good = prefix + '5000 200'
-        self.assertTrue(serving_matches(routing_counts([good, good]), contract))
-        for other in ['5103 200', '5000 500', '5103 : 127.0.0.1:5000 502 : 200']:
-            self.assertFalse(serving_matches(routing_counts([good, prefix + other]), contract))
+    def test_unlisted_writes_require_node_alone_and_success(self):
+        from harness import load_routes
+        routes = load_routes()
+        for name, count in [('postVotes', 2), ('postComments', 1)]:
+            with self.subTest(route=name):
+                contract = routes[name]
+                prefix = f"POST {contract['path']} 127.0.0.1:"
+                good = [prefix + '5000 200'] * count
+                self.assertTrue(serving_matches(routing_counts(good), contract))
+                for other in ['5103 200', '5000 500', '5103 : 127.0.0.1:5000 502 : 200']:
+                    self.assertFalse(serving_matches(routing_counts(good[:-1] + [prefix + other]), contract))
     def test_object_order_only_is_ignored(self):
         self.assertEqual(differences({'a':1,'b':2},{'b':2,'a':1}),[])
     def test_nested_mutation_is_not_masked(self):

@@ -29,14 +29,15 @@ apply() {
     docker exec -e "RUST_API_ROUTES=$target_routes" "$proxy" /usr/local/bin/polis-rust-routes "$action"
   fi
 }
-vote_writer_env_args() {
+writer_env_args() {
   local wid=$1 line key
-  VOTE_ENV_ARGS=()
+  WRITER_ENV_ARGS=()
   while IFS= read -r line; do
     key=${line%%=*}
     case "$key" in
-      POLIS_API_POST_VOTES_CONVERSATIONS|POLIS_API_POST_VOTES_IDENTITY_NO_WRITE|POLIS_API_POST_VOTES_FIRST_CONTACT|POLIS_API_POST_VOTES_WAIT)
-        VOTE_ENV_ARGS+=(-e "$line")
+      POLIS_API_POST_VOTES_CONVERSATIONS|POLIS_API_POST_VOTES_IDENTITY_NO_WRITE|POLIS_API_POST_VOTES_FIRST_CONTACT|POLIS_API_POST_VOTES_WAIT|\
+      POLIS_API_POST_COMMENTS_CONVERSATIONS|POLIS_API_POST_COMMENTS_IDENTITY_NO_WRITE|POLIS_API_POST_COMMENTS_FIRST_CONTACT|POLIS_API_POST_COMMENTS_WAIT|POLIS_API_POST_COMMENTS_SEEDS|POLIS_API_POST_COMMENTS_MODERATION_EMAIL)
+        WRITER_ENV_ARGS+=(-e "$line")
         ;;
     esac
   done < <(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$wid")
@@ -53,11 +54,9 @@ stop_writers_if_running() {
   fi
 }
 writers_selected=0
-post_votes_selected=0
 for route in ${routes//,/ }; do
   if [[ "$route" = postVotes ]]; then
     writers_selected=1
-    post_votes_selected=1
   elif [[ "$route" = postComments ]]; then
     writers_selected=1
   fi
@@ -92,13 +91,13 @@ else
   else
     stop_writers_if_running
   fi
-  VOTE_ENV_ARGS=()
-  if [[ "$post_votes_selected" = 1 ]]; then
+  WRITER_ENV_ARGS=()
+  if [[ "$writers_selected" = 1 ]]; then
     wid=$("${compose[@]}" ps -q polis-api-writers)
-    [[ -n "$wid" ]] && vote_writer_env_args "$wid"
+    [[ -n "$wid" ]] && writer_env_args "$wid"
   fi
-  if [[ "${#VOTE_ENV_ARGS[@]}" -gt 0 ]]; then
-    apply "$routes" --reload "${VOTE_ENV_ARGS[@]}"
+  if [[ "${#WRITER_ENV_ARGS[@]}" -gt 0 ]]; then
+    apply "$routes" --reload "${WRITER_ENV_ARGS[@]}"
   else
     apply "$routes" --reload
   fi

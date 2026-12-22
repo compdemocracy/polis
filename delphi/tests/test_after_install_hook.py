@@ -1009,6 +1009,12 @@ def test_the_vote_shadow_alone_leaves_the_comment_observer_off(tmp_path, routes)
     writers_block = (WRITERS_IMAGE_LINES + "    environment:\n" + COMMENT_WRITER_LINES) if has_comment else ""
     expected = "services:\n" + "".join(f"  {name}:\n    image: {IMAGES[name]}\n"
                                        for name in ROLE_IMAGES["server"]) + writers_block + SHADOW_IMAGE_LINES
+    if has_comment:
+        image = f"  nginx-proxy:\n    image: {IMAGES['nginx-proxy']}\n"
+        settings = "".join("      - POLIS_API_POST_COMMENTS_%s=${POLIS_API_POST_COMMENTS_%s:-}\n" % (key, key)
+                           for key in ("CONVERSATIONS", "IDENTITY_NO_WRITE", "FIRST_CONTACT",
+                                       "WAIT", "SEEDS", "MODERATION_EMAIL"))
+        expected = expected.replace(image, image + "    environment:\n" + settings)
     assert override == expected
     if not has_comment:
         assert "environment" not in override and "POLIS_API_POST_COMMENTS" not in override
@@ -3043,7 +3049,7 @@ API_IMAGE_LINES = f"  polis-api:\n    image: {IMAGES['polis-api']}\n"
 WRITERS_IMAGE_LINES = f"  polis-api-writers:\n    image: {IMAGES['polis-api']}\n"
 WRITER_LINES = ("      - POLIS_API_POST_VOTES_DATABASE_URL=${DATABASE_URL:-}\n"
                 "      - POLIS_API_WRITER_PRIORITIES_CACHE_BYTES=67108864\n")
-COMMENT_WRITER_LINES = "      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n"
+COMMENT_WRITER_LINES = "      - POLIS_API_POST_COMMENTS_DATABASE_URL=${DATABASE_URL:-}\n      - POLIS_API_POST_COMMENTS_CONVERSATIONS=${POLIS_API_POST_COMMENTS_CONVERSATIONS:-}\n"
 CHECK_CALL = re.compile(r"-f docker-compose\.yml -f docker-compose\.images\.yml -f \S+/network\.json (-f - )?run --rm --no-deps -T "
                         r"--name polis-vote-writer-check-[0-9]+ polis-api-writers --check-vote-writer")
 # What the stand-in check writes to both of its streams, never printed.
@@ -3058,22 +3064,18 @@ def _service_block(override, name):
     return "".join(lines[start:end])
 
 
-def _plan_calls(log):
-    """The jq calls that read the vote writer's plan (VOTE_WRITER_PLAN)."""
-    return [
-        log[i][3:]
-        for i in range(len(log) - 1)
-        if log[i].startswith("jq -r def switch: if . == null") and "def code:" in log[i + 1]
-    ]
-
-
-def _comment_plan_calls(log):
-    """The jq calls that read the comment writer's plan (COMMENT_WRITER_PLAN)."""
-    return [
-        log[i][3:]
-        for i in range(len(log) - 1)
-        if log[i].startswith("jq -r def switch: if . == null") and "polis-api-writers" in log[i + 1]
-    ]
+def _plan_calls(log, writer="VOTES"):
+    """Find the jq program by its writer switch, independent of shared definitions."""
+    calls = []
+    for i, line in enumerate(log):
+        if line.startswith("jq -r def switch:"):
+            for continuation in log[i + 1:]:
+                if not continuation.startswith(" "):
+                    break
+                if f"($e.POLIS_API_POST_{writer} | switch) as $writer" in continuation:
+                    calls.append(i)
+                    break
+    return calls
 
 
 def _check_calls(log):
@@ -3259,7 +3261,7 @@ def test_with_the_vote_writer_on_the_writers_service_gets_its_primary_and_cache_
     # pulled, then from the final composed model before anything is replaced.
     plans = _plan_calls(log)
     assert len(plans) == 2
-    assert log.index(f"jq {plans[0]}") < log.index(f"docker pull {IMAGES['migrate']}")
+    assert plans[0] < log.index(f"docker pull {IMAGES['migrate']}")
     assert WRITERS_UP in _compose(log)
     assert "postgres://" not in proc.stdout + proc.stderr
 
@@ -3665,7 +3667,7 @@ def test_both_writers_off_omits_writers_service_from_override_and_startup(
     assert "POLIS_API_WRITER_PRIORITIES_CACHE_BYTES" not in override
     assert WRITERS_UP not in _compose(log)
     assert _check_calls(log) == []
-    assert len(_comment_plan_calls(log)) == 2
+    assert len(_plan_calls(log, "COMMENTS")) == 2
 
 
 @pytest.mark.parametrize("switch", ["observe", "true", "yes", " 1", "1 ", "01", "1\n"])
@@ -3679,6 +3681,20 @@ def test_a_malformed_comment_writer_switch_refuses_before_replacement(tmp_path, 
     assert "The comment writer's setting POLIS_API_POST_COMMENTS is malformed" in proc.stderr
     _replaced_nothing(log)
     assert not [c for c in _calls(log, "docker") if c.startswith(("pull", "run"))]
+
+
+@pytest.mark.parametrize("value", BAD_LISTS)
+def test_a_malformed_comment_list_refuses_before_pull(tmp_path, value):
+    proc, log = _deploy(
+        tmp_path, "server", rust_api_routes="postComments",
+        writer_env={"POLIS_API_POST_COMMENTS": "1", "POLIS_API_POST_COMMENTS_CONVERSATIONS": value},
+    )
+    assert proc.returncode != 0
+    assert "The comment writer's setting POLIS_API_POST_COMMENTS_CONVERSATIONS is malformed" in proc.stderr
+    _replaced_nothing(log)
+    assert not [c for c in _calls(log, "docker") if c.startswith(("pull", "run"))]
+    for code in ("2demo1", "7sample", "all-conversations"):
+        assert code not in proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize("routes,switch", [
