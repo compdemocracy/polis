@@ -464,7 +464,14 @@ describe('Topic report page', () => {
     cy.get('ol .ev').should('not.exist')
     cy.get('figure .ev').should('be.visible')
     cy.viewport(390, 844)
-    cy.get('figure .swarm svg').should('have.css', 'width', '358px')
+    // A desktop scrollbar can take part of the emulated phone's viewport.
+    // Check the chart was redrawn at its available width, including its coordinates.
+    cy.get('figure .swarm svg').should(([svg]) => {
+      const width = svg.parentElement.clientWidth
+      expect(width).to.be.greaterThan(0).and.lessThan(390)
+      expect(svg.clientWidth).to.equal(width)
+      expect(svg.viewBox.baseVal.width).to.equal(width)
+    })
     cy.get('[data-dot][aria-expanded="true"]').should('have.length', 1)
     cy.get('[data-comments="agreed"]').click()
     cy.get('.ev').should('not.exist')
