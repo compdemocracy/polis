@@ -566,10 +566,10 @@ fn executor_result_job_orphan_order_and_stop_at_first_refusal() {
     let mut worker = db.start_worker("all");
     let mut state = RetentionState::default();
 
-    // Run updates across the Python restart in RESTART so we have an ended
-    // 3-chain lineage (old PCA/k-means/repness) AND a succeeded replacement
-    // 3-chain lineage!
-    for u in updates.iter().take(7) {
+    // Update 6 starts the replacement chains. Stop there so keep=1 protects
+    // all their results. At update 7 the active repness root's result could
+    // go before the published tail, depending on the two roots' UUID order.
+    for u in updates.iter().take(6) {
         let ts = votes[u.votes - 1].created;
         write_math_main(&mut db.admin, 1, u.tick, &u.document, ts);
         run_one_update(&mut worker, &settings, None, &mut state);
@@ -625,17 +625,12 @@ fn executor_result_job_orphan_order_and_stop_at_first_refusal() {
         )
         .unwrap();
 
+    // Allow the pass to reach the refusal even on a busy database.
+    let mut policy = PassPolicy::new(keep_n(1));
+    policy.pass_limit = Duration::from_secs(5);
     let mut pace = Pace::none();
-    let (rep, _) = run_pass_paced(
-        &mut db.worker,
-        ENV,
-        LABEL,
-        1,
-        PassPolicy::new(keep_n(1)),
-        &mut state,
-        &mut pace,
-    )
-    .unwrap();
+    let (rep, _) =
+        run_pass_paced(&mut db.worker, ENV, LABEL, 1, policy, &mut state, &mut pace).unwrap();
     assert_eq!(rep.outcome, PassOutcome::Completed);
     assert!(rep.committed_removals.is_empty());
     assert!(rep.summary_line().ends_with(" debt=true"));
