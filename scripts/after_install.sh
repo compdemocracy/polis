@@ -238,24 +238,15 @@ comment_writer_refused() {
 # also needs a matching job below. Never forward a password-bearing URL.
 STORED_WEIGHTS_RULE='{"rule":"stored-weights/1","params":{},"terms":[]}'
 routing_reader() {
-  printf '%s' "$WEB_MODEL" | jq -er --arg next "$NEXT_COMMENT_SELECTED" \
-    --arg stored "$STORED_WEIGHTS_RULE" '
+  printf '%s' "$WEB_MODEL" | jq -er --arg stored "$STORED_WEIGHTS_RULE" '
     .services as $s | $s["polis-api-writers"].environment as $w |
-    $s["polis-api"].environment as $r |
-    $w.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE as $rule |
-    ($rule == $stored and $w.POLIS_API_POST_VOTES_STORED_WEIGHTS == "1") as $single |
-    select($single or ($rule | fromjson? | .rule) == "divisive-gic/1") |
+    select($w.POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE == $stored and
+           $w.POLIS_API_POST_VOTES_STORED_WEIGHTS == "1") |
     ($s["polis-api-shadow"].environment.POLIS_API_ROUTING_WEIGHTS_DATABASE_URL // "") as $url |
     # A login without a colon. Reject password options and encoded option names.
     if ($url | test("\\Apostgres(ql)?://[^:/@?#[:space:]]+@[^@?#[:space:]]+([?][^#[:space:]]*)?\\z") and
         (test("[?&](password=|[^=&]*%)"; "i") | not) | not)
-    then "withdrawn"
-    elif $single then "stored"
-    elif $next == "1" and $r.POLIS_API_NEXT_COMMENT_READS == "1" and
-         $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS == "1" and
-         $w.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule and
-         $r.POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE == $rule
-    then "both" else "writer" end' 2>/dev/null
+    then "withdrawn" else "stored" end' 2>/dev/null
 }
 
 # Only root can traverse service-settings. Inside the container only the
@@ -373,7 +364,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
           if .POLIS_JOBS_ROUTING_WORKER == "1" and .POLIS_JOBS_ROUTING_RULES == $stored
           then "writer" else "job" end' 2>/dev/null) || READER=job
     fi
-    if [ "$READER" = writer ] || [ "$READER" = both ]; then
+    if [ "$READER" = writer ]; then
       routing_password
     elif [ -z "$READER" ] &&
          grep -Eq '^[[:space:]]*(export[[:space:]]+)?POLIS_JOBS_ROUTING_RULES[[:space:]]*=.*stored-weights' .env &&
@@ -1095,7 +1086,7 @@ routing_override() {
       POLIS_MATH_QUEUE_ENV: "${POLIS_MATH_QUEUE_ENV:-}",
       MATH_PYTHON_ENV: "${MATH_PYTHON_ENV:-}"
     }} as $job |
-    (if $reader == "writer" or $reader == "both" then {
+    (if $reader == "writer" then {
       volumes: [($file + ":/run/secrets/routing-weights:ro")],
       environment: {
         POLIS_API_ROUTING_WEIGHTS_DATABASE_URL: "${POLIS_API_ROUTING_WEIGHTS_DATABASE_URL:-}",
@@ -1106,8 +1097,7 @@ routing_override() {
       }}
     elif $reader == "withdrawn" then {environment: {POLIS_API_ROUTING_READER_WITHDRAWN: "1"}}
     else {} end) as $live |
-    (.[0] // {}) * {services: {"polis-api-writers": ($job * $live)}} *
-    (if $reader == "both" or $reader == "withdrawn" then {services: {"polis-api": $live}} else {} end)'
+    (.[0] // {}) * {services: {"polis-api-writers": ($job * $live)}}'
 }
 if [ "$SERVICE_FROM_FILE" == "server" ]; then
   if [ -n "$READER" ]; then
@@ -1172,7 +1162,7 @@ if [ "$SERVICE_FROM_FILE" == "server" ]; then
       exit 1
     fi
   fi
-  if [ "$READER" != writer ] && [ "$READER" != both ]; then
+  if [ "$READER" != writer ]; then
     sudo rm -rf -- "$REPORT_SETTINGS/routing-password" || :
   fi
   # A shadow is selected (votesShadow, commentsShadow or both), so the shadow
@@ -1458,28 +1448,7 @@ fi
 start_jobs_worker() { # its name in the deploy log, its service, its switch
   local name=$1 service=$2 switch=$3 id state lines
   echo "$switch=1: starting the $name ($service)"
-  local REPORT_OVERRIDE=""
-  if [ "$service" = scores-worker ]; then
-    # Ask Compose to resolve the rules and optional limit. Only the choice
-    # of settings comes back, never the model or its connection strings.
-    local choice shadow='services:
-  scores-worker:
-    environment:
-      - POLIS_JOBS_ROUTING_SHADOW_ENV=${POLIS_JOBS_ROUTING_SHADOW_ENV:-}'
-    local limit='
-      - POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES=${POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES}'
-    choice=$(printf '%s\n' "$shadow$limit" |
-      timeout -k 5 10 "${COMPOSE[@]}" -f - --profile scores-worker config --format json 2>/dev/null |
-      jq -er '.services["scores-worker"].environment |
-        select((.POLIS_JOBS_ROUTING_RULES // "") | contains("divisive-gic")) |
-        if (.POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES // "") == "" then "default" else "limit" end' 2>/dev/null) || choice=""
-    # An empty limit would override the worker's default.
-    case "$choice" in
-      default) REPORT_OVERRIDE=$shadow ;;
-      limit) REPORT_OVERRIDE=$shadow$limit ;;
-    esac
-  fi
-  if report_compose up -d "$service" --no-build --force-recreate; then
+  if "${COMPOSE[@]}" up -d "$service" --no-build --force-recreate; then
     sleep 10
     id=$("${COMPOSE[@]}" ps -a -q "$service") || id=""
     state=$(sudo docker inspect --format '{{.State.Status}}, {{.RestartCount}} restarts, last exit code {{.State.ExitCode}}' "${id:-$service}" 2>/dev/null) || state="its container cannot be read"

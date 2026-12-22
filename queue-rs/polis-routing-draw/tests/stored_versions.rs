@@ -2,9 +2,9 @@
 //! receipts, and retained charges of the committed bytes.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use polis_routing_draw::cache::{CachedPlan, ENTRY_OVERHEAD, HeldPlan, StatedUpdate, WeightsKey};
+use polis_routing_draw::StoredPlan;
+use polis_routing_draw::cache::{ENTRY_OVERHEAD, HeldPlan, StatedUpdate, WeightsKey};
 use polis_routing_draw::chain::{ChainState, hex, routing_chain_key};
-use polis_routing_draw::{StoredPair, StoredPlan, StoredRefusal};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -22,14 +22,6 @@ fn original_bytes_keep_their_charges_and_cached_receipt_bits() {
             .map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap())
             .collect();
         let plan = StoredPlan::read(&bytes).unwrap();
-        assert_eq!(
-            StoredPair::read(
-                &bytes,
-                plan.source(),
-                &polis_routing_draw::DivisiveGicParams::default()
-            ),
-            Err(StoredRefusal::UnknownFormat)
-        );
         let key = WeightsKey {
             zid: 7,
             chain_key: routing_chain_key(7, "example", plan.rule_digest()),
@@ -43,11 +35,10 @@ fn original_bytes_keep_their_charges_and_cached_receipt_bits() {
             skipped_updates: None,
             chain_state: ChainState::Active,
         };
-        // Original charge on the supported 64-bit hosts. The outer cache
-        // variant must fit without an extra allocation or tag charge.
+        // Charge on the supported 64-bit hosts.
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<CachedPlan>(), 456);
+            assert_eq!(size_of::<StoredPlan>(), 456);
             let body = if let Some(map) = plan.stored_weights() {
                 128 + (12 + map.entries().count()) * 76
             } else if let Some(f) = plan.floor() {

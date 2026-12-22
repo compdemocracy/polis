@@ -1,6 +1,6 @@
 //! Exercise the deployment command, including its status and complete output.
 use polis_math_routing::settings::{ENV_CONVERSATIONS, ENV_EVERY_UPDATES, ENV_MATH_ENV, ENV_RULES};
-use polis_routing_plan::{DivisiveGicParams, RuleConfig};
+use polis_routing_plan::RuleConfig;
 use serde_json::json;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -39,15 +39,12 @@ fn check(rules: &str, cadence: &str, input: &str, refusal: Option<&str>) -> std:
 #[test]
 fn the_job_alone_requires_one_exact_rule_and_every_update() -> std::io::Result<()> {
     let single = RuleConfig::StoredWeights1.to_plain();
-    let pair = DivisiveGicParams::default().to_plain();
     let other = RuleConfig::Uniform1.to_plain();
     check(&single, "1", "", None)?;
     check(&format!(" {single}"), "1", "", None)?;
     check(&format!("{single}\n"), "1", "", None)?;
-    check(&pair, "1", "", None)?;
     for rules in [
-        format!("{single}\n{pair}"),
-        format!("{pair}\n{single}"),
+        format!("{other}\n{single}"),
         format!("{single}\n{other}"),
         other,
     ] {
@@ -68,8 +65,7 @@ fn the_job_alone_requires_one_exact_rule_and_every_update() -> std::io::Result<(
         )?;
     }
     check(&single, "2", "", Some("stored_weights_need_every_update"))?;
-    check(&single, "0", "", Some("scores_worker_configuration"))?;
-    check(&pair, "2", "", Some("paired_scores_need_every_update"))
+    check(&single, "0", "", Some("scores_worker_configuration"))
 }
 
 #[test]

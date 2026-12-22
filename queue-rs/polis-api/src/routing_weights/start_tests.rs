@@ -6,10 +6,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::routing_weights::cache::PlanRef;
+use crate::routing_weights::cache_tests::stored_weights_bytes;
+use crate::routing_weights::load::decode_plan;
 use crate::routing_weights::load::{ENV_CACHE_BYTES, ENV_DATABASE_URL};
 use polis_routing_draw::StoredPlan;
 use polis_routing_draw::cache::{HeldPlan, StatedUpdate};
 use polis_routing_draw::chain::ChainState;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -55,8 +58,12 @@ pub(crate) fn digest() -> [u8; 32] {
 impl StoredScores {
     /// Scores not started yet.
     pub(crate) fn waiting() -> Arc<Self> {
+        Self::waiting_with_rule(ParamSet::StoredWeights1)
+    }
+
+    pub(crate) fn waiting_with_rule(rule: ParamSet) -> Arc<Self> {
         Arc::new(Self {
-            rule_digest: digest(),
+            rule_digest: rule_text_digest(&rule.to_plain()),
             started: OnceLock::new(),
         })
     }
@@ -139,7 +146,6 @@ impl Start {
         log: LogSink,
     ) -> Self {
         Self {
-            pair: None,
             scores: Arc::new(StoredScores {
                 rule_digest,
                 started: OnceLock::new(),
@@ -271,4 +277,208 @@ fn only_the_vote_shadow_starts_the_loader() {
     assert_eq!(naming("Start::from_settings("), ["post_votes_observe.rs"]);
     assert_eq!(naming("Loader::new("), ["start.rs"]);
     assert_eq!(naming("spawn(loader)"), ["start.rs"]);
+}
+
+fn update(output: &[u8]) -> StatedUpdate {
+    StatedUpdate {
+        job_id: [1; 16],
+        root_job_id: [2; 16],
+        order_key: 7,
+        math_tick: Some(7),
+        output_sha256: Sha256::digest(output).into(),
+        skipped_updates: Some(0),
+        chain_state: ChainState::Active,
+    }
+}
+
+pub(crate) fn stale(scores: &StoredScores) {
+    scores.started.get().unwrap().cache.set_stale(true);
+}
+
+pub(crate) fn single() -> Arc<StoredScores> {
+    StoredScores::holding(
+        1,
+        Some((&stored_weights_bytes("test", 3), 7, ChainState::Active)),
+    )
+}
+
+#[test]
+fn original_loader_and_draw_keep_the_same_id_and_random_number() {
+    let chain = Chain {
+        zid: 1,
+        math_env: "test".into(),
+        rule_digest: digest(),
+    };
+    let output = stored_weights_bytes("test", 3);
+    let held = decode_plan(&chain, update(&output), &output).unwrap();
+    let original = single().lookup_plan(1).unwrap();
+    let ids = [0, 1, 2, 3];
+    let expected = original.plan().draw(&ids, 0.5).unwrap();
+    let selected = held.plan().draw(&ids, 0.5).unwrap();
+    assert_eq!(selected, expected);
+    assert_eq!(selected.tid(), 2);
+    assert_eq!(selected.drawn().random_n().to_bits(), 2f64.to_bits());
+    let mut wrong = update(&output);
+    wrong.output_sha256[0] ^= 1;
+    assert!(decode_plan(&chain, wrong, &output).is_none());
+}
+
+#[test]
+fn first_request_busy_and_stale_lookups_miss_immediately() {
+    assert_eq!(
+        StoredScores::waiting().lookup_plan(1).err(),
+        Some("not_started")
+    );
+    let scores = single();
+    assert_eq!(
+        scores.while_locked(|| scores.lookup_plan(1).err()),
+        Some("lock_busy")
+    );
+    assert!(scores.lookup_plan(1).is_ok());
+    stale(&scores);
+    assert_eq!(scores.lookup_plan(1).err(), Some("stale_refresh"));
+}
+
+#[test]
+fn a_listed_miss_keeps_its_reason_until_the_reply_is_counted() {
+    use crate::routing_weights::replies::Counts;
+    let scores = StoredScores::holding(1, None);
+    let replies = Counts::default();
+    assert!(scores.post_plan(2, "test").is_none());
+    let reason = || scores.post_plan(1, "test").unwrap().err().unwrap();
+    assert_eq!(reason(), Draw::NoPlan);
+    replies.record(None);
+    let count = |key| {
+        replies
+            .health(&scores)
+            .as_obj()
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .to_js_string()
+    };
+    assert_eq!(count("no_plan"), "0");
+    replies.record(Some(reason()));
+    stale(&scores);
+    assert_eq!(reason(), Draw::Stale);
+    for draw in [
+        reason(),
+        Draw::Busy,
+        Draw::Invalid,
+        Draw::DifferentRuleOrLabel,
+        Draw::Stored,
+        Draw::Inactive,
+        Draw::Refused,
+        Draw::MathUpdateMoved,
+    ] {
+        replies.record(Some(draw));
+    }
+    for key in [
+        "stored",
+        "no_plan",
+        "stale_refresh",
+        "lock_busy",
+        "invalid_digest_or_source",
+        "different_rule_or_label",
+        "inactive_chain",
+        "draw_refused",
+        "math_update_moved",
+    ] {
+        assert_eq!(count(key), "1", "{key}");
+    }
+}
+
+/// The sustained vote test uses a real reader and the release migrations
+/// on the same PostgreSQL server as its separate vote fixture.
+#[cfg(all(feature = "db-tests", not(debug_assertions)))]
+pub(crate) mod sustained {
+    use super::*;
+    use crate::routing_weights::cache_tests::stored_weights_for;
+    use crate::routing_weights::load_database_tests::{At, Db, ENV, insert_output};
+    use polis_routing_draw::chain::{NOTIFY_CHANNEL, Notice};
+    use std::time::Instant;
+
+    pub(crate) struct Publication {
+        writer: postgres::Client,
+        output: Vec<u8>,
+        chain: Chain,
+    }
+
+    impl Publication {
+        pub(crate) fn start_stored(c: &mut postgres::Client) -> (Db, Self, Arc<StoredScores>) {
+            // Copy the vote fixture's priorities before the timed run. Each
+            // publication names that same update, even as the job id changes.
+            let rows = c
+                .query(
+                    "SELECT key::integer, value::double precision
+                     FROM math_main, jsonb_each_text(data::jsonb->'comment-priorities')
+                     WHERE zid=1 AND math_env='test' ORDER BY key::integer",
+                    &[],
+                )
+                .unwrap();
+            let priorities = rows
+                .iter()
+                .map(|row| (u32::try_from(row.get::<_, i32>(0)).unwrap(), row.get(1)));
+            let chain = Chain {
+                zid: 1,
+                math_env: "test".into(),
+                rule_digest: digest(),
+            };
+            let output = stored_weights_for("test", priorities);
+            let db = Db::new();
+            db.chain_of(&chain, 1, "active");
+            let start = Start::over(db.connector(), ENV, &chain.math_env, log());
+            let scores = start.scores();
+            let zid = chain.zid;
+            let mut publication = Self {
+                writer: db.su(),
+                output,
+                chain,
+            };
+            publication.publish(1);
+            start.begin(BTreeSet::from([zid]), 1);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while scores.lookup_plan(zid).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "loader did not install its first plan"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (db, publication, scores)
+        }
+
+        fn publish(&mut self, job: u8) {
+            let chain = &self.chain;
+            let facts = serde_json::json!({"math_tick":0,"last_vote_timestamp":0});
+            insert_output(
+                &mut self.writer,
+                At {
+                    chain,
+                    root: 1,
+                    job,
+                    order_key: job.into(),
+                },
+                &self.output,
+                &facts,
+            );
+            let payload = Notice {
+                env: ENV.into(),
+                zid: chain.zid,
+                chain_key: chain.key().chain_key,
+            }
+            .payload()
+            .unwrap();
+            self.writer
+                .execute("SELECT pg_notify($1, $2)", &[&NOTIFY_CHANNEL, &payload])
+                .unwrap();
+        }
+
+        pub(crate) fn refresh(&mut self) {
+            for job in 2..=7 {
+                std::thread::sleep(Duration::from_secs(1));
+                self.publish(job);
+            }
+        }
+    }
 }

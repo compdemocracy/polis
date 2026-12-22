@@ -199,62 +199,6 @@ impl ExtremityFrame {
     }
 }
 
-/// Signed principal component loadings in the fit's original column order.
-/// The count is of participants in the fit, including those without a group.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ComponentFrame {
-    source: SourceId,
-    participants: u64,
-    ids: Vec<CommentId>,
-    rows: Vec<Vec<f64>>,
-}
-
-impl ComponentFrame {
-    /// An empty conversation can have one-wide placeholder rows. Check
-    /// for absent ids before comparing row widths.
-    pub fn new(
-        source: SourceId,
-        participants: u64,
-        ids: Vec<CommentId>,
-        rows: Vec<Vec<f64>>,
-    ) -> Result<Option<Self>, crate::DivisiveGicRefusal> {
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        unique_map(ids.iter().map(|&id| (id, ())))?;
-        for row in &rows {
-            if row.len() != ids.len() {
-                return Err(crate::DivisiveGicRefusal::ComponentWidth);
-            }
-            if row.iter().any(|x| !x.is_finite()) {
-                return Err(crate::DivisiveGicRefusal::InvalidLoading);
-            }
-        }
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            source,
-            participants,
-            ids,
-            rows,
-        }))
-    }
-
-    pub fn source(&self) -> &SourceId {
-        &self.source
-    }
-    pub fn participants(&self) -> u64 {
-        self.participants
-    }
-    pub fn ids(&self) -> &[CommentId] {
-        &self.ids
-    }
-    pub fn rows(&self) -> &[Vec<f64>] {
-        &self.rows
-    }
-}
-
 /// A rule's weight for one comment: finite, not negative and at most
 /// `WEIGHT_CEILING`. Only this crate builds one.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize)]

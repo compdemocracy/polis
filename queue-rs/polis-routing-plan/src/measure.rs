@@ -14,20 +14,6 @@ use crate::limits::{Limit, SourceLimits};
 use crate::refusal::{Key, SourceRefusal};
 use crate::scan::SMALL;
 
-/// The fixed header fields, the two texts and the count followed by
-/// (u32, f64 bits, f64 bits) entries. The plan already bounds all lengths.
-pub(crate) fn pair_bytes(plan: &crate::StoredPair) -> usize {
-    1 + crate::PAIR_FORMAT.len()
-        + 4
-        + plan.plain().len()
-        + 32
-        + 1
-        + 4
-        + plan.source().as_str().len()
-        + 4
-        + polis_routing_draw::stored::layout::PAIR_ENTRY_BYTES * plan.scores().len()
-}
-
 /// The deepest nesting serde_json reads: its recursion limit refuses the
 /// 128th array or object open at once.
 pub(crate) const SERDE_DEPTH: usize = 127;

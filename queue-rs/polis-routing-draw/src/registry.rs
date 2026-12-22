@@ -9,9 +9,8 @@ use crate::params::CountPolicy;
 use crate::params::FloorParams;
 use crate::params::HistoricalParams;
 use crate::params::{ConsensusForm, GicParams, MetaPolicy, SymmetricGicParams, SymmetricParams};
-use crate::params::{DivisiveGicParams, DivisiveGicSettings};
 use crate::types::Refusal;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// Every rule this crate holds. A closed set: a name not listed is refused,
@@ -29,11 +28,10 @@ pub enum RuleId {
     Symmetric2,
     SymmetricGic2,
     SymmetricGicFloor2,
-    DivisiveGic1,
 }
 
 impl RuleId {
-    pub const ALL: [RuleId; 12] = [
+    pub const ALL: [RuleId; 11] = [
         RuleId::Historical1,
         RuleId::StoredWeights1,
         RuleId::Symmetric1,
@@ -45,7 +43,6 @@ impl RuleId {
         RuleId::Symmetric2,
         RuleId::SymmetricGic2,
         RuleId::SymmetricGicFloor2,
-        RuleId::DivisiveGic1,
     ];
 
     /// The rule's `name/version`.
@@ -62,7 +59,6 @@ impl RuleId {
             Self::Symmetric2 => "symmetric/2",
             Self::SymmetricGic2 => "symmetric-gic/2",
             Self::SymmetricGicFloor2 => "symmetric-gic-floor/2",
-            Self::DivisiveGic1 => DivisiveGicParams::NAME,
         }
     }
 
@@ -79,7 +75,6 @@ impl RuleId {
                 Some(CountPolicy::Lag0)
             }
             Self::StoredWeights1 | Self::Uniform1 | Self::GicMean1 | Self::GicGeomean1 => None,
-            Self::DivisiveGic1 => Some(DivisiveGicParams::COUNT_POLICY),
         }
     }
 }
@@ -374,27 +369,18 @@ pub fn describe(rule: RuleId) -> RuleDoc {
             formula: "symmetric-gic-floor/1's formula, w the symmetric-gic/2 weights with unscored read as 1; drawn with stable-cdf/1",
             params: &FLOOR_PARAMS,
         },
-        RuleId::DivisiveGic1 => RuleDoc {
-            rule,
-            summary: "Early tickets reward group spread or extremity and later tickets reward group-informed consensus.",
-            formula: "Below h visible votes use P(o + X)I, then P(o + Y)I. P penalizes passes, X measures group spread or extremity d/(d + rR) on n components, Y measures group-informed consensus and I rewards importance. With no votes use wI. Metadata always gets m early tickets. New ids get w.",
-            params: DIVISIVE_GIC_PARAMS,
-        },
     }
 }
 
 /// A rule's parameter table in Markdown, as the README shows it.
 pub fn params_table(rule: RuleId) -> String {
-    table(describe(rule).params)
-}
-
-fn table(params: &[ParamDoc]) -> String {
-    if params.is_empty() {
+    let doc = describe(rule);
+    if doc.params.is_empty() {
         return "This rule has no parameters.\n".to_string();
     }
     let mut out =
         String::from("| Name | Default | Allowed | Meaning | Source |\n|---|---|---|---|---|\n");
-    for p in params {
+    for p in doc.params {
         out.push_str(&format!(
             "| `{}` | {} | {} | {} | {} |\n",
             p.name, p.default, p.allowed, p.meaning, p.source
@@ -417,7 +403,6 @@ pub enum ParamSet {
     Symmetric2(SymmetricParams),
     SymmetricGic2(SymmetricGicParams),
     SymmetricGicFloor2(FloorParams),
-    DivisiveGic1(DivisiveGicParams),
 }
 
 const SYMMETRIC_KEYS: [&str; 8] = [
@@ -573,7 +558,6 @@ impl ParamSet {
             RuleId::Symmetric2 => Self::Symmetric2(SymmetricParams::default()),
             RuleId::SymmetricGic2 => Self::SymmetricGic2(SymmetricGicParams::default()),
             RuleId::SymmetricGicFloor2 => Self::SymmetricGicFloor2(FloorParams::default()),
-            RuleId::DivisiveGic1 => Self::DivisiveGic1(DivisiveGicParams::default()),
         }
     }
 
@@ -590,7 +574,6 @@ impl ParamSet {
             Self::Symmetric2(_) => RuleId::Symmetric2,
             Self::SymmetricGic2(_) => RuleId::SymmetricGic2,
             Self::SymmetricGicFloor2(_) => RuleId::SymmetricGicFloor2,
-            Self::DivisiveGic1(_) => RuleId::DivisiveGic1,
         }
     }
 
@@ -643,7 +626,6 @@ impl ParamSet {
                 gic_plain(p.base().gic()),
                 number(p.floor_share())
             ),
-            Self::DivisiveGic1(p) => p.to_plain(),
         }
     }
 
@@ -671,16 +653,11 @@ impl ParamSet {
         if let Some(term) = terms.first() {
             return Err(Refusal::Plain(format!("unknown term {term}")));
         }
-        let settings = top
+        let params = top
             .get("params")
-            .ok_or_else(|| Refusal::Plain("missing params".into()))?;
-        let params = settings
-            .as_object()
+            .and_then(Value::as_object)
             .ok_or_else(|| Refusal::Plain("params is not an object".to_string()))?;
         match rule {
-            RuleId::DivisiveGic1 => {
-                DivisiveGicParams::from_settings_value(settings, plain).map(Self::DivisiveGic1)
-            }
             RuleId::StoredWeights1 => {
                 exact_keys(params, &[], "params")?;
                 Ok(Self::StoredWeights1)
@@ -761,216 +738,5 @@ impl ParamSet {
                 })
             }
         }
-    }
-}
-
-const DIVISIVE_GIC_PARAMS: &[ParamDoc] = &[
-    ParamDoc {
-        name: "h",
-        default: "8",
-        allowed: "positive u32",
-        meaning: "visible votes before the later column",
-        source: "doubling sweep and observed voting depth",
-    },
-    ParamDoc {
-        name: "a",
-        default: "1",
-        allowed: "[0.25, 4]",
-        meaning: "prior per side, with 2a in each denominator",
-        source: "unit prior of `gic-geomean/1`",
-    },
-    ParamDoc {
-        name: "p",
-        default: "0.25",
-        allowed: "[0.0625, 0.5]",
-        meaning: "minimum pass factor",
-        source: "geometric midpoint between 1/16 and 1",
-    },
-    ParamDoc {
-        name: "o",
-        default: "0.5",
-        allowed: "[0.1, 0.5]",
-        meaning: "common offset in both columns",
-        source: "group-informed consensus offset",
-    },
-    ParamDoc {
-        name: "w",
-        default: "1",
-        allowed: "[0.25, 4]",
-        meaning: "entry weight before importance",
-        source: "absent weight of `stored-weights/1`",
-    },
-    ParamDoc {
-        name: "m",
-        default: "49",
-        allowed: "[4, 49], above the ordinary early ceiling",
-        meaning: "fixed early metadata tickets",
-        source: "metadata weight of `historical/1`",
-    },
-    ParamDoc {
-        name: "d",
-        default: "20",
-        allowed: "5, 10, 20 or 40",
-        meaning: "votes per undiluted mark",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "alpha",
-        default: "0.5",
-        allowed: "[0.05, 4]",
-        meaning: "own mark scale",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "kappa",
-        default: "20",
-        allowed: "[5, 80]",
-        meaning: "strength of the prior for the local rate",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "e",
-        default: "1",
-        allowed: "[0.25, 4]",
-        meaning: "excess rate scale",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "c",
-        default: "3",
-        allowed: "[0.75, 12]",
-        meaning: "excess count scale for replay",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "b",
-        default: "0.15",
-        allowed: "[0.075, 0.3]",
-        meaning: "own mark boost",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "l",
-        default: "0.6",
-        allowed: "[0.3, 1.2]",
-        meaning: "nearby boost",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "s",
-        default: "1",
-        allowed: "[0.5, 2]",
-        meaning: "overall strength",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "form",
-        default: "`rate`",
-        allowed: "`rate`",
-        meaning: "how to measure excess importance",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "combine",
-        default: "`geomean`",
-        allowed: "`geomean` or `noisy-or`",
-        meaning: "how to combine group contributions",
-        source: "`importance-nearby/1` test settings",
-    },
-    ParamDoc {
-        name: "usual_rate",
-        default: "`current`",
-        allowed: "`current` or `fixed` in (0, 1]",
-        meaning: "each group's current rate or a shared training rate",
-        source: "visible votes or earlier histories",
-    },
-    ParamDoc {
-        name: "k",
-        default: "10",
-        allowed: "1, 3, 5 or 10",
-        meaning: "maximum other comments per neighbourhood",
-        source: "rank kernel of `build_neighbours`",
-    },
-    ParamDoc {
-        name: "source_policy",
-        default: "`delphi-shadow`",
-        allowed: "`delphi-shadow`",
-        meaning: "source of the closed embedding set",
-        source: "served Delphi embeddings",
-    },
-    ParamDoc {
-        name: "model",
-        default: "Granite multilingual r2",
-        allowed: "pinned revision at width 384",
-        meaning: "model identity including revision and width",
-        source: "Delphi embedding model registry",
-    },
-    ParamDoc {
-        name: "early",
-        default: "`spread`",
-        allowed: "`spread` or `extremity`",
-        meaning: "early term X",
-        source: "group shares or principal components",
-    },
-    ParamDoc {
-        name: "n",
-        default: "none",
-        allowed: "2, extremity only",
-        meaning: "number of leading components",
-        source: "fitted map",
-    },
-    ParamDoc {
-        name: "r",
-        default: "none",
-        allowed: "[0.25, 4], extremity only",
-        meaning: "scale multiplying the root mean square length",
-        source: "platform setting",
-    },
-];
-
-impl DivisiveGicParams {
-    pub const NAME: &'static str = "divisive-gic/1";
-    pub const COUNT_POLICY: CountPolicy = CountPolicy::Lag0;
-
-    pub fn params_table() -> String {
-        table(DIVISIVE_GIC_PARAMS)
-    }
-
-    /// Struct field order fixes the canonical order. Validation ensures
-    /// every number is finite and every enum has a known spelling.
-    pub fn to_plain(&self) -> String {
-        // Serialize into one buffer, including when checking a stored header.
-        #[derive(Serialize)]
-        struct Plain {
-            rule: &'static str,
-            params: DivisiveGicSettings,
-            terms: [(); 0],
-        }
-        serde_json::to_string(&Plain {
-            rule: Self::NAME,
-            params: self.settings(),
-            terms: [],
-        })
-        .unwrap_or_default()
-    }
-
-    /// Require the complete canonical rule text, including the source pin.
-    pub fn from_plain(plain: &str) -> Result<Self, Refusal> {
-        match ParamSet::from_plain(plain)? {
-            ParamSet::DivisiveGic1(p) => Ok(p),
-            _ => Err(Refusal::Plain("expected divisive-gic/1".into())),
-        }
-    }
-
-    fn from_settings_value(settings: &Value, plain: &str) -> Result<Self, Refusal> {
-        let settings = DivisiveGicSettings::deserialize(settings)
-            .map_err(|e| Refusal::Plain(e.to_string()))?;
-        let params = Self::new(settings).map_err(Refusal::Param)?;
-        if params.to_plain() != plain {
-            return Err(Refusal::Plain(
-                "expected canonical divisive-gic/1 text".into(),
-            ));
-        }
-        Ok(params)
     }
 }

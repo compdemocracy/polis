@@ -2,9 +2,7 @@
 //! weight.
 //!
 //! This crate reads stored plans, validates their rule and source data and
-//! draws once among the supplied candidates. The original plans return a
-//! `PlanDraw`. A `StoredPair` selects one column of tickets by visible vote
-//! count and returns a transient `PairDraw`.
+//! draws once among the supplied candidates, returning a `PlanDraw`.
 //!
 //! The parameter registry lives here so a reader can verify the configured
 //! rule without evaluating it. The equation crate computes the weights and
@@ -34,19 +32,17 @@ pub use floor::{
     stable_cdf, uniform_1,
 };
 pub use params::{
-    BaseCounts, ConsensusForm, CountPolicy, DivisiveGicParams, DivisiveGicSettings, EmbeddingModel,
-    EmbeddingSource, FloorParams, GicParams, HistoricalParams, HistoricalProvenance, LiftParams,
-    MetaComments, MetaPolicy, NearbyCombine, NearbyForm, NormalizedLiftParams, SymmetricGicParams,
-    SymmetricParams, TermParams, UsualRate,
+    BaseCounts, ConsensusForm, CountPolicy, FloorParams, GicParams, HistoricalParams,
+    HistoricalProvenance, LiftParams, MetaComments, MetaPolicy, NormalizedLiftParams,
+    SymmetricGicParams, SymmetricParams, TermParams,
 };
-pub use plan_draw::{Column, Fallback, PairDraw, PlanDraw};
+pub use plan_draw::{Fallback, PlanDraw};
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};
 pub use stored::{
-    MAX_EXCLUDE_META_COMMENTS, MAX_PAIR_BYTES, MAX_PLAN_CANDIDATES, MAX_PREFETCH_BYTES,
-    MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, PAIR_FORMAT, STORED_FORMAT,
-    StoredBody, StoredFloor, StoredPair, StoredPlan, StoredRefusal, StoredRule, rule_text_digest,
+    MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES,
+    MAX_STORED_RULE_TEXT, STORED_FORMAT, StoredBody, StoredFloor, StoredPlan, StoredRefusal,
+    StoredRule, rule_text_digest,
 };
 pub use types::{
-    CommentId, DrawRefusal, GroupId, MAX_CANDIDATES, ParamError, Refusal, SourceId, TicketPair,
-    WEIGHT_CEILING,
+    CommentId, DrawRefusal, GroupId, MAX_CANDIDATES, ParamError, Refusal, SourceId, WEIGHT_CEILING,
 };

@@ -2954,47 +2954,14 @@ fn published_stored_weights_reach_the_vote_reply() {
     );
 }
 
-// The paired selector, including a cold web read with no notification.
-mod paired {
+mod publication {
     use super::*;
-    use polis_math_routing::settings::{self, ScoreSettings};
+    use polis_math_routing::settings::ENV_RULES;
     use polis_pca_kmeans::votes::{StorageConvention, VoteChoice};
-    use polis_routing_draw::{
-        Column, DivisiveGicParams, DivisiveGicSettings, MAX_PREFETCH_BYTES, SourceId,
-        cache::{CachedPlan, HeldPlan, StatedUpdate, WeightsKey},
-        params::EarlyTerm,
-    };
+    use polis_routing_draw::cache::{HeldPlan, StatedUpdate, WeightsKey};
 
-    fn config(db: &Db, early: EarlyTerm) -> ScoreSettings {
-        let params = DivisiveGicParams::new(DivisiveGicSettings {
-            h: 1,
-            d: 10,
-            early,
-            ..DivisiveGicParams::default().settings()
-        })
-        .unwrap();
-        let rules = params.to_plain();
-        let env = db.environment(&[], &[(settings::ENV_RULES, &rules)]);
-        let Load::Ready(_, s) = program::load(|k| env.get(k).cloned()).unwrap() else {
-            panic!("disabled")
-        };
-        s
-    }
-
-    fn admit_pair(db: &Db, s: &ScoreSettings) -> admission::Admitted {
-        let url = url_for(&db.name, LOGIN);
-        let again = url.clone();
-        let mut pool = ReadPool::new(
-            move || Ok(Client::connect(&url, NoTls)?),
-            move || Ok(Client::connect(&again, NoTls)?),
-        );
-        let report = admission::score_pass(&mut db.login(), &mut pool, s).unwrap();
-        assert_eq!(report.admitted().len(), 1, "{report:?}");
-        report.admitted()[0].clone()
-    }
-
-    fn worker(db: &Db, s: &ScoreSettings) -> math::Worker {
-        db.worker_with(Box::new(RoutingStep::configured(s)))
+    fn worker(db: &Db) -> math::Worker {
+        db.worker_with(Box::new(RoutingStep::new(SourceLimits::default())))
     }
 
     // Two groups of two split on the first comment and agree on the second.
@@ -3032,6 +2999,7 @@ mod paired {
                 .all(|r| votes.decode(r.get(0)) == Some(VoteChoice::Agree))
         );
         json!({
+            "comment-priorities":{"0":1.5,"1":2.0},
             "base-clusters":{"id":[3,4],"members":[[10,11],[12,13]]},
             "group-clusters":[{"id":7,"members":[3]},{"id":8,"members":[4]}],
             "group-votes":{
@@ -3042,20 +3010,19 @@ mod paired {
         })
     }
 
-    fn load_pair(db: &Db, params: &DivisiveGicParams) -> HeldPlan {
+    fn load(db: &Db) -> HeldPlan {
         let mut reader = Client::connect(&url_for(&db.name, "postgres"), NoTls).unwrap();
         reader
             .batch_execute("SET ROLE polis_routing_latest_reader")
             .unwrap();
-        let key = chain::routing_chain_key_of_rule_text(ZID, LABEL, &params.to_plain());
         let row = reader
             .query_one(
                 &loader_statement(),
                 &[
                     &ENV,
                     &vec![ZID],
-                    &vec![key.to_hex()],
-                    &(MAX_PREFETCH_BYTES as i32),
+                    &vec![stored_key().to_hex()],
+                    &(MAX_STORED_BYTES as i32),
                 ],
             )
             .unwrap();
@@ -3074,18 +3041,21 @@ mod paired {
             output_sha256: *digest("output_sha256").as_bytes(),
             chain_state: chain::ChainState::parse(row.get("chain_state")).unwrap(),
         };
-        let source = SourceId::new(digest("plan_source").to_hex()).unwrap();
-        HeldPlan::read_pair(key, update, LABEL, row.get("output"), &source, params)
-            .expect("web load")
+        assert_eq!(key.chain_key, stored_key());
+        let bytes: &[u8] = row.get("output");
+        assert_eq!(sha256_hex(bytes), row.get::<_, &str>("output_sha256"));
+        let plan = StoredPlan::read(bytes).unwrap();
+        assert_eq!(plan.rule_digest(), &RuleConfig::StoredWeights1.digest());
+        HeldPlan::new(key, update, plan)
     }
 
     #[test]
-    fn the_program_publishes_stored_weights_or_a_pair_for_the_same_update() {
+    fn the_program_publishes_stored_weights_for_the_admitted_update() {
         use polis_math_routing::{capture::RoutingCapture, decode};
         use polis_routing_plan::Plan;
 
         fn publish(db: &Db, rule: &str) -> Uuid {
-            let (mut program, mut worker) = db.program_with(&[], &[(settings::ENV_RULES, rule)]);
+            let (mut program, mut worker) = db.program_with(&[], &[(ENV_RULES, rule)]);
             program.admit(&mut worker, &mut Pace::none()).unwrap();
             let jobs = run_queued(&mut worker);
             assert_eq!(jobs.len(), 1);
@@ -3093,8 +3063,7 @@ mod paired {
         }
 
         let mut db = Db::new();
-        let mut data = conversation(&mut db);
-        data["comment-priorities"] = json!({"0": 1.5, "1": 2.0});
+        let data = conversation(&mut db);
         db.python(4, &data);
 
         let rule = RuleConfig::StoredWeights1;
@@ -3111,167 +3080,39 @@ mod paired {
         );
         assert_eq!(stored_scores(&read_plan(&result)), priorities(&data));
 
-        // Restart with a different rule, leaving the math row untouched.
-        let params = DivisiveGicParams::new(DivisiveGicSettings {
-            h: 1,
-            ..DivisiveGicParams::default().settings()
-        })
-        .unwrap();
-        let job = publish(&db, &params.to_plain());
-        let held = load_pair(&db, &params);
+        let held = load(&db);
         assert_eq!(held.update().job_id, *job.as_bytes());
         assert_eq!(held.update().math_tick, Some(4));
-        let CachedPlan::Pair(pair) = held.plan() else {
-            panic!("expected a pair")
-        };
-        assert_eq!(pair.scores().len(), 3);
-        assert_eq!(
-            pair.draw(&[0, 1], 0.0, Some(1)).unwrap().column(),
-            Column::Later
-        );
-    }
-
-    // Run separately in check-queue-rs after the other database tests.
-    // The child reads our actual publication before Db drops the database.
-    #[test]
-    #[ignore = "cross-package test with the API test binary and a disposable Postgres"]
-    fn published_pair_reaches_the_api_loader() {
-        let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
-        let data = conversation(&mut db);
-        db.python(7, &data);
-        let job = admit_pair(&db, &s);
-        assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
-        let child = std::process::Command::new(env!("CARGO"))
-            .current_dir(repository().join("queue-rs"))
-            .args([
-                "test",
-                "--locked",
-                "-j",
-                "4",
-                "-p",
-                "polis-api",
-                "--bin",
-                "polis-api",
-                "--features",
-                "db-tests",
-                "--",
-                "--ignored",
-                "--exact",
-                "routing_weights::load::pair_load_tests::read_the_scores_workers_publication",
-            ])
-            .env("PUBLISHED_PAIR_TEST_URL", url_for(&db.name, "postgres"))
-            .env("PUBLISHED_PAIR_TEST_RULE", s.pairs[0].to_plain())
-            .output()
-            .unwrap();
-        assert!(
-            child.status.success(),
-            "{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
-        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        assert_eq!(held.plan(), &read_plan(&result));
     }
 
     #[test]
-    fn published_source_is_the_full_capture_digest_in_facts_and_bytes() {
+    fn publication_binds_the_capture_and_plan_to_their_sources() {
         let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
         for tick in [3, 7] {
             db.python(tick, &data);
-            let job = admit_pair(&db, &s);
-            assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
+            let job = admit_one(&db);
+            assert_eq!(run_queued(&mut worker(&db)), [job.job_id]);
             let row = db.result(job.job_id);
-            let digest = row.facts["plan_source"].as_str().unwrap();
-            assert_eq!(digest.len(), 64);
-            assert!(
-                digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            );
-            assert_eq!(digest, sha256_hex(&db.input(&job.capture_digest)));
-            assert_eq!(row.facts["math_tick"].as_i64(), Some(tick));
             let record = db.record(job.job_id);
-            assert_eq!(record.plan_source, digest);
+            let digest = sha256_hex(&db.input(&job.capture_digest));
+            assert_eq!(record.capture.sha256, digest);
             assert_eq!(record.capture.source_id, job.source_id);
-            let held = load_pair(&db, &s.pairs[0]);
+            assert_eq!(row.facts["math_tick"].as_i64(), Some(tick));
+            let held = load(&db);
             assert_eq!(held.update().math_tick, Some(tick));
             assert_eq!(held.update().skipped_updates, Some(job.skipped_updates));
             assert_eq!(held.update().job_id, *job.job_id.as_bytes());
-            let CachedPlan::Pair(pair) = held.plan() else {
-                panic!("wrong format")
-            };
-            assert_eq!(pair.source().as_str(), digest);
+            assert_eq!(held.plan().source().as_str(), record.plan_source);
+            assert_eq!(stored_scores(held.plan()), priorities(&data));
         }
     }
 
     #[test]
-    fn votes_and_a_mark_give_the_hand_counted_draws_under_both_early_terms() {
+    fn stored_weight_fixtures_keep_identical_bytes_through_the_program() {
         let mut db = Db::new();
-        let data = conversation(&mut db);
-        // P = 13/16 for both comments. One mark among two responses
-        // contributes 2/10 in one group. There is no embedding source.
-        let lift = (1.0 + 0.15 * (1.0 - (-0.4_f64).exp())).sqrt();
-        // In half units the fitted lengths are 2, 1, 2 in stored order.
-        let rms = 3.0_f64.sqrt();
-        for (early, x0, x1) in [
-            (EarlyTerm::Spread, 0.5, 0.0),
-            (
-                EarlyTerm::Extremity { n: 2, r: 1.0 },
-                1.0 / (1.0 + rms),
-                2.0 / (2.0 + rms),
-            ),
-        ] {
-            let s = config(&db, early);
-            db.python(4, &data);
-            let job = admit_pair(&db, &s);
-            // A later update, changed flags and lost live marks must not alter this job.
-            db.python(5, &json!({}));
-            db.su
-                .batch_execute(
-                    "UPDATE votes SET high_priority=false; UPDATE comments SET active=false",
-                )
-                .unwrap();
-            assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
-            let held = load_pair(&db, &s.pairs[0]);
-            assert_eq!(held.update().math_tick, Some(4));
-            let CachedPlan::Pair(pair) = held.plan() else {
-                panic!("wrong format")
-            };
-            assert_eq!(pair.scores().len(), 3);
-            let meta = pair.scores()[2].1;
-            assert_eq!((meta.early(), meta.later()), (49.0, 1.0));
-            // Smoothed side shares are 3/4 and 1/4, then 3/4 twice.
-            for (stage, column, a, b) in [
-                (0, Column::Early, (0.5 + x0) * lift, 0.5 + x1),
-                (1, Column::Later, (0.5 + 3.0_f64.sqrt() / 4.0) * lift, 1.25),
-            ] {
-                let first = a / (a + b);
-                for unit in [0.0, 0.5, 0.9] {
-                    let draw = pair.draw(&[0, 1], unit, Some(stage)).unwrap();
-                    let (tid, chance) = if unit < first {
-                        (0, first)
-                    } else {
-                        (1, 1.0 - first)
-                    };
-                    assert_eq!((draw.column(), draw.tid()), (column, tid));
-                    assert!((draw.probability() - chance).abs() < 1e-12);
-                    assert!((draw.pick().total() - 13.0 / 16.0 * (a + b)).abs() < 1e-12);
-                }
-            }
-            db.su
-                .batch_execute(
-                    "UPDATE votes SET high_priority=true WHERE pid=10 AND tid=0;
-                UPDATE comments SET active=true WHERE tid<3",
-                )
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn stored_weight_fixtures_keep_identical_bytes_with_paired_settings() {
-        let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
+        let (_, mut configured) = db.program(&[RuleConfig::StoredWeights1]);
         for (n, (name, doc)) in documents().into_iter().enumerate() {
             db.python(10 * (n as i64 + 1), &doc);
             let job = admit_one(&db);
@@ -3280,7 +3121,7 @@ mod paired {
             let expected = old
                 .run(&ctx, old.read(&mut db.login(), &ctx).unwrap())
                 .unwrap();
-            assert_eq!(run_queued(&mut worker(&db, &s)), [job.job_id]);
+            assert_eq!(run_queued(&mut configured), [job.job_id]);
             let result = db.result(job.job_id);
             assert_eq!(result.output, expected.output, "{name}");
             assert_eq!(
@@ -3299,13 +3140,12 @@ mod paired {
     #[test]
     fn dropped_notice_still_allows_a_cold_web_load() {
         let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
         db.python(2, &data);
-        let job = admit_pair(&db, &s);
+        let job = admit_one(&db);
         let (dsn, cut) = cut_once(&db, Cut::Notify);
         let mut w = db.worker_of(
-            Box::new(RoutingStep::configured(&s)),
+            Box::new(RoutingStep::new(SourceLimits::default())),
             &[("QUEUE_DATABASE_URL", &dsn)],
         );
         let notices = Arc::new(Notices::default());
@@ -3314,7 +3154,7 @@ mod paired {
         assert!(cut.load(Ordering::SeqCst));
         assert_eq!(counts(&notices), (0, 1, 0));
         drop(w);
-        let held = load_pair(&db, &s.pairs[0]);
+        let held = load(&db);
         assert_eq!(held.update().job_id, *job.job_id.as_bytes());
     }
 
@@ -3326,18 +3166,17 @@ mod paired {
     }
 
     #[test]
-    fn lease_lost_while_scoring_leaves_the_previous_pair_current() {
+    fn lease_lost_while_scoring_leaves_the_previous_result_current() {
         let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
         db.python(1, &data);
-        let first = admit_pair(&db, &s);
-        run_queued(&mut worker(&db, &s));
+        let first = admit_one(&db);
+        run_queued(&mut worker(&db));
         db.python(2, &data);
-        let second = admit_pair(&db, &s);
+        let second = admit_one(&db);
         let admin = url_for(&db.name, "postgres");
         let mut w = db.worker_with(Box::new(During {
-            inner: RoutingStep::configured(&s),
+            inner: RoutingStep::new(SourceLimits::default()),
             with: move |ctx: &JobContext| {
                 expire(&mut Client::connect(&admin, NoTls).unwrap(), ctx.job_id());
                 None
@@ -3366,20 +3205,19 @@ mod paired {
     fn restart_after_admission_claim_read_scoring_and_commit_recovers_from_postgres() {
         for stage in ["admission", "claim", "read", "score", "commit"] {
             let mut db = Db::new();
-            let s = config(&db, EarlyTerm::Spread);
             let data = conversation(&mut db);
             db.python(2, &data);
-            let initial = admit_pair(&db, &s);
+            let initial = admit_one(&db);
             let mut job = initial.clone();
             if stage != "admission" {
-                let mut w = worker(&db, &s);
+                let mut w = worker(&db);
                 let lease = w.claim().unwrap().unwrap();
                 assert_eq!(lease.job_id, initial.job_id);
                 if stage != "claim" {
                     let ctx = store::job_context(w.db().unwrap(), &lease)
                         .unwrap()
                         .unwrap();
-                    let step = RoutingStep::configured(&s);
+                    let step = RoutingStep::new(SourceLimits::default());
                     let read = step.read(w.db().unwrap(), &ctx).unwrap();
                     if stage != "read" {
                         let out = step.run(&ctx, read).unwrap();
@@ -3396,12 +3234,12 @@ mod paired {
                     expire(&mut db.su, initial.job_id);
                     assert_eq!(db.count("SELECT count(*) FROM math_routing_latest"), 0);
                     assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 0);
-                    job = admit_pair(&db, &s);
+                    job = admit_one(&db);
                     assert!(job.after_a_lost_job);
                     assert_eq!(job.capture_digest, initial.capture_digest);
                 }
             }
-            let mut fresh = worker(&db, &s);
+            let mut fresh = worker(&db);
             if stage == "commit" {
                 assert!(run_queued(&mut fresh).is_empty());
             } else {
@@ -3409,17 +3247,14 @@ mod paired {
             }
             drop(fresh);
             // No after-commit hook ran. A cold loader needs only the pointer.
-            assert_eq!(
-                load_pair(&db, &s.pairs[0]).update().job_id,
-                *job.job_id.as_bytes()
-            );
+            assert_eq!(load(&db).update().job_id, *job.job_id.as_bytes());
             assert_eq!(db.count("SELECT count(*) FROM math_job_results"), 1);
             let row = db.result(job.job_id);
             db.su
                 .batch_execute("DELETE FROM math_main; UPDATE comments SET active=false")
                 .unwrap();
             let ctx = db.context(job.job_id);
-            let step = RoutingStep::configured(&s);
+            let step = RoutingStep::new(SourceLimits::default());
             let read = step.read(&mut db.login(), &ctx).unwrap();
             let again = step.run(&ctx, read).unwrap();
             assert_eq!(row.output, again.output, "{stage}");
@@ -3431,13 +3266,12 @@ mod paired {
     #[test]
     fn competing_finishes_commit_one_result_and_one_pointer() {
         let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
         db.python(4, &data);
-        let job = admit_pair(&db, &s);
-        let lease = worker(&db, &s).claim().unwrap().unwrap();
+        let job = admit_one(&db);
+        let lease = worker(&db).claim().unwrap().unwrap();
         let ctx = db.context(job.job_id);
-        let step = RoutingStep::configured(&s);
+        let step = RoutingStep::new(SourceLimits::default());
         let read = step.read(&mut db.login(), &ctx).unwrap();
         let out = step.run(&ctx, read).unwrap();
         let barrier = std::sync::Barrier::new(2);
@@ -3465,16 +3299,15 @@ mod paired {
     #[test]
     fn newer_publication_rolls_back_the_entire_finish() {
         let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
         db.python(1, &data);
-        let first = admit_pair(&db, &s);
-        run_queued(&mut worker(&db, &s));
+        let first = admit_one(&db);
+        run_queued(&mut worker(&db));
         db.python(2, &data);
-        let second = admit_pair(&db, &s);
-        let lease = worker(&db, &s).claim().unwrap().unwrap();
+        let second = admit_one(&db);
+        let lease = worker(&db).claim().unwrap().unwrap();
         let ctx = db.context(second.job_id);
-        let step = RoutingStep::configured(&s);
+        let step = RoutingStep::new(SourceLimits::default());
         let read = step.read(&mut db.login(), &ctx).unwrap();
         let out = step.run(&ctx, read).unwrap();
         // Inject a higher publication order after the previous result was
@@ -3496,7 +3329,7 @@ mod paired {
             db.count("SELECT count(*) FROM polis_queue_logs WHERE stream='manifest'"),
             1
         );
-        let held = load_pair(&db, &s.pairs[0]);
+        let held = load(&db);
         assert_eq!(held.update().job_id, *first.job_id.as_bytes());
         assert_eq!(held.update().order_key, 9);
         assert_eq!(db.job_state(second.job_id), "running");
@@ -3505,10 +3338,9 @@ mod paired {
     #[test]
     fn pruned_capture_cannot_be_replaced_by_a_newer_math_update() {
         let mut db = Db::new();
-        let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
         db.python(1, &data);
-        let job = admit_pair(&db, &s);
+        let job = admit_one(&db);
         assert_eq!(
             db.su
                 .execute(
@@ -3520,7 +3352,7 @@ mod paired {
         );
         db.python(3, &data);
         assert_eq!(
-            worker(&db, &s).pass().unwrap(),
+            worker(&db).pass().unwrap(),
             Pass::Ran {
                 job_id: job.job_id,
                 outcome: Outcome::Failed {

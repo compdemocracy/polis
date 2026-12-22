@@ -16,7 +16,7 @@ fn check_settings(
     use polis_math_routing::settings::ENV_RULES;
     use polis_routing_plan::RuleConfig;
 
-    let single = RuleConfig::StoredWeights1.to_plain();
+    let rule = RuleConfig::StoredWeights1.to_plain();
     let settings = match program::load(&get) {
         Ok(Load::Ready(_, settings)) => settings,
         Ok(Load::Disabled) => return Err("scores_worker_configuration"),
@@ -26,29 +26,20 @@ fn check_settings(
             if get(ENV_RULES).is_some_and(|rules| {
                 rules
                     .split_once('\t')
-                    .is_some_and(|(rule, _)| rule.trim() == single)
+                    .is_some_and(|(text, _)| text.trim() == rule)
             }) {
                 return Err("stored_weights_count_policy");
             }
             return Err("scores_worker_configuration");
         }
     };
-    let rule = match (settings.rules.as_slice(), settings.pairs.as_slice()) {
-        ([RuleConfig::StoredWeights1], [])
-            if get(ENV_RULES).is_some_and(|rules| rules.trim() == single) =>
-        {
-            single
-        }
-        ([], [pair]) => pair.to_plain(),
-        _ => return Err("one_routing_rule_required"),
-    };
-    const EVERY_UPDATE: u32 = 1;
-    if settings.every_updates != EVERY_UPDATE {
-        return Err(if settings.pairs.is_empty() {
-            "stored_weights_need_every_update"
-        } else {
-            "paired_scores_need_every_update"
-        });
+    if settings.rules != [RuleConfig::StoredWeights1]
+        || get(ENV_RULES).is_none_or(|rules| rules.trim() != rule)
+    {
+        return Err("one_routing_rule_required");
+    }
+    if settings.every_updates != 1 {
+        return Err("stored_weights_need_every_update");
     }
     let mut input = std::io::BufReader::new(input);
     if !std::io::BufRead::fill_buf(&mut input)
@@ -71,24 +62,14 @@ fn check_settings(
         }
         // For stored weights a caller supplying a comparison must resolve
         // both scopes to internal ids first. A matching count is insufficient.
-        if settings.pairs.is_empty() {
-            let ids = scope
-                .split(',')
-                .map(|id| id.trim().parse::<i32>())
-                .collect::<Result<std::collections::BTreeSet<_>, _>>()
-                .map_err(|_| "scores_and_web_scopes_differ")?;
-            if ids != settings.conversations {
-                return Err("scores_and_web_scopes_differ");
-            }
+        let ids = scope
+            .split(',')
+            .map(|id| id.trim().parse::<i32>())
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+            .map_err(|_| "scores_and_web_scopes_differ")?;
+        if ids != settings.conversations {
+            return Err("scores_and_web_scopes_differ");
         }
-    }
-    if get("POLIS_JOBS_ROUTING_SHADOW_ENV").is_some_and(|s| !s.is_empty())
-        && settings
-            .conversations
-            .iter()
-            .any(|&zid| settings.approved_shadow(zid).is_none())
-    {
-        return Err("invalid_vector_source");
     }
     Ok(())
 }
@@ -122,7 +103,7 @@ fn main() {
 
 #[test]
 fn check_only_compares_the_worker_parser_with_the_two_effective_web_selections() {
-    let rule = polis_routing_draw::DivisiveGicParams::default().to_plain();
+    let rule = polis_routing_plan::RuleConfig::StoredWeights1.to_plain();
     let settings = std::collections::BTreeMap::from([
         ("POLIS_JOBS_ROUTING_WORKER", "1".to_owned()),
         ("QUEUE_DATABASE_URL", "postgresql://x@127.0.0.1:1/x".into()),
@@ -133,22 +114,11 @@ fn check_only_compares_the_worker_parser_with_the_two_effective_web_selections()
         ("POLIS_JOBS_ROUTING_RULES", rule.clone()),
     ]);
     assert!(check_settings(|k| settings.get(k).cloned(), std::io::empty()).is_ok());
-    let web = serde_json::json!([rule, rule, "test", "1", "1", "2example00", "2example00"]);
+    let web = serde_json::json!([rule, rule, "test", "1", "1", "1", "1"]);
     let check = |values: &std::collections::BTreeMap<&str, String>, web: &serde_json::Value| {
         check_settings(|k| values.get(k).cloned(), web.to_string().as_bytes())
     };
     assert!(check(&settings, &web).is_ok());
-    let mut explicit = settings.clone();
-    explicit.insert(
-        "POLIS_JOBS_ROUTING_RULES",
-        format!("{rule}\tbase-counts:lag-0"),
-    );
-    assert!(check(&explicit, &web).is_ok());
-    explicit.insert(
-        "POLIS_JOBS_ROUTING_RULES",
-        format!("{rule}\tbase-counts:lag-1"),
-    );
-    assert_eq!(check(&explicit, &web), Err("scores_worker_configuration"));
     for field in 0..7 {
         let mut missing = web.clone();
         missing[field] = serde_json::json!("");

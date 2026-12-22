@@ -135,18 +135,6 @@ fn sz<T>() -> u64 {
     size_of::<T>() as u64
 }
 
-pub(crate) fn pair_draw_reservation(candidates: usize) -> Option<u64> {
-    if candidates > crate::MAX_PLAN_CANDIDATES {
-        return Some(0);
-    }
-    let n = u64::try_from(candidates).ok()?;
-    let id = sz::<CommentId>();
-    let each = id.checked_add(2 * sz::<f64>())?;
-    map(n, id, 0)?
-        .checked_add(n.checked_mul(each)?)?
-        .checked_add(crate::plan::SOURCE_ID_BYTES + crate::plan::DRAW_FIXED)
-}
-
 /// The most readers `frames` opens: one per key it decodes (comment
 /// priorities; tids and the projection's `pca`; meta tids; group votes,
 /// group clusters and base clusters), with one to spare.

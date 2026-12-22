@@ -13,7 +13,7 @@ routing_report() {
     # argument, so keep the worker disabled in the check process.
     command=(bash -eo pipefail -c '
       selected=$("$@" --profile scores-worker config --format json |
-        jq -r ".services[\"scores-worker\"].environment.POLIS_JOBS_ROUTING_RULES // \"\" | contains(\"divisive-gic\") or contains(\"stored-weights\")")
+        jq -r ".services[\"scores-worker\"].environment.POLIS_JOBS_ROUTING_RULES // \"\" | contains(\"stored-weights\")")
       if [ "$selected" = false ]; then echo off; exit 0; fi
       [ "$selected" = true ] || exit 1
       exec "$@" exec -T -e POLIS_JOBS_ROUTING_WORKER=0 scores-worker polis-routing-jobs --check-routing-settings 1
@@ -47,10 +47,6 @@ routing_validation() {
        { grep -Eq "${setting}POLIS_JOBS_ROUTING_RULES${rule}stored-weights" .env 2>/dev/null &&
          grep -Eq "${setting}POLIS_API_POST_VOTES_STORED_WEIGHTS${requested}" .env; }; then
       if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
-    elif grep -Eq "${setting}POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS${requested}" .env 2>/dev/null &&
-         grep -Eq "${setting}(POLIS_JOBS_ROUTING_RULES|POLIS_API_(POST_VOTES|NEXT_COMMENT)_STORED_WEIGHTS_RULE)${rule}divisive-gic" .env; then
-      if [ "$POST_VOTES_SELECTED" = 1 ]; then routing_report polis-api-writers; fi
-      if [ "$NEXT_COMMENT_SELECTED" = 1 ]; then routing_report polis-api; fi
     fi
   fi
 }

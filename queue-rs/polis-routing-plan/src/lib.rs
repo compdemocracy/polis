@@ -7,9 +7,8 @@
 //! meta comments and the stored weights. Every frame of one read carries the
 //! same source id, made from the row's identity and a SHA-256 of the bytes.
 //!
-//! `Plan` builds the original stored format from these frames. `PairPlan`
-//! builds the second format from a capture with visibility and aggregate
-//! counts. Both delegate the draw to the draw crate.
+//! `Plan` builds the stored format from these frames and delegates the
+//! draw to the draw crate.
 //!
 //! The byte-accounted cache (`PlanCache`) is a pure state machine.
 //! The caller owns the lock around it, the shared handle
@@ -50,15 +49,8 @@ pub use neighbours::{
     Rebuilt, SetKey, build_neighbours, neighbour_build_bytes, pairing, update_neighbours,
 };
 pub use plan::{
-    BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, PairPlan,
-    Plan, PlanDraw, PlanKind, RuleConfig,
-};
-pub use polis_routing_draw::{
-    Column, DivisiveGicParams, MAX_PAIR_BYTES, PAIR_FORMAT, PairDraw, StoredPair, TicketPair,
-};
-pub use polis_routing_equation::{
-    Counts, CurrentGroupFrame, DivisiveGicInputs, EveryoneFrame, GroupId, MetaComments,
-    NearbyLimits, NeighbourLists, dilution,
+    BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, Plan,
+    PlanDraw, PlanKind, RuleConfig,
 };
 pub use projection::{FrameCounts, FrameNeeds, Frames, Projection};
 pub use refusal::{Key, SourceRefusal};
@@ -67,7 +59,7 @@ pub use scan::Tally;
 pub use stored::{
     MAX_STORED_BYTES, MAX_STORED_RULE_TEXT, STORED_FORMAT, StoredFloor, StoredPlan, StoredRefusal,
 };
-// Shared types for callers that build plans from the equation's inputs.
+// The draw over stored weights and its inputs.
 pub use polis_routing_equation::{
     Candidates, CommentId, DrawRefusal, Drawn, ParamSet, SourceId, StoredWeight, StoredWeights,
     Unit, stored_weights_1,

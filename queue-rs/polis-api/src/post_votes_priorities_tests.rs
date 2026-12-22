@@ -228,7 +228,7 @@ fn sustained_votes_keep_delivering_next_statements_above_lane_capacity() {
 #[cfg(not(debug_assertions))]
 #[test]
 #[ignore = "requires a dedicated Linux host with the writer CPU and memory limits"]
-fn sustained_votes_keep_delivering_with_a_refreshing_paired_loader() {
+fn sustained_votes_keep_delivering_with_a_refreshing_stored_loader() {
     let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
     let path = membership
         .lines()
@@ -244,7 +244,6 @@ fn sustained_votes_keep_delivering_with_a_refreshing_paired_loader() {
     let memory = std::fs::read_to_string(group.join("memory.max")).unwrap();
     assert_eq!(memory.trim().parse::<u64>().unwrap(), 256 * 1024 * 1024);
     sustained_votes(Series::Baseline);
-    sustained_votes(Series::Paired);
     sustained_votes(Series::Stored);
 }
 
@@ -252,13 +251,12 @@ fn sustained_votes_keep_delivering_with_a_refreshing_paired_loader() {
 enum Series {
     Ordinary,
     Baseline,
-    Paired,
     Stored,
 }
 
 #[cfg(not(debug_assertions))]
 fn sustained_votes(series: Series) {
-    use crate::routing_weights::start::pair_tests::sustained::Publication;
+    use crate::routing_weights::start::tests::sustained::Publication;
     // Judge the queue by this run's own full selections, not a machine's
     // absolute speed. At least 80% must reach their waiting participant in
     // each steady-state arrival cohort; selecting nothing cannot pass.
@@ -290,9 +288,7 @@ fn sustained_votes(series: Series) {
         state.post_votes.as_mut().unwrap().priorities =
             Arc::new(writer_priorities::Cache::with_max_bytes(64 * 1024 * 1024));
     }
-    let paired = matches!(series, Series::Paired);
     let publication = match series {
-        Series::Paired => Some(Publication::start(size as u32)),
         Series::Stored => Some(Publication::start_stored(&mut db.connect())),
         _ => None,
     };
@@ -304,7 +300,7 @@ fn sustained_votes(series: Series) {
     if matches!(series, Series::Stored) {
         println!("SUSTAINED_STORED_LOADER true");
     } else if !matches!(series, Series::Ordinary) {
-        println!("SUSTAINED_PAIRED_LOADER {paired}");
+        println!("SUSTAINED_STORED_LOADER false");
     }
     let now = (crate::clock::now_ms() / 1000.0) as u64;
     let tokens: Vec<String> = (2..=(total as i32 + 1))
@@ -395,25 +391,17 @@ fn sustained_votes(series: Series) {
             .collect();
         let sum = |i: usize| rows.values().map(|r| r[i]).sum::<usize>();
         if let Some(scores) = &app.post_votes_stored_weights {
-            let stats = if paired {
-                scores.pair_stats().unwrap()
-            } else {
-                scores.stored_stats().unwrap()
-            };
+            let stats = scores.stored_stats().unwrap();
             assert!(stats.installs.load(Ordering::Relaxed) > 1, "no refresh during votes");
             assert_eq!(stats.failures.load(Ordering::Relaxed), 0);
             let health = crate::routing_weights::replies::POST.health(scores);
             let counts: serde_json::Value = serde_json::from_str(&js::stringify(&health)).unwrap();
             println!("SUSTAINED_LOADER {counts}");
-            if paired {
-                assert!(counts["paired"].as_u64().unwrap() > 0, "no completed paired reply");
-            } else {
-                let returned = counts["stored"].as_u64().unwrap();
-                assert!(returned > 0, "no completed stored reply");
-                assert!(returned <= sum(0) as u64, "counted an unfinished stored reply");
-                assert!(returned * 5 >= sum(0) as u64 * 4,
-                    "only {returned} of {} completed replies used stored weights", sum(0));
-            }
+            let returned = counts["stored"].as_u64().unwrap();
+            assert!(returned > 0, "no completed stored reply");
+            assert!(returned <= sum(0) as u64, "counted an unfinished stored reply");
+            assert!(returned * 5 >= sum(0) as u64 * 4,
+                "only {returned} of {} completed replies used stored weights", sum(0));
             scores.stop();
             updates.unwrap().join().unwrap();
         }

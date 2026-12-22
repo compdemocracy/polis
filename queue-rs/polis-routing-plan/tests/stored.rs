@@ -834,3 +834,24 @@ fn read_refuses_the_remaining_reasons() {
         }
     }
 }
+
+// Re-encode the original stored bits directly. This check does not depend
+// on the local platform's floating-point math when building a new score.
+#[test]
+fn every_committed_original_plan_reencodes_byte_for_byte() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../polis-routing-draw/tests/fixtures/stored-draws-1.json"
+    ))
+    .unwrap();
+    let plans = fixture["plans"].as_array().unwrap();
+    assert_eq!(plans.len(), 6);
+    for plan in plans {
+        let (pairs, rest) = plan["stored"].as_str().unwrap().as_bytes().as_chunks::<2>();
+        assert!(rest.is_empty());
+        let bytes: Vec<u8> = pairs
+            .iter()
+            .map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap())
+            .collect();
+        assert_eq!(StoredPlan::read(&bytes).unwrap().to_stored(), bytes);
+    }
+}

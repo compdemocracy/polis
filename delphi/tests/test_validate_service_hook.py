@@ -117,37 +117,7 @@ def test_the_delphi_box_requires_the_services_the_real_hook_names(tmp_path):
     assert (tmp_path/'calls.ps').read_text().split() == ['delphi', 'math-python'] * 3 + ['delphi-derived-worker']
 
 
-@pytest.mark.parametrize("case", ["export", "quoted", "overridden", "unavailable"])
-def test_scores_check_uses_the_composed_rules(tmp_path, case):
-    from dotenv import dotenv_values
-
-    key = "POLIS_JOBS_ROUTING_RULES"
-    rule = '{"rule":"divisive-gic/1"}'
-    lines = {
-        "export": f"export {key}={rule}",
-        "quoted": f"{key}='{rule}'",
-        "overridden": f'{key}={rule}\n{key}={{"rule":"uniform"}}',
-        "unavailable": f"{key}={rule}",
-    }
-    record = tmp_path / ".env"
-    record.write_text(f"POLIS_JOBS_ROUTING_WORKER=1\n{lines[case]}\n")
-    env = dotenv_values(record, interpolate=False)
-    model = {"services": {"scores-worker": {"environment": env}}}
-    p = probe(tmp_path, role="delphi", writer_model=json.dumps(model),
-              config_status=int(case == "unavailable"))
-    assert p.returncode == 0, p.stderr
-    checks = tmp_path / "calls.check"
-    reports = [line for line in p.stdout.splitlines() if ": routing settings" in line]
-    if case in ("export", "quoted"):
-        assert checks.read_text().splitlines() == ["scores-worker"]
-        assert reports == ["scores-worker: routing settings ok"]
-    else:
-        assert not checks.exists()
-        assert reports == ([] if case == "overridden" else
-                           ["scores-worker: routing settings refused check_unavailable"])
-
-
-@pytest.mark.parametrize("case", ["job", "overridden", "unavailable"])
+@pytest.mark.parametrize("case", ["job", "export", "quoted", "overridden", "unavailable"])
 def test_stored_scores_check_reads_the_selected_worker_once(tmp_path, case):
     from dotenv import dotenv_values
 
@@ -156,6 +126,8 @@ def test_stored_scores_check_reads_the_selected_worker_once(tmp_path, case):
     other = rule.replace("stored-weights", "uniform")
     lines = {
         "job": f"export {key}='{rule}'",
+        "export": f"export {key}={rule}",
+        "quoted": f"{key}='{rule}'",
         "overridden": f"{key}={rule}\n{key}={other}",
         "unavailable": f"{key}={rule}",
     }
@@ -167,7 +139,7 @@ def test_stored_scores_check_reads_the_selected_worker_once(tmp_path, case):
     assert p.returncode == 0, p.stderr
     checks = tmp_path / "calls.check"
     reports = [line for line in p.stdout.splitlines() if ": routing settings" in line]
-    if case == "job":
+    if case in ("job", "export", "quoted"):
         assert checks.read_text().splitlines() == ["scores-worker"]
         assert reports == ["scores-worker: routing settings ok"]
     else:
@@ -190,7 +162,7 @@ def test_stored_validation_reports_the_selected_service_once(tmp_path, case, exp
     rule = '{"rule":"stored-weights/1","params":{},"terms":[]}'
     job = rule.replace("stored-weights", "uniform") if case == "different" else rule
     if case in ("mixed", "mixed_worker"):
-        job = json.dumps(rule + '\n{"rule":"divisive-gic/1"}')
+        job = json.dumps(rule + '\n{"rule":"uniform/1","params":{},"terms":[]}')
     lines = ["POLIS_JOBS_ROUTING_WORKER=1", f"POLIS_JOBS_ROUTING_RULES={job}"]
     if case == "off":
         lines = []

@@ -30,7 +30,7 @@
 //!   newest stopped or superseded chain's), and its output only when it is
 //!   no longer than the configured reader accepts. The output's
 //!   SHA-256 is checked, the stored plan read with the draw crate's reader
-//!   (`StoredPlan::read` or `HeldPlan::read_pair`), and its rule checked against the chain's
+//!   (`StoredPlan::read`), and its rule checked against the chain's
 //!   configured rule. A stored-weights/1 vote reply also needs the result's
 //!   math tick and last vote timestamp to match the post-commit read.
 //! - **Its own login, and nothing wider.** The connection logs in with the
@@ -59,15 +59,11 @@
 //! request.
 
 use super::cache::{HeldMeta, PlanRef, Poisoned, RoutingWeightsCache};
-#[cfg(all(test, feature = "db-tests"))]
-#[path = "pair_load_tests.rs"]
-mod pair_load_tests;
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::{HeldPlan, Refused, StatedUpdate, WeightsKey, retry_delay_ns};
 use polis_routing_draw::chain::{ChainKey, ChainState, NOTIFY_CHANNEL, Notice, routing_chain_key};
 use polis_routing_draw::{
-    DivisiveGicParams, MAX_PREFETCH_BYTES, MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, ParamSet,
-    SourceId, StoredPlan, rule_text_digest,
+    MAX_READ_PEAK_BYTES, MAX_STORED_BYTES, ParamSet, StoredPlan, rule_text_digest,
 };
 use postgres::Client;
 use sha2::{Digest as _, Sha256};
@@ -158,9 +154,7 @@ WITH want AS (SELECT * FROM unnest($2::int4[], $3::text[]) AS w(zid, chain_key))
 SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, r.order_key::int8 AS order_key, \
  r.output_sha256, r.chain_state, \
  CASE WHEN jsonb_typeof(r.facts->'math_tick') = 'number' \
- THEN left(r.facts->>'math_tick', 20) END AS math_tick, \
- CASE WHEN jsonb_typeof(r.facts->'plan_source') = 'string' \
- THEN left(r.facts->>'plan_source', 65) END AS plan_source \
+ THEN left(r.facts->>'math_tick', 20) END AS math_tick \
 FROM want w CROSS JOIN LATERAL ( \
  SELECT v.job_id, v.order_key, v.output_sha256, v.chain_state, v.facts \
  FROM public.math_routing_weights_latest v \
@@ -181,8 +175,6 @@ SELECT w.zid, w.chain_key, uuid_send(r.job_id) AS job_id, uuid_send(r.root_job_i
  THEN left(r.facts->>'last_vote_timestamp', 21) END AS last_vote_timestamp, \
  CASE WHEN jsonb_typeof(r.facts->'skipped_updates') = 'number' \
  THEN left(r.facts->>'skipped_updates', 20) END AS skipped_updates, \
- CASE WHEN jsonb_typeof(r.facts->'plan_source') = 'string' \
- THEN left(r.facts->>'plan_source', 65) END AS plan_source, \
  octet_length(r.output)::int8 AS output_len, \
  CASE WHEN octet_length(r.output) <= $4::int4 THEN r.output END AS output \
 FROM want w CROSS JOIN LATERAL ( \
@@ -264,10 +256,7 @@ impl Settings {
 pub(crate) struct Stats {
     // The last reason a plan could not be installed. Only the loader
     // writes it. A live reply reads it only after an unsuccessful lookup.
-    pub(super) pair: OnceLock<BTreeMap<i32, AtomicU8>>,
     pub(super) stored: OnceLock<BTreeMap<i32, AtomicU8>>,
-    pub(crate) different_rule_or_label: AtomicU64,
-    pub(crate) diagnostic_failures: AtomicU64,
     pub(crate) connects: AtomicU64,
     pub(crate) failures: AtomicU64,
     pub(crate) listens: AtomicU64,
@@ -300,11 +289,6 @@ pub(crate) enum Stage {
 /// Called at each stage on the loader's thread; production passes none.
 pub(crate) trait Hooks: Send {
     fn at(&mut self, _stage: Stage, _backend: i32) {}
-    fn diagnostic_statement(&self) -> &'static str {
-        "SELECT w.zid, EXISTS (SELECT 1 FROM public.math_routing_weights_latest v
-             WHERE v.env=$1 AND v.zid=w.zid AND v.chain_key<>w.chain_key) AS other
-             FROM unnest($2::int4[], $3::text[]) AS w(zid,chain_key)"
-    }
 }
 
 pub(crate) struct NoHooks;
@@ -344,7 +328,6 @@ struct DirtyRetry {
 
 /// The loader.
 pub(crate) struct Loader {
-    pair: Option<DivisiveGicParams>,
     connector: Connector,
     env: String,
     chains: BTreeMap<WeightsKey, Chain>,
@@ -387,7 +370,6 @@ impl Loader {
             let _ = stats.stored.set(stored);
         }
         Self {
-            pair: None,
             connector,
             env,
             chains,
@@ -403,19 +385,6 @@ impl Loader {
             dirty: BTreeMap::new(),
             refused_meta: BTreeMap::new(),
         }
-    }
-
-    pub(crate) fn with_pair(mut self, pair: Option<DivisiveGicParams>) -> Self {
-        if pair.is_some() {
-            self.stats.pair.get_or_init(|| {
-                self.chains
-                    .keys()
-                    .map(|key| (key.zid, AtomicU8::default()))
-                    .collect()
-            });
-        }
-        self.pair = pair;
-        self
     }
 
     pub(crate) fn stats(&self) -> Arc<Stats> {
@@ -553,8 +522,7 @@ impl Loader {
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
         let pass_started = Instant::now();
         let pass_deadline = pass_started + self.max_stale;
-        let absent = self
-            .read_bounded(client, &all, "connect", false, Some(pass_deadline))
+        self.read_bounded(client, &all, "connect", false, Some(pass_deadline))
             .inspect_err(|_| {
                 if self.last_verified.is_none() {
                     self.cache.set_stale(true);
@@ -569,7 +537,6 @@ impl Loader {
         self.last_verified = Some(pass_started);
         self.cache.set_verified_deadline(pass_deadline);
         *failures = 0;
-        self.diagnose_absent(client, &absent, pass_deadline);
         self.hooks.at(Stage::ReadAll, backend);
         let mut last_reconcile = Instant::now();
         loop {
@@ -646,64 +613,12 @@ impl Loader {
     fn missing(&self, key: &WeightsKey, reason: super::replies::Draw) {
         if let Some(value) = self
             .stats
-            .pair
+            .stored
             .get()
-            .or_else(|| self.stats.stored.get())
             .and_then(|listed| listed.get(&key.zid))
         {
             value.store(reason as u8, Ordering::Relaxed);
         }
-    }
-
-    // Diagnostics run only after installing changes and renewing verification.
-    // Stop on the first error and leave the rest for the next full pass.
-    fn diagnose_absent(&self, client: &mut Client, absent: &[WeightsKey], deadline: Instant) {
-        for batch in absent.chunks(64) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            if self.other_publications(client, batch, deadline).is_err() {
-                self.stats
-                    .diagnostic_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                break;
-            }
-        }
-    }
-
-    // A distinct chain key for this conversation in the same queue means
-    // another rule or math label. Ask only for existence, never its output.
-    fn other_publications(
-        &self,
-        client: &mut Client,
-        missing: &[WeightsKey],
-        deadline: Instant,
-    ) -> Result<(), Ended> {
-        let zids: Vec<_> = missing.iter().map(|k| k.zid).collect();
-        let names: Vec<_> = missing.iter().map(|k| k.chain_key.to_hex()).collect();
-        let until = Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT;
-        client.set_deadline(Some(deadline.min(until)));
-        let rows = client.query(
-            self.hooks.diagnostic_statement(),
-            &[&self.env, &zids, &names],
-        );
-        client.set_deadline(None);
-        for row in rows? {
-            let zid: i32 = row.try_get("zid")?;
-            let other: bool = row.try_get("other")?;
-            if let Some(state) = self.stats.pair.get().and_then(|m| m.get(&zid)) {
-                let reason = if other {
-                    self.stats
-                        .different_rule_or_label
-                        .fetch_add(1, Ordering::Relaxed);
-                    super::replies::Draw::DifferentRuleOrLabel
-                } else {
-                    super::replies::Draw::NoPair
-                };
-                state.store(reason as u8, Ordering::Relaxed);
-            }
-        }
-        Ok(())
     }
 
     /// Periodic metadata-only reconciliation by primary key through
@@ -714,7 +629,6 @@ impl Loader {
         let pass_deadline = pass_started + self.max_stale;
         let all: Vec<WeightsKey> = self.chains.keys().copied().collect();
         let mut changed = Vec::new();
-        let mut absent = Vec::new();
         for batch in all.chunks(64) {
             self.check_pass_budget(Some(pass_deadline))?;
             let zids: Vec<i32> = batch.iter().map(|k| k.zid).collect();
@@ -728,7 +642,7 @@ impl Loader {
             for row in &rows {
                 let Some(key) = row_key(row) else { continue };
                 seen.insert(key);
-                let Some(meta) = self.metadata(row) else {
+                let Some(meta) = Self::metadata(row) else {
                     self.missing(&key, super::replies::Draw::Invalid);
                     let _ = self.cache.evict(&key)?;
                     self.refused_meta.remove(&key);
@@ -751,28 +665,18 @@ impl Loader {
             }
             for key in batch {
                 if !seen.contains(key) {
-                    self.missing(key, super::replies::Draw::NoPair);
-                    if self.pair.is_some() {
-                        absent.push(*key);
-                    }
+                    self.missing(key, super::replies::Draw::NoPlan);
                     self.refused_meta.remove(key);
                     let _ = self.cache.evict(key)?;
                 }
             }
         }
         if !changed.is_empty() {
-            absent.extend(self.read_bounded(
-                client,
-                &changed,
-                "reconcile",
-                false,
-                Some(pass_deadline),
-            )?);
+            self.read_bounded(client, &changed, "reconcile", false, Some(pass_deadline))?;
         }
         self.check_pass_budget(Some(pass_deadline))?;
         self.last_verified = Some(pass_started);
         self.cache.set_verified_deadline(pass_deadline);
-        self.diagnose_absent(client, &absent, pass_deadline);
         Ok(())
     }
 
@@ -786,15 +690,13 @@ impl Loader {
         trigger: &str,
         allow_evict_on_pressure: bool,
         pass_deadline: Option<Instant>,
-    ) -> Result<Vec<WeightsKey>, Ended> {
-        let mut absent = Vec::new();
+    ) -> Result<(), Ended> {
         let aside = self.read_once(
             client,
             keys,
             trigger,
             allow_evict_on_pressure,
             pass_deadline,
-            &mut absent,
         )?;
         for key in aside {
             self.check_pass_budget(pass_deadline)?;
@@ -804,10 +706,9 @@ impl Loader {
                 trigger,
                 allow_evict_on_pressure,
                 pass_deadline,
-                &mut absent,
             )?;
         }
-        Ok(absent)
+        Ok(())
     }
 
     fn read_once(
@@ -817,19 +718,12 @@ impl Loader {
         trigger: &str,
         allow_evict_on_pressure: bool,
         pass_deadline: Option<Instant>,
-        absent: &mut Vec<WeightsKey>,
     ) -> Result<Vec<WeightsKey>, Ended> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
         self.check_pass_budget(pass_deadline)?;
-        // Keep the original reservation for loaders serving only /1.
-        let limit = if self.pair.is_some() {
-            MAX_PREFETCH_BYTES
-        } else {
-            MAX_STORED_BYTES
-        };
-        let per_row = u64::try_from(limit)
+        let per_row = u64::try_from(MAX_STORED_BYTES)
             .unwrap_or(u64::MAX)
             .saturating_add(ROW_OVERHEAD);
         let all = per_row
@@ -866,7 +760,7 @@ impl Loader {
         };
         let zids: Vec<i32> = keys.iter().map(|k| k.zid).collect();
         let chain_keys: Vec<String> = keys.iter().map(|k| k.chain_key.to_hex()).collect();
-        let max = i32::try_from(limit).unwrap_or(i32::MAX);
+        let max = i32::try_from(MAX_STORED_BYTES).unwrap_or(i32::MAX);
         let io_dl = match pass_deadline {
             Some(dl) => (Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT).min(dl),
             None => Instant::now() + STATEMENT_TIMEOUT + IO_TIMEOUT,
@@ -885,7 +779,7 @@ impl Loader {
             }
             let Some(held) = self.held(row) else {
                 if let Some(key) = rk {
-                    let reason = match self.metadata(row) {
+                    let reason = match Self::metadata(row) {
                         Some(meta) if meta.chain_state != ChainState::Active => {
                             super::replies::Draw::Inactive
                         }
@@ -897,7 +791,7 @@ impl Loader {
                     // corrupt plan bytes, or rule mismatch).
                     let _ = cache.evict(&key)?;
                     self.dirty.remove(&key);
-                    if let Some(meta) = self.metadata(row) {
+                    if let Some(meta) = Self::metadata(row) {
                         self.refused_meta.insert(key, meta);
                     } else {
                         self.refused_meta.remove(&key);
@@ -907,7 +801,7 @@ impl Loader {
                 continue;
             };
             let key = *held.key();
-            self.missing(&key, super::replies::Draw::NoPair);
+            self.missing(&key, super::replies::Draw::NoPlan);
             let charge = held.charge();
             let meta = HeldMeta::of(&held);
             let mut part = cache.reserve(charge)?;
@@ -976,10 +870,7 @@ impl Loader {
         let mut without = 0u64;
         for key in keys.iter().filter(|k| !found.contains(*k)) {
             without += 1;
-            self.missing(key, super::replies::Draw::NoPair);
-            if self.pair.is_some() && pass_deadline.is_some() {
-                absent.push(*key);
-            }
+            self.missing(key, super::replies::Draw::NoPlan);
             self.dirty.remove(key);
             self.refused_meta.remove(key);
             let _ = cache.evict(key)?;
@@ -1058,29 +949,19 @@ impl Loader {
         (self.log)(&line.to_string());
     }
 
-    // The worker publishes the full capture SHA-256 separately in facts.
-    // Both queries take one extra character so an overlong value cannot pass
-    // as its own 64-character prefix.
-    fn metadata(&self, row: &postgres::Row) -> Option<HeldMeta> {
-        let digest = |field: &str| {
-            ChainKey::parse_hex(row.try_get::<_, &str>(field).ok()?).map(|key| *key.as_bytes())
-        };
+    fn metadata(row: &postgres::Row) -> Option<HeldMeta> {
+        let digest = ChainKey::parse_hex(row.try_get("output_sha256").ok()?)?;
         Some(HeldMeta {
             job_id: row.try_get::<_, &[u8]>("job_id").ok()?.try_into().ok()?,
-            output_sha256: digest("output_sha256")?,
+            output_sha256: *digest.as_bytes(),
             chain_state: ChainState::parse(row.try_get("chain_state").ok()?)?,
-            source: if self.pair.is_some() {
-                Some(digest("plan_source")?)
-            } else {
-                None
-            },
         })
     }
 
     /// Decode before reserving the plan's charge or locking for installation.
     fn held(&self, row: &postgres::Row) -> Option<PlanRef> {
         let chain = self.chains.get(&row_key(row)?)?;
-        let meta = self.metadata(row)?;
+        let meta = Self::metadata(row)?;
         if meta.chain_state != ChainState::Active {
             return None;
         }
@@ -1097,13 +978,7 @@ impl Loader {
             skipped_updates: skipped_updates(row),
             chain_state: meta.chain_state,
         };
-        let held = decode_plan(
-            chain,
-            update,
-            row.try_get("output").ok()?,
-            meta.source,
-            self.pair.as_ref(),
-        )?;
+        let held = decode_plan(chain, update, row.try_get("output").ok()?)?;
         // Older results can still be observed. Without a valid vote
         // time they cannot supply a stored-weights/1 vote reply.
         let plan = PlanRef::new(held);
@@ -1118,24 +993,7 @@ impl Loader {
     }
 }
 
-pub(super) fn decode_plan(
-    chain: &Chain,
-    update: StatedUpdate,
-    output: &[u8],
-    source: Option<[u8; 32]>,
-    pair: Option<&DivisiveGicParams>,
-) -> Option<HeldPlan> {
-    if let Some(params) = pair {
-        let source = SourceId::new(polis_routing_draw::chain::hex(&source?)).ok()?;
-        return HeldPlan::read_pair(
-            chain.key(),
-            update,
-            &chain.math_env,
-            output,
-            &source,
-            params,
-        );
-    }
+pub(super) fn decode_plan(chain: &Chain, update: StatedUpdate, output: &[u8]) -> Option<HeldPlan> {
     if Sha256::digest(output).as_slice() != update.output_sha256 {
         return None;
     }

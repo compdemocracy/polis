@@ -1,3 +1,0 @@
-{
-  "divisive-gic/1": "{\"rule\":\"divisive-gic/1\",\"params\":{\"h\":8,\"a\":1.0,\"p\":0.25,\"o\":0.5,\"w\":1.0,\"m\":49.0,\"d\":20,\"alpha\":0.5,\"kappa\":20.0,\"e\":1.0,\"c\":3.0,\"b\":0.15,\"l\":0.6,\"s\":1.0,\"form\":\"rate\",\"combine\":\"geomean\",\"usual_rate\":\"current\",\"k\":10,\"source_policy\":\"delphi-shadow\",\"model\":\"ibm-granite/granite-embedding-311m-multilingual-r2@44399559930365213510b1ee2eb15ded83374f0e:384\",\"early\":\"spread\"},\"terms\":[]}"
-}

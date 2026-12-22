@@ -712,23 +712,11 @@ fn health_response(
         "nextCommentFallback",
         js::Js::Num(app.next_comment_fallback.load(Ordering::Relaxed) as f64),
     );
-    for (name, scores, counts) in [
-        (
-            "postVotesStoredWeights",
-            &app.post_votes_stored_weights,
-            &routing_weights::replies::POST,
-        ),
-        (
-            "nextCommentStoredWeights",
-            &app.next_comment_stored_weights,
-            &routing_weights::replies::GET,
-        ),
+    for (name, counts) in [
+        ("postVotesStoredWeights", &routing_weights::replies::POST),
+        ("nextCommentStoredWeights", &routing_weights::replies::GET),
     ] {
-        if let Some(scores) = scores
-            && scores.pair_stats().is_some()
-        {
-            body.set(name, counts.health(scores));
-        } else if let Some(section) = counts.refusal() {
+        if let Some(section) = counts.refusal() {
             body.set(name, section);
         }
     }

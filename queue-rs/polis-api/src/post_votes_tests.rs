@@ -828,10 +828,6 @@ mod translations;
 #[path = "post_votes_candidate_tests.rs"]
 mod candidates;
 
-#[cfg(feature = "db-tests")]
-#[path = "post_votes_paired_tests.rs"]
-mod paired;
-
 #[path = "post_votes_stored_reply_tests.rs"]
 mod stored_reply;
 

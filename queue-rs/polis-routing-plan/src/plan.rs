@@ -34,7 +34,7 @@ pub use polis_routing_draw::{Fallback, PlanDraw};
 
 /// The longest source id the library admits (`SourceId::new`), charged for
 /// every source id a plan or a receipt holds.
-pub(crate) const SOURCE_ID_BYTES: u64 = 128;
+const SOURCE_ID_BYTES: u64 = 128;
 
 /// A receipt clones at most this many source ids: the input source, the
 /// weights source, and the provenance's base counts, extremity, groups and
@@ -44,10 +44,12 @@ const RECEIPT_SOURCE_IDS: u64 = 6;
 /// A fixed allowance per draw for what the formula does not list by name
 /// (the allocator's rounding is not counted by the allocator; this covers
 /// small allocations of the library's receipt this crate cannot see).
-pub(crate) const DRAW_FIXED: u64 = 1024;
+const DRAW_FIXED: u64 = 1024;
 
-/// Configurations for the original stored format. Rules requiring previous
-/// counts or a paired capture cannot be built from this projection.
+/// The rule and policy pairs a plan can be built for. Closed: every other
+/// pair is `BuildRefusal::Unsupported`, including every `/1` computed rule,
+/// whose base counts need the previous update, which one stored math result
+/// does not hold.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RuleConfig {
     /// `stored-weights/1`: today's draw over the stored map.
@@ -78,8 +80,7 @@ impl RuleConfig {
             | ParamSet::SymmetricGic1(_)
             | ParamSet::SymmetricGicFloor1(_)
             | ParamSet::Symmetric2(_)
-            | ParamSet::SymmetricGic2(_)
-            | ParamSet::DivisiveGic1(_) => return Err(BuildRefusal::Unsupported),
+            | ParamSet::SymmetricGic2(_) => return Err(BuildRefusal::Unsupported),
         };
         // One spelling per configuration, so its identity is its text.
         if set.to_plain() != plain {
@@ -203,66 +204,6 @@ pub enum PlanKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     variant: Variant,
-}
-
-/// A paired plan needs a full capture, beyond the original projection.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PairPlan(pub(crate) crate::StoredPair);
-
-impl PairPlan {
-    /// Score a capture and move both columns into the plan. The group frame
-    /// must name the full capture, even before any groups exist.
-    pub fn from_counts(
-        params: &crate::DivisiveGicParams,
-        inputs: &crate::DivisiveGicInputs<'_>,
-    ) -> Result<Self, BuildRefusal> {
-        if inputs.visible.len() > MAX_PLAN_CANDIDATES {
-            return Err(BuildRefusal::WeightsRefused);
-        }
-        let scores = polis_routing_equation::divisive_gic_1(params, inputs)
-            .map_err(|_| BuildRefusal::WeightsRefused)?;
-        crate::StoredPair::from_scores(params, inputs.groups.source(), scores)
-            .map(Self)
-            .map_err(|_| BuildRefusal::WeightsRefused)
-    }
-
-    /// Build from finished (comment id, early, later) rows in ascending id order.
-    pub fn build(
-        params: &crate::DivisiveGicParams,
-        source: &SourceId,
-        scores: &[(CommentId, f64, f64)],
-    ) -> Result<Self, crate::StoredRefusal> {
-        if scores.len() > MAX_PLAN_CANDIDATES {
-            return Err(crate::StoredRefusal::TooLarge);
-        }
-        let mut rows = Vec::with_capacity(scores.len());
-        for &(id, early, later) in scores {
-            let pair =
-                crate::TicketPair::new(early, later).ok_or(crate::StoredRefusal::InvalidWeight)?;
-            rows.push((id, pair));
-        }
-        crate::StoredPair::from_scores(params, source, rows).map(Self)
-    }
-
-    pub fn pair(&self) -> &crate::StoredPair {
-        &self.0
-    }
-
-    pub fn draw(
-        &self,
-        candidates: &[i32],
-        unit: f64,
-        stage: Option<i64>,
-    ) -> Result<crate::PairDraw, Fallback> {
-        self.0.draw(candidates, unit, stage)
-    }
-
-    /// Upper bound on a draw's allocations. The stable draw refuses
-    /// absorption, so only the ids, duplicate check, tickets, running
-    /// sums and receipt source need room.
-    pub fn draw_reservation(candidates: usize) -> Option<u64> {
-        crate::reserve::pair_draw_reservation(candidates)
-    }
 }
 
 fn excludes_meta(plan: &FloorPlan) -> bool {

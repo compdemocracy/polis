@@ -11,9 +11,10 @@
 //!   `polis_math_worker` with a 2 s statement timeout and a 1 s lock timeout
 //!   (the due query's on the primary, the captures' on the replica when one
 //!   is configured).
-//! - `capture`: the original seven keys or the paired rule's repeatable
-//!   snapshot of counts, current visibility, marks, components and an
-//!   optional embedding receipt. No participant id is stored.
+//! - `capture`: routing's own capture, one statement over one `math_main`
+//!   row reading only the seven keys the routing plan reads, each
+//!   `base-clusters` members list counted and never named: no participant id
+//!   leaves the database or is stored.
 //! - `due`: the due query, one statement over stored rows (the Python
 //!   engine's `math_main` row under the served label, the chain records,
 //!   their admissions and results, five columns of the queue's jobs), and the
@@ -36,10 +37,10 @@
 //!
 //! The participation path stays clear: every read here is a plain `SELECT`
 //! on the worker's own read-only sessions (`ACCESS SHARE` only, on
-//! math, queue and participation tables), released before reduction or scoring.
-//! Every write is on the queue's tables (through the queue's own
+//! `math_main` and the math and queue tables), released before anything is
+//! decoded; every write is on the queue's tables (through the queue's own
 //! functions) and migration 000051's tables, which no vote, comment or
-//! next-comment request reads.
+//! next-comment request reads. No vote is read here.
 //!
 //! The boxes keep nothing: what is due, what was refused and which chain is
 //! active are rows in Postgres.
@@ -47,13 +48,10 @@ pub mod admission;
 pub mod capture;
 pub mod decode;
 pub mod due;
-pub mod embeddings;
-mod marks;
 pub mod program;
 pub mod read_pool;
 pub mod settings;
 pub mod step;
-mod visible;
 
 pub use polis_queue_adapter::jobs::math::MathKind;
 
@@ -62,9 +60,9 @@ pub const KIND: MathKind = MathKind::RoutingWeights;
 
 /// The code identity of this build of the routing weights job: SHA-256, as
 /// 64 lowercase hex, over the sources of the crates that decide what a
-/// routing job computes (this crate, `polis-routing-plan` and
-/// `polis-routing-equation`: each one's `Cargo.toml`, build script and
-/// `src/`), taken by this crate's build script. One constant for the
+/// routing job computes (this crate, `polis-routing-plan`,
+/// `polis-routing-equation` and `polis-routing-draw`) including each
+/// crate's `Cargo.toml`, build script and `src/`. One constant for the
 /// admission's record, the due rule's comparison and the run's reported
 /// `Output.code_digest`: the run must report exactly this value, or every
 /// pass would supersede the chain it just completed.

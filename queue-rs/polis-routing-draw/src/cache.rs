@@ -8,10 +8,10 @@
 //! key (the math update the weights were computed from), the output's digest
 //! and the chain's state as of the read.
 //!
-//! The loader supplies a decoded `StoredPlan` or the publication bytes
-//! and identity to validate a `StoredPair`. No score is computed here.
-//! Nothing here keeps time. A lookup misses only when no plan is held
-//! for its chain.
+//! Nothing here computes a weight, builds a plan or reads a math result; a
+//! plan enters only as a `StoredPlan` read from stored bytes. Nothing here
+//! keeps time: no plan is held back or dropped because time passed, and a
+//! lookup misses only when no plan is held for its chain.
 //!
 //! This module is pure, like the rest of the crate. It has no lock, no thread
 //! and no clock: every method takes `&mut self` or `&self`. The caller owns
@@ -26,10 +26,8 @@
 //! charge, and only [`PlanCache::reclaim_one`], which the loader calls, hands
 //! one back for destruction, and only once the cache's reference is the last.
 
-use crate::chain::{ChainKey, ChainState, routing_chain_key};
-use crate::stored::{MAX_PAIR_BYTES, StoredPair, StoredPlan};
-use crate::types::SourceId;
-use crate::{Fallback, PlanDraw};
+use crate::chain::{ChainKey, ChainState};
+use crate::stored::StoredPlan;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -99,71 +97,12 @@ pub struct StatedUpdate {
 pub struct HeldPlan {
     key: WeightsKey,
     update: StatedUpdate,
-    plan: CachedPlan,
-}
-
-/// The format stays explicit. A caller without a stage cannot draw a pair.
-// Keep the original plan inline with its existing allocation and charge.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq)]
-pub enum CachedPlan {
-    Single(StoredPlan),
-    Pair(StoredPair),
-}
-
-impl CachedPlan {
-    pub fn draw(&self, candidates: &[i32], unit: f64) -> Result<PlanDraw, Fallback> {
-        match self {
-            Self::Single(plan) => plan.draw(candidates, unit),
-            Self::Pair(_) => Err(Fallback::MissingStage),
-        }
-    }
-
-    pub fn charged_bytes(&self) -> u64 {
-        match self {
-            Self::Single(plan) => plan.charged_bytes(),
-            // The cache holds the larger of the two variants inline.
-            Self::Pair(plan) => plan
-                .charged_bytes()
-                .saturating_add((size_of::<Self>() - size_of::<StoredPair>()) as u64),
-        }
-    }
+    plan: StoredPlan,
 }
 
 impl HeldPlan {
     pub fn new(key: WeightsKey, update: StatedUpdate, plan: StoredPlan) -> Self {
-        Self {
-            key,
-            update,
-            plan: CachedPlan::Single(plan),
-        }
-    }
-    /// Verify the entire output before accepting a pair into the cache.
-    /// The chain binds its rule to the conversation and served math label.
-    pub fn read_pair(
-        key: WeightsKey,
-        update: StatedUpdate,
-        math_env: &str,
-        output: &[u8],
-        source: &SourceId,
-        params: &crate::DivisiveGicParams,
-    ) -> Option<Self> {
-        if update.chain_state != ChainState::Active
-            || update.math_tick.is_none_or(|tick| tick < 0)
-            || output.len() > MAX_PAIR_BYTES
-            || Sha256::digest(output).as_slice() != update.output_sha256
-        {
-            return None;
-        }
-        let plan = StoredPair::read(output, source, params).ok()?;
-        if key.chain_key != routing_chain_key(key.zid, math_env, plan.rule_digest()) {
-            return None;
-        }
-        Some(Self {
-            key,
-            update,
-            plan: CachedPlan::Pair(plan),
-        })
+        Self { key, update, plan }
     }
     pub fn key(&self) -> &WeightsKey {
         &self.key
@@ -171,7 +110,7 @@ impl HeldPlan {
     pub fn update(&self) -> &StatedUpdate {
         &self.update
     }
-    pub fn plan(&self) -> &CachedPlan {
+    pub fn plan(&self) -> &StoredPlan {
         &self.plan
     }
     /// What holding it costs: the plan's own charge and `ENTRY_OVERHEAD`.

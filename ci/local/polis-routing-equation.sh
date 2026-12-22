@@ -142,6 +142,15 @@ if [ -z "$BASE" ]; then
   if [ -n "${GITHUB_BASE_REF:-}" ]; then BASE="origin/$GITHUB_BASE_REF"; else BASE=origin/edge; fi
 fi
 MERGE_BASE="$(git -C "$CHECK_ROOT" merge-base "$BASE" HEAD 2>/dev/null)" || fail "cannot find the base $BASE (fetch it; the check never skips)"
+# One rule was retired with all its fixtures. Accept only that exact
+# transition, including the checksum list. Both complete directories must
+# match their published trees. All other changes use the usual comparison.
+ADDITION=ae97ea80e65db81a2b1334378e298f93e56d7397
+if git -C "$CHECK_ROOT" diff --quiet "$MERGE_BASE" "$ADDITION" -- "$CRATE/tests/golden" "$CRATE/tests/fixtures" &&
+   git -C "$CHECK_ROOT" diff --quiet "$ADDITION^" -- "$CRATE/tests/golden" "$CRATE/tests/fixtures"; then
+  echo "verified the exact removal of the retired rule's fixtures"
+  MERGE_BASE="$ADDITION^"
+fi
 # Two files are exempt: the binding, which moves to a new rule version in the
 # change that adds that version's fixture, and the checksum list, which may
 # only grow (checked below).
@@ -149,7 +158,7 @@ CHANGED="$(git -C "$CHECK_ROOT" diff --name-status --diff-filter=MDR "$MERGE_BAS
   ":(exclude)$CRATE/tests/fixtures/SHA256SUMS" ":(exclude)$CRATE/tests/fixtures/CURRENT_PYTHON_RULE")"
 [ -z "$CHANGED" ] || fail "golden or fixture files changed against $BASE (add a new rule version instead):
 $CHANGED"
-echo "unchanged-fixture rule: nothing modified, deleted or renamed against $BASE"
+echo "unchanged-fixture rule: all retained fixtures match $BASE"
 REMOVED="$(git -C "$CHECK_ROOT" diff --unified=0 "$MERGE_BASE" -- "$CRATE/tests/fixtures/SHA256SUMS" | grep -E '^-[^-]' || true)"
 [ -z "$REMOVED" ] || fail "tests/fixtures/SHA256SUMS lost or changed a line against $BASE (it may only grow):
 $REMOVED"

@@ -13,40 +13,10 @@ fn the_hook_uses_the_library_text_for_stored_weights() {
 }
 
 #[test]
-fn the_job_and_each_web_reply_can_be_staged_and_cleared_independently() {
+fn the_job_and_vote_reply_can_be_staged_and_cleared() {
     type Settings = BTreeMap<String, String>;
-    let rule = DivisiveGicParams::default().to_plain();
-    let mut both = Settings::new();
-    for (key, value) in [
-        ("DATABASE_URL", "postgres://app@db.invalid/test"),
-        (
-            "POLIS_API_POST_VOTES_DATABASE_URL",
-            "postgres://app@db.invalid/test",
-        ),
-        (
-            "POLIS_API_NEXT_COMMENT_DATABASE_URL",
-            "postgres://next@db.invalid/test",
-        ),
-        (load::ENV_DATABASE_URL, "postgres://reader@db.invalid/test"),
-        (load::ENV_PASSWORD_FILE, "/run/secrets/routing-weights"),
-        (load::ENV_CACHE_BYTES, "67108864"),
-        ("POLIS_API_NEXT_COMMENT_READS", "1"),
-        ("RUST_API_ROUTES", "postVotes,nextComment"),
-        (CONVERSATIONS_SETTING, "2example00"),
-        ("POLIS_JOBS_ROUTING_WORKER", "1"),
-        ("POLIS_JOBS_ROUTING_CONVERSATIONS", "1"),
-        ("MATH_ENV", "python"),
-        ("POLIS_ROUTING_QUEUE_ENV", "test"),
-        (start::ENV_QUEUE_ENV, "test"),
-    ] {
-        both.insert(key.into(), value.into());
-    }
-    for key in [POST, GET] {
-        both.insert(key.into(), "1".into());
-        both.insert(format!("{key}_CONVERSATIONS"), "2example00".into());
-        both.insert(format!("{key}_RULE"), rule.clone());
-    }
-    both.insert(RULES.into(), rule.clone());
+    let rule = ParamSet::StoredWeights1.to_plain();
+    let both = super::tests::stored_settings();
 
     // Exercise the validation hook's real output and status. Only the
     // container boundary and the mount/CA check are replaced here.
@@ -59,47 +29,38 @@ fn the_job_and_each_web_reply_can_be_staged_and_cleared_independently() {
         .split_once("# The Delphi box")
         .unwrap()
         .0;
-    let run = |values: &Settings, expected: [bool; 2], reason: Option<&str>| {
+    let run = |values: &Settings, expected: bool, reason: Option<&str>| {
         let record = values
             .iter()
             .map(|(key, value)| format!("{key}={value}\n"))
             .collect::<String>();
         std::fs::write(dir.join(".env"), &record).unwrap();
         let mut expected_report = String::new();
-        let mut answers = Vec::new();
-        let with_get = values.contains_key("POLIS_API_NEXT_COMMENT_READS");
-        for (index, service) in ["polis-api-writers", "polis-api"].iter().enumerate() {
-            let get = |k: &str| match k {
-                "POLIS_API_POST_VOTES" if index == 0 => Some("1".into()),
-                "POLIS_API_NEXT_COMMENT_READS" if index == 0 => None,
-                _ => values.get(k).cloned(),
-            };
-            let selected = get(if index == 0 { POST } else { GET }).as_deref() == Some("1");
-            let result = check(&get, || Ok(()));
-            let counts = replies::Counts::default();
-            let (log, lines) = start::tests::lines();
-            let serving = admit(result, Some(&counts), log) && selected;
-            assert_eq!(serving, expected[index], "{service}: {result:?}");
-            let lines = lines.lock().unwrap();
-            assert_eq!(lines.len(), usize::from(reason.is_some()));
-            let line = if let Some(reason) = reason {
-                assert_eq!(
-                    lines[0],
-                    serde_json::json!({"event":"routing_weights_not_started","reason":reason})
-                );
-                assert_eq!(
-                    crate::js::stringify(&counts.refusal().unwrap()),
-                    format!("{{\"reason\":\"{reason}\"}}")
-                );
-                format!("routing settings refused {reason}")
-            } else {
-                assert!(counts.refusal().is_none());
-                "routing settings ok".to_owned()
-            };
-            answers.push(verdict(result));
-            if values.contains_key(POST) && (index == 0 || with_get) {
-                expected_report.push_str(&format!("{service}: {line}\n"));
-            }
+        let get = |k: &str| values.get(k).cloned();
+        let selected = get(POST).as_deref() == Some("1");
+        let result = check(&get, || Ok(()));
+        let counts = replies::Counts::default();
+        let (log, lines) = start::tests::lines();
+        let serving = admit(result, Some(&counts), log) && selected;
+        assert_eq!(serving, expected, "{result:?}");
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), usize::from(reason.is_some()));
+        let line = if let Some(reason) = reason {
+            assert_eq!(
+                lines[0],
+                serde_json::json!({"event":"routing_weights_not_started","reason":reason})
+            );
+            assert_eq!(
+                crate::js::stringify(&counts.refusal().unwrap()),
+                format!("{{\"reason\":\"{reason}\"}}")
+            );
+            format!("routing settings refused {reason}")
+        } else {
+            assert!(counts.refusal().is_none());
+            "routing settings ok".to_owned()
+        };
+        if values.contains_key(POST) {
+            expected_report.push_str(&format!("polis-api-writers: {line}\n"));
         }
         // Validate both fleets against the same record, with no web
         // settings passed into the scores job.
@@ -112,7 +73,6 @@ timeout() {{
   case "$*" in
     *scores-worker*) echo "routing settings ok" ;;
     *polis-api-writers*) echo "$VOTE" ;;
-    *polis-api*) echo "$GET" ;;
     *) return 1 ;;
   esac
 }}
@@ -126,46 +86,38 @@ routing_validation"#
         let output = Command::new("bash")
             .args(["-c", &script])
             .current_dir(&dir)
-            .env("VOTE", &answers[0])
-            .env("GET", &answers[1])
-            .env("NEXT_COMMENT_SELECTED", if with_get { "1" } else { "0" })
+            .env("VOTE", verdict(result))
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_report);
     };
     let mut job = both.clone();
-    job.retain(|k, _| !k.starts_with(POST) && !k.starts_with(GET));
-    run(&Settings::new(), [false, false], None);
-    run(&job, [false, false], None);
-    let mut readers = both.clone();
-    readers.retain(|k, _| !k.starts_with("POLIS_JOBS_ROUTING_"));
-    run(&readers, [true, true], None);
-    run(&both, [true, true], None);
-    let mut explicit = both.clone();
-    explicit.insert(RULES.into(), format!("{rule}\tbase-counts:lag-0"));
-    run(&explicit, [true, true], None);
+    job.retain(|k, _| !k.starts_with(POST));
+    run(&Settings::new(), false, None);
+    run(&job, false, None);
+    let mut reader = both.clone();
+    reader.retain(|k, _| !k.starts_with("POLIS_JOBS_ROUTING_"));
+    run(&reader, false, Some("scores_worker_required"));
+    run(&both, true, None);
+    let mut inherited = both.clone();
+    inherited.insert(GET.into(), "1".into());
+    inherited.insert(format!("{GET}_RULE"), rule.clone());
+    inherited.insert("POLIS_API_NEXT_COMMENT_READS".into(), "1".into());
+    run(&inherited, true, None);
     let mut votes = both.clone();
-    votes.retain(|k, _| !k.starts_with(GET));
-    run(&votes, [true, false], None);
     votes.insert("RUST_API_ROUTES".into(), "postVotes".into());
-    votes.remove("POLIS_API_NEXT_COMMENT_READS");
-    votes.remove("POLIS_API_NEXT_COMMENT_DATABASE_URL");
-    run(&votes, [true, false], None);
+    run(&votes, true, None);
 
     let mut missing_rules = both.clone();
-    for key in [POST, GET] {
-        missing_rules.remove(&format!("{key}_RULE"));
-    }
-    run(&missing_rules, [false, false], Some("missing_paired_rule"));
+    missing_rules.remove(&format!("{POST}_RULE"));
+    run(&missing_rules, false, Some("missing_stored_weights_rule"));
 
     let mut unsupported = both.clone();
-    for key in [POST, GET] {
-        unsupported.insert(format!("{key}_RULE"), "divisive-gic/unknown".into());
-    }
-    run(&unsupported, [false, false], Some("invalid_paired_rule"));
+    unsupported.insert(format!("{POST}_RULE"), "stored-weights/unknown".into());
+    run(&unsupported, false, Some("invalid_stored_weights_rule"));
 
-    let other = start::pair_tests::params().to_plain();
+    let other = ParamSet::Uniform1.to_plain();
     for (key, value, reason) in [
         (RULES.into(), other.clone(), "scores_rule_or_policy_differs"),
         (
@@ -188,17 +140,15 @@ routing_validation"#
             "1,2".into(),
             "scores_conversations_missing_or_different_count",
         ),
-        (format!("{GET}_RULE"), other, "paired_web_rules_differ"),
-        (GET.into(), "0".into(), "incomplete_stored_weights_switches"),
         (
             start::ENV_QUEUE_ENV.into(),
             "different".into(),
             "scores_queue_differs",
         ),
         (
-            format!("{GET}_CONVERSATIONS"),
+            format!("{POST}_CONVERSATIONS"),
             String::new(),
-            "paired_conversations_empty_or_different",
+            "stored_weights_conversations_missing",
         ),
         (
             POST.into(),
@@ -213,14 +163,14 @@ routing_validation"#
     ] {
         let mut bad = both.clone();
         bad.insert(key, value);
-        run(&bad, [false, false], Some(reason));
+        run(&bad, false, Some(reason));
     }
     let mut withdrawn = both.clone();
     withdrawn.remove(load::ENV_PASSWORD_FILE);
     withdrawn.insert("POLIS_API_ROUTING_READER_WITHDRAWN".into(), "1".into());
-    run(&withdrawn, [false, false], Some("routing_reader_withdrawn"));
-    run(&job, [false, false], None);
-    run(&Settings::new(), [false, false], None);
+    run(&withdrawn, false, Some("routing_reader_withdrawn"));
+    run(&job, false, None);
+    run(&Settings::new(), false, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -373,7 +323,7 @@ printf '%s' "$READER"
         }
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     };
-    let rule = DivisiveGicParams::default().to_plain();
+    let rule = ParamSet::StoredWeights1.to_plain();
     let scores = format!("{RULES}={rule}");
     let web = format!("{POST}_RULE={rule}");
     let job = "POLIS_MATH_QUEUE_DATABASE_URL=postgres://job@db.invalid/test";
@@ -407,8 +357,8 @@ fn the_api_check_uses_a_role_that_cannot_serve_on_older_images() {
         r#"set -euo pipefail
 timeout() {{
   case "$*" in
-    *"exec -T -e POLIS_API_ROLE=check-routing polis-api /usr/local/bin/polis-api --check-routing-settings") echo "routing settings ok" ;;
-    *polis-api-writers*) echo "unexpected output"; return 1 ;;
+    *"exec -T -e POLIS_API_ROLE=check-routing polis-api-writers /usr/local/bin/polis-api --check-routing-settings") echo "routing settings ok" ;;
+    *polis-api*) echo "unexpected output"; return 1 ;;
     *) echo "unexpected output" ;;
   esac
 }}
@@ -419,7 +369,7 @@ routing_report scores-worker"#
     );
     let output = Command::new("bash").args(["-c", &script]).output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout,b"polis-api: routing settings ok\npolis-api-writers: routing settings refused check_unavailable\nscores-worker: routing settings refused check_unavailable\n");
+    assert_eq!(output.stdout,b"polis-api: routing settings refused check_unavailable\npolis-api-writers: routing settings ok\nscores-worker: routing settings refused check_unavailable\n");
 }
 
 #[test]
@@ -433,7 +383,7 @@ fn an_unset_get_rule_and_an_empty_get_rule_both_allow_the_vote_reply() {
         .unwrap()
         .0;
     let mut model = serde_json::json!({"services": {
-        "polis-api-writers":{"environment":{format!("{POST}_RULE"):DivisiveGicParams::default().to_plain()}},
+        "polis-api-writers":{"environment":{format!("{POST}_RULE"):ParamSet::StoredWeights1.to_plain(), (POST):"1"}},
         "polis-api":{"environment":{"POLIS_API_NEXT_COMMENT_READS":"1"}},
         "polis-api-shadow":{"environment":{(load::ENV_DATABASE_URL):"postgres://reader@db.invalid/test"}}
     }});
@@ -442,10 +392,10 @@ fn an_unset_get_rule_and_an_empty_get_rule_both_allow_the_vote_reply() {
     }
     let answer = Command::new("bash")
         .args(["-ec", reader])
-        .env("NEXT_COMMENT_SELECTED", "1")
+        .env("STORED_WEIGHTS_RULE", ParamSet::StoredWeights1.to_plain())
         .env("WEB_MODEL", model.to_string())
         .output()
         .unwrap();
     assert!(answer.status.success());
-    assert_eq!(answer.stdout, b"writer\n");
+    assert_eq!(answer.stdout, b"stored\n");
 }

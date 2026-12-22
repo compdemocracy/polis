@@ -2,8 +2,7 @@
 //! typed inputs.
 //!
 //! The historical and corrected equations compute weights from typed
-//! frames. `divisive_gic_1` computes two ticket counts per visible comment
-//! from a single capture. The draw crate owns the shared parameter types,
+//! frames. The draw crate owns the shared parameter types,
 //! their canonical text and the draws over stored weights.
 //!
 //! This library has no route, database, clock, logging or randomness of
@@ -13,7 +12,6 @@
 
 pub mod basic_math;
 pub mod corrected;
-pub mod divisive_gic;
 pub mod draw;
 pub mod floor;
 pub mod frames;
@@ -28,9 +26,6 @@ pub use corrected::{
     BaseCounts, Consensus, ConsensusForm, CorrectedWeights, GicParams, MetaPolicy,
     SymmetricGicParams, SymmetricParams, consensus, symmetric_1, symmetric_2, symmetric_gic_1,
     symmetric_gic_2,
-};
-pub use divisive_gic::{
-    DivisiveGicInputs, DivisiveGicRefusal, divisive_gic_1, replay_divisive_gic_1,
 };
 pub use draw::{
     Candidates, Cdf, CorrectedProvenance, DrawFlags, DrawMode, Drawn, Lane, MIN_TOTAL,
@@ -55,17 +50,13 @@ pub use importance::{
 };
 pub use importance_nearby::{
     Marker, ModeratedMarks, NearbyCombine, NearbyForm, NearbyInputs, NearbyLimits, NearbyMarks,
-    NearbyOutcome, NearbyParams, NearbyRefusal, NeighbourLists, Neutral, UsualRates, dilution,
+    NearbyOutcome, NearbyParams, NearbyRefusal, NeighbourLists, Neutral, UsualRates,
     nearby_multipliers,
 };
 pub use latest::{CountPolicy, LatestCountFrame};
-pub use polis_routing_draw::params::EarlyTerm;
-pub use polis_routing_draw::{
-    DivisiveGicParams, DivisiveGicSettings, EmbeddingModel, EmbeddingSource, TicketPair, UsualRate,
-};
 pub use registry::{ParamDoc, ParamSet, RuleDoc, RuleId, describe, lookup, params_table, resolve};
 pub use types::{
-    CommentId, ComponentFrame, Counts, DrawRefusal, Explanation, Extremity, ExtremityFrame, Factor,
-    FactorName, GroupId, HistoricalCountFrame, MAX_CANDIDATES, ParamError, Refusal, SourceId,
-    WEIGHT_CEILING, Weight,
+    CommentId, Counts, DrawRefusal, Explanation, Extremity, ExtremityFrame, Factor, FactorName,
+    GroupId, HistoricalCountFrame, MAX_CANDIDATES, ParamError, Refusal, SourceId, WEIGHT_CEILING,
+    Weight,
 };

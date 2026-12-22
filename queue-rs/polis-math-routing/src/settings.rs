@@ -5,9 +5,7 @@ use crate::capture::DEFAULT_MAX_CAPTURE_BYTES;
 use anyhow::{Context, Result, anyhow, ensure};
 use polis_queue_adapter::jobs::math::store::ChainKey;
 use polis_queue_adapter::math::canonical::canonical_json;
-use polis_queue_adapter::shadow;
-use polis_routing_draw::{chain::chain_identity, params::EarlyTerm, resolve, rule_text_digest};
-use polis_routing_plan::{DivisiveGicParams, RuleConfig, SourceLimits};
+use polis_routing_plan::{RuleConfig, SourceLimits};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -21,8 +19,8 @@ pub const MAX_CONVERSATIONS: usize = 1000;
 /// The conversations whose routing weights are kept: their internal ids,
 /// separated by commas. Required; never every conversation.
 pub const ENV_CONVERSATIONS: &str = "POLIS_JOBS_ROUTING_CONVERSATIONS";
-/// One canonical rule per line. The paired rule has a fixed count policy
-/// and also accepts the older line with that policy after a tab.
+/// The rules, one per line, each the rule's canonical plain text, then a tab
+/// and its count policy when the rule reads base counts.
 pub const ENV_RULES: &str = "POLIS_JOBS_ROUTING_RULES";
 /// How many math updates must pass before a chain is due again (k, at least
 /// 1; default 1, every update the worker can take). Counted in updates.
@@ -53,90 +51,16 @@ pub struct RoutingSettings {
     pub source_limits: SourceLimits,
 }
 
-/// Explicit approval to sample this shadow for the listed conversations.
-/// An unset or empty value means no source.
-pub const ENV_SHADOW: &str = "POLIS_JOBS_ROUTING_SHADOW_ENV";
-
-/// Worker configuration. Keep the original projection-only rule API intact.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScoreSettings {
-    common: Box<RoutingSettings>,
-    pub pairs: Vec<DivisiveGicParams>,
-    shadow: Option<String>,
-}
-
-impl std::ops::Deref for ScoreSettings {
-    type Target = RoutingSettings;
-    fn deref(&self) -> &Self::Target {
-        &self.common
-    }
-}
-
-impl From<RoutingSettings> for ScoreSettings {
-    fn from(common: RoutingSettings) -> Self {
-        Self {
-            common: Box::new(common),
-            pairs: vec![],
-            shadow: None,
-        }
-    }
-}
-
-impl ScoreSettings {
-    pub fn from_env(env: &str, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut pairs = Vec::new();
-        let common = RoutingSettings::parse(env, &get, Some(&mut pairs))?;
-        let shadow = if pairs.is_empty() {
-            None
-        } else {
-            get(ENV_SHADOW).filter(|v| shadow::config::valid_env(v))
-        };
-        Ok(Self {
-            common: Box::new(common),
-            pairs,
-            shadow,
-        })
-    }
-
-    pub fn approved_shadow(&self, zid: i32) -> Option<&str> {
-        self.shadow
-            .as_deref()
-            .filter(|_| self.conversations.contains(&zid))
-    }
-
-    pub fn pair_key(&self, zid: i32, pair: &DivisiveGicParams) -> ChainKey {
-        let digest = rule_text_digest(&pair.to_plain());
-        ChainKey::of(chain_identity(zid, &self.math_env, &digest).as_bytes())
-    }
-
-    pub fn chains(&self) -> Vec<(i32, ChainKey)> {
-        let mut chains = self.common.chains();
-        for &zid in &self.conversations {
-            for pair in &self.pairs {
-                chains.push((zid, self.pair_key(zid, pair)));
-            }
-        }
-        chains
-    }
-}
-
 impl RoutingSettings {
     /// Checks every value.
     pub fn check(&self) -> Result<()> {
-        self.check_rules(0)
-    }
-
-    fn check_rules(&self, paired: usize) -> Result<()> {
         ensure!(!self.env.is_empty(), "routing settings: no queue env");
         ensure!(!self.math_env.is_empty(), "routing settings: no math label");
         ensure!(
             (1..=MAX_CONVERSATIONS).contains(&self.conversations.len()),
             "routing settings: 1 to {MAX_CONVERSATIONS} conversations must be listed"
         );
-        ensure!(
-            paired > 0 || !self.rules.is_empty(),
-            "routing settings: no rule"
-        );
+        ensure!(!self.rules.is_empty(), "routing settings: no rule");
         let digests: BTreeSet<[u8; 32]> = self.rules.iter().map(RuleConfig::digest).collect();
         ensure!(
             digests.len() == self.rules.len(),
@@ -156,14 +80,6 @@ impl RoutingSettings {
     /// Reads the settings from the environment (`get`), for the queue's
     /// environment `env`.
     pub fn from_env(env: &str, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        Self::parse(env, &get, None)
-    }
-
-    fn parse(
-        env: &str,
-        get: &impl Fn(&str) -> Option<String>,
-        mut pairs: Option<&mut Vec<DivisiveGicParams>>,
-    ) -> Result<Self> {
         let required = |name: &str| {
             get(name)
                 .filter(|v| !v.trim().is_empty())
@@ -187,27 +103,10 @@ impl RoutingSettings {
             .filter(|l| !l.trim().is_empty())
         {
             let (plain, policy) = match line.split_once('\t') {
-                Some((plain, policy)) => (plain, Some(policy)),
+                Some((plain, policy)) => (plain, Some(policy.trim())),
                 None => (line, None),
             };
-            if let Some(pairs) = pairs.as_deref_mut()
-                && let Ok(pair) = DivisiveGicParams::from_plain(plain)
-            {
-                let policy = policy.unwrap_or(DivisiveGicParams::COUNT_POLICY.name());
-                resolve(DivisiveGicParams::NAME, policy)
-                    .map_err(|_| anyhow!("{ENV_RULES}: invalid paired count policy"))?;
-                ensure!(
-                    matches!(
-                        pair.settings().early,
-                        EarlyTerm::Spread | EarlyTerm::Extremity { n: 2, .. }
-                    ),
-                    "{ENV_RULES}: unsupported fitted component count"
-                );
-                ensure!(!pairs.contains(&pair), "{ENV_RULES}: duplicate paired rule");
-                pairs.push(pair);
-                continue;
-            }
-            let rule = RuleConfig::parse(plain.trim(), policy.map(str::trim))
+            let rule = RuleConfig::parse(plain.trim(), policy)
                 .map_err(|e| anyhow!("{ENV_RULES}: a rule is refused: {e:?}"))?;
             rules.push(rule);
         }
@@ -234,7 +133,7 @@ impl RoutingSettings {
             max_capture_bytes,
             source_limits: SourceLimits::default(),
         };
-        settings.check_rules(pairs.map_or(0, |p| p.len()))?;
+        settings.check()?;
         Ok(settings)
     }
 
@@ -349,79 +248,5 @@ mod tests {
         let mut rule = without(ENV_RULES);
         rule.push((ENV_RULES, "no such rule"));
         assert!(RoutingSettings::from_env("test", env(&rule)).is_err());
-    }
-}
-
-#[cfg(test)]
-mod paired_tests {
-    use super::*;
-    use polis_routing_draw::{DivisiveGicSettings, chain::routing_chain_key_of_rule_text};
-
-    #[test]
-    fn paired_lines_require_complete_canonical_settings_and_lag_zero() -> Result<()> {
-        let parse = |rule: &str| {
-            ScoreSettings::from_env("test", |key| match key {
-                ENV_RULES => Some(rule.to_owned()),
-                ENV_CONVERSATIONS => Some("7".into()),
-                ENV_MATH_ENV => Some("example".into()),
-                ENV_SHADOW => Some("shadow-test".into()),
-                _ => None,
-            })
-        };
-        let plain = DivisiveGicParams::default().to_plain();
-        let line = format!("{plain}\tbase-counts:lag-0");
-        for bad in [
-            "divisive-gic/1".into(),
-            format!("{plain}\t"),
-            format!("{line}\tbase-counts:lag-0"),
-            format!("{plain}\n{line}"),
-            line.replace("lag-0", "lag-1"),
-        ] {
-            assert!(parse(&bad).is_err());
-        }
-        for text in [&plain, &line] {
-            assert!(parse(&format!(" {text}")).is_err());
-            assert!(parse(&format!("{text} ")).is_err());
-            assert!(parse(&format!("{text}\n{text}")).is_err());
-            let unsupported = text.replace(
-                r#""early":"spread""#,
-                r#""early":{"extremity":{"n":3,"r":1.0}}"#,
-            );
-            assert!(parse(&unsupported).is_err());
-        }
-        let extremity = DivisiveGicParams::new(DivisiveGicSettings {
-            early: EarlyTerm::Extremity { n: 2, r: 1.0 },
-            ..DivisiveGicParams::default().settings()
-        })
-        .map_err(|_| anyhow!("extremity settings"))?;
-        let both = parse(&format!("{plain}\n{}", extremity.to_plain()))?;
-        assert_eq!(both.pairs, [DivisiveGicParams::default(), extremity]);
-        assert_eq!(
-            both,
-            parse(&format!(
-                "{line}\n{}\tbase-counts:lag-0",
-                extremity.to_plain()
-            ))?
-        );
-        let settings = parse(&plain)?;
-        let explicit = parse(&line)?;
-        assert_eq!(settings, explicit);
-        assert_eq!(settings.chains(), explicit.chains());
-        assert_eq!(
-            settings.chains()[0].1.as_str(),
-            routing_chain_key_of_rule_text(7, "example", &plain).to_hex()
-        );
-        assert_eq!(settings.approved_shadow(7), Some("shadow-test"));
-        assert!(settings.approved_shadow(8).is_none());
-        let other = DivisiveGicParams::new(DivisiveGicSettings {
-            h: 9,
-            ..DivisiveGicParams::default().settings()
-        })
-        .map_err(|_| anyhow!("settings"))?;
-        assert_ne!(settings.pair_key(7, &other), settings.chains()[0].1);
-        let old = RuleConfig::StoredWeights1.to_plain();
-        assert_eq!(parse(&format!("{old}\n{line}"))?.chains().len(), 2);
-        assert!(parse(&old)?.approved_shadow(7).is_none());
-        Ok(())
     }
 }

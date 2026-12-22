@@ -1,8 +1,7 @@
 //! Starting the loader for live replies or the vote shadow's comparison.
 //!
 //! - **Who starts it.** Each caller needs an explicit list and
-//!   `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`. Only the two live replies
-//!   accept a paired rule, with all parameters supplied.
+//!   `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`.
 //! - **Nothing here stops the process.** A setting that cannot be read is one
 //!   log line (`routing_weights_not_started`, with a word for which) and no
 //!   loader. A refused login or a lost connection is the loader's own line
@@ -24,12 +23,12 @@ use super::load::{
     Chain, DEFAULT_MAX_STALE, DEFAULT_RECONCILE_INTERVAL, ENV_MAX_STALE_SECS, Loader, LogSink,
     Settings, Stats, backoff, spawn, to_stderr,
 };
-use super::replies::{Draw, LivePlan, PostPlan};
+use super::replies::{Draw, PostPlan};
 use crate::db;
 use polis_queue_adapter::jobs::transport::Connector;
 use polis_routing_draw::cache::Lookup;
 use polis_routing_draw::chain::{ChainState, hex};
-use polis_routing_draw::{DivisiveGicParams, ParamSet, lookup, rule_text_digest};
+use polis_routing_draw::{ParamSet, lookup, rule_text_digest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -62,21 +61,6 @@ pub(crate) fn rule_text(asked: Option<&str>) -> Option<String> {
     .then(|| set.to_plain())
 }
 
-fn configured_rule(
-    rule_env: &str,
-    asked: Option<&str>,
-) -> Option<(String, Option<DivisiveGicParams>)> {
-    if matches!(
-        rule_env,
-        "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE" | "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS_RULE"
-    ) && let Some(text) = asked
-        && let Ok(params) = DivisiveGicParams::from_plain(text)
-    {
-        return Some((text.to_owned(), Some(params)));
-    }
-    rule_text(asked).map(|plain| (plain, None))
-}
-
 /// What each caller draws from: one rule's stored scores for the listed
 /// conversations, once the loader has been started for them.
 pub(crate) struct StoredScores {
@@ -94,17 +78,17 @@ struct Started {
 
 /// Keep the loader's diagnosis for an absent record. A lookup failure
 /// takes precedence over that last observation.
-fn miss(reason: &str, state: u8, absent: Draw) -> Draw {
+fn miss(reason: &str, state: u8) -> Draw {
     match reason {
         "stale_refresh" => Draw::Stale,
         "lock_busy" => Draw::Busy,
-        "lock_poisoned" if absent == Draw::NoPlan => Draw::Invalid,
+        "lock_poisoned" => Draw::Invalid,
         "chain_stopped" | "chain_superseded" => Draw::Inactive,
         _ => match state {
             v if v == Draw::Invalid as u8 => Draw::Invalid,
             v if v == Draw::DifferentRuleOrLabel as u8 => Draw::DifferentRuleOrLabel,
             v if v == Draw::Inactive as u8 => Draw::Inactive,
-            _ => absent,
+            _ => Draw::NoPlan,
         },
     }
 }
@@ -136,12 +120,6 @@ impl StoredScores {
         }
     }
 
-    pub(crate) fn pair_stats(&self) -> Option<&Stats> {
-        let stats = self.started.get()?.stats.as_ref();
-        stats.pair.get()?;
-        Some(stats)
-    }
-
     pub(crate) fn is_stored_weights(&self) -> bool {
         self.rule_digest == super::load::stored_weights_digest()
     }
@@ -157,7 +135,10 @@ impl StoredScores {
     pub(crate) fn post_plan(&self, zid: i32, env: &str) -> Option<Result<PostPlan, Draw>> {
         let started = self.started.get()?;
         if !self.is_stored_weights() {
-            return self.live_plan(zid).map(|plan| plan.map(PostPlan::Other));
+            return self
+                .lookup_plan(zid)
+                .ok()
+                .map(|held| Ok(PostPlan::Other(held)));
         }
         if started.chains.get(&zid)?.math_env != env {
             return Some(Err(Draw::DifferentRuleOrLabel));
@@ -170,22 +151,9 @@ impl StoredScores {
             }),
             Err(reason) => {
                 let state = self.stored_stats()?.stored.get()?.get(&zid)?;
-                Err(miss(reason, state.load(Ordering::Relaxed), Draw::NoPlan))
+                Err(miss(reason, state.load(Ordering::Relaxed)))
             }
         })
-    }
-
-    pub(crate) fn live_plan(&self, zid: i32) -> Option<LivePlan> {
-        let reason = match self.lookup_plan(zid) {
-            Ok(held) => return Some(Ok(held)),
-            Err(reason) => reason,
-        };
-        let state = self.pair_stats()?.pair.get()?.get(&zid)?;
-        Some(Err(miss(
-            reason,
-            state.load(Ordering::Relaxed),
-            Draw::NoPair,
-        )))
     }
 
     /// One draw for conversation `zid`, using the exact same active-only
@@ -256,7 +224,6 @@ pub(crate) struct LoaderScopeKey {
 /// Everything the loader needs but the conversations' numbers.
 pub(crate) struct Start {
     scores: Arc<StoredScores>,
-    pair: Option<DivisiveGicParams>,
     connector: Connector,
     env: String,
     math_env: String,
@@ -295,7 +262,7 @@ impl Start {
             Ok(None) => return None,
             Err(_) => return refused("cache_bytes"),
         };
-        let Some((rule, pair)) = configured_rule(rule_env, get(rule_env).as_deref()) else {
+        let Some(rule) = rule_text(get(rule_env).as_deref()) else {
             return refused("compare_rule");
         };
         let Some(env) = get(ENV_QUEUE_ENV)
@@ -325,7 +292,6 @@ impl Start {
             return refused("database_connection");
         };
         Some(Self {
-            pair,
             scores: Arc::new(StoredScores {
                 rule_digest: rule_text_digest(&rule),
                 started: OnceLock::new(),
@@ -432,7 +398,6 @@ impl Start {
             chains.values().cloned(),
             Arc::clone(&cache),
         )
-        .with_pair(self.pair)
         .with_backoff(self.backoff)
         .with_max_stale(self.max_stale)
         .with_reconcile_interval(self.reconcile_interval)
@@ -475,7 +440,3 @@ pub(crate) fn log() -> LogSink {
 #[cfg(test)]
 #[path = "start_tests.rs"]
 pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "pair_tests.rs"]
-pub(crate) mod pair_tests;

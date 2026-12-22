@@ -1,7 +1,6 @@
 //! Stored routing weights, loaded and held in this process's memory only.
 //!
-//! The live replies and the vote shadow can each start a loader. Only live
-//! replies may use paired scores.
+//! The live replies and the vote shadow can each start a loader.
 //!
 //! The web side only loads weights a routing-weights job on the Delphi box
 //! stored, and draws; it never works a weight out, and it has no dependency
@@ -17,7 +16,7 @@
 //! - `load`: the loader, on its own OS thread and its own single
 //!   connection (its own setting, `POLIS_API_ROUTING_WEIGHTS_DATABASE_URL`;
 //!   absent, it does not start), which `LISTEN`s for new results and reads
-//!   them through migration 000051's view.
+//!   them through migration 000061's view.
 //! - `start`: the settings, the listed conversations' numbers, and the start
 //!   of the loader.
 

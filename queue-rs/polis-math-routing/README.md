@@ -12,7 +12,7 @@ A query over stored rows, never a timer. For each listed conversation and rule, 
 - a dead or cancelled job stops its active chain. The recorded reason determines whether a new chain can start (below).
 - a chain whose newest job was lost, its first job included: a new chain starts at once for the same update, once for each build (below);
 - a tick lower than the chain's: the chain is superseded and a new one starts from that update;
-- a new code identity: the chain is superseded and a new one starts, once. The code identity is built in, not a setting: a digest of the sources of this crate, `polis-routing-plan` and `polis-routing-equation`, taken by `build.rs` (`CODE_DIGEST`). The admission records it, the due rule compares with it, and the run reports it, so a chain this build completed is never due again on the same update;
+- a new code identity: the chain is superseded and a new one starts, once. The code identity is built in, not a setting: a digest of the sources of this crate, `polis-routing-plan`, `polis-routing-equation` and `polis-routing-draw`, taken by `build.rs` (`CODE_DIGEST`). The admission records it, the due rule compares with it, and the run reports it, so a chain this build completed is never due again on the same update;
 - oldest waiting update first.
 
 Any worker, after any restart, gets the same answer from the same rows.
@@ -32,9 +32,7 @@ The bound on retries of lost jobs is stored. The new job's source id names the s
 
 For each due chain: the capture, its decode into the routing plan's frames (`polis-routing-plan`), then one transaction that stores the capture once by its SHA-256, stores the admission manifest (the capture's digest, `math_tick`, T, the previous job and its output digest or none, the rule and its digest, k, the skipped updates, the code identity) and enqueues the job; its source id is `tick:<math_tick>;capture:<sha256>`.
 
-The original capture is routing's own (`src/capture.rs`): one statement over the `math_main` row, on the worker's own read-only session, reading only the seven keys the routing plan reads (`group-votes`, `pca.comment-extremity`, `tids`, `meta-tids`, `comment-priorities`, `group-clusters`, and `base-clusters` as its ids and members). Each members list is replaced in the statement by a list of zeros of the same length, since the plan only counts them: no participant id leaves the database or is stored. The size limit measures exactly these keys. The decode reads the capture back from the bytes that are stored, as the run will.
-
-The paired rule passes the in-conversation participant count with the component rows, using the sum of the base cluster sizes as a lower bound on the number of rows used to fit the map. Requiring at least n + 1 participants can therefore omit extremity too often, but can never include it on too few rows.
+The capture is routing's own (`src/capture.rs`): one statement over the `math_main` row, on the worker's own read-only session, reading only the seven keys the routing plan reads (`group-votes`, `pca.comment-extremity`, `tids`, `meta-tids`, `comment-priorities`, `group-clusters`, and `base-clusters` as its ids and members). Each members list is replaced in the statement by a list of zeros of the same length, since the plan only counts them: no participant id leaves the database or is stored. The size limit measures exactly these keys. The decode reads the capture back from the bytes that are stored, as the run will.
 
 A capture the plan crate refuses, one over the size limit, or one the database cannot read (its statement runs out of 2 seconds, or the bytes are not what it reads; the reason names the SQLSTATE) is stored as a refused capture and is never read again: on the active chain's record; on the ended chain's record when the chain is due again only because the tick moved on (so repeated refusals add no chain and no queue job); and otherwise (no chain yet, a tick that went down, a new code identity) as a new chain stopped from the start.
 
@@ -55,14 +53,14 @@ A restart reads the same capture even if the math row has since been replaced at
 Compose runs it from the Delphi image as the profile-gated `scores-worker` service ([docs/configuration.md](../../docs/configuration.md), Comment Scores Worker), beside the math worker and with its login. It is off by default: without `POLIS_JOBS_ROUTING_WORKER=1` it exits 0 before reading any other setting or opening any connection. That is its only switch. Its other settings:
 
 - `QUEUE_DATABASE_URL`, `QUEUE_ENV`, `POLIS_JOBS_TRANSPORT` with its CA file and host allowlist, `POLIS_JOBS_PASSWORD_FILE`, the lease, heartbeat, reap and poll intervals, `POLIS_JOBS_MATH_STEP_MAX_SECONDS` and `POLIS_JOBS_DATABASE_PACE` (the wait after each piece of database work), as for `polis-jobs`. The login is the math worker's: one role granted both `polis_queue_executor` and `polis_math_worker`, any other refused. The class, kinds and stages are not settings here.
-- `POLIS_JOBS_ROUTING_CONVERSATIONS`, the internal ids listed (required; never every conversation), `POLIS_JOBS_ROUTING_MATH_ENV`, the served math label, and `POLIS_JOBS_ROUTING_RULES`, one rule per line in its canonical text. For paired scores use the same rule text as the web services. Other rules that read base counts require an explicit count policy. Today's scores are `{"rule":"stored-weights/1","params":{},"terms":[]}`.
+- `POLIS_JOBS_ROUTING_CONVERSATIONS`, the internal ids listed (required; never every conversation), `POLIS_JOBS_ROUTING_MATH_ENV`, the served math label, and `POLIS_JOBS_ROUTING_RULES`, one rule per line in its canonical text. For rules that read base counts, append a tab and the count policy. Today's scores are `{"rule":"stored-weights/1","params":{},"terms":[]}`.
 - `POLIS_JOBS_ROUTING_EVERY_UPDATES` and `POLIS_JOBS_ROUTING_MAX_CAPTURE_BYTES`, both optional.
 
 ### Checking deployment settings
 
-`polis-routing-jobs --check-routing-settings` checks the worker alone with empty standard input. It accepts exactly one canonical `stored-weights/1` rule without a count policy or one supported `divisive-gic/1` rule. Both require every update. The command prints `routing settings ok` on success. A refusal prints `routing settings refused` followed by a fixed reason and exits with status 2.
+`polis-routing-jobs --check-routing-settings` checks the worker alone with empty standard input. It accepts exactly one canonical `stored-weights/1` rule without a count policy and requires every update. The command prints `routing settings ok` on success. A refusal prints `routing settings refused` followed by a fixed reason and exits with status 2.
 
-An optional JSON array of seven strings compares the two reply settings with the worker. In order these are the vote rule, next-comment rule, math label, vote switch, next-comment switch, vote scope and next-comment scope. Both switches must be `1`, both rule texts must match the worker's canonical text, and the math label and scopes must agree. For `stored-weights/1` supply both scopes as the same comma-separated list of resolved numeric conversation ids. The check compares the full set with the worker's list. It opens no connection to resolve public codes. The paired check retains its public-code scopes.
+An optional JSON array of seven strings compares the two reply settings with the worker. In order these are the vote rule, next-comment rule, math label, vote switch, next-comment switch, vote scope and next-comment scope. Both switches must be `1`, both rule texts must match the worker's canonical text, and the math label and scopes must agree. For `stored-weights/1` supply both scopes as the same comma-separated list of resolved numeric conversation ids. The check compares the full set with the worker's list. It opens no connection to resolve public codes.
 
 ### The notice
 
@@ -78,11 +76,11 @@ So: one container, recreated and never scaled, the old one stopped before the ne
 
 ## How the participation path stays clear
 
-Every read is a plain `SELECT` on the worker's own two read-only sessions (2 s statement timeout, 1 s lock timeout, reading as `polis_math_worker`; the due query's on the primary, since it reads small rows the worker has just written there, and the captures' on that same database, though the pool can open it elsewhere): `ACCESS SHARE` only, released before anything is decoded. Every write is on the queue's tables (through the queue's functions) and migration 000051's tables, which no vote, comment or next-comment request reads. Only the paired capture reads vote history.
+Every read is a plain `SELECT` on the worker's own two read-only sessions (2 s statement timeout, 1 s lock timeout, reading as `polis_math_worker`; the due query's on the primary, since it reads small rows the worker has just written there, and the captures' on that same database, though the pool can open it elsewhere): `ACCESS SHARE` only, released before anything is decoded. Every write is on the queue's tables (through the queue's functions) and migration 000051's tables, which no vote, comment or next-comment request reads. The scores job reads no vote history.
 
 ## Why a crate of its own
 
-`polis-api` depends on the `polis-jobs` package and must never reach a crate that computes routing weights (`ci/local/polis-api.sh`). This crate depends on both; `polis-api` depends on neither this crate nor the routing crates.
+The scores job uses `polis-routing-plan` and `polis-routing-equation` to compute stored plans. The job and `polis-api` share the reader in `polis-routing-draw`. The API check (`ci/local/polis-api.sh`) verifies that neither computation crate appears in the API's dependency tree.
 
 ## Tests
 

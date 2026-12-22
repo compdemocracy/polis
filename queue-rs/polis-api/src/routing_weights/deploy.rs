@@ -1,132 +1,56 @@
-//! Both live services receive the web rules. Each still starts only
-//! the loader for its own live route. The vote shadow has its own parser.
+//! Only the vote writer checks the stored-weights job against its settings.
+//! The vote shadow has its own parser.
 use super::{load, replies, start};
 use crate::post_votes::{CONVERSATIONS_SETTING, Conversations};
-use polis_routing_draw::{DivisiveGicParams, ParamSet};
+use polis_routing_draw::ParamSet;
 
 const POST: &str = "POLIS_API_POST_VOTES_STORED_WEIGHTS";
 const GET: &str = "POLIS_API_NEXT_COMMENT_STORED_WEIGHTS";
 const RULES: &str = "POLIS_JOBS_ROUTING_RULES";
 type Check<T> = Result<T, &'static str>;
 
-enum WebRule {
-    StoredWeights(String),
-    Paired(String),
-}
-
-fn web(get: &impl Fn(&str) -> Option<String>) -> Check<Option<WebRule>> {
-    let rule = |name: &str| get(&format!("{name}_RULE")).unwrap_or_default();
-    let (vote, next) = (rule(POST), rule(GET));
-    let requested = |key: &str| {
-        get(key).is_some_and(|s| !s.is_empty() && s != "0")
-            || !rule(key).is_empty()
-            || get(&format!("{key}_CONVERSATIONS")).is_some_and(|s| !s.is_empty())
-    };
-    if !vote.contains("divisive-gic") && !next.contains("divisive-gic") {
-        let job = get(RULES).unwrap_or_default();
-        // Only the writer checks this selector. The read service can
-        // inherit the same settings through its env file.
-        if requested(POST)
-            && (vote.contains("stored-weights")
-                || job.contains("stored-weights")
-                || (vote.is_empty() && !job.contains("divisive-gic")))
-        {
-            return Ok(Some(WebRule::StoredWeights(vote)));
-        }
-        if job.contains("divisive-gic") && (requested(POST) || requested(GET)) {
-            return Err("missing_paired_rule");
-        }
-        return Ok(None);
-    }
-    let with_get = requested(GET);
-    if (with_get && vote != next) || (next.is_empty() && get(POST).as_deref() != Some("1")) {
-        return Err("paired_web_rules_differ");
-    }
-    let pair = DivisiveGicParams::from_plain(&vote).map_err(|_| "invalid_paired_rule")?;
-    if get(POST).as_deref() != Some("1") || (with_get && get(GET).as_deref() != Some("1")) {
-        return Err("incomplete_stored_weights_switches");
-    }
-    let scope = |key| {
-        Conversations::parse(get(&format!("{key}_CONVERSATIONS")).as_deref())
-            .map_err(|_| "invalid_paired_conversations")
-    };
-    let Conversations::Listed(codes) = scope(POST)?;
-    if codes.is_empty()
-        || (with_get
-            && get(&format!("{POST}_CONVERSATIONS")) != get(&format!("{GET}_CONVERSATIONS")))
-    {
-        return Err("paired_conversations_empty_or_different");
-    }
-    vote_scope(get, &codes, "paired_conversation_outside_vote_scope")?;
-    Ok(Some(WebRule::Paired(pair.to_plain())))
-}
-
-// Only the writer receives the list authorizing votes.
-fn vote_scope(
-    get: &impl Fn(&str) -> Option<String>,
-    codes: &std::collections::BTreeSet<String>,
-    outside: &'static str,
-) -> Check<()> {
-    if get("POLIS_API_POST_VOTES").as_deref() == Some("1") {
-        let allowed = Conversations::parse(get(CONVERSATIONS_SETTING).as_deref())
-            .map_err(|_| "invalid_vote_scope")?;
-        if !codes.iter().all(|code| allowed.answers(code)) {
-            return Err(outside);
-        }
-    }
-    Ok(())
+// The read service can inherit these settings through its env file.
+fn stored_vote_rule(get: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let vote = get("POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE").unwrap_or_default();
+    let requested = get(POST).is_some_and(|s| !s.is_empty() && s != "0")
+        || !vote.is_empty()
+        || get("POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS").is_some_and(|s| !s.is_empty());
+    (requested
+        && (vote.is_empty()
+            || vote.contains("stored-weights")
+            || get(RULES).is_some_and(|s| s.contains("stored-weights"))))
+    .then_some(vote)
 }
 
 // Compare public job inputs without sending its login to the web.
-fn combined(get: &impl Fn(&str) -> Option<String>, rule: &WebRule) -> Check<()> {
+fn combined(get: &impl Fn(&str) -> Option<String>, text: &str) -> Check<()> {
     let worker = get("POLIS_JOBS_ROUTING_WORKER").as_deref() == Some("1");
     let rules = get(RULES).unwrap_or_default();
-    match rule {
-        WebRule::StoredWeights(text) => {
-            if text.is_empty() {
-                return Err("missing_stored_weights_rule");
-            }
-            if *text != ParamSet::StoredWeights1.to_plain() {
-                return Err("invalid_stored_weights_rule");
-            }
-            if get(POST).as_deref() != Some("1") {
-                return Err("incomplete_stored_weights_switches");
-            }
-            if !worker {
-                return Err("scores_worker_required");
-            }
-            if rules != *text {
-                return Err("scores_rule_or_policy_differs");
-            }
-            let Conversations::Listed(codes) =
-                Conversations::parse(get(&format!("{POST}_CONVERSATIONS")).as_deref())
-                    .map_err(|_| "invalid_stored_weights_conversations")?;
-            if codes.is_empty() {
-                return Err("stored_weights_conversations_missing");
-            }
-            vote_scope(
-                get,
-                &codes,
-                "stored_weights_conversation_outside_vote_scope",
-            )?;
-        }
-        WebRule::Paired(text) => {
-            // A paired reader may run independently.
-            if !worker && rules.is_empty() {
-                return Ok(());
-            }
-            let mut paired = rules
-                .lines()
-                .filter(|line| line.contains(DivisiveGicParams::NAME));
-            let matches = paired.next().is_some_and(|line| {
-                line == text
-                    || line.split_once('\t')
-                        == Some((text.as_str(), DivisiveGicParams::COUNT_POLICY.name()))
-            });
-            if !matches || paired.next().is_some() || rules.contains("stored-weights") {
-                return Err("scores_rule_or_policy_differs");
-            }
-        }
+    if text.is_empty() {
+        return Err("missing_stored_weights_rule");
+    }
+    if text != ParamSet::StoredWeights1.to_plain() {
+        return Err("invalid_stored_weights_rule");
+    }
+    if get(POST).as_deref() != Some("1") {
+        return Err("incomplete_stored_weights_switches");
+    }
+    if !worker {
+        return Err("scores_worker_required");
+    }
+    if rules != text {
+        return Err("scores_rule_or_policy_differs");
+    }
+    let Conversations::Listed(codes) =
+        Conversations::parse(get(&format!("{POST}_CONVERSATIONS")).as_deref())
+            .map_err(|_| "invalid_stored_weights_conversations")?;
+    if codes.is_empty() {
+        return Err("stored_weights_conversations_missing");
+    }
+    let allowed = Conversations::parse(get(CONVERSATIONS_SETTING).as_deref())
+        .map_err(|_| "invalid_vote_scope")?;
+    if !codes.iter().all(|code| allowed.answers(code)) {
+        return Err("stored_weights_conversation_outside_vote_scope");
     }
     let label = get("MATH_PYTHON_ENV")
         .filter(|s| !s.is_empty())
@@ -135,14 +59,11 @@ fn combined(get: &impl Fn(&str) -> Option<String>, rule: &WebRule) -> Check<()> 
         return Err("scores_math_label_differs");
     }
     if get("POLIS_JOBS_ROUTING_EVERY_UPDATES").is_some_and(|s| !s.is_empty() && s != "1") {
-        return Err(match rule {
-            WebRule::Paired(_) => "paired_scores_need_every_update",
-            WebRule::StoredWeights(_) => "stored_weights_need_every_update",
-        });
+        return Err("stored_weights_need_every_update");
     }
-    let workers = get("POLIS_JOBS_ROUTING_CONVERSATIONS").unwrap_or_default();
+    let jobs = get("POLIS_JOBS_ROUTING_CONVERSATIONS").unwrap_or_default();
     let mut ids = std::collections::BTreeSet::new();
-    if !workers.split(',').all(|s| {
+    if !jobs.split(',').all(|s| {
         s.trim()
             .parse::<i32>()
             .is_ok_and(|n| n > 0 && ids.insert(n))
@@ -163,7 +84,7 @@ fn combined(get: &impl Fn(&str) -> Option<String>, rule: &WebRule) -> Check<()> 
     Ok(())
 }
 
-fn connections(get: &impl Fn(&str) -> Option<String>, writer: bool) -> Check<()> {
+fn connections(get: &impl Fn(&str) -> Option<String>) -> Check<()> {
     let connector = |name| {
         get(name)
             .and_then(|s| s.parse::<postgres::Config>().ok())
@@ -171,11 +92,7 @@ fn connections(get: &impl Fn(&str) -> Option<String>, writer: bool) -> Check<()>
     };
     let primary = connector("DATABASE_URL")?;
     let scores = connector(load::ENV_DATABASE_URL)?;
-    let reply = connector(if writer {
-        "POLIS_API_POST_VOTES_DATABASE_URL"
-    } else {
-        "POLIS_API_NEXT_COMMENT_DATABASE_URL"
-    })?;
+    let reply = connector("POLIS_API_POST_VOTES_DATABASE_URL")?;
     for db in [&scores, &reply] {
         if db.get_hosts() != primary.get_hosts()
             || db.get_ports() != primary.get_ports()
@@ -208,28 +125,19 @@ fn connections(get: &impl Fn(&str) -> Option<String>, writer: bool) -> Check<()>
 }
 
 fn check(get: &impl Fn(&str) -> Option<String>, verify: impl FnOnce() -> Check<()>) -> Check<bool> {
-    let Some(rule) = web(get)? else {
+    let Some(rule) = stored_vote_rule(get) else {
         return Ok(true);
     };
-    let writer = get("POLIS_API_POST_VOTES").as_deref() == Some("1");
-    if matches!(rule, WebRule::StoredWeights(_)) && !writer {
+    if get("POLIS_API_POST_VOTES").as_deref() != Some("1") {
         return Ok(false);
     }
     combined(get, &rule)?;
     let routes = get("RUST_API_ROUTES").unwrap_or_default();
-    let live = |name: &str| {
-        routes
-            .split([',', ' ', '\t', '\r', '\n'])
-            .any(|r| r == name)
-    };
-    if !live("postVotes") {
+    if !routes
+        .split([',', ' ', '\t', '\r', '\n'])
+        .any(|r| r == "postVotes")
+    {
         return Err("post_votes_route_required");
-    }
-    let reading = live("nextComment")
-        && get("POLIS_API_NEXT_COMMENT_READS").as_deref() == Some("1")
-        && get(GET).as_deref() == Some("1");
-    if !writer && !reading {
-        return Ok(false);
     }
     if get(load::ENV_PASSWORD_FILE).is_none_or(|v| v.is_empty()) {
         return Err(
@@ -240,22 +148,20 @@ fn check(get: &impl Fn(&str) -> Option<String>, verify: impl FnOnce() -> Check<(
             },
         );
     }
-    if matches!(rule, WebRule::StoredWeights(_)) {
-        if get(load::ENV_DATABASE_URL).is_none_or(|s| s.trim().is_empty()) {
-            return Err("routing_reader_connection_missing");
-        }
-        let queue = get(start::ENV_QUEUE_ENV).unwrap_or_default();
-        if queue.trim().is_empty() {
-            return Err("routing_queue_missing");
-        }
-        let math = get("POLIS_MATH_QUEUE_ENV")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "math-1".into());
-        if queue.trim() == math.trim() {
-            return Err("routing_queue_collision");
-        }
+    if get(load::ENV_DATABASE_URL).is_none_or(|s| s.trim().is_empty()) {
+        return Err("routing_reader_connection_missing");
     }
-    connections(get, writer)?;
+    let queue = get(start::ENV_QUEUE_ENV).unwrap_or_default();
+    if queue.trim().is_empty() {
+        return Err("routing_queue_missing");
+    }
+    let math = get("POLIS_MATH_QUEUE_ENV")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "math-1".into());
+    if queue.trim() == math.trim() {
+        return Err("routing_queue_collision");
+    }
+    connections(get)?;
     if get(load::ENV_CACHE_BYTES)
         .and_then(|s| s.parse::<u64>().ok())
         .is_none_or(|n| n == 0)
@@ -429,12 +335,6 @@ mod tests {
     }
 
     #[test]
-    fn next_comment_allows_the_paired_loader() {
-        let rule = DivisiveGicParams::default().to_plain();
-        check_next_comment_loader(Some("1"), Some(&rule), Ok(true));
-    }
-
-    #[test]
     fn next_comment_selection_off_leaves_the_loader_off_without_a_refusal() {
         for switch in [None, Some("0")] {
             for rule in [None, Some("stored-weights/1")] {
@@ -443,7 +343,7 @@ mod tests {
         }
     }
 
-    fn stored_settings() -> BTreeMap<String, String> {
+    pub(super) fn stored_settings() -> BTreeMap<String, String> {
         let rule = ParamSet::StoredWeights1.to_plain();
         [
             ("POLIS_JOBS_ROUTING_WORKER", "1"),
@@ -519,8 +419,8 @@ mod tests {
     fn stored_vote_refusals_name_the_problem_and_leave_the_loader_off() {
         let settings = stored_settings();
         let text = &settings[RULES];
-        let pair = DivisiveGicParams::default().to_plain();
-        let mixed = format!("{text}\n{pair}");
+        let other = ParamSet::Uniform1.to_plain();
+        let mixed = format!("{text}\n{other}");
         let vote_rule = "POLIS_API_POST_VOTES_STORED_WEIGHTS_RULE";
         let scope = "POLIS_API_POST_VOTES_STORED_WEIGHTS_CONVERSATIONS";
         let count = "scores_conversations_missing_or_different_count";
@@ -541,7 +441,7 @@ mod tests {
             ),
             ("POLIS_JOBS_ROUTING_WORKER", "0", "scores_worker_required"),
             (RULES, "", differs),
-            (RULES, &pair, differs),
+            (RULES, &other, differs),
             (RULES, &mixed, differs),
             (RULES, &format!("{text}\n{text}"), differs),
             (RULES, &format!("{text}\tbase-counts:lag-0"), differs),
@@ -603,12 +503,12 @@ mod tests {
             assert!(counts.refusal().is_some());
             assert_eq!(lines.lock().unwrap()[0]["reason"], reason);
         }
-        let mut paired = settings.clone();
-        paired.insert(RULES.into(), mixed);
-        paired.insert(vote_rule.into(), pair);
+        let mut mixed_job = settings;
+        mixed_job.insert(RULES.into(), mixed);
+        mixed_job.insert(vote_rule.into(), other);
         assert_eq!(
-            check(&|k| paired.get(k).cloned(), || unreachable!()),
-            Err(differs)
+            check(&|k| mixed_job.get(k).cloned(), || unreachable!()),
+            Err("invalid_stored_weights_rule")
         );
     }
 
@@ -659,104 +559,18 @@ routing_report scores-worker"#
     }
 
     #[test]
-    fn paired_settings_require_one_rule_and_matching_scopes_across_restarts() {
-        let rule = DivisiveGicParams::default().to_plain();
-        let mut settings = BTreeMap::<String, String>::new();
-        let check = |values: &BTreeMap<String, String>| {
-            let get = |k: &str| values.get(k).cloned();
-            let Some(rule) = web(&get)? else {
-                return if get(RULES).is_some() {
-                    Err("missing_paired_rule")
-                } else {
-                    Ok(false)
-                };
-            };
-            combined(&get, &rule)?;
-            Ok(true)
-        };
-        assert_eq!(check(&settings), Ok(false));
-        for key in [POST, GET] {
-            settings.insert(key.into(), "1".into());
-            settings.insert(format!("{key}_CONVERSATIONS"), "2example00".into());
-            settings.insert(format!("{key}_RULE"), rule.clone());
-        }
-        for (key, value) in [
-            ("POLIS_API_POST_VOTES", "1"),
-            (CONVERSATIONS_SETTING, "2example00"),
-            ("POLIS_JOBS_ROUTING_WORKER", "1"),
-            ("POLIS_JOBS_ROUTING_CONVERSATIONS", "1"),
-            ("MATH_ENV", "python"),
-            ("POLIS_ROUTING_QUEUE_ENV", "test"),
-            (start::ENV_QUEUE_ENV, "test"),
-        ] {
-            settings.insert(key.into(), value.into());
-        }
-        settings.insert(RULES.into(), format!("{rule}\tbase-counts:lag-0"));
-        assert_eq!(check(&settings), Ok(true));
-        settings.insert(RULES.into(), rule.clone());
-        let keys = [format!("{POST}_RULE"), format!("{GET}_RULE"), RULES.into()];
-        for keep in &keys {
-            let mut partial = settings.clone();
-            partial.retain(|k, _| !keys.contains(k) || k == keep);
-            assert!(check(&partial).is_err());
-        }
-        for (key, value) in [
-            (keys[0].clone(), start::pair_tests::params().to_plain()),
-            (keys[2].clone(), format!("{rule}\tbase-counts:lag-1")),
-            (keys[2].clone(), format!("{rule}\t")),
-            (
-                keys[2].clone(),
-                format!("{rule}\n{rule}\tbase-counts:lag-0"),
-            ),
-            ("POLIS_JOBS_ROUTING_CONVERSATIONS".into(), "1,2".into()),
-            ("POLIS_JOBS_ROUTING_EVERY_UPDATES".into(), "2".into()),
-            ("MATH_ENV".into(), "different".into()),
-            (CONVERSATIONS_SETTING.into(), String::new()),
-            (format!("{GET}_CONVERSATIONS"), "2example00,".into()),
-            (GET.into(), "0".into()),
-        ] {
-            let mut bad = settings.clone();
-            bad.insert(key, value);
-            assert!(check(&bad).is_err());
-        }
-        let mut invalid = settings.clone();
-        for key in &keys[..2] {
-            invalid.insert(key.clone(), format!(" {rule}"));
-        }
-        assert_eq!(check(&invalid), Err("invalid_paired_rule"));
-        for _ in 0..2 {
-            assert_eq!(check(&settings), Ok(true));
-        }
-        settings.clear();
-        assert_eq!(check(&settings), Ok(false));
-        assert_eq!(check(&settings), Ok(false));
-    }
-
-    #[test]
-    fn a_web_mismatch_refuses_both_loaders_with_one_reason() {
-        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let capture = lines.clone();
-        let get = |key: &str| {
-            (key == format!("{POST}_RULE")).then(|| DivisiveGicParams::default().to_plain())
-        };
-        assert!(!allow_live(
-            get,
-            std::sync::Arc::new(move |line| capture.lock().unwrap().push(line.to_string()))
-        ));
-        let lines = lines.lock().unwrap();
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("paired_web_rules_differ"));
-        assert!(!lines[0].contains(DivisiveGicParams::NAME));
-    }
-
-    #[test]
-    fn configuration_uses_the_library_example() {
-        let text = DivisiveGicParams::default().to_plain();
-        let guide = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/configuration.md"),
-        )
-        .unwrap();
-        assert!(guide.contains(&format!("```json\n{text}\n```")));
+    fn a_mismatched_job_refuses_the_loader_without_logging_the_rule() {
+        let mut settings = stored_settings();
+        settings.insert(RULES.into(), ParamSet::Uniform1.to_plain());
+        let (log, lines) = start::tests::lines();
+        let result = check(&|k| settings.get(k).cloned(), || unreachable!());
+        assert!(!admit(result, Some(&replies::Counts::default()), log));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                serde_json::json!({"event":"routing_weights_not_started", "reason":"scores_rule_or_policy_differs"})
+            ]
+        );
     }
 
     #[test]
@@ -777,21 +591,19 @@ routing_report scores-worker"#
             ),
             (load::ENV_PASSWORD_FILE, "/run/secrets/routing-weights"),
         ]);
-        for writer in [false, true] {
-            assert!(connections(&|k| settings.get(k).map(ToString::to_string), writer).is_ok());
-            for (name, value) in [
-                (load::ENV_PASSWORD_FILE, ""),
-                (load::ENV_DATABASE_URL, settings["DATABASE_URL"]),
-                (
-                    load::ENV_DATABASE_URL,
-                    "postgres://reader@other.invalid:5432/test",
-                ),
-                ("READ_ONLY_DATABASE_URL", settings[load::ENV_DATABASE_URL]),
-            ] {
-                let mut wrong = settings.clone();
-                wrong.insert(name, value);
-                assert!(connections(&|k| wrong.get(k).map(ToString::to_string), writer).is_err());
-            }
+        assert!(connections(&|k| settings.get(k).map(ToString::to_string)).is_ok());
+        for (name, value) in [
+            (load::ENV_PASSWORD_FILE, ""),
+            (load::ENV_DATABASE_URL, settings["DATABASE_URL"]),
+            (
+                load::ENV_DATABASE_URL,
+                "postgres://reader@other.invalid:5432/test",
+            ),
+            ("READ_ONLY_DATABASE_URL", settings[load::ENV_DATABASE_URL]),
+        ] {
+            let mut wrong = settings.clone();
+            wrong.insert(name, value);
+            assert!(connections(&|k| wrong.get(k).map(ToString::to_string)).is_err());
         }
     }
 
@@ -806,14 +618,14 @@ routing_report scores-worker"#
             .split_once(" | sudo python3 scripts/topic-report-environment.py split")
             .unwrap()
             .0;
-        let rule = DivisiveGicParams::default().to_plain();
-        let paired = format!("{POST}_RULE={rule}\n{GET}_RULE={rule}\n{RULES}={rule}\n");
+        let rule = ParamSet::StoredWeights1.to_plain();
+        let settings = format!("{POST}_RULE={rule}\n{GET}_RULE={rule}\n{RULES}={rule}\n");
         let urls = "POLIS_API_ROUTING_WEIGHTS_DATABASE_URL=postgres://reader@db.invalid/test\nPOLIS_MATH_QUEUE_DATABASE_URL=postgres://worker@db.invalid/test\nPOLIS_API_NEXT_COMMENT_DATABASE_URL=postgres://next@db.invalid/test";
         for record in [
             "MATH_ENV=test".to_owned(),
-            format!("{paired}{urls}"),
-            format!("{paired}{urls}\n{urls}"),
-            format!("{paired}SERVER_ENV_FILE=other\n{urls}"),
+            format!("{settings}{urls}"),
+            format!("{settings}{urls}\n{urls}"),
+            format!("{settings}SERVER_ENV_FILE=other\n{urls}"),
         ] {
             let output = Command::new("bash")
                 .args(["-ec", feed])
@@ -827,15 +639,15 @@ routing_report scores-worker"#
     }
 
     #[test]
-    fn composed_reader_is_private_to_the_selected_live_services() {
+    fn composed_reader_is_private_to_the_vote_writer() {
         use serde_json::json;
-        let rule = DivisiveGicParams::default().to_plain();
+        let rule = ParamSet::StoredWeights1.to_plain();
         let mut model = json!({"services":{
-            "polis-api-writers":{"environment":{format!("{POST}_RULE"):&rule,format!("{GET}_RULE"):&rule}},
-            "polis-api":{"environment":{format!("{GET}_RULE"):&rule, GET:"1", "POLIS_API_NEXT_COMMENT_READS":"1"}},
+            "polis-api-writers":{"environment":{format!("{POST}_RULE"):&rule, (POST):"1"}},
+            "polis-api":{"environment":{format!("{GET}_RULE"):&rule, (GET):"1", "POLIS_API_NEXT_COMMENT_READS":"1"}},
             "polis-api-shadow":{"environment":{(load::ENV_DATABASE_URL):"postgres://reader@db.invalid/test"}}
         }});
-        let selected = |model: &serde_json::Value, next: &str| {
+        let selected = |model: &serde_json::Value| {
             let hook = include_str!("../../../../scripts/after_install.sh");
             let reader = hook
                 .split_once("routing_reader() {")
@@ -847,16 +659,16 @@ routing_report scores-worker"#
             let output = std::process::Command::new("bash")
                 .args(["-c", reader])
                 .env("WEB_MODEL", model.to_string())
-                .env("NEXT_COMMENT_SELECTED", next)
+                .env("STORED_WEIGHTS_RULE", &rule)
                 .output()
                 .unwrap();
             assert!(output.stderr.is_empty());
             String::from_utf8(output.stdout).unwrap()
         };
-        assert_eq!(selected(&model, "1"), "both\n");
-        assert_eq!(selected(&model, "0"), "writer\n");
-        model["services"]["polis-api"]["environment"]["POLIS_API_NEXT_COMMENT_READS"] = "0".into();
-        assert_eq!(selected(&model, "1"), "writer\n");
+        assert_eq!(selected(&model), "stored\n");
+        model["services"]["polis-api-writers"]["environment"][POST] = "0".into();
+        assert_eq!(selected(&model), "");
+        model["services"]["polis-api-writers"]["environment"][POST] = "1".into();
         for url in [
             "postgres://reader:example@db.invalid/test",
             "postgres://reader@db.invalid/test?password=example",
@@ -865,16 +677,16 @@ routing_report scores-worker"#
         ] {
             model["services"]["polis-api-shadow"]["environment"][load::ENV_DATABASE_URL] =
                 url.into();
-            assert_eq!(selected(&model, "1"), "withdrawn\n");
+            assert_eq!(selected(&model), "withdrawn\n");
         }
         for rule in [
             "",
-            "divisive-gic/unknown",
-            r#"{"rule":"stored-weights/1","other":"divisive-gic/1"}"#,
+            "stored-weights/unknown",
+            r#"{"rule":"stored-weights/1","other":"uniform/1"}"#,
         ] {
             model["services"]["polis-api-writers"]["environment"][format!("{POST}_RULE")] =
                 rule.into();
-            assert_eq!(selected(&model, "1"), "");
+            assert_eq!(selected(&model), "");
         }
     }
 }

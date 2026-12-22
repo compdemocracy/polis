@@ -20,16 +20,14 @@ It holds today's two rules and the candidates for the next equation:
   consensus factor in one of two forms, `gic-mean/1` or `gic-geomean/1`),
   `uniform/1` and `symmetric-gic-floor/1`, and the importance terms
   `importance-lift/1` and `importance-normalized-lift/1` (with the 2019 helper
-  `issue217-voter-weight/1`). Section 4 also covers the three `/2` rules
-  and `divisive-gic/1`, which produces early and later tickets.
+  `issue217-voter-weight/1`). Section 4 also covers the three `/2` rules.
 
 The plan crate calls these pure functions. The equation crate has no route,
 database, cache, clock, logging, switch or randomness of its own.
 
 **The draw itself lives in `polis-routing-draw`.** That crate holds the
-draws over given weights, including paired tickets, along with the receipts
-and the parameter and provenance types. This crate re-exports the shared
-types and computes the weights.
+draws over given weights, receipts, parameter types and provenance.
+This crate re-exports the shared types and computes the weights.
 
 **No rule here has been shown to be better for participants, and none is
 chosen.** Which rule, and which parameters, Polis should use is a decision not
@@ -45,7 +43,6 @@ honestly with today's equation.
 | `symmetric-gic/1` | `symmetric/1` times 0.5 + G, group-informed consensus | agreement across opinion groups |
 | `uniform/1` | every candidate has the same chance | nothing; a baseline |
 | `symmetric-gic-floor/1` | a tenth of the chance spread evenly, the rest as `symmetric-gic/1` | as `symmetric-gic/1`, and every comment keeps a known share of the chance |
-| `divisive-gic/1` | visible vote count selects one of two columns | group spread or extremity and fixed metadata tickets early, group-informed consensus later |
 | with `importance-lift/1` or `importance-normalized-lift/1` | a scored comment's weight multiplied by a term from the importance marks | comments participants marked important (at most 3 times the weight under `importance-lift/1`) |
 
 ## 2. How Polis chooses the next comment
@@ -129,7 +126,7 @@ rule runs (`src/frames.rs`):
   frame's counts summed over its groups, per comment, so the counts of the
   update being read rather than of the one before it. The two ways of reading
   base counts have names: `base-counts:lag-1` (the update before, today's
-  equation and the original corrected rules) and `base-counts:lag-0` (the update read). The
+  equation and every `/1` rule) and `base-counts:lag-0` (the update read). The
   frame is made only from a group frame and carries that frame's source; it
   cannot be built from a list of counts, read from JSON, or turned into the
   lagged frame or back. A comment is present when any group has a count for it,
@@ -137,8 +134,8 @@ rule runs (`src/frames.rs`):
   latest counts), and any comment whose summed agrees, disagrees or passes go
   above 4,294,967,295; the whole frame is checked, including comments a rule
   would leave out. Defined: groups whose members have voted on nothing give a
-  frame with no comments. The three `/2` rules and `divisive-gic/1` with
-  groups (section 4) read it.
+  frame with no comments. The three `/2` rules (section 4) read it; nothing
+  else does.
 - **Everyone's frame** (`EveryoneFrame`): every participant's latest votes per
   comment, grouped or not. When both frames are given (`CurrentFrames`), the
   groups' agrees, disagrees and passes for each comment, summed over groups,
@@ -411,16 +408,17 @@ must leave those votes out of `eligible`; the crate cannot tell.
 
 ## 4. Each candidate rule, in plain words
 
-The candidates that read extremity keep today's unscored-to-1 fallback
-for comments present in at least one scoring frame. Missing counts do
-not by themselves identify a new comment. A scored
+None of these rules is chosen. Nothing calls them. No rule here has been
+shown to be better for participants; they exist so that they can be compared
+honestly with today's equation. The weighted candidates keep today's
+unscored-to-1 fallback for comments present in at least one scoring frame;
+missing counts do not by themselves identify a new comment. A scored
 **meta** comment (one the moderator marks as being about the conversation
 itself) weighs 49 under the default `meta_policy` (`fixed`). Exclusion takes
 precedence over missing inputs. `uniform/1` instead reads only the candidate
 list: it neither boosts nor identifies meta comments, so the caller must
-filter any excluded comments first. For the lag-1 rules, "the first tick"
-means an empty previous-count frame and current extremities for the
-admitted comments.
+filter any excluded comments first. Below, "the first tick" means an empty
+previous-count frame and current extremities for the admitted comments.
 Those comments are unscored and have equal draw weights; a floor plan refuses
 an id absent from both frames. An adapter that instead supplies explicit zero
 counts gets each weighted rule's no-votes weight (section 3 describes the
@@ -579,79 +577,7 @@ source.
 `/1` weights, which their floor draws, and weights with excluded comments,
 which a stored map cannot tell from absent ones.
 
-### `divisive-gic/1` gives each visible comment two ticket counts
-
-A newcomer uses the early column. From `h` votes on currently visible
-comments, including passes, the later column applies. Both columns are
-shared by everyone. The equation computes both on the first update and
-every update thereafter, using current counts (`base-counts:lag-0`).
-It treats agree and disagree alike. The platform chooses the early term X.
-
-For each group let A, D and S count agrees, disagrees and votes seen,
-including passes. Missing cells have zero counts. Write B = A + D.
-
-- A pass costs tickets. Average (B + a)/(S + 2a) across groups, using
-  1 for a group with no votes. Call the mean R and set P = p + (1 − p)R.
-- **Spread** uses twice the population standard deviation of
-  (A + a)/(B + 2a) across groups with B positive. With fewer than two
-  such groups use 4AD/B² on the grouped totals, zero if B is zero.
-  Before groups form, use pooled votes for P and for this form of X.
-- **Extremity** measures how far apart agree and disagree put two people
-  voting on this comment alone. For each fitted comment take the length
-  d of its column in the first n principal component rows. The common
-  projection scale cancels and the comment mean drops out of the difference.
-  Reversing the sides or flipping an axis leaves d unchanged. In stored
-  column order, average the squared lengths of **positive-length** columns
-  before filtering for visibility. Call the square root R. Zero columns,
-  including those left by moderation, cannot lower R. Set X = d/(d + rR).
-  At r = 1 a length of R gives ½. Increasing r reduces the lift.
-  With no map, fewer than n + 1 participants in the fit, fewer than n
-  columns or component rows, a zero direction or R = 0, use X = 0.
-  A missing column also gets zero. Never substitute spread or a shorter fit.
-- Later group-informed consensus Y takes the larger of two geometric
-  means over **all** groups, one of (A + a)/(S + 2a) and one of
-  (D + a)/(S + 2a). An unseen group contributes one half to each.
-  With fewer than two groups Y is one half.
-
-With spread at a = 1, two groups voting 9 to 1 and 1 to 9 give X = 2/3 and Y = √5/6.
-If both vote 9 to 1, X = 0 and Y = 5/6. With five groups each contributes
-one fifth of each log average, however large its membership.
-With extremity, changing the groups leaves X alone for a fixed map.
-Group counts still inform passes, importance and later tickets.
-
-`ComponentFrame::new` takes the capture source, participant count in the
-fit, ordered comment ids and signed loading rows. Pair column j with the
-jth id. Empty ids mean absence even when the writer supplies one-wide
-placeholder rows. Duplicate ids, non-finite values, inconsistent widths
-and a source different from the counts are refused. The older rules
-continue to read the stored agree projection length through `ExtremityFrame`.
-
-Early tickets are P(o + X)I and later tickets are P(o + Y)I, with I
-defined below. A comment with no votes starts at wI in each column.
-Metadata always gets m early tickets, even before the first vote, and
-ordinary later tickets. An id outside the capture starts at w in both
-columns. Only the draw knows which comments are still eligible.
-
 ## 5. The terms
-
-**Importance in `divisive-gic/1`.** For a group member with V distinct
-votes and U marked important, each mark contributes min(1, V/(dU)).
-Sum these by group and visible comment to get M. Participants without
-a group contribute nothing. Within each group, r is total M over total
-S on the same visible comments, or a fixed rate supplied for comparison.
-Eₙ and Sₙ sum M and S with weight 1 on the comment itself and the existing
-rank weights exp(−rank/10) in f32 on up to k neighbours. When a set is
-available, a missing individual vector leaves only the comment itself.
-For both early forms, an absent or empty neighbour set turns off t₂
-even on a marked comment. Its own mark still contributes through t₁.
-
-For each group compute t₁ = 1 − exp(−M/α) and t₂ = 1 − exp(−max(0,z)).
-Rate uses z = (((Eₙ + κr)/(Sₙ + κ))/r − 1)/e. The Count comparison uses
-z = (Eₙ − rSₙ)/c. Zero or undefined r gives t₂ = 0. A mark can therefore
-help an unseen neighbour, but a rise in the group's usual rate can also
-reduce a neighbour's lift. With f = b t₁ + l t₂, I is the geometric mean
-of 1 + s f across groups. NoisyOr gives 1 + s(b + l)(1 − ∏(1 − f/(b + l))).
-With fewer than two groups, no marks, zero strength or b + l = 0, I = 1.
 
 **Group-informed consensus, G, in two forms.** For each opinion group, the
 group's share of agreement with the comment.
@@ -725,7 +651,7 @@ rule is better for participants; that a caller will feed the right tick's
 counts in the right fields; anything about meta comments outside the
 constructed cases.
 
-**Nearby importance, `importance-nearby/1`.**
+**Nearby importance, `importance-nearby/1` (built; nothing calls it).**
 `src/importance_nearby.rs`. A participant's mark of "important" lifts the
 comment they marked and, more gently, the comments whose text is nearest to
 it, so that a mark counts before a comment has been seen many times. For
@@ -883,46 +809,6 @@ tables of `symmetric/1`, `symmetric-gic/1` and `symmetric-gic-floor/1`, with the
 same defaults (listed in `tests/golden/defaults-manifest-5.json`). Only the
 counts the defaults apply to differ: `base-counts:lag-0`.
 
-**`divisive-gic/1`** uses the test point in `tests/golden/defaults-manifest-6.json`.
-The registry requires the full canonical spelling from
-`DivisiveGicParams::to_plain`. At this test point it includes `"a":1.0`,
-`"m":49.0` and the final `"terms":[]`. The rule fixes `base-counts:lag-0`.
-The ordinary early ceiling is max(w, o + 1) × (1 + s(b + l)).
-The required final parameter follows the model. The test point uses
-`"early":"spread"`. An example with two components is
-`"early":{"extremity":{"n":2,"r":1.0}}`. For extremity the platform
-requires n = 2 and ¼ ≤ r ≤ 4, while replay accepts any positive component
-count and any finite r > 0. The scale r is independent of the usual
-importance rate. Neither n nor r has a default.
-Replay also allows p or d equal to one, Count, zero boosts, zero strength,
-self only (k = 0), and metadata below or at that ceiling.
-
-| Name | Default | Allowed | Meaning | Source |
-|---|---|---|---|---|
-| `h` | 8 | positive u32 | visible votes before the later column | doubling sweep and observed voting depth |
-| `a` | 1 | [0.25, 4] | prior per side, with 2a in each denominator | unit prior of `gic-geomean/1` |
-| `p` | 0.25 | [0.0625, 0.5] | minimum pass factor | geometric midpoint between 1/16 and 1 |
-| `o` | 0.5 | [0.1, 0.5] | common offset in both columns | group-informed consensus offset |
-| `w` | 1 | [0.25, 4] | entry weight before importance | absent weight of `stored-weights/1` |
-| `m` | 49 | [4, 49], above the ordinary early ceiling | fixed early metadata tickets | metadata weight of `historical/1` |
-| `d` | 20 | 5, 10, 20 or 40 | votes per undiluted mark | `importance-nearby/1` test settings |
-| `alpha` | 0.5 | [0.05, 4] | own mark scale | `importance-nearby/1` test settings |
-| `kappa` | 20 | [5, 80] | strength of the prior for the local rate | `importance-nearby/1` test settings |
-| `e` | 1 | [0.25, 4] | excess rate scale | `importance-nearby/1` test settings |
-| `c` | 3 | [0.75, 12] | excess count scale for replay | `importance-nearby/1` test settings |
-| `b` | 0.15 | [0.075, 0.3] | own mark boost | `importance-nearby/1` test settings |
-| `l` | 0.6 | [0.3, 1.2] | nearby boost | `importance-nearby/1` test settings |
-| `s` | 1 | [0.5, 2] | overall strength | `importance-nearby/1` test settings |
-| `form` | `rate` | `rate` | how to measure excess importance | `importance-nearby/1` test settings |
-| `combine` | `geomean` | `geomean` or `noisy-or` | how to combine group contributions | `importance-nearby/1` test settings |
-| `usual_rate` | `current` | `current` or `fixed` in (0, 1] | each group's current rate or a shared training rate | visible votes or earlier histories |
-| `k` | 10 | 1, 3, 5 or 10 | maximum other comments per neighbourhood | rank kernel of `build_neighbours` |
-| `source_policy` | `delphi-shadow` | `delphi-shadow` | source of the closed embedding set | served Delphi embeddings |
-| `model` | Granite multilingual r2 | pinned revision at width 384 | model identity including revision and width | Delphi embedding model registry |
-| `early` | `spread` | `spread` or `extremity` | early term X | group shares or principal components |
-| `n` | none | 2, extremity only | number of leading components | fitted map |
-| `r` | none | [0.25, 4], extremity only | scale multiplying the root mean square length | platform setting |
-
 The defaults of `symmetric/1`, `gic-mean/1`, `gic-geomean/1` and
 `symmetric-gic/1` are listed in `tests/golden/defaults-manifest-3.json`, and
 those of `uniform/1` and `symmetric-gic-floor/1` in
@@ -952,13 +838,12 @@ arithmetic order, parameter meanings and accepted ranges are frozen. Reusing
 that name must preserve its specified behaviour. Bit-for-bit reproducibility
 also depends on the floating-point environment, including the math library;
 the numerical cross-checks use the tolerances stated in section 9. They do
-not prove bit-for-bit equality on every input or future platform. Existing
-receipt texts retain their canonical reader. The regression safeguards are: the golden files, the defaults manifests, the fixtures
-and the recorded vectors are never modified, deleted or renamed (the check
-of section 12 compares them with the base branch); `tests/fixtures/SHA256SUMS`
-lists every fixture with its SHA-256 digest and may only grow; the tests
-reproduce every recorded number; and every receipt in the first golden
-receipt file still reads back unchanged.
+not prove bit-for-bit equality on every input or future platform.
+Each retained rule keeps its canonical receipt reader, golden files, defaults
+manifests and recorded vectors. The check in section 12 compares them with the base branch.
+`tests/fixtures/SHA256SUMS` lists every fixture with its SHA-256 digest.
+The tests reproduce every recorded number and read back every receipt
+in the first golden file unchanged.
 
 **To try a different constant** whose new value is inside the parameter's
 allowed range (section 6), nothing in the crate changes: it is a **parameter
@@ -1036,10 +921,9 @@ change with all of the following:
     changes the Python formula.
 
 **What the checks refuse** (section 12): code that is not formatted or that
-clippy warns about; a modified, deleted or renamed file under `tests/golden`
-or `tests/fixtures`; a fixture missing from `SHA256SUMS` or not matching its
-digest, or a digest removed; a README parameter table that differs from the
-registry; a rule missing from the manifests or listed twice; anything under
+clippy warns about; changes to a retained rule’s golden files, fixtures or
+recorded digests; a fixture missing from `SHA256SUMS` or a digest mismatch;
+a README parameter table that differs from the registry; a rule missing from the manifests or listed twice; anything under
 `src/` that reaches files, the network, the clock, the environment, threads,
 processes, output or global state; a dependency other than
 `polis-routing-draw`, `serde` and `serde_json`, or any crate in the dependency graph but `polis-routing-plan`
@@ -1210,27 +1094,6 @@ refused. `tests/golden/receipts-2.txt` records the first receipts of the new
 shapes (and of the earlier shape with no map and with the engine's map); every
 receipt of the first golden file still reads back unchanged.
 
-### Paired ticket counts
-
-`tests/fixtures/crosscheck/make_crosscheck_6.rs` independently generates
-`vectors-6.json` using direct products, powers and the population
-standard deviation of the smoothed shares. `tests/divisive_gic.rs`
-compares both ticket counts at relative tolerance 1e-12 across 15 rows
-with one, two and five groups, each with and without the neighbour set.
-Reversing sides, renaming groups and
-omitting zero cells preserve the results bit for bit. Three changes
-tested separately and reverted each fail the vector comparison and a
-focused test. They replace 4AD by 3AD, take the smaller geometric mean
-and substitute the comment's own marks for the neighbour's marks.
-
-`tests/fixtures/crosscheck/make_extremity.rs` independently measures
-the gap between agree and disagree projections with Euclidean distances.
-`tests/extremity.rs` checks `extremity.json` at relative tolerance 1e-12
-for five columns, three prefixes and five scales. It checks the later
-column against spread bit for bit. Three changes tested separately and
-reverted each fail a test. They omit the scale r, count zero columns in
-the mean square and admit a fit of only n participants.
-
 ### The latest-count rules
 
 `tests/latest_rules.rs` proves the `/2` rules four ways. On every input both
@@ -1256,8 +1119,10 @@ global state; no schedule, job, table or migration; no clock; no logging or
 printing; no feature, switch, environment variable or configuration file; no
 randomness of its own (the caller passes the unit); no network, model call or
 file reading at run time. It changes nothing in the Node server, the Rust
-selectors or the Python math engine. Registering a rule makes it available
-for comparison. It does not enable it.
+selectors or the Python math engine. The corrected rules (agree and disagree
+weighed alike, group-informed consensus, a uniform floor, importance) are here
+only as named candidate rules; none is chosen for anything, and nothing calls
+them.
 
 ## 11. The vote sign
 
@@ -1292,11 +1157,13 @@ target-specific, including optional dependencies and non-workspace path
 crates; this crate depends on `polis-routing-draw`, `serde` and `serde_json`
 only; the rule
 first judges a set of constructed metadata documents, a planted dependency of
-each kind among them, and fails if it judges any wrongly), and an
-unchanged-fixture
-rule: no file under `tests/golden` or `tests/fixtures` may be modified, deleted
-or renamed against the base branch (`origin/edge` locally, the pull request's
-base on hosted runs, `ROUTING_EQUATION_BASE` to choose). Adding files is fine.
+each kind among them, and fails if it judges any wrongly), and a check
+that compares `tests/golden` and `tests/fixtures` with the base branch (`origin/edge` locally, the pull request's
+base on hosted runs, `ROUTING_EQUATION_BASE` to choose). New files are allowed.
+Changes, deletions and renames fail the check. One exception covers a
+retired rule. The base must match both directories as published with that
+rule. The working tree must match both directories as they were immediately
+before its addition, including the checksum list.
 If the base cannot be found the check fails; it never skips. Hosted CI runs the
 same command. It needs no database and no Docker.
 

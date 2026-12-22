@@ -26,6 +26,8 @@ check. No command reduces the test selection or changes an assertion.
 | Topic map generator | `make check-polis-topic-map` | pinned Rust |
 | Topic namer | `make check-polis-topic-names` | pinned Rust |
 | Routing equation crate | `make check-polis-routing-equation` | pinned Rust, Python 3, the base branch fetched |
+| Routing draw crate | `make check-polis-routing-draw` | pinned Rust, Python 3 |
+| Routing plan crate | `make check-polis-routing-plan` | pinned Rust, Python 3 |
 | Learning draw crate | `make check-polis-learning-draw` | pinned Rust, Python 3 |
 | Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
@@ -132,7 +134,7 @@ test finishes. To run just that check with `POLIS_JOBS_TEST_DATABASE_URL` set,
 run this command from `queue-rs/`.
 
 ```sh
-cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --ignored --exact paired::published_pair_reaches_the_api_loader --nocapture
+cargo test --locked -p polis-math-routing --features jobs-integration --test run -- --ignored --exact published_stored_weights_reach_the_vote_reply --nocapture
 ```
 
 The API entry point pins `RUST_TEST_THREADS=2` for its full Rust test suite,
@@ -186,14 +188,14 @@ On a dedicated Linux timing host, run the additional vote writer test with
 command below requires cgroup v2 and a systemd user manager with CPU and
 memory control. Cargo builds outside the limits. The test checks the limits,
 runs the same votes twice and applies the release test's criteria to each
-run. The first run has no loader. In the second run the writer uses a paired
+run. The first run has no loader. In the second run the writer uses a stored weights
 loader that refreshes while votes arrive.
 
 ```sh
 cd queue-rs
 cargo test --release --locked -j 4 -p polis-api --bin polis-api --features db-tests \
   --config 'target."cfg(unix)".runner = ["systemd-run", "--user", "--scope", "-p", "CPUQuota=25%", "-p", "MemoryMax=256M"]' \
-  -- --ignored --exact post_votes::tests::safety::priority_capacity::sustained_votes_keep_delivering_with_a_refreshing_paired_loader --nocapture
+  -- --ignored --exact post_votes::tests::safety::priority_capacity::sustained_votes_keep_delivering_with_a_refreshing_stored_loader --nocapture
 ```
 
 A migration that adds a column to one of the thirteen tables also adds it to

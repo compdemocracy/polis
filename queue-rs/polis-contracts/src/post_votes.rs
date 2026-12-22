@@ -153,7 +153,7 @@ impl Auth {
     }
 }
 /// Retain exact bytes/order of nextComment, whose translation rows and optional
-/// fields come from Node. Ordinary selection adds counts and, unless drawn from a pair, randomN at
+/// fields come from Node. Ordinary selection adds counts and randomN at
 /// server/src/nextComment.ts:100–110, :170; topical selection constructs only
 /// zid/tid/txt at :353–357. Both add translations at :420, :464–508 (300 ms timer at :501).
 #[derive(Debug, Deserialize, Serialize)]
@@ -171,15 +171,10 @@ pub struct OrdinaryNextComment {
     pub txt: String,
     pub remaining: u64,
     pub total: u64,
-    #[serde(rename = "randomN", default, deserialize_with = "present_number")]
-    pub random_n: Option<JsNumber>,
+    #[serde(rename = "randomN")]
+    pub random_n: JsNumber,
     pub translations: Vec<Value>,
 }
-// Only an omitted number is optional. A present null is still invalid.
-fn present_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<JsNumber>, D::Error> {
-    JsNumber::deserialize(d).map(Some)
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TopicalNextComment {
@@ -607,7 +602,7 @@ mod tests {
         }
     }
     #[test]
-    fn paired_and_ordinary_replies_keep_their_exact_fields() {
+    fn ordinary_replies_require_a_numeric_random_n_and_keep_their_exact_fields() {
         for random in [
             "",
             r#","randomN":0.5"#,
@@ -623,7 +618,7 @@ mod tests {
             );
             let legacy = Response::decode(200, body.as_bytes());
             let receipt = DurableSuccess::decode(durable.as_bytes());
-            if random.ends_with("null") || random.ends_with('"') {
+            if random.is_empty() || random.ends_with("null") || random.ends_with('"') {
                 assert!(legacy.is_err() && receipt.is_err());
                 continue;
             }
@@ -635,10 +630,7 @@ mod tests {
             else {
                 panic!()
             };
-            assert_eq!(
-                fields.random_n.map(JsNumber::get),
-                (!random.is_empty()).then_some(0.5)
-            );
+            assert_eq!(fields.random_n.get(), 0.5);
         }
     }
 

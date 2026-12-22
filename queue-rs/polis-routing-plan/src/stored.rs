@@ -20,7 +20,7 @@
 //! Nothing here reads a clock, a file, the network or the environment, and no
 //! participant id is written: a plan holds comment ids and source ids only.
 
-use crate::plan::{Fallback, PairPlan, Plan, PlanDraw, PlanKind, RuleConfig};
+use crate::plan::{Fallback, Plan, PlanDraw, PlanKind, RuleConfig};
 use polis_routing_draw::stored::{self as reader, StoredBody, StoredRule, layout::*};
 use polis_routing_equation::{
     BaseCounts, CommentId, FloorPlan, SourceId, StoredWeight, StoredWeights, WeightProvenance,
@@ -188,41 +188,6 @@ impl StoredPlan {
     }
 }
 
-impl PairPlan {
-    /// Read back under the same registry rule and capture as the build.
-    pub fn read(
-        bytes: &[u8],
-        source: &SourceId,
-        params: &crate::DivisiveGicParams,
-    ) -> Result<Self, StoredRefusal> {
-        reader::StoredPair::read(bytes, source, params).map(Self)
-    }
-
-    /// The exact size to reserve for the output, including the header.
-    pub fn stored_len(&self) -> usize {
-        crate::measure::pair_bytes(self.pair())
-    }
-
-    pub fn to_stored(&self) -> Vec<u8> {
-        let plan = self.pair();
-        let mut w = Writer(Vec::with_capacity(self.stored_len()));
-        w.write_header(
-            reader::PAIR_FORMAT,
-            plan.plain(),
-            plan.rule_digest(),
-            KIND_PAIR,
-            plan.source(),
-        );
-        w.len(plan.scores().len());
-        for &(id, tickets) in plan.scores() {
-            w.id(id);
-            w.f64(tickets.early());
-            w.f64(tickets.later());
-        }
-        w.0
-    }
-}
-
 impl Plan {
     /// The plan's stored form (format `STORED_FORMAT`): canonical bytes that
     /// `StoredPlan::read` validates and rebuilds. The same plan always gives
@@ -317,26 +282,10 @@ impl Writer {
         }
     }
     fn header(&mut self, rule: &RuleConfig, kind: u8, source: &SourceId) {
-        self.write_header(
-            STORED_FORMAT,
-            &rule.to_plain(),
-            &rule.digest(),
-            kind,
-            source,
-        );
-    }
-    fn write_header(
-        &mut self,
-        format: &str,
-        plain: &str,
-        digest: &[u8; 32],
-        kind: u8,
-        source: &SourceId,
-    ) {
-        self.byte(u8::try_from(format.len()).unwrap_or(u8::MAX));
-        self.0.extend_from_slice(format.as_bytes());
-        self.text(plain);
-        self.0.extend_from_slice(digest);
+        self.byte(u8::try_from(STORED_FORMAT.len()).unwrap_or(u8::MAX));
+        self.0.extend_from_slice(STORED_FORMAT.as_bytes());
+        self.text(&rule.to_plain());
+        self.0.extend_from_slice(&rule.digest());
         self.byte(kind);
         self.text(source.as_str());
     }

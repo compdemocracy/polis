@@ -84,8 +84,6 @@ None computes a weight.
 - **For the equation crate's in-module floor test:** `floor::resolve_ids`,
   `floor::Unresolved` and `FloorParts::draw_resolved`.
 - **For the plan crate's `Plan::draw`:** `plan_draw::draw_plan`.
-- **For the paired plan builder** use `StoredPair::from_scores` with the
-  ordered `TicketPair` values from the equation.
 - **Helpers for canonical text and validation:** `registry::number`,
   `registry::exact_keys`, `params::within` and `TermParams::from_value`.
 
@@ -102,43 +100,3 @@ clock, the environment, threads, processes, output or global state), the name
 scan of section 4, and a dependency rule read from `cargo metadata` (the
 crate depends on `serde`, `serde_json` and `sha2`, from crates.io, and reaches
 no `polis-routing-*` crate).
-
-## 7. Drawing from two ticket counts
-
-For `divisive-gic/1` the platform supplies the full canonical rule text.
-`ParamSet::from_plain` returns `ParamSet::DivisiveGic1` with validated
-settings, including the pinned source and model. The rule fixes
-`base-counts:lag-0`. The manifest supplies a test point only.
-The final parameter is required. Write `"early":"spread"` or, for
-example, `"early":{"extremity":{"n":2,"r":1.0}}`. The form, component
-count and scale enter the rule digest. Component rows stay with the scorer.
-For extremity the platform requires n = 2 and ¼ ≤ r ≤ 4, while replay
-accepts any positive component count and any finite r > 0.
-
-`StoredPair::read(bytes, expected_source, params)` accepts
-`routing-plan-stored/2` only when the stored rule text matches
-`params.to_plain()` byte for byte. The same `DivisiveGicParams` supplies
-the cutoff h and entry weight w. The reader checks both columns with
-`TicketPair::new` and holds the pairs in ascending comment id order.
-
-`StoredPair::draw(ids, unit, stage)` takes the same ordered eligible ids
-and unit as the other draws. The caller supplies the checked difference
-between the total visible and remaining counts, including passes among
-the votes. Missing or negative stage gives `missing_stage`. Below h the
-draw uses early tickets for every candidate. At h and above it uses later
-tickets. A candidate absent from the plan gets w in either column. A
-comment absent from the candidates has no interval.
-
-Before installation, `cache::HeldPlan::read_pair` checks for an active
-chain and a math tick, verifies the SHA-256 of the whole published output,
-reads the pair and checks the chain key for the conversation, math label
-and rule. Reserve `MAX_PREFETCH_BYTES` per row for mixed batches and
-`MAX_READ_PEAK_BYTES` for reading. Use the resulting handle's charge
-when installing it.
-
-The draw uses `stable_cdf` once. The result is a transient `PairDraw`
-with the chosen tid, column, probability, order and source. Fetch the
-comment by `tid()`. Keep the receipt out of replies and logs. Any refusal
-leaves the same candidates and unit available for the ordinary draw.
-`CachedPlan::draw` without a stage still draws the original three variants
-and refuses a pair.

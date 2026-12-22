@@ -612,10 +612,6 @@ fn the_new_refusals() {
 fn the_policy_lookup_answers_only_the_pairs_a_rule_is_defined_for() {
     let lag0 = "base-counts:lag-0";
     let lag1 = "base-counts:lag-1";
-    assert_eq!(
-        resolve("divisive-gic/1", lag0).unwrap(),
-        RuleId::DivisiveGic1
-    );
     assert_eq!(resolve("symmetric/2", lag0).unwrap(), RuleId::Symmetric2);
     assert_eq!(
         resolve("symmetric-gic/2", lag0).unwrap(),
@@ -631,7 +627,6 @@ fn the_policy_lookup_answers_only_the_pairs_a_rule_is_defined_for() {
     );
     assert_eq!(resolve("historical/1", lag1).unwrap(), RuleId::Historical1);
     for (rule, policy, p) in [
-        ("divisive-gic/1", lag1, CountPolicy::Lag1),
         ("symmetric-gic-floor/1", lag0, CountPolicy::Lag0),
         ("symmetric/2", lag1, CountPolicy::Lag1),
         ("stored-weights/1", lag0, CountPolicy::Lag0),
@@ -660,7 +655,6 @@ fn the_policy_lookup_answers_only_the_pairs_a_rule_is_defined_for() {
     // Every rule's policy, exhaustively, and as describe() says it.
     for rule in RuleId::ALL {
         let want = match rule {
-            RuleId::DivisiveGic1 => Some(CountPolicy::Lag0),
             RuleId::Historical1
             | RuleId::Symmetric1
             | RuleId::SymmetricGic1

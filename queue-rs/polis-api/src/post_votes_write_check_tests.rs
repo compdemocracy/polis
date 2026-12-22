@@ -108,11 +108,11 @@ fn only_stored_weights_adds_the_vote_time_to_the_post_commit_reads() {
         "zid,math_env,math_tick,data",
     )));
     let stored = polis_routing_draw::ParamSet::StoredWeights1.to_plain();
-    let paired = polis_routing_draw::DivisiveGicParams::default().to_plain();
+    let uniform = polis_routing_draw::ParamSet::Uniform1.to_plain();
     for (switch, rule, expected) in [
         (None, None, false),
         (Some("0"), Some(stored.as_str()), false),
-        (Some("1"), Some(paired.as_str()), false),
+        (Some("1"), Some(uniform.as_str()), false),
         (Some("1"), Some("uniform/1"), false),
         (Some("1"), None, true),
         (Some("1"), Some("stored-weights/1"), true),
@@ -140,9 +140,13 @@ fn only_stored_weights_adds_the_vote_time_to_the_post_commit_reads() {
 fn a_missing_vote_time_right_refuses_only_the_stored_vote_reply() {
     use crate::routing_weights::{deploy, start};
     for (scores, granted, allowed) in [
-        (start::pair_tests::single(), true, true),
-        (start::pair_tests::single(), false, false),
-        (start::pair_tests::scores(false), false, true),
+        (start::tests::single(), true, true),
+        (start::tests::single(), false, false),
+        (
+            start::StoredScores::waiting_with_rule(polis_routing_draw::ParamSet::Uniform1),
+            false,
+            true,
+        ),
     ] {
         let counts = replies::Counts::default();
         let (log, lines) = start::tests::lines();
@@ -920,7 +924,7 @@ mod database {
 
     #[test]
     fn the_writer_serves_ordinary_choices_until_its_login_can_read_vote_time() {
-        use super::super::paired::{CODE, UNIT, admitted, fixture, member};
+        use super::super::stored_reply::fixtures::{CODE, UNIT, admitted, fixture, member};
         use crate::routing_weights::{deploy, start};
 
         let login;
@@ -939,7 +943,7 @@ mod database {
                 live.check_rights_until(tokio::time::Instant::now() + write_check::DEADLINE, true),
             )
         };
-        let scores = start::pair_tests::single();
+        let scores = start::tests::single();
         let allowed = || {
             let counts = replies::Counts::default();
             let (log, _) = start::tests::lines();

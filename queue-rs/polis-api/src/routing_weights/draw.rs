@@ -26,22 +26,8 @@ use super::load::Chain;
 #[cfg(test)]
 use polis_routing_draw::cache::Lookup;
 use polis_routing_draw::cache::{MissReason, StatedUpdate};
-use polis_routing_draw::{Drawn, Fallback, PlanDraw, StoredPair};
+use polis_routing_draw::{Drawn, Fallback, PlanDraw};
 use std::sync::atomic::Ordering;
-
-/// Both replies count visible comments in (remaining, total) order.
-/// Passes count too. Neither muting nor a request's exclusions change stage.
-pub(crate) fn paired_tid(
-    plan: &StoredPair,
-    ids: &[i32],
-    unit: f64,
-    counts: Option<(i64, i64)>,
-) -> Result<i32, Fallback> {
-    let stage = counts
-        .filter(|&(remaining, total)| remaining >= 0 && remaining <= total)
-        .and_then(|(remaining, total)| total.checked_sub(remaining));
-    plan.draw(ids, unit, stage).map(|draw| draw.tid())
-}
 
 /// A comment drawn from stored weights, and what they say they are.
 #[derive(Clone, Debug, PartialEq)]
