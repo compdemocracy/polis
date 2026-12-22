@@ -45,7 +45,7 @@ location @polis_api_vote_classify {
         return 418;
     }
     client_body_buffer_size 16k;
-    js_fetch_timeout 10ms;
+    js_fetch_timeout 50ms;
     js_content vote_classify.choose;
 }
 
