@@ -399,9 +399,14 @@ Set it to a number from 1 to 100 to keep that many recent results per
 listed conversation and math kind. With `1`, the last successful result
 stays until its replacement succeeds. See [Math Worker](../docs/configuration.md#math-worker).
 When a pass commits removals, its `retention conv=…` line ends with
-`committed_whole_job_ids=[…]` and `committed_result_only_job_ids=[…]`.
-Each list gives the job IDs in removal order, separated by commas, with
-`[]` for an empty list. A refusal leaves only the IDs removed before it.
+`committed_whole_job_ids_with_result=[…]`,
+`committed_whole_job_ids_without_result=[…]` and
+`committed_result_only_job_ids=[…]`. The first lists jobs removed together
+with one result matching the expected digest. The second lists jobs removed
+without deleting a result, whether or not one was ever stored. The third
+lists jobs whose matching result alone was removed. Each list gives job IDs
+in removal order, separated by commas, with `[]` for an empty list. If the
+pass stops early, only IDs from committed removals appear.
 
 **Scope release.** `pd_enqueue` holds one guard per scope until an explicit,
 safe release; nothing released it, so the first terminal job occupied its

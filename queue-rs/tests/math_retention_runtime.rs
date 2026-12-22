@@ -18,8 +18,8 @@ use polis_queue_adapter::{
             pace::Pace,
             retention::{
                 Failure, NoPlan, Read as PlanRead,
-                Removal::{ResultOnly, WholeJob},
                 exec::{
+                    CommittedRemoval::{ResultOnly, WholeJobWithResult, WholeJobWithoutResult},
                     PassOutcome, PassPolicy, PassStage, RETAIN_PASS_LIMIT, RetentionState,
                     SweepOutcome, run_pass_paced, run_pass_paced_with_hook,
                 },
@@ -637,6 +637,8 @@ fn executor_result_job_orphan_order_and_stop_at_first_refusal() {
     )
     .unwrap();
     assert_eq!(rep.outcome, PassOutcome::Completed);
+    assert!(rep.committed_removals.is_empty());
+    assert!(rep.summary_line().ends_with(" debt=true"));
     let (refused_id, refusal_code) = rep
         .stopped_on_refusal
         .expect("expected refusal on labelled repness tail");
@@ -2939,24 +2941,77 @@ fn summary_lists_committed_job_ids_by_type_in_removal_order() {
         report.committed_removals,
         [
             ResultOnly(rep[0]),
-            WholeJob(rep[1]),
-            WholeJob(rep[2]),
-            WholeJob(rep[3]),
+            WholeJobWithResult(rep[1]),
+            WholeJobWithResult(rep[2]),
+            WholeJobWithResult(rep[3]),
             ResultOnly(km[0]),
-            WholeJob(km[1]),
-            WholeJob(km[2]),
-            WholeJob(km[3]),
+            WholeJobWithResult(km[1]),
+            WholeJobWithResult(km[2]),
+            WholeJobWithResult(km[3]),
         ]
     );
     let line = report.summary_line();
     assert!(
         line.ends_with(&format!(
-            " debt=true committed_whole_job_ids=[{},{},{},{},{},{}] \
-             committed_result_only_job_ids=[{},{}]",
+            " debt=true committed_whole_job_ids_with_result=[{},{},{},{},{},{}] \
+             committed_whole_job_ids_without_result=[] committed_result_only_job_ids=[{},{}]",
             rep[1], rep[2], rep[3], km[1], km[2], km[3], rep[0], km[0]
         )),
         "{line}"
     );
+}
+
+fn supersede_chains(db: &mut Db) {
+    db.admin
+        .execute(
+            "UPDATE public.math_job_chains SET state = 'superseded' WHERE env = $1 AND zid = 1",
+            &[&ENV],
+        )
+        .unwrap();
+}
+
+#[test]
+fn summary_distinguishes_an_ended_job_whose_result_was_already_removed() {
+    let mut db = Db::fresh("ended_job_ids");
+    let (_, _, rep) = seed_chain_with_ended_pca(&mut db, 1, 2, 2);
+    let (root, tail) = (rep[0], rep[1]);
+    let mut policy = PassPolicy::new(keep_n(1));
+    policy.pass_limit = Duration::from_secs(5);
+    let mut state = RetentionState::default();
+    let mut pace = Pace::none();
+
+    // The active chain keeps its root job after its result is removed.
+    policy.max_jobs = 1;
+    let (first, _) =
+        run_pass_paced(&mut db.worker, ENV, LABEL, 1, policy, &mut state, &mut pace).unwrap();
+    assert_eq!(first.committed_removals, [ResultOnly(root)]);
+    assert!(first.summary_line().ends_with(&format!(
+        " debt=true committed_whole_job_ids_with_result=[] \
+         committed_whole_job_ids_without_result=[] committed_result_only_job_ids=[{root}]"
+    )));
+
+    // End the downstream chains and finish a replacement so the old jobs can go.
+    supersede_chains(&mut db);
+    let update = &recorded_updates(KSWITCH)[2];
+    let ts = export_votes()[update.votes - 1].created;
+    write_math_main(&mut db.admin, 1, update.tick, &update.document, ts);
+    let mut worker = db.start_worker("all");
+    run_one_update(&mut worker, &settings_for(&[1]), None, &mut state);
+    let results = count_results(&mut db.admin, 1);
+    let jobs = count_admissions(&mut db.admin, 1);
+    policy.max_jobs = 2;
+    let (second, _) =
+        run_pass_paced(&mut db.worker, ENV, LABEL, 1, policy, &mut state, &mut pace).unwrap();
+    assert_eq!(count_results(&mut db.admin, 1), results - 1);
+    assert_eq!(count_admissions(&mut db.admin, 1), jobs - 2);
+    assert_eq!(
+        second.committed_removals,
+        [WholeJobWithResult(tail), WholeJobWithoutResult(root)]
+    );
+    assert!(second.summary_line().ends_with(&format!(
+        " debt=true committed_whole_job_ids_with_result=[{tail}] \
+         committed_whole_job_ids_without_result=[{root}] committed_result_only_job_ids=[]"
+    )));
 }
 
 #[test]
@@ -3518,12 +3573,7 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
         .unwrap();
     let ended_rep_tail: Uuid = ended.get(0);
     let ended_rep_root: Uuid = ended.get(1);
-    db.admin
-        .execute(
-            "UPDATE public.math_job_chains SET state = 'superseded' WHERE env = $1 AND zid = 1",
-            &[&ENV],
-        )
-        .unwrap();
+    supersede_chains(&mut db);
     let u3 = &updates[2];
     write_math_main(
         &mut db.admin,
@@ -3568,10 +3618,14 @@ fn refusal_skips_orphan_sweep_and_sweep_stops_at_first_input_refusal() {
         rep1.stopped_on_refusal,
         Some((ended_rep_root, "published".to_owned()))
     );
-    assert_eq!(rep1.committed_removals, [WholeJob(ended_rep_tail)]);
+    assert_eq!(
+        rep1.committed_removals,
+        [WholeJobWithResult(ended_rep_tail)]
+    );
     assert!(
         rep1.summary_line().ends_with(&format!(
-            " debt=true committed_whole_job_ids=[{ended_rep_tail}] committed_result_only_job_ids=[]"
+            " debt=true committed_whole_job_ids_with_result=[{ended_rep_tail}] \
+             committed_whole_job_ids_without_result=[] committed_result_only_job_ids=[]"
         )),
         "{rep1:?}"
     );

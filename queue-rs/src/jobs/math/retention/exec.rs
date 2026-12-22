@@ -348,6 +348,14 @@ pub enum PassOutcome {
     Completed,
 }
 
+/// What a committed unit deleted. A result always matched the expected digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommittedRemoval {
+    WholeJobWithResult(Uuid),
+    WholeJobWithoutResult(Uuid),
+    ResultOnly(Uuid),
+}
+
 /// Structured metrics from one retention pass (for logs and tests).
 #[derive(Debug, Clone)]
 pub struct PassReport {
@@ -358,7 +366,7 @@ pub struct PassReport {
     pub committed_whole_jobs: usize,
     pub committed_result_only: usize,
     /// Job IDs and removal kinds in the order the pass applied them.
-    pub committed_removals: Vec<Removal>,
+    pub committed_removals: Vec<CommittedRemoval>,
     pub stopped_on_refusal: Option<(Uuid, String)>,
     pub cut_candidate_chains: usize,
     pub sweep: SweepOutcome,
@@ -453,17 +461,21 @@ impl PassReport {
         if self.committed_removals.is_empty() {
             return summary;
         }
-        let mut whole = Vec::new();
+        let mut with_result = Vec::new();
+        let mut without_result = Vec::new();
         let mut result_only = Vec::new();
         for removal in &self.committed_removals {
             match removal {
-                Removal::WholeJob(id) => whole.push(id.to_string()),
-                Removal::ResultOnly(id) => result_only.push(id.to_string()),
+                CommittedRemoval::WholeJobWithResult(id) => with_result.push(id.to_string()),
+                CommittedRemoval::WholeJobWithoutResult(id) => without_result.push(id.to_string()),
+                CommittedRemoval::ResultOnly(id) => result_only.push(id.to_string()),
             }
         }
         format!(
-            "{summary} committed_whole_job_ids=[{}] committed_result_only_job_ids=[{}]",
-            whole.join(","),
+            "{summary} committed_whole_job_ids_with_result=[{}] \
+             committed_whole_job_ids_without_result=[{}] committed_result_only_job_ids=[{}]",
+            with_result.join(","),
+            without_result.join(","),
             result_only.join(","),
         )
     }
@@ -756,8 +768,7 @@ fn run_pass_once(
     hook(PassStage::AfterCandidates);
 
     let total_planned = all_removals.len();
-    let mut bounded_removals: Vec<Removal> =
-        all_removals.into_iter().take(policy.max_jobs).collect();
+    let bounded_removals: Vec<Removal> = all_removals.into_iter().take(policy.max_jobs).collect();
     let mut rep = PassReport::empty(zid, PassOutcome::Completed);
     rep.cut_candidate_chains = cut_chains;
     rep.planned_whole_jobs = bounded_removals
@@ -902,8 +913,18 @@ fn run_pass_once(
     rep.hold = pass_start.elapsed();
     let committed_jobs = rep.committed_whole_jobs + rep.committed_result_only;
     // The loop stops at the first unaccepted unit, so the commit covers this exact prefix.
-    bounded_removals.truncate(committed_jobs);
-    rep.committed_removals = bounded_removals;
+    // The same digest map selected with_result, which requires one matching deletion.
+    rep.committed_removals = bounded_removals
+        .into_iter()
+        .take(committed_jobs)
+        .map(|removal| match removal {
+            Removal::WholeJob(id) if sha_by_job.contains_key(&id) => {
+                CommittedRemoval::WholeJobWithResult(id)
+            }
+            Removal::WholeJob(id) => CommittedRemoval::WholeJobWithoutResult(id),
+            Removal::ResultOnly(id) => CommittedRemoval::ResultOnly(id),
+        })
+        .collect();
     let job_debt = total_planned > policy.max_jobs
         || !executed_all_bounded
         || cut_chains > 0
