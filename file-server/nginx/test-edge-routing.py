@@ -140,6 +140,7 @@ for family in ['report', 'narrativeReport', 'stats', 'commentsReport', 'topicRep
                'topicHierarchy', 'collectiveStatements', 'exportReport', 'topicMapNarrativeReport', 'topicStats']:
     pages += [f'/{family}/r4fixture', f'/{family}/4fixture/suffix']
 pages += ['/blocs_preview/r4fixture', '/blocs_preview/4fixture', '/report_polis2_beta/r4fixture/how', '/report_polis2_beta/r4fixture/statement/1_1',
+          '/report_polis2_beta/r4fixture/unclustered', '/report_polis2_beta/4fixture/unclustered/',
           '/collective_statements_polis2_beta/r4fixture', '/collective_statements_polis2_beta/4fixture']
 for path in pages:
     for method in ['GET', 'HEAD']:

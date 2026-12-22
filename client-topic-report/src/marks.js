@@ -147,14 +147,14 @@ export const dotMark = (kind, ring) =>
 /* The vote bar, twice: above, the whole group, with those who did not see the
    comment left empty; below, the votes of those who did, across the full width;
    between them the coloured part of the upper bar fanning out into the lower. */
-function fan([agree, disagree, pass, voted], people, who) {
+function fan([agree, disagree, pass, voted], people, who, votesOnly) {
   const members = Math.max(people, voted);
   const unseen = members - voted;
   const part = (cls, v, total) => (v ? `<span class="${cls}" style="flex-basis:${r3((100 * v) / total)}%"></span>` : "");
   const bar = (total, rest) => part("a", agree, total) + part("d", disagree, total) + part("p", pass, total) + part("u", rest, total);
-  const said = `${who}: ${agree} agree, ${disagree} disagree, ${pass} pass, ${unseen} did not see it, of ${members}.`;
+  const said = `${who}: ${agree} agree, ${disagree} disagree, ${pass} pass, ${unseen} did not ${votesOnly ? "vote on" : "see"} it, of ${members}.`;
   let lower = '<span class="fanw"></span><span class="bar none"></span>';
-  let caption = "none saw it";
+  let caption = votesOnly ? "no votes" : "none saw it";
   if (voted) {
     // Each colour has its own ground, from where the one before it ends (0.6 px under its edge, so no gap opens).
     const colours = [
@@ -176,8 +176,8 @@ function fan([agree, disagree, pass, voted], people, who) {
 }
 
 /* `tag` is "span" where the bars stand inside a button: a row of the comments most representative of the groups, opened. */
-export function bars(report, c, tag = "div") {
-  const column = (who, people, votes) => `<${tag}><span class="gl">${who}<span> ${num(people)}</span></span>${fan(votes, people, who)}</${tag}>`;
+export function bars(report, c, tag = "div", { votesOnly = false } = {}) {
+  const column = (who, people, votes) => `<${tag}><span class="gl">${who}<span> ${num(people)}</span></span>${fan(votes, people, who, votesOnly)}</${tag}>`;
   const groups = report.groups.map((g, i) => column(`Group ${esc(g.label)}`, g.members, c.g[i]));
   if (!groups.length) groups.push(column("Everyone", report.people, c.all));
   if (groups.length > 1) groups.unshift(column("All groups", report.grouped, [0, 1, 2, 3].map((j) => c.g.reduce((a, v) => a + v[j], 0))));
