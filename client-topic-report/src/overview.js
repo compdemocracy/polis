@@ -92,7 +92,7 @@ export function topicBody(report, links, t) {
 /* Every comment of a topic, in one of a few orders. */
 /* What is not known counts as least; of equals the comment more people voted on is first. */
 const known = (v) => (v === null ? 0 : v);
-const COMMENT_ORDERS = {
+export const COMMENT_ORDERS = {
   important: ["Most important", (a, b) => known(b.steady) - known(a.steady) || b.voters - a.voters],
   agreed: ["Most agreed", (a, b) => known(b.consensus) - known(a.consensus) || b.voters - a.voters],
   voted: ["Most votes", (a, b) => b.voters - a.voters],

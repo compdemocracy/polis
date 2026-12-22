@@ -16,7 +16,7 @@ import { esc, num } from "./words.js";
    both fixtures). */
 export const MINI_HEIGHT = 63;
 
-export function swarm(report, topic, W, { cites = null, numbered = false, mini = false } = {}) {
+export function swarm(report, topic, W, { cites = null, numbered = false, mini = false, unclustered = false } = {}) {
   const line = report.rule.consensus;
   const n = topic.comments.length;
   const cited = new Set(cites || []);
@@ -96,7 +96,9 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
   for (const v of ticks) s += `<line class="tk" x1="${left}" x2="${W}" y1="${f1(y(v))}" y2="${f1(y(v))}"/>` + (mini ? "" : `<text text-anchor="end" x="${left - 6}" y="${f1(y(v) + 4)}">${v < 10000 ? v : v / 1000 + "k"}</text>`);
   for (const v of [xl, xr]) s += `<line class="th2" x1="${f1(v)}" x2="${f1(v)}" y1="${top - 4}" y2="${bottom}"/>`;
   if (!mini) s += `<line class="ax" x1="${left}" x2="${W}" y1="${bottom}" y2="${bottom}"/>`;
-  if (!mini) s += `<text x="0" y="12">votes</text><text text-anchor="middle" x="${f1(mid)}" y="12">inclusion threshold</text>` + arrow(mid - 60, xl + 3) + arrow(mid + 60, xr - 3);
+  const threshold = unclustered ? `${+(100 * line).toFixed(2)}% threshold` : "inclusion threshold";
+  const gap = unclustered ? 52 : 60;
+  if (!mini) s += `<text x="0" y="12">votes</text><text text-anchor="middle" x="${f1(mid)}" y="12">${threshold}</text>` + arrow(mid - gap, xl + 3) + arrow(mid + gap, xr - 3);
   for (const o of dots) {
     const X = +f1(o.x);
     const Y = +f1(o.y);
@@ -106,7 +108,7 @@ export function swarm(report, topic, W, { cites = null, numbered = false, mini =
     if (number.has(o.c.id)) s += `<text class="no2" text-anchor="middle" x="${f1(o.x)}" y="${f1(o.y - o.R - 4 < 12 ? o.y + o.R + 12 : o.y - o.R - 4)}">${number.get(o.c.id)}</text>`;
   }
   if (!mini) s += `<text x="${left}" y="${bottom + 18}">← ${report.say.disagree}</text><text text-anchor="end" x="${W}" y="${bottom + 18}">${report.say.agree} →</text><text text-anchor="middle" x="${f1(x(0.5))}" y="${bottom + (narrow ? 34 : 18)}">${report.say.split}</text>`;
-  return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="The comments of this topic: left to right, from ${report.say.disagree} to ${report.say.agree}; up, more votes">${s}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="${unclustered ? "group" : "img"}" aria-label="${unclustered ? "Unclustered comments" : "The comments of this topic"}: left to right, from ${report.say.disagree} to ${report.say.agree}; up, more votes">${s}</svg>`;
 }
 
 /* ---- the topics by importance and group-informed consensus ----

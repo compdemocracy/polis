@@ -1,4 +1,4 @@
-/* The script of /report_polis2_beta/<report id>, the two addresses under it and
+/* The script of /report_polis2_beta/<report id>, the addresses under it and
    /collective_statements_polis2_beta/<report id>: reads the report once, draws the
    page the address names, and answers what is chosen on it. */
 import { scatter, swarm } from "./charts.js";
@@ -9,6 +9,7 @@ import { addresses, fromAddress, readReport, TEXT } from "./load.js";
 import { commentOrders, CONTENTS_TOPICS_AT_A_TIME, everyComment, firstOrdered, overviewPage, topicBody, topicOrders, TOPICS_AT_A_TIME } from "./overview.js";
 import { citations, readDocument } from "./report.js";
 import { statementPage } from "./statement.js";
+import { unclustered, unclusteredPage, wireUnclustered } from "./unclustered.js";
 import { statementsPage } from "./statements.js";
 
 const root = document.getElementById("report");
@@ -342,6 +343,9 @@ function listen() {
     },
     true,
   );
+}
+
+function backToTop() {
   const top = document.querySelector(".totop");
   const bar = document.querySelector(".pbar");
   const toc = document.getElementById("contents");
@@ -365,12 +369,17 @@ function draw() {
     root.querySelector("main").append(p);
     return;
   }
-  document.title = { report: report.title, how: `How was this generated? ${report.title}`, statement: t && `${t.name}: collective statement`, statements: `Collective statements: ${report.title}` }[address.view];
-  firstOrdered(report).forEach((topic, i) => places.set(topic.id, i + 1));
-  const html = { report: () => overviewPage(report, links), how: () => howPage(report, links), statement: () => statementPage(report, links, t), statements: () => statementsPage(report, links) }[address.view]();
+  document.title = { report: report.title, unclustered: `Unclustered comments: ${report.title}`, how: `How was this generated? ${report.title}`, statement: t && `${t.name}: collective statement`, statements: `Collective statements: ${report.title}` }[address.view];
+  const outside = address.view === "unclustered" ? unclustered(report) : null;
+  if (!outside) firstOrdered(report).forEach((topic, i) => places.set(topic.id, i + 1));
+  const html = { report: () => overviewPage(report, links), unclustered: () => unclusteredPage(report, links, outside), how: () => howPage(report, links), statement: () => statementPage(report, links, t), statements: () => statementsPage(report, links) }[address.view]();
   root.innerHTML = html + '<a class="totop" href="#top" hidden>↑ Back to top</a>';
-  listen();
-  watch(root);
+  backToTop();
+  if (outside) wireUnclustered(root, report, keepStill, outside);
+  else {
+    listen();
+    watch(root);
+  }
   if (address.view === "report" || address.view === "statements") goToHash("instant");
   root.dataset.state = "report";
 }

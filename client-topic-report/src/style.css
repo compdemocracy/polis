@@ -1882,11 +1882,13 @@ p + .tw {
   line-height: 1.4;
   color: var(--ink);
 }
-.lb .im {
+.lb .im,
+.unclustered :is([data-row], .meta) .im {
   color: var(--ink);
   font-weight: 300;
 }
-.lb .im b {
+.lb .im b,
+.unclustered .im b {
   color: var(--imp);
   font-weight: 700;
 }
@@ -2306,5 +2308,203 @@ h1:focus {
   .sr > .c-l {
     padding-left: 10px;
     padding-right: 10px;
+  }
+}
+
+/* The comments outside every topic. */
+main.unclustered {
+  max-width: 1056px;
+}
+.unclustered .label {
+  margin-right: 112px;
+}
+.unclustered .label:not(:focus-within) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.unclustered h1 span {
+  display: inline-block;
+  font-size: 18px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--ink2);
+  margin-left: 6px;
+}
+.unclustered .colour,
+.unclustered select {
+  font: 14px/1.3 var(--sans);
+  color: var(--ink2);
+  padding: 5px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background-color: var(--ground);
+  cursor: pointer;
+}
+.unclustered .colour {
+  float: right;
+}
+.unclustered select {
+  min-width: 0;
+  max-width: 100%;
+  field-sizing: content;
+}
+.unclustered .colour[aria-pressed="true"],
+.unclustered select:has(option:checked:not(:disabled)) {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+.unclustered .freshness {
+  border: 0;
+  padding: 0;
+  margin: 0 0 14px;
+  color: var(--ink2);
+  font-size: 14px;
+}
+.unclustered .plate {
+  position: relative;
+  margin-top: 12px;
+  padding-top: 18px;
+}
+.unclustered .swarm {
+  margin-top: 0;
+}
+.unclustered .peek {
+  position: absolute;
+  z-index: 3;
+  width: max-content;
+  max-width: min(356px, 95%);
+  font-size: 15px;
+  line-height: 1.42;
+  padding: 9px 12px;
+  background: var(--ground);
+  border: 1px solid var(--ink3);
+  border-radius: 3px;
+  pointer-events: none;
+}
+.unclustered .tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 12px;
+  padding: 12px 0;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--ground);
+  border-bottom: 1px solid var(--rule);
+}
+.unclustered .columns {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 14px;
+  color: var(--ink2);
+}
+.unclustered .sw {
+  margin-right: 4px;
+}
+.unclustered .columns .sw.d {
+  margin-left: 6px;
+}
+.unclustered .im {
+  min-width: 6em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.unclustered .tools .note {
+  flex-basis: 100%;
+}
+.unclustered ol li {
+  border-bottom: 1px solid var(--rule);
+}
+.unclustered [data-row] {
+  width: 100%;
+  background: none;
+  border: 0;
+  padding: 10px 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0 14px;
+  align-items: baseline;
+  text-align: left;
+  font-size: 16px;
+  line-height: 1.45;
+  scroll-margin-top: 120px;
+}
+.unclustered [data-row]:not(:has(.im)) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.unclustered [data-row]:hover .mg,
+.unclustered [data-row][aria-expanded="true"] .mg {
+  box-shadow: 0 4px 0 -2px var(--ink);
+}
+.unclustered .group-line {
+  display: block;
+  color: var(--ink2);
+  font-size: 14px;
+  margin-top: 3px;
+}
+.unclustered .ev {
+  margin: 6px 0 14px;
+}
+.unclustered .plate .ev {
+  margin: 16px 0 0;
+}
+.unclustered .meta {
+  column-gap: 4px;
+}
+.unclustered .meta .im {
+  min-width: 0;
+}
+@media (max-width: 910px) {
+  .unclustered .columns {
+    margin: 0;
+    width: 100%;
+    justify-content: space-between;
+  }
+}
+@media (max-width: 720px) {
+  .unclustered .top h1 {
+    margin: 10px 0 7px;
+  }
+  .unclustered h1 span {
+    font-size: 16px;
+  }
+  .unclustered .colour {
+    font-size: 13px;
+    margin-top: -5px;
+  }
+  .unclustered .plate .lg {
+    font-size: 13px;
+    column-gap: 13px;
+  }
+  .unclustered .tools {
+    margin-top: 0;
+  }
+  .unclustered .seg > * {
+    min-height: 40px;
+  }
+  .unclustered [data-row] {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px 12px;
+    padding: 12px 0;
+  }
+  .unclustered [data-row] .im {
+    grid-column: 1 / -1;
+    text-align: left;
+  }
+  .unclustered [data-row] .im::before {
+    content: "Important to ";
+  }
+  .unclustered .columns .im {
+    display: none;
+  }
+}
+@media (max-width: 720px), (max-height: 600px), print {
+  .unclustered .tools {
+    position: static;
   }
 }
