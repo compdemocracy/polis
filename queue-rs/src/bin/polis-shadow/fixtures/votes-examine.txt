@@ -70,7 +70,7 @@ window: 2026-11-09T00:00:00Z to 2026-11-10T00:00:00Z (UTC, end excluded)
 
 8. Criteria for the week
    copied share               reported             99.32 %
-   the copy's cost            pass                 largest hourly p99 1.0 ms, largest 1.0 ms
+   the copy's cost            pass                 largest hourly p99 1.0 ms in the 12 hours of at least 100 copies; largest 1.0 ms
    admitted share             reported             99.93 % (6015 of 6019)
    would-be failures          pass                 would_fail 0, admitted would-be 5xx 0 (CORS refusals 1, not counted)
    node_vote                  MISS                 different 0; same or ambiguous 99.83 % of 6015 admitted would-be 200s (6005 read back); would-be 403 stored by Node 0

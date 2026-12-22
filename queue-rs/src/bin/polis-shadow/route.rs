@@ -222,7 +222,7 @@ impl Route {
     pub(crate) fn mirror_hours(&self) -> Query {
         Self::one(
             "mirror_hours",
-            "The copy's hold by hour, and the copies held above the stop rule's bound (stop rule 2).",
+            "The copy's hold by hour, and the copies held above the stop rule's bound (stop rule 2) and above the copy's cost bound (the criterion).",
             self.mirror(),
             Stats {
                 aggs: vec![
@@ -236,6 +236,16 @@ impl Route {
                         Agg::Sum(gt(
                             f("mirror_s"),
                             E::Decimal(crate::report::bar::STOP_MIRROR_P99_MS / 1000.0),
+                        )),
+                    ),
+                    // The same for the copy's cost: the criterion judges the
+                    // quiet hours together by it, as the stop rule does by
+                    // `over`.
+                    (
+                        "over_cost",
+                        Agg::Sum(gt(
+                            f("mirror_s"),
+                            E::Decimal(crate::report::bar::MIRROR_P99_MS / 1000.0),
                         )),
                     ),
                 ],
