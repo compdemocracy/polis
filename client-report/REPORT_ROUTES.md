@@ -53,7 +53,7 @@ This document provides a comprehensive overview of all available report routes i
 **Features:**
 - Every sentence carries the votes of the comments it rests on
 - `/report_polis2_beta/{report_id}/statement/{topic}`: one collective statement, the comment behind each part, and how it was generated
-- `/report_polis2_beta/{report_id}/unclustered` shows the comments outside every topic with their votes
+- `/report_polis2_beta/{report_id}/unclustered_comments` shows the comments outside every topic with their votes
 - `/report_polis2_beta/{report_id}/how`: how the report was generated
 - `/collective_statements_polis2_beta/{report_id}`: every collective statement of the report, served by the same page
 - A topic with no narrative report or statement shows its numbers alone

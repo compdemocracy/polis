@@ -8,7 +8,7 @@ rests on. Under it:
 - `/report_polis2_beta/<report id>/statement/<topic id>`: one collective
   statement, the comment behind each part, what had enough consensus and is not
   in it, and how it was generated. *Share* gives this address.
-- `/report_polis2_beta/<report id>/unclustered` shows every visible comment outside all topics, with votes and group comparisons.
+- `/report_polis2_beta/<report id>/unclustered_comments` shows every visible comment outside all topics, with votes and group comparisons.
 - `/report_polis2_beta/<report id>/how`: how the report was generated.
 - `/collective_statements_polis2_beta/<report id>`: every collective statement
   of the report as cards, with a link to the report. Its address is
