@@ -32,6 +32,7 @@ PORT_BASE = int(os.environ.get('VOTE_TEST_PORT_BASE', '42500'))
 PROXY, NODE, SERVICE, RUST, OLD, EXPRESS, ORIGIN, PG_PROXY, HTTPS_PORT = range(PORT_BASE, PORT_BASE + 9)
 PORT_ID_OFF, PORT_FC_ON, PORT_LONG_CODE, PORT_LIST_B, PORT_SIGTERM, PORT_OFF_NEW, PORT_OFF_OLD, PORT_CLOSE_AFTER_YES = range(PORT_BASE + 9, PORT_BASE + 17)
 PORT_GEN_B = PORT_BASE + 18
+PORT_LOOKUP = PORT_BASE + 19
 PG_PORT = int(os.environ.get('VOTE_TEST_PG_PORT', str(PORT_BASE + 17)))
 DB = f'postgres://postgres@127.0.0.1:{PG_PORT}/postgres'
 CODES = '2testA,2testB'
@@ -251,6 +252,57 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 self.connection.recv(1)
             except OSError:
                 pass
+
+
+class SlowLookup:
+    """A DNS server (UDP) for the names under .lookup.test. It answers an A
+    query for any of them with one address after `delay` seconds, answers
+    every other name NXDOMAIN, and counts the queries for each name."""
+
+    def __init__(self, port, address):
+        self.address = socket.inet_aton(address)
+        self.delay = 0.0
+        self.queries = {}
+        self.lock = threading.Lock()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((HOST, port))
+        stack.callback(self.sock.close)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def count(self, name):
+        with self.lock:
+            return self.queries.get(name, 0)
+
+    def serve(self):
+        while True:
+            try:
+                data, peer = self.sock.recvfrom(512)
+            except OSError:
+                return
+            threading.Thread(target=self.answer, args=(data, peer, self.delay), daemon=True).start()
+
+    def answer(self, data, peer, delay):
+        pos, labels = 12, []
+        while pos < len(data) and data[pos]:
+            labels.append(data[pos+1:pos+1+data[pos]])
+            pos += 1 + data[pos]
+        if pos + 5 > len(data):
+            return
+        name = b'.'.join(labels).decode('ascii', 'replace').lower()
+        question, qtype = data[12:pos+5], data[pos+1:pos+3]
+        with self.lock:
+            self.queries[name] = self.queries.get(name, 0) + 1
+        ours = name.endswith('.lookup.test')
+        hit = ours and qtype == b'\x00\x01'
+        reply = (data[:2] + bytes([0x80 | (data[2] & 0x79), 0x80 if ours else 0x83])
+                 + b'\x00\x01' + (b'\x00\x01' if hit else b'\x00\x00') + b'\x00\x00\x00\x00' + question)
+        if hit:
+            reply += b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04' + self.address
+        time.sleep(delay)
+        try:
+            self.sock.sendto(reply, peer)
+        except OSError:
+            pass
 
 
 class FastServer(http.server.ThreadingHTTPServer):
@@ -1475,6 +1527,47 @@ def test():
         assert reload(container, RUST_API_WRITERS_UPSTREAM='absent.invalid:5103',
                       RUST_API_RESOLVER='127.0.0.1:42998') == 0
         assert request('200', unlisted, other, 200, 'N')[0] < 100
+        # The relay's lookup of the writers' name has 40 ms: an answer 25 ms
+        # late lets the vote reach the Rust writer; one 80 ms late sends the
+        # vote to Node. Every try reloads with a name nginx has never looked
+        # up, so no answer can come from its cache.
+        lookup = SlowLookup(PORT_LOOKUP, host_target[0])
+        lookup_resolver = f'{host_target[0]}:{PORT_LOOKUP}'
+        try:
+            lookup.delay = .025
+            for n in range(20):
+                name = f'writers-25-{n}.lookup.test'
+                assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{name}:{SERVICE}',
+                              RUST_API_RESOLVER=lookup_resolver) == 0
+                ms, code, trace = request('200', listed, member, None, 'N|CN|CW')
+                assert lookup.count(name) >= 1, (name, trace)
+                assert code == 200, (name, code, trace)
+                if trace == 'CW':
+                    print('lookup 25 ms late', round(ms, 1))
+                    break
+                print('lookup 25 ms late fallback', trace, round(ms, 2))
+                time.sleep(.05)
+            else:
+                raise AssertionError('lookup 25 ms late never reached the writer')
+            lookup.delay = .08
+            for n in range(3):
+                name = f'writers-80-{n}.lookup.test'
+                assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{name}:{SERVICE}',
+                              RUST_API_RESOLVER=lookup_resolver) == 0
+                err_before = len(nginx_stderr(container))
+                ms = request('200', listed, member, 200, 'N')[0]
+                print('lookup 80 ms late', round(ms, 1))
+                assert ms < 150
+                assert lookup.count(name) >= 1, name
+                for _ in range(20):
+                    if f'{name} could not be resolved (110' in nginx_stderr(container)[err_before:]:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(('no resolver timeout logged', name))
+        finally:
+            lookup.delay = 0.0
+        time.sleep(.1)
         assert reload(container, POLIS_API_POST_VOTES_CONVERSATIONS='2testA\n2testB') == 0
         request('200', listed, member, 200, 'N')
         assert reload(container) == 0
