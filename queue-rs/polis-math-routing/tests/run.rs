@@ -8,6 +8,11 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../tests/support/teardown.rs"]
+mod teardown;
+#[path = "../../tests/support/timing.rs"]
+mod timing;
+
 use polis_math_routing::{
     CODE_DIGEST,
     admission::{self, PassReport},
@@ -298,12 +303,7 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
-            let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                self.name
-            ));
-        }
+        teardown::database(Client::connect(&admin_url(), NoTls), &self.name, None);
     }
 }
 
@@ -416,6 +416,7 @@ fn run_queued(w: &mut math::Worker) -> Vec<Uuid> {
 
 #[test]
 fn routing_weights_output_is_a_function_of_declared_inputs() {
+    let _timer = timing::start();
     let rules = [RuleConfig::StoredWeights1, RuleConfig::Uniform1, floor()];
     let mut outputs: Vec<BTreeMap<String, (String, Vec<u8>)>> = vec![];
     for _ in 0..2 {
@@ -464,6 +465,7 @@ fn routing_weights_output_is_a_function_of_declared_inputs() {
 
 #[test]
 fn routing_weights_reads_previous_output_not_math_main() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     db.python(1, &document(1));
@@ -493,6 +495,7 @@ fn routing_weights_reads_previous_output_not_math_main() {
 
 #[test]
 fn routing_weights_output_names_every_input_and_the_skipped_count() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     db.python(1, &document(1));
@@ -557,6 +560,7 @@ fn routing_weights_output_names_every_input_and_the_skipped_count() {
 
 #[test]
 fn tick_zero_without_priorities_publishes_an_absent_map() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut data = document(0);
     data.as_object_mut().unwrap().remove("comment-priorities");
@@ -584,6 +588,7 @@ fn tick_zero_without_priorities_publishes_an_absent_map() {
 
 #[test]
 fn restart_after_skipped_updates_keeps_the_capture_despite_same_tick_replacement() {
+    let _timer = timing::start();
     use polis_math_routing::{capture::RoutingCapture, decode};
 
     let mut db = Db::new();
@@ -624,6 +629,7 @@ fn restart_after_skipped_updates_keeps_the_capture_despite_same_tick_replacement
 
 #[test]
 fn a_changed_priority_stops_the_job_without_publishing_or_notifying() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut listener = Listener::new(&db);
     db.python(2, &document(2));
@@ -692,6 +698,7 @@ fn during(
 
 #[test]
 fn a_lost_lease_write_writes_nothing() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let job = admit_one(&db);
@@ -740,6 +747,7 @@ fn a_lost_lease_write_writes_nothing() {
 
 #[test]
 fn permanent_failure_stops_the_chain_with_a_reason() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     db.python(1, &document(1));
@@ -784,6 +792,7 @@ fn permanent_failure_stops_the_chain_with_a_reason() {
 
 #[test]
 fn a_failed_rule_stays_stopped_across_updates_and_worker_restarts_until_rearmed() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let first = admit_one(&db);
@@ -875,6 +884,7 @@ fn a_failed_rule_stays_stopped_across_updates_and_worker_restarts_until_rearmed(
 
 #[test]
 fn a_routing_job_has_one_attempt() {
+    let _timer = timing::start();
     // A failure the step calls passing, and a panic: the job is dead at once,
     // never waiting for the queue's backoff.
     for fail in [Some("routing_reads_failed"), None] {
@@ -941,13 +951,15 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(error) = self.0.kill().and_then(|()| self.0.wait()) {
+            teardown::failed(&format!("stop test process: {error}"));
+        }
     }
 }
 
 #[test]
 fn completion_rechecks_its_chain_at_once() {
+    let _timer = timing::start();
     let mut db = Db::new();
     // Python writes the next update while each job is still running: here,
     // in the moment its result is stored, up to update 5.
@@ -1016,6 +1028,7 @@ fn documents() -> Vec<(&'static str, Value)> {
 
 #[test]
 fn the_stored_scores_equal_pythons_comment_priorities_at_the_same_update() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     let mut seen = 0;
@@ -1048,6 +1061,7 @@ fn loader_statement() -> String {
 
 #[test]
 fn the_stored_output_is_read_by_the_web_loaders_statement_and_reader() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let rules = [RuleConfig::StoredWeights1, RuleConfig::Uniform1, floor()];
     let (mut program, mut w) = db.program(&rules);
@@ -1138,6 +1152,7 @@ fn the_program_off_opens_no_connection_and_exits_0() {
 
 #[test]
 fn each_program_claims_and_admits_only_its_own_kinds() {
+    let _timer = timing::start();
     let mut db = Db::new();
     // A PCA job of the same conversation, admitted as polis-jobs admits one.
     let pca_key = ChainKey::of(b"a pca chain");
@@ -1218,6 +1233,7 @@ fn each_program_claims_and_admits_only_its_own_kinds() {
 
 #[test]
 fn what_runs_after_a_commit_sees_the_result_and_cannot_change_the_outcome() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let (mut program, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     // It is told once for each job, on a connection outside any transaction,
@@ -1262,6 +1278,7 @@ fn what_runs_after_a_commit_sees_the_result_and_cannot_change_the_outcome() {
 
 #[test]
 fn the_result_names_the_build_that_ran_the_job() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let job = admit_one(&db);
@@ -1343,6 +1360,7 @@ fn decided_by(db: &Db, code: &str) -> Decision {
 
 #[test]
 fn late_timeout_after_reaping_preserves_recovery() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let first = admit_one(&db);
@@ -1378,6 +1396,7 @@ fn late_timeout_after_reaping_preserves_recovery() {
 
 #[test]
 fn pruning_a_reaped_successor_while_its_former_owner_reports_failure() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let root = admit_one(&db);
@@ -1570,26 +1589,31 @@ fn cancel_during_failure(rounds: usize, detector: &str, current_version: bool) {
 
 #[test]
 fn routing_failure_retries_a_cancellation_deadlock() {
+    let _timer = timing::start();
     cancel_during_failure(1, "40ms", false);
 }
 
 #[test]
 fn routing_failure_retries_its_own_lock_timeout() {
+    let _timer = timing::start();
     cancel_during_failure(1, "5s", false);
 }
 
 #[test]
 fn repeated_cancellation_deadlocks_leave_the_running_attempt_for_reaping() {
+    let _timer = timing::start();
     cancel_during_failure(3, "40ms", false);
 }
 
 #[test]
 fn routing_failure_retries_and_fences_after_a_current_cancellation() {
+    let _timer = timing::start();
     cancel_during_failure(1, "40ms", true);
 }
 
 #[test]
 fn chain_write_failure_rolls_back_the_queue_failure() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let first = admit_one(&db);
@@ -1626,6 +1650,7 @@ fn chain_write_failure_rolls_back_the_queue_failure() {
 
 #[test]
 fn a_refused_context_uses_the_routing_programs_atomic_failure() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let root = admit_one(&db);
@@ -1668,6 +1693,7 @@ fn a_refused_context_uses_the_routing_programs_atomic_failure() {
 
 #[test]
 fn stale_rewind_after_queue_failure_keeps_the_failed_root() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(&[RuleConfig::StoredWeights1]);
     db.python(2, &document(2));
@@ -1710,6 +1736,7 @@ fn stale_rewind_after_queue_failure_keeps_the_failed_root() {
 
 #[test]
 fn a_job_lost_at_the_last_update_is_done_again_once() {
+    let _timer = timing::start();
     // The chain's first job, and a later one; stopped by the sweep first, or
     // by the due query itself.
     for (later, swept) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1768,6 +1795,7 @@ fn a_job_lost_at_the_last_update_is_done_again_once() {
 
 #[test]
 fn a_second_loss_at_one_update_waits_for_the_next_input() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
     for tick in [1, 2] {
@@ -1800,6 +1828,7 @@ fn a_second_loss_at_one_update_waits_for_the_next_input() {
 
 #[test]
 fn a_refused_update_is_not_done_again() {
+    let _timer = timing::start();
     for code in [Some("routing_plan_refused"), None] {
         let mut db = Db::new();
         db.python(1, &document(1));
@@ -1831,6 +1860,7 @@ fn a_refused_update_is_not_done_again() {
 
 #[test]
 fn a_job_the_database_went_away_under_is_done_again_once() {
+    let _timer = timing::start();
     for reason in due::LOST_REASONS {
         let mut db = Db::new();
         db.python(1, &document(1));
@@ -1850,6 +1880,7 @@ fn a_job_the_database_went_away_under_is_done_again_once() {
 
 #[test]
 fn a_new_build_redoes_a_lost_root() {
+    let _timer = timing::start();
     let other = "ab".repeat(32);
     let mut db = Db::new();
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
@@ -1881,6 +1912,7 @@ fn a_new_build_redoes_a_lost_root() {
 /// Once the repeat has run and returned a terminal failure it is stopped too.
 #[test]
 fn a_new_build_does_not_rearm_a_terminal_failure() {
+    let _timer = timing::start();
     let other = "ab".repeat(32);
     for lost_first in [false, true] {
         let mut db = Db::new();
@@ -1990,6 +2022,7 @@ fn counts(n: &Notices) -> (u64, u64, u64) {
 
 #[test]
 fn completion_notifies_once_after_commit() {
+    let _timer = timing::start();
     let mut db = Db::new();
     // A commit that takes a while: a notice sent before it would be read here
     // while the result is not there yet.
@@ -2021,6 +2054,7 @@ fn completion_notifies_once_after_commit() {
 
 #[test]
 fn the_web_loader_parses_what_the_worker_sends() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut listener = Listener::new(&db);
     let (_, mut w) = db.program(&[RuleConfig::StoredWeights1]);
@@ -2077,6 +2111,7 @@ fn notice_accepts_the_longest_queue_name_and_refuses_oversized_payloads() {
 
 #[test]
 fn a_lost_lease_write_sends_no_notification() {
+    let _timer = timing::start();
     // Found when the finish checks live ownership before writing, and found
     // before, by the heartbeat, so that no result row is inserted on either
     // path.
@@ -2156,6 +2191,7 @@ fn a_lost_lease_write_sends_no_notification() {
 
 #[test]
 fn a_failed_job_sends_no_notification() {
+    let _timer = timing::start();
     for fail in ["routing_plan_refused", "routing_reads_failed", "panic"] {
         let mut db = Db::new();
         let mut listener = Listener::new(&db);
@@ -2305,6 +2341,7 @@ fn cut_once(db: &Db, cut: Cut) -> (String, Arc<AtomicBool>) {
 
 #[test]
 fn uncertain_failure_commit_leaves_only_the_accepted_reason() {
+    let _timer = timing::start();
     for (cut, committed) in [(Cut::Commit, false), (Cut::CommitAnswer, true)] {
         let mut db = Db::new();
         db.python(1, &document(1));
@@ -2340,6 +2377,7 @@ fn uncertain_failure_commit_leaves_only_the_accepted_reason() {
 
 #[test]
 fn pruning_a_terminal_successor_before_the_sweep_keeps_its_stop() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let first = admit_one(&db);
@@ -2390,6 +2428,7 @@ fn pruning_a_terminal_successor_before_the_sweep_keeps_its_stop() {
 
 #[test]
 fn exhausted_repeat_repairs_its_retained_terminal_error_on_the_next_pass() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let (_, mut worker) = db.program(&[RuleConfig::StoredWeights1]);
@@ -2428,6 +2467,7 @@ fn exhausted_repeat_repairs_its_retained_terminal_error_on_the_next_pass() {
 
 #[test]
 fn a_budget_deferred_reason_is_reported_and_repaired_on_a_fresh_pass() {
+    let _timer = timing::start();
     const TEST: &str = "a_budget_deferred_reason_is_reported_and_repaired_on_a_fresh_pass";
     const FIXTURE: &str = "ROUTING_TEST_REPAIR_DATABASE";
     if let Ok(name) = std::env::var(FIXTURE) {
@@ -2504,6 +2544,7 @@ fn a_budget_deferred_reason_is_reported_and_repaired_on_a_fresh_pass() {
 
 #[test]
 fn an_unresolved_legacy_stop_defers_after_its_dead_tail_is_pruned() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.python(1, &document(1));
     let first = admit_one(&db);
@@ -2558,6 +2599,7 @@ fn an_unresolved_legacy_stop_defers_after_its_dead_tail_is_pruned() {
 
 #[test]
 fn an_uncertain_commit_notifies_only_if_it_happened() {
+    let _timer = timing::start();
     for (cut, happened) in [(Cut::CommitAnswer, true), (Cut::Commit, false)] {
         let mut db = Db::new();
         let mut listener = Listener::new(&db);
@@ -2737,16 +2779,19 @@ fn decided_only_once_it_is_over(ends: Ends) {
 
 #[test]
 fn an_unanswered_commit_that_lands_late_is_a_success() {
+    let _timer = timing::start();
     decided_only_once_it_is_over(Ends::Lands);
 }
 
 #[test]
 fn an_unanswered_commit_that_fails_late_is_a_loss() {
+    let _timer = timing::start();
     decided_only_once_it_is_over(Ends::Fails);
 }
 
 #[test]
 fn an_unanswered_commit_whose_session_the_server_ends_is_a_loss() {
+    let _timer = timing::start();
     decided_only_once_it_is_over(Ends::WithItsSession);
 }
 
@@ -2754,6 +2799,7 @@ fn an_unanswered_commit_whose_session_the_server_ends_is_a_loss() {
 /// worker says so, sends nothing and goes on, and what is stored decides.
 #[test]
 fn a_commit_that_outlasts_the_wait_is_uncertain_and_sends_nothing() {
+    let _timer = timing::start();
     for lands in [true, false] {
         let mut db = Db::new();
         let mut listener = Listener::new(&db);
@@ -2824,6 +2870,7 @@ fn a_commit_that_outlasts_the_wait_is_uncertain_and_sends_nothing() {
 /// result, and this test would fail.
 #[test]
 fn a_full_notification_queue_never_fails_a_completion() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut listener = Listener::new(&db);
     let (program, mut w) = db.program(&[RuleConfig::StoredWeights1]);
@@ -2860,6 +2907,7 @@ fn a_full_notification_queue_never_fails_a_completion() {
 
 #[test]
 fn a_connection_lost_under_the_notice_changes_nothing() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut listener = Listener::new(&db);
     let (dsn, done) = cut_once(&db, Cut::Notify);
@@ -2889,6 +2937,7 @@ fn a_connection_lost_under_the_notice_changes_nothing() {
 #[test]
 #[ignore = "cross-package test with the API test binary and a disposable Postgres"]
 fn published_stored_weights_reach_the_vote_reply() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.su
         .batch_execute(
@@ -3081,6 +3130,7 @@ mod paired {
 
     #[test]
     fn the_program_publishes_stored_weights_or_a_pair_for_the_same_update() {
+        let _timer = crate::timing::start();
         use polis_math_routing::{capture::RoutingCapture, decode};
         use polis_routing_plan::Plan;
 
@@ -3136,6 +3186,7 @@ mod paired {
     #[test]
     #[ignore = "cross-package test with the API test binary and a disposable Postgres"]
     fn published_pair_reaches_the_api_loader() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
@@ -3174,6 +3225,7 @@ mod paired {
 
     #[test]
     fn published_source_is_the_full_capture_digest_in_facts_and_bytes() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
@@ -3207,6 +3259,7 @@ mod paired {
 
     #[test]
     fn votes_and_a_mark_give_the_hand_counted_draws_under_both_early_terms() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let data = conversation(&mut db);
         // P = 13/16 for both comments. One mark among two responses
@@ -3270,6 +3323,7 @@ mod paired {
 
     #[test]
     fn stored_weight_fixtures_keep_identical_bytes_with_paired_settings() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         for (n, (name, doc)) in documents().into_iter().enumerate() {
@@ -3298,6 +3352,7 @@ mod paired {
 
     #[test]
     fn dropped_notice_still_allows_a_cold_web_load() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
@@ -3327,6 +3382,7 @@ mod paired {
 
     #[test]
     fn lease_lost_while_scoring_leaves_the_previous_pair_current() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
@@ -3364,6 +3420,7 @@ mod paired {
 
     #[test]
     fn restart_after_admission_claim_read_scoring_and_commit_recovers_from_postgres() {
+        let _timer = crate::timing::start();
         for stage in ["admission", "claim", "read", "score", "commit"] {
             let mut db = Db::new();
             let s = config(&db, EarlyTerm::Spread);
@@ -3430,6 +3487,7 @@ mod paired {
 
     #[test]
     fn competing_finishes_commit_one_result_and_one_pointer() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
@@ -3464,6 +3522,7 @@ mod paired {
 
     #[test]
     fn newer_publication_rolls_back_the_entire_finish() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);
@@ -3504,6 +3563,7 @@ mod paired {
 
     #[test]
     fn pruned_capture_cannot_be_replaced_by_a_newer_math_update() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let s = config(&db, EarlyTerm::Spread);
         let data = conversation(&mut db);

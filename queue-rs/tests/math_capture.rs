@@ -10,6 +10,9 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/teardown.rs"]
+mod teardown;
+
 use polis_pca_kmeans::votes::{SEMANTIC_AGREE, StorageConvention};
 use polis_pca_kmeans::{Order, Tid, VoteChoice, fold};
 use polis_queue_adapter::math::canonical::canonical_json;
@@ -80,6 +83,12 @@ fn template() -> String {
 
 struct Db {
     name: String,
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        teardown::database(Client::connect(&admin_url(), NoTls), &self.name, None);
+    }
 }
 
 impl Db {
@@ -795,4 +804,18 @@ fn the_statement_reads_the_document_once() {
     let (now, before) = (took(CAPTURE_SQL), took(FIRST_CAPTURE_SQL));
     assert!((150..300).contains(&now), "{now} ms");
     assert!(before >= 4_500, "{before} ms");
+}
+
+#[test]
+fn fixture_releases_its_database_copy() {
+    let db = Db::new();
+    let name = db.name.clone();
+    drop(db);
+    let mut admin = Client::connect(&admin_url(), NoTls).unwrap();
+    assert!(
+        admin
+            .query_opt("SELECT FROM pg_database WHERE datname=$1", &[&name])
+            .unwrap()
+            .is_none()
+    );
 }

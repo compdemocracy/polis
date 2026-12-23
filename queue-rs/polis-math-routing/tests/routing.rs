@@ -9,6 +9,11 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../tests/support/teardown.rs"]
+mod teardown;
+#[path = "../../tests/support/timing.rs"]
+mod timing;
+
 use polis_math_routing::{
     admission::{self, Outcome, PassReport},
     capture::{ROUTING_CAPTURE_SQL, RoutingCapture},
@@ -303,12 +308,7 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
-            let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                self.name
-            ));
-        }
+        teardown::database(Client::connect(&admin_url(), NoTls), &self.name, None);
     }
 }
 
@@ -414,6 +414,7 @@ fn the_one_admitted(r: &PassReport) -> admission::Admitted {
 
 #[test]
 fn due_admits_when_math_tick_moved() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -477,6 +478,7 @@ fn due_admits_when_math_tick_moved() {
 
 #[test]
 fn due_admits_nothing_when_tick_unchanged() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -493,6 +495,7 @@ fn due_admits_nothing_when_tick_unchanged() {
 
 #[test]
 fn due_ignores_math_tick_minus_one() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     // No row at all.
@@ -510,6 +513,7 @@ fn due_ignores_math_tick_minus_one() {
 
 #[test]
 fn due_reads_only_the_served_label() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     let data = document(9);
@@ -522,6 +526,7 @@ fn due_reads_only_the_served_label() {
 
 #[test]
 fn due_admits_one_job_in_flight_per_chain() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -537,6 +542,7 @@ fn due_admits_one_job_in_flight_per_chain() {
 
 #[test]
 fn due_coalesces_a_burst_into_one_job_on_the_newest_tick_and_records_the_skipped() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -557,6 +563,7 @@ fn due_coalesces_a_burst_into_one_job_on_the_newest_tick_and_records_the_skipped
 
 #[test]
 fn due_waits_for_k_updates() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(&[1], &[RuleConfig::StoredWeights1], 3);
     db.tick(1, 1);
@@ -574,6 +581,7 @@ fn due_waits_for_k_updates() {
 
 #[test]
 fn due_orders_chains_by_oldest_captured_input() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(&[1, 2], &[RuleConfig::StoredWeights1], 1);
     let (d1, d2) = (document(1), document(1));
@@ -592,6 +600,7 @@ fn due_orders_chains_by_oldest_captured_input() {
 
 #[test]
 fn due_supersedes_a_chain_when_tick_goes_down() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 5);
@@ -615,6 +624,7 @@ fn due_supersedes_a_chain_when_tick_goes_down() {
 
 #[test]
 fn a_superseded_chains_queued_job_is_never_started() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 5);
@@ -671,16 +681,19 @@ fn saved_start_after_stop(oversized: bool) {
 
 #[test]
 fn stale_root_after_terminal_stop() {
+    let _timer = timing::start();
     saved_start_after_stop(false);
 }
 
 #[test]
 fn stale_refusal_after_terminal_stop() {
+    let _timer = timing::start();
     saved_start_after_stop(true);
 }
 
 #[test]
 fn failed_routing_job_stays_stopped_on_a_new_or_rewound_input() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -707,6 +720,7 @@ fn failed_routing_job_stays_stopped_on_a_new_or_rewound_input() {
 
 #[test]
 fn a_cancelled_or_reaped_newest_job_ends_its_chain_in_the_due_query() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -740,6 +754,7 @@ fn a_cancelled_or_reaped_newest_job_ends_its_chain_in_the_due_query() {
 
 #[test]
 fn a_new_compatible_code_identity_leaves_a_quiet_conversation_alone() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
     db.tick(1, 5);
@@ -775,6 +790,7 @@ fn a_new_compatible_code_identity_leaves_a_quiet_conversation_alone() {
 
 #[test]
 fn the_due_query_reads_only_the_newest_chain_of_a_key() {
+    let _timer = timing::start();
     // Retention (which deletes older stopped chains) is the run's piece; the
     // due query never reads past the newest chain of a key.
     let mut db = Db::new();
@@ -802,6 +818,7 @@ fn the_due_query_reads_only_the_newest_chain_of_a_key() {
 
 #[test]
 fn no_stop_ends_because_time_passed() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -836,6 +853,7 @@ fn no_stop_ends_because_time_passed() {
 
 #[test]
 fn capture_shared_by_two_chains_is_stored_once_and_is_the_same_for_every_rule() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(&[1], &[RuleConfig::StoredWeights1, RuleConfig::Uniform1], 1);
     db.tick(1, 3);
@@ -858,6 +876,7 @@ fn capture_shared_by_two_chains_is_stored_once_and_is_the_same_for_every_rule() 
 
 #[test]
 fn capture_newer_than_due_tick_admits_the_captured_tick() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -880,6 +899,7 @@ fn capture_newer_than_due_tick_admits_the_captured_tick() {
 
 #[test]
 fn replica_capture_no_newer_than_last_is_refused() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 3);
@@ -902,6 +922,7 @@ fn replica_capture_no_newer_than_last_is_refused() {
 
 #[test]
 fn refused_capture_is_stored_and_never_read_twice() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     // The stored map is in the legacy array shape, which the plan crate refuses.
@@ -956,6 +977,7 @@ fn refused_capture_is_stored_and_never_read_twice() {
 
 #[test]
 fn capture_over_the_size_limit_is_a_refused_capture() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut s = one();
     s.max_capture_bytes = 64;
@@ -979,6 +1001,7 @@ fn capture_over_the_size_limit_is_a_refused_capture() {
 
 #[test]
 fn capture_casts_every_value_to_json_and_names_every_column() {
+    let _timer = timing::start();
     // The same update on a jsonb column and on a json column of a table
     // whose columns are in another order gives the same capture.
     let mut a = Db::new();
@@ -1001,6 +1024,7 @@ fn capture_casts_every_value_to_json_and_names_every_column() {
 
 #[test]
 fn two_admitters_of_one_update_leave_one_queued_job_and_no_orphan() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -1043,6 +1067,7 @@ fn two_admitters_of_one_update_leave_one_queued_job_and_no_orphan() {
 
 #[test]
 fn an_admission_never_lands_in_a_superseded_chain() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -1069,6 +1094,7 @@ fn an_admission_never_lands_in_a_superseded_chain() {
 
 #[test]
 fn second_successor_of_a_job_is_refused() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = one();
     db.tick(1, 1);
@@ -1092,6 +1118,7 @@ fn second_successor_of_a_job_is_refused() {
 
 #[test]
 fn due_gives_the_same_answer_after_a_worker_restart() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(
         &[1, 2],
@@ -1121,6 +1148,7 @@ fn due_gives_the_same_answer_after_a_worker_restart() {
 
 #[test]
 fn the_read_pool_reads_as_the_math_worker_and_writes_nothing() {
+    let _timer = timing::start();
     let db = Db::new();
     let mut pool = db.pool();
     let c = pool.session(Session::Capture).unwrap();
@@ -1161,6 +1189,7 @@ fn the_read_pool_reads_as_the_math_worker_and_writes_nothing() {
 
 #[test]
 fn capture_stores_no_participant_id() {
+    let _timer = timing::start();
     // The document carries participant ids (`in-conv`, the base clusters'
     // members, `user-vote-counts`); nothing a routing admission stores does.
     let mut db = Db::new();
@@ -1225,6 +1254,7 @@ fn capture_stores_no_participant_id() {
 
 #[test]
 fn repeated_refusals_after_an_ended_chain_add_no_chain_and_no_queue_job() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let mut s = one();
     s.max_capture_bytes = 64;
@@ -1285,6 +1315,7 @@ fn repeated_refusals_after_an_ended_chain_add_no_chain_and_no_queue_job() {
 
 #[test]
 fn a_completed_chain_is_not_due_again_on_the_same_tick() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings(
         &[1, 2],
@@ -1323,6 +1354,7 @@ fn a_completed_chain_is_not_due_again_on_the_same_tick() {
 
 #[test]
 fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until_the_next() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.slow_documents();
     let s = settings(&[1, 2], &[RuleConfig::StoredWeights1], 1);
@@ -1376,6 +1408,7 @@ fn a_capture_that_times_out_is_refused_for_that_update_and_not_tried_again_until
 
 #[test]
 fn a_lost_connection_is_not_a_refusal() {
+    let _timer = timing::start();
     let mut db = Db::new();
     db.slow_documents();
     let s = one();
@@ -1438,6 +1471,7 @@ impl Step for SlowRead {
 
 #[test]
 fn the_loop_waits_after_each_admission_of_the_scores_program() {
+    let _timer = timing::start();
     // Six conversations due at once, each with a document that takes 100 ms to
     // fetch: the program's first pass over its list.
     const LISTED: i32 = 6;
@@ -1470,6 +1504,7 @@ fn the_loop_waits_after_each_admission_of_the_scores_program() {
 
 #[test]
 fn the_loop_waits_after_each_job_of_the_scores_program() {
+    let _timer = timing::start();
     // Three jobs are ready at once, each with reads of 200 ms; nothing more is
     // due.
     const READ: f64 = 0.2;
@@ -1493,6 +1528,7 @@ fn the_loop_waits_after_each_job_of_the_scores_program() {
 
 #[test]
 fn a_scores_pass_waits_after_a_failure_and_is_bounded_in_database_time() {
+    let _timer = timing::start();
     let waits: Arc<Mutex<Vec<Duration>>> = Arc::default();
     let recorded = || {
         let seen = waits.clone();
@@ -1574,6 +1610,7 @@ WHERE m.zid = $1::integer AND m.math_env = $2::text";
 
 #[test]
 fn the_old_and_new_statement_give_the_same_capture() {
+    let _timer = timing::start();
     let repository = root().join("..");
     let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
     let row: Value = serde_json::from_str(&read(
@@ -1658,6 +1695,7 @@ mod paired {
 
     #[test]
     fn worker_reads_only_the_eight_columns_and_down_removes_them() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let mut pool = db.pool();
         let worker = pool.session(Session::Capture).unwrap();
@@ -1755,6 +1793,7 @@ mod paired {
 
     #[test]
     fn newest_update_reset_rule_change_and_restart_use_the_full_snapshot() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let params = DivisiveGicParams::default();
         let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
@@ -1826,6 +1865,7 @@ mod paired {
 
     #[test]
     fn undecodable_history_keeps_group_scores_across_updates() {
+        let _timer = crate::timing::start();
         use polis_math_routing::step::RoutingStep;
         use polis_routing_plan::CommentId;
 
@@ -1877,6 +1917,7 @@ mod paired {
 
     #[test]
     fn conflicting_choice_keeps_counts_and_a_lost_read_sheds_vectors() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let params = DivisiveGicParams::default();
         let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
@@ -1913,6 +1954,7 @@ mod paired {
 
     #[test]
     fn failed_embedding_probe_and_unknown_receipt_omit_only_vectors() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let params = DivisiveGicParams::default();
         let s = settings_for(&params, capture::DEFAULT_MAX_CAPTURE_BYTES);
@@ -2047,6 +2089,7 @@ mod paired {
 
     #[test]
     fn cold_batch_survives_a_pointer_change_and_partial_coverage_keeps_own_marks() {
+        let _timer = crate::timing::start();
         use polis_math_routing::step::RoutingStep;
         let params = DivisiveGicParams::new(polis_routing_draw::DivisiveGicSettings {
             k: 1,
@@ -2103,6 +2146,7 @@ mod paired {
 
     #[test]
     fn pruned_batch_fails_the_job_then_the_next_admission_records_absence() {
+        let _timer = crate::timing::start();
         use polis_math_routing::step::RoutingStep;
         let mut db = Db::new();
         let params = DivisiveGicParams::default();
@@ -2170,6 +2214,7 @@ mod paired {
 
     #[test]
     fn over_budget_update_is_refused_once_and_bad_components_are_optional() {
+        let _timer = crate::timing::start();
         let mut db = Db::new();
         let params = DivisiveGicParams::default();
         let tiny = settings_for(&params, 1);

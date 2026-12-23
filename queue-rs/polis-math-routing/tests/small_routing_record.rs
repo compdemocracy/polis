@@ -15,6 +15,11 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../tests/support/teardown.rs"]
+mod teardown;
+#[path = "../../tests/support/timing.rs"]
+mod timing;
+
 use polis_math_routing::{
     KIND,
     admission::{self, Outcome as AdmitOutcome},
@@ -235,12 +240,7 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
-            let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                self.name
-            ));
-        }
+        teardown::database(Client::connect(&admin_url(), NoTls), &self.name, None);
     }
 }
 
@@ -264,6 +264,7 @@ fn admit_pass(db: &Db, s: &RoutingSettings) -> admission::PassReport {
 
 #[test]
 fn alternate_frame_cannot_advance_the_admitted_order() {
+    let _timer = timing::start();
     let mut db = Db::new();
     let s = settings_for(&[101]);
     let key = s.chain_key(101, &RuleConfig::StoredWeights1);
@@ -328,6 +329,7 @@ fn alternate_frame_cannot_advance_the_admitted_order() {
 /// with zero churn.
 #[test]
 fn section_6_two_compatible_builds_reset_race_both_commit_orders_and_rollback_no_churn() {
+    let _timer = timing::start();
     let code_a = "aa".repeat(32);
     let code_b = "bb".repeat(32);
     let mut db = Db::new();
@@ -506,6 +508,7 @@ fn section_6_two_compatible_builds_reset_race_both_commit_orders_and_rollback_no
 /// - Checked `next_routing_order_key` refuses `i64::MAX` overflow.
 #[test]
 fn expiry_ties_zero_row_cas_rollback_and_order_overflow() {
+    let _timer = timing::start();
     assert!(store::next_routing_order_key(1, Some(i64::MAX)).is_err());
     assert_eq!(store::next_routing_order_key(1, Some(91)).unwrap(), 92);
     assert_eq!(store::next_routing_order_key(95, Some(91)).unwrap(), 95);

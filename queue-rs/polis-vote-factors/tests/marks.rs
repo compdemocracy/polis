@@ -2,6 +2,12 @@
 //! Use the same disposable PostgreSQL 17 setup as the worker tests.
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "../../tests/support/teardown.rs"]
+mod teardown;
+#[path = "../../tests/support/timing.rs"]
+mod timing;
+
 use polis_learning_draw::{
     Active, Answer, Candidate, MAX_AGE_MS, Mode as DrawMode, Response, ShadowInput, Snapshot,
     importance::{Counts, Profile, Weighting},
@@ -17,8 +23,7 @@ use polis_queue_adapter::jobs::{
 };
 use polis_vote_factors::{
     admit, expected,
-    importance::{Mark, Target, train},
-    marks::{Mode, Readout, read, read_with},
+    marks::{Mode, Readout, read, read_and_train},
     steps,
 };
 use postgres::{Client, NoTls};
@@ -40,13 +45,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = self.admin.batch_execute(&format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            self.database
-        ));
-        let _ = self
-            .admin
-            .batch_execute(&format!("DROP ROLE IF EXISTS {}", self.login));
+        teardown::database(Ok(&mut self.admin), &self.database, Some(&self.login));
     }
 }
 
@@ -225,11 +224,13 @@ fn publish(db: &mut Client, tick: i64) {
 
 #[test]
 fn stored_flags_bound_to_a_verified_factor_prefix() {
+    let _timer = timing::start();
     exercise(false);
 }
 
 #[test]
 fn factors_and_marks_work_through_migration_61() {
+    let _timer = timing::start();
     exercise(true);
 }
 
@@ -260,17 +261,9 @@ fn exercise(through_migration_61: bool) {
         (Mode::default(), Readout::Disabled),
         (Mode::Unknown, Readout::Unknown),
     ] {
-        let out = read_with(
-            &mut reader,
-            &first,
-            &job,
-            &wrong,
-            T,
-            mode,
-            |_| -> anyhow::Result<()> { panic!("disabled callback") },
-        )
-        .unwrap();
-        assert_eq!(out, (want, None));
+        let (out, model) = read_and_train(&mut reader, &first, &job, &wrong, T, mode).unwrap();
+        assert_eq!(out, want);
+        assert!(model.is_none());
     }
     assert!(read(&mut reader, &first, &job, &wrong, T, Mode::Observed).is_err());
     assert!(
@@ -284,39 +277,27 @@ fn exercise(through_migration_61: bool) {
         )
         .is_err()
     );
-    let (Readout::Observed(summary), Some(model)) = read_with(
-        &mut reader,
-        &first,
-        &job,
-        &id,
-        T + 1,
-        Mode::Observed,
-        |rows| {
-            assert_eq!(rows.len(), 5005);
-            assert!(
-                rows.iter()
-                    .all(|x| matches!(x.mark, Mark::Unavailable | Mark::ExportOnly(_)))
-            );
-            let row = |pid| {
-                rows.iter()
-                    .find(|x| x.vote.tid == Tid(10) && x.vote.pid.0 == pid)
-                    .unwrap()
-            };
-            assert_eq!(row(1).vote.choice, VoteChoice::Disagree);
-            assert!(row(1).mark == Mark::ExportOnly(false));
-            assert_eq!(row(2).vote.choice, VoteChoice::Agree);
-            assert!(row(2).mark == Mark::ExportOnly(true));
-            assert_eq!(row(3).vote.choice, VoteChoice::Pass);
-            assert!(row(3).mark == Mark::ExportOnly(true));
-            assert!(row(4).mark == Mark::Unavailable);
-            let cutoff = id.last_vote_ms.checked_add(1).unwrap();
-            assert!(train(rows, Target::Offered, cutoff).is_err());
-            Ok(train(rows, Target::RecordedFlag, cutoff).unwrap())
-        },
+    // In this disposable database, inherited grants alone reveal no rows.
+    // The policy tests the effective role inside the reader's vote query.
+    db.batch_execute(
+        "ALTER TABLE public.votes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY marks_test ON public.votes FOR SELECT
+         USING (current_user = 'polis_math_worker')",
     )
-    .unwrap() else {
+    .unwrap();
+    assert!(
+        reader
+            .query("SELECT tid FROM public.votes LIMIT 1", &[])
+            .unwrap()
+            .is_empty()
+    );
+    let (Readout::Observed(summary), Some(model)) =
+        read_and_train(&mut reader, &first, &job, &id, T + 1, Mode::Observed).unwrap()
+    else {
         panic!("no recorded flags")
     };
+    db.batch_execute("ALTER TABLE public.votes DISABLE ROW LEVEL SECURITY")
+        .unwrap();
     assert_eq!(summary.ambiguous, 3);
     let counts = summary.counts();
     assert_eq!(counts.len(), 12);
@@ -347,7 +328,10 @@ fn exercise(through_migration_61: bool) {
         }
     );
     let seen: u32 = counts.iter().map(|x| x.responses).sum();
+    assert_eq!(seen + summary.ambiguous, 5005);
     let yes: u32 = counts.iter().map(|x| x.marked).sum();
+    assert!(model.predict(&[], Tid(10), T).is_err());
+    assert!(model.predict(&[], Tid(10), T + 1).is_ok());
     let pred = model.predict(&[], Tid(10), T + 2).unwrap();
     assert_eq!(
         pred.overall,

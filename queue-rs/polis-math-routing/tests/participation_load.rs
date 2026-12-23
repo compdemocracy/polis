@@ -36,6 +36,11 @@
 
 #[path = "../../tests/math_participation_load.rs"]
 mod load;
+#[path = "../../tests/support/teardown.rs"]
+mod teardown;
+
+#[path = "../../tests/support/timing.rs"]
+mod timing;
 
 use load::{Site, report};
 use polis_math_routing::{KIND, program};
@@ -97,8 +102,9 @@ impl Program {
 
 impl Drop for Program {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(error) = self.0.kill().and_then(|()| self.0.wait()) {
+            teardown::failed(&format!("stop test process: {error}"));
+        }
     }
 }
 
@@ -579,12 +585,7 @@ mod paired {
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = self
-                .admin
-                .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name));
-            let _ = self
-                .admin
-                .batch_execute(&format!("DROP ROLE IF EXISTS {}", self.name));
+            crate::teardown::database(Ok(&mut self.admin), &self.name, Some(&self.name));
         }
     }
     fn fixture(large: bool) -> Result<(Fixture, Client, String)> {
@@ -625,6 +626,7 @@ mod paired {
 
     #[test]
     fn downstream_shadow_artifact_pins_the_batch_and_restarts_cold() -> Result<()> {
+        let _timer = crate::timing::start();
         let (_fixture, mut db, login) = fixture(false)?;
         for _ in 0..2 {
             assert_eq!(cycle(&login, &mut db, &AtomicBool::new(false)), 1);

@@ -6,6 +6,9 @@
 #![cfg(feature = "jobs-integration")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/teardown.rs"]
+mod teardown;
+
 use polis_queue_adapter::jobs::inputs::contract;
 use polis_queue_adapter::shadow::{
     config, db, plan,
@@ -279,12 +282,15 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-        if let Ok(mut admin) = Client::connect(&admin_url(), NoTls) {
-            let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE); DROP ROLE IF EXISTS {}",
-                self.name, self.login
-            ));
+        let directory = std::fs::remove_dir_all(&self.dir);
+        // A single batch would put DROP DATABASE inside a transaction.
+        teardown::database(
+            Client::connect(&admin_url(), NoTls),
+            &self.name,
+            Some(&self.login),
+        );
+        if let Err(error) = directory {
+            teardown::failed(&format!("remove fixture directory: {error}"));
         }
         if !std::thread::panicking() {
             let mut lines = scheduler::kept_lines();
@@ -5853,4 +5859,23 @@ fn a_restart_from_a_state_file_with_only_the_recovery_env_and_the_list_empty_fin
     s.rest_until_ms = 0;
     s.cycle().unwrap();
     assert!(s.state.in_flight.is_some());
+}
+
+#[test]
+fn fixture_releases_its_database_and_login() {
+    let f = Fixture::new();
+    let (database, login) = (f.name.clone(), f.login.clone());
+    drop(f);
+    let row = Client::connect(&admin_url(), NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_database WHERE datname=$1),
+                    EXISTS (SELECT FROM pg_roles WHERE rolname=$2)",
+            &[&database, &login],
+        )
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, bool>(0), row.get::<_, bool>(1)),
+        (false, false)
+    );
 }
