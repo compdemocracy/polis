@@ -144,11 +144,15 @@ def _cluster(document_vectors, seed, facts):
                       kmeans_clusters=5, agglomerative_clusters=[3, 2])
         kmeans = KMeans(n_clusters=5, random_state=seed)
         # KMeans adds its OpenMP threads' partial sums in the order the threads
-        # finish, so at more than one thread two fits with the same seed can
-        # put comments in different clusters. On one OpenMP thread the fit
-        # repeats exactly. The limit covers this fit only: UMAP, EVōC and the
-        # agglomerative layers keep their threads.
-        with threadpool_limits(limits=1, user_api="openmp"):
+        # finish, and its k-means++ start computes distances with BLAS, which
+        # splits a product's sums differently at different thread counts
+        # (scikit-learn limits BLAS itself only inside the Lloyd steps). So at
+        # more than one thread of either pool two fits with the same seed can
+        # put comments in different clusters. With every OpenMP and BLAS
+        # library at one thread the fit repeats exactly. The limit covers this
+        # fit only, and the previous counts are back after it (also when it
+        # raises): UMAP, EVōC and the agglomerative layers keep their threads.
+        with threadpool_limits(limits=1):
             cluster_labels = kmeans.fit_predict(document_vectors)
 
         # Create a simple layered clustering for demonstration

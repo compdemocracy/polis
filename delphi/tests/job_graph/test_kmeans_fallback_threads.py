@@ -1,13 +1,24 @@
-"""When EVōC finds no layers, the pipeline's KMeans fallback fits on one OpenMP
-thread, so the same embeddings and seed give the same fallback clusters on
-every run.
+"""When EVōC finds no layers, the pipeline's KMeans fallback fits with every
+OpenMP and BLAS library at one thread, so the same ordered embeddings and seed
+give the same fallback clusters on every run in the same numerical environment.
 
-KMeans adds its OpenMP threads' partial sums in the order the threads finish;
-on a generated 5,000-comment input, two fits with the same seed at twelve
-threads put 99 comments in different clusters. The tests run the fallback as
-the pipeline does (numerical_stages._cluster with EVōC failing), read the
-thread count KMeans ran with from inside the fit, and compare labels and
-centres across runs in one process and across fresh processes.
+KMeans adds its OpenMP threads' partial sums in the order the threads finish,
+and its k-means++ start computes distances with BLAS, whose sums are split
+differently at different thread counts (scikit-learn limits BLAS itself only
+inside the Lloyd steps). On a generated 5,000-comment input, two fits with the
+same seed at twelve OpenMP threads put 99 comments in different clusters; on
+generated near-duplicate inputs on x86_64, one BLAS thread against six changed
+the k-means++ start and several labels, with OpenMP at one thread.
+
+The tests run the fallback as the pipeline does (numerical_stages._cluster
+with EVōC raising) and read the thread counts each OpenMP and BLAS library is
+configured with (threadpoolctl.threadpool_info, by library path) when EVōC
+raises, inside the KMeans call, inside its k-means++ start, at each
+agglomerative (Ward) fit, after the call, and after a forced error inside the
+Lloyd steps. Configured counts do not depend on how many CPUs the machine has,
+so no test here skips or passes for lack of CPUs. They also compare labels and
+centres across runs in one process and across fresh processes run at different
+thread counts.
 """
 import hashlib
 import json
@@ -20,8 +31,8 @@ from unittest import mock
 
 import numpy as np
 import sklearn.cluster
-from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
-from threadpoolctl import threadpool_limits
+from sklearn.cluster import _kmeans
+from threadpoolctl import threadpool_info, threadpool_limits
 
 DELPHI = Path(__file__).resolve().parents[2]
 for path in (str(DELPHI), str(DELPHI / 'umap_narrative')):
@@ -29,9 +40,11 @@ for path in (str(DELPHI), str(DELPHI / 'umap_narrative')):
         sys.path.insert(0, path)
 from umap_narrative import numerical_stages
 
-# More threads than the fallback should use, set around each run so that the
-# limit inside the fit is observable whatever OMP_NUM_THREADS the run has.
+# More threads than the fallback should use, configured on every OpenMP and
+# BLAS library around each run, so that the limit is observable whatever
+# OMP_NUM_THREADS, OPENBLAS_NUM_THREADS or CPU count the run has.
 OUTER_THREADS = 4
+POOLS = ('openmp', 'blas')
 
 
 def generated_vectors(n=2048, dim=384, seed=20261223):
@@ -50,15 +63,45 @@ def generated_vectors(n=2048, dim=384, seed=20261223):
     return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
 
+def near_duplicate_vectors(n=1024, dim=384, seed=10):
+    """Generated unit vectors: n near-copies of three themes (noise 1e-7), on
+    which the k-means++ start's BLAS distances are near ties."""
+    rng = np.random.default_rng(seed)
+    themes = rng.normal(size=(3, dim))
+    vectors = themes[np.arange(n) % 3] + 1e-7 * rng.normal(size=(n, dim))
+    return (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).astype(np.float32)
+
+
+def configured():
+    """{library path: (pool, configured threads)} for every OpenMP and BLAS
+    library loaded now."""
+    return {info['filepath']: (info['user_api'], info['num_threads'])
+            for info in threadpool_info() if info['user_api'] in POOLS}
+
+
+class Recorder:
+    """The configured counts at each point of one fallback run, by name."""
+
+    def __init__(self):
+        self.points = []
+
+    def __call__(self, name):
+        self.points.append((name, configured()))
+
+    def at(self, name):
+        return [counts for point, counts in self.points if point == name]
+
+
 class RecordingKMeans(sklearn.cluster.KMeans):
-    """scikit-learn's KMeans, recording what each fit ran with and returned."""
+    """scikit-learn's KMeans, recording the configured counts on entering its
+    call and what each fit ran with and returned."""
+    record = None
     fits = []
 
     def fit_predict(self, X, y=None, sample_weight=None):
-        inside = _openmp_effective_n_threads()
+        RecordingKMeans.record('kmeans call')
         labels = super().fit_predict(X, y=y, sample_weight=sample_weight)
         RecordingKMeans.fits.append(dict(
-            openmp_threads=inside,
             n_threads=getattr(self, '_n_threads', None),
             labels=np.asarray(labels).copy(),
             centres=np.asarray(self.cluster_centers_).copy(),
@@ -66,14 +109,53 @@ class RecordingKMeans(sklearn.cluster.KMeans):
         return labels
 
 
-def run_fallback(vectors, seed=42):
+class RecordingWard(sklearn.cluster.AgglomerativeClustering):
+    """scikit-learn's AgglomerativeClustering (Ward), recording the configured
+    counts at each fit."""
+    record = None
+
+    def fit_predict(self, X, y=None, **kwargs):
+        RecordingWard.record('ward fit')
+        return super().fit_predict(X, y, **kwargs)
+
+
+class LloydFails(RuntimeError):
+    pass
+
+
+def run_fallback(vectors, seed=42, record=None, lloyd_raises=False):
     """numerical_stages._cluster with EVōC raising, as when it finds no layer;
-    returns the layers and the recorded KMeans fit."""
+    returns the layers and the recorded KMeans fit. With lloyd_raises, the
+    first Lloyd step raises LloydFails after recording."""
+    record = record or (lambda name: None)
+    RecordingKMeans.record = RecordingWard.record = record
     RecordingKMeans.fits = []
+
+    def evoc_raises(*args, **kwargs):
+        record('evoc raises')
+        raise ValueError('attempt to get argmax of an empty sequence')
+
     evoc_fails = mock.MagicMock()
-    evoc_fails.return_value.fit_predict.side_effect = ValueError('attempt to get argmax of an empty sequence')
+    evoc_fails.return_value.fit_predict.side_effect = evoc_raises
+    plusplus = _kmeans._kmeans_plusplus
+    lloyd = _kmeans._kmeans_single_lloyd
+
+    def recording_plusplus(*args, **kwargs):
+        record('k-means++ start')
+        return plusplus(*args, **kwargs)
+
+    def recording_lloyd(*args, **kwargs):
+        record('lloyd')
+        if lloyd_raises:
+            raise LloydFails('raised inside the Lloyd steps')
+        return lloyd(*args, **kwargs)
+
     facts = {}
-    with mock.patch('evoc.EVoC', evoc_fails), mock.patch.object(sklearn.cluster, 'KMeans', RecordingKMeans):
+    with mock.patch('evoc.EVoC', evoc_fails), \
+            mock.patch.object(sklearn.cluster, 'KMeans', RecordingKMeans), \
+            mock.patch.object(sklearn.cluster, 'AgglomerativeClustering', RecordingWard), \
+            mock.patch.object(_kmeans, '_kmeans_plusplus', recording_plusplus), \
+            mock.patch.object(_kmeans, '_kmeans_single_lloyd', recording_lloyd):
         layers = numerical_stages._cluster(vectors, seed, facts)
     assert facts['fallback'] is True, facts
     assert len(RecordingKMeans.fits) == 1, RecordingKMeans.fits
@@ -87,54 +169,105 @@ def digest(fit):
     return h.hexdigest()
 
 
+def digests_at(threads):
+    """The fallback's digest on each generated input, with every OpenMP and
+    BLAS library configured at the given count around the run."""
+    out = {}
+    with threadpool_limits(limits=threads):
+        for name, vectors in (('generated', generated_vectors()),
+                              ('near duplicates', near_duplicate_vectors())):
+            _, fit = run_fallback(vectors)
+            out[name] = digest(fit)
+    return out
+
+
 class KMeansFallbackThreads(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.vectors = generated_vectors()
 
-    def run_with_outer_threads(self):
-        with threadpool_limits(limits=OUTER_THREADS, user_api='openmp'):
-            before = _openmp_effective_n_threads()
-            layers, fit = run_fallback(self.vectors)
-            after = _openmp_effective_n_threads()
-        return before, layers, fit, after
+    def assert_counts(self, counts, expected, tracked, where):
+        """Every library in tracked is loaded at this point and configured at
+        expected threads."""
+        wrong = [f'{pool} library {path} is not loaded' if path not in counts else
+                 f'{pool} library {path} is configured at {counts[path][1]} threads, not {expected}'
+                 for path, pool in sorted(tracked.items(), key=lambda item: (item[1], item[0]))
+                 if counts.get(path) != (pool, expected)]
+        if wrong:
+            self.fail(f'{where}: ' + '; '.join(wrong))
 
-    def test_the_fallback_fit_runs_on_one_openmp_thread_and_only_that_fit(self):
-        before, layers, fit, after = self.run_with_outer_threads()
-        if before < 2:
-            self.skipTest(f'only {before} OpenMP thread available here: the limit cannot be observed')
-        # Inside the fit: one thread, both as OpenMP reports it and as KMeans
-        # took it. Without the limit both are the outer count.
-        self.assertEqual(fit['openmp_threads'], 1, fit)
+    def run_recorded(self, lloyd_raises=False):
+        """One fallback run with every OpenMP and BLAS library configured at
+        OUTER_THREADS around it. Returns the recorder, the libraries loaded
+        when EVōC raised (path: pool) and the layers and fit (None when the
+        Lloyd steps raised)."""
+        record = Recorder()
+        with threadpool_limits(limits=OUTER_THREADS):
+            record('caller before')
+            if lloyd_raises:
+                with self.assertRaises(LloydFails):
+                    run_fallback(self.vectors, record=record, lloyd_raises=True)
+                result = None
+            else:
+                result = run_fallback(self.vectors, record=record)
+            record('caller after')
+        [before] = record.at('evoc raises')
+        tracked = {path: pool for path, (pool, _) in before.items()}
+        for pool in POOLS:
+            self.assertIn(pool, tracked.values(),
+                          f'no {pool} library loaded when EVōC raised: {before}')
+        [caller_before] = record.at('caller before')
+        self.assert_counts(caller_before, OUTER_THREADS, tracked, 'before the fallback')
+        self.assert_counts(before, OUTER_THREADS, tracked, 'when EVōC raised, before the KMeans call')
+        return record, tracked, result
+
+    def test_the_kmeans_call_runs_with_both_pools_at_one_thread_and_nothing_else_does(self):
+        record, tracked, (layers, fit) = self.run_recorded()
+        [inside] = record.at('kmeans call')
+        self.assert_counts(inside, 1, tracked, 'inside the KMeans call')
+        [start] = record.at('k-means++ start')
+        self.assert_counts(start, 1, tracked, 'inside the k-means++ start')
+        for lloyd in record.at('lloyd'):
+            self.assert_counts(lloyd, 1, tracked, 'inside the Lloyd steps')
         self.assertEqual(fit['n_threads'], 1, fit)
-        # The limit is scoped to the fit: the caller's count is back after it.
-        self.assertEqual(after, before)
+        wards = record.at('ward fit')
+        self.assertEqual(len(wards), 2, record.points)
+        for i, ward in enumerate(wards, 1):
+            self.assert_counts(ward, OUTER_THREADS, tracked, f'at Ward fit {i}')
+        [after] = record.at('caller after')
+        self.assert_counts(after, OUTER_THREADS, tracked, 'after the fallback')
         self.assertEqual(len(layers), 3)
         np.testing.assert_array_equal(layers[0], fit['labels'])
         self.assertEqual(sorted(np.unique(fit['labels']).tolist()), [0, 1, 2, 3, 4])
 
+    def test_the_counts_are_back_after_an_error_inside_the_kmeans_call(self):
+        record, tracked, _ = self.run_recorded(lloyd_raises=True)
+        [lloyd] = record.at('lloyd')
+        self.assert_counts(lloyd, 1, tracked, 'inside the Lloyd steps, before the error')
+        self.assertEqual(record.at('ward fit'), [], 'the Ward fits ran after the error')
+        [after] = record.at('caller after')
+        self.assert_counts(after, OUTER_THREADS, tracked, 'after the error')
+
     def test_two_runs_in_one_process_give_identical_labels_and_centres(self):
-        _, first_layers, first, _ = self.run_with_outer_threads()
-        _, second_layers, second, _ = self.run_with_outer_threads()
+        _, _, (first_layers, first) = self.run_recorded()
+        _, _, (second_layers, second) = self.run_recorded()
         np.testing.assert_array_equal(first['labels'], second['labels'])
         self.assertEqual(first['centres'].tobytes(), second['centres'].tobytes())
         for a, b in zip(first_layers, second_layers):
             np.testing.assert_array_equal(a, b)
 
-    def test_two_fresh_processes_give_identical_labels_and_centres(self):
-        _, _, here, _ = self.run_with_outer_threads()
+    def test_fresh_processes_at_one_and_six_threads_give_the_same_labels_and_centres(self):
+        here = digests_at(OUTER_THREADS)
         env = dict(os.environ, PYTHONPATH=os.pathsep.join(
             [str(DELPHI), str(DELPHI / 'umap_narrative'), os.environ.get('PYTHONPATH', '')]))
-        children = []
-        for _ in range(2):
-            done = subprocess.run([sys.executable, __file__, '--fallback-digest'], env=env,
+        children = {}
+        for threads in (1, 6):
+            done = subprocess.run([sys.executable, __file__, '--fallback-digests', str(threads)], env=env,
                                   capture_output=True, text=True, timeout=600)
             self.assertEqual(done.returncode, 0, done.stderr[-4000:])
-            children.append(json.loads(done.stdout.strip().splitlines()[-1]))
-        self.assertEqual(children[0], children[1])
-        self.assertEqual(children[0]['digest'], digest(here))
-        if children[0]['outer_threads'] >= 2:
-            self.assertEqual(children[0]['openmp_threads'], 1, children[0])
+            children[threads] = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(children[1], here, 'one thread in a fresh process against four here')
+        self.assertEqual(children[6], here, 'six threads in a fresh process against four here')
 
 
 def stub_evoc():
@@ -150,17 +283,9 @@ def stub_evoc():
     sys.modules.update({'evoc': evoc, 'evoc.clustering': clustering})
 
 
-def main_digest():
-    stub_evoc()
-    vectors = generated_vectors()
-    with threadpool_limits(limits=OUTER_THREADS, user_api='openmp'):
-        outer = _openmp_effective_n_threads()
-        _, fit = run_fallback(vectors)
-    print(json.dumps(dict(digest=digest(fit), openmp_threads=fit['openmp_threads'], outer_threads=outer)))
-
-
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--fallback-digest']:
-        main_digest()
+    if sys.argv[1:2] == ['--fallback-digests']:
+        stub_evoc()
+        print(json.dumps(digests_at(int(sys.argv[2]))))
     else:
         unittest.main()
