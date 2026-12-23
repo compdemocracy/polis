@@ -396,6 +396,10 @@ check-polis-routing-equation: ## Run the routing equation crate's checks
 check-polis-pca-kmeans: ## Run the vote matrix, PCA and k-means crate's checks
 	@bash ci/local/polis-pca-kmeans.sh
 
+.PHONY: check-production-compile-set
+check-production-compile-set: ## Build the Delphi and API images' Rust binaries from a copy of only what those images copy (queue-rs and the VERSION files; not the migration image)
+	@bash ci/local/production-compile-set.sh
+
 .PHONY: check-polis-routing-draw
 check-polis-routing-draw: ## Run the routing draw crate's checks (the draw over given weights)
 	@bash ci/local/polis-routing-draw.sh

@@ -42,6 +42,7 @@ backend = RUST
 write_backend = None
 write_hook = None
 node_delay = 0.0
+classify_delay = 0.0
 node_slow_active = 0
 node_slow_target = 0
 node_slow_ready = threading.Event()
@@ -158,6 +159,8 @@ class Relay(http.server.BaseHTTPRequestHandler):
             inner_head, _, inner_body = data[96:].partition(b'\r\n\r\n')
             first_line = inner_head.split(b'\r\n', 1)[0]
             seen.append(('C' if checking else 'W', digest_hex(data), first_line, digest_hex(inner_body)))
+            if checking and classify_delay > 0:
+                time.sleep(classify_delay)
             if checking and mode == 'hang-flood':
                 with hang_lock:
                     hang_active += 1
@@ -1290,7 +1293,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
     # --- FIX-AFTER #2: limit_conn 32 in /classify only (32 slow unlisted votes starve 0/20 listed votes; 64 hung capped <= 32) ---
     # Point nginx directly at real RUST via the container host address so this tests nginx's
     # limit_conn scope (while NODE holds 32 slow unlisted votes) without Python
-    # relay GIL jitter inside the 10 ms classify window.
+    # relay GIL jitter inside the 50 ms classify window.
     assert reload(container, RUST_API_WRITERS_UPSTREAM=f'{target_host}:{RUST}') == 0
     fault = 'real-write'
     node_delay = 1.2
@@ -1390,7 +1393,7 @@ def verify_fix_round(container, member, other, private_pem, api_env, wire, store
 
 
 def test():
-    global backend
+    global backend, classify_delay
     assert sp.check_output(['docker', 'port', PG, '5432/tcp'], text=True).strip() == f'127.0.0.1:{PG_PORT}'
     assert sql('select zinvite from zinvites order by zid').splitlines() == ['2testA', '2testB', '2other']
     member, other, second, private_pem, api_env, wire, stored = setup()
@@ -1422,6 +1425,19 @@ def test():
                       for data, auth in [(unlisted, other), (listed, None), (listed, member)]]
             print(mode, [round(d, 1) for d in delays])
             assert max(delays) < 100
+        # The classify answer has 50 ms: a yes 30 ms late is taken, one 80 ms
+        # late is not, and the vote goes to Node.
+        try:
+            classify_delay = .03
+            positive('200', listed, member, 200)
+            classify_delay = .08
+            for _ in range(3):
+                ms = request('200', listed, member, 200, 'CN')[0]
+                print('classify 80 ms late', round(ms, 1))
+                assert ms < 150
+        finally:
+            classify_delay = 0.0
+        time.sleep(.1)
         for i, (data, kw) in enumerate(shapes(listed)):
             allow = i in (2, 3, 15, 18, 21) or i >= 23
             trace = request('200', data, kw.pop('auth', member), 200,

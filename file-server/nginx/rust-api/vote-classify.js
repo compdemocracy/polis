@@ -55,7 +55,7 @@ async function choose(r) {
             !reply.headers.has('Content-Encoding') &&
             !reply.headers.has('Transfer-Encoding');
         // A valid 401 refusal arriving inside the relay/fetch timeouts is
-        // honoured even past the 10 ms yes bound and always emits the canonical
+        // honoured even past the 50 ms yes bound and always emits the canonical
         // revocation payload regardless of damaged response body bytes.
         if (reply.status === 401 && cleanHeaders &&
             reply.headers.get('X-Polis-Vote-Classify') === expectedRefuse) {
@@ -73,7 +73,7 @@ async function choose(r) {
         if (reply.status === 200 && reply.headers.get('Content-Length') === '71' &&
             cleanHeaders && gen && /^[0-9a-f]{64}$/.test(gen) &&
             await reply.text() === expectedYes &&
-            Date.now() - start < 10) {
+            Date.now() - start < 50) {
             r.rawVariables.polis_vote_envelope = bytes;
             r.variables.polis_vote_gen = gen;
             target = '@polis_api_vote_write';

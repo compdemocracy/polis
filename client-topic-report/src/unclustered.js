@@ -1,4 +1,4 @@
-/* /report_polis2_beta/<report id>/unclustered. Work only from the report the
+/* /report_polis2_beta/<report id>/unclustered_comments. Work only from the report the
    reader received. A comment can belong to several topics, at different levels.
    Whether it made a collective statement has no bearing on membership. */
 import { swarm } from "./charts.js";
