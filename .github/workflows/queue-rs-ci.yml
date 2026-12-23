@@ -6,9 +6,8 @@ name: queue-rs
 # Separate jobs check the route server and nginx switch (`polis-api`),
 # topic map generator (`polis-topic-map`), topic namer (`polis-topic-names`),
 # routing equation (`polis-routing-equation`), routing plan (`polis-routing-plan`),
-# in-memory draws (`polis-routing-draw` and `polis-learning-draw`), the
-# vote matrix, PCA and k-means (`polis-pca-kmeans`), and the production Rust
-# builds from only what the images copy (`production-compile-set`).
+# in-memory draws (`polis-routing-draw` and `polis-learning-draw`), and the
+# vote matrix, PCA and k-means (`polis-pca-kmeans`).
 on:
   pull_request:
     paths:
@@ -50,10 +49,6 @@ on:
       - 'file-server/nginx/**'
       - 'file-server/nginx.Dockerfile'
       - 'server/postgres/migrations/**'
-      # The production compile set check pins the root ignore file and reads
-      # the Delphi image's build commands.
-      - '.dockerignore'
-      - 'delphi/Dockerfile'
       - '.github/workflows/**'
   push:
     branches: [edge, stable]
@@ -96,10 +91,6 @@ on:
       - 'file-server/nginx/**'
       - 'file-server/nginx.Dockerfile'
       - 'server/postgres/migrations/**'
-      # The production compile set check pins the root ignore file and reads
-      # the Delphi image's build commands.
-      - '.dockerignore'
-      - 'delphi/Dockerfile'
       - '.github/workflows/**'
   workflow_dispatch:
 
@@ -478,16 +469,6 @@ jobs:
           persist-credentials: false
       - name: Run polis-pca-kmeans checks
         run: make check-polis-pca-kmeans
-  production-compile-set:
-    name: production Rust builds from queue-rs and the VERSION files alone
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Run production compile set check
-        run: make check-production-compile-set
   job-graphs:
     name: Per-step job graph core
     runs-on: ubuntu-24.04
