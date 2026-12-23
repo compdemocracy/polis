@@ -1,4 +1,31 @@
 #!/usr/bin/env bash
+# What this check guarantees: the three default cargo commands of the Delphi
+# image's stage polis-jobs and the API image's stage build compile on this
+# host from a copy of only what those stages copy, laid out as the images lay
+# it out, in a fresh directory with nothing of the repository above it, with
+# their target and build directories inside it, and with an environment that
+# starts empty and holds only PATH, HOME, the rustup and cargo homes, the
+# locale and the stages' own ARG and ENV values; so a build that reaches past
+# those copies, or that passes only because of the caller's environment or
+# cargo configuration, fails here.
+#
+# What it still cannot see:
+#   the migration image's build (polis-migrate), the FEATURES variant of the
+#     API image and the polis-jobs-test stage;
+#   the images' Debian: their C compiler, linker, libssl and pkg-config are
+#     the host's here, found on the caller's PATH (a PATH entry inside the
+#     checkout, or relative, fails the check; a wrapper elsewhere on PATH is
+#     not seen);
+#   the toolchain's files: rustc and cargo are the host's install of the
+#     release rust-toolchain.toml names; the release is checked, the install
+#     is not;
+#   what Docker does that this script imitates by hand: the ignore files
+#     (pinned, not evaluated; see below) and the API stage's build identity
+#     file (POLIS_BUILD_INFO, not made here);
+#   a checkout two levels beside a directory above the scratch directory
+#     (the ancestor test looks one level down);
+#   whether the binaries run.
+#
 # The Delphi and API images' Rust builds, from only what those images copy
 # (the migration image's build is not covered; see below). The two image
 # stages that compile Rust see part of the repository, not all of it:
@@ -30,10 +57,57 @@
 #
 # Where it differs from the images: the API stage also copies
 # scripts/build_identity.py and points POLIS_BUILD_INFO at its output
-# (lines 12 and 23 to 26); this check copies neither and unsets
+# (lines 12 and 23 to 26); this check copies neither and does not set
 # POLIS_BUILD_INFO, which polis-api's build script reads only when it is set.
 # It builds with the host's toolchain (queue-rs/rust-toolchain.toml) rather
 # than in the images' Debian, and it does not run the binaries.
+#
+# The environment cargo runs in. Every cargo command (and the rustc and cargo
+# version reads before them) runs under env -i with only:
+#   PATH, from the caller: the toolchain's proxies, the C compiler and the
+#     linker are found on it, as the images find theirs on the image's PATH;
+#     an empty, relative or checkout entry fails the check;
+#   HOME, from the caller: rustup and git look there;
+#   RUSTUP_HOME and CARGO_HOME, the caller's or their defaults under HOME:
+#     the installed toolchain, its proxies and the registry cache (the images
+#     set both, in their base image rust:1.98.1);
+#   LANG, LANGUAGE and every LC_ variable the caller has, as they are;
+#   the stages' own values: the Delphi stage polis-jobs has no ARG or ENV;
+#     the API stage build has ARG FEATURES="", GIT_HASH=unknown,
+#     POLIS_VERSION=unknown, POLIS_BUILD_DISTANCE=unknown,
+#     POLIS_BUILD_SOURCE=unverified-archive and POLIS_BUILD_TAG (no default,
+#     so not set), which Docker passes to RUN as environment variables, and
+#     ENV GIT_HASH, POLIS_VERSION and POLIS_BUILD_INFO: passed as those
+#     defaults, all but POLIS_BUILD_INFO (above); the lines are pinned below;
+#   CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR, both set by this check to the
+#     layout's target directory, as the images build with both at their
+#     default (the build directory defaults to the target directory).
+# Nothing else of the caller's reaches cargo: no other CARGO_ variable,
+# RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, RUSTC, RUSTC_WRAPPER, RUSTUP_TOOLCHAIN,
+# OUT_DIR, CC, CFLAGS, PKG_CONFIG_PATH or anything else. The check prints
+# what it passed and which build settings of the caller's it left out.
+# The release of rustc and cargo in each copy must be the one
+# rust-toolchain.toml names, so a rustup directory override does not choose
+# another.
+#
+# Cargo also reads configuration files, which no environment can clear:
+# config.toml (and the older config) in CARGO_HOME, and .cargo/config.toml
+# (and .cargo/config) in the build's directory and every directory above it.
+# The copy brings queue-rs's own, as the image does (it has none today). Above
+# the copy, a .cargo configuration fails the ancestor test below. CARGO_HOME
+# is the caller's, so the check reads its configuration at every run and
+# fails unless every table in it is one that cannot change what is compiled
+# (net, http, term, cargo-new, install, future-incompat-report, cache) and it
+# sets no key outside a table: so a build, target or env table, a patch, a
+# source replacement, profile settings, rustflags, a rustc wrapper or a path
+# override fails, as does anything it cannot read. A fresh, empty CARGO_HOME
+# with the caller's registry linked into it would be as strict about
+# configuration, but cargo's lock on the registry lives in CARGO_HOME, so a
+# run would write the registry shared with the box's other builds without
+# holding the lock they hold; reading the caller's configuration is as strict
+# and keeps the lock, and it builds offline from the box's registry cache as
+# before, and on a hosted runner, which has no configuration there, it
+# fetches as before.
 #
 # Docker's ignore files: this check does not evaluate them. It pins them.
 # Docker's rule (https://docs.docker.com/build/concepts/context/, section
@@ -64,9 +138,10 @@
 # (mktemp), and removes it at the end. It stands in for the image's root
 # directory: nothing of the repository is above it or beside the directories
 # above it. So it is made in the first temporary directory whose every
-# ancestor, up to /, holds no VERSION, no VERSION_STABLE_COMMIT and no
-# queue-rs, and holds no directory with a queue-rs/Cargo.toml in it (a
-# checkout one level down): tried in order $TMPDIR (when set), /tmp, then
+# ancestor, up to /, holds no VERSION, no VERSION_STABLE_COMMIT, no
+# queue-rs and no cargo configuration (.cargo/config.toml or .cargo/config),
+# and holds no directory with a queue-rs/Cargo.toml in it (a checkout one
+# level down): tried in order $TMPDIR (when set), /tmp, then
 # /var/tmp. A box that keeps its clones and its TMPDIR in one work directory
 # fails that test for $TMPDIR, and the check goes on to /tmp. The check prints
 # the directory it chose and why each one before it was refused, and fails
@@ -141,6 +216,30 @@ expect_line "$API_DOCKERFILE" 'COPY VERSION VERSION_STABLE_COMMIT /src/'
 expect_line "$API_DOCKERFILE" 'RUN cargo build --release --locked -p polis-api ${FEATURES:+--features "$FEATURES"} \'
 expect_count "$API_DOCKERFILE" 'cargo build' 1
 
+# The two build stages' ARG and ENV lines, pinned: what they set is what the
+# check passes to cargo besides its own list (see the header). Docker passes a
+# stage's ARG values to its RUN commands as environment variables. When these
+# change, pass what the stage now sets in API_STAGE_ENV below (or say in the
+# header why not), then change the lines here.
+stage_settings() {
+  awk -v stage="$2" '
+    /^[[:space:]]*FROM[[:space:]]/ { s = ($NF == stage) }
+    s && /^[[:space:]]*(ARG|ENV)[[:space:]]/ { print }' "$1"
+}
+API_STAGE_SETTINGS='ARG FEATURES=""
+ARG GIT_HASH=unknown
+ARG POLIS_VERSION=unknown
+ARG POLIS_BUILD_DISTANCE=unknown
+ARG POLIS_BUILD_TAG
+ARG POLIS_BUILD_SOURCE=unverified-archive
+ENV GIT_HASH=${GIT_HASH} POLIS_VERSION=${POLIS_VERSION}
+ENV POLIS_BUILD_INFO=/src/build-info.json'
+found="$(stage_settings "$DELPHI_DOCKERFILE" polis-jobs)"
+[ -z "$found" ] || fail "delphi/Dockerfile's stage polis-jobs now sets: $found; pass it to the Delphi commands below, then pin it here"
+found="$(stage_settings "$API_DOCKERFILE" build)"
+[ "$found" = "$API_STAGE_SETTINGS" ] || fail "queue-rs/polis-api/Dockerfile's stage build now sets: $found; pass what it sets in API_STAGE_ENV below, then pin it here"
+API_STAGE_ENV=(FEATURES= GIT_HASH=unknown POLIS_VERSION=unknown POLIS_BUILD_DISTANCE=unknown POLIS_BUILD_SOURCE=unverified-archive)
+
 # The ignore files the two stages are filtered by (see the header), pinned.
 # When one fails: read how Docker resolves the image's ignore files again,
 # make copy_queue_rs's exclusions below leave out of queue-rs what the image
@@ -195,7 +294,7 @@ unclean() {
     "$ROOT_PHYSICAL"/*) printf 'it is inside the checkout %s' "$ROOT_PHYSICAL"; return 0 ;;
   esac
   while :; do
-    for name in VERSION VERSION_STABLE_COMMIT queue-rs; do
+    for name in VERSION VERSION_STABLE_COMMIT queue-rs .cargo/config.toml .cargo/config; do
       if [ -e "$above/$name" ] || [ -L "$above/$name" ]; then
         printf '%s, above it, holds %s' "$above" "$name"; return 0
       fi
@@ -244,7 +343,82 @@ elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
     TARGET_NOTE="target directories under CARGO_TARGET_DIR, in $GIVEN_TARGET/production-compile-set-$KEY"
   fi
 fi
-unset CARGO_TARGET_DIR POLIS_BUILD_INFO
+
+# The environment cargo runs in (see the header): empty, then this list.
+[ -n "${HOME:-}" ] || fail 'HOME is not set'
+CARGO_HOME_USED="${CARGO_HOME:-$HOME/.cargo}"
+RUSTUP_HOME_USED="${RUSTUP_HOME:-$HOME/.rustup}"
+for name in HOME CARGO_HOME_USED RUSTUP_HOME_USED; do
+  case "${!name}" in /*) ;; *) fail "${name%_USED}=${!name} is not an absolute path" ;; esac
+done
+case ":${PATH:-}:" in
+  ::|*::*) fail "PATH=${PATH:-} has an empty entry, which is the current directory: the copy; give PATH without it" ;;
+esac
+IFS=: read -r -a path_entries <<< "$PATH"
+for entry in "${path_entries[@]}"; do
+  case "$entry" in /*) ;; *) fail "PATH has the relative entry $entry, which names a directory in the copy; give PATH without it" ;; esac
+  resolved="$(cd "$entry" 2>/dev/null && pwd -P)" || continue
+  case "$resolved/" in
+    "$ROOT_PHYSICAL"/*) fail "PATH has the entry $entry, inside the checkout $ROOT_PHYSICAL, where a compiler, linker or build tool would come from the checkout; give PATH without it" ;;
+  esac
+done
+CARGO_BIN="$(command -v cargo)" || fail 'cargo is not on PATH'
+# check_cargo_config <file>: fails unless every table in the file is one that
+# cannot change what is compiled, and no key is set outside a table.
+CARGO_CONFIG_TABLES=' net http term cargo-new install future-incompat-report cache '
+check_cargo_config() {
+  local config="$1" line table='' n=0
+  [ -e "$config" ] || [ -L "$config" ] || return 0
+  [ -f "$config" ] && [ -r "$config" ] || fail "$config is not a file this check can read; cargo reads it for every build"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      ''|'#'*) ;;
+      '['*)
+        table="$(printf '%s' "$line" | tr -d ' \t"[' | cut -d']' -f1 | cut -d. -f1 | tr -d "'")"
+        case "$CARGO_CONFIG_TABLES" in
+          *" $table "*) ;;
+          *) fail "$config line $n opens the table $line, which can change what cargo compiles (only${CARGO_CONFIG_TABLES}are accepted); the images have no cargo configuration: build with a CARGO_HOME without it" ;;
+        esac ;;
+      *)
+        [ -n "$table" ] || fail "$config line $n sets $line outside any table, which can change what cargo compiles; the images have no cargo configuration: build with a CARGO_HOME without it" ;;
+    esac
+  done < "$config"
+}
+check_cargo_config "$CARGO_HOME_USED/config.toml"
+check_cargo_config "$CARGO_HOME_USED/config"
+LOCALE_ENV=()
+for name in LANG LANGUAGE $(compgen -e | grep '^LC_' || true); do
+  [ -z "${!name+x}" ] || LOCALE_ENV+=("$name=${!name}")
+done
+BASE_ENV=("PATH=$PATH" "HOME=$HOME" "RUSTUP_HOME=$RUSTUP_HOME_USED" "CARGO_HOME=$CARGO_HOME_USED" ${LOCALE_ENV[@]+"${LOCALE_ENV[@]}"})
+LEFT_OUT="$(compgen -e | grep -E '^(CARGO|RUST|POLIS_|PKG_CONFIG|OPENSSL|MACOSX_|SDKROOT|TARGET_|HOST_)|FLAGS$|^(OUT_DIR|CC|CXX|AR|LD|CPP|FEATURES|GIT_HASH|TMPDIR)$' | grep -vxE 'CARGO_HOME|RUSTUP_HOME' | tr '\n' ' ' || true)"
+echo "production compile set: cargo runs under env -i with only ${BASE_ENV[*]}; the API stage adds ${API_STAGE_ENV[*]}; each layout sets CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR to its target directory; left out of the caller's environment: ${LEFT_OUT:-none of its build settings}"
+# check_toolchain: in the copy, rustc and cargo are the release its
+# rust-toolchain.toml names.
+check_toolchain() {
+  local want found
+  want="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+  [ -n "$want" ] || fail "$PWD/rust-toolchain.toml names no channel"
+  found="$(env -i "${BASE_ENV[@]}" rustc -vV | sed -n 's/^release: //p')" || fail 'rustc -vV failed in the copy'
+  [ "$found" = "$want" ] || fail "rustc in the copy is release $found; rust-toolchain.toml names $want (a rustup override?)"
+  found="$(env -i "${BASE_ENV[@]}" "$CARGO_BIN" -V)" || fail 'cargo -V failed in the copy'
+  case "$found" in "cargo $want "*) ;; *) fail "cargo in the copy is $found; rust-toolchain.toml names $want" ;; esac
+  echo "production compile set: rustc and cargo $want in $PWD, as its rust-toolchain.toml names ($CARGO_BIN)"
+}
+# cargo_build <target directory> <cargo build arguments>: the Delphi stage's
+# environment. api_cargo_build: the API stage's.
+cargo_build() {
+  local target="$1"
+  shift
+  env -i "${BASE_ENV[@]}" CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target" "$CARGO_BIN" build "$@"
+}
+api_cargo_build() {
+  local target="$1"
+  shift
+  env -i "${BASE_ENV[@]}" "${API_STAGE_ENV[@]}" CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target" "$CARGO_BIN" build "$@"
+}
 
 # The scratch directory (see the header): the first temporary directory that
 # passes, tried in order.
@@ -315,13 +489,13 @@ entries_are "$SCRATCH" 'src ' 'the copy directory, for the Delphi layout,'
 
 # Each command is checked on its own: a failure stops the check at once.
 cd "$SCRATCH/src"
-rustup show active-toolchain
+check_toolchain
 echo 'production compile set: delphi/Dockerfile, stage polis-jobs, first command'
-CARGO_TARGET_DIR="$DELPHI_TARGET" cargo build --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
+cargo_build "$DELPHI_TARGET" --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
   --bin polis-jobs --bin polis-delphi-shadow --bin polis-topic-map --bin polis-topic-names \
   || fail 'the first command of the Delphi image stage polis-jobs does not build from queue-rs alone'
 echo 'production compile set: delphi/Dockerfile, stage polis-jobs, second command'
-CARGO_TARGET_DIR="$DELPHI_TARGET" cargo build --release --locked -p polis-math-routing --bin polis-routing-jobs \
+cargo_build "$DELPHI_TARGET" --release --locked -p polis-math-routing --bin polis-routing-jobs \
   || fail 'the second command of the Delphi image stage polis-jobs does not build from queue-rs alone'
 
 # The Delphi copy is removed before the API copy is made, so neither exists
@@ -337,8 +511,9 @@ entries_are "$SCRATCH" 'src ' 'the copy directory, for the API layout,'
 entries_are "$SCRATCH/src" 'VERSION VERSION_STABLE_COMMIT queue-rs ' 'the API layout'
 
 cd "$SCRATCH/src/queue-rs"
+check_toolchain
 echo 'production compile set: queue-rs/polis-api/Dockerfile, stage build'
-CARGO_TARGET_DIR="$API_TARGET" cargo build --release --locked -p polis-api \
+api_cargo_build "$API_TARGET" --release --locked -p polis-api \
   || fail 'the API image stage build does not build from queue-rs and the VERSION files alone'
 
 echo 'production compile set: the three default cargo commands of the Delphi stage polis-jobs and the API stage build compile from what those images copy (the migration image is not covered)'
