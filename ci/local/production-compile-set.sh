@@ -53,12 +53,24 @@
 # and it does not see a build that is given another Dockerfile, context or
 # ignore file than the ones named here.
 #
-# The copies are made in a temporary directory outside the checkout, removed
-# when the check ends, so nothing above them is the checkout. The target
-# directories live in .ci-out/production-compile-set/target in the checkout
+# The copies are made in a directory outside the checkout, so nothing above
+# them is the checkout: $TMPDIR (else /tmp)/production-compile-set-<key>, where
+# the key is a digest of the checkout's physical path. Every run of one
+# checkout uses that same path, because cargo records the absolute path of a
+# source file a crate reads from outside its own package (polis-pca-kmeans
+# compiles polis-contracts/src/votes.rs in by #[path]), and at a new path that
+# unit and everything built on it compile again. The directory is made with
+# mkdir, which fails when the path exists, so a second run of the same
+# checkout while one is in progress is refused; it is removed when the check
+# ends, and each run copies the files afresh. The target directories live in
+# .ci-out/production-compile-set/target in the checkout
 # (PRODUCTION_COMPILE_SET_TARGET_DIR moves them; a build script that walks up
 # from its OUT_DIR reaches the checkout unless they are moved outside it). The
-# copies keep their files' times, so a second run rebuilds only what changed.
+# copies keep their files' times, so a second run at the same path rebuilds
+# only what changed, and polis-math-routing: its build script names as
+# rerun-if-changed a build.rs that crates it hashes do not have, and cargo
+# runs a build script again whenever such a file is missing. A run with
+# another TMPDIR is at a new path and compiles those units again.
 #
 # CARGO_TARGET_DIR is not used, and each layout has a target directory of its
 # own that only this check builds into. Cargo names a workspace's units by
@@ -147,12 +159,25 @@ own_target() {
 }
 unset CARGO_TARGET_DIR POLIS_BUILD_INFO
 
-SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/production-compile-set.XXXXXX")" || fail 'cannot make a temporary directory'
-trap 'rm -rf "$SCRATCH"' EXIT
-SCRATCH="$(cd "$SCRATCH" && pwd -P)"
+SCRATCH_BASE="$(cd "${TMPDIR:-/tmp}" && pwd -P)" || fail "cannot enter the temporary directory ${TMPDIR:-/tmp}"
+SCRATCH_KEY="$(printf '%s' "$ROOT_PHYSICAL" | "${SHA256[@]}" | cut -c 1-16)"
+SCRATCH="$SCRATCH_BASE/production-compile-set-$SCRATCH_KEY"
 case "$SCRATCH/" in
-  "$ROOT_PHYSICAL"/*) fail "the temporary directory $SCRATCH is inside the checkout; set TMPDIR outside it" ;;
+  "$ROOT_PHYSICAL"/*) fail "the copy directory $SCRATCH is inside the checkout; set TMPDIR outside it" ;;
 esac
+# A signal ends the script through exit, so the cleanup below runs.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# mkdir fails when the path exists (a directory, a file or a link), so the
+# cleanup is set only for a directory this run made.
+if ! mkdir -m 700 "$SCRATCH" 2>/dev/null; then
+  if [ -e "$SCRATCH" ] || [ -L "$SCRATCH" ]; then
+    fail "$SCRATCH exists: another run of this check for $ROOT_PHYSICAL is in progress, or one ended without removing it; if none is running, remove it and run again"
+  fi
+  fail "cannot make $SCRATCH"
+fi
+trap 'rm -rf "$SCRATCH"' EXIT
 DELPHI="$SCRATCH/delphi"
 API="$SCRATCH/api"
 

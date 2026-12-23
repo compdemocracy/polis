@@ -50,6 +50,10 @@ on:
       - 'file-server/nginx/**'
       - 'file-server/nginx.Dockerfile'
       - 'server/postgres/migrations/**'
+      # The production compile set check pins the root ignore file and reads
+      # the Delphi image's build commands.
+      - '.dockerignore'
+      - 'delphi/Dockerfile'
       - '.github/workflows/**'
   push:
     branches: [edge, stable]
@@ -92,6 +96,10 @@ on:
       - 'file-server/nginx/**'
       - 'file-server/nginx.Dockerfile'
       - 'server/postgres/migrations/**'
+      # The production compile set check pins the root ignore file and reads
+      # the Delphi image's build commands.
+      - '.dockerignore'
+      - 'delphi/Dockerfile'
       - '.github/workflows/**'
   workflow_dispatch:
 
