@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The production Rust builds, from only what the images copy. The two image
+# The Delphi and API images' Rust builds, from only what those images copy
+# (the migration image's build is not covered; see below). The two image
 # stages that compile Rust see part of the repository, not all of it:
 #   delphi/Dockerfile, stage polis-jobs: the queue-rs directory alone, as /src
 #     (line 13, from the named context queue-rs), built by two commands
@@ -14,6 +15,12 @@
 # layouts, and runs the same cargo commands there, so such a reach fails here
 # first.
 #
+# What it covers: those three default cargo commands, nothing else. It does
+# not cover the migration image's build of polis-migrate
+# (queue-rs/polis-migrate/Dockerfile lines 9 and 10, server/Dockerfile-db
+# lines 5 to 7), nor the FEATURES variant of the API image, nor the
+# polis-jobs-test stage.
+#
 # Where it differs from the images: the API stage also copies
 # scripts/build_identity.py and points POLIS_BUILD_INFO at its output
 # (lines 12 and 23 to 26); this check copies neither and unsets
@@ -21,10 +28,37 @@
 # It builds with the host's toolchain (queue-rs/rust-toolchain.toml) rather
 # than in the images' Debian, and it does not run the binaries.
 #
-# The copies and the target directories live in .ci-out/production-compile-set
-# (PRODUCTION_COMPILE_SET_TARGET_DIR moves the target directories). The copies
-# are made again on every run with their files' times kept, so a second run
-# rebuilds only what changed.
+# Docker's ignore files: this check does not evaluate them. It pins them.
+# Docker's rule (https://docs.docker.com/build/concepts/context/, section
+# ".dockerignore files", "Filename and location"): the build reads the
+# .dockerignore at the root of the build context, and a Dockerfile-specific
+# ignore file, named after the Dockerfile and placed beside it, "takes
+# precedence over the .dockerignore file at the root of the build context".
+# In BuildKit's Dockerfile frontend the Dockerfile-specific file, when it
+# exists, is read instead of the root one, not as well
+# (frontend/dockerui/config.go), and a named local context is filtered by the
+# .dockerignore at its own root only (frontend/dockerui/namedcontext.go). So:
+#   the Delphi stage copies from the named context queue-rs, filtered by
+#     queue-rs/.dockerignore;
+#   the API stage copies from the repository root, filtered by
+#     queue-rs/polis-api/Dockerfile.dockerignore if it exists, else by the
+#     root .dockerignore; queue-rs/.dockerignore does not apply to it.
+# The exclusions below were written by hand from those files. Docker matches
+# patterns with Go's filepath.Match, "**" and "!" exceptions where the last
+# matching line wins; tar and find here cannot reproduce that exactly, so
+# instead the ignore files are pinned: the check fails when either
+# .dockerignore differs from its digest below, or when the API Dockerfile
+# gains an ignore file of its own, and says what to verify again. It cannot
+# tell whether the exclusions below were right when the digests were pinned,
+# and it does not see a build that is given another Dockerfile, context or
+# ignore file than the ones named here.
+#
+# The copies are made in a temporary directory outside the checkout, removed
+# when the check ends, so nothing above them is the checkout. The target
+# directories live in .ci-out/production-compile-set/target in the checkout
+# (PRODUCTION_COMPILE_SET_TARGET_DIR moves them; a build script that walks up
+# from its OUT_DIR reaches the checkout unless they are moved outside it). The
+# copies keep their files' times, so a second run rebuilds only what changed.
 #
 # CARGO_TARGET_DIR is not used, and each layout has a target directory of its
 # own that only this check builds into. Cargo names a workspace's units by
@@ -67,9 +101,34 @@ expect_line "$API_DOCKERFILE" 'COPY VERSION VERSION_STABLE_COMMIT /src/'
 expect_line "$API_DOCKERFILE" 'RUN cargo build --release --locked -p polis-api ${FEATURES:+--features "$FEATURES"} \'
 expect_count "$API_DOCKERFILE" 'cargo build' 1
 
+# The ignore files the two stages are filtered by (see the header), pinned.
+# When one fails: read how Docker resolves the image's ignore files again,
+# make copy_queue_rs's exclusions below leave out of queue-rs what the image
+# now leaves out, then put the new digest here.
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256=(shasum -a 256)
+else
+  fail 'neither sha256sum nor shasum is installed'
+fi
+sha256_of() { "${SHA256[@]}" "$1" | cut -d' ' -f1; }
+expect_ignore_file() {
+  local path="$CHECK_ROOT/$1" found
+  [ -f "$path" ] || fail "$1 is missing; $2"
+  found="$(sha256_of "$path")"
+  [ "$found" = "$3" ] || fail "$1 changed (sha256 $found, pinned $3); $2"
+}
+expect_ignore_file queue-rs/.dockerignore \
+  'it filters what the Delphi stage polis-jobs copies: check that the Delphi copy below leaves out what the image now leaves out, then pin the new digest' \
+  a10f0ccbefa8fe218c63bfcfcf26dad0ef1aba542b1b90e6ee6d811e141770e6
+expect_ignore_file .dockerignore \
+  'it filters what the API stage build copies of queue-rs: check that the API copy below leaves out what the image now leaves out, then pin the new digest' \
+  bfb5190400a7db78a35ecd389d74454296bda0f86293a93e48f3f1423753fc8a
+[ ! -e "$API_DOCKERFILE.dockerignore" ] \
+  || fail 'queue-rs/polis-api/Dockerfile.dockerignore exists: Docker reads it instead of the root .dockerignore for the API image; make the API copy below leave out what it leaves out, and pin it in place of the root .dockerignore'
+
 OUT="$(check_out_dir production-compile-set)"
-DELPHI="$OUT/delphi"
-API="$OUT/api"
 TARGET="${PRODUCTION_COMPILE_SET_TARGET_DIR:-$OUT/target}"
 MARK=.production-compile-set-only
 ROOT_PHYSICAL="$(cd "$CHECK_ROOT" && pwd -P)"
@@ -88,9 +147,21 @@ own_target() {
 }
 unset CARGO_TARGET_DIR POLIS_BUILD_INFO
 
-# queue-rs/.dockerignore leaves out target and **/target. The API image's
-# context is the repository, whose .dockerignore also leaves out, anywhere
-# under queue-rs, these names (its patterns written with **/).
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/production-compile-set.XXXXXX")" || fail 'cannot make a temporary directory'
+trap 'rm -rf "$SCRATCH"' EXIT
+SCRATCH="$(cd "$SCRATCH" && pwd -P)"
+case "$SCRATCH/" in
+  "$ROOT_PHYSICAL"/*) fail "the temporary directory $SCRATCH is inside the checkout; set TMPDIR outside it" ;;
+esac
+DELPHI="$SCRATCH/delphi"
+API="$SCRATCH/api"
+
+# queue-rs/.dockerignore leaves out target and **/target: the Delphi copy.
+# The API image's context is the repository, whose .dockerignore leaves out,
+# anywhere under queue-rs, these names (its patterns written with **/); its
+# other patterns are anchored at the root and do not reach inside queue-rs.
+# The API copy also leaves out target, which that image would copy if one
+# were there: stricter than the image.
 API_IGNORED=(.env '*.env' '.env.*' .google_creds_temp .venv node_modules dist)
 copy_queue_rs() {
   local dest="$1" pattern
@@ -103,9 +174,8 @@ copy_queue_rs() {
   local names=(-name target) found
   for pattern in "$@"; do names+=(-o -name "$pattern"); done
   found="$(find "$dest" \( "${names[@]}" \) -print -quit)"
-  [ -z "$found" ] || fail "the copy kept a path the image leaves out: ${found#"$OUT"/}"
+  [ -z "$found" ] || fail "the copy kept a path the image leaves out: ${found#"$SCRATCH"/}"
 }
-rm -rf "$DELPHI" "$API"
 copy_queue_rs "$DELPHI/src"
 copy_queue_rs "$API/queue-rs" "${API_IGNORED[@]}"
 cp -p "$CHECK_ROOT/VERSION" "$CHECK_ROOT/VERSION_STABLE_COMMIT" "$API/"
@@ -113,7 +183,7 @@ cp -p "$CHECK_ROOT/VERSION" "$CHECK_ROOT/VERSION_STABLE_COMMIT" "$API/"
 [ "$(LC_ALL=C ls -A "$API" | tr '\n' ' ')" = 'VERSION VERSION_STABLE_COMMIT queue-rs ' ] || fail "the API layout holds more than queue-rs and the VERSION files"
 DELPHI_TARGET="$(own_target delphi)"
 API_TARGET="$(own_target api)"
-echo "production compile set: copies in ${OUT#"$CHECK_ROOT"/}, target directories in $TARGET"
+echo "production compile set: copies in $SCRATCH (removed at the end), target directories in $TARGET"
 
 # Each command is checked on its own: a failure stops the check at once.
 cd "$DELPHI/src"
@@ -131,4 +201,4 @@ echo 'production compile set: queue-rs/polis-api/Dockerfile, stage build'
 CARGO_TARGET_DIR="$API_TARGET" cargo build --release --locked -p polis-api \
   || fail 'the API image stage build does not build from queue-rs and the VERSION files alone'
 
-echo 'production compile set: every production Rust build compiles from what its image copies'
+echo 'production compile set: the three default cargo commands of the Delphi stage polis-jobs and the API stage build compile from what those images copy (the migration image is not covered)'
