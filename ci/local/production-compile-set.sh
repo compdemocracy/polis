@@ -1,30 +1,37 @@
 #!/usr/bin/env bash
-# What this check guarantees: the three default cargo commands of the Delphi
-# image's stage polis-jobs and the API image's stage build compile on this
-# host from a copy of only what those stages copy, laid out as the images lay
-# it out, in a fresh directory with nothing of the repository above it, with
-# their target and build directories inside it, and with an environment that
-# starts empty and holds only PATH, HOME, the rustup and cargo homes, the
-# locale and the stages' own ARG and ENV values; so a build that reaches past
-# those copies, or that passes only because of the caller's environment or
-# cargo configuration, fails here.
+# What this check establishes, and no more: three host builds complete. They
+# are the three default cargo commands of the Delphi image's stage polis-jobs
+# (two) and of the API image's stage build (one), run on this host, one at a
+# time, each from a copy that holds only what that stage copies, laid out as
+# the stage lays it out, in a fresh directory with nothing of the repository
+# above it; with cargo's environment reduced to the variables listed below
+# ("The environment cargo runs in"); and with each of those that is a path
+# (HOME, RUSTUP_HOME, CARGO_HOME and every PATH entry) resolved, links
+# followed, outside the checkout, with no VERSION, VERSION_STABLE_COMMIT,
+# queue-rs or cargo configuration in it or above it and no checkout one level
+# down in it (the test "unclean" below, as a home).
 #
-# What it still cannot see:
-#   the migration image's build (polis-migrate), the FEATURES variant of the
-#     API image and the polis-jobs-test stage;
-#   the images' Debian: their C compiler, linker, libssl and pkg-config are
-#     the host's here, found on the caller's PATH (a PATH entry inside the
-#     checkout, or relative, fails the check; a wrapper elsewhere on PATH is
-#     not seen);
-#   the toolchain's files: rustc and cargo are the host's install of the
-#     release rust-toolchain.toml names; the release is checked, the install
-#     is not;
-#   what Docker does that this script imitates by hand: the ignore files
-#     (pinned, not evaluated; see below) and the API stage's build identity
-#     file (POLIS_BUILD_INFO, not made here);
-#   a checkout two levels beside a directory above the scratch directory
-#     (the ancestor test looks one level down);
-#   whether the binaries run.
+# What such a build can still read on this host that an image would not have:
+#   the files under the allowed homes and on PATH: the toolchain's install
+#     under RUSTUP_HOME (its release is checked, its files are not), the
+#     registry cache and any credential file under CARGO_HOME, whatever else is
+#     under HOME, and every program on PATH (the C compiler, linker, libssl and
+#     pkg-config are the host's, not the images' Debian);
+#   the values of the allowed variables and the locale, as the caller has them;
+#   anything at an absolute path that a build script or a source file names,
+#     a checkout beside a home or beside a directory above one included (the
+#     boxes keep their cargo and rustup homes beside their clones), and a
+#     checkout two levels or more below a directory above the scratch
+#     directory (the ancestor test looks one level down);
+#   with a target directory given (below), the units an earlier run of this
+#     check compiled there for the same checkout and layout.
+# The image builds it does not cover: the migration image's build
+# (polis-migrate), the FEATURES variant of the API image, the polis-jobs-test
+# stage, the API stage's build identity file (POLIS_BUILD_INFO, not made
+# here), Docker's own reading of the ignore files (pinned here, not
+# evaluated; see below), and whether the binaries run.
+# A build that passes here and fails in an image only through something on
+# these two lists is outside what this check establishes, not a block of it.
 #
 # The Delphi and API images' Rust builds, from only what those images copy
 # (the migration image's build is not covered; see below). The two image
@@ -66,7 +73,7 @@
 # version reads before them) runs under env -i with only:
 #   PATH, from the caller: the toolchain's proxies, the C compiler and the
 #     linker are found on it, as the images find theirs on the image's PATH;
-#     an empty, relative or checkout entry fails the check;
+#     an empty or relative entry fails the check;
 #   HOME, from the caller: rustup and git look there;
 #   RUSTUP_HOME and CARGO_HOME, the caller's or their defaults under HOME:
 #     the installed toolchain, its proxies and the registry cache (the images
@@ -82,6 +89,17 @@
 #   CARGO_TARGET_DIR and CARGO_BUILD_BUILD_DIR, both set by this check to the
 #     layout's target directory, as the images build with both at their
 #     default (the build directory defaults to the target directory).
+# One rule for every allowed variable that is a path (HOME, RUSTUP_HOME,
+# CARGO_HOME and each PATH entry; the locale is not one): resolved, links
+# followed (a link to nothing fails), it must be outside the checkout, neither
+# it nor any directory above it may hold VERSION, VERSION_STABLE_COMMIT,
+# queue-rs or a cargo configuration (CARGO_HOME's own, which is read below,
+# excepted), and it may not hold a checkout one level down. That is the
+# ancestor test of the scratch directory, except that a checkout one level
+# down is looked for in the directory itself only, not above it, since a box
+# keeps its homes beside its clones. A variable that fails the rule fails the
+# check, named with the path it resolved to. So a build script that reads
+# $HOME/VERSION, or a file above any home, finds nothing here, as in the image.
 # Nothing else of the caller's reaches cargo: no other CARGO_ variable,
 # RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, RUSTC, RUSTC_WRAPPER, RUSTUP_TOOLCHAIN,
 # OUT_DIR, CC, CFLAGS, PKG_CONFIG_PATH or anything else. The check prints
@@ -100,7 +118,10 @@
 # (net, http, term, cargo-new, install, future-incompat-report, cache) and it
 # sets no key outside a table: so a build, target or env table, a patch, a
 # source replacement, profile settings, rustflags, a rustc wrapper or a path
-# override fails, as does anything it cannot read. A fresh, empty CARGO_HOME
+# override fails, as does anything it cannot read. A refused file is named
+# with the line numbers and the names of the tables and keys it refuses, and
+# nothing else of it: no value is printed (a configuration can hold a
+# registry token). A fresh, empty CARGO_HOME
 # with the caller's registry linked into it would be as strict about
 # configuration, but cargo's lock on the registry lives in CARGO_HOME, so a
 # run would write the registry shared with the box's other builds without
@@ -278,6 +299,7 @@ physical() {
   case "$path" in /*) ;; *) path="$PWD/$path" ;; esac
   while [ "${path%/}" != "$path" ] && [ "$path" != / ]; do path="${path%/}"; done
   while [ ! -d "$path" ]; do
+    [ ! -L "$path" ] || return 1
     rest="/${path##*/}$rest"
     path="$(dirname "$path")"
   done
@@ -285,25 +307,35 @@ physical() {
   [ "$path" != / ] || path=''
   printf '%s%s\n' "$path" "$rest"
 }
-# unclean <directory>: prints why the directory is not a place the image's
-# build could be (it is in the checkout, or one of its ancestors holds a
-# repository file or a checkout one level down), or nothing.
+# unclean <directory> [home]: prints why the directory is not a place the
+# image's build could be (it is in the checkout, or one of its ancestors holds
+# a repository file or a checkout one level down), or nothing. With home, for
+# an allowed variable that is a path (see the header): a checkout one level
+# down is looked for in the directory itself only. The configuration in
+# CARGO_HOME, once it is resolved, is not counted: check_cargo_config reads it.
+CARGO_HOME_PHYSICAL=''
 unclean() {
-  local above="$1" name
+  local above="$1" mode="${2:-}" name first=yes
   case "$above/" in
     "$ROOT_PHYSICAL"/*) printf 'it is inside the checkout %s' "$ROOT_PHYSICAL"; return 0 ;;
   esac
   while :; do
     for name in VERSION VERSION_STABLE_COMMIT queue-rs .cargo/config.toml .cargo/config; do
+      case "$name" in
+        .cargo/*) [ -z "$CARGO_HOME_PHYSICAL" ] || [ "$above/.cargo" != "$CARGO_HOME_PHYSICAL" ] || continue ;;
+      esac
       if [ -e "$above/$name" ] || [ -L "$above/$name" ]; then
         printf '%s, above it, holds %s' "$above" "$name"; return 0
       fi
     done
-    for name in "$above"/*/queue-rs/Cargo.toml; do
-      if [ -e "$name" ]; then
-        printf '%s, above it, holds the checkout %s' "$above" "${name%/queue-rs/Cargo.toml}"; return 0
-      fi
-    done
+    if [ "$mode" != home ] || [ -n "$first" ]; then
+      for name in "$above"/*/queue-rs/Cargo.toml; do
+        if [ -e "$name" ]; then
+          printf '%s, above it, holds the checkout %s' "$above" "${name%/queue-rs/Cargo.toml}"; return 0
+        fi
+      done
+    fi
+    first=''
     if [ "$above" = / ] || [ -z "$above" ]; then return 0; fi
     above="$(dirname "$above")"
   done
@@ -357,17 +389,33 @@ esac
 IFS=: read -r -a path_entries <<< "$PATH"
 for entry in "${path_entries[@]}"; do
   case "$entry" in /*) ;; *) fail "PATH has the relative entry $entry, which names a directory in the copy; give PATH without it" ;; esac
-  resolved="$(cd "$entry" 2>/dev/null && pwd -P)" || continue
-  case "$resolved/" in
-    "$ROOT_PHYSICAL"/*) fail "PATH has the entry $entry, inside the checkout $ROOT_PHYSICAL, where a compiler, linker or build tool would come from the checkout; give PATH without it" ;;
-  esac
+done
+# allowed_path <variable> <path>: the one rule for every allowed variable that
+# is a path (see the header).
+allowed_path() {
+  local resolved why
+  resolved="$(physical "$2")" || fail "$1 cannot be resolved: $2 is, or passes through, a link to nothing; give $1 as a directory outside the checkout"
+  why="$(unclean "$resolved" home)"
+  [ -z "$why" ] || fail "$1 cannot be used: resolved, links followed, it is $resolved, and $why; a build could read through it what the image does not have; give $1 outside the checkout, with no repository file in it or above it"
+}
+CARGO_HOME_PHYSICAL="$(physical "$CARGO_HOME_USED")" || CARGO_HOME_PHYSICAL=''
+allowed_path HOME "$HOME"
+allowed_path RUSTUP_HOME "$RUSTUP_HOME_USED"
+allowed_path CARGO_HOME "$CARGO_HOME_USED"
+n=0
+for entry in "${path_entries[@]}"; do
+  n=$((n + 1))
+  allowed_path "PATH entry $n ($entry)" "$entry"
 done
 CARGO_BIN="$(command -v cargo)" || fail 'cargo is not on PATH'
 # check_cargo_config <file>: fails unless every table in the file is one that
 # cannot change what is compiled, and no key is set outside a table.
 CARGO_CONFIG_TABLES=' net http term cargo-new install future-incompat-report cache '
+# A refused file is named with the line numbers and names of what it refuses,
+# never with a value or any other text of the line (a configuration can hold a
+# registry token).
 check_cargo_config() {
-  local config="$1" line table='' n=0
+  local config="$1" line table='' n=0 refused=''
   [ -e "$config" ] || [ -L "$config" ] || return 0
   [ -f "$config" ] && [ -r "$config" ] || fail "$config is not a file this check can read; cargo reads it for every build"
   while IFS= read -r line || [ -n "$line" ]; do
@@ -375,16 +423,32 @@ check_cargo_config() {
     line="${line#"${line%%[![:space:]]*}"}"
     case "$line" in
       ''|'#'*) ;;
-      '['*)
+      '['*']'*)
         table="$(printf '%s' "$line" | tr -d ' \t"[' | cut -d']' -f1 | cut -d. -f1 | tr -d "'")"
         case "$CARGO_CONFIG_TABLES" in
           *" $table "*) ;;
-          *) fail "$config line $n opens the table $line, which can change what cargo compiles (only${CARGO_CONFIG_TABLES}are accepted); the images have no cargo configuration: build with a CARGO_HOME without it" ;;
+          *) refused="$refused; line $n opens the table $(config_name "$table")" ;;
         esac ;;
+      '['*)
+        table='(unread)'
+        refused="$refused; line $n opens a table this check cannot read" ;;
+      *=*)
+        [ -n "$table" ] || refused="$refused; line $n sets the key $(config_name "${line%%=*}") outside any table" ;;
       *)
-        [ -n "$table" ] || fail "$config line $n sets $line outside any table, which can change what cargo compiles; the images have no cargo configuration: build with a CARGO_HOME without it" ;;
+        [ -n "$table" ] || refused="$refused; line $n is not a table or a key" ;;
     esac
   done < "$config"
+  [ -z "$refused" ] || fail "$config can change what cargo compiles: ${refused#; } (only the tables${CARGO_CONFIG_TABLES}are accepted, and no key outside a table; no value of the file is printed); the images have no cargo configuration: build with a CARGO_HOME without it"
+}
+# config_name <name>: a table's or a key's name as written, without quotes
+# and spaces, or a placeholder when it is not a plain dotted name.
+config_name() {
+  local name
+  name="$(printf '%s' "$1" | tr -d " \t\"'")"
+  case "$name" in
+    ''|*[!A-Za-z0-9_.-]*) printf '(a name this check does not print)' ;;
+    *) printf '%s' "$name" ;;
+  esac
 }
 check_cargo_config "$CARGO_HOME_USED/config.toml"
 check_cargo_config "$CARGO_HOME_USED/config"
@@ -516,4 +580,4 @@ echo 'production compile set: queue-rs/polis-api/Dockerfile, stage build'
 api_cargo_build "$API_TARGET" --release --locked -p polis-api \
   || fail 'the API image stage build does not build from queue-rs and the VERSION files alone'
 
-echo 'production compile set: the three default cargo commands of the Delphi stage polis-jobs and the API stage build compile from what those images copy (the migration image is not covered)'
+echo 'production compile set: the three default cargo commands of the Delphi stage polis-jobs and the API stage build complete on this host, from copies of only what those stages copy, with the environment above; what this does not establish is listed at the top of ci/local/production-compile-set.sh'
