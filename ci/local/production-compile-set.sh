@@ -60,43 +60,52 @@
 # and it does not see a build that is given another Dockerfile, context or
 # ignore file than the ones named here.
 #
-# The copies are made in a directory outside the checkout, so nothing above
-# them is the checkout: $TMPDIR (else /tmp)/production-compile-set-<key>, where
-# the key is a digest of the checkout's physical path. What a relative path
-# can still reach from a copy that the image cannot: the directories above the
-# scratch directory ($TMPDIR and its parents, and whatever else is in them),
-# where the image has its base system and nothing of the repository. The
-# check refuses to run when one of those directories holds VERSION,
-# VERSION_STABLE_COMMIT or queue-rs, or holds a directory with a
-# queue-rs/Cargo.toml in it (a checkout beside $TMPDIR, say); it does not look
-# deeper, so another run's copy in the same $TMPDIR, under its own key, is
-# still there to be named. Every run of one
-# checkout uses that same path, because cargo records the absolute path of a
-# source file a crate reads from outside its own package (polis-pca-kmeans
-# compiles polis-contracts/src/votes.rs in by #[path]), and at a new path that
-# unit and everything built on it compile again. The directory is made with
-# mkdir, which fails when the path exists, so a second run of the same
-# checkout while one is in progress is refused; it is removed when the check
-# ends, and each run copies the files afresh. The target directories live in
-# .ci-out/production-compile-set/target in the checkout
-# (PRODUCTION_COMPILE_SET_TARGET_DIR moves them; a build script that walks up
-# from its OUT_DIR reaches the checkout unless they are moved outside it). The
-# copies keep their files' times, so a second run at the same path rebuilds
-# only what changed, and polis-math-routing: its build script names as
-# rerun-if-changed a build.rs that crates it hashes do not have, and cargo
-# runs a build script again whenever such a file is missing. A run with
-# another TMPDIR is at a new path and compiles those units again.
+# Where it builds. Every run makes a scratch directory of its own, fresh
+# (mktemp), and removes it at the end. It stands in for the image's root
+# directory: nothing of the repository is above it or beside the directories
+# above it. So it is made in the first temporary directory whose every
+# ancestor, up to /, holds no VERSION, no VERSION_STABLE_COMMIT and no
+# queue-rs, and holds no directory with a queue-rs/Cargo.toml in it (a
+# checkout one level down): tried in order $TMPDIR (when set), /tmp, then
+# /var/tmp. A box that keeps its clones and its TMPDIR in one work directory
+# fails that test for $TMPDIR, and the check goes on to /tmp. The check prints
+# the directory it chose and why each one before it was refused, and fails
+# when none passes. It does not look deeper than one level down: another run's
+# copy in the same temporary directory is under a name chosen at random.
 #
-# CARGO_TARGET_DIR is not used, and each layout has a target directory of its
-# own that only this check builds into. Cargo names a workspace's units by
-# paths inside the workspace, so a unit built in a checkout is reused in the
-# copy, and it stays fresh while the file it read outside the workspace still
-# exists in the checkout: a target directory shared with a checkout build
-# passes a reach this check is here to fail. The same holds between the two
-# layouts, since only the API layout has the VERSION files. And as cargo
-# judges a unit fresh by the times of the files it read, and the copies keep
-# their checkout's times, a target directory is used for one checkout only:
-# another checkout's older files would read as already built.
+# The target directories, by default, are inside the copies, where the images
+# have theirs: the Delphi stage's is /src/target (delphi/Dockerfile line 23),
+# so here src/target; the API stage's is /src/queue-rs/target, so here
+# src/queue-rs/target. A build script that walks up from its OUT_DIR so finds
+# what it would find in the image and nothing more: in the Delphi layout no
+# VERSION at all, in the API layout src/VERSION, as the image has /src/VERSION.
+# A target directory in the checkout (the old default) let such a build script
+# find the checkout's VERSION, so the check passed what the Delphi image fails.
+# Nothing is kept between runs: every run compiles everything, cold.
+#
+# A target directory can be given, to keep compiled units between runs:
+# PRODUCTION_COMPILE_SET_TARGET_DIR, else CARGO_TARGET_DIR from the
+# environment. The check builds in a directory of its own under it, one per
+# checkout and per layout (production-compile-set-<key>/delphi and /api, the
+# key a digest of the checkout's physical path, each marked with the checkout
+# it builds for), never in the directory itself: cargo names a workspace's
+# units by paths inside the workspace, so a unit built in a checkout would be
+# reused in the copy and stay fresh while a file it read outside the workspace
+# still exists in the checkout, passing a reach this check is here to fail;
+# the same holds between the two layouts, since only the API layout has the
+# VERSION files. The given directory must pass the same ancestor test as the
+# scratch directory and must not be inside the checkout. A
+# PRODUCTION_COMPILE_SET_TARGET_DIR that fails it fails the check, saying why;
+# so does a CARGO_TARGET_DIR inside the checkout. A CARGO_TARGET_DIR elsewhere
+# that fails it is one the environment sets for every build (a box's shared
+# cargo target directory, kept beside the box's clones), so the check says
+# that it does not use it and why, and builds in the scratch directory. A
+# given target directory is outside the copies, so in the API layout a build
+# script walking up from OUT_DIR does not find src/VERSION there, which the
+# image's would: stricter than the image. Units that read a file outside their
+# package (polis-pca-kmeans compiles polis-contracts/src/votes.rs in by
+# #[path]) record its absolute path, which is new at every run, so they and
+# everything built on them compile again each time; the rest is reused.
 . "$(dirname "$0")/runtime.sh"
 
 fail() { printf 'check-production-compile-set: %s\n' "$*" >&2; exit 1; }
@@ -155,13 +164,50 @@ expect_ignore_file .dockerignore \
 [ ! -e "$API_DOCKERFILE.dockerignore" ] \
   || fail 'queue-rs/polis-api/Dockerfile.dockerignore exists: Docker reads it instead of the root .dockerignore for the API image; make the API copy below leave out what it leaves out, and pin it in place of the root .dockerignore'
 
-OUT="$(check_out_dir production-compile-set)"
-TARGET="${PRODUCTION_COMPILE_SET_TARGET_DIR:-$OUT/target}"
 MARK=.production-compile-set-only
 ROOT_PHYSICAL="$(cd "$CHECK_ROOT" && pwd -P)"
+KEY="$(printf '%s' "$ROOT_PHYSICAL" | "${SHA256[@]}" | cut -c 1-16)"
+
+# physical <path>: the path with its existing part resolved (links, ..), for
+# a directory that may not exist yet.
+physical() {
+  local path="$1" rest=''
+  case "$path" in /*) ;; *) path="$PWD/$path" ;; esac
+  while [ "${path%/}" != "$path" ] && [ "$path" != / ]; do path="${path%/}"; done
+  while [ ! -d "$path" ]; do
+    rest="/${path##*/}$rest"
+    path="$(dirname "$path")"
+  done
+  path="$(cd "$path" && pwd -P)" || return 1
+  [ "$path" != / ] || path=''
+  printf '%s%s\n' "$path" "$rest"
+}
+# unclean <directory>: prints why the directory is not a place the image's
+# build could be (it is in the checkout, or one of its ancestors holds a
+# repository file or a checkout one level down), or nothing.
+unclean() {
+  local above="$1" name
+  case "$above/" in
+    "$ROOT_PHYSICAL"/*) printf 'it is inside the checkout %s' "$ROOT_PHYSICAL"; return 0 ;;
+  esac
+  while :; do
+    for name in VERSION VERSION_STABLE_COMMIT queue-rs; do
+      if [ -e "$above/$name" ] || [ -L "$above/$name" ]; then
+        printf '%s, above it, holds %s' "$above" "$name"; return 0
+      fi
+    done
+    for name in "$above"/*/queue-rs/Cargo.toml; do
+      if [ -e "$name" ]; then
+        printf '%s, above it, holds the checkout %s' "$above" "${name%/queue-rs/Cargo.toml}"; return 0
+      fi
+    done
+    if [ "$above" = / ] || [ -z "$above" ]; then return 0; fi
+    above="$(dirname "$above")"
+  done
+}
 # The mark names the checkout the directory builds for.
 own_target() {
-  local dir="$TARGET/$1"
+  local dir="$1"
   if [ -e "$dir" ]; then
     [ -f "$dir/$MARK" ] || fail "$dir was not made by this check; give it a target directory of its own"
     [ "$(cat "$dir/$MARK")" = "$ROOT_PHYSICAL" ] \
@@ -172,41 +218,59 @@ own_target() {
   fi
   printf '%s\n' "$dir"
 }
+
+# The target directory, when one is given (see the header).
+GIVEN_TARGET=''
+TARGET_NOTE='target directories inside the copies, where the images have theirs'
+if [ -n "${PRODUCTION_COMPILE_SET_TARGET_DIR:-}" ]; then
+  GIVEN_TARGET="$(physical "$PRODUCTION_COMPILE_SET_TARGET_DIR")" || fail "cannot resolve PRODUCTION_COMPILE_SET_TARGET_DIR=$PRODUCTION_COMPILE_SET_TARGET_DIR"
+  why="$(unclean "$GIVEN_TARGET")"
+  [ -z "$why" ] || fail "PRODUCTION_COMPILE_SET_TARGET_DIR=$PRODUCTION_COMPILE_SET_TARGET_DIR cannot be used: $why, where a build script walking up from its OUT_DIR, or a relative path, reaches what the image does not have; give a directory with no checkout above or beside it, or leave it unset"
+  TARGET_NOTE="target directories under PRODUCTION_COMPILE_SET_TARGET_DIR, in $GIVEN_TARGET/production-compile-set-$KEY"
+elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  GIVEN_TARGET="$(physical "$CARGO_TARGET_DIR")" || fail "cannot resolve CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+  why="$(unclean "$GIVEN_TARGET")"
+  case "$GIVEN_TARGET/" in
+    "$ROOT_PHYSICAL"/*) fail "CARGO_TARGET_DIR=$CARGO_TARGET_DIR cannot be used: $why, where a build script walking up from its OUT_DIR reaches the checkout's files, which the image does not have; unset it, or give a directory outside the checkout with no checkout above or beside it" ;;
+  esac
+  if [ -n "$why" ]; then
+    TARGET_NOTE="CARGO_TARGET_DIR=$CARGO_TARGET_DIR is not used ($why); target directories inside the copies, where the images have theirs"
+    GIVEN_TARGET=''
+  else
+    TARGET_NOTE="target directories under CARGO_TARGET_DIR, in $GIVEN_TARGET/production-compile-set-$KEY"
+  fi
+fi
 unset CARGO_TARGET_DIR POLIS_BUILD_INFO
 
-SCRATCH_BASE="$(cd "${TMPDIR:-/tmp}" && pwd -P)" || fail "cannot enter the temporary directory ${TMPDIR:-/tmp}"
-SCRATCH_KEY="$(printf '%s' "$ROOT_PHYSICAL" | "${SHA256[@]}" | cut -c 1-16)"
-SCRATCH="$SCRATCH_BASE/production-compile-set-$SCRATCH_KEY"
-case "$SCRATCH/" in
-  "$ROOT_PHYSICAL"/*) fail "the copy directory $SCRATCH is inside the checkout; set TMPDIR outside it" ;;
-esac
-# Above the copies the image has nothing of the repository (see the header).
-above="$SCRATCH_BASE"
-while :; do
-  for name in VERSION VERSION_STABLE_COMMIT queue-rs; do
-    if [ -e "$above/$name" ] || [ -L "$above/$name" ]; then
-      fail "$above/$name is above the copy directory, where a copy can reach it by a relative path and the image has nothing; set TMPDIR to a directory with no checkout above or beside it"
-    fi
-  done
-  for name in "$above"/*/queue-rs/Cargo.toml; do
-    [ ! -e "$name" ] || fail "$name is beside a directory above the copy directory, where a copy can reach it by a relative path and the image has nothing; set TMPDIR to a directory with no checkout above or beside it"
-  done
-  [ "$above" != / ] || break
-  above="$(dirname "$above")"
+# The scratch directory (see the header): the first temporary directory that
+# passes, tried in order.
+SCRATCH_BASE=''
+TRIED=''
+for candidate in ${TMPDIR:+"TMPDIR=$TMPDIR"} /tmp /var/tmp; do
+  dir="${candidate#TMPDIR=}"
+  if ! base="$(cd "$dir" 2>/dev/null && pwd -P)"; then
+    TRIED="$TRIED$candidate refused: cannot enter it; "
+    continue
+  fi
+  why="$(unclean "$base")"
+  if [ -n "$why" ]; then
+    TRIED="$TRIED$candidate refused: $why; "
+    continue
+  fi
+  SCRATCH_BASE="$base"
+  TRIED="$TRIED$candidate chosen"
+  break
 done
+[ -n "$SCRATCH_BASE" ] || fail "no temporary directory is clean, so a copy could reach what the image does not have: ${TRIED%; }; set TMPDIR to a directory with no checkout above or beside it"
 # A signal ends the script through exit, so the cleanup below runs.
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# mkdir fails when the path exists (a directory, a file or a link), so the
-# cleanup is set only for a directory this run made.
-if ! mkdir -m 700 "$SCRATCH" 2>/dev/null; then
-  if [ -e "$SCRATCH" ] || [ -L "$SCRATCH" ]; then
-    fail "$SCRATCH exists: another run of this check for $ROOT_PHYSICAL is in progress, or one ended without removing it; if none is running, remove it and run again"
-  fi
-  fail "cannot make $SCRATCH"
-fi
+SCRATCH="$(mktemp -d "$SCRATCH_BASE/production-compile-set.XXXXXXXX")" || fail "cannot make a directory in $SCRATCH_BASE"
 trap 'rm -rf "$SCRATCH"' EXIT
+chmod 700 "$SCRATCH"
+SCRATCH="$(cd "$SCRATCH" && pwd -P)"
+echo "production compile set: scratch directory $SCRATCH (temporary directories tried in order: $TRIED)"
 
 # queue-rs/.dockerignore leaves out target and **/target: the Delphi copy.
 # The API image's context is the repository, whose .dockerignore leaves out,
@@ -232,9 +296,14 @@ copy_queue_rs() {
 entries_are() {
   [ "$(LC_ALL=C ls -A "$1" | tr '\n' ' ')" = "$2" ] || fail "$3 holds $(LC_ALL=C ls -A "$1" | tr '\n' ' ')and should hold only $2"
 }
-DELPHI_TARGET="$(own_target delphi)"
-API_TARGET="$(own_target api)"
-echo "production compile set: one copy at a time in $SCRATCH (removed at the end), target directories in $TARGET"
+if [ -n "$GIVEN_TARGET" ]; then
+  DELPHI_TARGET="$(own_target "$GIVEN_TARGET/production-compile-set-$KEY/delphi")"
+  API_TARGET="$(own_target "$GIVEN_TARGET/production-compile-set-$KEY/api")"
+else
+  DELPHI_TARGET="$SCRATCH/src/target"
+  API_TARGET="$SCRATCH/src/queue-rs/target"
+fi
+echo "production compile set: one copy at a time in $SCRATCH (removed at the end); $TARGET_NOTE"
 
 # The Delphi stage: WORKDIR /src, COPY --from=queue-rs . . (nothing else).
 copy_queue_rs "$SCRATCH/src"
