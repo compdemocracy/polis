@@ -28,6 +28,7 @@ check. No command reduces the test selection or changes an assertion.
 | Routing equation crate | `make check-polis-routing-equation` | pinned Rust, Python 3, the base branch fetched |
 | Learning draw crate | `make check-polis-learning-draw` | pinned Rust, Python 3 |
 | Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
+| Production Rust builds from what the images copy | `make check-production-compile-set` | pinned Rust |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
 | CLI | `make check-polis-cli` | Python 3.12, pinned Rust |
 | CLI differential | `make check-polis-cli-differential` | pinned Rust, Python 3, Docker |
