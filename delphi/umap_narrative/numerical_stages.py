@@ -136,13 +136,20 @@ def _cluster(document_vectors, seed, facts):
         logger.error(traceback.format_exc())
         # Fallback to simple clustering
         from sklearn.cluster import KMeans
+        from threadpoolctl import threadpool_limits
 
         logger.info("Falling back to KMeans clustering...")
         facts["fallback"] = True
         step_log.note("clustering", algorithm="kmeans+agglomerative fallback", seed=seed,
                       kmeans_clusters=5, agglomerative_clusters=[3, 2])
         kmeans = KMeans(n_clusters=5, random_state=seed)
-        cluster_labels = kmeans.fit_predict(document_vectors)
+        # KMeans adds its OpenMP threads' partial sums in the order the threads
+        # finish, so at more than one thread two fits with the same seed can
+        # put comments in different clusters. On one OpenMP thread the fit
+        # repeats exactly. The limit covers this fit only: UMAP, EVōC and the
+        # agglomerative layers keep their threads.
+        with threadpool_limits(limits=1, user_api="openmp"):
+            cluster_labels = kmeans.fit_predict(document_vectors)
 
         # Create a simple layered clustering for demonstration
         from sklearn.cluster import AgglomerativeClustering
