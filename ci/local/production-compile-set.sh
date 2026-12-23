@@ -13,7 +13,14 @@
 # reading a file above it) builds in a checkout and fails only in the image.
 # This check copies the same files into a scratch directory, in the same two
 # layouts, and runs the same cargo commands there, so such a reach fails here
-# first.
+# first. The scratch directory stands in for the image's root directory, and
+# it holds one layout at a time, exactly as the image's /src holds it: first
+# src, the copy of queue-rs (the Delphi stage's /src), built and removed; then
+# src/queue-rs with src/VERSION and src/VERSION_STABLE_COMMIT beside it (the
+# API stage's /src), built. So neither copy can reach the other by a relative
+# path, as in the images, where the other stage's files are not there at all:
+# a crate of the Delphi copy that reads ../VERSION, or ../../api/VERSION,
+# finds nothing, as the Delphi image finds nothing.
 #
 # What it covers: those three default cargo commands, nothing else. It does
 # not cover the migration image's build of polis-migrate
@@ -55,7 +62,15 @@
 #
 # The copies are made in a directory outside the checkout, so nothing above
 # them is the checkout: $TMPDIR (else /tmp)/production-compile-set-<key>, where
-# the key is a digest of the checkout's physical path. Every run of one
+# the key is a digest of the checkout's physical path. What a relative path
+# can still reach from a copy that the image cannot: the directories above the
+# scratch directory ($TMPDIR and its parents, and whatever else is in them),
+# where the image has its base system and nothing of the repository. The
+# check refuses to run when one of those directories holds VERSION,
+# VERSION_STABLE_COMMIT or queue-rs, or holds a directory with a
+# queue-rs/Cargo.toml in it (a checkout beside $TMPDIR, say); it does not look
+# deeper, so another run's copy in the same $TMPDIR, under its own key, is
+# still there to be named. Every run of one
 # checkout uses that same path, because cargo records the absolute path of a
 # source file a crate reads from outside its own package (polis-pca-kmeans
 # compiles polis-contracts/src/votes.rs in by #[path]), and at a new path that
@@ -165,6 +180,20 @@ SCRATCH="$SCRATCH_BASE/production-compile-set-$SCRATCH_KEY"
 case "$SCRATCH/" in
   "$ROOT_PHYSICAL"/*) fail "the copy directory $SCRATCH is inside the checkout; set TMPDIR outside it" ;;
 esac
+# Above the copies the image has nothing of the repository (see the header).
+above="$SCRATCH_BASE"
+while :; do
+  for name in VERSION VERSION_STABLE_COMMIT queue-rs; do
+    if [ -e "$above/$name" ] || [ -L "$above/$name" ]; then
+      fail "$above/$name is above the copy directory, where a copy can reach it by a relative path and the image has nothing; set TMPDIR to a directory with no checkout above or beside it"
+    fi
+  done
+  for name in "$above"/*/queue-rs/Cargo.toml; do
+    [ ! -e "$name" ] || fail "$name is beside a directory above the copy directory, where a copy can reach it by a relative path and the image has nothing; set TMPDIR to a directory with no checkout above or beside it"
+  done
+  [ "$above" != / ] || break
+  above="$(dirname "$above")"
+done
 # A signal ends the script through exit, so the cleanup below runs.
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -178,8 +207,6 @@ if ! mkdir -m 700 "$SCRATCH" 2>/dev/null; then
   fail "cannot make $SCRATCH"
 fi
 trap 'rm -rf "$SCRATCH"' EXIT
-DELPHI="$SCRATCH/delphi"
-API="$SCRATCH/api"
 
 # queue-rs/.dockerignore leaves out target and **/target: the Delphi copy.
 # The API image's context is the repository, whose .dockerignore leaves out,
@@ -201,17 +228,20 @@ copy_queue_rs() {
   found="$(find "$dest" \( "${names[@]}" \) -print -quit)"
   [ -z "$found" ] || fail "the copy kept a path the image leaves out: ${found#"$SCRATCH"/}"
 }
-copy_queue_rs "$DELPHI/src"
-copy_queue_rs "$API/queue-rs" "${API_IGNORED[@]}"
-cp -p "$CHECK_ROOT/VERSION" "$CHECK_ROOT/VERSION_STABLE_COMMIT" "$API/"
-[ "$(LC_ALL=C ls -A "$DELPHI")" = src ] || fail "the Delphi layout holds more than src"
-[ "$(LC_ALL=C ls -A "$API" | tr '\n' ' ')" = 'VERSION VERSION_STABLE_COMMIT queue-rs ' ] || fail "the API layout holds more than queue-rs and the VERSION files"
+# entries_are <dir> <names, each followed by a space> <what the dir is>
+entries_are() {
+  [ "$(LC_ALL=C ls -A "$1" | tr '\n' ' ')" = "$2" ] || fail "$3 holds $(LC_ALL=C ls -A "$1" | tr '\n' ' ')and should hold only $2"
+}
 DELPHI_TARGET="$(own_target delphi)"
 API_TARGET="$(own_target api)"
-echo "production compile set: copies in $SCRATCH (removed at the end), target directories in $TARGET"
+echo "production compile set: one copy at a time in $SCRATCH (removed at the end), target directories in $TARGET"
+
+# The Delphi stage: WORKDIR /src, COPY --from=queue-rs . . (nothing else).
+copy_queue_rs "$SCRATCH/src"
+entries_are "$SCRATCH" 'src ' 'the copy directory, for the Delphi layout,'
 
 # Each command is checked on its own: a failure stops the check at once.
-cd "$DELPHI/src"
+cd "$SCRATCH/src"
 rustup show active-toolchain
 echo 'production compile set: delphi/Dockerfile, stage polis-jobs, first command'
 CARGO_TARGET_DIR="$DELPHI_TARGET" cargo build --release --locked -p polis-queue-adapter -p polis-topic-map -p polis-topic-names \
@@ -221,7 +251,19 @@ echo 'production compile set: delphi/Dockerfile, stage polis-jobs, second comman
 CARGO_TARGET_DIR="$DELPHI_TARGET" cargo build --release --locked -p polis-math-routing --bin polis-routing-jobs \
   || fail 'the second command of the Delphi image stage polis-jobs does not build from queue-rs alone'
 
-cd "$API/queue-rs"
+# The Delphi copy is removed before the API copy is made, so neither exists
+# beside the other. The API stage: WORKDIR /src/queue-rs, COPY queue-rs/ .,
+# COPY VERSION VERSION_STABLE_COMMIT /src/ (and scripts/build_identity.py,
+# which this check leaves out; see the header).
+cd "$SCRATCH"
+rm -rf "$SCRATCH/src"
+entries_are "$SCRATCH" '' 'the copy directory, after the Delphi layout was removed,'
+copy_queue_rs "$SCRATCH/src/queue-rs" "${API_IGNORED[@]}"
+cp -p "$CHECK_ROOT/VERSION" "$CHECK_ROOT/VERSION_STABLE_COMMIT" "$SCRATCH/src/"
+entries_are "$SCRATCH" 'src ' 'the copy directory, for the API layout,'
+entries_are "$SCRATCH/src" 'VERSION VERSION_STABLE_COMMIT queue-rs ' 'the API layout'
+
+cd "$SCRATCH/src/queue-rs"
 echo 'production compile set: queue-rs/polis-api/Dockerfile, stage build'
 CARGO_TARGET_DIR="$API_TARGET" cargo build --release --locked -p polis-api \
   || fail 'the API image stage build does not build from queue-rs and the VERSION files alone'
