@@ -137,7 +137,21 @@ class KMeansFallbackThreads(unittest.TestCase):
             self.assertEqual(children[0]['openmp_threads'], 1, children[0])
 
 
+def stub_evoc():
+    """A fresh process needs only the fallback, so it gets a stand-in EVōC
+    module instead of importing EVōC (whose Numba compilation is most of a
+    fresh process's time); run_fallback makes its EVoC fail as before."""
+    import types
+    evoc = types.ModuleType('evoc')
+    clustering = types.ModuleType('evoc.clustering')
+    clustering.knn_graph = lambda *args, **kwargs: None
+    evoc.clustering = clustering
+    evoc.EVoC = None
+    sys.modules.update({'evoc': evoc, 'evoc.clustering': clustering})
+
+
 def main_digest():
+    stub_evoc()
     vectors = generated_vectors()
     with threadpool_limits(limits=OUTER_THREADS, user_api='openmp'):
         outer = _openmp_effective_n_threads()
