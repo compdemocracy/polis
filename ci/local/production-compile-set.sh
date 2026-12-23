@@ -105,7 +105,11 @@
 # image's would: stricter than the image. Units that read a file outside their
 # package (polis-pca-kmeans compiles polis-contracts/src/votes.rs in by
 # #[path]) record its absolute path, which is new at every run, so they and
-# everything built on them compile again each time; the rest is reused.
+# everything built on them compile again each time; the rest is reused, as
+# cargo judges a unit fresh by the times of the files it read: so the copies
+# keep their files' times to the nanosecond (tar's pax format; its default
+# formats keep whole seconds, and a file changed within the second in which a
+# previous run began compiling it would then read as already built).
 . "$(dirname "$0")/runtime.sh"
 
 fail() { printf 'check-production-compile-set: %s\n' "$*" >&2; exit 1; }
@@ -286,7 +290,7 @@ copy_queue_rs() {
   for pattern in "$@"; do args+=("--exclude=$pattern"); done
   rm -rf "$dest"
   mkdir -p "$dest"
-  tar -C "$CHECK_ROOT/queue-rs" "${args[@]}" -cf - . | tar -C "$dest" -xf -
+  tar -C "$CHECK_ROOT/queue-rs" "${args[@]}" --format=pax -cf - . | tar -C "$dest" -xf -
   local names=(-name target) found
   for pattern in "$@"; do names+=(-o -name "$pattern"); done
   found="$(find "$dest" \( "${names[@]}" \) -print -quit)"
