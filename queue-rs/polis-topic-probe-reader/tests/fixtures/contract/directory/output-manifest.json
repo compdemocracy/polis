@@ -1,0 +1,1 @@
+{"attempt_id":"00000000-0000-4000-8000-000000000003","job_id":"00000000-0000-4000-8000-000000000001","models":{"cluster":"umap+evoc","cluster_seed":42,"embed":"generated-model"},"outcome":"succeeded","schema":"polis-jobs.output-manifest/2","stage":"delphi_full_pipeline"}

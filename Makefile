@@ -408,6 +408,10 @@ check-polis-routing-draw: ## Run the routing draw crate's checks (the draw over 
 check-polis-learning-draw: ## Run the learning draw crate's checks
 	@bash ci/local/polis-learning-draw.sh
 
+.PHONY: check-topic-probe-reader
+check-topic-probe-reader: ## Run the topic comparison probe reader's checks (needs POLIS_JOBS_TEST_DATABASE_URL)
+	@bash ci/local/topic-probe-reader.sh
+
 .PHONY: check-polis-routing-plan
 check-polis-routing-plan: ## Run the routing plan crate's checks (the frames adapter)
 	@bash ci/local/polis-routing-plan.sh

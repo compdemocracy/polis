@@ -27,6 +27,7 @@ check. No command reduces the test selection or changes an assertion.
 | Topic namer | `make check-polis-topic-names` | pinned Rust |
 | Routing equation crate | `make check-polis-routing-equation` | pinned Rust, Python 3, the base branch fetched |
 | Learning draw crate | `make check-polis-learning-draw` | pinned Rust, Python 3 |
+| Topic comparison probe reader | `make check-topic-probe-reader` | pinned Rust, Python 3, PostgreSQL 17 |
 | Vote matrix, PCA and k-means crate | `make check-polis-pca-kmeans` | pinned Rust, Python 3 |
 | The Delphi and API images' Rust builds from what those images copy, with their ignore files pinned (not the migration image) | `make check-production-compile-set` | pinned Rust |
 | Job graphs | `make check-job-graphs` | Node 22.23.4, pinned Rust, Python 3, Docker |
@@ -118,6 +119,12 @@ Local runs therefore need a real Git checkout or an explicit `GITHUB_SHA`.
 `make check-polis-learning-draw` checks formatting, runs Clippy and the tests
 (including the allocation test), and verifies that the only direct dependency
 is the locked `sha2` package from crates.io.
+
+`make check-topic-probe-reader` checks formatting, runs Clippy with and
+without `db-tests`, runs the unit tests and the database tests (on the
+throwaway PostgreSQL 17 named by `POLIS_JOBS_TEST_DATABASE_URL`, with
+`python3` or `POLIS_JOBS_TEST_PYTHON`), and verifies that no package of the
+workspace depends on the reader and that no Dockerfile names it.
 
 `make check-queue-rs` checks formatting for `polis-vote-factors`, runs Clippy
 with and without `jobs-integration`, and runs the unit tests. The worker and
