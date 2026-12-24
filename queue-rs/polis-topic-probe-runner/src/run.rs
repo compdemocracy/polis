@@ -376,14 +376,27 @@ fn with_container(
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let printed = join(out);
     let _ = join(err);
+    // The whole of each stream, counted to its end: more than one line's
+    // bound on standard output, or more than the bound on standard error, is
+    // over the bound even when the program had ended before it was seen.
+    let stdout_total = stdout_bytes.load(Ordering::SeqCst);
+    let stderr_total = stderr_bytes.load(Ordering::SeqCst);
+    if ended.is_none() {
+        if stdout_total > line::MAX_LINE_BYTES as u64 {
+            ended = Some(Ended::Stdout);
+        } else if stderr_total > plan.limits.stderr_bytes {
+            ended = Some(Ended::Stderr);
+        }
+    }
+
     let state = if container.removed {
         None
     } else {
         inspect(plan, "container", &container.id).and_then(|c| c.get("State").cloned())
     };
     let mut report = refused("runtime_failed", Some("state"));
-    report.stdout_bytes = stdout_bytes.load(Ordering::SeqCst);
-    report.stderr_bytes = stderr_bytes.load(Ordering::SeqCst);
+    report.stdout_bytes = stdout_total;
+    report.stderr_bytes = stderr_total;
     report.exit_code = state
         .as_ref()
         .and_then(|s| s.get("ExitCode"))

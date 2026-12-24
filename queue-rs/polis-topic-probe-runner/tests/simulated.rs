@@ -322,6 +322,43 @@ fn a_removal_that_failed_or_was_not_confirmed_is_never_removed() {
 }
 
 #[test]
+fn equal_with_both_chain_flags_false_is_not_relayed() {
+    let sim = Sim::new(
+        "false-equal",
+        "line",
+        &line_with(|v| {
+            v["chain"] = json!({"map": "equal", "layers": "equal"});
+            v["measured"] = json!(0);
+            v["verdict"] = json!("equal");
+        }),
+    );
+    let line = sim.run();
+    assert_eq!(line["reason"], "line_inconsistent", "{line}");
+    assert_eq!(line["detail"], "chain_identical");
+    assert_eq!(line["verdict"], "not_compared");
+}
+
+#[test]
+fn bytes_after_the_one_line_put_the_stream_over_its_bound() {
+    // The line padded to the bound, newline included, then four bytes more:
+    // the first 4,096 bytes are a valid line, the stream is 4,100.
+    let text = String::from_utf8_lossy(LINE).trim_end().to_owned();
+    let padded = format!("{text:<4095}\ntail");
+    assert_eq!(padded.len(), 4100);
+    let sim = Sim::new("extra", "line", padded.as_bytes());
+    let line = sim.run();
+    assert_eq!(line["reason"], "output_over_bound", "{line}");
+    assert_eq!(line["detail"], "stdout");
+    assert_eq!(line["stdout_bytes"], 4100);
+    assert_eq!(line["observation"], Value::Null);
+    // Bytes after the line but within the bound: not one line.
+    let sim = Sim::new("tail", "line", format!("{text}\ntail").as_bytes());
+    let line = sim.run();
+    assert_eq!(line["reason"], "line_inconsistent", "{line}");
+    assert_eq!(line["detail"], "not_one_line");
+}
+
+#[test]
 fn a_signal_ends_the_run_with_its_container_and_its_request_removed() {
     let sim = Sim::new("signal", "hold", LINE);
     let mut command = sim.command(&sim.request);

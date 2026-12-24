@@ -201,6 +201,7 @@ fn a_line_of_ten_equal_stages_is_relayed_as_equal() {
     let host = host();
     let mut v = fixture();
     v["chain"] = json!({"map": "equal", "layers": "equal"});
+    v["chain_identical"] = json!({"map": true, "layers": true});
     v["measured"] = json!(0);
     v["verdict"] = json!("equal");
     let bytes = line_of(&v);
@@ -351,6 +352,7 @@ fn equal_with_one_measured_stage_is_not_relayed() {
     let host = host();
     let mut v = fixture();
     v["chain"] = json!({"map": "equal", "layers": "measured"});
+    v["chain_identical"] = json!({"map": true, "layers": false});
     v["measured"] = json!(1);
     v["verdict"] = json!("equal");
     let case = Case::new(&host, "equal-measured", &line_of(&v));

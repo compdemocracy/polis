@@ -28,7 +28,7 @@ pub const REASONS: [&str; 10] = [
     // The container's memory limit ended the program.
     "memory_limit",
     // More than one line's bytes on standard output, or more than the bound
-    // on standard error: the container was removed by its name. `detail`
+    // on standard error, counted over the whole of each stream: `detail`
     // says which stream.
     "output_over_bound",
     // The program exited with another status than 0.

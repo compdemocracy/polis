@@ -44,8 +44,10 @@ string: its only dependencies are `serde` and `serde_json`
    dropped, or made as something else is `isolation_unavailable` with the
    setting's name in `detail`, and the program never starts.
 4. Starts it attached (`start --attach`). Standard output is kept up to one
-   line's bound (4,096 bytes); standard error is counted and dropped, never
-   copied. Past the time limit, past the line's bound on standard output or
+   line's bound (4,096 bytes) and counted to its end; standard error is
+   counted and dropped, never copied. A stream counted past its bound is
+   `output_over_bound` even when the program had ended before the runner
+   saw it. Past the time limit, past the line's bound on standard output or
    past `--stderr-bytes` on standard error, the container is removed.
 5. Removes the container by its id whatever happened. It is `removed` only
    when the removal succeeded and the runtime then says it has no such
@@ -100,8 +102,8 @@ runner's environment reaches the container.
 
 ## The line's checks
 
-The program's standard output must be exactly one line of at most 4,096
-bytes, newline included, holding one JSON object in which no object at any
+The program's standard output, counted whole, must be exactly one line of
+at most 4,096 bytes, newline included, with nothing after it, holding one JSON object in which no object at any
 depth holds a key twice, with:
 
 - the schema `polis-topic-compare.observation/2` and exactly its 39 keys;
@@ -115,6 +117,10 @@ depth holds a key twice, with:
   `rust_declined`, each with one of the program's fixed words for that
   verdict (`src/line.rs`);
 - `measured`, the count of the chain's stages that say `measured`;
+- `chain_identical`, for each of the chain's two stages, `true` exactly
+  when the stage says `equal`, `false` when it says `measured`, and null
+  when it says `not_compared` or `rust_declined` (the program decides the
+  stage by the same comparison);
 - `verdict`, the worst its stages say, by `differs` > `rust_declined` >
   `not_compared` > `measured` > `tie` > `equal`: `equal` only when all ten
   are `equal`, and `measured` never counted as agreeing.
@@ -155,7 +161,8 @@ exit path that writes a line, a signal mid-run, and a directory outside the
 reader's scratch refused and left as it was; every command after `create`
 naming the created id and never the name; a name already taken and a
 `create` with no id, after which nothing is touched; a removal that failed
-or was not confirmed, never `removed`.
+or was not confirmed, never `removed`; `equal` with both chain flags false,
+and a stream of one valid line and four bytes more.
 
 The checks of the line (the contract fixture's line, an all-`equal` line,
 `equal` beside a `measured` stage, another run's identity, a duplicate key at

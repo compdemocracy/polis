@@ -220,6 +220,10 @@ pub enum Check {
     Reasons,
     /// `measured` is not the count of the chain's stages that say it.
     Measured,
+    /// `chain_identical` does not say what the chain's stages say: `true`
+    /// for a stage that says `equal`, `false` for `measured`, null for
+    /// `not_compared` or `rust_declined`.
+    ChainIdentical,
     /// The line's verdict is not the worst of its stages.
     Verdict,
 }
@@ -237,6 +241,7 @@ impl Check {
             Check::Stages => "stages",
             Check::Reasons => "reasons",
             Check::Measured => "measured",
+            Check::ChainIdentical => "chain_identical",
             Check::Verdict => "verdict",
         }
     }
@@ -280,6 +285,7 @@ pub fn check(bytes: &[u8], identity: &Identity) -> Result<String, Check> {
     if line.get("measured").and_then(Value::as_u64) != Some(measured as u64) {
         return Err(Check::Measured);
     }
+    identical_holds(line, &stages)?;
     let worst = stages
         .iter()
         .filter_map(|(_, _, verdict)| rank(verdict))
@@ -322,6 +328,36 @@ fn stages_of(line: &Map<String, Value>) -> Result<Vec<(&'static str, &'static st
             }
         })
         .collect()
+}
+
+/// `chain_identical` holds the chain's two stages and says, for each, what
+/// the program decides that stage's verdict by (bit for bit the same map,
+/// the same layers): `true` exactly when the stage says `equal`, `false`
+/// when it says `measured`, and null when the stage was not compared or
+/// Rust declined it.
+fn identical_holds(line: &Map<String, Value>, stages: &[(&str, &str, &str)]) -> Result<(), Check> {
+    let identical = line
+        .get("chain_identical")
+        .and_then(Value::as_object)
+        .ok_or(Check::ChainIdentical)?;
+    let chain: Vec<_> = stages
+        .iter()
+        .filter(|(group, _, _)| *group == "chain")
+        .collect();
+    if identical.len() != chain.len() {
+        return Err(Check::ChainIdentical);
+    }
+    for (_, stage, verdict) in chain {
+        let expected = match *verdict {
+            "equal" => Value::Bool(true),
+            "measured" => Value::Bool(false),
+            _ => Value::Null,
+        };
+        if identical.get(*stage) != Some(&expected) {
+            return Err(Check::ChainIdentical);
+        }
+    }
+    Ok(())
 }
 
 /// `reasons` names exactly the stages that say `not_compared` or
@@ -393,6 +429,7 @@ mod tests {
     fn all_equal(v: &mut Value) {
         v["chain"]["map"] = json!("equal");
         v["chain"]["layers"] = json!("equal");
+        v["chain_identical"] = json!({"map": true, "layers": true});
         v["measured"] = json!(0);
         v["verdict"] = json!("equal");
     }
@@ -418,9 +455,54 @@ mod tests {
         let line = with(|v| {
             all_equal(v);
             v["chain"]["layers"] = json!("measured");
+            v["chain_identical"]["layers"] = json!(false);
             v["measured"] = json!(1);
         });
         assert_eq!(check(&line, &identity()), Err(Check::Verdict));
+    }
+
+    #[test]
+    fn equal_stages_must_say_identical_and_measured_ones_must_not() {
+        // The reader's case: every stage equal, the verdict equal, and both
+        // chain flags false.
+        let line = with(|v| {
+            all_equal(v);
+            v["chain_identical"] = json!({"map": false, "layers": false});
+        });
+        assert_eq!(check(&line, &identity()), Err(Check::ChainIdentical));
+        for (flags, ok) in [
+            (json!({"map": true, "layers": true}), true),
+            (json!({"map": true, "layers": false}), false),
+            (json!({"map": null, "layers": true}), false),
+            (json!({"map": true}), false),
+            (json!({"map": true, "layers": true, "graph": true}), false),
+            (json!(null), false),
+        ] {
+            let line = with(|v| {
+                all_equal(v);
+                v["chain_identical"] = flags.clone();
+            });
+            assert_eq!(check(&line, &identity()).is_ok(), ok, "{flags}");
+        }
+        // Measured stages say false; a stage not compared says null.
+        let line = with(|v| v["chain_identical"] = json!({"map": true, "layers": false}));
+        assert_eq!(check(&line, &identity()), Err(Check::ChainIdentical));
+        let line = with(|v| {
+            v["chain"]["layers"] = json!("not_compared");
+            v["chain_identical"] = json!({"map": false, "layers": null});
+            v["measured"] = json!(1);
+            v["verdict"] = json!("not_compared");
+            v["reasons"] = json!({"layers": "tree_count_unrecorded"});
+        });
+        assert_eq!(check(&line, &identity()), Ok("not_compared".to_owned()));
+        let line = with(|v| {
+            v["chain"]["layers"] = json!("not_compared");
+            v["chain_identical"] = json!({"map": false, "layers": false});
+            v["measured"] = json!(1);
+            v["verdict"] = json!("not_compared");
+            v["reasons"] = json!({"layers": "tree_count_unrecorded"});
+        });
+        assert_eq!(check(&line, &identity()), Err(Check::ChainIdentical));
     }
 
     #[test]
@@ -491,6 +573,7 @@ mod tests {
     fn a_reason_must_be_there_for_each_stage_not_compared_and_be_a_fixed_word() {
         let nc = |v: &mut Value| {
             v["chain"]["layers"] = json!("not_compared");
+            v["chain_identical"]["layers"] = json!(null);
             v["measured"] = json!(1);
             v["verdict"] = json!("not_compared");
         };
@@ -514,6 +597,7 @@ mod tests {
         }
         let line = with(|v| {
             v["chain"]["map"] = json!("rust_declined");
+            v["chain_identical"]["map"] = json!(null);
             v["measured"] = json!(1);
             v["verdict"] = json!("rust_declined");
             v["reasons"] = json!({"map": "layout_too_small"});
