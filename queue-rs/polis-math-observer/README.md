@@ -70,8 +70,11 @@ representativeness run recorded.
 Fixed keys, every one on every line, null where there is nothing to say:
 `event`, `version` (2), `source` (`sample`), the join key `env`, `job_id`
 (the representativeness job) and `math_tick`, `chain_root`, `t`, `column`
-(`json` or `jsonb`), `verdict` (`identical`, `within_bounds`, `differs`,
-`not_compared`), `rule` and `field` (the first failing rule of a `differs`),
+(`json`, `jsonb` or `other`), `verdict` (`identical`, `within_bounds`, `differs`,
+`not_compared`), `rule` and `field` (the first failing rule of a `differs`;
+the field is written only in the verdict's fixed list of the document's own
+names, `document_verdict::FIELD_NAMES`, and `*` for every id, position or
+other key, so no key or text of either document reaches the line),
 `reason` and `reason_field` (of a `not_compared`), `cells_unverified` (true
 on every compared line: totals cannot prove both engines read the same vote
 cells), the nine `facts`, the per-family `max_abs_error`, `priorities` as

@@ -968,3 +968,27 @@ fn a_shifted_group_id_differs_through_the_observer() {
         "{line}"
     );
 }
+
+/// The independent read's cases through the observer: a name in Python's
+/// stored document, at the top and as a participant's key, never reaches
+/// the line.
+#[test]
+fn no_name_of_the_stored_document_reaches_the_line() {
+    let recording = Recording::read("vw-straight", &VW);
+    let mut r = three_updates(&recording);
+    for (sql, field) in [
+        (
+            "UPDATE math_main SET data=jsonb_set(data,'{MadeUpName}','true')",
+            "*",
+        ),
+        (
+            "UPDATE math_main SET data=jsonb_set(data,'{proj,MadeUpName}','[0.0,0.0]')",
+            "proj.*",
+        ),
+    ] {
+        let line = with_document(&mut r, sql);
+        assert!(!line.to_string().contains("MadeUpName"), "{line}");
+        assert_eq!(line["verdict"], "differs", "{line}");
+        assert_eq!(line["field"], field, "{line}");
+    }
+}

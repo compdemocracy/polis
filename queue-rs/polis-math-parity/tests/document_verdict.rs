@@ -603,7 +603,8 @@ fn a_key_on_one_side_only_differs_first() {
         .insert("an-extra-field".into(), json!(1));
     assert_eq!(
         differs(&formed(&p, &r)),
-        (Rule::Keys, "an-extra-field".to_owned())
+        // A name the fixed list does not have is written `*`.
+        (Rule::Keys, "*".to_owned())
     );
     // Any other field is exact.
     let (p, mut r) = (doc(), doc());
@@ -1496,4 +1497,137 @@ fn integer_coordinates_count_and_the_failing_copy_is_named() {
         assert_eq!(j.facts.groups, Some(false), "{field}");
         assert_eq!(differs(&j), (Rule::Groups, field.to_owned()), "{field}");
     }
+}
+
+/// Base-26 letters of `n`: a key of letters only.
+fn letters(mut n: usize) -> String {
+    let mut s = String::new();
+    loop {
+        s.push(char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+        if n == 0 {
+            return s;
+        }
+    }
+}
+
+/// Every object of `v` given a key of its own on this side and one on both
+/// sides with another value on each, every text changed: all of it
+/// marked `Zq`. The two maps whose keys the rules read as ids are left as
+/// they are, so that the document can still be read.
+fn mark(v: &mut Value, side: &str, n: &mut usize, ids: bool) {
+    match v {
+        Value::Object(m) => {
+            for (k, c) in m.iter_mut() {
+                let keyed = matches!(
+                    k.as_str(),
+                    "user-vote-counts" | "participant_info" | "repness"
+                );
+                mark(c, side, n, keyed);
+            }
+            if !ids {
+                *n += 1;
+                m.insert(
+                    format!("Zq{side}{}", letters(*n)),
+                    json!(format!("Zq{side}")),
+                );
+                m.insert(format!("Zqboth{}", letters(*n)), json!({"Zqinner": side}));
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|c| mark(c, side, n, false)),
+        Value::String(s) => *s = format!("Zq{side}{s}"),
+        _ => {}
+    }
+}
+
+/// No key or text of either document reaches the result: the field of a
+/// failure is written in the document's own fixed names, and every other
+/// key is `*`.
+#[test]
+fn no_string_of_the_documents_reaches_the_result() {
+    // The reader's two cases: a top-level name and a participant's key.
+    let (p, mut r) = (doc(), doc());
+    r["MadeUpName"] = json!(true);
+    let j = formed(&p, &r);
+    assert_eq!(differs(&j), (Rule::Keys, "*".to_owned()));
+    assert!(!j.to_value().to_string().contains("MadeUpName"));
+    let (p, mut r) = (doc(), doc());
+    r["proj"]["MadeUpName"] = json!([0.0, 0.0]);
+    let j = formed(&p, &r);
+    assert_eq!(differs(&j), (Rule::Exact, "proj.*".to_owned()));
+    assert!(!j.to_value().to_string().contains("MadeUpName"));
+    // Marked everywhere.
+    let (mut p, mut r) = (doc(), doc());
+    mark(&mut p, "Py", &mut 0, false);
+    mark(&mut r, "Ru", &mut 0, false);
+    let j = formed(&doc(), &r);
+    assert!(j.failures.len() > 20, "{:?}", j.failures);
+    for (a, b) in [(&p, &r), (&r, &p), (&p, &doc()), (&doc(), &r), (&doc(), &p)] {
+        for pairing in [Pairing::Formed, Pairing::Refused(NotCompared::Inputs)] {
+            let j = judge(a, b, pairing);
+            let text = j.to_value().to_string();
+            assert!(!text.contains("Zq"), "{text}");
+            assert!(
+                j.failures.iter().all(|f| !f.field.contains("Zq")),
+                "{:?}",
+                j.failures
+            );
+        }
+    }
+}
+
+/// Every name the 589 Python documents of the public replay use, at a place
+/// whose keys are names, is in the fixed list; every field the verdict
+/// writes is the fixed list's names and `*` alone.
+#[test]
+fn the_field_names_are_the_fixed_list_and_cover_the_replay_documents() {
+    let names: BTreeSet<&str> = polis_math_parity::document_verdict::FIELD_NAMES
+        .iter()
+        .flat_map(|list| list.iter().copied())
+        .collect();
+    let fields_of =
+        |j: &Judged| -> Vec<String> { j.failures.iter().map(|f| f.field.clone()).collect() };
+    let (mut p, mut r) = (doc(), doc());
+    mark(&mut p, "Py", &mut 0, false);
+    mark(&mut r, "Ru", &mut 0, false);
+    for j in [formed(&doc(), &r), formed(&p, &doc()), formed(&p, &r)] {
+        for field in fields_of(&j) {
+            assert!(
+                field.split('.').all(|s| s == "*" || names.contains(s)),
+                "{field}"
+            );
+        }
+    }
+    /// Every key of `v` that is not an integer: the document's own names.
+    fn keys(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, c) in m {
+                    if k.parse::<i64>().is_err() {
+                        out.insert(k.clone());
+                    }
+                    keys(c, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|c| keys(c, out)),
+            _ => {}
+        }
+    }
+    let folder = support::fixtures::fixtures().join("math-document-replay");
+    let mut used = BTreeSet::new();
+    let mut documents = 0;
+    for (name, ..) in REPLAY {
+        let text = xz_text(&folder.join(format!("{name}.jsonl.xz")));
+        for line in text.lines().skip(1) {
+            let u: Value = serde_json::from_str(line).unwrap();
+            keys(&u["document"], &mut used);
+            documents += 1;
+        }
+    }
+    assert_eq!(documents, 589);
+    let missing: Vec<&String> = used
+        .iter()
+        .filter(|k| !names.contains(k.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }

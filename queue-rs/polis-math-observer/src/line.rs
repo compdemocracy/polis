@@ -76,6 +76,16 @@ impl Outcome {
     }
 }
 
+/// The column's type as the line writes it: one of three fixed names, never
+/// the database's own text.
+fn column_name(column: &str) -> &'static str {
+    match column {
+        "json" => "json",
+        "jsonb" => "jsonb",
+        _ => "other",
+    }
+}
+
 fn number(v: Option<f64>) -> Value {
     v.and_then(Number::from_f64)
         .map_or(Value::Null, Value::Number)
@@ -133,7 +143,7 @@ pub fn line(
         "chain_root": id(|i| Value::from(i.chain_root.to_string())),
         "math_tick": id(|i| Value::from(i.math_tick)),
         "t": id(|i| i.t.map_or(Value::Null, Value::from)),
-        "column": column.map_or(Value::Null, Value::from),
+        "column": column.map_or(Value::Null, |c| Value::from(column_name(c))),
         "verdict": outcome.verdict(),
         "rule": rule,
         "field": field,

@@ -66,6 +66,16 @@
 //! completely in that family. A largest difference of zero does not say the
 //! bits are equal: `identical` does.
 //!
+//! **The field names.** A failure's field is a path written only in the
+//! fixed list of the document's own names ([`FIELD_NAMES`]: the top-level
+//! names, and the names under `vote_stats`, `moderation`, `pca`,
+//! `base-clusters`, each group, each representative comment, each
+//! participant of `participant_info`, each vote column, `group-votes`,
+//! `consensus` and `repness_full`), and `*` for every other key: an id (of
+//! a participant, a comment, a group or a base cluster), a position, or any
+//! key the list does not name at that place. No key or text of either
+//! document is ever written.
+//!
 //! **Vote signs.** The documents' tallies are compared as they are written,
 //! number for number; no sign is converted or read.
 
@@ -1108,9 +1118,9 @@ const TOP_INTEGERS: [&str; 10] = [
     "user-vote-counts",
 ];
 
-fn classify(path: &[String]) -> Class {
-    let at = |i: usize| path.get(i).map_or("", String::as_str);
-    let last = path.last().map_or("", String::as_str);
+fn classify(path: &[&'static str]) -> Class {
+    let at = |i: usize| path.get(i).copied().unwrap_or("");
+    let last = path.last().copied().unwrap_or("");
     let integer = |rule| Class {
         rule,
         kind: Kind::Integer,
@@ -1167,20 +1177,168 @@ fn classify(path: &[String]) -> Class {
     }
 }
 
-/// A key as it is written in a field: the key itself when it is a name of
-/// the document's own (letters, `_` and `-`), `*` when it is an id or
-/// anything else.
-fn segment(key: &str) -> String {
-    let named = !key.is_empty()
-        && key.len() <= 40
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-');
-    if named {
-        key.to_owned()
-    } else {
-        "*".to_owned()
+// ---- the field names: the fixed list ----
+
+/// The top-level names of the document.
+const TOP_NAMES: [&str; 32] = [
+    "last_updated",
+    "participant_count",
+    "comment_count",
+    "vote_stats",
+    "moderation",
+    "pca",
+    "proj",
+    "base-clusters",
+    "group-clusters",
+    "group_clusters",
+    "repness",
+    "participant_info",
+    "zid",
+    "lastVoteTimestamp",
+    "lastModTimestamp",
+    "tids",
+    "n",
+    "n-cmts",
+    "user-vote-counts",
+    "votes-base",
+    "group-votes",
+    "subgroup-votes",
+    "subgroup-repness",
+    "group-aware-consensus",
+    "in-conv",
+    "mod-out",
+    "mod-in",
+    "meta-tids",
+    "consensus",
+    "repness_full",
+    "math_tick",
+    "comment-priorities",
+];
+const VOTE_STATS_NAMES: [&str; 6] = [
+    "n_votes",
+    "n_agree",
+    "n_disagree",
+    "n_pass",
+    "comment_stats",
+    "participant_stats",
+];
+const VOTE_STATS_ENTRY_NAMES: [&str; 4] = ["n_votes", "n_agree", "n_disagree", "agree_ratio"];
+const MODERATION_NAMES: [&str; 4] = ["mod_out_tids", "mod_in_tids", "meta_tids", "mod_out_ptpts"];
+const PCA_NAMES: [&str; 4] = ["center", "comps", "comment-projection", "comment-extremity"];
+const BASE_NAMES: [&str; 5] = ["id", "members", "x", "y", "count"];
+const GROUP_NAMES: [&str; 3] = ["id", "center", "members"];
+const REPNESS_ENTRY_NAMES: [&str; 10] = [
+    "tid",
+    "n-agree",
+    "n-success",
+    "n-trials",
+    "p-success",
+    "p-test",
+    "repness",
+    "repness-test",
+    "repful-for",
+    "best-agree",
+];
+const PARTICIPANT_NAMES: [&str; 6] = [
+    "group",
+    "group_correlations",
+    "n_agree",
+    "n_disagree",
+    "n_pass",
+    "n_votes",
+];
+const COLUMN_NAMES: [&str; 3] = ["A", "D", "S"];
+const GROUP_VOTES_NAMES: [&str; 2] = ["n-members", "votes"];
+const CONSENSUS_NAMES: [&str; 2] = ["agree", "disagree"];
+const CONSENSUS_ENTRY_NAMES: [&str; 5] = ["tid", "n-success", "n-trials", "p-success", "p-test"];
+const REPNESS_FULL_NAMES: [&str; 4] = [
+    "comment_ids",
+    "comment_repness",
+    "consensus_comments",
+    "group_repness",
+];
+const COMMENT_REPNESS_NAMES: [&str; 5] = ["tid", "gid", "repness", "pa", "pd"];
+const FULL_ENTRY_NAMES: [&str; 18] = [
+    "comment_id",
+    "group_id",
+    "repful",
+    "best_agree",
+    "n_agree",
+    "na",
+    "nd",
+    "ns",
+    "pa",
+    "pd",
+    "pat",
+    "pdt",
+    "ra",
+    "rd",
+    "rat",
+    "rdt",
+    "agree_metric",
+    "disagree_metric",
+];
+
+/// The fixed list: every name a field may be written in, besides `*`. A
+/// field is a path of these names and `*`; the names come from this list,
+/// never from either document, so nothing of a document's own keys or text
+/// can reach a field.
+pub const FIELD_NAMES: [&[&str]; 16] = [
+    &TOP_NAMES,
+    &VOTE_STATS_NAMES,
+    &VOTE_STATS_ENTRY_NAMES,
+    &MODERATION_NAMES,
+    &PCA_NAMES,
+    &BASE_NAMES,
+    &GROUP_NAMES,
+    &REPNESS_ENTRY_NAMES,
+    &PARTICIPANT_NAMES,
+    &COLUMN_NAMES,
+    &GROUP_VOTES_NAMES,
+    &CONSENSUS_NAMES,
+    &CONSENSUS_ENTRY_NAMES,
+    &REPNESS_FULL_NAMES,
+    &COMMENT_REPNESS_NAMES,
+    &FULL_ENTRY_NAMES,
+];
+
+/// The names a key may have under `parent` (a path of fixed names and
+/// `*`): the document's own names at that place, or none where its keys are
+/// ids (participants, comments, groups, base clusters) or anything else.
+fn names_under(parent: &[&str]) -> &'static [&'static str] {
+    match parent {
+        [] => &TOP_NAMES,
+        ["vote_stats"] => &VOTE_STATS_NAMES,
+        ["vote_stats", "comment_stats" | "participant_stats", "*"] => &VOTE_STATS_ENTRY_NAMES,
+        ["moderation"] => &MODERATION_NAMES,
+        ["pca"] => &PCA_NAMES,
+        ["base-clusters"] => &BASE_NAMES,
+        ["group-clusters" | "group_clusters"] | ["group-clusters" | "group_clusters", "*"] => {
+            &GROUP_NAMES
+        }
+        ["repness", "*", "*"] => &REPNESS_ENTRY_NAMES,
+        ["participant_info", "*"] => &PARTICIPANT_NAMES,
+        ["votes-base", "*"] | ["group-votes", "*", "votes", "*"] => &COLUMN_NAMES,
+        ["group-votes", "*"] => &GROUP_VOTES_NAMES,
+        ["consensus"] | ["repness_full", "consensus_comments"] => &CONSENSUS_NAMES,
+        ["consensus", _, "*"] | ["repness_full", "consensus_comments", _, "*"] => {
+            &CONSENSUS_ENTRY_NAMES
+        }
+        ["repness_full"] => &REPNESS_FULL_NAMES,
+        ["repness_full", "comment_repness", "*"] => &COMMENT_REPNESS_NAMES,
+        ["repness_full", "group_repness", "*", "*"] => &FULL_ENTRY_NAMES,
+        _ => &[],
     }
+}
+
+/// A key as a field writes it: the fixed name it is at this place, taken
+/// from the fixed list, or `*` for an id, a position or any other key.
+fn segment(parent: &[&'static str], key: &str) -> &'static str {
+    names_under(parent)
+        .iter()
+        .copied()
+        .find(|name| *name == key)
+        .unwrap_or("*")
 }
 
 struct Walk {
@@ -1189,7 +1347,7 @@ struct Walk {
 }
 
 impl Walk {
-    fn fail(&mut self, rule: Rule, path: &[String]) {
+    fn fail(&mut self, rule: Rule, path: &[&'static str]) {
         self.failures.push(Failure {
             rule,
             field: path.join("."),
@@ -1210,7 +1368,7 @@ impl Walk {
         // The keys first: a key one side has and the other has not.
         for key in &keys {
             if r.contains_key(*key) != p.contains_key(*key) {
-                let path = [segment(key)];
+                let path = [segment(&[], key)];
                 self.fail(Rule::Keys, &path);
                 self.maxima.lose(classify(&path).family);
                 match *key {
@@ -1237,12 +1395,12 @@ impl Walk {
             let (Some(rv), Some(pv)) = (r.get(key), p.get(key)) else {
                 continue;
             };
-            let mut path = vec![segment(key)];
+            let mut path = vec![segment(&[], key)];
             match key {
                 "pca" => self.pca(rv, pv, rr, pr),
                 "base-clusters" => self.base(rv, pv),
-                "group-clusters" => self.groups(key, rv, pv, Rule::BaseReferences),
-                "group_clusters" => self.groups(key, rv, pv, Rule::Groups),
+                "group-clusters" => self.groups("group-clusters", rv, pv, Rule::BaseReferences),
+                "group_clusters" => self.groups("group_clusters", rv, pv, Rule::Groups),
                 "moderation" => self.moderation(rv, pv),
                 k if SETS.contains(&k) => self.set(&path, rv, pv),
                 _ => self.value(&mut path, rv, pv),
@@ -1251,7 +1409,7 @@ impl Walk {
     }
 
     /// Two values under `path`, by the class of each part.
-    fn value(&mut self, path: &mut Vec<String>, r: &Value, p: &Value) {
+    fn value(&mut self, path: &mut Vec<&'static str>, r: &Value, p: &Value) {
         let class = classify(path);
         match (r, p) {
             (Value::Object(r), Value::Object(p)) => {
@@ -1266,7 +1424,8 @@ impl Walk {
                 }
                 let keys: BTreeSet<&String> = r.keys().chain(p.keys()).collect();
                 for key in keys {
-                    path.push(segment(key));
+                    let name = segment(path, key);
+                    path.push(name);
                     match (r.get(key), p.get(key)) {
                         (Some(r), Some(p)) => self.value(path, r, p),
                         _ => {
@@ -1284,7 +1443,7 @@ impl Walk {
                     self.maxima.lose(class.family);
                     return;
                 }
-                path.push("*".into());
+                path.push("*");
                 for (r, p) in r.iter().zip(p) {
                     self.value(path, r, p);
                 }
@@ -1302,7 +1461,7 @@ impl Walk {
         }
     }
 
-    fn number(&mut self, path: &[String], class: Class, r: &Number, p: &Number) {
+    fn number(&mut self, path: &[&'static str], class: Class, r: &Number, p: &Number) {
         match class.kind {
             Kind::Integer => {
                 let holds = match (integer(r), integer(p)) {
@@ -1351,23 +1510,22 @@ impl Walk {
     /// Two numbers by a bound, recorded in a family.
     fn bounded(
         &mut self,
-        field: &str,
+        path: &[&'static str],
         family: Family,
         bound: Bound,
         rule: Rule,
         r: &Value,
         p: &Value,
     ) {
-        let path = [field.to_owned()];
         let class = Class {
             rule: Rule::Exact,
             kind: Kind::Bounded(bound, rule),
             family: Some(family),
         };
         match (r.as_number(), p.as_number()) {
-            (Some(r), Some(p)) => self.number(&path, class, r, p),
+            (Some(r), Some(p)) => self.number(path, class, r, p),
             _ => {
-                self.fail(rule, &path);
+                self.fail(rule, path);
                 self.maxima.lose(Some(family));
             }
         }
@@ -1398,12 +1556,12 @@ impl Walk {
             }
         };
         let (Some(ro), Some(po)) = (r.as_object(), p.as_object()) else {
-            self.fail(Rule::Shape, &["pca".to_owned()]);
+            self.fail(Rule::Shape, &["pca"]);
             lose_all(self);
             return;
         };
         if rr.pca.is_err() {
-            self.fail(Rule::Shape, &["pca".to_owned()]);
+            self.fail(Rule::Shape, &["pca"]);
             lose_all(self);
             return;
         }
@@ -1436,7 +1594,7 @@ impl Walk {
             if !ro.contains_key(key) && !po.contains_key(key) {
                 continue;
             }
-            let path = vec!["pca".to_owned(), segment(key)];
+            let path = vec!["pca", segment(&["pca"], key)];
             let (Some(rv), Some(pv)) = (ro.get(key), po.get(key)) else {
                 self.fail(Rule::Keys, &path);
                 if let Some((_, f, _, _)) = families.iter().find(|(k, ..)| *k == key) {
@@ -1450,7 +1608,6 @@ impl Walk {
                 self.value(&mut path, rv, pv);
                 continue;
             };
-            let field = path.join(".");
             let Some(aligned) = &aligned else {
                 self.fail(Rule::Exact, &path);
                 self.maxima.lose(Some(family));
@@ -1474,7 +1631,7 @@ impl Walk {
                 };
                 for (j, pvalue) in prow.iter().enumerate() {
                     match aligned.get(j).and_then(|i| rrow.get(*i)) {
-                        Some(rvalue) => self.bounded(&field, family, bound, rule, rvalue, pvalue),
+                        Some(rvalue) => self.bounded(&path, family, bound, rule, rvalue, pvalue),
                         None => {
                             self.fail(rule, &path);
                             self.maxima.lose(Some(family));
@@ -1487,7 +1644,7 @@ impl Walk {
 
     /// The base clusters: ids in order, then each cluster by id.
     fn base(&mut self, r: &Value, p: &Value) {
-        let path = |k: &str| vec!["base-clusters".to_owned(), k.to_owned()];
+        let path = |k: &'static str| vec!["base-clusters", k];
         let (Some(rb), Some(pb)) = (read_base(r), read_base(p)) else {
             self.fail(Rule::Shape, &path("*"));
             self.maxima.lose(Some(Family::BaseXy));
@@ -1509,7 +1666,7 @@ impl Walk {
         }
         let position = |b: &Base, id: i64| b.ids.iter().position(|i| *i == id);
         for axis in ["x", "y"] {
-            let field = path(axis).join(".");
+            let field = path(axis);
             for (j, id) in pb.ids.iter().enumerate() {
                 if let (Some(i), Some(rv), Some(pv)) =
                     (position(&rb, *id), r.get(axis), p.get(axis))
@@ -1527,7 +1684,7 @@ impl Walk {
                 .filter(|k| !named.contains(&k.as_str()))
                 .collect();
             for key in keys {
-                let mut kp = path(&segment(key));
+                let mut kp = path(segment(&["base-clusters"], key));
                 match (ro.get(key), po.get(key)) {
                     (Some(rv), Some(pv)) => self.value(&mut kp, rv, pv),
                     _ => self.fail(Rule::Keys, &kp),
@@ -1538,8 +1695,8 @@ impl Walk {
 
     /// One copy of the groups, by id: members as a set, the centre within
     /// the axis bound, anything else exactly.
-    fn groups(&mut self, key: &str, r: &Value, p: &Value, members: Rule) {
-        let path = |k: &str| vec![key.to_owned(), k.to_owned()];
+    fn groups(&mut self, key: &'static str, r: &Value, p: &Value, members: Rule) {
+        let path = |k: &'static str| vec![key, k];
         let by_id = |v: &Value| -> Option<BTreeMap<i64, Map<String, Value>>> {
             v.as_array()?
                 .iter()
@@ -1561,7 +1718,7 @@ impl Walk {
             let Some(rgroup) = rg.get(id) else { continue };
             let keys: BTreeSet<&String> = rgroup.keys().chain(pgroup.keys()).collect();
             for k in keys {
-                let field = path(&segment(k));
+                let field = path(segment(&[key], k));
                 match (rgroup.get(k), pgroup.get(k)) {
                     (Some(rv), Some(pv)) => match k.as_str() {
                         "id" => {}
@@ -1576,7 +1733,7 @@ impl Walk {
                                 (Some(rc), Some(pc)) if rc.len() == pc.len() => {
                                     for (rv, pv) in rc.iter().zip(pc) {
                                         self.bounded(
-                                            &field.join("."),
+                                            &field,
                                             Family::GroupCenters,
                                             AXIS,
                                             Rule::AxisBound,
@@ -1611,7 +1768,7 @@ impl Walk {
     /// list is not compared.
     fn moderation(&mut self, r: &Value, p: &Value) {
         let (Some(ro), Some(po)) = (r.as_object(), p.as_object()) else {
-            let mut path = vec!["moderation".to_owned()];
+            let mut path = vec!["moderation"];
             self.value(&mut path, r, p);
             return;
         };
@@ -1621,7 +1778,7 @@ impl Walk {
             .filter(|k| *k != "mod_out_ptpts")
             .collect();
         for key in keys {
-            let mut path = vec!["moderation".to_owned(), segment(key)];
+            let mut path = vec!["moderation", segment(&["moderation"], key)];
             match (ro.get(key), po.get(key)) {
                 (Some(rv), Some(pv)) if key.ends_with("_tids") => self.set(&path, rv, pv),
                 (Some(rv), Some(pv)) => self.value(&mut path, rv, pv),
@@ -1631,7 +1788,7 @@ impl Walk {
     }
 
     /// Two lists as sets (with their repeats); anything else exactly.
-    fn set(&mut self, path: &[String], r: &Value, p: &Value) {
+    fn set(&mut self, path: &[&'static str], r: &Value, p: &Value) {
         let sorted = |v: &Value| -> Option<Vec<i64>> {
             let mut list = ints(v)?;
             list.sort_unstable();
