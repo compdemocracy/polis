@@ -27,6 +27,9 @@
 //!                                    under /standin
 //!   POLIS_TOPIC_PROBE_SCRATCH        a directory the runtime can mount from
 //!   POLIS_TOPIC_PROBE_NAME_PREFIX    the prefix of every container's name
+//!   POLIS_TOPIC_PROBE_CALLER_BIN     the probe's caller's binary, an absolute
+//!                                    path (the test of the two started as
+//!                                    one, by the caller)
 #![cfg(feature = "db-tests")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -219,4 +222,104 @@ fn a_run_with_a_step_line_of_another_attempt_is_not_compared_with_the_reader_s_r
     assert_eq!(code, Some(2));
     assert!(stdout.is_empty(), "{stdout}");
     assert!(gone(&host, &name));
+}
+
+/// The variables the container runtime's command line needs to find its
+/// daemon, from this test's own environment.
+fn runtime_variables() -> Vec<(String, String)> {
+    [
+        "HOME",
+        "PATH",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_CERT_PATH",
+        "DOCKER_TLS_VERIFY",
+        "XDG_RUNTIME_DIR",
+    ]
+    .iter()
+    .filter_map(|name| std::env::var(name).ok().map(|v| ((*name).to_owned(), v)))
+    .collect()
+}
+
+#[test]
+#[ignore = "needs a container runtime and the stand-ins' image: see the header"]
+fn the_caller_starts_the_reader_and_then_the_runner_for_each_request_and_leaves_nothing() {
+    let host = host();
+    let caller = PathBuf::from(var("POLIS_TOPIC_PROBE_CALLER_BIN"));
+    let db = Db::new();
+    let c = content();
+    let straight = store(&db, &Spec::new(&c));
+    let mut foreign = Spec::new(&c);
+    foreign.stdout.push(format!(
+        "delphi_step/1 {}",
+        json!({"attempt_id": Uuid::new_v4().to_string(), "job_id": foreign.job.to_string(),
+               "n_comments": 300, "n_trees": 8, "status": "ok", "step": "evoc"})
+    ));
+    let foreign = store(&db, &foreign);
+    let before = db.counts();
+    std::fs::create_dir_all(&host.scratch).unwrap();
+    let work = host
+        .scratch
+        .join(format!("{}-work-{}", host.prefix, Uuid::new_v4().simple()));
+    let out = Command::new(&caller)
+        .arg("--reader")
+        .arg(env!("CARGO_BIN_EXE_polis-topic-probe-reader"))
+        .arg("--runner")
+        .arg(&host.runner)
+        .arg("--work")
+        .arg(&work)
+        .args([
+            "--",
+            "--max-comments",
+            "1000",
+            "--env",
+            ENV,
+            "--conversation",
+            &ZID.to_string(),
+            "--embedding-model",
+            MODEL,
+            "--",
+            "--runtime",
+        ])
+        .arg(&host.runtime)
+        .args([
+            "--image",
+            &host.image,
+            "--program",
+            "/standin/request-line.sh",
+        ])
+        .env_clear()
+        .envs(runtime_variables())
+        .env(
+            "TOPIC_PROBE_QUEUE_DATABASE_URL",
+            url_for(&db.name, &db.queue),
+        )
+        .env("TOPIC_PROBE_TEXT_DATABASE_URL", url_for(&db.name, &db.text))
+        .env("TOPIC_PROBE_TRANSPORT", "loopback")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!work.exists(), "--work outlived the caller");
+    // One line per selected run, and nothing else: the runner's for the
+    // straight run, the reader's own for the other.
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    let of = |stored: &Stored| {
+        lines
+            .iter()
+            .find(|l| l["job_id"] == stored.job.to_string().as_str())
+            .cloned()
+            .unwrap_or_else(|| panic!("no line for {}: {stdout}", stored.job))
+    };
+    says_its_run(&of(&straight), &straight);
+    let refused = of(&foreign);
+    assert_eq!(refused["schema"], "polis-topic-probe-reader.run/2");
+    assert_eq!(refused["reason"], "step_identity", "{refused}");
+    assert_eq!(db.counts(), before, "the probe wrote to the database");
 }

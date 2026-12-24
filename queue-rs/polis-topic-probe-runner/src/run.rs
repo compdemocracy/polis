@@ -52,14 +52,19 @@ const POLL: Duration = Duration::from_millis(10);
 /// end before it is ended.
 const CLIENT_GRACE: Duration = Duration::from_secs(10);
 
+/// The variables of [`PASSED_TO_RUNTIME`] this process has, with their
+/// values: the whole environment the runtime's command line is given (and,
+/// from the probe's caller, the whole environment the runner is given).
+pub fn runtime_environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    PASSED_TO_RUNTIME
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
+        .collect()
+}
+
 fn runtime(plan: &Plan, args: &[String]) -> Command {
     let mut command = Command::new(&plan.runtime);
-    command.env_clear();
-    for name in PASSED_TO_RUNTIME {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    command.env_clear().envs(runtime_environment());
     command.args(args).stdin(Stdio::null());
     command
 }

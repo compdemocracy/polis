@@ -165,6 +165,25 @@ One JSON object on one line, `observation` last:
 | `dur_ms` | from start to the line |
 | `observation` | the program's line, byte for byte without its newline, when it is relayed; else null |
 
+## The probe's caller
+
+The package also builds `polis-topic-probe-caller` (`src/bin/caller.rs`):
+the reader and this runner started as one, by a caller that owns the
+directory they share and removes it on every exit it can observe. Its
+command line, its output and its exit status are in
+`../polis-topic-probe-reader/README.md`. It is built from this package's
+library and nothing else; it gives the reader the caller's environment less
+the runtime's variables, and the runner only `HOME`, `PATH` and the
+runtime's variables, and it names no connection string itself.
+`tests/caller.rs` runs it with this runner against a stand-in runtime and a
+stand-in reader (a shell script that makes the scratch as the reader does):
+one line per run in the reader's order and nothing else; only the reader
+given the database settings and only the runner the runtime's; a reader
+that is off, declines every run or fails; a directory named outside the
+scratch; a runner that fails or leaves its request directory; a signal
+while the reader reads and while a runner runs; and `--work` refused when
+it exists or its parent is shared. After each, `--work` is gone.
+
 ## Tests
 
 ```

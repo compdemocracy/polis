@@ -131,7 +131,9 @@ workspace depends on the reader and that no Dockerfile names it.
 runner's formatting, Clippy and tests and the same two production rules for
 it, then the runner's container tests and the end-to-end tests (a run stored
 in the database, the reader's request directory for it, the runner starting
-a stand-in program on that directory) with the container runtime named by
+a stand-in program on that directory, and the same through the probe's
+caller, `polis-topic-probe-caller`, which starts both and leaves nothing)
+with the container runtime named by
 `POLIS_TOPIC_PROBE_RUNTIME`. The stand-ins' image is made from a base image
 already on the host (`POLIS_TOPIC_PROBE_BASE_IMAGE`, default
 `python:3.11-slim`); nothing is pulled. The image, the scratch under

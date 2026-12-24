@@ -2,7 +2,8 @@
 
 The probe compares a finished Python topic run with the Rust comparison
 program (`polis-topic-compare`), one run at a time, from what Postgres holds.
-It is two programs, run one after the other:
+It is two programs, run one after the other, and a caller that starts them
+as one:
 
 1. **The reader** (this package, `polis-topic-probe-reader`) reads finished
    runs from Postgres through two read-only logins and writes, for each run,
@@ -13,6 +14,43 @@ It is two programs, run one after the other:
    network and hard limits, checks the one line the program prints, and
    writes that line or a fixed `not_compared` reason. It has no database
    client and reads no connection string.
+3. **The caller** (`polis-topic-probe-caller`, in the runner's package,
+   `../polis-topic-probe-runner/src/bin/caller.rs`) owns the directory the
+   two share: it makes `--work`, starts the reader with `--out
+   <work>/scratch`, then the runner on each request directory the reader
+   wrote, in the reader's order, and removes `--work` whole on every exit
+   it can observe, checking that it is gone. Only the reader is given the
+   database settings (the caller's environment, less the container
+   runtime's variables); each runner is given `HOME`, `PATH` and the
+   runtime's variables and nothing else. The caller names no connection
+   string itself.
+
+```sh
+# The probe as one command: one line per selected run on standard output,
+# the runner's for a run with a request directory, else the reader's own
+# not_compared line; nothing else.
+TOPIC_PROBE_QUEUE_DATABASE_URL=postgresql://<queue login>@<host>/<db> \
+TOPIC_PROBE_TEXT_DATABASE_URL=postgresql://<text login>@<host>/<db> \
+TOPIC_PROBE_TRANSPORT=<tls|local|loopback> \
+polis-topic-probe-caller --reader "$(command -v polis-topic-probe-reader)" \
+  --runner "$(command -v polis-topic-probe-runner)" --work <new directory> \
+  -- --max-comments 1000 --env <env> --conversation <zid> \
+  -- --runtime "$(command -v docker)" --image <image> \
+     --program <path of polis-topic-compare in the image> > results.jsonl
+```
+
+The caller's exit status: 0 every selected run has its line; 2 its own
+misuse, nothing made (`--work` that exists, a parent others may write in,
+`--out` or `--request-dir` given, which are the caller's); 3 the reader
+ended with another status than 0, printed what the caller cannot read, or
+named a request directory outside its scratch (no runner is started); 4 a
+runner ended with another status than 0 or did not print one line (no
+further runner is started); 5 a hang-up, interrupt or terminate signal,
+passed on to the program running at the time; 6 something one of the two
+programs should have removed was still there (the caller removed it and
+says so on standard error), or `--work` could not be removed.
+
+Each program still runs alone, as before:
 
 ```sh
 # 1. The reader: one JSON line per run on standard output.

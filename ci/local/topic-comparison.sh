@@ -12,7 +12,8 @@
 #    names it.
 # 3. The runner's container tests and the end-to-end tests (the reader
 #    builds a request directory from a stored run, the runner starts a
-#    stand-in program on it in a container), with the container runtime
+#    stand-in program on it in a container; and the two started as one by
+#    the probe's caller, polis-topic-probe-caller), with the container runtime
 #    given by POLIS_TOPIC_PROBE_RUNTIME. The stand-ins' image is made from a
 #    base image already on the host (POLIS_TOPIC_PROBE_BASE_IMAGE, default
 #    python:3.11-slim) by tests/standins/image-from-local.sh: nothing is
@@ -86,9 +87,10 @@ sh "$runner_dir/tests/standins/image-from-local.sh" "$runtime" "$base" "$tag" "$
   export POLIS_TOPIC_PROBE_NAME_PREFIX="$run_name"
   cargo test --locked -p polis-topic-probe-runner --test container -- --ignored --test-threads 4
 
-  cargo build --locked -p polis-topic-probe-runner --bin polis-topic-probe-runner
+  cargo build --locked -p polis-topic-probe-runner --bin polis-topic-probe-runner --bin polis-topic-probe-caller
   target="$(cargo metadata --format-version 1 --locked --no-deps | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
   export POLIS_TOPIC_PROBE_RUNNER_BIN="$target/debug/polis-topic-probe-runner"
+  export POLIS_TOPIC_PROBE_CALLER_BIN="$target/debug/polis-topic-probe-caller"
   export POLIS_JOBS_TEST_DATABASE_URL
   export POLIS_JOBS_TEST_PYTHON="${POLIS_JOBS_TEST_PYTHON:-python3}"
   cargo test --locked -p polis-topic-probe-reader --features db-tests --test end_to_end -- --ignored --test-threads 2
