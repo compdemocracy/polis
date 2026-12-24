@@ -19,8 +19,32 @@
 
 use polis_topic_probe_runner::scratch;
 use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+
+/// Held while a stand-in runtime is written and made executable, and while
+/// any process is started. On Linux a process started (forked) while
+/// another test's thread holds a stand-in open for writing keeps that file
+/// open until it runs its own program, and the stand-in cannot be run in
+/// the meantime ("text file busy"); so no process is started while one is
+/// written.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Runs `command` to its end, started under [`STARTING`] and waited for
+/// outside it.
+fn output(command: &mut Command) -> std::io::Result<Output> {
+    let child = {
+        let _held = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?
+    };
+    child.wait_with_output()
+}
 
 const LINE: &[u8] = include_bytes!("fixtures/contract/line.json");
 const REQUEST: &[u8] = include_bytes!("fixtures/contract/request.json");
@@ -122,7 +146,7 @@ fn runner(
     for (k, v) in vars {
         command.env(k, v);
     }
-    let out = ok(command.output());
+    let out = ok(output(&mut command));
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(
         out.stderr.is_empty(),
@@ -145,18 +169,18 @@ fn runner(
 
 /// The runtime no longer knows the container's name.
 fn gone(host: &Host, name: &str) -> bool {
-    let inspect = ok(Command::new(&host.runtime)
-        .args(["container", "inspect", name])
-        .output());
-    let listed = ok(Command::new(&host.runtime)
-        .args([
-            "ps",
-            "--all",
-            "--quiet",
-            "--filter",
-            &format!("name=^/{name}$"),
-        ])
-        .output());
+    let inspect = ok(output(Command::new(&host.runtime).args([
+        "container",
+        "inspect",
+        name,
+    ])));
+    let listed = ok(output(Command::new(&host.runtime).args([
+        "ps",
+        "--all",
+        "--quiet",
+        "--filter",
+        &format!("name=^/{name}$"),
+    ])));
     !inspect.status.success() && listed.status.success() && listed.stdout.is_empty()
 }
 
@@ -404,8 +428,14 @@ fn wrapper(host: &Host, case: &Case, body: &str) -> PathBuf {
         log = log.display(),
         real = host.runtime.display(),
     );
-    ok(std::fs::write(&path, script));
-    ok(Command::new("chmod").arg("755").arg(&path).status());
+    {
+        let _held = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        ok(std::fs::write(&path, script));
+        ok(std::fs::set_permissions(
+            &path,
+            std::fs::Permissions::from_mode(0o755),
+        ));
+    }
     path
 }
 
@@ -533,7 +563,7 @@ fn an_image_not_on_the_host_is_not_pulled() {
         .arg("--request-dir")
         .arg(case.request())
         .args(["--container-name", &case.name]);
-    let out = ok(command.output());
+    let out = ok(output(&mut command));
     assert_eq!(out.status.code(), Some(0));
     let line: Value = ok(serde_json::from_slice(&out.stdout));
     assert_eq!(line["reason"], "image_unavailable", "{line}");
