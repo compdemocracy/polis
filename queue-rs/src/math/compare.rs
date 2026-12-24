@@ -66,6 +66,7 @@
 //! | `consensus_tie` | the consensus lists hold the same comments with the same counts, in another order among entries of exactly equal rank | consensus, by the comparison itself | |
 //! | `history_incomplete` | the chain's carried history is not whole (the result it was carried from was stored before histories were carried, or its history did not parse or carried a mark), so its seed, its updates passed over and its first update's facts are not known | everything the reasons above cover by the PCA chain, the in-conversation set included | everything the reasons above cover by the k-means chain, the in-conversation set included |
 //! | `alternatives_unseeded` | the k-means chain's first job completed a seed after updates passed over (`Manifest::completes_a_seed`): at every update of that chain, not only in the window | nothing | k, groups, group centres |
+//! | `other_code` | a result the comparison reads, or one its chain descends from since this build's last seed of that chain, was stored by other code (another code digest), or a k-means chain's first job was admitted otherwise than this build admits it (it does not complete the seed after a gap its PCA root completed): what that code carried is not known, so this build cannot prove there is no gap behind the chain; until this build seeds the chain again | nothing | k, groups, group centres |
 //! | `gap_not_found` | the k-means chain started after its PCA chain's first update, and the PCA chain's first job's admission (whether it completed a seed after updates passed over) was not found within the read's bound (`store::root_manifest`): read exactly as `alternatives_unseeded`, at every update of that chain, never as no gap | nothing | k, groups, group centres |
 //!
 //! **While it can move** ([`in_conv_can_move`]): the chain's first update had
@@ -332,10 +333,11 @@ pub enum Reason {
     HistoryIncomplete,
     AlternativesUnseeded,
     GapNotFound,
+    OtherCode,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 11] = [
+    pub const ALL: [Reason; 12] = [
         Self::Seeded,
         Self::ReseededRebuilt,
         Self::ReseededParted,
@@ -347,6 +349,7 @@ impl Reason {
         Self::HistoryIncomplete,
         Self::AlternativesUnseeded,
         Self::GapNotFound,
+        Self::OtherCode,
     ];
 
     pub fn name(self) -> &'static str {
@@ -362,6 +365,7 @@ impl Reason {
             Self::HistoryIncomplete => "history_incomplete",
             Self::AlternativesUnseeded => "alternatives_unseeded",
             Self::GapNotFound => "gap_not_found",
+            Self::OtherCode => "other_code",
         }
     }
 
@@ -428,8 +432,9 @@ impl Reason {
             }
             // The k not chosen and the smoother's count, which the seed did
             // not restore: what k-means chooses from them. A gap not found
-            // within the read's bound is read as one.
-            Self::AlternativesUnseeded | Self::GapNotFound => {
+            // within the read's bound is read as one, and so is a chain
+            // other code wrote to, which may have carried one.
+            Self::AlternativesUnseeded | Self::GapNotFound | Self::OtherCode => {
                 if !pca {
                     fields.extend([Field::K, Field::Groups, Field::GroupCenters]);
                 }

@@ -35,7 +35,9 @@
 //!   at least one update after the younger of the two chains was seeded.
 //!   Never on a chain seeded after updates passed over
 //!   (`alternatives_unseeded`), or one whose PCA root's gap could not be
-//!   read within its bound (`gap_not_found`, read the same), whose k,
+//!   read within its bound (`gap_not_found`, read the same), or one other
+//!   code wrote to since this build last seeded it (`other_code`, read the
+//!   same: what that code carried is not known), whose k,
 //!   groups and group centres no line judges; there it is one of the next
 //!   two.
 //! - `agrees_in_part`: the same on such a chain: every field compared, and
@@ -108,7 +110,7 @@
 use super::MathKind;
 use super::admission::{Manifest, Reseed};
 use super::due;
-use super::steps::RunRecord;
+use super::steps::{self, RunRecord};
 use super::store::{self, ChainKey, JobContext, ResultRow};
 use crate::math::capture::Capture;
 use crate::math::compare::{
@@ -244,10 +246,26 @@ pub const ALTERNATIVES_UNSEEDED: &str = "alternatives_unseeded";
 /// (`gap_not_found`): a gap that cannot be read is never read as none.
 pub const GAP_NOT_FOUND: &str = "gap_not_found";
 
+/// The key of the PCA and k-means results' fact that their chain, since this
+/// build last seeded it, holds a result stored by other code (another code
+/// digest), or, for a k-means chain, a first job admitted otherwise than this
+/// build admits it: `true` on every result of the chain after it, absent on
+/// every other, and cleared by the chain's next first job of this build.
+/// What other code carried (a gap behind the chain, its marker) is not known,
+/// so k, the groups and their centres are not judged on such a chain
+/// (`other_code`); the PCA and the base clusters are, as ever. The
+/// comparison also reads a result it compares that has another code digest
+/// as other code's. A history written wholly by this build never holds it.
+pub const OTHER_CODE: &str = "other_code";
+
 /// The reasons under which a line judges neither k, the groups nor their
 /// centres, and no reason takes the whole line's judgment away
 /// ([`Judged::is_judged`]).
-const K_UNJUDGED: [Reason; 2] = [Reason::AlternativesUnseeded, Reason::GapNotFound];
+const K_UNJUDGED: [Reason; 3] = [
+    Reason::AlternativesUnseeded,
+    Reason::GapNotFound,
+    Reason::OtherCode,
+];
 
 /// A chain's first result that completed a seed after updates passed over:
 /// its own update's entry, by the facts its step wrote.
@@ -311,6 +329,10 @@ pub struct ChainPast {
     /// passed over was not found within the read's bound (the result's
     /// [`GAP_NOT_FOUND`] fact): read as [`Self::alternatives_unseeded`].
     pub gap_not_found: bool,
+    /// The chain holds a result of other code since this build last seeded
+    /// it (the result's [`OTHER_CODE`] fact), or the result read is itself
+    /// of other code (its code digest is not this build's).
+    pub other_code: bool,
     /// The carried history could not be built whole (`carried::Incomplete`):
     /// the counts since the seed and the root's facts are not known, and
     /// `recent` holds only the updates since. The chain is then read as
@@ -399,6 +421,12 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
     }
     if kmeans.gap_not_found {
         let reason = Reason::GapNotFound;
+        hold(reason, reason.covers(Chain::Kmeans, can_move));
+    }
+    // Either chain: what the comparison reads of the k-means descends from
+    // the PCA chain too.
+    if pca.other_code || kmeans.other_code {
+        let reason = Reason::OtherCode;
         hold(reason, reason.covers(Chain::Kmeans, can_move));
     }
     if pca.started_from_an_older_update {
@@ -492,7 +520,7 @@ impl Reading<'_, '_> {
         self.in_time()?;
         let limit = i64::try_from(WINDOW + 1).unwrap_or(i64::MAX);
         let rows = self.tx.query(
-            "SELECT job_id,input_digest,facts FROM public.math_job_results \
+            "SELECT job_id,input_digest,facts,code_digest FROM public.math_job_results \
              WHERE env=$1 AND chain_key=$2 AND root_job_id=$3 AND order_key<=$4 \
              ORDER BY order_key DESC,job_id LIMIT $5",
             &[&self.env, &key.as_str(), &root, &tick, &limit],
@@ -535,6 +563,8 @@ impl Reading<'_, '_> {
             if i == 0 {
                 past.alternatives_unseeded = facts[ALTERNATIVES_UNSEEDED] == true;
                 past.gap_not_found = facts[GAP_NOT_FOUND] == true;
+                let code: String = row.try_get(3)?;
+                past.other_code = of_other_code(&facts, &code);
             }
             let update = PastUpdate::of_facts(job == root, &facts);
             if update.root && update.reseed.is_some() {
@@ -561,7 +591,13 @@ pub fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
     let mut past = carried_past(row, tick);
     past.alternatives_unseeded = row.facts[ALTERNATIVES_UNSEEDED] == true;
     past.gap_not_found = row.facts[GAP_NOT_FOUND] == true;
+    past.other_code = of_other_code(&row.facts, &row.code_digest);
     past
+}
+
+/// A result with the fact [`OTHER_CODE`], or stored by other code.
+fn of_other_code(facts: &Value, code_digest: &str) -> bool {
+    facts[OTHER_CODE] == true || code_digest != steps::code_digest()
 }
 
 fn carried_past(row: &ResultRow, tick: i64) -> ChainPast {
@@ -730,7 +766,8 @@ impl Judged {
     /// k, the groups and their centres are judged on no line of this
     /// k-means chain: it was seeded after updates passed over
     /// (`alternatives_unseeded`), or whether it was could not be read
-    /// (`gap_not_found`).
+    /// (`gap_not_found`), or other code wrote to it or to its PCA chain
+    /// since this build last seeded it (`other_code`).
     fn after_a_gap(&self) -> bool {
         K_UNJUDGED.iter().any(|r| self.reasons.contains_key(r))
     }

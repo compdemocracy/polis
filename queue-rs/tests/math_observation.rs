@@ -987,11 +987,12 @@ const BY_THE_GROUPS: [&str; 4] = ["k", "groups", "group_centers", "repness"];
 /// line says `agrees_in_part` (never `agrees`: k and the groups were not
 /// judged), judged for the rest.
 fn after_a_completed_seed(line: &Value) {
-    assert_eq!(
-        names(line, "window_reasons"),
-        ["alternatives_unseeded"],
-        "{line}"
-    );
+    after_a_completed_seed_naming(line, &["alternatives_unseeded"]);
+}
+
+/// The same, with `reasons` the line's window reasons.
+fn after_a_completed_seed_naming(line: &Value, reasons: &[&str]) {
+    assert_eq!(names(line, "window_reasons"), reasons, "{line}");
     assert_ne!(line["updates_since_seed"], 0, "{line}");
     let unexplained = names(line, "unexplained");
     if names(line, "differing").is_empty() {
@@ -1181,9 +1182,10 @@ fn a_line_after_a_seed_after_a_gap_where_nothing_differs_agrees_in_part() {
 /// it stores), and keep-one retention removes every older result, the
 /// seed's included. This build then follows updates 7 to 10. The fact is
 /// read again from the chain's first job's own manifest, which every build
-/// leaves as it is: every line names `alternatives_unseeded`, and k (2
-/// against Python's 3) is not judged (the build before this judged it on
-/// all four).
+/// leaves as it is: every line names `alternatives_unseeded`, and
+/// `other_code` (the chain holds a result of other code since this build
+/// seeded it), and k (2 against Python's 3) is not judged (the build before
+/// the one that read the fact again judged it on all four).
 #[test]
 fn after_another_builds_job_the_chain_seeded_after_a_gap_is_still_known_as_such() {
     let mut r = Replay::new(KSWITCH);
@@ -1220,14 +1222,210 @@ fn after_another_builds_job_the_chain_seeded_after_a_gap_is_still_known_as_such(
     );
     for tick in 7..=10 {
         let line = r.update(tick, |_| {});
-        after_a_completed_seed(&line);
+        after_a_completed_seed_naming(&line, &["alternatives_unseeded", "other_code"]);
+        let kmeans = r.db.result(MathKind::Kmeans, tick as i64);
         assert_eq!(
-            r.db.result(MathKind::Kmeans, tick as i64).facts[observe::ALTERNATIVES_UNSEEDED],
+            kmeans.facts[observe::ALTERNATIVES_UNSEEDED],
             true,
             "update {tick}"
         );
+        assert_eq!(kmeans.facts[observe::OTHER_CODE], true, "update {tick}");
         assert_eq!(line["judged"], 0, "k apart is not judged: {line}");
     }
+}
+
+/// What another build leaves of a result this one stored: another code
+/// digest, and its facts without the keys only this build writes. (Its
+/// output is this build's: what the comparison cannot know is what the other
+/// code carried, never what it computed.)
+fn as_another_builds(r: &mut Replay, kind: MathKind, tick: i64) {
+    let row = r.db.result(kind, tick);
+    let mut facts = row.facts.clone();
+    for key in [
+        observe::ALTERNATIVES_UNSEEDED,
+        observe::GAP_NOT_FOUND,
+        observe::OTHER_CODE,
+    ] {
+        facts.as_object_mut().unwrap().remove(key);
+    }
+    r.db.su
+        .batch_execute("SET session_replication_role=replica")
+        .unwrap();
+    r.db.su
+        .execute(
+            "UPDATE math_job_results SET facts=$3, code_digest=$4 WHERE env=$1 AND job_id=$2",
+            &[&ENV, &row.job_id, &facts, &"0".repeat(64)],
+        )
+        .unwrap();
+    r.db.su
+        .batch_execute("SET session_replication_role=origin")
+        .unwrap();
+}
+
+/// Update `tick`'s k-means job admitted as another build admits it under a
+/// PCA chain's first job that completed a seed after a gap: with no update
+/// counted, so its first job does not complete the seed (the PCA result's
+/// `reseed` and `skipped_updates` facts are out of its sight while it is
+/// admitted, and back after). Then it runs here.
+fn kmeans_admitted_as_another_build(r: &mut Replay, tick: i64) {
+    let pca = r.db.result(MathKind::Pca, tick);
+    let mut unseen = pca.facts.clone();
+    for key in ["reseed", "skipped_updates"] {
+        unseen.as_object_mut().unwrap().remove(key);
+    }
+    let set = |r: &mut Replay, facts: &Value| {
+        r.db.su
+            .execute(
+                "UPDATE math_job_results SET facts=$3 WHERE env=$1 AND job_id=$2",
+                &[&ENV, &pca.job_id, facts],
+            )
+            .unwrap();
+    };
+    set(r, &unseen);
+    assert_eq!(r.w.admit(&settings(&[ZID])).unwrap().admitted().len(), 1);
+    set(r, &pca.facts);
+    assert!(matches!(
+        r.w.pass().unwrap(),
+        Pass::Ran {
+            outcome: Outcome::Succeeded,
+            ..
+        }
+    ));
+    let (m, _) = r.db.bound(MathKind::Kmeans, tick);
+    assert!(!m.completes_a_seed() && m.skipped_updates == 0, "{m:?}");
+}
+
+/// The representativeness job of the update whose PCA and k-means results
+/// are stored: its line.
+fn representativeness_line(r: &mut Replay) -> Value {
+    let before = r.lines.lock().unwrap().len();
+    drive(&mut r.w, &settings(&[ZID]), 1);
+    serde_json::from_str(&r.lines.lock().unwrap()[before]).unwrap()
+}
+
+/// A line on a chain that other code wrote to since this build last seeded
+/// it: `other_code` named, never `agrees`, nothing explained by the groups
+/// left unexplained, and k apart never judged. How many lines had k apart.
+fn after_other_code(line: &Value) -> usize {
+    assert!(
+        names(line, "window_reasons").contains(&"other_code".to_owned()),
+        "{line}"
+    );
+    assert_ne!(line["verdict"], "agrees", "{line}");
+    assert!(
+        names(line, "unexplained")
+            .iter()
+            .all(|f| !BY_THE_GROUPS[..3].contains(&f.as_str())),
+        "{line}"
+    );
+    if line["k_rust"] == line["k_python"] {
+        return 0;
+    }
+    if names(line, "unexplained").is_empty() {
+        assert_eq!(line["judged"], 0, "k apart is not judged: {line}");
+    }
+    1
+}
+
+/// Updates `from` to 10 after other code wrote to the k-means chain: every
+/// line `after_other_code`, every k-means result carrying the fact, and k
+/// apart on some.
+fn followed_after_other_code(r: &mut Replay, from: usize) {
+    let mut k_apart = 0;
+    for tick in from..=10 {
+        let line = r.update(tick, |_| {});
+        k_apart += after_other_code(&line);
+        let facts = r.db.result(MathKind::Kmeans, tick as i64).facts;
+        assert_eq!(facts[observe::OTHER_CODE], true, "update {tick}");
+    }
+    assert!(k_apart > 0, "k apart at some update");
+}
+
+/// Seeded after a gap at update 4 (3 passed over) by this build, which
+/// follows update 5. At update 6 the PCA and k-means jobs run, and another
+/// build stores the k-means result (as it would, without the facts only this
+/// build writes); this build runs the representativeness. This build cannot
+/// prove there is no gap behind the chain: the line at 6 and every line
+/// after names `other_code` and leaves k (2 against Python's 3), the groups
+/// and their centres unjudged (the build before this judged k at 6).
+#[test]
+fn this_builds_pca_with_another_builds_kmeans_leaves_k_unjudged() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.cut = true;
+    r.python_writes(3, |_| {});
+    assert_eq!(r.update(4, |_| {})["verdict"], "seed");
+    r.update(5, |_| {});
+    pca_alone(&mut r, 6);
+    assert_eq!(r.w.admit(&settings(&[ZID])).unwrap().admitted().len(), 1);
+    assert!(matches!(
+        r.w.pass().unwrap(),
+        Pass::Ran {
+            outcome: Outcome::Succeeded,
+            ..
+        }
+    ));
+    as_another_builds(&mut r, MathKind::Kmeans, 6);
+    let line = representativeness_line(&mut r);
+    assert_eq!(line["math_tick"], 6, "{line}");
+    assert_eq!(after_other_code(&line), 1, "k apart at 6: {line}");
+    followed_after_other_code(&mut r, 7);
+}
+
+/// This build completes the seed after a gap at update 4's PCA alone; the
+/// k-means job of 4 is admitted as another build admits it (no gap counted)
+/// and run by this build, or by the other build. The admission this chain
+/// descends from is not this build's: every line from 5 names `other_code`
+/// and leaves k unjudged (the build before this said `agrees` at 5 and
+/// judged k 2 against 3 at 9 and 10).
+#[test]
+fn another_builds_kmeans_admission_under_this_builds_pca_leaves_k_unjudged() {
+    for other_ran in [false, true] {
+        let mut r = Replay::new(KSWITCH);
+        r.run(1, 2);
+        r.cut = true;
+        r.python_writes(3, |_| {});
+        pca_alone(&mut r, 4);
+        kmeans_admitted_as_another_build(&mut r, 4);
+        let root = r.db.result(MathKind::Kmeans, 4);
+        assert_eq!(root.facts[observe::OTHER_CODE], true, "{}", root.facts);
+        if other_ran {
+            as_another_builds(&mut r, MathKind::Kmeans, 4);
+        }
+        let line = representativeness_line(&mut r);
+        assert_eq!(line["math_tick"], 4, "{line}");
+        assert_eq!(line["judged"], 0, "{line}");
+        followed_after_other_code(&mut r, 5);
+    }
+}
+
+/// This build admits update 4's PCA job, seeded after a gap (3 passed
+/// over); another build runs it (as it reruns a queued seed) and admits the
+/// k-means job of 4 with no gap counted; this build runs that and the rest.
+/// Every line from 4 names `other_code` and leaves k unjudged; the PCA and
+/// base clusters are judged as ever (the build before this judged k after
+/// such a rerun).
+#[test]
+fn another_build_rerunning_a_queued_seed_leaves_k_unjudged() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.cut = true;
+    r.python_writes(3, |_| {});
+    pca_alone(&mut r, 4);
+    assert!(r.db.bound(MathKind::Pca, 4).0.completes_a_seed());
+    as_another_builds(&mut r, MathKind::Pca, 4);
+    kmeans_admitted_as_another_build(&mut r, 4);
+    let line = representativeness_line(&mut r);
+    assert_eq!(line["math_tick"], 4, "{line}");
+    assert!(
+        names(&line, "window_reasons").contains(&"other_code".to_owned()),
+        "{line}"
+    );
+    followed_after_other_code(&mut r, 5);
+    assert_eq!(
+        r.db.result(MathKind::Pca, 5).facts[observe::OTHER_CODE],
+        true
+    );
 }
 
 /// A conversation that Python updates faster than its chains follow: every

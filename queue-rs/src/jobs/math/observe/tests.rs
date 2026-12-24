@@ -1112,3 +1112,57 @@ fn a_gap_not_found_is_read_as_a_gap_never_as_none() {
     let (word, judged, _) = verdict(same, next(), not_found(next()));
     assert_eq!((word, judged), ("agrees_in_part", true));
 }
+
+/// A result of other code, or one carrying the fact `other_code`, makes
+/// the line hold the reason `other_code`: k, the groups and their centres
+/// unjudged, read as after a gap, never `agrees`; the PCA judged. A result
+/// of this build's own code with no such fact holds nothing new.
+#[test]
+fn a_chain_other_code_wrote_to_leaves_k_unjudged_and_this_builds_own_does_not() {
+    let mut own = row(vec![]);
+    own.code_digest = crate::jobs::math::steps::code_digest().into();
+    assert!(!chain_past(&own, own.order_key).other_code);
+    let mut other = own.clone();
+    other.code_digest = "0".repeat(64);
+    assert!(chain_past(&other, other.order_key).other_code);
+    let mut marked = own.clone();
+    marked.facts[OTHER_CODE] = json!(true);
+    assert!(chain_past(&marked, marked.order_key).other_code);
+
+    let next = || ChainPast {
+        updates_since_seed: 1,
+        ..with(1, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+            u.skipped = 1;
+        })
+    };
+    let other = |past: ChainPast| ChainPast {
+        other_code: true,
+        ..past
+    };
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged(), j.reasons)
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    for (pca, kmeans) in [(other(next()), next()), (next(), other(next()))] {
+        let (word, judged, reasons) = verdict(same, pca.clone(), kmeans.clone());
+        assert_eq!((word, judged), ("agrees_in_part", true));
+        assert_eq!(
+            reasons[&Reason::OtherCode],
+            BTreeSet::from([Field::K, Field::Groups, Field::GroupCenters])
+        );
+        let (word, judged, _) = verdict(center, pca.clone(), kmeans.clone());
+        assert_eq!((word, judged), ("differs", true));
+        let (word, _, _) = verdict(groups, pca, kmeans);
+        assert_ne!(word, "agrees");
+    }
+    let (word, judged, reasons) = verdict(same, next(), next());
+    assert!(!reasons.contains_key(&Reason::OtherCode));
+    assert_eq!((word, judged), ("agrees", true));
+}

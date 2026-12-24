@@ -169,6 +169,7 @@ impl Carried {
                     && self.recent.iter().any(|u| u.root),
                 alternatives_unseeded: false,
                 gap_not_found: false,
+                other_code: false,
                 history_incomplete: false,
             },
             _ => ChainPast {

@@ -325,6 +325,11 @@ struct Bound {
     /// (`RootGap::NotFound`), here or by the result this job continues from:
     /// read as `unseeded`, never as no gap (`observe::GAP_NOT_FOUND`).
     gap_not_found: bool,
+    /// PCA and k-means: the chain holds a result of other code since this
+    /// build last seeded it (the result this job continues from is one, or
+    /// carries the fact), or this k-means chain's first job was admitted
+    /// otherwise than this build admits it (`observe::OTHER_CODE`).
+    other_code: bool,
     /// A PCA chain's first job seeded again: the superseded chain's newest
     /// PCA output (`Manifest::pca_start`), whose components start the
     /// power iteration.
@@ -497,6 +502,7 @@ impl MathStep {
         // it is and which stays while the chain does (`store::root_manifest`).
         let mut unseeded = false;
         let mut gap_not_found = false;
+        let mut other_code = false;
         let root_gap = |tx: &mut postgres::Transaction<'_>, key: &str, root: uuid::Uuid| {
             admission::root_gap(tx, env, zid, key, root)
                 .map_err(|_| StepFailure::retry("math_reads_failed"))
@@ -511,6 +517,9 @@ impl MathStep {
                 "math_previous_missing",
                 "math_previous_mismatch",
             )?;
+            // Other code's result, or one after it: what that code carried
+            // is not known, until this build seeds the chain again.
+            other_code = row.code_digest != code_digest() || row.facts[observe::OTHER_CODE] == true;
             if self.kind == MathKind::Kmeans {
                 gap_not_found = row.facts[observe::GAP_NOT_FOUND] == true;
             }
@@ -574,14 +583,20 @@ impl MathStep {
             // within its bound and could not say so (`admission`). The root's
             // gap is read again here, in this read-only transaction; not
             // found, the chain's results carry `gap_not_found`, never no gap.
-            if self.kind == MathKind::Kmeans
-                && m.previous.is_none()
-                && !m.completes_a_seed()
-                && row.job_id != row.root_job_id
-            {
-                match root_gap(&mut tx, row.chain_key.as_str(), row.root_job_id)? {
-                    RootGap::NotFound => gap_not_found = true,
-                    RootGap::Gap { .. } | RootGap::None => {}
+            // Found, this admission did not complete the seed this build's
+            // would have (another build admitted it): `other_code`. Under
+            // the PCA chain's first job itself, its own facts say whether it
+            // completed a seed after a gap.
+            if self.kind == MathKind::Kmeans && m.previous.is_none() && !m.completes_a_seed() {
+                if row.job_id == row.root_job_id {
+                    let pca_root = observe::PastUpdate::of_facts(true, &row.facts);
+                    other_code = observe::completed_a_seed(&pca_root);
+                } else {
+                    match root_gap(&mut tx, row.chain_key.as_str(), row.root_job_id)? {
+                        RootGap::NotFound => gap_not_found = true,
+                        RootGap::Gap { .. } => other_code = true,
+                        RootGap::None => {}
+                    }
                 }
             }
             let got = Got {
@@ -643,6 +658,7 @@ impl MathStep {
             completes: m.completes_a_seed(),
             unseeded,
             gap_not_found,
+            other_code,
             pca_start,
             votes,
             start,
@@ -674,6 +690,9 @@ impl MathStep {
             "votes": b.votes.identity.rows,
             "skipped_updates": b.skipped_updates,
         });
+        if b.other_code {
+            facts[observe::OTHER_CODE] = json!(true);
+        }
         let stored = |e: polis_pca_kmeans::state::StateError| {
             let _ = e;
             permanent("math_output_refused")
@@ -1019,6 +1038,7 @@ mod tests {
             completes: false,
             unseeded: false,
             gap_not_found: false,
+            other_code: false,
             pca_start: Some(pca_start),
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed)),
@@ -1063,6 +1083,7 @@ mod tests {
             completes: true,
             unseeded: false,
             gap_not_found: false,
+            other_code: false,
             pca_start: None,
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed.clone())),
