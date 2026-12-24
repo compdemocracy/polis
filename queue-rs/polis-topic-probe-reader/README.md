@@ -106,7 +106,8 @@ polis-topic-probe-reader --max-comments 1000 --env <env> --out <new directory> \
 On standard output, one JSON line per selected run
 (`polis-topic-probe-reader.run/2`: the job, its conversation, `outcome`
 `request` with its attempt, how many of its texts are bound and how many
-are withheld, or `not_compared` with its `reason`), then one summary line
+are withheld, and whether its clustering fell back, or `not_compared` with
+its `reason`), then one summary line
 (`polis-topic-probe-reader.summary/1`). No text, vector or log line is
 printed.
 
@@ -144,6 +145,14 @@ is the `umap` step's `n_comments`, EVoC's tree count the `evoc` step's
 `n_trees` (source `evoc_step`), each with the word for why it is missing
 (`absent`, `null`, `unrecorded`, `unreadable`, `unread`). Every `umap` and
 `evoc` line must name the job and the attempt.
+
+A run whose `evoc` step line says `fallback: true` (EVoC failed and Python
+clustered with KMeans) has its tree count withheld with the word `null` (its
+layers did not come from a forest), so the program says `not_compared`
+(`tree_count_null`) for the layers and compares the map as before; the
+request also carries `python_fell_back: true`, which the program reports,
+and the run's line says `python_fell_back`. A run that did not fall back is
+written as before, without the key.
 
 Python's receipt: when Python writes its output manifest it prints, on
 standard error, the manifest's length and SHA-256. That manifest is the

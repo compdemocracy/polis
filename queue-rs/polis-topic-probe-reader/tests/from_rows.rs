@@ -357,3 +357,38 @@ fn a_text_edited_since_the_run_is_withheld_from_the_request() {
         serde_json::from_slice(&r.file(&stored.job, "topic-compare-request.json")).unwrap();
     assert_eq!(request["comments"]["sha256"], sha(&comments).as_str());
 }
+
+#[test]
+fn a_run_that_fell_back_has_its_tree_count_withheld_and_says_so() {
+    let db = Db::new();
+    let c = content();
+    let mut spec = Spec::new(&c);
+    let mut steps = spec.step_lines();
+    let fallback = steps[1].replace("\"fallback\":false", "\"fallback\":true");
+    assert_ne!(fallback, steps[1]);
+    steps[1] = fallback;
+    spec.steps = Some(steps);
+    let fell_back = store(&db, &spec);
+    let straight = store(&db, &Spec::new(&c));
+    let r = read(&db, "1000");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let request = |s: &Stored| -> Value {
+        serde_json::from_slice(&r.file(&s.job, "topic-compare-request.json")).unwrap()
+    };
+    // The run's step line says 8 trees; its layers came from KMeans, so the
+    // count is withheld with the word for a forest that made no layers.
+    let line = r.run_line(&fell_back.job);
+    assert_eq!(line["outcome"], "request", "{line}");
+    assert_eq!(line["python_fell_back"], true);
+    let made = request(&fell_back);
+    assert_eq!(made["evoc_trees"], Value::Null);
+    assert_eq!(made["evoc_trees_source"], Value::Null);
+    assert_eq!(made["evoc_trees_missing"], "null");
+    assert_eq!(made["python_fell_back"], true);
+    assert_eq!(made["python_comments"], 300);
+    // A run that did not fall back is as before: its count, no flag.
+    assert_eq!(r.run_line(&straight.job)["python_fell_back"], false);
+    let made = request(&straight);
+    assert_eq!(made["evoc_trees"], 8);
+    assert!(made.get("python_fell_back").is_none(), "{made}");
+}

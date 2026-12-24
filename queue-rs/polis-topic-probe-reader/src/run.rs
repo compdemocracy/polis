@@ -40,6 +40,12 @@
 //!    otherwise not the run's own bytes) is withheld, so the program finds it
 //!    missing and says `text_missing` for the stages that need the texts,
 //!    while the stages that do not are compared as before.
+//!
+//! A run whose own `evoc` step line says it fell back (EVoC failed and
+//! Python clustered with KMeans) has its tree count withheld (`null`: its
+//! layers did not come from a forest), so the layers are `not_compared`
+//! (`tree_count_null`) and the map is compared as before; the request also
+//! says `python_fell_back`, which the program reports.
 
 use crate::shared::request::Identity;
 use crate::steps::{self, Fact, ReceiptRefusal, StepRefusal};
@@ -180,6 +186,8 @@ pub struct Built {
     pub texts_total: usize,
     pub texts_bound: usize,
     pub texts_withheld: usize,
+    /// The run's own step line says its clustering fell back.
+    pub python_fell_back: bool,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -660,7 +668,15 @@ pub fn read(
 
     // The request, as the job daemon writes one.
     let (n, n_source, n_missing) = recorded(facts.python_comments, COUNT_SOURCE);
-    let (t, t_source, t_missing) = recorded(facts.evoc_trees, TREES_SOURCE);
+    // A confirmed fallback's layers came from KMeans, not from a forest: its
+    // tree count is withheld, so the layers are not compared with EVoC's.
+    let fell_back = facts.fell_back == Some(true);
+    let trees = if fell_back {
+        Fact::Missing("null")
+    } else {
+        facts.evoc_trees
+    };
+    let (t, t_source, t_missing) = recorded(trees, TREES_SOURCE);
     // Its four ids under the names the runner reads them by.
     let identity = Identity {
         env: env.to_owned(),
@@ -686,6 +702,9 @@ pub fn read(
     for (key, value) in identity.fields() {
         request[key] = json!(value);
     }
+    if fell_back {
+        request["python_fell_back"] = json!(true);
+    }
     let mut files = vec![
         (REQUEST_FILE.to_owned(), request.to_string().into_bytes()),
         (SPOOL_FILE.to_owned(), spool),
@@ -699,6 +718,7 @@ pub fn read(
         texts_total: rebuilt.rows.len(),
         texts_bound: bound,
         texts_withheld: withheld,
+        python_fell_back: fell_back,
     }))
 }
 

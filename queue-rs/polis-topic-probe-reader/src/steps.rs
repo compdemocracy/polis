@@ -45,6 +45,11 @@ pub enum Fact {
 pub struct Facts {
     pub python_comments: Fact,
     pub evoc_trees: Fact,
+    /// The `fallback` of the `evoc` step's `ok` lines (`delphi/umap_narrative/
+    /// numerical_stages.py`): `Some(true)` when Python's EVoC failed and it
+    /// clustered with KMeans instead, `Some(false)` when it did not; none
+    /// when no `ok` line records it as a boolean, or two disagree.
+    pub fell_back: Option<bool>,
 }
 
 /// Why the step lines cannot be used at all.
@@ -63,6 +68,7 @@ pub fn facts(lines: &[&str], job_id: &str, attempt_id: &str) -> Result<Facts, St
         return Ok(Facts {
             python_comments: Fact::Missing("unread"),
             evoc_trees: Fact::Missing("unread"),
+            fell_back: None,
         });
     }
     let mut unparsed = false;
@@ -107,9 +113,21 @@ pub fn facts(lines: &[&str], job_id: &str, attempt_id: &str) -> Result<Facts, St
             Some(_) => Fact::Missing("unreadable"),
         }
     };
+    let mut fallbacks = steps
+        .iter()
+        .filter(|o| {
+            o.get("step").and_then(Value::as_str) == Some("evoc")
+                && o.get("status").and_then(Value::as_str) == Some("ok")
+        })
+        .map(|o| o.get("fallback").and_then(Value::as_bool));
+    let fell_back = match fallbacks.next() {
+        Some(Some(first)) if fallbacks.all(|other| other == Some(first)) => Some(first),
+        _ => None,
+    };
     Ok(Facts {
         python_comments: fact("umap", "n_comments", 0..=u64::from(u32::MAX)),
         evoc_trees: fact("evoc", "n_trees", 1..=64),
+        fell_back,
     })
 }
 
@@ -192,9 +210,30 @@ mod tests {
             f,
             Ok(Facts {
                 python_comments: Fact::Recorded(300),
-                evoc_trees: Fact::Recorded(8)
+                evoc_trees: Fact::Recorded(8),
+                fell_back: None,
             })
         );
+    }
+
+    #[test]
+    fn the_run_s_own_record_of_a_fallback_is_read_from_its_evoc_lines() {
+        let umap = line("umap", r#","n_comments":300"#);
+        let of = |lines: &[&str]| facts(lines, JOB, ATTEMPT).map(|f| f.fell_back);
+        let yes = line("evoc", r#","fallback":true,"n_trees":8"#);
+        let no = line("evoc", r#","fallback":false,"n_trees":8"#);
+        assert_eq!(of(&[&umap, &yes]), Ok(Some(true)));
+        assert_eq!(of(&[&umap, &no]), Ok(Some(false)));
+        // Not recorded, not a boolean, or two that disagree: not known.
+        assert_eq!(of(&[&umap, &line("evoc", r#","n_trees":8"#)]), Ok(None));
+        assert_eq!(
+            of(&[&umap, &line("evoc", r#","fallback":"yes""#)]),
+            Ok(None)
+        );
+        assert_eq!(of(&[&umap, &yes, &no]), Ok(None));
+        // A failed line's record does not count.
+        let failed = yes.replace(r#""status":"ok""#, r#""status":"failed""#);
+        assert_eq!(of(&[&umap, &failed, &no]), Ok(Some(false)));
     }
 
     #[test]

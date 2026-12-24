@@ -299,6 +299,7 @@ fn main() -> ExitCode {
                 record["texts_total"] = json!(built.texts_total);
                 record["texts_bound"] = json!(built.texts_bound);
                 record["texts_withheld"] = json!(built.texts_withheld);
+                record["python_fell_back"] = json!(built.python_fell_back);
             }
         }
         line(&record);
