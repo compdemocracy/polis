@@ -275,7 +275,12 @@ of:
   where nothing differs it says `agrees_in_part` (judged: the fields no reason
   in `window_reasons` covers were compared and equal, the others were not
   judged), or `equal_unjudged` (not judged) when a reason covers every field
-  compared. Two more reasons are read exactly so, and only for k, the groups
+  compared. A chain seeded again as parted with no update passed over (the row
+  orders parted and Python's warm state was not reset) names
+  `alternatives_unseeded` on every k-means line too, from its own fact
+  `reseeded_warm`: its seed is Python's document of a running state, which
+  lacks the same two things; it re-ran its own update, so the window after it
+  is as before. Two more reasons are read exactly so, and only for k, the groups
   and their centres, when the chain cannot prove it has no gap behind it:
   `gap_not_found` (a k-means chain started after its PCA chain's first update,
   whose PCA root's admission was not found within the bounded read of it, never

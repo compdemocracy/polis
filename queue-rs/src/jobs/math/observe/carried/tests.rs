@@ -125,6 +125,43 @@ fn a_kmeans_chain_whose_first_job_completed_a_seed_carries_the_fact_for_its_life
     ));
 }
 
+/// A chain's first k-means job seeded again as parted with no update passed
+/// over (Python's document of a warm state) carries `reseeded_warm` for its
+/// life; one seeded again as rebuilt, a chain's very first job, a seed after
+/// a gap (`alternatives_unseeded` instead) and a PCA result do not.
+#[test]
+fn a_kmeans_chain_seeded_again_as_parted_from_pythons_warm_state_carries_the_fact_for_its_life() {
+    assert!(reseeded_warm(&kmeans_ctx(ROOT, kmeans_reseeded(0)), None));
+    assert!(!reseeded_warm(&kmeans_ctx(ROOT, kmeans_reseeded(1)), None));
+    let rebuilt = reseeded(MathKind::Kmeans, 7, Reseed::Rebuilt, None);
+    assert!(!reseeded_warm(&kmeans_ctx(ROOT, rebuilt), None));
+    let mut first = Manifest::parse(&kmeans_reseeded(0)).unwrap();
+    first.reseed = None;
+    assert!(!reseeded_warm(
+        &kmeans_ctx(ROOT, first.bytes().unwrap()),
+        None
+    ));
+    assert!(!reseeded_warm(
+        &kmeans_ctx(ROOT, b"not a manifest".to_vec()),
+        None
+    ));
+    // Later jobs: from the result they continued from.
+    let carrying = json!({ RESEEDED_WARM: true });
+    let gap = json!({ ALTERNATIVES_UNSEEDED: true });
+    assert!(reseeded_warm(&kmeans_ctx(JOB, vec![]), Some(&carrying)));
+    assert!(!reseeded_warm(&kmeans_ctx(JOB, vec![]), Some(&gap)));
+    assert!(!reseeded_warm(&kmeans_ctx(JOB, vec![]), None));
+    // Never on a PCA result.
+    let pca = reseeded(MathKind::Pca, 7, Reseed::Parted, None);
+    assert!(!reseeded_warm(&ctx(ROOT, 7, pca), None));
+    assert!(!reseeded_warm(&ctx(JOB, 7, vec![]), Some(&carrying)));
+    // And the two facts are each other's never.
+    assert!(!alternatives_unseeded(
+        &kmeans_ctx(ROOT, kmeans_reseeded(0)),
+        None
+    ));
+}
+
 fn entry(skipped: i64) -> PastUpdate {
     PastUpdate::of_facts(false, &json!({"skipped_updates": skipped, "in_conv": 30}))
 }
@@ -146,6 +183,7 @@ fn a_chains_first_result_carries_its_own_facts_and_tick() {
             started_from_an_older_update: false,
             alternatives_unseeded: false,
             gap_not_found: false,
+            reseeded_warm: false,
             other_code: false,
             history_incomplete: false,
         }

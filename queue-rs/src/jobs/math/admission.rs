@@ -67,8 +67,10 @@
 //! orders parted with no rebuild (polls folded together, an update the
 //! chain passed over, a vote committed late, a wrong guess of the unlisted
 //! participants' places); Python's warm state was not reset, a pending
-//! switch of k is lost with it, and the chosen k is not certifiable for the
-//! smoother's buffer (4 updates) after it.
+//! switch of k is lost with it, and with it the groupings of the k not
+//! chosen and the smoother's count: the chosen k is not judged on any update
+//! of that k-means chain (`alternatives_unseeded`, from the fact
+//! `observe::RESEEDED_WARM`).
 //!
 //! **An update passed over is a parting too.** One job is in flight per
 //! chain, so when Python writes two updates while a job runs, the chain has

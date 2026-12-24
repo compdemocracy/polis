@@ -34,7 +34,9 @@
 //! - `agrees`: every exact value equal and every float within its tolerance,
 //!   at least one update after the younger of the two chains was seeded.
 //!   Never on a chain seeded after updates passed over
-//!   (`alternatives_unseeded`), or one whose PCA root's gap could not be
+//!   (`alternatives_unseeded`), or one seeded again as parted with no update
+//!   passed over, from Python's document of a warm state (the same reason,
+//!   from the fact [`RESEEDED_WARM`]), or one whose PCA root's gap could not be
 //!   read within its bound (`gap_not_found`, read the same), or one other
 //!   code wrote to since this build last seeded it (`other_code`, read the
 //!   same: what that code carried is not known), whose k,
@@ -76,7 +78,8 @@
 //! **A judged update** (`"judged":1`, [`Judged::is_judged`]) is one that can be
 //! counted as evidence: `agrees` or `differs`, at least one update after the
 //! seed, and no reason in `window_reasons`, except on a chain seeded after
-//! updates passed over (`alternatives_unseeded`), where no reason takes the
+//! updates passed over, or seeded again from Python's warm state
+//! (`alternatives_unseeded`), where no reason takes the
 //! whole line's judgment away: that reason explains k, the groups and what
 //! follows from them, each other reason the fields it covers, and a
 //! `differs` there (in the PCA, the base clusters, any field none of them
@@ -237,6 +240,22 @@ pub const VERDICTS: [&str; 8] = [
 /// history as before.
 pub const ALTERNATIVES_UNSEEDED: &str = "alternatives_unseeded";
 
+/// The key of the k-means results' fact that their chain's first job was
+/// seeded again as parted with no update passed over (its manifest's
+/// `reseed` is `parted` and it does not complete a seed,
+/// `Manifest::completes_a_seed`): the orders parted and Python's warm state
+/// was not reset, so the chain started from Python's document of a running
+/// state, which holds neither the groupings of the k not chosen nor the
+/// smoother's count, exactly what a seed after a gap lacks. `true` on every
+/// result of such a chain, absent on every other. Its lines name the reason
+/// `alternatives_unseeded`, which leaves k, the groups and their centres
+/// unjudged on every line of the chain. Kept apart from
+/// [`ALTERNATIVES_UNSEEDED`] because such a seed re-runs its own update
+/// (it is not Python's finished result), so the reasons the PCA chain's
+/// facts give in the window after it still cover the k-means fields they
+/// covered before ([`reasons`]); after a gap they do not.
+pub const RESEEDED_WARM: &str = "reseeded_warm";
+
 /// The key of the k-means results' fact that their chain started after its
 /// PCA chain's first update and that PCA chain's first job's admission was
 /// not found within the read's bound (`admission::RootGap::NotFound`):
@@ -332,6 +351,12 @@ pub struct ChainPast {
     /// passed over was not found within the read's bound (the result's
     /// [`GAP_NOT_FOUND`] fact): read as [`Self::alternatives_unseeded`].
     pub gap_not_found: bool,
+    /// k-means: the chain's first job was seeded again as parted with no
+    /// update passed over, from Python's document of a warm state, at any
+    /// update of the chain (the result's [`RESEEDED_WARM`] fact): k, the
+    /// groups and their centres are read as under
+    /// [`Self::alternatives_unseeded`], the window's reasons as before.
+    pub reseeded_warm: bool,
     /// The chain holds a result of other code since this build last seeded
     /// it (the result's [`OTHER_CODE`] fact), or the result read is itself
     /// of other code (its code digest is not this build's).
@@ -418,7 +443,12 @@ pub fn reasons(pca: &ChainPast, kmeans: &ChainPast) -> Held {
             hold(reason, by(chain, reason.covers(chain, can_move)));
         }
     }
-    if kmeans.alternatives_unseeded {
+    // A k-means chain seeded again from Python's document of a warm state
+    // (parted, no update passed over) lacks what a seed after a gap lacks:
+    // the same reason, for the life of the chain. It re-ran its own update,
+    // so the window's reasons above are as they were (`after_a_gap` is not
+    // set by it).
+    if kmeans.alternatives_unseeded || kmeans.reseeded_warm {
         let reason = Reason::AlternativesUnseeded;
         hold(reason, reason.covers(Chain::Kmeans, can_move));
     }
@@ -566,6 +596,7 @@ impl Reading<'_, '_> {
             if i == 0 {
                 past.alternatives_unseeded = facts[ALTERNATIVES_UNSEEDED] == true;
                 past.gap_not_found = facts[GAP_NOT_FOUND] == true;
+                past.reseeded_warm = facts[RESEEDED_WARM] == true;
                 let code: String = row.try_get(3)?;
                 past.other_code = of_other_code(&facts, &code);
             }
@@ -594,6 +625,7 @@ pub fn chain_past(row: &ResultRow, tick: i64) -> ChainPast {
     let mut past = carried_past(row, tick);
     past.alternatives_unseeded = row.facts[ALTERNATIVES_UNSEEDED] == true;
     past.gap_not_found = row.facts[GAP_NOT_FOUND] == true;
+    past.reseeded_warm = row.facts[RESEEDED_WARM] == true;
     past.other_code = of_other_code(&row.facts, &row.code_digest);
     past
 }
@@ -767,7 +799,8 @@ pub struct Judged {
 
 impl Judged {
     /// k, the groups and their centres are judged on no line of this
-    /// k-means chain: it was seeded after updates passed over
+    /// k-means chain: it was seeded after updates passed over, or seeded
+    /// again from Python's document of a warm state
     /// (`alternatives_unseeded`), or whether it was could not be read
     /// (`gap_not_found`), or other code wrote to it or to its PCA chain
     /// since this build last seeded it (`other_code`).

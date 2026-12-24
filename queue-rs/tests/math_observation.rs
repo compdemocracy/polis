@@ -3575,7 +3575,9 @@ fn keep_one_retention_over_70_updates_with_new_seeds_holds_one_result_per_kind()
 /// "parted" with no update passed over. That seed is not one completed after
 /// a gap: it runs its update as before (its PCA starts from the superseded
 /// chain's components), counts no update passed over, and its k-means chain
-/// carries no `alternatives_unseeded`.
+/// carries no `alternatives_unseeded` fact; it carries `reseeded_warm`
+/// from 38 on (Python's document of a warm state), so its lines name the
+/// reason `alternatives_unseeded` all the same.
 #[test]
 fn a_seed_where_the_row_orders_part_with_no_update_passed_over_runs_its_update() {
     let mut r = Replay::stepped();
@@ -3595,6 +3597,11 @@ fn a_seed_where_the_row_orders_part_with_no_update_passed_over_runs_its_update()
         assert_eq!(
             facts.get(observe::ALTERNATIVES_UNSEEDED),
             None,
+            "update {u}"
+        );
+        assert_eq!(
+            facts.get(observe::RESEEDED_WARM).is_some(),
+            u >= 38,
             "update {u}"
         );
     }
@@ -3860,4 +3867,227 @@ fn each_single_update_passed_over_leaves_the_pca_and_base_clusters_pythons_after
         }
     }
     println!("judged differs after: {judged:?}");
+}
+
+/// Python's in-conversation list at one update with its first two
+/// participants in each other's place: the chain's carried rows and the
+/// document's list then part with no update passed over.
+fn swap_two_rows(doc: &mut Value) {
+    doc["in-conv"].as_array_mut().unwrap().swap(0, 1);
+}
+
+/// The recorded vw updates in the shape of a live replay's chain: with `gap`,
+/// update 2 passed over and update 3 a seed after a gap (its document's first
+/// two rows swapped); without, updates 2 and 3 followed (3 swapped, so the
+/// rows part there). At update 4 Python's own list is back and the rows part
+/// again: an ordinary reseed, no update passed over, from Python's warm state.
+/// The chain of update 4 is followed to 10. The lines of updates 4 to 10.
+fn gap_seed_then_ordinary_reseeds(gap: bool) -> Vec<Value> {
+    let mut r = Replay::new(KSWITCH);
+    r.update(1, |_| {});
+    if gap {
+        r.python_writes(2, |_| {});
+        let seed = r.update(3, swap_two_rows);
+        assert_eq!(seed["verdict"], "seed", "{seed}");
+        assert!(names(&seed, "window_reasons").contains(&"alternatives_unseeded".to_owned()));
+    } else {
+        r.update(2, |_| {});
+        let parted = r.update(3, swap_two_rows);
+        assert_eq!(
+            names(&parted, "window_reasons"),
+            ["reseeded_parted", "alternatives_unseeded"],
+            "{parted}"
+        );
+    }
+    let lines = r.run(4, 10);
+    for kind in [MathKind::Pca, MathKind::Kmeans] {
+        let (m, _) = r.db.bound(kind, 4);
+        assert_eq!(
+            (m.reseed, m.skipped_updates),
+            (Some(Reseed::Parted), 0),
+            "{kind:?}"
+        );
+        assert!(!m.completes_a_seed(), "{kind:?}");
+    }
+    for line in &lines {
+        assert_eq!(line["chain"], lines[0]["chain"], "one chain from 4: {line}");
+        let tick = line["math_tick"].as_i64().unwrap();
+        let facts = r.db.result(MathKind::Kmeans, tick).facts;
+        assert_eq!(facts.get(observe::ALTERNATIVES_UNSEEDED), None, "{line}");
+        assert_eq!(facts[observe::RESEEDED_WARM], true, "{line}");
+        let pca = r.db.result(MathKind::Pca, tick).facts;
+        assert_eq!(pca.get(observe::RESEEDED_WARM), None, "{line}");
+    }
+    lines
+}
+
+/// The live replay's vw-revote line 13 of 16 (update 14): `differs`, first
+/// field k, k, groups and representativeness unexplained, no reason, on a
+/// chain begun by an ordinary reseed (the rows parted, no update passed over)
+/// after two seeds after a gap. Here: the seed after a gap at 3, the ordinary
+/// reseed at 4, and from update 9 (past the window of 4) the chain chooses
+/// k = 2 where Python chooses 3, with or without the gap before it (the
+/// lines from 4 on are the same). The seed at 4 is Python's document of a
+/// warm state: it holds neither the groupings of the k not chosen nor the
+/// smoother's count, as after a gap, and the best k moves between 2 and 3,
+/// so no count of updates ends the split. By the design k is then not
+/// judged: every line of that k-means chain names `alternatives_unseeded`.
+/// The build before this judged k at 9 and 10 (`differs`, judged 1, no
+/// reason), as the base does: its window after an ordinary reseed ends after
+/// the smoother's buffer.
+#[test]
+fn k_after_an_ordinary_reseed_from_pythons_warm_state_is_not_judged() {
+    let (with_gap, without) = (
+        gap_seed_then_ordinary_reseeds(true),
+        gap_seed_then_ordinary_reseeds(false),
+    );
+    let key = |l: &Value| {
+        [
+            "math_tick",
+            "verdict",
+            "judged",
+            "window_reasons",
+            "differing",
+            "unexplained",
+            "k_rust",
+            "k_python",
+        ]
+        .map(|k| l[k].clone())
+    };
+    assert_eq!(
+        with_gap.iter().map(key).collect::<Vec<_>>(),
+        without.iter().map(key).collect::<Vec<_>>()
+    );
+    let past: Vec<&Value> = with_gap
+        .iter()
+        .filter(|l| l["updates_since_seed"].as_i64().unwrap() > WINDOW as i64)
+        .collect();
+    assert_eq!(past.len(), 2, "updates 9 and 10");
+    for line in &past {
+        assert_eq!(
+            (&line["k_rust"], &line["k_python"]),
+            (&json!(2), &json!(3)),
+            "{line}"
+        );
+        assert_eq!(
+            names(line, "differing"),
+            ["k", "groups", "repness"],
+            "{line}"
+        );
+    }
+    let judged: Vec<String> = past
+        .iter()
+        .filter(|l| l["judged"] == 1 || names(l, "unexplained").iter().any(|f| f == "k"))
+        .map(|l| {
+            format!(
+                "update {}: {} judged {} unexplained {}",
+                l["math_tick"], l["verdict"], l["judged"], l["unexplained"]
+            )
+        })
+        .collect();
+    assert!(
+        judged.is_empty(),
+        "k judged after an ordinary reseed from Python's warm state: {judged:?}"
+    );
+    for line in &with_gap[1..] {
+        let reasons: &[&str] = if line["updates_since_seed"].as_i64().unwrap() > WINDOW as i64 {
+            &["alternatives_unseeded"]
+        } else {
+            &["reseeded_parted", "alternatives_unseeded"]
+        };
+        after_a_completed_seed_naming(line, reasons);
+    }
+    for line in &past {
+        assert_eq!(line["verdict"], "differs_in_window", "{line}");
+    }
+}
+
+/// A chain from a cold start at the conversation's first update, with no
+/// reseed and no update passed over: no k-means result carries
+/// `reseeded_warm` or `alternatives_unseeded`, and past the window k is
+/// judged (`agrees`, judged, no reason), so the rule for an ordinary reseed
+/// leaves every other chain as it was.
+#[test]
+fn a_chain_from_a_cold_start_at_the_first_update_still_judges_k() {
+    let mut r = Replay::new(KSWITCH);
+    let lines = r.run(1, r.documents.len());
+    assert_eq!(names(&lines[0], "window_reasons"), ["seeded"]);
+    for line in &lines {
+        let tick = line["math_tick"].as_i64().unwrap();
+        let facts = r.db.result(MathKind::Kmeans, tick).facts;
+        assert_eq!(facts.get(observe::RESEEDED_WARM), None, "{line}");
+        assert_eq!(facts.get(observe::ALTERNATIVES_UNSEEDED), None, "{line}");
+        assert_eq!(line["chain"], lines[0]["chain"], "{line}");
+    }
+    let past: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l["updates_since_seed"].as_i64().unwrap() > WINDOW as i64)
+        .collect();
+    assert!(!past.is_empty());
+    for line in past {
+        assert_eq!(
+            names(line, "window_reasons"),
+            Vec::<String>::new(),
+            "{line}"
+        );
+        assert_eq!(line["verdict"], "agrees", "{line}");
+        assert_eq!(line["judged"], 1, "{line}");
+        assert_eq!(line["k_rust"], line["k_python"], "{line}");
+    }
+}
+
+/// On a chain begun by an ordinary reseed (update 4, the rows parted with no
+/// update passed over) a difference in the PCA is judged as ever: in the
+/// window `reseeded_parted` explains the components (`differs_in_window`,
+/// the window as before), and past it a component no reason explains is
+/// `differs`, judged, beside `alternatives_unseeded`, which explains k and
+/// the groups only.
+#[test]
+fn a_pca_difference_on_a_chain_begun_by_an_ordinary_reseed_is_still_differs() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.update(3, swap_two_rows);
+    let seed = r.update(4, |_| {});
+    assert_eq!(
+        names(&seed, "window_reasons"),
+        ["reseeded_parted", "alternatives_unseeded"],
+        "{seed}"
+    );
+    assert_eq!(
+        r.db.bound(MathKind::Kmeans, 4).0.reseed,
+        Some(Reseed::Parted)
+    );
+    r.update(5, |_| {});
+    let inside = r.update(6, shift_a_component);
+    assert_eq!(inside["updates_since_seed"], 2, "{inside}");
+    assert_eq!(
+        names(&inside, "window_reasons"),
+        ["reseeded_parted", "alternatives_unseeded"],
+        "{inside}"
+    );
+    assert!(
+        names(&inside, "differing").contains(&"pca_comps".to_owned()),
+        "{inside}"
+    );
+    assert_eq!(inside["verdict"], "differs_in_window", "{inside}");
+    assert_eq!(inside["judged"], 0, "{inside}");
+    r.run(7, 8);
+    let past = r.update(9, shift_a_component);
+    assert_eq!(past["updates_since_seed"], 5, "{past}");
+    assert_eq!(
+        names(&past, "window_reasons"),
+        ["alternatives_unseeded"],
+        "{past}"
+    );
+    assert_eq!(past["verdict"], "differs", "{past}");
+    assert_eq!(past["judged"], 1, "{past}");
+    let unexplained = names(&past, "unexplained");
+    assert!(unexplained.contains(&"pca_comps".to_owned()), "{past}");
+    assert!(
+        unexplained
+            .iter()
+            .all(|f| !BY_THE_GROUPS[..3].contains(&f.as_str())),
+        "{past}"
+    );
+    after_a_completed_seed(&past);
 }

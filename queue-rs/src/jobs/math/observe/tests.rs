@@ -221,6 +221,72 @@ fn a_chains_first_update_agrees_at_seed_and_is_not_judged() {
     );
 }
 
+/// A k-means chain seeded again as parted with no update passed over, from
+/// Python's document of a warm state (`reseeded_warm`): every line names
+/// `alternatives_unseeded`, in the window and past it, beside the window's
+/// own reasons, which cover what they covered before, by either chain's
+/// facts (unlike after a gap). Past the window k and the groups are not
+/// judged; the PCA is.
+#[test]
+fn a_kmeans_chain_seeded_again_from_pythons_warm_state_leaves_k_unjudged_for_its_life() {
+    let of = |pca: &ChainPast, kmeans: &ChainPast| -> Vec<&'static str> {
+        reasons(pca, kmeans).keys().map(|r| r.name()).collect()
+    };
+    let parted = |age: usize| {
+        with(age, |u| {
+            u.root = true;
+            u.reseed = Some(Reseed::Parted);
+        })
+    };
+    let warm = |past: ChainPast| ChainPast {
+        reseeded_warm: true,
+        ..past
+    };
+    for age in 0..=WINDOW {
+        assert_eq!(
+            of(&parted(age), &warm(parted(age))),
+            ["reseeded_parted", "alternatives_unseeded"],
+            "{age}"
+        );
+        // The PCA chain's reasons still cover the k-means fields they did.
+        let row_order = with(age, |u| u.row_order_differs = true);
+        assert_eq!(
+            reasons(&row_order, &warm(quiet()))[&Reason::RowOrder],
+            reasons(&row_order, &quiet())[&Reason::RowOrder],
+            "{age}"
+        );
+        assert_eq!(
+            reasons(&parted(age), &warm(quiet()))[&Reason::ReseededParted],
+            reasons(&parted(age), &quiet())[&Reason::ReseededParted],
+            "{age}"
+        );
+    }
+    assert_eq!(of(&quiet(), &warm(quiet())), ["alternatives_unseeded"]);
+    // Without the fact, the window is all there is (the build before this).
+    assert_eq!(of(&quiet(), &quiet()), Vec::<&str>::new());
+
+    let verdict = |change: fn(&mut Value), pca: ChainPast, kmeans: ChainPast| {
+        let mut d = fixture::document();
+        change(&mut d);
+        let j = judge(&material_with(&d, pca, kmeans)).unwrap();
+        (j.verdict(), j.is_judged())
+    };
+    let same: fn(&mut Value) = |_| {};
+    let center: fn(&mut Value) = |d| d["pca"]["center"][0] = json!(0.9);
+    let groups: fn(&mut Value) = fixture::move_a_base_cluster;
+    assert_eq!(
+        verdict(same, quiet(), warm(quiet())),
+        ("agrees_in_part", true)
+    );
+    assert_eq!(
+        verdict(groups, quiet(), warm(quiet())),
+        ("differs_in_window", false)
+    );
+    assert_eq!(verdict(center, quiet(), warm(quiet())), ("differs", true));
+    // The same chain read as the build before this read it.
+    assert_eq!(verdict(groups, quiet(), quiet()), ("differs", true));
+}
+
 /// A seed completed after updates passed over (its first entry: the root, a
 /// class, updates passed over): at its own update the reasons are those of a
 /// seed, and a line where nothing differs says `seed`; once it is not the
