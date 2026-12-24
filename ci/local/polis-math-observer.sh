@@ -12,7 +12,10 @@
 fail() { printf 'check-polis-math-observer: %s\n' "$*" >&2; exit 1; }
 : "${POLIS_JOBS_TEST_DATABASE_URL:?provide an isolated PostgreSQL 17 database}"
 
+# No `|| fail` after the subshell: a list tested by `||` runs with errexit
+# off, and a failing step inside it would not stop the check.
 (
+  set -e
   cd "$CHECK_ROOT/queue-rs"
   rustup show active-toolchain
   cargo fmt -p polis-math-observer --check
@@ -20,7 +23,7 @@ fail() { printf 'check-polis-math-observer: %s\n' "$*" >&2; exit 1; }
   cargo test --locked -p polis-math-observer --lib --bins
   cargo test --locked -p polis-math-observer --test database -- --test-threads 2
   cargo test --locked -p polis-math-observer --test replay -- --test-threads 4
-) || fail 'a cargo step failed'
+)
 
 METADATA="$(mktemp)"
 trap 'rm -f "$METADATA"' EXIT

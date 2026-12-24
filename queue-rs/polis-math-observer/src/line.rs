@@ -310,6 +310,7 @@ impl Observer {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use polis_math_parity::document_verdict::{Pairing, judge};
