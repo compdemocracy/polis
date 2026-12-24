@@ -136,8 +136,11 @@ def _cluster(document_vectors, seed, facts):
     # from: set below only when EVōC's layers are the ones returned and every
     # forest its builder returned holds leaves, all with one count. None when
     # EVōC raised (before or after building a forest; the KMeans layers use no
-    # forest) and when the builder returned an empty forest.
-    facts["n_trees"] = None
+    # forest) and when the builder returned an empty forest. In the step's
+    # delphi_step/1 line only (step_log.Facts.line_only): the run's execution
+    # record, and the map document written from it, are what they were.
+    line_only = getattr(facts, "line_only", {})
+    line_only["n_trees"] = None
     step_log.note("clustering", algorithm="evoc", package_version=getattr(evoc, "__version__", None),
                   min_samples=5, seed=seed)
 
@@ -196,7 +199,7 @@ def _cluster(document_vectors, seed, facts):
 
     counts = {n_trees for n_trees, _ in forests}
     if not facts["fallback"] and forests and all(leaves for _, leaves in forests) and len(counts) == 1:
-        facts["n_trees"] = counts.pop()
+        line_only["n_trees"] = counts.pop()
 
     return cluster_layers
 

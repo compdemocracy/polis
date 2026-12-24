@@ -69,6 +69,28 @@ def test_a_failed_step_is_recorded_and_still_raises(monkeypatch, capsys):
     assert got[2]["exit_code"] == 4
 
 
+def test_a_line_only_fact_is_printed_and_never_recorded(monkeypatch, capsys):
+    monkeypatch.setattr(step_log, "_record", None)
+    monkeypatch.setenv("DELPHI_STEP_LOG", "1")
+    step_log.record()
+    with step_log.step("evoc", n_comments=3) as facts:
+        facts["fallback"] = False
+        facts.line_only["n_trees"] = 6
+    (line,) = lines(capsys.readouterr().out)
+    assert line["step"] == "evoc" and line["n_trees"] == 6 and line["fallback"] is False
+    (entry,) = step_log.recorded()
+    assert entry["fallback"] is False and "n_trees" not in entry
+    assert set(entry) == {"step", "status", "seconds", "n_comments", "fallback"}
+    # Off, the step is recorded as before and nothing is printed.
+    monkeypatch.delenv("DELPHI_STEP_LOG")
+    step_log.record()
+    with step_log.step("evoc") as facts:
+        facts.line_only["n_trees"] = 6
+    assert capsys.readouterr().out == ""
+    (entry,) = step_log.recorded()
+    assert "n_trees" not in entry
+
+
 def test_a_childs_peak_is_its_own(monkeypatch, capsys):
     monkeypatch.setenv("DELPHI_STEP_LOG", "1")
     grow = "b = bytearray(64 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096]); import sys; sys.exit(2)"

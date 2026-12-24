@@ -1,7 +1,9 @@
-"""EVōC's step records the tree count of the nearest-neighbour forest its
+"""EVōC's step line says the tree count of the nearest-neighbour forest its
 stored layers came from (`n_trees`, beside `fallback`), read from the forest
-EVōC's own builder returned, so a run's record says which forest its layers
-came from, and says null when there was none.
+EVōC's own builder returned, so a run's `delphi_step/1` line says which forest
+its layers came from, and says null when there was none. The run's execution
+record (stored with its map, and inside the map document's provenance) does not
+carry it: that record is what it was without the count.
 
 EVōC 0.1.3 takes 4 to 8 trees from Numba's thread count; the pipeline runs EVōC
 on one Numba thread and passes knn_graph the count the thread count before that
@@ -17,9 +19,10 @@ one, and EVōC's layers are returned).
 Every case runs the real EVōC once, in one fresh process configured for twelve
 Numba threads (`NUMBA_NUM_THREADS=12`) with the step lines on, so a count
 taken from the environment is wrong at 1, 4 and 6 threads. Each case reads the
-evoc step twice, as the run stores it: its `delphi_step/1` line and its entry
-in the run's execution record (topic_map.execution_record), and compares both
-with the forests the builder actually returned.
+evoc step twice, as the run stores it: its `delphi_step/1` line, whose count is
+compared with the forests the builder actually returned, and its entry in the
+run's execution record (topic_map.execution_record), which must hold exactly
+the keys it held before the count (EDGE_RECORD_KEYS) and the line's fallback.
 """
 import json
 import os
@@ -45,6 +48,11 @@ CONFIGURED_THREADS = 12
 # (twelve threads, eight trees) differs from the six trees built.
 PROBE_THREADS = 6
 PROBES = ('builder_empty', 'raised_after_forest', 'raised_before_forest', 'evoc_raised', 'builder_raised')
+# The keys of the evoc step's entry in the run's execution record, as the run
+# wrote them before the count was recorded: the entry, and so the stored
+# execution row and map document, gain nothing.
+EDGE_RECORD_KEYS = {'step', 'status', 'seconds', 'n_comments', 'fallback', 'layers', 'clusters',
+                    'numba_threading_layer'}
 
 
 def generated_vectors(n=400, dim=32, seed=20261223):
@@ -102,6 +110,7 @@ def stored_steps(thread_counts, probe_threads):
         [record] = [s for s in topic_map.execution_record(step_log.recorded(), None)['steps'] if s['step'] == 'evoc']
         return {'line': {k: line.get(k, 'absent') for k in ('n_trees', 'fallback')},
                 'record': {k: record.get(k, 'absent') for k in ('n_trees', 'fallback')},
+                'record_keys': sorted(record),
                 'built': list(built), 'threads_after': numba.get_num_threads(),
                 'put_back': knn.make_forest is noting_forest and clustering.knn_graph is knn.knn_graph}
 
@@ -135,11 +144,14 @@ class EvocTreeCount(unittest.TestCase):
         cls.got = json.loads(done.stdout.strip().splitlines()[-1])
 
     def stored(self, case):
-        """The case's evoc step as stored: its line and its execution record
-        say the same count and fallback, and the pipeline put Numba's thread
-        count and EVōC's builder back."""
+        """The case's evoc step as stored: its line carries the count; its
+        execution record carries no count, the keys it held before it and the
+        line's fallback; and the pipeline put Numba's thread count and EVōC's
+        builder back."""
         run = self.got[case]
-        self.assertEqual(run['line'], run['record'], f'{case}: {run}')
+        self.assertEqual(set(run['record_keys']), EDGE_RECORD_KEYS, f'{case}: {run}')
+        self.assertEqual(run['record'], {'n_trees': 'absent', 'fallback': run['line']['fallback']},
+                         f'{case}: {run}')
         self.assertTrue(run['put_back'], f'{case}: {run}')
         return run
 
@@ -152,7 +164,7 @@ class EvocTreeCount(unittest.TestCase):
                 [[n_trees, leaves]] = run['built']
                 self.assertEqual(n_trees, EXPECTED_TREES[threads], run)
                 self.assertGreater(leaves, 0, run)
-                self.assertEqual(run['record'], {'n_trees': n_trees, 'fallback': False},
+                self.assertEqual(run['line'], {'n_trees': n_trees, 'fallback': False},
                                  f'at {threads} threads (NUMBA_NUM_THREADS={CONFIGURED_THREADS}): {run}')
 
     def test_an_empty_forest_from_the_builder_stores_no_count(self):
@@ -161,21 +173,21 @@ class EvocTreeCount(unittest.TestCase):
         # returned, so fallback is false (as on edge) and no count is stored.
         run = self.stored('builder_empty')
         self.assertEqual(run['built'], [[EXPECTED_TREES[PROBE_THREADS], 0]], run)
-        self.assertEqual(run['record'], {'n_trees': None, 'fallback': False}, run)
+        self.assertEqual(run['line'], {'n_trees': None, 'fallback': False}, run)
 
     def test_evoc_raising_after_its_forest_stores_no_count_beside_the_fallback(self):
         run = self.stored('raised_after_forest')
         self.assertEqual(len(run['built']), 1, run)
         self.assertEqual(run['built'][0][0], EXPECTED_TREES[PROBE_THREADS], run)
         self.assertGreater(run['built'][0][1], 0, run)
-        self.assertEqual(run['record'], {'n_trees': None, 'fallback': True}, run)
+        self.assertEqual(run['line'], {'n_trees': None, 'fallback': True}, run)
 
     def test_evoc_raising_before_its_forest_stores_no_count_beside_the_fallback(self):
         for case in ('raised_before_forest', 'evoc_raised', 'builder_raised'):
             with self.subTest(case=case):
                 run = self.stored(case)
                 self.assertEqual(run['built'], [], run)
-                self.assertEqual(run['record'], {'n_trees': None, 'fallback': True}, run)
+                self.assertEqual(run['line'], {'n_trees': None, 'fallback': True}, run)
 
     def test_every_case_ran(self):
         self.assertEqual(set(self.got), {str(t) for t in THREADS} | set(PROBES))
