@@ -25,7 +25,9 @@
 //! the chain's next job computes the next one. The fold keeps the document's
 //! comments as the first of its columns; a comment it appends (a vote at or
 //! below T that committed after Python read) is aligned by comment id:
-//! [`completed_pca`].
+//! [`completed_pca`]. A k-means job whose previous result was stored by other
+//! code without the fact `alternatives_unseeded` reads it again from its
+//! chain's first job's own manifest (`store::root_manifest`).
 //!
 //! **Refuses a different multiset of votes.** A late vote with `created`
 //! at or below T can commit between two steps' reads. A k-means or
@@ -67,6 +69,7 @@
 //! (`serde_json_reads_every_float_correctly_rounded`) fails if the feature
 //! is lost. A comment change in a covered file changes the digest.
 use super::admission::{Manifest, Reseed};
+use super::observe;
 use super::store::{self, JobContext, Output};
 use super::{MathKind, Read, Step, StepFailure, Steps};
 use crate::math::canonical::canonical_json;
@@ -313,6 +316,10 @@ struct Bound {
     /// A chain's first job seeded again after updates passed over
     /// (`Manifest::completes_a_seed`): the seed is stored as the result.
     completes: bool,
+    /// k-means: the chain's first job completed a seed after updates passed
+    /// over, read from that job's manifest because the result this job
+    /// continues from was stored by other code without the fact.
+    unseeded: bool,
     /// A PCA chain's first job seeded again: the superseded chain's newest
     /// PCA output (`Manifest::pca_start`), whose components start the
     /// power iteration.
@@ -477,6 +484,13 @@ impl MathStep {
         };
         let capture_bytes =
             input(&mut tx, &m.capture.sha256)?.ok_or_else(|| permanent("math_capture_missing"))?;
+        // A k-means chain seeded after updates passed over carries the fact
+        // from result to result (`observe::ALTERNATIVES_UNSEEDED`). A result
+        // stored by other code (another build ran the chain's jobs between
+        // two of this one's) may have dropped it: then it is read again from
+        // the chain's first job's own manifest, which every build leaves as
+        // it is and which stays while the chain does (`store::root_manifest`).
+        let mut unseeded = false;
         let start = if self.kind == MathKind::Repness {
             Start::Nothing
         } else if let Some(p) = &m.previous {
@@ -487,6 +501,21 @@ impl MathStep {
                 "math_previous_missing",
                 "math_previous_mismatch",
             )?;
+            if self.kind == MathKind::Kmeans
+                && row.facts[observe::ALTERNATIVES_UNSEEDED] != true
+                && row.code_digest != code_digest()
+            {
+                unseeded = store::root_manifest(
+                    &mut tx,
+                    env,
+                    zid,
+                    job.chain_key().as_str(),
+                    job.root_job_id(),
+                )
+                .map_err(|_| StepFailure::retry("math_reads_failed"))?
+                .and_then(|bytes| Manifest::parse(&bytes).ok())
+                .is_some_and(|root| root.completes_a_seed());
+            }
             Start::Previous(at, row.output)
         } else if let Some(s) = &m.seed {
             let bytes = input(&mut tx, &s.sha256)?.ok_or_else(|| permanent("math_seed_missing"))?;
@@ -588,6 +617,7 @@ impl MathStep {
             python_in_conv: capture.in_conv_order().to_vec(),
             reseed: m.reseed,
             completes: m.completes_a_seed(),
+            unseeded,
             pca_start,
             votes,
             start,
@@ -712,6 +742,9 @@ impl MathStep {
                 };
                 if let Some(class) = b.reseed {
                     facts["reseed"] = json!(class.name());
+                }
+                if b.unseeded {
+                    facts[observe::ALTERNATIVES_UNSEEDED] = json!(true);
                 }
                 // A seed after a gap is Python's finished result: its base
                 // clusters and its grouping at Python's k, stored as they
@@ -956,6 +989,7 @@ mod tests {
             python_in_conv: (0..6).map(Pid).collect(),
             reseed: Some(Reseed::Rebuilt),
             completes: false,
+            unseeded: false,
             pca_start: Some(pca_start),
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed)),
@@ -998,6 +1032,7 @@ mod tests {
             python_in_conv: (0..6).map(Pid).collect(),
             reseed: Some(Reseed::Parted),
             completes: true,
+            unseeded: false,
             pca_start: None,
             votes: test_votes_read(votes),
             start: Start::Seed("b".repeat(64), Box::new(seed.clone())),

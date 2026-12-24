@@ -1173,6 +1173,63 @@ fn a_line_after_a_seed_after_a_gap_where_nothing_differs_agrees_in_part() {
     }
 }
 
+/// The read's way back and forward again: this build seeds the chains at
+/// update 4 after update 3 passed over and follows update 5; another
+/// build's job then stores update 6 without the fact
+/// `alternatives_unseeded` (here: the k-means result of update 6 with the
+/// fact taken out and another code digest, which is what the build before
+/// it stores), and keep-one retention removes every older result, the
+/// seed's included. This build then follows updates 7 to 10. The fact is
+/// read again from the chain's first job's own manifest, which every build
+/// leaves as it is: every line names `alternatives_unseeded`, and k (2
+/// against Python's 3) is not judged (the build before this judged it on
+/// all four).
+#[test]
+fn after_another_builds_job_the_chain_seeded_after_a_gap_is_still_known_as_such() {
+    let mut r = Replay::new(KSWITCH);
+    r.run(1, 2);
+    r.cut = true;
+    r.python_writes(3, |_| {});
+    assert_eq!(r.update(4, |_| {})["verdict"], "seed");
+    r.update(5, |_| {});
+    r.update(6, |_| {});
+    let six = r.db.result(MathKind::Kmeans, 6);
+    assert_eq!(six.facts[observe::ALTERNATIVES_UNSEEDED], true);
+    let mut facts = six.facts.clone();
+    facts
+        .as_object_mut()
+        .unwrap()
+        .remove(observe::ALTERNATIVES_UNSEEDED);
+    r.db.su
+        .batch_execute("SET session_replication_role=replica")
+        .unwrap();
+    r.db.su
+        .execute(
+            "UPDATE math_job_results SET facts=$3, code_digest=$4 WHERE env=$1 AND job_id=$2",
+            &[&ENV, &six.job_id, &facts, &"0".repeat(64)],
+        )
+        .unwrap();
+    r.db.su
+        .batch_execute("SET session_replication_role=origin")
+        .unwrap();
+    let mut login = r.db.login();
+    let kept = keep_one(&mut login, &mut r.db.su, &mut RetentionState::default());
+    assert_eq!(
+        kept,
+        held(&[("math_kmeans", 6), ("math_pca", 6), ("math_repness", 6)])
+    );
+    for tick in 7..=10 {
+        let line = r.update(tick, |_| {});
+        after_a_completed_seed(&line);
+        assert_eq!(
+            r.db.result(MathKind::Kmeans, tick as i64).facts[observe::ALTERNATIVES_UNSEEDED],
+            true,
+            "update {tick}"
+        );
+        assert_eq!(line["judged"], 0, "k apart is not judged: {line}");
+    }
+}
+
 /// A conversation that Python updates faster than its chains follow: every
 /// second update is written and passed over. The next admission seeds again
 /// (an update was passed over; at 5, 7 and 9 the row order had parted too),
